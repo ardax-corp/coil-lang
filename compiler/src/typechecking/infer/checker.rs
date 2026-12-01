@@ -51,6 +51,8 @@ mod infer_match;
 pub(super) mod variadic;
 #[path = "weak_check.rs"]
 pub(super) mod weak_check;
+#[path = "send_sync.rs"]
+pub mod send_sync;
 
 /// Max nesting depth of [`Checker::infer`]: past it an expression is
 /// `E` `ExpressionNestingTooDeep`. A chain of binary operators counts as
@@ -1493,78 +1495,11 @@ impl Checker {
         }
     }
 
-    /// Whether `ty` may be deep-copied across OS thread boundaries (best-effort).
+    /// Whether `ty` is `Send` ([`send_sync`]): a value of it may be handed
+    /// to another thread. A type variable passes here; its instantiations are
+    /// checked where they are made.
     pub fn is_thread_sendable_ty(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Var(_) => true, // re-checked on concrete spawn arg after unify
-            Ty::Con(name) => {
-                let n = name.to_ascii_lowercase();
-                if matches!(
-                    n.as_str(),
-                    "stream"
-                        | "thread"
-                        | "coroutine"
-                        | "library"
-                        | "fn"
-                        | "polyfn"
-                        | "root"
-                        | "weak"
-                ) {
-                    return false;
-                }
-                if crate::typechecking::ty::is_builtin_scalar(&n)
-                    || n == "void"
-                    || crate::typechecking::ty::FFI_INTS.contains(&n.as_str())
-                {
-                    return true;
-                }
-                // A `#[repr(..)]` enum is an immediate word (#1904).
-                if self.is_scalar_enum(name) {
-                    return true;
-                }
-                // User class: sendable when every field type is sendable
-                // (so `spawn(f, mailbox)` works for a class of channel ends).
-                if let Some(fields) = self.classes.get(name) {
-                    return fields
-                        .iter()
-                        .all(|(_, _, field_ty)| self.is_thread_sendable_ty(field_ty));
-                }
-                false
-            }
-            Ty::App(head, args) => {
-                if matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") {
-                    return false;
-                }
-                if matches!(
-                    head.as_ref(),
-                    Ty::Con(n) if n == common::BUILTIN_ROOT_TYPE || n == common::BUILTIN_WEAK_TYPE
-                ) {
-                    return false;
-                }
-                // Channel ends and locks are shared handles whatever they
-                // carry; a `Thread<T>` join handle stays with its spawner.
-                if let Ty::Con(n) = head.as_ref()
-                    && crate::typechecking::ty::THREAD_HANDLES.contains(&n.as_str())
-                {
-                    return n != crate::typechecking::ty::THREAD;
-                }
-                args.iter().all(|t| self.is_thread_sendable_ty(t))
-            }
-            Ty::Fun(_, _) => false,
-            Ty::Array { element, .. } => self.is_thread_sendable_ty(element),
-            Ty::Readonly(inner) => self.is_thread_sendable_ty(inner),
-            Ty::Tuple(elems) => elems.iter().all(|t| self.is_thread_sendable_ty(t)),
-            Ty::Record { fields } => fields.iter().all(|(_, t)| self.is_thread_sendable_ty(t)),
-            Ty::Sum { variants, .. } => variants.iter().all(|(_, payload)| {
-                payload
-                    .field_types()
-                    .iter()
-                    .all(|t| self.is_thread_sendable_ty(t))
-            }),
-            Ty::Existential { .. } | Ty::Constructor { .. } | Ty::Forall { .. } | Ty::Never => {
-                false
-            }
-        }
+        self.is_thread_safe(send_sync::ThreadProp::Send, ty)
     }
 
     /// Set the free-function name used when resolving bare param `invoke`

@@ -947,6 +947,8 @@ impl Default for Checker {
 
 mod checker;
 pub use checker::InstanceTail;
+#[allow(unused_imports)]
+pub use checker::send_sync::{NotThreadSafe, NotThreadSafeWhy, ThreadProp};
 mod coverage;
 mod side_table;
 mod sidecar;
