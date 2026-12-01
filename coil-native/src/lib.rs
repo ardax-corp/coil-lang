@@ -664,6 +664,11 @@ struct Plan {
     /// every extern call goes through the runtime, which roots the caller's
     /// words and reports a panic in the callback.
     ffi_callbacks: bool,
+    /// The program may open a shared-heap steal epoch: some body, compiled or
+    /// not, calls `thread_spawn_shared` ([`may_fork`]). Without one no epoch
+    /// ever opens on the program's heap, so inline count ops and allocations
+    /// leave out their epoch tests.
+    forks: bool,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -980,7 +985,19 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     compile.sort_unstable();
     let pins = pin_reach(bodies, &by_label);
     let ffi_callbacks = may_call_back(bodies);
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, ffi_callbacks }
+    let forks = may_fork(bodies);
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, ffi_callbacks, forks }
+}
+
+/// Whether any body of the program, compiled or left to the runtime, opens a
+/// shared-heap steal epoch: only `thread_spawn_shared` does (auto-par's fork
+/// workers and loop chunks). A user `thread::spawn` runs on a heap of its
+/// own, where no epoch opens either.
+fn may_fork(bodies: &[NativeBody]) -> bool {
+    bodies
+        .iter()
+        .flat_map(|b| b.mir.blocks.iter().flat_map(|bb| &bb.insts))
+        .any(|x| matches!(x, MirInst::HostInvoke { native_id, .. } if *native_id == common::THREAD_SPAWN_SHARED_ID))
 }
 
 /// The labels `inst` names: a call's target, a function value's or code
@@ -6125,11 +6142,15 @@ impl<'a> Lower<'a> {
                 self.b.ins().jump(done, &[zero.into()]);
                 self.b.switch_to_block(object);
                 let o = self.b.ins().band_imm_u(s, !1i64);
-                let heap = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HEAP);
-                let lock = self.b.ins().load(types::I64, t, heap, machine::HEAP_ALLOC_LOCK_OFFSET);
-                let count_b = self.b.create_block();
-                self.b.ins().brif(lock, helper, &[], count_b, &[]);
-                self.b.switch_to_block(count_b);
+                // In a steal epoch the helper decides; a program that never
+                // opens one ([`Plan::forks`]) does not test for it.
+                if self.plan.forks {
+                    let heap = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HEAP);
+                    let lock = self.b.ins().load(types::I64, t, heap, machine::HEAP_ALLOC_LOCK_OFFSET);
+                    let count_b = self.b.create_block();
+                    self.b.ins().brif(lock, helper, &[], count_b, &[]);
+                    self.b.switch_to_block(count_b);
+                }
                 let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
                 let (last, test) = (self.b.create_block(), self.b.create_block());
                 let one = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, c, 1);
@@ -7218,8 +7239,9 @@ impl<'a> Lower<'a> {
                     self.coerce(x, types::I64)
                 }
                 // The header: a steal epoch's mutator makes it old and
-                // stamps its epoch (`HeapCounts::header_xor`, zero else).
-                None if i == 0 => {
+                // stamps its epoch (`HeapCounts::header_xor`, zero else,
+                // and always zero in a program that never opens one).
+                None if i == 0 && self.plan.forks => {
                     let xor = self.b.ins().load(types::I64, mem, counts, COUNTS_HEADER_XOR);
                     self.b.ins().bxor_imm_s(xor, img as i64)
                 }
@@ -8532,9 +8554,10 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(fill);
         let o = self.b.block_params(fill)[0];
         for (i, &img) in sa.image.iter().enumerate() {
-            let x = if i == 0 {
+            let x = if i == 0 && self.plan.forks {
                 // A steal epoch's mutator makes it old and stamps its epoch
-                // (`HeapCounts::header_xor`, zero else).
+                // (`HeapCounts::header_xor`, zero else, and always zero in a
+                // program that never opens one).
                 let xor = self.b.ins().load(types::I64, t, counts, COUNTS_HEADER_XOR);
                 self.b.ins().bxor_imm_s(xor, img as i64)
             } else {
@@ -8743,20 +8766,17 @@ impl<'a> Lower<'a> {
         (call, join)
     }
 
-    fn emit_rc(&mut self, s: cranelift_codegen::ir::Value, dec: bool) {
+    /// [`Self::emit_rc`]'s test for an open steal epoch, for a program that
+    /// may open one ([`Plan::forks`]): with none open it goes on to
+    /// `count_b`, the plain count. In an epoch an object born in it is
+    /// counted in place, with an atomic change (its mutators share it); the
+    /// runtime logs the change to any other (plan step 8, #2927).
+    fn emit_rc_epoch(&mut self, s: cranelift_codegen::ir::Value, o: cranelift_codegen::ir::Value, dec: bool, count_b: Block, join: Block) {
         let t = MemFlagsData::trusted();
-        // A word of an object type may still name none (a function value's
-        // code offset, a static's): only one in the heap's span is counted.
-        let (lock_b, join) = self.maybe_object(s);
-        let (count_b, change, logged) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        self.b.switch_to_block(lock_b);
-        let o = self.b.ins().band_imm_u(s, !1i64);
+        let logged = self.b.create_block();
         let heap = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HEAP);
         let lock = self.b.ins().load(types::I64, t, heap, machine::HEAP_ALLOC_LOCK_OFFSET);
         self.b.ins().brif(lock, logged, &[], count_b, &[]);
-        // In a steal epoch an object born in it is counted in place, with
-        // an atomic change (its mutators share it); the runtime logs the
-        // change to any other (plan step 8, #2927).
         let (born, runtime, shared) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(logged);
         self.b.switch_to_block(logged);
@@ -8799,6 +8819,22 @@ impl<'a> Lower<'a> {
         let flag = self.b.ins().iconst(types::I64, i64::from(dec));
         self.b.ins().call(self.rc, &[self.ctx, s, flag]);
         self.b.ins().jump(join, &[]);
+    }
+
+    fn emit_rc(&mut self, s: cranelift_codegen::ir::Value, dec: bool) {
+        let t = MemFlagsData::trusted();
+        // A word of an object type may still name none (a function value's
+        // code offset, a static's): only one in the heap's span is counted.
+        let (lock_b, join) = self.maybe_object(s);
+        let (count_b, change) = (self.b.create_block(), self.b.create_block());
+        self.b.switch_to_block(lock_b);
+        let o = self.b.ins().band_imm_u(s, !1i64);
+        if self.plan.forks {
+            self.emit_rc_epoch(s, o, dec, count_b, join);
+        } else {
+            // No steal epoch ever opens on this program's heap.
+            self.b.ins().jump(count_b, &[]);
+        }
         self.b.switch_to_block(count_b);
         let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
         let immortal = self.b.ins().icmp_imm_s(IntCC::Equal, c, i64::from(machine::COUNT_IMMORTAL));
