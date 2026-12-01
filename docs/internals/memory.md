@@ -125,6 +125,11 @@ counts: the spawner's frame keeps them alive until the join. Objects born in the
 normally, and their net count changes are applied at the end of the epoch (an object born there
 whose count ends at zero is freed). Values sent to another thread are copies, as before.
 
+Only `thread_spawn_shared` opens an epoch. Native code of a program that never calls it (no
+auto-par fork in any body, `Plan::forks` in `coil-native`) leaves the epoch test out of every
+inline count op and allocation: a count op is the plain header update, with no load of the
+heap's epoch lock.
+
 ## Cycles
 
 A write to a shared value copies it, so only an identity object can close a cycle: a `shared` or
