@@ -1005,6 +1005,66 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Objects cross to the host as handles, strings come back as C
+    /// strings, an `extern fn` takes more than a callback's 5 parameters,
+    /// and the host finds one by name (docs/internals/embedding.md, phase 2).
+    #[test]
+    fn extern_fns_pass_objects_as_handles_and_return_strings() {
+        let dir = temp_dir("embed_handles");
+        let lib = dir.join("libgame.a");
+        let src = "use io::sync::println;\nuse string::format;\n\
+                   class Player {\n    pub name: string,\n    pub hp: int,\n}\n\
+                   impl Player {\n    fn drop() {\n        let _ = println(format(\"drop %s\", self.name));\n    }\n}\n\
+                   extern fn spawn(string name, int hp) -> Player {\n    return new Player(name, hp);\n}\n\
+                   extern fn hit(Player p, int dmg) -> int {\n    p.hp = p.hp - dmg;\n    return p.hp;\n}\n\
+                   extern fn describe(Player p) -> string {\n    return format(\"%s has %i hp\", p.name, p.hp);\n}\n\
+                   extern fn mix(int a, float b, int c, float d, int e, float f, int g, float h, int i, bool j) -> float {\n\
+                       let n = a + c + e + g + i;\n    if j {\n        n = n + 1;\n    }\n    return (n as float) + b + d + f + h;\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
+        for decl in [
+            "typedef uint64_t coil_handle;",
+            "coil_handle spawn(const char *, int64_t);",
+            "int64_t hit(coil_handle, int64_t);",
+            "const char * describe(coil_handle);",
+            "double mix(int64_t, double, int64_t, double, int64_t, double, int64_t, double, int64_t, bool);",
+        ] {
+            assert!(header.contains(decl), "{decl} not in:\n{header}");
+        }
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include \"game.h\"\n\
+             typedef int64_t (*hit_fn)(coil_handle, int64_t);\n\
+             int main(void) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n    coil_runtime *rt = coil_runtime_new();\n\
+                 coil_handle p = spawn(\"ana\", 10);\n    printf(\"hp %lld\\n\", (long long)hit(p, 3));\n\
+                 printf(\"%s\\n\", describe(p));\n\
+                 printf(\"mix %.1f\\n\", mix(1, 0.5, 2, 0.5, 3, 0.5, 4, 0.5, 5, true));\n\
+                 hit_fn f = (hit_fn)coil_export_lookup(\"hit\");\n\
+                 printf(\"lookup %lld %d\\n\", (long long)f(p, 2), coil_export_lookup(\"nope\") == NULL);\n\
+                 int r = coil_handle_release(p);\n    printf(\"released %d\\n\", r);\n\
+                 long long stale = hit(p, 1);\n    printf(\"stale %lld %d %d\\n\", stale, coil_last_error() != NULL, coil_handle_release(p));\n\
+                 coil_handle q = spawn(\"bo\", 5);\n    printf(\"q %d\\n\", q != 0 && q != p);\n\
+                 coil_runtime_free(rt);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-I").arg(&dir).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, 60);
+        assert_eq!(
+            c_stdout(&run),
+            "hp 7\nana has 7 hp\nmix 18.0\nlookup 5 1\ndrop ana\nreleased 1\nstale 0 1 0\nq 1\ndrop bo\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(run.status.code(), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Host code that Coil calls may call an `extern fn` back: it runs on
     /// the call Coil is in, as a C callback does.
     #[test]

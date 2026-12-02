@@ -1015,6 +1015,11 @@ impl<'a> Driver<'a> {
                 d.panicked |= a != 0;
                 u64::from(panicked)
             }
+            crate::native::CB_EXPORT => {
+                // SAFETY: the thunk passes its `n` argument words.
+                let words = unsafe { std::slice::from_raw_parts(words, n) };
+                d.rooted(ctx, |d| d.export_call(a as u32, b, words))
+            }
             _ => {
                 // SAFETY: the thunk passes its `n` argument words.
                 let words = unsafe { std::slice::from_raw_parts(words, n) };
@@ -1071,6 +1076,98 @@ impl<'a> Driver<'a> {
             tag::BOOL => u64::from(lo != 0),
             _ => lo,
         }
+    }
+
+    /// An `extern fn`'s call (docs/internals/embedding.md): the body at
+    /// `offset` of signature `sig` (a [`common::ExportSig`] word) on C's
+    /// argument `words`, and its result as C's word. A string argument is a
+    /// new string, dropped after the call; a handle argument is the object
+    /// the handle holds; a string result is a C string the thread keeps
+    /// until the next; an object result is a new handle. `0` after a panic,
+    /// or for a bad handle, which `coil_last_error` names.
+    pub(crate) fn export_call(&mut self, offset: u32, sig: u64, words: &[u64]) -> u64 {
+        use common::ExportType as E;
+        if self.panicked {
+            return 0;
+        }
+        let Some(sig) = common::ExportSig::decode(sig) else {
+            return 0;
+        };
+        self.release_handles();
+        let mut args = Vec::with_capacity(sig.params.len().max(1));
+        let mut fresh = Vec::new();
+        for (&t, &w) in sig.params.iter().zip(words) {
+            args.push(match t {
+                E::String => {
+                    let s = if w == 0 {
+                        std::borrow::Cow::Borrowed("")
+                    } else {
+                        // SAFETY: C passes a NUL-terminated string for this parameter.
+                        unsafe { std::ffi::CStr::from_ptr(w as *const std::ffi::c_char) }.to_string_lossy()
+                    };
+                    let (obj, _) = self.rt.heap.get_mut().alloc(crate::memory::ObjString::from(s.as_ref()), crate::memory::Object::String);
+                    // An allocation has no owner yet: the call's is this one.
+                    let v = Value::from(obj.addr());
+                    self.rt.heap.rc_retain(v);
+                    fresh.push(v);
+                    v
+                }
+                E::Handle => match crate::embed::handle_value(w) {
+                    Some(v) => v,
+                    None => {
+                        crate::embed::set_last_error(&format!("coil_handle {w} is not a live handle"));
+                        for v in fresh {
+                            self.rt.heap.rc_drop(v);
+                        }
+                        return 0;
+                    }
+                },
+                E::Bool => Value::from(i64::from(w & 0xFF != 0)),
+                _ => Value::from(w as i64),
+            });
+        }
+        if args.is_empty() {
+            // `fn() -> T` takes the unit word.
+            args.push(Value::default());
+        }
+        let n = self.rt.ffi_arg_roots.len();
+        self.rt.ffi_arg_roots.extend_from_slice(&fresh);
+        let out = self.call(offset as usize, &args);
+        self.rt.ffi_arg_roots.truncate(n);
+        for v in fresh {
+            self.rt.heap.rc_drop(v);
+        }
+        let Some((lo, _)) = out else {
+            return 0;
+        };
+        match sig.ret {
+            E::Void => 0,
+            E::Bool => u64::from(lo != 0),
+            E::String => {
+                let text = match self.rt.heap.find_object_by_addr(lo) {
+                    Some(crate::memory::Object::String(s)) => s.as_ref().data.as_str().to_string(),
+                    _ => String::new(),
+                };
+                self.rt.heap.rc_drop(Value::from(lo));
+                crate::embed::result_string(&text) as u64
+            }
+            // The call's owner of the object moves to the handle.
+            E::Handle => crate::embed::new_handle(Value::from(lo)),
+            _ => lo,
+        }
+    }
+
+    /// Drop the objects of the handles the host released while Coil could
+    /// not run their drops.
+    pub(crate) fn release_handles(&mut self) {
+        let released = crate::embed::take_released();
+        if released.is_empty() {
+            return;
+        }
+        for v in released {
+            self.rt.heap.rc_drop(v);
+        }
+        self.run_due_drops();
     }
 
     unsafe fn host_invoke(raw: *mut c_void, ctx: *mut NativeCtx, id: u64, layout: u64, args: &[Value]) -> Option<Invoked> {

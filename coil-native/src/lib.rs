@@ -350,24 +350,61 @@ fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_i
         module.define_function(main, &mut ctx).map_err(|e| format!("cranelift main: {e:?}"))?;
         module.clear_context(&mut ctx);
     }
-    if entry.exports.is_empty() {
-        return Ok(());
+    let mut defined = Vec::new();
+    if !entry.exports.is_empty() {
+        define_exports(module, entry, body_ids, &mut defined)?;
     }
+    export_name_table(module, &defined)
+}
+
+/// `coil_aot_exports`, which `coil_export_lookup` reads: the count, then
+/// each export's NUL-terminated name and C entry, a pair of addresses.
+fn export_name_table<M: Module>(module: &mut M, defined: &[(String, cranelift_module::FuncId)]) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut table = cranelift_module::DataDescription::new();
+    let mut bytes = vec![0u8; 8 + 16 * defined.len()];
+    bytes[..8].copy_from_slice(&(defined.len() as u64).to_le_bytes());
+    table.define(bytes.into_boxed_slice());
+    table.set_align(8);
+    for (i, (name, f)) in defined.iter().enumerate() {
+        let mut d = cranelift_module::DataDescription::new();
+        let mut z = name.clone().into_bytes();
+        z.push(0);
+        d.define(z.into_boxed_slice());
+        let nid = module.declare_data(&format!("coil_aot_export_name_{i}"), Linkage::Local, false, false).map_err(e)?;
+        module.define_data(nid, &d).map_err(e)?;
+        let gv = module.declare_data_in_data(nid, &mut table);
+        table.write_data_addr((8 + 16 * i) as u32, gv, 0);
+        let fr = module.declare_func_in_data(*f, &mut table);
+        table.write_function_addr((16 + 16 * i) as u32, fr);
+    }
+    let id = module.declare_data("coil_aot_exports", Linkage::Export, false, false).map_err(e)?;
+    module.define_data(id, &table).map_err(e)
+}
+
+/// Define each of `entry`'s exports, adding its name and id to `defined`.
+fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &HashMap<String, u32>, defined: &mut Vec<(String, cranelift_module::FuncId)>) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
     let mut words = module.make_signature();
     words.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
     words.returns.push(AbiParam::new(types::I64));
     let export_call = module.declare_function("coil_native_export", Linkage::Import, &words).map_err(e)?;
     for x in &entry.exports {
         let pc = *body_ids.get(&x.function).ok_or_else(|| format!("`extern fn {}` has no body", x.symbol))?;
-        let sig = callback_signature(module, x.sig).ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
+        let word = x.sig.encode().ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
+        let sig = export_signature(module, &x.sig);
         let id = module.declare_function(&x.symbol, Linkage::Export, &sig).map_err(e)?;
         ctx.func.signature = sig;
         let callee = module.declare_func_in_func(export_call, &mut ctx.func);
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-        thunk_body(&mut b, callee, pc, x.sig);
+        thunk_body(&mut b, callee, pc, word);
         b.finalize(fcfg);
         module.define_function(id, &mut ctx).map_err(|err| format!("cranelift export `{}`: {err:?}", x.symbol))?;
         module.clear_context(&mut ctx);
+        defined.push((x.symbol.clone(), id));
     }
     Ok(())
 }
@@ -2775,11 +2812,28 @@ fn callback_signature(module: &impl Module, aux: u32) -> Option<Signature> {
     Some(sig)
 }
 
-/// A C-convention entry's body for the body at `pc` of callback signature
-/// `aux` (the function's own signature): its arguments stored as words,
-/// `callee(pc, aux, words, n)` (`coil_native_callback` or
-/// `coil_native_export`), and the result word returned as C's type.
-fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u32) {
+/// An `extern fn`'s C signature.
+fn export_signature(module: &impl Module, sig: &common::ExportSig) -> Signature {
+    use common::ExportType as E;
+    let ty = |t: E| match t {
+        E::Float => types::F64,
+        E::Bool => types::I8,
+        _ => types::I64,
+    };
+    let mut s = Signature::new(module.isa().default_call_conv());
+    s.params.extend(sig.params.iter().map(|&t| AbiParam::new(ty(t))));
+    if sig.ret != E::Void {
+        s.returns.push(AbiParam::new(ty(sig.ret)));
+    }
+    s
+}
+
+/// A C-convention entry's body for the body at `pc` (the function's own
+/// signature): its arguments stored as words, `callee(pc, aux, words, n)`
+/// (`coil_native_callback` with the callback signature, or
+/// `coil_native_export` with the [`common::ExportSig`] word), and the
+/// result word returned as C's type.
+fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64) {
     let ret = b.func.signature.returns.first().map(|p| p.value_type);
     let blk = b.create_block();
     b.append_block_params_for_function_params(blk);
@@ -2800,7 +2854,7 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u32) {
     }
     let at = b.ins().stack_addr(types::I64, slot, 0);
     let pc = b.ins().iconst(types::I64, i64::from(pc));
-    let aux = b.ins().iconst(types::I64, i64::from(aux));
+    let aux = b.ins().iconst(types::I64, aux as i64);
     let n = b.ins().iconst(types::I64, n as i64);
     let call = b.ins().call(callee, &[pc, aux, at, n]);
     let w = b.inst_results(call)[0];
@@ -2979,7 +3033,7 @@ fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds, mut recorder: Option<
         ctx.func.signature = sig;
         let callback = module.declare_func_in_func(cb.callback, &mut ctx.func);
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-        thunk_body(&mut b, callback, pc, aux);
+        thunk_body(&mut b, callback, pc, u64::from(aux));
         b.finalize(fcfg);
         finish(module, id, &mut ctx)?;
     }
