@@ -70,6 +70,19 @@ pub struct Summary {
     /// field, an element, a `Vec`), itself or through a callee. A
     /// `readonly` argument there is E0107.
     pub mutates: u64,
+    /// The bits of `mutates` set only by writes through a bound
+    /// ([`Self::bound_writes`]): a call site whose impls write none of
+    /// them clears them ([`resolve_bound_writes`]).
+    pub bound_only: u64,
+    /// The parameter writes that go through a trait method called on a
+    /// value of a type parameter's type, itself or through a callee
+    /// (`Blend::blend(self.values[0], ..)` in `impl Track<T: Blend>`), as
+    /// an interned set of `(parameter, method, argument)` ([`BoundWrites`]):
+    /// the body passes what its parameter reaches as that argument of
+    /// `method`, which the bound's trait leaves writable. Whether the call
+    /// writes it is up to the impl of `method` the call site's type
+    /// arguments pick (#2921).
+    pub bound_writes: BoundWrites,
     /// Reads or writes a mutable `static`, itself or through a callee: what
     /// compile-time code may never do, even with IO granted.
     pub statics: bool,
@@ -211,6 +224,79 @@ impl Dispatch {
     }
 }
 
+/// An interned set of `(parameter, method, argument)` writes through a
+/// bound ([`Summary::bound_writes`]), as [`Dispatch`] is: the body passes
+/// what `parameter` reaches as `argument` of trait method `method`, called
+/// on a value of a type parameter's type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoundWrites(u32);
+
+/// One write through a bound ([`BoundWrites`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BoundWrite {
+    pub param: u32,
+    pub method: String,
+    pub arg: u32,
+}
+
+/// The sets [`BoundWrites`] ids name, the empty one first.
+struct BoundWriteSets {
+    sets: Vec<std::sync::Arc<[BoundWrite]>>,
+    ids: HashMap<std::sync::Arc<[BoundWrite]>, u32>,
+}
+
+static BOUND_WRITE_SETS: std::sync::LazyLock<std::sync::Mutex<BoundWriteSets>> = std::sync::LazyLock::new(|| {
+    let empty: std::sync::Arc<[BoundWrite]> = std::sync::Arc::from(Vec::new());
+    std::sync::Mutex::new(BoundWriteSets {
+        sets: vec![empty.clone()],
+        ids: HashMap::from([(empty, 0)]),
+    })
+});
+
+impl BoundWrites {
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The writes, sorted.
+    pub fn writes(self) -> std::sync::Arc<[BoundWrite]> {
+        let sets = BOUND_WRITE_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        sets.sets[self.0 as usize].clone()
+    }
+
+    fn intern(mut writes: Vec<BoundWrite>) -> Self {
+        writes.sort_unstable();
+        writes.dedup();
+        let writes: std::sync::Arc<[BoundWrite]> = writes.into();
+        let mut sets = BOUND_WRITE_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = sets.ids.get(&writes) {
+            return Self(id);
+        }
+        let id = u32::try_from(sets.sets.len()).expect("bound write sets fit in u32");
+        sets.sets.push(writes.clone());
+        sets.ids.insert(writes, id);
+        Self(id)
+    }
+
+    fn union(self, other: Self) -> Self {
+        if other.is_empty() || self == other {
+            return self;
+        }
+        if self.is_empty() {
+            return other;
+        }
+        Self::intern(self.writes().iter().chain(other.writes().iter()).cloned().collect())
+    }
+
+    fn with(self, write: BoundWrite) -> Self {
+        let writes = self.writes();
+        if writes.contains(&write) {
+            return self;
+        }
+        Self::intern(writes.iter().cloned().chain([write]).collect())
+    }
+}
+
 impl Summary {
     /// Pure whatever it is passed.
     pub fn is_pure(self) -> bool {
@@ -238,6 +324,10 @@ impl Summary {
             latent: self.latent | other.latent,
             dispatch: self.dispatch.union(other.dispatch),
             mutates: self.mutates | other.mutates,
+            // A bit either body writes otherwise is written otherwise.
+            bound_only: (self.mutates | other.mutates)
+                & !((self.mutates & !self.bound_only) | (other.mutates & !other.bound_only)),
+            bound_writes: self.bound_writes.union(other.bound_writes),
             statics: self.statics || other.statics,
             // Discharged only where both bodies' bits are.
             param_only: self.param_only & other.param_only,
@@ -261,6 +351,8 @@ impl Summary {
             latent: 0,
             dispatch: Dispatch::default(),
             mutates: 0,
+            bound_only: 0,
+            bound_writes: BoundWrites::default(),
             statics: false,
             param_only: 0,
             escapes: u64::MAX,
@@ -472,6 +564,29 @@ impl ProgramEffects {
     /// the solver's view of a call ([`Cx::named`], [`Cx::method`]) without
     /// its fixed point. `None` (unknown) where that view needs more.
     fn call_summary(&self, checker: &Checker, module_path: &str, body: &HirBody, callee: &Callee, args: &[HirId]) -> Option<Summary> {
+        let s = self.callee_summary(checker, module_path, body, callee, args)?;
+        if s.bound_writes.is_empty() {
+            return Some(s);
+        }
+        // The callee's writes through its bounds, as this call's impls
+        // decide them (#2921); one passed on to the calling body's bounds
+        // stays a write here.
+        let Some(at) = call_at(body, args) else { return Some(s) };
+        let e = body.expr(at);
+        let dicts = e.node.and_then(|n| checker.call_dicts_at(n)).or_else(|| checker.call_dicts_for_span(e.span.0, e.span.1));
+        let forwards = call_forwards(checker, body, at);
+        let impl_mutates = |inst: &crate::typechecking::generics::InstanceDef, fqn: &str| {
+            if fqn.contains("__default__") {
+                return self.default_body(fqn).map(|(_, s)| s.mutates);
+            }
+            self.instance_body(&inst.defined_module, fqn).map(|(_, s)| s.mutates)
+        };
+        Some(resolve_bound_writes(s, &|write| bound_write_at(checker, dicts, forwards, write, &impl_mutates)).0)
+    }
+
+    /// What a call of `callee` may do, before the call's impls decide the
+    /// callee's writes through its bounds.
+    fn callee_summary(&self, checker: &Checker, module_path: &str, body: &HirBody, callee: &Callee, args: &[HirId]) -> Option<Summary> {
         match callee {
             Callee::Named { name, def, .. } => self.named_summary(checker, module_path, name, *def).or_else(|| {
                 // `Trait::m(p)` on a value of a type parameter's type.
@@ -1857,6 +1972,118 @@ fn trait_method_mutates(checker: &Checker, trait_name: &str, method: &str) -> u6
     all & !checker.trait_readonly_params(trait_name, method)
 }
 
+/// How the impls the checker picked for a call decide one of the callee's
+/// writes through a bound ([`Summary::bound_writes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundWriteAt {
+    /// An impl may write the argument, or the impls are not all known.
+    Kept,
+    /// No impl the call can run writes it.
+    Dropped,
+    /// The call passes on a bound of the calling body: its own caller's
+    /// impls decide.
+    Through,
+}
+
+/// How the call with instances `dicts` (and dictionaries it passes on
+/// from the calling body's bounds, `forwards`) decides `write`: the impls
+/// of its method among `dicts`, each by what its body writes
+/// (`impl_mutates`, by the instance and the method's key). Every trait
+/// among the instances and their superclasses that has the method must
+/// have its instance there, so that the callee's call may be none other.
+fn bound_write_at(
+    checker: &Checker,
+    dicts: Option<&[crate::typechecking::generics::InstanceDef]>,
+    forwards: bool,
+    write: &BoundWrite,
+    impl_mutates: &dyn Fn(&crate::typechecking::generics::InstanceDef, &str) -> Option<u64>,
+) -> BoundWriteAt {
+    let m = write.method.as_str();
+    let dicts = dicts.unwrap_or(&[]);
+    let with_m: Vec<&crate::typechecking::generics::InstanceDef> = dicts.iter().filter(|inst| inst.method_fqns.contains_key(m)).collect();
+    match (with_m.is_empty(), forwards) {
+        (true, true) => return BoundWriteAt::Through,
+        (true, false) | (false, true) => return BoundWriteAt::Kept,
+        (false, false) => {}
+    }
+    let traits = &checker.generics().typeclasses;
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = dicts.iter().map(|inst| inst.class.as_str()).collect();
+    while let Some(t) = stack.pop() {
+        if !seen.insert(short_name(t)) {
+            continue;
+        }
+        let Some(def) = traits.get(t).or_else(|| traits.iter().find(|(n, _)| short_name(n) == short_name(t)).map(|(_, d)| d)) else {
+            return BoundWriteAt::Kept;
+        };
+        if def.methods.iter().any(|d| d.name == m) && !with_m.iter().any(|inst| short_name(&inst.class) == short_name(t)) {
+            return BoundWriteAt::Kept;
+        }
+        stack.extend(def.superclasses.iter().map(String::as_str));
+    }
+    for inst in with_m {
+        match impl_mutates(inst, &inst.method_fqns[m]) {
+            Some(bits) if write.arg < 64 && bits & (1u64 << write.arg) == 0 => {}
+            _ => return BoundWriteAt::Kept,
+        }
+    }
+    BoundWriteAt::Dropped
+}
+
+/// `s` for a call that `decide`s each of its writes through a bound
+/// ([`bound_write_at`]): its `mutates` without the parameters that only
+/// such writes reach, none of them kept. The writes the call passes on to
+/// the calling body's own bounds come back apart, for its caller to
+/// decide; their parameters stay in `mutates`.
+fn resolve_bound_writes(s: Summary, decide: &dyn Fn(&BoundWrite) -> BoundWriteAt) -> (Summary, Vec<BoundWrite>) {
+    if s.bound_writes.is_empty() || s.bound_only == 0 {
+        return (s, Vec::new());
+    }
+    let mut kept = 0u64;
+    let mut decided = 0u64;
+    let mut through = Vec::new();
+    for write in s.bound_writes.writes().iter() {
+        if write.param >= 64 || s.bound_only & (1 << write.param) == 0 {
+            continue;
+        }
+        decided |= 1 << write.param;
+        match decide(write) {
+            BoundWriteAt::Dropped => {}
+            BoundWriteAt::Kept => kept |= 1 << write.param,
+            BoundWriteAt::Through => through.push(write.clone()),
+        }
+    }
+    // A bit with no write recorded for it stays.
+    kept |= s.bound_only & !decided;
+    through.retain(|w| kept & (1 << w.param) == 0);
+    let through_bits = through.iter().fold(0u64, |b, w| b | (1 << w.param));
+    let mutates = (s.mutates & !s.bound_only) | kept | through_bits;
+    (Summary { mutates, ..s }, through)
+}
+
+/// The parameters `writes` stand for.
+fn bound_bits(writes: &[BoundWrite]) -> u64 {
+    writes.iter().filter(|w| w.param < 64).fold(0, |b, w| b | (1 << w.param))
+}
+
+/// Whether the call `at` passes on a dictionary of the calling body's own
+/// bounds.
+fn call_forwards(checker: &Checker, body: &HirBody, at: HirId) -> bool {
+    let e = body.expr(at);
+    e.node
+        .and_then(|n| checker.forwarded_dicts_at(n))
+        .or_else(|| checker.forwarded_dicts_for_span(e.span.0, e.span.1))
+        .is_some_and(|f| !f.is_empty())
+}
+
+/// The call in `body` that passes `args`.
+fn call_at(body: &HirBody, args: &[HirId]) -> Option<HirId> {
+    let first = *args.first()?;
+    (0..body.exprs.len()).map(|i| HirId(i as u32)).find(|&id| {
+        matches!(&body.expr(id).kind, HirKind::Call { args: a, .. } if a.first() == Some(&first) && a.as_slice() == args)
+    })
+}
+
 /// What a call of trait method `method` of `trait_name` (of every trait
 /// with that method, when not given) mutates, whether or not the trait
 /// declares its effects. `None` when no such trait has it.
@@ -1880,6 +2107,8 @@ fn trait_call_summary(mutates: u64) -> Summary {
         latent: 0,
         dispatch: Dispatch::default(),
         mutates,
+        bound_only: 0,
+        bound_writes: BoundWrites::default(),
         statics: true,
         param_only: 0,
         escapes: u64::MAX,
@@ -1986,6 +2215,13 @@ struct Walk<'s> {
     /// seen from anything else ([`Summary::param_only`]).
     through_params: u16,
     elsewhere: u16,
+    /// While folding in a call's parameter writes that go through a bound
+    /// ([`Summary::bound_writes`]): the trait method, and the argument of
+    /// it the writes stand for when that is not the call's own parameter
+    /// (a callee's write through a bound, passed on).
+    bound: Option<(String, Option<u32>)>,
+    /// The parameters the body writes other than through a bound.
+    unbound: u64,
 }
 
 /// One place a body mutates what its parameters reach.
@@ -2128,11 +2364,14 @@ impl Cx<'_> {
             ro_hits: None,
             through_params: 0,
             elsewhere: 0,
+            bound: None,
+            unbound: 0,
         };
         if let Some(root) = body.root {
             self.expr(&mut w, root);
         }
         w.out.param_only = w.through_params & !w.elsewhere;
+        w.out.bound_only = w.out.mutates & !w.unbound;
         w
     }
 
@@ -2149,11 +2388,14 @@ impl Cx<'_> {
             ro_hits: Some(Vec::new()),
             through_params: 0,
             elsewhere: 0,
+            bound: None,
+            unbound: 0,
         };
         if let Some(root) = body.root {
             self.expr(&mut w, root);
         }
         w.out.param_only = w.through_params & !w.elsewhere;
+        w.out.bound_only = w.out.mutates & !w.unbound;
         w
     }
 
@@ -2168,6 +2410,9 @@ impl Cx<'_> {
             return;
         }
         w.out.mutates |= bits;
+        if w.bound.is_none() {
+            w.unbound |= bits;
+        }
         if let Some(causes) = w.mut_causes.as_mut() {
             causes.push(MutCause { bits, what: what(), callee });
         }
@@ -2196,6 +2441,8 @@ impl Cx<'_> {
         let Some(passed) = self.passed_args(body, at, args, rest) else {
             let all = args.iter().fold(0, |m, a| m | self.roots(w, *a));
             self.mutate(w, all, None, || format!("passes it to `{shown}`"));
+            // Not one write the call site can rule out.
+            w.unbound |= all;
             return;
         };
         for Passed { params, arg, ty, name } in passed {
@@ -2205,6 +2452,13 @@ impl Cx<'_> {
             }
             let bits = self.roots(w, arg);
             for j in (0..64u32).filter(|j| hit & (1 << j) != 0) {
+                if let Some((method, through)) = &w.bound {
+                    let arg = through.unwrap_or(j);
+                    for i in (0..64u32).filter(|i| bits & (1 << i) != 0) {
+                        let write = BoundWrite { param: i, method: method.clone(), arg };
+                        w.out.bound_writes = w.out.bound_writes.with(write);
+                    }
+                }
                 self.mutate(w, bits, callee_body.map(|b| (b, j)), || {
                     if trait_decl && callee_body.is_none() && shown.starts_with('.') && j == 0 {
                         format!("calls `{shown}`, whose trait does not declare `self` `readonly`")
@@ -2782,6 +3036,12 @@ impl Cx<'_> {
                         None => s.mutates = self.trait_mutates(Some(class), method).unwrap_or(s.mutates),
                     }
                 }
+                // A callee's writes through its bounds, as this call's impls
+                // decide them (#2921).
+                let mut through = Vec::new();
+                if bound.is_none() {
+                    (s, through) = self.bound_resolved(w, at, s);
+                }
                 // `Trait::m(p)` with an undeclared `m`, on a parameter of a
                 // type parameter's type: as `p.m()`, the call site's impl.
                 let dispatch = args
@@ -2798,7 +3058,11 @@ impl Cx<'_> {
                     self.call_mutates(w, at, name, mutates, impl_body, Some(name), args, false);
                     return;
                 }
-                self.call_mutates(w, at, name, s.mutates, callee, Some(name), args, trait_decl);
+                // Through a bound: the impl the caller's type picks decides.
+                w.bound = bound.map(|_| (method.to_string(), None));
+                self.call_mutates(w, at, name, s.mutates & !bound_bits(&through), callee, Some(name), args, trait_decl);
+                w.bound = None;
+                self.call_bound_through(w, at, name, &through, callee, Some(name), args);
             }
             Callee::Method { name } => {
                 let Some(&recv) = args.first() else { return };
@@ -2826,11 +3090,18 @@ impl Cx<'_> {
                     }
                 }
                 let shown = format!(".{name}()");
+                // On a value of a type parameter's type, the impl the
+                // caller's type picks decides what the call writes (#2921).
+                let bound = self.bound_trait(w, at, recv).is_some();
                 match self.method(w, Some(at), recv, name) {
                     Some((s, callee)) => {
+                        let (s, through) = if bound { (s, Vec::new()) } else { self.bound_resolved(w, at, s) };
                         self.apply(w, at, &shown, s, callee, args);
                         let trait_decl = callee.is_none() && self.method_is_trait_dispatch(w, recv, name);
-                        self.call_mutates(w, at, &shown, s.mutates, callee, Some(&shown), args, trait_decl);
+                        w.bound = bound.then(|| (name.clone(), None));
+                        self.call_mutates(w, at, &shown, s.mutates & !bound_bits(&through), callee, Some(&shown), args, trait_decl);
+                        w.bound = None;
+                        self.call_bound_through(w, at, &shown, &through, callee, Some(&shown), args);
                     }
                     None => {
                         match self.dispatch_param(w, recv) {
@@ -2854,7 +3125,9 @@ impl Cx<'_> {
                         // `readonly`.
                         if let Some((mutates, callee)) = self.trait_call_mutates(w, at, recv, name) {
                             let trait_decl = callee.is_none();
+                            w.bound = bound.then(|| (name.clone(), None));
                             self.call_mutates(w, at, &shown, mutates, callee, Some(&shown), args, trait_decl);
+                            w.bound = None;
                         }
                     }
                 }
@@ -2885,6 +3158,53 @@ impl Cx<'_> {
                 self.note(w, at, UNKNOWN.bits(), || format!("calls `{}`, planned in another module", r.key));
                 self.call_mutates(w, at, &r.key, u64::MAX, None, None, args, false);
             }
+        }
+    }
+
+    /// `s` for the call `at`, its writes through a bound
+    /// ([`Summary::bound_writes`]) decided by the impls the checker picked
+    /// for the call ([`resolve_bound_writes`]), and the ones it passes on
+    /// to this body's own bounds.
+    fn bound_resolved(&self, w: &Walk<'_>, at: HirId, s: Summary) -> (Summary, Vec<BoundWrite>) {
+        if s.bound_writes.is_empty() {
+            return (s, Vec::new());
+        }
+        let body = &self.module.bodies[w.index];
+        let dicts = self.call_dicts(body, at);
+        let forwards = call_forwards(self.checker, body, at);
+        let impl_mutates = |inst: &crate::typechecking::generics::InstanceDef, fqn: &str| {
+            if fqn.contains("__default__") {
+                return match self.module.default_fns.get(fqn) {
+                    Some(&i) => Some(w.summaries[i].mutates),
+                    None => self.program.default_body(fqn).map(|(_, s)| s.mutates),
+                };
+            }
+            if inst.defined_module == self.module_path {
+                return self.module.instance_fns.get(fqn).map(|&i| w.summaries[i].mutates);
+            }
+            self.program.instance_body(&inst.defined_module, fqn).map(|(_, s)| s.mutates)
+        };
+        resolve_bound_writes(s, &|write| bound_write_at(self.checker, dicts, forwards, write, &impl_mutates))
+    }
+
+    /// Fold into `w` the writes through a bound that the call `at` passes
+    /// on to this body's own bounds (`through`): writes through a bound
+    /// here too, for this body's caller to decide.
+    #[allow(clippy::too_many_arguments)]
+    fn call_bound_through(
+        &self,
+        w: &mut Walk<'_>,
+        at: HirId,
+        shown: &str,
+        through: &[BoundWrite],
+        callee_body: Option<usize>,
+        key: Option<&str>,
+        args: &[HirId],
+    ) {
+        for write in through {
+            w.bound = Some((write.method.clone(), Some(write.arg)));
+            self.call_mutates(w, at, shown, 1 << write.param, callee_body, key, args, false);
+            w.bound = None;
         }
     }
 
@@ -3207,6 +3527,8 @@ impl Cx<'_> {
             latent: 0,
             dispatch: Dispatch::default(),
             mutates,
+            bound_only: 0,
+            bound_writes: BoundWrites::default(),
             // An impl may reach a static wherever its declaration allows
             // reads or writes.
             statics: visible.contains(EffectFlags::HOST) || visible.contains(EffectFlags::HEAP_MUT),
