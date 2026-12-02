@@ -118,7 +118,7 @@ impl std::fmt::Display for SignTest {
     }
 }
 
-/// Upper bound on chunks for one counted loop. The joiner runs the last.
+/// Upper bound on chunks for one counted loop. The joiner runs the first.
 pub const LOOP_PAR_MAX_CHUNKS: i64 = 4;
 
 /// The grain of a loop whose body loops or recurses (a nested loop, or a

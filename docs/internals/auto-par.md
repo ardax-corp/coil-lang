@@ -368,9 +368,10 @@ Ranges are normalized half-open (`i <= K` and `..=` become `end = K + 1`), so a
 split is just a partition of `[begin, end)`. A dynamic int bound (`while i < n`,
 `for x in 0..n`) is the same partition with `lo` / `hi` loaded at runtime; the
 grain compare runs once. Const ranges with wide mode on split into up to four
-chunks (`trips / DEFAULT_LOOP_GRAIN`, clamped to 2..=4). Every chunk runs on
-a worker and starts from the operator identity; the joiner folds them onto
-`acc`.
+chunks (`trips / DEFAULT_LOOP_GRAIN`, clamped to 2..=4). The joiner runs the
+first chunk itself, from `acc`; every other chunk runs on a worker and starts
+from the operator identity, and the joiner folds them onto the first one's
+result.
 
 Codegen emits one private **chunk worker** per site,
 `__coil_par_loop_{n}(lo, hi, acc)`, holding the original body over `[lo, hi)` and
@@ -397,22 +398,28 @@ listed site it cannot build runs sequentially and is a bug on one side:
 In the fork-join:
 
 1. `MakeFn` the worker, then `thread_spawn_shared(worker, lo, hi, identity)` for
-   each chunk (HostInvoke **137**; falls back to isolate `thread_spawn` when an arg
-   misses the C1 whitelist).
-   Each chunk starts from the operator's identity (`0` for `+`/`^`, `1` for `*`).
-2. `thread_join` every chunk (help-steals), then fold `acc` and the partials in
-   order with `ADD` / `MUL` / `XOR`.
-3. Store the fold into `acc` and set the IV to `end`, the value the sequential loop
+   each chunk but the first (HostInvoke **137**; falls back to isolate
+   `thread_spawn` when an arg misses the C1 whitelist).
+   Each of those starts from the operator's identity (`0` for `+`/`^`, `1` for `*`).
+2. Run the first chunk on this thread, folded from `acc`: the sequential
+   loop's first trips.
+3. `thread_join` every spawned chunk (help-steals), then fold the first
+   chunk's result and the partials in order with `ADD` / `MUL` / `XOR`.
+4. Store the fold into `acc` and set the IV to `end`, the value the sequential loop
    would have left behind.
 
 On a failed spawn or join, a single worker call covers `[begin, end)`.
 
 Int overflow traps ([Int overflow](int-overflow.md)), and that shapes the
-order. The joiner runs no chunk itself: a chunk that panics must not unwind
-the joiner while other chunks still use its heap. A chunk that overflows
-fails its join, so the loop reruns sequentially, which panics where the
-program does, or finishes when only that chunk's partial overflowed. The
-fold waits for the last join, and folding in order makes each step a prefix
+order. The chunk the joiner runs is the first, from `acc` itself, so it
+computes exactly the sequential loop's first trips and a panic in it is the
+program's: it is reported as is, and the chunks still out are cancelled and
+joined by that panic's settle (`Driver::settle_speculative`, below). A
+later chunk could not run there: it starts from the identity, and its
+panic may be one the sequential loop never reaches, or reaches after
+another (coil-lang#2987). A spawned chunk that overflows fails its join,
+so the loop reruns sequentially, which panics where the program does, or
+finishes when only that chunk's partial overflowed. The fold waits for the last join, and folding in order makes each step a prefix
 of the sequential reduction, so a fold that overflows is one the sequential
 loop performs too. The fork-join tests each `+` / `*` step before taking it
 (compares against `MAX - p` / `MIN - p`, or the quotients `MAX / p` and
