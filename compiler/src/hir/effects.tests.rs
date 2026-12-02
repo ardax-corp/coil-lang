@@ -1674,3 +1674,136 @@ fn main() {
         .collect();
     assert!(copies.is_empty(), "{copies:?}");
 }
+
+// #2921: a method of a generic class reads values of its type parameter
+// out of `self` and passes them to a trait method through the bound. The
+// impl the caller's type argument picks (a `readonly` class's, a
+// `float`'s) writes neither, so the caller does not copy the receiver.
+#[test]
+fn a_bound_call_on_values_read_from_self_does_not_copy_the_receiver() {
+    let src = "
+trait Blend<T> {
+    fn blend(T a, T b, float t) -> T;
+}
+readonly class P {
+    pub x: float,
+}
+impl Blend for P {
+    pub fn blend(P a, P b, float t) -> P {
+        return new P(a.x + (b.x - a.x) * t);
+    }
+}
+impl Blend for float {
+    pub fn blend(float a, float b, float t) -> float {
+        return a + (b - a) * t;
+    }
+}
+class Track<T> {
+    pub values: Vec<T>,
+}
+impl Track<T: Blend> {
+    pub fn sample(float t) -> T {
+        return Blend::blend(self.values[0], self.values[1], t);
+    }
+    pub fn sample_method(float t) -> T {
+        return self.values[0].blend(self.values[1], t);
+    }
+}
+class Holder {
+    pub track: Option<Track<P>>,
+    pub floats: Track<float>,
+}
+impl Holder {
+    pub fn get(float t) -> float {
+        let tr = self.floats;
+        return tr.sample(t) + tr.sample_method(t);
+    }
+}
+fn main() {
+    let tr: Track<P> = new Track([new P(0.0), new P(10.0)]);
+    let h = new Holder(Option::Some(tr), new Track([1.0, 3.0]));
+    let out = new P(0.0);
+    if let Option::Some(t) = h.track {
+        out = t.sample(0.5);
+        out = t.sample_method(0.5);
+    }
+    let _ = h.get(0.5);
+}
+";
+    assert_eq!(uniques_in(src, "main"), (0, vec![]));
+    assert_eq!(uniques_in(src, "Holder::get"), (0, vec![]));
+}
+
+// #2921: the same call through a bound whose impl writes what it is passed
+// still writes the receiver, so the caller still copies a shared one.
+#[test]
+fn a_bound_call_whose_impl_writes_its_argument_still_copies_the_receiver() {
+    let src = "
+trait Bump<T> {
+    fn bump(T a) -> int;
+}
+class C {
+    pub n: int,
+}
+impl Bump for C {
+    pub fn bump(C a) -> int {
+        a.n = a.n + 1;
+        return a.n;
+    }
+}
+class Track<T> {
+    pub values: Vec<T>,
+}
+impl Track<T: Bump> {
+    pub fn touch() -> int {
+        return Bump::bump(self.values[0]);
+    }
+}
+class Holder {
+    pub track: Track<C>,
+}
+fn main() {
+    let h = new Holder(new Track([new C(0)]));
+    let tr = h.track;
+    let _ = tr.touch();
+}
+";
+    let (n, notes) = uniques_in(src, "main");
+    assert!(n > 0, "{notes:?}");
+}
+
+// #2921: a generic function that passes its track on to the method keeps
+// the call open; its caller's type argument decides.
+#[test]
+fn a_bound_call_on_values_read_from_a_parameter_resolves_at_the_outer_call() {
+    let src = "
+trait Blend<T> {
+    fn blend(T a, T b, float t) -> T;
+}
+impl Blend for float {
+    pub fn blend(float a, float b, float t) -> float {
+        return a + (b - a) * t;
+    }
+}
+class Track<T> {
+    pub values: Vec<T>,
+}
+impl Track<T: Blend> {
+    pub fn sample(float t) -> T {
+        return Blend::blend(self.values[0], self.values[1], t);
+    }
+}
+fn mid<T: Blend>(Track<T> tr) -> T {
+    return tr.sample(0.5);
+}
+class Holder {
+    pub track: Track<float>,
+}
+fn main() {
+    let h = new Holder(new Track([1.0, 3.0]));
+    let tr = h.track;
+    let _ = mid(tr);
+}
+";
+    assert_eq!(uniques_in(src, "main"), (0, vec![]));
+}
