@@ -1,0 +1,31 @@
+// A generic method returning `readonly T` gives a `readonly int` at `int`:
+// it is an `int` operand of `==` and arithmetic.
+use tests::assert;
+
+readonly class Box1<T> {
+    value: T,
+}
+
+impl Box1<T> {
+    pub fn get() -> readonly T {
+        return self.value;
+    }
+    pub fn plain() -> T {
+        return self.value;
+    }
+}
+
+test("plain") {
+    let b = new Box1(42);
+    assert!(b.plain() == 42);
+}
+
+test("readonly") {
+    let b = new Box1(42);
+    assert!(b.get() == 42);
+}
+
+test("arithmetic") {
+    let b = new Box1(40);
+    assert!(b.get() + 2 == 42);
+}
