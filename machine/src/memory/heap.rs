@@ -4242,6 +4242,9 @@ pub enum FfiType {
     Bytes,
     /// Read-only `string` / `Vec<byte>` view, passed as `const uint8_t *`.
     ConstBytes,
+    /// A 32-bit C `float`: a coil `float` narrowed on the way in, widened on
+    /// the way out.
+    Float32,
 }
 
 impl FfiType {
@@ -4264,6 +4267,7 @@ impl FfiType {
             x if x == t::STRUCT => Self::Struct(aux),
             x if x == t::BYTES => Self::Bytes,
             x if x == t::CONST_BYTES => Self::ConstBytes,
+            x if x == t::FLOAT32 => Self::Float32,
             _ => Self::Int,
         }
     }
@@ -4288,6 +4292,7 @@ impl FfiType {
             Self::Struct(_) => t::STRUCT,
             Self::Bytes => t::BYTES,
             Self::ConstBytes => t::CONST_BYTES,
+            Self::Float32 => t::FLOAT32,
         }
     }
 

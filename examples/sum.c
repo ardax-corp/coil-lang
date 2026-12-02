@@ -363,3 +363,47 @@ int64_t widen_u16(uint16_t x) {
 int64_t sized_mix(int8_t a, uint32_t b, int16_t c) {
     return (int64_t)a * 1000000 + (int64_t)b + (int64_t)c;
 }
+
+/// 32-bit floats (#2997): a coil `float` narrowed to C `float` on the way
+/// in and widened back on the way out, alone and as struct fields.
+float half32(float x) {
+    return x * 0.5f;
+}
+
+double widen_f32(float x) {
+    return x;
+}
+
+typedef struct {
+    float x;
+    float y;
+} V2f;
+
+typedef struct {
+    float x;
+    float y;
+    float z;
+} V3f;
+
+typedef struct {
+    float r;
+    int32_t n;
+} Scaled;
+
+float v2f_sum(V2f v) {
+    return v.x + v.y;
+}
+
+V2f v2f_scale(V2f v, float k) {
+    V2f r = {v.x * k, v.y * k};
+    return r;
+}
+
+V3f v3f_add(V3f a, V3f b) {
+    V3f r = {a.x + b.x, a.y + b.y, a.z + b.z};
+    return r;
+}
+
+float scaled_value(Scaled s) {
+    return s.r * (float)s.n;
+}

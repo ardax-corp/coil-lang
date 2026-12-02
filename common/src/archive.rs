@@ -16,7 +16,7 @@ use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 pub const ARCHIVE_MAJOR: u16 = 8;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 21;
+pub const ARCHIVE_MINOR: u16 = 22;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -338,7 +338,7 @@ fn c_scalar_size_align(tag: u32) -> Option<(u32, u32)> {
     match tag {
         x if x == t::BOOL || x == t::INT8 || x == t::UINT8 => Some((1, 1)),
         x if x == t::INT16 || x == t::UINT16 => Some((2, 2)),
-        x if x == t::INT32 || x == t::UINT32 => Some((4, 4)),
+        x if x == t::INT32 || x == t::UINT32 || x == t::FLOAT32 => Some((4, 4)),
         x if x == t::INT
             || x == t::UINT64
             || x == t::FLOAT

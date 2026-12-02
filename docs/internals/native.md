@@ -230,8 +230,8 @@ native code reloads its words.
   the caller.
 - FFI ops (`Load`, `Declare`, `Invoke`, `Addr`) run through `coil_native_ffi`.
 - An `extern` block's call is an `ExternCall` with the declared signature. When its
-  parameters are `int`, `float`, `bool`, `string`, `constbytes`, `bytes` or `ptr` and
-  its result is `int`, `float`, `bool`, `ptr`, `string` or `void`, native code calls
+  parameters are `int`, `float`, `float32`, `bool`, `string`, `constbytes`, `bytes` or `ptr` and
+  its result is `int`, `float`, `float32`, `bool`, `ptr`, `string` or `void`, native code calls
   the C function directly at the address module setup stored (`FFI_OP_ADDR`), with
   the platform's C calling convention: no runtime call and no libffi. A `bool` goes
   as its byte and comes back as `true` for any nonzero byte. Each pointer argument
@@ -273,7 +273,14 @@ native code reloads its words.
   the runtime. A sized integer (`int32`, `uint8`, …) is an `int` in coil: an
   argument is narrowed to its C type and sign or zero extended to a whole register
   (what C callers do), a result sign or zero extended back, as the runtime's call
-  does. A C callback (an extern parameter of function type, `fn(int x) ->
+  does. A `float32` (C `float`, #2997) is a `float` in coil: an argument is rounded
+  to 32 bits (`fdemote`), a result widened exactly (`fpromote`); through `...` it goes
+  as the `double` C's promotion makes. In a struct, C `float` fields count as
+  floating-point for x86-64 System V's classification (an eightbyte of two of them, or
+  of one and padding, is one vector register loaded as its 8 bytes), and four or fewer
+  of them are an AArch64 homogeneous aggregate of `s` registers, four bytes apart.
+  The MIR interpreter's libffi call passes `ffi_type_float`. A callback cannot take or
+  return one yet. A C callback (an extern parameter of function type, `fn(int x) ->
   int cb`, whose argument names a top-level function) goes direct as the address of
   a thunk the backend emits per callback function and signature,
   `coil_cb_thunk_<body>_<aux>`: a C-convention entry that stores its arguments as

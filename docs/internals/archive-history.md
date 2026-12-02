@@ -14,8 +14,8 @@ Major 8 minor 0 drops what no engine reads or makes any more. It is the one
 format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
-only add something to the format raise the minor (minor 21, below, is the
-current version, 8.21 with MIR section `FORMAT` 29). A runtime refuses a major
+only add something to the format raise the minor (minor 22, below, is the
+current version, 8.22 with MIR section `FORMAT` 29). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -282,6 +282,13 @@ Minor 21 (`thread::Shared`) adds host native **229** `thread_freeze`
 once into the process-wide frozen arena, whose objects are immortal and
 shared, and returns its word there ([send-sync.md](send-sync.md), "Shared").
 An 8.20 archive loads unchanged: it never calls it.
+
+Minor 22 (32-bit C floats, #2997) adds FFI type tag **17**, `FLOAT32`
+(`ffi::types::Float32`, written `float32` in an `extern` block or an
+`extern struct` field): an `ExternCall` signature's parameter or result
+tag, or a struct field's, may now be 17, which an 8.21 runtime would read
+as an aux-carrying operand. `tag::LAST` is 17, so operands with an aux id
+are unchanged. An 8.21 archive loads unchanged: it never names the tag.
 
 ## Major 7
 

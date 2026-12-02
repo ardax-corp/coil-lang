@@ -148,3 +148,20 @@ class Bytes {}
 /// and never copied back. No NUL terminator is added, so pass the length
 /// separately. Argument only.
 class ConstBytes {}
+
+/// FFI tag for a 32-bit float (C `float`), passed from and returned as `float`.
+///
+/// Written `float32` in an `extern` block or an `extern struct` field. A
+/// Coil `float` is rounded to the nearest 32-bit float for an argument or a
+/// field, and a result or field read back is widened exactly.
+///
+/// # Examples
+///
+/// ```text
+/// extern "geom" {
+///     fn half(float32 x) -> float32; // float half(float x)
+/// }
+///
+/// let h = half(3.0); // 1.5
+/// ```
+class Float32 {}

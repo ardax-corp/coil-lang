@@ -21,6 +21,8 @@ extern "sum" {
     fn low_byte(int x) -> uint8;
     fn widen_u16(uint16 x) -> int;
     fn sized_mix(int8 a, uint32 b, int16 c) -> int;
+    fn half32(float32 x) -> float32;
+    fn widen_f32(float32 x) -> float;
 }
 
 fn main() {
@@ -39,4 +41,6 @@ fn main() {
         format(" %i %i %i", widen32(trunc32(-1)), widen32(trunc32(4294967297)), low_byte(-1)),
     );
     let _ = print(format(" %i %i", widen_u16(-1), sized_mix(-3, 4000000000, -7)));
+    // A 32-bit C float is a `float` in coil, narrowed and widened likewise.
+    let _ = print(format(" %f %f", half32(3.0), widen_f32(0.1)));
 }
