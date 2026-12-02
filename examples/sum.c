@@ -442,3 +442,8 @@ P2 p2_swap(P2 p) {
     P2 r = {{p.xy[1], p.xy[0]}};
     return r;
 }
+
+/* Scale `n` doubles in place (a Vec<float> lent as double*). */
+void scale_doubles(double *xs, int64_t n, double k) {
+    for (int64_t i = 0; i < n; i++) xs[i] *= k;
+}
