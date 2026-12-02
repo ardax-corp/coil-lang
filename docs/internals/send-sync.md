@@ -165,5 +165,33 @@ each other's objects instead of copying them. In place so far:
   calls `thread_spawn` (`Plan::shares` in `coil-native`): there an inline
   count op sends a flagged object to the runtime, and the object test
   takes words in the published span too. Other programs pay nothing.
-  Nothing sets the flag yet; B2.3 moves `spawn`, `send`, locks and
-  statics onto a marking walk that does.
+- **Values by pointer** (B2.3, `share_root` in `machine/src/thread.rs`).
+  A heap that spawns a thread, and every thread's own heap, is published
+  with `Heap::publish_for_threads`. From then on a spawn argument or
+  capture, a channel send, a lock's value and a join result cross as
+  `PortableValue::Shared`: the walk marks every object the value reaches
+  `FLAG_SHARED` and `FLAG_XHEAP`, stopping at objects marked before, and
+  the word carries one owner (`SharedWord`: a clone counts another, a drop
+  gives it up). The receiving heap takes that owner over at its next
+  runtime `RcDec` (`Heap::rc_owe`), by when its code has counted the word.
+  A value is copied as before when it reaches an object that cannot be
+  shared: an identity class, a pinned object, a function or stream, or an
+  object the heap keeps for the program's life (a constant string, or a
+  unit variant made before the first spawn; later ones come from the
+  frozen arena, `frozen::unit_enum`). Statics stay each thread's own
+  copy.
+- **Writes.** A marked object is never written in place, whatever its
+  count (`cow_is_shared`), so nothing unmarked ever hangs under one and
+  the walk may stop at it. A callee writes its parameters in place, since
+  its callers make them unique first; the runtime does the same for the
+  calls it makes with a crossed value (a thread's entry and captures, a
+  lock's callback) by copying its top (`portable_to_arg`). An interned
+  table never takes a marked string (`intern_ref` copies it), and a
+  `gc::weak` handle to a marked object holds an owner instead of being
+  cleared.
+- **Heaps that outlive their thread** (`machine/src/memory/orphans.rs`).
+  Each heap id counts its marked objects that are alive. A job whose heap
+  still has some when it ends leaves it as an orphan; what other threads
+  hand it is freed at any thread's next safepoint (`reap_orphans`), and the
+  orphan goes once none is left. A `drop` an orphan's object owes never
+  runs, so such an object keeps its orphan.

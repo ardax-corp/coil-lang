@@ -1,0 +1,102 @@
+// Values cross threads by pointer (B2.3 of `docs/internals/send-sync.md`):
+// spawn arguments, channel sends, lock contents and join results name the
+// sender's objects in place. A write on either side copies first, so each
+// side still sees the value it had.
+use tests::assert;
+use thread::{Sender, Receiver, spawn, join, channel, send, recv, close, mutex, with_lock, ChannelError};
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+fn total(Vec<int> xs) -> int {
+    let t = 0;
+    for x in xs {
+        t += x;
+    }
+    return t;
+}
+
+fn grow(Vec<int> xs) -> Vec<int> {
+    xs.push(100);
+    xs[0] = -1;
+    return xs;
+}
+
+fn add_point(Vec<Point> ps) -> (Vec<Point>, int) {
+    ps.push(new Point(3, 3));
+    return (ps, ps.len());
+}
+
+fn pair_of(int k) -> Vec<string> {
+    return [k.show(), "x"];
+}
+
+fn echo((Receiver, Sender) ends) -> Result<int, ChannelError> {
+    let n = 0;
+    while true {
+        let v: Vec<string> = recv(ends[0])?;
+        if v.len() == 0 {
+            break;
+        }
+        v.push("seen");
+        send(ends[1], v)?;
+        n += 1;
+    }
+    close(ends[1])?;
+    return n;
+}
+
+test("a spawned thread reads an argument and writes its own copy") {
+    let xs: Vec<int> = [1, 2, 3, 4];
+    let t = spawn(total, xs)?;
+    assert!(join(t)? == 10);
+    let g = spawn(grow, xs)?;
+    let back = join(g)?;
+    assert!(back.len() == 5 && back[0] == -1 && back[4] == 100);
+    assert!(xs.len() == 4 && xs[0] == 1, "the spawner's value is unchanged");
+    xs[1] = 20;
+    assert!(total(xs) == 28 && back[1] == 2);
+}
+
+test("values go round a channel pair and stay apart") {
+    let jobs = channel()?;
+    let replies = channel()?;
+    let t = spawn(echo, (jobs[1], replies[0]))?;
+    let i = 0;
+    while i < 50 {
+        let sent: Vec<string> = ["a", "b", i.show()];
+        send(jobs[0], sent)?;
+        let got: Vec<string> = recv(replies[1])?;
+        assert!(got.len() == 4 && got[3] == "seen" && got[2] == i.show());
+        assert!(sent.len() == 3);
+        i += 1;
+    }
+    send(jobs[0], Vec::new())?;
+    assert!(join(t)? == Result::Ok(50));
+}
+
+test("a lock's value is shared and replaced") {
+    let first: Vec<Point> = [new Point(1, 2)];
+    let m = mutex(first)?;
+    let a = spawn(fn (int k) use (m) => with_lock(m, add_point), 3)?;
+    (join(a)?)?;
+    let n = with_lock(m, fn (Vec<Point> ps) => (ps, ps[1].x + ps[0].y))?;
+    assert!(n == 5);
+}
+
+test("many threads hand results back") {
+    let hs = Vec::new();
+    let i = 0;
+    while i < 40 {
+        hs.push(spawn(pair_of, i)?);
+        i += 1;
+    }
+    let seen = 0;
+    for h in hs {
+        let v = join(h)?;
+        seen += v.len();
+    }
+    assert!(seen == 80);
+}
