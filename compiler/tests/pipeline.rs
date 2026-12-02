@@ -1641,7 +1641,7 @@ fn example_ffi_scalars_prints_each_result() {
         return;
     }
     let output = run_ffi_example_with_lib("examples/ffi_scalars.coil", &libsum);
-    assert_eq!(output, "6.0 true false 21 0 false -1 1 255 65535 3996999993");
+    assert_eq!(output, "6.0 true false 21 0 false -1 1 255 65535 3996999993 1.5 0.10000000149011612");
 }
 
 #[cfg(unix)]
@@ -1665,7 +1665,7 @@ fn example_ffi_structs_prints_each_result() {
         return;
     }
     let output = run_ffi_example_with_lib("examples/ffi_structs.coil", &libsum);
-    assert_eq!(output, "2.0 3.0 42 5.0 231 12 43 8 9 true 891 203.0 56 70");
+    assert_eq!(output, "2.0 3.0 42 5.0 231 12 43 8 9 true 891 203.0 56 70 3.75 4.5 -6.0 10.0 1.5 2.25 3.125");
 }
 
 #[cfg(unix)]
