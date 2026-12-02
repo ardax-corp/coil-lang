@@ -437,6 +437,18 @@ fn a_fold_that_stays_in_range_inside_its_chunks_reports_nothing() {
     same_as_sequential("chunk-sum", &fold_program("7", "+", "    return i % 7 - 3;"), "");
 }
 
+/// The chunk the joiner runs itself reports what the sequential loop
+/// does: here the last chunk, folded from the identity, overflows inside
+/// `step` before the sequential fold passes `MAX` at its `+` (#2987).
+#[test]
+fn a_panic_in_the_joiners_chunk_is_the_sequential_one() {
+    let late = "    if i == 5 {\n        return 9223372036854775807;\n    }\n    if i > 399990 {\n        return (i - 399990) * 4611686018427387904;\n    }\n    return 0;";
+    let program = fold_program("0", "+", late);
+    same_as_sequential("joiner-chunk-overflows", &program, "panic: integer overflow at");
+    // A product from `0` stays `0`; the last chunk's, from `1`, overflows.
+    same_as_sequential("joiner-chunk-from-identity", &fold_program("0", "*", "    return i + 2;"), "");
+}
+
 /// Folds that stay parallel, whose terms have one sign: the running fold
 /// leaves the range only when the whole fold does, and the fork-join's
 /// own tests see that.
