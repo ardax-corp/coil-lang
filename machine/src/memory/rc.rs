@@ -87,7 +87,7 @@ impl Object {
         self.header().inc();
     }
 
-    /// Set the count (a steal epoch's logged changes, summed at its end).
+    /// Set the count.
     #[inline]
     pub(crate) fn rc_set_count(&self, n: u32) {
         self.header().count.store(n, Ordering::Relaxed);
@@ -102,46 +102,45 @@ impl Object {
 }
 
 impl Heap {
-    /// Counts are kept in this run: a check run (step 2 keeps them only
-    /// there), outside a shared-heap steal epoch (whose workers never write
-    /// the counts of objects from before it, plan step 8).
+    /// Counts are kept in this run.
     #[inline]
     pub fn rc_counting(&self) -> bool {
         self.rc_on
     }
 
-    /// Counts are kept and the headers hold them: no steal epoch is open
-    /// (its changes wait in logs until it ends, [`Heap::rc_log`]).
+    /// Counts are kept and no steal epoch is open. In one, several threads
+    /// change counts at once, so a count tells no writer it is the only
+    /// owner (copy-on-write goes by the share mark alone there).
     #[inline]
     pub fn rc_counts_live(&self) -> bool {
         self.rc_on && self.alloc_lock.is_null()
     }
 
-    /// Born in the open steal epoch: its mutators count it in place
-    /// (atomically), as no count of it predates the epoch. One from before
-    /// keeps its header count until the epoch ends (plan step 8).
+    /// Born in the open steal epoch: freed on the thread that takes its
+    /// last owner ([`Self::rc_epoch_free`]). One from before is never freed
+    /// in the epoch.
     #[inline]
     fn epoch_born(&self, o: Object) -> bool {
         o.header().epoch.get() == self.epoch_gen
     }
 
-    /// `o` gains an owner (logged while a steal epoch is open, unless it was
-    /// born in it).
+    /// `o` gains an owner: atomically while a steal epoch is open, as its
+    /// mutators may share the object.
     #[inline]
     pub(crate) fn rc_inc_obj(&self, o: Object) {
         if self.alloc_lock.is_null() {
             o.rc_inc();
-        } else if self.epoch_born(o) {
+        } else {
             o.header().inc_shared();
-        } else if o.rc_count() != COUNT_IMMORTAL {
-            self.rc_log(o, false);
         }
     }
 
     /// `o` loses an owner; whether that was the last. While a steal epoch
-    /// is open the change is logged and its end releases, unless `o` was
-    /// born in it: then it is counted in place and freed on this thread
-    /// when that was its last owner ([`Self::rc_epoch_free`]).
+    /// is open the count changes atomically in place; an object born in
+    /// the epoch is freed on this thread when that was its last owner
+    /// ([`Self::rc_epoch_free`]), one from before waits for the epoch's end
+    /// ([`Self::rc_log_zero`]). What a fork reads it only borrows
+    /// (`docs/internals/send-sync.md`): its spawner owns it until the join.
     #[inline(always)]
     pub(crate) fn rc_dec_obj(&self, o: Object) -> bool {
         if self.alloc_lock.is_null() {
@@ -153,33 +152,37 @@ impl Heap {
     /// [`Self::rc_dec_obj`] while a steal epoch is open.
     #[inline(never)]
     fn rc_dec_obj_epoch(&self, o: Object) -> bool {
-        if self.epoch_born(o) {
-            if o.header().dec_shared() {
-                if EPOCH_FREEING.get() {
-                    return true;
-                }
-                self.rc_epoch_free(o);
-            }
-        } else if o.rc_count() != COUNT_IMMORTAL {
-            self.rc_log(o, true);
+        if !o.header().dec_shared() {
+            return false;
+        }
+        if !self.epoch_born(o) {
+            self.rc_log_zero(o);
+        } else if EPOCH_FREEING.get() {
+            return true;
+        } else {
+            self.rc_epoch_free(o);
         }
         false
     }
 
-    /// Native code took the last owner of `w`, an object born in the open
-    /// steal epoch, counting it in place: it is freed here
-    /// ([`Self::rc_epoch_free`]).
+    /// Native code took the last owner of `w` in the open steal epoch,
+    /// counting it in place: freed here when it was born in the epoch
+    /// ([`Self::rc_epoch_free`]), at the epoch's end when not.
     pub fn rc_epoch_zero(&self, w: Value) {
         if let Some(o) = self.rc_object(w) {
-            self.rc_epoch_free(o);
+            if self.epoch_born(o) {
+                self.rc_epoch_free(o);
+            } else {
+                self.rc_log_zero(o);
+            }
         }
     }
 
     /// Free `obj`, born in the open steal epoch, whose last owner just
     /// went: on this thread, without the lock. Its words lose an owner;
     /// those born in the epoch that reach zero are freed in turn (a
-    /// worklist), those from before are logged as any count change in an
-    /// epoch is. Its slot is this thread's for its next allocation of the
+    /// worklist), one from before that reaches zero waits for the epoch's
+    /// end. Its slot is this thread's for its next allocation of the
     /// class ([`Self::epoch_dealloc`]).
     ///
     /// Sound because an object born in the epoch is counted in place by

@@ -55,11 +55,9 @@ struct EpochBatch {
     /// own counters and cursors ([`Heap::inline_alloc_ptrs`]). Boxed, as
     /// native code holds their address.
     inline: Option<Box<EpochInline>>,
-    /// Count changes made in the epoch, for [`Heap::epoch_rc`]: an object's
-    /// address, with bit 0 set for a decrement (reference-count plan step 8),
-    /// or with [`EPOCH_RC_ZERO`] for an object born in the epoch whose last
-    /// owner went there (its count is kept in place).
-    rc: Vec<u64>,
+    /// Objects whose last owner went in the epoch but that are not freed
+    /// on the spot ([`Heap::rc_log_zero`]), for [`Heap::epoch_zeros`].
+    zeros: Vec<u64>,
     /// Bytes and objects this thread freed in place in the epoch
     /// ([`Heap::epoch_dealloc`]), taken off the heap's counts with the rest.
     freed_bytes: usize,
@@ -100,7 +98,7 @@ impl EpochBatch {
             && self.freed_objects == 0
             && self.weaks.is_empty()
             && self.finalizable.is_empty()
-            && self.rc.is_empty()
+            && self.zeros.is_empty()
     }
 }
 
@@ -379,9 +377,10 @@ pub struct Heap {
     /// program's life, so the leak report leaves them out
     /// ([`Heap::rc_leaks_exempt`]).
     pub(super) leak_exempt: std::collections::HashSet<u64>,
-    /// The count changes of the open steal epoch's mutators, folded in from
-    /// their batches ([`Heap::rc_log`]).
-    epoch_rc: Vec<u64>,
+    /// The objects of the open steal epoch whose last owner went there and
+    /// that wait for its end ([`Heap::rc_log_zero`]), folded in from the
+    /// mutators' batches.
+    epoch_zeros: Vec<u64>,
     /// The class type ids whose objects can close a reference cycle, a
     /// bitset ([`Heap::register_cyclic_type`]): the cycle collector's starts.
     pub(crate) cyclic_types: Vec<u64>,
@@ -444,7 +443,7 @@ impl Default for Heap {
             rc_stack: Vec::new(),
             rc_due: Vec::new(),
             leak_exempt: std::collections::HashSet::new(),
-            epoch_rc: Vec::new(),
+            epoch_zeros: Vec::new(),
             cyclic_types: Vec::new(),
             nursery: false,
             ffi_strings: Vec::new(),
@@ -569,7 +568,7 @@ impl Heap {
         self.epoch_stw = false;
         self.sync_inline_gate();
         self.alloc_lock = ptr::null();
-        self.apply_epoch_rc();
+        self.release_epoch_zeros();
     }
 
     /// Allocates an object and returns its handle. The object is pushed to the
@@ -696,31 +695,22 @@ impl Heap {
         }
         self.weaks.append(&mut batch.weaks);
         self.finalizable.append(&mut batch.finalizable);
-        self.epoch_rc.append(&mut batch.rc);
+        self.epoch_zeros.append(&mut batch.zeros);
     }
 
-    /// A count change while a steal epoch is open (reference-count plan
-    /// step 8): mutators share the heap and its objects, so no header count
-    /// is written. This thread's batch logs the change; the epoch's end
-    /// sums the logs into the counts ([`Self::apply_epoch_rc`]).
-    pub(crate) fn rc_log(&self, o: Object, dec: bool) {
-        self.rc_log_word(o.addr() | u64::from(dec));
-    }
-
-    /// An object born in the open epoch lost its last owner there: its end
-    /// releases it, as nothing is freed while mutators share the heap.
+    /// `o`'s last owner went in the open steal epoch, and it is not freed
+    /// there: one from before the epoch, or one that owes more than its slot
+    /// ([`Self::rc_epoch_free`]). Counts change in place in an epoch, so
+    /// its end releases it if no owner came back by then
+    /// ([`Self::release_epoch_zeros`]).
     #[cold]
     pub(crate) fn rc_log_zero(&self, o: Object) {
-        self.rc_log_word(o.addr() | EPOCH_RC_ZERO);
-    }
-
-    fn rc_log_word(&self, w: u64) {
         let me: *const Heap = self;
         EPOCH_BATCH_TLS.with(|cell| {
             let mut batch = cell.borrow_mut();
             debug_assert!(batch.heap.is_null() || batch.heap == me, "epoch batch left over from another heap");
             batch.heap = me;
-            batch.rc.push(w);
+            batch.zeros.push(o.addr());
         });
     }
 
@@ -791,48 +781,27 @@ impl Heap {
         });
     }
 
-    /// Sum the epoch's count changes into the counts, once it ended, and
-    /// release what reached zero.
-    fn apply_epoch_rc(&mut self) {
-        if self.epoch_rc.is_empty() {
+    /// Once the epoch ended, release the objects whose last owner went in
+    /// it ([`Self::rc_log_zero`]) and that are still at zero: a host's zero
+    /// may come back, as a join hands its result over before the joiner's
+    /// code counts it.
+    fn release_epoch_zeros(&mut self) {
+        if self.epoch_zeros.is_empty() {
             return;
         }
-        // An address hash (no SipHash), sized for the log up front.
-        let mut log = std::mem::take(&mut self.epoch_rc);
-        let mut delta: HashMap<u64, i64, super::addr_hash::AddrHashBuilder> =
-            HashMap::with_capacity_and_hasher(log.len() / 2, Default::default());
-        let mut zero = Vec::new();
-        for &w in &log {
-            if w & EPOCH_RC_ZERO != 0 {
-                // Counted in place: no owner came back after the last went.
-                zero.push(w & !EPOCH_RC_ZERO);
-                continue;
-            }
-            *delta.entry(w & !1).or_default() += if w & 1 == 0 { 1 } else { -1 };
-        }
-        for (addr, d) in delta {
-            // SAFETY: nothing is freed while an epoch is open: a logged
-            // address still names its object.
-            let Some(o) = (unsafe { Object::from_header(addr) }) else { continue };
-            let c = o.rc_count();
-            if c == COUNT_IMMORTAL {
-                continue;
-            }
-            let n = (i64::from(c) + d).clamp(0, i64::from(COUNT_IMMORTAL - 1)) as u32;
-            o.rc_set_count(n);
-            // At zero with changes logged: its last owner went in the
-            // epoch, also when it was born there and its owners came and
-            // went (a net change of nothing from a count of zero).
-            if n == 0 && d <= 0 {
-                zero.push(addr);
-            }
-        }
-        log.clear();
-        self.epoch_rc = log;
+        let mut zeros = std::mem::take(&mut self.epoch_zeros);
+        // One object may reach zero more than once (an owner came back).
+        zeros.sort_unstable();
+        zeros.dedup();
+        // SAFETY: nothing logged here is freed while an epoch is open: a
+        // logged address still names its object.
+        zeros.retain(|&addr| unsafe { Object::from_header(addr) }.is_some_and(|o| o.rc_count() == 0));
         if self.rc_frees() {
-            self.rc_pending.get_mut().extend(zero);
+            self.rc_pending.get_mut().extend(zeros.iter().copied());
             self.rc_release_pending();
         }
+        zeros.clear();
+        self.epoch_zeros = zeros;
     }
 
     /// Give this thread's unused epoch slots back and fold its counts in.
@@ -4925,10 +4894,6 @@ impl<T> GcData<T> {
     }
 }
 
-/// [`EpochBatch::rc`]'s mark for a last owner's going (an object address is
-/// 8-aligned, and bit 0 marks a decrement).
-const EPOCH_RC_ZERO: u64 = 2;
-
 /// Header bytes charged to the collection trigger per object. The header
 /// shrank to one word when the intrusive `next` link went away; charging
 /// the old three words keeps collection pacing (cycles per object) as it
@@ -5890,13 +5855,11 @@ mod tests {
     /// A thread that waits mid-epoch on heap A and helps with a job in heap
     /// B's epoch keeps the two batches apart (#766, #779): B's objects land
     /// in B, and A's batch comes back intact for A's flush.
-    /// In a steal epoch a count change to an object from before it is
-    /// logged, not written: its header stays as it was until the epoch ends
-    /// and the logs are summed in (reference-count plan step 8). An object
-    /// born in the epoch is counted in place, and freed there when its last
-    /// owner goes; one from before released to zero is freed at the end.
+    /// In a steal epoch counts change in place, atomically. An object born
+    /// in the epoch is freed there when its last owner goes; one from
+    /// before whose last owner goes is freed at the end.
     #[test]
-    fn epoch_count_changes_apply_at_its_end() {
+    fn epoch_count_changes_are_in_place() {
         let lock = Mutex::new(());
         let mut heap = Heap::default();
         heap.set_rc_counting(true);
@@ -5917,8 +5880,8 @@ mod tests {
         assert!(unsafe { Object::from_header(gone_addr) }.is_none(), "born in the epoch: freed there");
         heap.rc_inc_obj(born);
         assert!(!heap.rc_dec_obj(dropped));
-        assert_eq!((old.rc_count(), dropped.rc_count()), (1, 1), "older headers untouched in the epoch");
-        assert_eq!(born.rc_count(), 2, "objects born in it counted in place");
+        assert_eq!((old.rc_count(), dropped.rc_count(), born.rc_count()), (2, 0, 2), "counted in place");
+        assert!(heap.find_object_by_addr(dropped.addr()).is_some(), "from before the epoch: kept until its end");
         heap.flush_epoch_batch();
         heap.exit_epoch_stw();
         assert_eq!((old.rc_count(), born.rc_count()), (2, 2));
