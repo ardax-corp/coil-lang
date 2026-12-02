@@ -120,17 +120,33 @@ own a count; the scheduler's released list is drained at safepoints).
 
 ## Auto-par and threads
 
-Shared-heap epoch workers borrow what a fork hands them (its arguments are `Sync`,
-[send-sync.md](send-sync.md)): the spawner's frame keeps them alive until the join, and the job
-neither retains nor releases them. In the epoch every count change is atomic and in place. An
-object born there whose last owner goes is freed on that thread; any other that reaches zero waits
-for the epoch's end ([shared-heap-sendability.md](shared-heap-sendability.md)). Values sent to
-another thread are copies, as before.
+Every thread runs on a heap of its own: a user `thread::spawn`, and since B2.4 each auto-par
+loop chunk and call-fork arm (`thread_spawn_shared` is `thread_spawn` with the job marked
+speculative). A value crosses between them by pointer, not as a copy
+([send-sync.md](send-sync.md), "Thread heaps that share objects"):
 
-Only `thread_spawn_shared` opens an epoch. Native code of a program that never calls it (no
-auto-par fork in any body, `Plan::forks` in `coil-native`) leaves the epoch test out of every
-inline count op and allocation: a count op is the plain header update, with no load of the
-heap's epoch lock.
+- The marking walk (`share_root` in `machine/src/thread.rs`) sets `FLAG_SHARED` and `FLAG_XHEAP`
+  on every object the value reaches and stops at one marked before. A marked object is counted
+  atomically by every thread, its owner's too, and is never written in place while another
+  thread may name it.
+- The word carries one owner across; the receiving heap takes it over at its next release point
+  (`Heap::rc_owe`).
+- The last owner of another heap's object hands it to that heap (`remote_free`), which frees it
+  at its next safepoint, so a `drop` runs on the thread that owns the object.
+- A heap whose thread ends while others still name its objects stays alive as an orphan until
+  they are gone (`memory/orphans.rs`).
+- A marked object of a heap's own whose one owner is back on that heap loses `FLAG_XHEAP` on its
+  next write (`Heap::cow_reclaim`) and is written in place again.
+
+A fork's body only reads what it is handed, so its arguments and the spawner's statics are taken
+as they came, with no copy of their top (`SpawnArg::Read`). Native code of a program that starts
+a thread or forks (`Plan::shares` in `coil-native`) tests the header's `FLAG_XHEAP` in every
+inline count op and sends a marked object to the runtime; a program that does neither emits the
+plain header update.
+
+The steal epoch, in which a fork's jobs shared the spawner's heap
+([shared-heap-sendability.md](shared-heap-sendability.md)), no longer opens; its code goes in
+step B3 of the plan.
 
 ## Cycles
 
@@ -163,8 +179,13 @@ and a 4096-entry recent-chunk cache for address lookups (`find_object_by_addr`).
 bump-allocated in *young* chunks (instances, payload enums, tuples, arrays, closures); native code
 allocates and frees there inline (`memory/inline.rs` describes the layout native code reads). A
 freed young slot goes on its class's intrusive free list. `promote_young` (`memory/nursery.rs`)
-moves the young chunks to the old space where nothing may allocate young: a steal epoch. The
-name is historical: nothing is collected young.
+moves the young chunks to the old space where nothing may allocate young (the frozen arena of
+`thread::Shared`). The name is historical: nothing is collected young.
+
+A dropped heap (a finished job's, or an orphan once it is reaped) gives its chunks and its chunk
+directory's levels back to a bounded process-wide stock (`mod reuse` in `slab.rs`: 256 chunks,
+32 levels), which the next heap takes from before it maps new ones. A job's heap lives only as
+long as the job, and an unmap stops every thread to flush its TLB.
 
 Chunks stay mapped. Freed slots are reused; once the slab's resident bytes run more than
 `RELEASE_SLACK` (32 MiB) past twice the live bytes, `Heap::release_chunks_if_due` gives the pages
