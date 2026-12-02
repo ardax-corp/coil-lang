@@ -199,7 +199,8 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     }
     let header = header_path(Path::new(output));
     let exports = pipeline.exports();
-    if let Err(e) = fs::write(&header, c_header(&header, &exports)) {
+    let structs = pipeline.archived_struct_layouts();
+    if let Err(e) = fs::write(&header, c_header(&header, &exports, &structs)) {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write `{}`: {e}", header.display()));
     }
     if let Err(e) = pipeline.finish_reporting() {
@@ -231,7 +232,7 @@ fn header_path(output: &Path) -> PathBuf {
 
 /// The C header `--emit` writes beside its output: the runtime's embedding
 /// API and a prototype per `extern fn` (docs/internals/embedding.md).
-fn c_header(path: &Path, exports: &[common::ExportedFn]) -> String {
+fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStructLayout]) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("coil");
     let guard: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
     let mut out = format!(
@@ -257,15 +258,55 @@ fn c_header(path: &Path, exports: &[common::ExportedFn]) -> String {
          /* The extern fn of that name, or NULL: cast it to its type. */\n\
          const void *coil_export_lookup(const char *name);\n"
     );
+    let name = |id: u32| structs.get(id as usize).map_or_else(|| format!("coil_struct_{id}"), |l| l.name.clone());
+    if !structs.is_empty() {
+        out.push_str("\n/* The program's extern structs, laid out as C lays them out. */\n");
+    }
+    for l in structs {
+        out.push_str(&format!("typedef struct {0} {{\n", l.name));
+        for (field, enc) in &l.fields {
+            out.push_str(&format!("    {} {field};\n", c_field_type(*enc, &name)));
+        }
+        out.push_str(&format!("}} {0};\n", l.name));
+    }
     if !exports.is_empty() {
-        out.push_str("\n/* The program's extern fns. */\n");
+        out.push_str("\n/* The program's extern fns. A struct result is written through the\n * last parameter, `out`. */\n");
     }
     for x in exports {
-        let params = if x.sig.params.is_empty() { "void".to_string() } else { x.sig.params.iter().map(|t| t.c_type()).collect::<Vec<_>>().join(", ") };
-        out.push_str(&format!("{} {}({params});\n", x.sig.ret.c_type(), x.symbol));
+        let mut params: Vec<String> = x.sig.params.iter().map(|t| t.c_type(name)).collect();
+        let ret = match x.sig.ret {
+            common::ExportType::Struct(id) => {
+                params.push(format!("{} *out", name(id)));
+                "void".to_string()
+            }
+            t => t.c_type(name),
+        };
+        let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+        out.push_str(&format!("{ret} {}({params});\n", x.symbol));
     }
     out.push_str(&format!("\n#ifdef __cplusplus\n}}\n#endif\n\n#endif /* COIL_{guard}_H */\n"));
     out
+}
+
+/// The C type of an extern struct field of encoded FFI tag `enc`.
+fn c_field_type(enc: u32, struct_name: &impl Fn(u32) -> String) -> String {
+    use common::tag;
+    let (t, aux) = common::decode_tag_operand(enc);
+    match t {
+        tag::BOOL => "bool".into(),
+        tag::INT8 => "int8_t".into(),
+        tag::UINT8 => "uint8_t".into(),
+        tag::INT16 => "int16_t".into(),
+        tag::UINT16 => "uint16_t".into(),
+        tag::INT32 => "int32_t".into(),
+        tag::UINT32 => "uint32_t".into(),
+        tag::UINT64 => "uint64_t".into(),
+        tag::FLOAT => "double".into(),
+        tag::PTR | tag::CALLBACK => "void *".into(),
+        tag::STRING => "const char *".into(),
+        tag::STRUCT => struct_name(aux),
+        _ => "int64_t".into(),
+    }
 }
 
 #[cfg(target_family = "wasm")]
