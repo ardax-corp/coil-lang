@@ -1016,8 +1016,8 @@ impl<'a> Driver<'a> {
                 u64::from(panicked)
             }
             crate::native::CB_EXPORT => {
-                // SAFETY: the thunk passes its `n` argument words.
-                let words = unsafe { std::slice::from_raw_parts(words, n) };
+                // SAFETY: the export's C entry stored its words.
+                let words = unsafe { crate::native::export_words(words, n, b) };
                 d.rooted(ctx, |d| d.export_call(a as u32, b, words))
             }
             _ => {
@@ -1093,6 +1093,16 @@ impl<'a> Driver<'a> {
         let Some(sig) = common::ExportSig::decode(sig) else {
             return 0;
         };
+        // The structs' layout ids follow the argument words.
+        let (words, ids) = words.split_at(words.len() - sig.struct_count());
+        let ids: Vec<u32> = ids.iter().map(|&w| w as u32).collect();
+        let Some(sig) = sig.with_struct_ids(&ids) else {
+            return 0;
+        };
+        let out_ptr = match sig.ret {
+            E::Struct(_) => words.get(sig.params.len()).copied().unwrap_or(0),
+            _ => 0,
+        };
         self.release_handles();
         let mut args = Vec::with_capacity(sig.params.len().max(1));
         let mut fresh = Vec::new();
@@ -1116,6 +1126,19 @@ impl<'a> Driver<'a> {
                     Some(v) => v,
                     None => {
                         crate::embed::set_last_error(&format!("coil_handle {w} is not a live handle"));
+                        for v in fresh {
+                            self.rt.heap.rc_drop(v);
+                        }
+                        return 0;
+                    }
+                },
+                E::Struct(id) => match self.export_struct_in(id, w) {
+                    Some(v) => {
+                        fresh.push(v);
+                        v
+                    }
+                    None => {
+                        crate::embed::set_last_error("an extern struct argument was null, or not a struct of its fields");
                         for v in fresh {
                             self.rt.heap.rc_drop(v);
                         }
@@ -1153,8 +1176,45 @@ impl<'a> Driver<'a> {
             }
             // The call's owner of the object moves to the handle.
             E::Handle => crate::embed::new_handle(Value::from(lo)),
+            E::Struct(id) => {
+                if !self.export_struct_out(id, Value::from(lo), out_ptr) {
+                    crate::embed::set_last_error("an extern fn's struct result had a null `out`, or was not a struct of its fields");
+                }
+                self.rt.heap.rc_drop(Value::from(lo));
+                0
+            }
             _ => lo,
         }
+    }
+
+    /// A record of struct `id` made of the C bytes at `ptr`, owned here;
+    /// `None` for a null pointer or a layout it cannot read.
+    fn export_struct_in(&mut self, id: u32, ptr: u64) -> Option<Value> {
+        if ptr == 0 {
+            return None;
+        }
+        let rt = &mut *self.rt;
+        let layouts = &rt.ffi.struct_layouts;
+        let size = layouts.get(id as usize)?.size;
+        // SAFETY: C passes a pointer to a struct of this layout.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
+        let v = crate::ffi::unpack_struct_from(rt.heap.get_mut(), id, layouts, bytes)?;
+        rt.heap.rc_retain(v);
+        Some(v)
+    }
+
+    /// Write the record `v` as struct `id`'s C bytes at `ptr`; false for a
+    /// null pointer or a record it cannot write.
+    fn export_struct_out(&mut self, id: u32, v: Value, ptr: u64) -> bool {
+        if ptr == 0 {
+            return false;
+        }
+        let rt = &mut *self.rt;
+        let layouts = &rt.ffi.struct_layouts;
+        let Some(size) = layouts.get(id as usize).map(|l| l.size) else { return false };
+        // SAFETY: C passes `out`, room for a struct of this layout.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, size) };
+        crate::ffi::pack_struct_into(rt.heap.get_mut(), v, id, layouts, bytes)
     }
 
     /// Drop the objects of the handles the host released while Coil could
