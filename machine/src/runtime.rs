@@ -192,7 +192,12 @@ impl Runtime {
         // chunks.
         if self.heap.owned_mut().slab_chunk_count() > 0 {
             let emptied = self.heap.owned_mut().emptied();
-            *self.heap.owned_mut() = emptied;
+            let done = std::mem::replace(self.heap.owned_mut(), emptied);
+            // Objects of it other threads still name keep it as an orphan
+            // (B2.3); otherwise it goes here.
+            if done.xlive() > 0 || done.slab_remote_frees_due() {
+                crate::memory::adopt_orphan(done);
+            }
         }
     }
 

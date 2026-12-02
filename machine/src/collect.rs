@@ -201,6 +201,8 @@ pub(crate) fn safepoint<H: GcHost + ?Sized>(h: &mut H) {
     if h.rt().heap.get().slab_remote_frees_due() {
         h.rt_mut().heap.get_mut().drain_remote_frees();
     }
+    // And what they handed the heaps whose threads are done.
+    crate::memory::reap_orphans();
     if !h.rt().heap.rc_due.is_empty() || h.rt().task_coros_released() {
         h.run_due_drops();
     }

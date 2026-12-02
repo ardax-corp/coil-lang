@@ -2,12 +2,14 @@
 
 mod addr_hash;
 mod heap;
+mod orphans;
 mod slab;
 mod strbuf;
 
 pub use addr_hash::*;
 pub use heap::*;
-pub use slab::{Bump, FREE_LINK, published_may_contain, published_owner, published_span, remote_free};
+pub use orphans::{adopt_orphan, reap_orphans};
+pub use slab::{Bump, FREE_LINK, published_may_contain, published_owner, orphans_due, published_span, remote_free};
 pub use strbuf::StrData;
 pub(crate) use strbuf::shared_layout;
 
