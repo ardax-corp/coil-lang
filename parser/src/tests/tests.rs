@@ -1939,6 +1939,23 @@
         }
     }
 
+    /// `extern fn` is a function carrying the export attribute, after any
+    /// written attributes; `#[extern]` cannot be written.
+    #[test]
+    fn parse_extern_fn_is_an_exported_function() {
+        let ast = decl_ast!("#[cold] extern fn tick(float dt) -> int { return 1; }");
+        match ast {
+            Expression::Function { name, attrs, body, .. } => {
+                assert_eq!(name, "tick");
+                assert!(body.is_some());
+                let names: Vec<&str> = attrs.iter().map(|a| a.name).collect();
+                assert_eq!(names, ["cold", crate::ast::EXPORT_ATTR]);
+            }
+            other => panic!("expected Function, got {:?}", other),
+        }
+        assert!(Pratt::default().parse("#[extern]\nfn f() {}\n").is_err());
+    }
+
     /// `extern "c" { fn puts(string s); }` parses to `ExternBlock`.
     #[test]
     fn parse_extern_block_single_function() {

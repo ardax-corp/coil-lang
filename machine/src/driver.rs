@@ -116,6 +116,7 @@ impl Drop for TaskFiber {
 
 /// The program a driver runs: its code (for the prologue and the
 /// snapshot pool), the native code for it and its debug tables.
+#[derive(Clone)]
 pub(crate) struct DriverProgram {
     pub(crate) startup: Arc<Vec<common::StartupOp>>,
     pub(crate) main: Option<u32>,

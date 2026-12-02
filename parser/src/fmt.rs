@@ -2570,7 +2570,12 @@ impl<'s> Formatter<'s> {
         if emit_docs {
             self.fmt_docs(docs);
         }
-        self.fmt_attrs(attrs);
+        let export = attrs.iter().any(|a| a.name == crate::ast::EXPORT_ATTR);
+        let others: Vec<Attribute<'_>> = attrs.iter().filter(|a| a.name != crate::ast::EXPORT_ATTR).cloned().collect();
+        self.fmt_attrs(&others);
+        if export {
+            self.push_str("extern ");
+        }
         if *is_coro {
             self.push_str("gen ");
         }
@@ -3210,6 +3215,13 @@ mod tests {
     #[test]
     fn int_literals_keep_their_spelling() {
         let src = "const M: int = 0xff_ff;\n\nfn f(int n) -> int {\n    let s = \"0x10 // 7\";\n    let a: [int; 0b11] = [1_000, 0o17, 2];\n    return match n {\n        0x0f => g(1.5),\n        -0b1 => n,\n        _ => 42,\n    };\n}\n";
+        assert_eq!(format_source(src).unwrap(), src);
+        round_trip(src);
+    }
+
+    #[test]
+    fn extern_fn_keeps_its_keyword() {
+        let src = "/// Called by the host each frame.\n#[cold]\nextern fn tick(float dt) -> int {\n    return 1;\n}\n";
         assert_eq!(format_source(src).unwrap(), src);
         round_trip(src);
     }

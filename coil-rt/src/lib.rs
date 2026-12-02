@@ -9,6 +9,7 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
 use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 unsafe extern "C" {
     static coil_aot_entries: machine::native::AotEntry;
@@ -44,38 +45,146 @@ static FFI_LINK_LINKED: coil_cli::FfiLink = coil_cli::FFI_LINK_LINKED;
 #[used]
 pub static PROFILE_MARK: [u8; 25] = *if cfg!(debug_assertions) { b"coil-rt profile: debug;\0\0" } else { b"coil-rt profile: release;" };
 
-/// The executable's entry (the C runtime calls it).
-/// Left out of the libtest build, whose harness brings its own `main`.
-#[cfg(not(test))]
-#[unsafe(no_mangle)]
-pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
+/// Install the code and tables the linked object defines. Once per process.
+fn install_linked() -> Result<(), String> {
     // SAFETY: the linked object defines the tables as `aot` wrote them.
     unsafe {
-        let installed = machine::native::install_aot(
+        machine::native::install_aot(
             &raw const coil_aot_entries,
             coil_aot_entry_count as usize,
             &raw const coil_aot_sites,
             coil_aot_site_count as usize,
             coil_aot_refused_count == 0,
             coil_aot_layout,
-        );
-        if let Err(e) = installed {
-            eprintln!("coil: {e}");
-            exit(1);
-        }
+        )?;
         machine::install_static_symbols(&raw const coil_static_syms, coil_static_sym_count as usize);
         machine::native::install_aot_host_groups(&raw const coil_aot_host_groups, coil_aot_host_group_count as usize);
     }
+    Ok(())
+}
+
+/// The linked package and FFI.
+fn linked_package() -> (&'static [u8], Option<&'static coil_cli::FfiLink>) {
     // SAFETY: the linked object defines the package as `aot` wrote it.
     let package = unsafe { std::slice::from_raw_parts(&raw const coil_aot_package, coil_aot_package_len as usize) };
     // SAFETY: the linked object defines it, null or `coil_ffi_link`.
     let ffi = unsafe { coil_aot_ffi.cast::<coil_cli::FfiLink>().as_ref() };
+    (package, ffi)
+}
+
+/// A Coil program's entry: the `main` the AOT object defines (when the
+/// program has one) calls it.
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_rt_main(_argc: i32, _argv: *const *const u8) -> i32 {
+    if let Err(e) = install_linked() {
+        eprintln!("coil: {e}");
+        exit(1);
+    }
+    let (package, ffi) = linked_package();
     match coil_cli::run_linked_package(package, ffi) {
         // A language `panic` exits 1, as `coil-embed`.
-        Some(panicked) => exit(i32::from(panicked)),
+        Some(panicked) => i32::from(panicked),
         None => {
             eprintln!("coil: this executable's package is corrupt");
-            exit(1);
+            1
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The embedding API (`coil.h`, docs/internals/embedding.md)
+
+/// One runtime per process for now: the linked code installs once.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Start the linked Coil program: its startup runs on this thread, and the
+/// runtime returned is attached to it, so the program's `extern fn`s run
+/// on it. Null when it cannot start (`coil_last_error` says why), or when a
+/// runtime already started in this process.
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_runtime_new() -> *mut machine::Embedded {
+    machine::embed::clear_last_error();
+    if STARTED.swap(true, Ordering::SeqCst) {
+        machine::embed::set_last_error("a Coil runtime already started in this process");
+        return std::ptr::null_mut();
+    }
+    if let Err(e) = install_linked() {
+        machine::embed::set_last_error(&e);
+        return std::ptr::null_mut();
+    }
+    let (package, ffi) = linked_package();
+    match coil_cli::start_linked_package(package, ffi) {
+        Ok(e) => {
+            let e = Box::into_raw(e);
+            machine::embed::attach(e);
+            e
+        }
+        Err(msg) => {
+            machine::embed::set_last_error(&msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Run the program's remaining finalizers, join its threads and free the
+/// runtime. Detaches it from this thread. Null does nothing.
+///
+/// # Safety
+/// `rt` is null or a runtime `coil_runtime_new` returned and not yet freed,
+/// with no call running on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_runtime_free(rt: *mut machine::Embedded) {
+    if rt.is_null() {
+        return;
+    }
+    if machine::embed::attached() == rt {
+        machine::embed::attach(std::ptr::null_mut());
+    }
+    // SAFETY: as the caller promises.
+    unsafe { Box::from_raw(rt) }.shutdown();
+}
+
+/// 1 if a call into `rt` (or its startup) panicked since the last
+/// `coil_runtime_clear_panic`, else 0. A panicked runtime runs no more Coil.
+///
+/// # Safety
+/// `rt` is a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_runtime_panicked(rt: *const machine::Embedded) -> i32 {
+    // SAFETY: as the caller promises.
+    i32::from(unsafe { rt.as_ref() }.is_some_and(machine::Embedded::panicked))
+}
+
+/// Let calls into `rt` run again after a panic.
+///
+/// # Safety
+/// `rt` is a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_runtime_clear_panic(rt: *mut machine::Embedded) {
+    // SAFETY: as the caller promises.
+    if let Some(e) = unsafe { rt.as_mut() } {
+        e.clear_panic();
+    }
+}
+
+/// Make `rt` the runtime this thread's calls run on. The host makes sure
+/// only one thread calls into a runtime at a time.
+///
+/// # Safety
+/// `rt` is a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_thread_attach(rt: *mut machine::Embedded) {
+    machine::embed::attach(rt);
+}
+
+/// Detach this thread's runtime.
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_thread_detach() {
+    machine::embed::attach(std::ptr::null_mut());
+}
+
+/// What went wrong last on this thread, or null. Valid until the next error.
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_last_error() -> *const std::ffi::c_char {
+    machine::embed::last_error()
 }

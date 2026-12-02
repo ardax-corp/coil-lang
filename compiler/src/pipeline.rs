@@ -537,6 +537,11 @@ impl Pipeline {
         self.compiler_lazy().extern_symbols().to_vec()
     }
 
+    /// The program's `extern fn`s, in declaration order.
+    pub fn exports(&self) -> Vec<common::ExportedFn> {
+        self.compiler_lazy().exports().to_vec()
+    }
+
     pub fn dload_trusted_stems(&self) -> Vec<String> {
         self.host_grants.dload_trusted.clone()
     }

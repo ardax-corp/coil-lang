@@ -1,0 +1,11 @@
+// @expected E0119 — an `extern fn` takes only what a C caller can pass:
+// `int`, `float`, `bool`, `ptr` or `string`, as a C callback does.
+class Point {
+    pub x: int,
+}
+
+extern fn read_x(Point p) -> int {
+    return p.x;
+}
+
+fn main() {}

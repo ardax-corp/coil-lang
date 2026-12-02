@@ -273,6 +273,10 @@ pub struct Compiler {
     /// Each `extern` function's library (as the block names it) and C
     /// symbol, in declaration order: what a package links statically.
     extern_symbols: Vec<(String, String)>,
+    /// Each `extern fn` (a function the host calls through the C ABI), in
+    /// declaration order: its C symbol, its function table key and its
+    /// callback signature (`common::encode_callback_sig`).
+    exports: Vec<common::ExportedFn>,
     /// Records which FFI library short names have already
     /// been loaded in the current compilation unit. Cleared
     /// each `compile`.
@@ -783,6 +787,7 @@ impl Default for Compiler {
             extern_runtime_functions: HashMap::with_capacity(16),
             extern_signatures: HashMap::new(),
             extern_symbols: Vec::new(),
+            exports: Vec::new(),
             extern_runtime_libs_loaded: HashSet::new(),
             messages: Vec::default(),
             context: Context::default(),

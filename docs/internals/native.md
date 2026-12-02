@@ -711,8 +711,9 @@ the [JIT runner](#jit-runner) instead):
    `<cache>/runtime/<sha256 prefix>/` (`package_app::embedded_runtime`), else the file
    beside `coil` (a cargo build). `--strip-symbols` (`debug` by default, `none`, `all`)
    sets what the linker strips: the runtime's DWARF, then its symbol table. Coil's
-   backtraces read the program's line table (`-g`), so stripping keeps them. `coil-rt`'s
-   `main` calls `machine::native::install_aot` with those symbols, then hands
+   backtraces read the program's line table (`-g`), so stripping keeps them. The object
+   defines `main` when the program has one; it calls `coil-rt`'s `coil_rt_main`, which
+   calls `machine::native::install_aot` with those symbols, then hands
    `coil_aot_package` to `coil_cli::run_linked_package`, and the driver runs it
    (`machine::run_natively`). The executable does not read its own file.
 
@@ -734,10 +735,14 @@ The JIT runner and `coil FILE` keep the startup list.
 
 `--emit` stops before the link. `--emit obj` writes the object: `cc app.o libcoil_rt.a`
 makes the program, with your own objects beside it. `--emit lib` adds the object to a copy
-of the runtime library with `ar` (`AR`), one input for the link. Either way `main` is the
-runtime's, so the result is a Coil program; calling Coil from a C `main` needs exported
-functions and a runtime lifecycle, which do not exist yet. `extern` blocks named with
-`--link-static` stay undefined symbols for that link. `coil package` prints the link line.
+of the runtime library with `ar` (`AR`), one input for the link. A program with a `main`
+makes a Coil program, as before. One without is a library for a host application whose own
+`main` starts the runtime (`coil_runtime_new`) and calls the program's `extern fn`s; each
+is a C symbol of its name, a thunk like a callback's that calls `coil_native_export`
+([embedding.md](embedding.md)). Either way `--emit` also writes a C header beside the
+output (`libgame.a` and `game.o` get `game.h`): the runtime's embedding API and a
+prototype per `extern fn`. `extern` blocks named with `--link-static` stay undefined
+symbols for that link. `coil package` prints the link line.
 
 A body native code refuses is an error naming it and why, at package time on both kinds
 of executable. No source program reaches one today: parameters, captures, generator
@@ -856,7 +861,7 @@ its own closure). `host_groups!` also exports each group as a symbol,
   `coil_aot_host_groups` (`machine::AotHostGroup`: the symbol's address, first id,
   count) and `coil_aot_host_group_count`. The link keeps those groups and drops the
   rest.
-- `coil-rt`'s `main` installs them (`machine::native::install_aot_host_groups`) and
+- `coil-rt`'s start (`coil_rt_main`, `coil_runtime_new`) installs them (`machine::native::install_aot_host_groups`) and
   `run_linked_package` starts on `aot_host_natives`: their natives at their ids and an
   absent native (`NativeFn::is_absent`, no name) at every other id.
 - The start names no default table: `NativeStart::host_natives` is the table, and each
@@ -893,7 +898,7 @@ archive is the build tool's job (spool); the compiler takes paths only.
   `machine::StaticSymbol` per function: stem, symbol, address) and
   `coil_static_sym_count`; `cc` links `program.o`, the archives, `libcoil_rt.a`, then
   the link arguments.
-- `coil-rt`'s `main` installs the table (`machine::install_static_symbols`).
+- `coil-rt`'s start installs the table (`machine::install_static_symbols`).
   `resolve_library` answers a linked stem with the executable itself, before the dload
   gate (no file to open, pin or grant at run time; compiling the `extern` block took
   `--allow-dload`), and an FFI load marks the library object

@@ -1,0 +1,17 @@
+// An `extern fn` is the C entry a host application calls; in a Coil
+// program it is also an ordinary function (docs/internals/embedding.md).
+use tests::assert;
+
+extern fn scale(int x, float f) -> float {
+    return (x as float) * f;
+}
+
+extern fn is_even(int x) -> bool {
+    return x % 2 == 0;
+}
+
+test("an extern fn is called like any other function") {
+    assert!(scale(4, 0.5) == 2.0);
+    assert!(is_even(4));
+    assert!(!is_even(3));
+}

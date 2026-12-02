@@ -197,6 +197,10 @@ pub enum FieldModifier {
     Static,
 }
 
+/// The attribute an `extern fn` (a function the host calls through the C
+/// ABI) carries. `#[extern]` is not valid source: only `extern fn` makes it.
+pub const EXPORT_ATTR: &str = "extern";
+
 /// One `#[name]` / `#[name(args)]` attribute on a declaration.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Attribute<'expr> {
