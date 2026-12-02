@@ -9,16 +9,17 @@
 //! thread heap may hold a word into it that it never counted, so no point
 //! is safe to free it at.
 //!
-//! A thread heap's lookups ([`crate::memory::Heap::find_object_by_addr`]
-//! and the typed `*_at` reads) fall back to [`find`] and [`may_contain`],
-//! so an arena object reads like one of the heap's own; the count paths do
-//! not (an arena object is immortal anyway).
+//! The arena heap is published ([`Heap::publish`]): its chunks sit in the
+//! process-wide chunk directory, which a thread heap's lookups
+//! ([`Heap::find_object_by_addr`] and the typed `*_at` reads) fall back
+//! to, so an arena object reads like one of the heap's own; the count
+//! paths do not (an arena object is immortal anyway).
 
 use std::sync::{Mutex, OnceLock};
 
 use common::Value;
 
-use crate::memory::{Heap, Object};
+use crate::memory::Heap;
 use crate::thread::{ThreadErrorTag, portable_to_value, value_to_portable};
 
 /// The arena: allocated once, leaked, and only written under [`ARENA`]'s
@@ -26,6 +27,8 @@ use crate::thread::{ThreadErrorTag, portable_to_value, value_to_portable};
 /// chunk directory supports alongside the one writer.
 struct Arena {
     heap: *mut Heap,
+    /// The arena heap's id in the process-wide chunk directory.
+    id: u8,
     write: Mutex<()>,
 }
 
@@ -36,16 +39,12 @@ unsafe impl Sync for Arena {}
 
 static ARENA: OnceLock<Arena> = OnceLock::new();
 
-#[inline]
-fn arena_ref() -> Option<&'static Heap> {
-    // SAFETY: the heap is leaked, so it lives as long as the program.
-    ARENA.get().map(|a| unsafe { &*a.heap })
-}
-
 fn arena() -> &'static Arena {
-    ARENA.get_or_init(|| Arena {
-        heap: Box::into_raw(Box::default()),
-        write: Mutex::new(()),
+    ARENA.get_or_init(|| {
+        let heap: *mut Heap = Box::into_raw(Box::default());
+        // SAFETY: just leaked, and not yet visible to any other thread.
+        let id = unsafe { (*heap).publish() };
+        Arena { heap, id, write: Mutex::new(()) }
     })
 }
 
@@ -99,31 +98,20 @@ pub const FREEZE_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::THREA
 /// Whether `addr` is an object slot in the arena.
 #[inline]
 pub fn contains(addr: u64) -> bool {
-    arena_ref().is_some_and(|h| h.slab_contains_slot(addr))
+    ARENA.get().is_some_and(|a| crate::memory::published_owner(addr) == Some(a.id))
 }
 
 /// The arena object at `addr`, if there is one.
-#[inline]
-pub fn find(addr: u64) -> Option<Object> {
-    // The arena's own slab only: its lookup would fall back here again.
-    let h = arena_ref()?;
-    if !h.slab_contains_slot(addr) {
-        return None;
-    }
-    h.find_object_by_addr(addr)
-}
-
-/// Whether `addr` lies in the span of the arena's chunks (a cheap reject,
-/// as [`Heap::may_be_ref`] is for a thread heap).
-#[inline]
-pub fn may_contain(addr: u64) -> bool {
-    arena_ref().is_some_and(|h| h.slab_may_contain(addr))
+#[cfg(test)]
+fn find(addr: u64) -> Option<crate::memory::Object> {
+    // SAFETY: an arena slot; the arena is never freed.
+    contains(addr).then(|| unsafe { crate::memory::Object::from_header(addr) }).flatten()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::ObjArray;
+    use crate::memory::{ObjArray, Object};
 
     #[test]
     fn frozen_graph_is_immortal_shared_and_readable_from_threads() {

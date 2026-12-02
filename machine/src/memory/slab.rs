@@ -164,6 +164,9 @@ struct ChunkTable {
     /// `[lo, hi)` spans every chunk: immediates probed as addresses miss fast.
     lo: AtomicU64,
     hi: AtomicU64,
+    /// This slab's heap id once published ([`Slab::publish`]); 0 before.
+    /// New chunks then go into the process-wide directory too.
+    published: u8,
 }
 
 /// Offsets in a [`Slab`] of its chunk span's `[lo, hi)` words, which native
@@ -179,6 +182,7 @@ impl ChunkTable {
             dir: ChunkDir::new(),
             lo: AtomicU64::new(u64::MAX),
             hi: AtomicU64::new(0),
+            published: 0,
         }
     }
 
@@ -228,6 +232,10 @@ impl ChunkTable {
         self.hi.fetch_max(start + CHUNK as u64, Ordering::Release);
         self.len.store(i + 1, Ordering::Release);
         self.dir.insert(start, i);
+        if self.published != 0 {
+            // SAFETY: written above, and segments never move.
+            global::insert(self.published, unsafe { &*seg.add(off) });
+        }
     }
 
     /// Published entries as per-segment slices (one `len` load).
@@ -265,6 +273,168 @@ impl Drop for ChunkTable {
             }
         }
     }
+}
+
+/// The process-wide chunk directory (B2.1): every chunk of a *published*
+/// heap ([`Slab::publish`]), keyed like [`ChunkDir`] by `addr >> 16`, so a
+/// lookup on any thread finds the slot and the id of the heap that owns
+/// it. Each bucket holds two words, `(heap id << 56) | chunk entry`, where
+/// the entry is the chunk's [`ChunkTable`] slot (segments never move, so
+/// the pointer stays valid while the slab lives). Many writers: inserts and
+/// removes are compare-and-swaps on the two words. Leaves are never freed.
+///
+/// A published heap must outlive every reader that may hold one of its
+/// words: [`Slab`]'s drop takes its chunks out of the directory before it
+/// unmaps them, but a lookup already past the directory would read freed
+/// memory. Today only the frozen arena publishes, and it is never dropped.
+mod global {
+    use super::{CHUNK, Chunk, DIR_LEN, DirLeafPair, Layout, PageMeta};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+
+    static ROOT: [AtomicPtr<DirLeafPair>; DIR_LEN] = [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_LEN];
+    /// `[lo, hi)` of every published chunk ever: a cheap reject that only
+    /// grows.
+    static LO: AtomicU64 = AtomicU64::new(u64::MAX);
+    static HI: AtomicU64 = AtomicU64::new(0);
+    /// Set once any heap publishes, so a program that never shares pays one
+    /// load on a lookup miss.
+    static ANY: AtomicBool = AtomicBool::new(false);
+    /// Heap ids in use, 1..=254 (0: unpublished; 255 is the shared owner
+    /// mark of B2.2).
+    static IDS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+
+    const PTR_MASK: u64 = (1 << 56) - 1;
+
+    pub(super) fn alloc_id() -> u8 {
+        let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+        let id = (1..=254u8).find(|&i| !ids[i as usize]).expect("more than 254 published heaps");
+        ids[id as usize] = true;
+        id
+    }
+
+    pub(super) fn free_id(id: u8) {
+        IDS.lock().unwrap_or_else(|e| e.into_inner())[id as usize] = false;
+    }
+
+    fn split(addr: u64) -> Option<(usize, usize)> {
+        let key = addr >> 16;
+        let hi = (key >> super::DIR_BITS) as usize;
+        (hi < DIR_LEN).then_some((hi, (key as usize) & (DIR_LEN - 1)))
+    }
+
+    fn leaf(hi: usize, create: bool) -> *mut DirLeafPair {
+        let slot = &ROOT[hi];
+        let leaf = slot.load(Ordering::Acquire);
+        if !leaf.is_null() || !create {
+            return leaf;
+        }
+        let layout = Layout::new::<DirLeafPair>();
+        // SAFETY: a zeroed array of atomics is all empty buckets.
+        let fresh = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<DirLeafPair>();
+        if fresh.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        match slot.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => fresh,
+            Err(won) => {
+                unsafe { std::alloc::dealloc(fresh.cast(), layout) };
+                won
+            }
+        }
+    }
+
+    /// The buckets a chunk at `start` covers (one or two).
+    fn buckets(start: u64) -> impl Iterator<Item = (usize, usize)> {
+        let first = start & !0xffff;
+        (0..2u64).map(move |k| first + (k << 16)).filter(move |&b| b < start + CHUNK as u64).filter_map(split)
+    }
+
+    pub(super) fn insert(id: u8, chunk: &Chunk) {
+        let start = chunk.ptr as u64;
+        let word = (u64::from(id) << 56) | (std::ptr::from_ref(chunk) as u64 & PTR_MASK);
+        for (hi, lo) in buckets(start) {
+            let leaf = leaf(hi, true);
+            // SAFETY: leaves are never freed.
+            let pair = unsafe { &(*leaf)[lo] };
+            let placed = pair.iter().any(|e| e.compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire).is_ok());
+            assert!(placed, "more than two published chunks in one 64 KiB bucket");
+        }
+        LO.fetch_min(start, Ordering::AcqRel);
+        HI.fetch_max(start + CHUNK as u64, Ordering::AcqRel);
+        ANY.store(true, Ordering::Release);
+    }
+
+    pub(super) fn remove(chunk: &Chunk) {
+        let entry = std::ptr::from_ref(chunk) as u64 & PTR_MASK;
+        for (hi, lo) in buckets(chunk.ptr as u64) {
+            let leaf = leaf(hi, false);
+            if leaf.is_null() {
+                continue;
+            }
+            let pair = unsafe { &(*leaf)[lo] };
+            for e in pair {
+                let cur = e.load(Ordering::Acquire);
+                if cur & PTR_MASK == entry {
+                    let _ = e.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn may_contain(addr: u64) -> bool {
+        ANY.load(Ordering::Acquire) && addr >= LO.load(Ordering::Acquire) && addr < HI.load(Ordering::Acquire)
+    }
+
+    /// The id of the published heap with an object slot at `addr`.
+    pub(super) fn owner_of_slot(addr: u64) -> Option<u8> {
+        if !may_contain(addr) {
+            return None;
+        }
+        let (hi, lo) = split(addr)?;
+        let leaf = leaf(hi, false);
+        if leaf.is_null() {
+            return None;
+        }
+        let pair = unsafe { &(*leaf)[lo] };
+        pair.iter().find_map(|e| {
+            let w = e.load(Ordering::Acquire);
+            if w == 0 {
+                return None;
+            }
+            // SAFETY: a published chunk's entry lives while its slab does
+            // (see the module note).
+            let c = unsafe { &*((w & PTR_MASK) as *const Chunk) };
+            let start = c.ptr as u64;
+            (addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start)).then_some((w >> 56) as u8)
+        })
+    }
+
+    /// Whether offset `off` of a chunk with `meta` starts a whole slot.
+    pub(super) fn slot_at(meta: &PageMeta, off: u64) -> bool {
+        let off = off as u32;
+        off >= meta.first_off
+            && meta.is_slot_offset(off - meta.first_off)
+            && (off as usize) + (meta.slot_size as usize) <= CHUNK
+    }
+}
+
+/// One process-wide directory bucket: two `(heap id, chunk)` words.
+type DirLeafPair = [[AtomicU64; 2]; DIR_LEN];
+
+/// The id of the published heap ([`Slab::publish`]) with an object slot at
+/// `addr`, on any thread.
+#[inline]
+pub fn published_owner(addr: u64) -> Option<u8> {
+    global::owner_of_slot(addr)
+}
+
+/// Whether `addr` lies in the span of the published heaps' chunks (a cheap
+/// reject before [`published_owner`]).
+#[inline]
+pub fn published_may_contain(addr: u64) -> bool {
+    global::may_contain(addr)
 }
 
 /// Free slots of one `(slot_size, align)` class.
@@ -374,6 +544,25 @@ pub struct SlotCursor {
 
 
 impl Slab {
+    /// Put this slab's chunks, now and later, in the process-wide directory
+    /// under a fresh heap id, so lookups on every thread find its objects
+    /// ([`published_owner`]). Idempotent; returns the id.
+    pub fn publish(&mut self) -> u8 {
+        if self.chunks.published == 0 {
+            let id = global::alloc_id();
+            self.chunks.published = id;
+            for c in self.chunks.segments().flatten() {
+                global::insert(id, c);
+            }
+        }
+        self.chunks.published
+    }
+
+    /// This slab's heap id, 0 while unpublished.
+    pub fn heap_id(&self) -> u8 {
+        self.chunks.published
+    }
+
     pub fn new() -> Self {
         Self {
             chunks: ChunkTable::new(),
@@ -919,14 +1108,7 @@ impl Slab {
     /// live — poison is the header kind).
     #[inline]
     pub fn contains_slot(&self, addr: u64) -> bool {
-        self.chunk_for(addr).is_some_and(|(start, meta)| {
-            let off = (addr - start) as u32;
-            if off < meta.first_off {
-                return false;
-            }
-            let rel = off - meta.first_off;
-            meta.is_slot_offset(rel) && (off as usize) + (meta.slot_size as usize) <= CHUNK
-        })
+        self.chunk_for(addr).is_some_and(|(start, meta)| global::slot_at(meta, addr - start))
     }
 
     fn carve_page(&mut self, slot_size: usize, align: usize) -> NonNull<u8> {
@@ -1052,6 +1234,13 @@ impl Slab {
 
 impl Drop for Slab {
     fn drop(&mut self) {
+        let id = self.chunks.published;
+        if id != 0 {
+            for c in self.chunks.segments().flatten() {
+                global::remove(c);
+            }
+            global::free_id(id);
+        }
         for c in self.chunks.segments().flatten() {
             unmap(c.ptr, CHUNK);
         }

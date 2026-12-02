@@ -7,7 +7,7 @@ mod strbuf;
 
 pub use addr_hash::*;
 pub use heap::*;
-pub use slab::{Bump, FREE_LINK};
+pub use slab::{Bump, FREE_LINK, published_may_contain, published_owner};
 pub use strbuf::StrData;
 pub(crate) use strbuf::shared_layout;
 

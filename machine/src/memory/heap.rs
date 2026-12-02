@@ -1999,31 +1999,32 @@ impl Heap {
         if addr == 0 {
             return None;
         }
-        if !self.slab.contains_slot(addr) {
-            // A `thread::Shared` value reads in place from the frozen arena.
-            return crate::frozen::find(addr);
+        if !self.slab.contains_slot(addr) && super::published_owner(addr).is_none() {
+            return None;
         }
+        // SAFETY: a slot of this heap, or of a published one (another
+        // thread's, or the frozen arena behind `thread::Shared`), which
+        // outlives this read.
         unsafe { Object::from_header(addr) }
     }
 
-    /// Whether `addr` is an object slot of this heap's own slab, not of
-    /// the frozen arena ([`Self::find_object_by_addr`] takes both).
-    #[inline]
-    pub fn slab_contains_slot(&self, addr: u64) -> bool {
-        self.slab.contains_slot(addr)
+    /// Put this heap's chunks in the process-wide directory, so every
+    /// thread's lookups find its objects; returns its heap id (1..=254).
+    /// The heap must then outlive every thread that may hold a word into it.
+    pub fn publish(&mut self) -> u8 {
+        self.slab.publish()
     }
 
-    /// Whether `addr` lies in the span of this heap's own chunks.
-    #[inline]
-    pub fn slab_may_contain(&self, addr: u64) -> bool {
-        self.slab.may_contain(addr)
+    /// This heap's id, 0 while unpublished ([`Self::publish`]).
+    pub fn heap_id(&self) -> u8 {
+        self.slab.heap_id()
     }
 
     /// The span check of the typed reads (`fn_at`, `str_at`, `array_at`):
-    /// this heap's chunks or the frozen arena's.
+    /// this heap's chunks or a published heap's.
     #[inline]
     fn typed_may_contain(&self, addr: u64) -> bool {
-        self.slab.may_contain(addr) || crate::frozen::may_contain(addr)
+        self.slab.may_contain(addr) || super::published_may_contain(addr)
     }
 
     /// The function object at `addr`, for a word whose static type is a
@@ -5605,6 +5606,42 @@ mod tests {
             unsafe { heap.dealloc(o) };
         }
         assert_eq!(heap.size(), before);
+    }
+
+    #[test]
+    fn published_heap_objects_read_from_other_threads() {
+        let mut owner = Heap::default();
+        let early = owner.alloc_string("before publish".to_string());
+        let id = owner.publish();
+        assert!((1..=254).contains(&id));
+        assert_eq!(owner.publish(), id, "publish is idempotent");
+        // Objects in chunks mapped after publishing are found too: enough
+        // strings to map more chunks than the first.
+        let late: Vec<u64> = (0..5000).map(|i| owner.alloc_string(format!("late {i}")).as_ptr() as u64).collect();
+        let early = early.as_ptr() as u64;
+        assert_eq!(super::super::published_owner(early), Some(id));
+        assert_eq!(super::super::published_owner(early + 1), None, "not a slot origin");
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let words = late.clone();
+                std::thread::spawn(move || {
+                    let local = Heap::default();
+                    assert_eq!(super::super::published_owner(words[0]), Some(id));
+                    let a = local.str_at(early).map(|s| s.as_ref().data.len());
+                    let n = words.iter().filter(|&&w| matches!(local.find_object_by_addr(w), Some(Object::String(_)))).count();
+                    (a, n)
+                })
+            })
+            .collect();
+        for r in readers {
+            assert_eq!(r.join().unwrap(), (Some(14), late.len()));
+        }
+        drop(owner);
+        // A dropped heap leaves the directory and gives its id back.
+        assert_eq!(super::super::published_owner(early), None);
+        let mut next = Heap::default();
+        next.alloc_string("x".to_string());
+        assert!(next.publish() >= 1);
     }
 
     #[test]
