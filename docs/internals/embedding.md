@@ -12,7 +12,7 @@ nice-to-have since 2026-10-07), and replaces the question in #2279.
 |-----------|-----------|--------|
 | Coil calls the host | `extern` blocks, direct calls, bound at link time in AOT ([native.md](native.md#host-calls)) | C types; no 32-bit float yet (#2997) |
 | The host calls Coil | C callbacks: a top-level function passed as a function pointer gets a thunk (`coil_cb_thunk_*`) | At most 5 scalar or string parameters; only during a Coil call into the library on that thread, else `coil_native_callback` aborts |
-| The host owns `main` | Not possible: `coil-rt` defines `main` and installs the program once (`install_aot`) | `--emit obj` / `--emit lib` still bring the runtime's `main` |
+| The host owns `main` | `extern fn` exports and the runtime lifecycle (phase 1, below) | One runtime per process; exports take what a callback takes |
 
 `machine::Isolate` ([isolate.rs](../../machine/src/isolate.rs)) is the
 instance the plan builds on: its own heap and statics, `call(offset, args)`,
@@ -24,6 +24,65 @@ What stops a second runtime or a teardown: process-wide `OnceLock` state
 args, task and job hooks), the `thread::Shared` frozen arena (never freed),
 the process-wide chunk directory and heap ids 1..=254, and `exit` / `abort`
 on some runtime paths.
+
+## Phase 1: exports and the runtime lifecycle
+
+```coil
+static let total: int = 0;
+
+extern fn update(float dt, int frame) -> int {
+    total = total + frame;
+    return total;
+}
+```
+
+```
+coil package game.coil --emit lib -o libgame.a   # also writes game.h
+cc host.c libgame.a -o host <the system libraries it prints>
+```
+
+```c
+#include "game.h"
+int main(void) {
+    coil_runtime *rt = coil_runtime_new();   /* runs the program's startup */
+    for (int f = 0; f < 4; f++) update(0.016, f);
+    coil_runtime_free(rt);
+}
+```
+
+- **Syntax.** `extern fn name(...) { body }` at the top of the entry file. The
+  parser gives the function the attribute `parser::ast::EXPORT_ATTR`, which
+  source cannot spell (`#[extern]` is a parse error); `coil fmt` prints it back
+  as `extern fn`. In a Coil program it is an ordinary function too.
+- **Signature.** What a C callback takes: up to five `int`, `float`, `bool`,
+  `ptr` or `string` parameters and an `int`, `float`, `bool`, `ptr` or no
+  result, not generic, not a generator (`Compiler::record_export`, E0119).
+  A C string argument becomes a Coil string for the call.
+- **Code.** `coil_native::aot` takes `AotEntryPoints`: `main` (the object
+  defines `main`, calling `coil_rt_main`, only when the program has one) and
+  the exports. Each export is a C function of its name whose body is the
+  callback thunk's (`thunk_body`) calling `coil_native_export` instead of
+  `coil_native_callback`. A program with exports makes every extern call
+  through the callback trampolines (`Plan::ffi_callbacks`), so host code Coil
+  calls may call an export back.
+- **Calls.** `coil_native_export`: inside a C call Coil made, it is a callback
+  on that call's driver. Otherwise it runs on the runtime attached to the
+  thread (`machine::embed`): a driver made for the call over the runtime's
+  heap and statics, as `Isolate::call` does, through `Driver::callback`. With
+  no runtime attached, or while that runtime runs another call, it returns 0
+  and records why (`coil_last_error`); it never aborts.
+- **Lifecycle** (`coil-rt`): `coil_runtime_new` installs the linked code
+  (once per process: a second call returns null), starts the package without
+  running a `main` (`coil_cli::start_linked_package`, `Embedded::start`: the
+  start body runs only the startup in a library) and attaches the runtime to
+  the calling thread. `coil_thread_attach` / `coil_thread_detach` move it;
+  the host keeps one thread in it at a time. `coil_runtime_free` runs the
+  remaining finalizers, joins the program's threads and stops the workers.
+- **Panics.** A panic in an export is reported as any panic is (stderr) and
+  the call returns 0. The runtime then refuses calls (`coil_runtime_panicked`)
+  until `coil_runtime_clear_panic`; statics and heap are as the panic left
+  them. Package-start errors come back from `coil_runtime_new` as null and a
+  message rather than `exit`.
 
 ## Design
 
@@ -53,7 +112,7 @@ The boundary:
 | Phase | Content | Status |
 |-------|---------|--------|
 | 0 | Docs say what works; #2279 closed with this plan | done |
-| 1 | `extern fn` exports, runtime lifecycle, `--emit lib` without `main`, header, status codes, f32 in FFI | in progress |
+| 1 | `extern fn` exports, runtime lifecycle, `--emit lib` without `main`, header, panics as status (f32 in FFI: #2997, the FFI plan) | done |
 | 2 | Strings, slices, structs and handles across the boundary; call by name; richer callbacks | |
 | 3 | Per-runtime state instead of `OnceLock`s, per-runtime frozen arena, teardown, several runtimes, budgets and run-time grants | |
 | 4 | Loaded modules on the JIT (interpreter fallback), code cache, whole-program hot reload | |
