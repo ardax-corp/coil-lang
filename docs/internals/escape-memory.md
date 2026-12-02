@@ -156,8 +156,8 @@ everything. Two shapes are freed:
 
 Each free is `Builtin::FreeEarly { deep }` of the local and a `Clear` of
 its frame word. It lowers to MIR `FreeEarly`, which native code runs through
-`coil_native_free_early`. The runtime frees nothing while a collection cycle or a
-steal epoch is open, and skips what it cannot free safely: interned
+`coil_native_free_early`. The runtime frees nothing while a collection cycle is
+open, and skips what it cannot free safely: interned
 strings, the shared unit variants and `()`, objects of a type with a
 `drop` (while any is registered) and handles. A freed slot goes back to the
 slab like a swept one.

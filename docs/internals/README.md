@@ -43,9 +43,9 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Native code](native.md) | MIR to Cranelift, JIT and AOT; program start, panics, stack depth, roots and collections, host calls, tasks, generators, the driver |
 | [MIR interpreter](mir-interp.md) | `--mir`, `--engine mir`: raw MIR as the reference output; the native ABI with frames of its own; comptime, debugger and parking on it; the engine plan |
 | [Par lock hints](par-lock-hints.md) | F3 (COI-369): userland locks + E0805 call-bag escape hints (no compiler locks) |
-| [Shared-heap sendability](shared-heap-sendability.md) | What an auto-par fork shares: `Sync` arguments by pointer, borrowed; atomic in-place counts in a steal epoch |
+| [Shared-heap sendability](shared-heap-sendability.md) | What an auto-par fork shares: `Sync` arguments by pointer, read in place on the job's own heap; reads of a shared object |
 | [Send and Sync](send-sync.md) | Structural `Send` / `Sync` rules; `T: Send` / `T: Sync` marker bounds (no dictionary); the type-parameter requirement engine shared with `gc::weak` |
-| [Shared-heap guard](shared-heap-guard.md) | #1892: debug / rc-check check that a shared-heap job writes only objects allocated in its epoch (header epoch stamp, per-thread job scope); mutation-path inventory; what release relies on |
+| [Owner write check](shared-heap-guard.md) | Debug / rc-check check that a job writes no object another thread's heap owns (per-thread job scope, chunk directory); mutation-path inventory; what release relies on |
 | [Contracts](contracts.md) | `requires` / `ensures`: syntax, typing, effect-free clauses, HIR checks, caller blame (`contract_fail`, HostInvoke **159**), `--contracts` levels, generated tests, `coil verify` (SMT) |
 | [Tasks](tasks.md) | `task::scope` / `spawn` / `join` / `sleep` / `yield_now` / `cancel` / `timeout` / `shield` / `channel` / `blocking` on one runtime: scheduler, suspension points, child panics, cancellation, the `defer` unwinder, waits on other threads; HostInvoke **144–158** |
 | [IO reactor](io-reactor.md) | Sync adapter waits + `wait_readable` / `wait_writable` (task-aware) / CPU help-steal; HostInvoke **119**/`stream_attach`, **120**/`stream_park` (panic stubs); clocks **121–123**; M1 math **125–135** (archive minor 5: `atan`…`tanh`). `PI`/`E`/`TAU` → coil-stdlib `num` |

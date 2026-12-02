@@ -144,9 +144,9 @@ a thread or forks (`Plan::shares` in `coil-native`) tests the header's `FLAG_XHE
 inline count op and sends a marked object to the runtime; a program that does neither emits the
 plain header update.
 
-The steal epoch, in which a fork's jobs shared the spawner's heap
-([shared-heap-sendability.md](shared-heap-sendability.md)), no longer opens; its code goes in
-step B3 of the plan.
+The steal epoch, in which a fork's jobs shared the spawner's heap, is gone (B3.1). Debug and
+`rc-check` builds check that a job writes no object another thread's heap owns
+([shared-heap-guard.md](shared-heap-guard.md)).
 
 ## Cycles
 
