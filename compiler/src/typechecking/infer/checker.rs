@@ -4124,6 +4124,7 @@ impl Checker {
             }
             // An `extern struct` by value: the record `invoke` gives too.
             Some(common::tag::STRUCT) => self.ty_from_ffi_type_expr(t),
+            Some(common::tag::FLOAT32) => float(),
             _ if Self::extern_sized_int(t) => crate::typechecking::ty::int(),
             _ => self.parse_type_name(t),
         }
@@ -4243,6 +4244,8 @@ impl Checker {
                 .as_ref()
                 .map(|r| match self.ffi_type_tag_from_output(r) {
                     Some((common::tag::STRUCT, _)) => self.ty_from_ffi_type_expr(r),
+                    // A C `float` is a coil `float`, widened at the call (#2997).
+                    Some((common::tag::FLOAT32, _)) => float(),
                     _ if Self::extern_sized_int(r) => crate::typechecking::ty::int(),
                     _ => self.parse_type_name(r),
                 })
@@ -14486,7 +14489,7 @@ impl Checker {
                 let (t, aux) = common::decode_tag_operand(*enc);
                 let fty = match t {
                     tag::STRUCT => self.c_struct_record_ty(aux, depth + 1),
-                    tag::FLOAT => float(),
+                    tag::FLOAT | tag::FLOAT32 => float(),
                     tag::STRING => string(),
                     tag::BOOL => boolean(),
                     tag::VOID => unit_ty(),
@@ -14506,7 +14509,7 @@ impl Checker {
         use common::tag;
         match self.ffi_type_tag_from_output(expr) {
             Some((t, _)) if t == tag::VOID => unit_ty(),
-            Some((t, _)) if t == tag::FLOAT => float(),
+            Some((t, _)) if t == tag::FLOAT || t == tag::FLOAT32 => float(),
             Some((t, _)) if t == tag::STRING => string(),
             Some((t, _)) if t == tag::BOOL => boolean(),
             Some((t, id)) if t == tag::STRUCT => self.c_struct_record_ty(id, 0),
