@@ -1,0 +1,68 @@
+// Values that hold a string literal cross threads by pointer (B3.2 of
+// `docs/internals/send-sync.md`): eight threads each get a record whose
+// name is a literal and whose data is 200k numbers. Before B3.2 the literal
+// made the whole record a copy into each thread's heap.
+use io::sync::print;
+use string::format;
+use thread::{spawn, join, Thread};
+
+enum Kind {
+    Plain,
+    Weighted,
+}
+
+class Batch {
+    pub name: string,
+    pub kind: Kind,
+    pub data: Vec<int>,
+}
+
+fn sum(Batch b) -> int {
+    let t = b.name.len();
+    for x in b.data {
+        t += x % 97;
+    }
+    return match b.kind {
+        Kind::Plain => t,
+        Kind::Weighted => t * 2,
+    };
+}
+
+fn main() {
+    let data: Vec<int> = Vec::new();
+    let i = 0;
+    while i < 200000 {
+        data.push(i * 31 % 1009);
+        i = i + 1;
+    }
+    let total = 0;
+    let round = 0;
+    while round < 20 {
+        let b = new Batch(
+            "batch",
+            if round % 2 == 0 {
+                Kind::Plain()
+            } else {
+                Kind::Weighted()
+            },
+            data,
+        );
+        let ts: Vec<Thread> = Vec::new();
+        let k = 0;
+        while k < 8 {
+            match spawn(sum, b) {
+                Result::Ok(t) => ts.push(t),
+                Result::Err(_) => {},
+            }
+            k = k + 1;
+        }
+        for t in ts {
+            total += match join(t) {
+                Result::Ok(v) => v,
+                Result::Err(_) => 0,
+            };
+        }
+        round = round + 1;
+    }
+    let _ = print(format("%i", total));
+}
