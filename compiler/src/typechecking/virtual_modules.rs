@@ -974,6 +974,7 @@ impl VirtualModules {
                 ("rw_release_write", "rw_release_write"),
                 ("rw_load", "rw_load"),
                 ("rw_store", "rw_store"),
+                ("freeze", common::THREAD_FREEZE_NATIVE),
             ]),
         );
 

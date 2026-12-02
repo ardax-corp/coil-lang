@@ -1341,6 +1341,11 @@ impl Checker {
                 };
                 return Scheme::poly(vec![t], vec![], ty);
             }
+            "thread_freeze" => {
+                // `prelude::thread::freeze`: the value, frozen (`Shared::new`).
+                let t = self.counter.fresh();
+                return Scheme::poly(vec![t], vec![], Ty::fun(&[Ty::Var(t)], Ty::Var(t)));
+            }
             "task_spawn" => {
                 // (scope, coroutine) -> task id; the coroutine's type is free.
                 let t = self.counter.fresh();

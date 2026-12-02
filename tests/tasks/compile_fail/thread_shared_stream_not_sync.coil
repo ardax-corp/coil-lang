@@ -1,0 +1,8 @@
+// @expected E0119 — a stream belongs to the thread that opened it, so it is
+// not `Sync` and `Shared::new` refuses it.
+use io::stdout;
+use thread::Shared;
+
+fn main() {
+    let s = Shared::new(stdout());
+}

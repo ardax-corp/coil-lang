@@ -243,6 +243,8 @@ host_groups! {
     69 => |o, r| push_wiring(o, r, crate::thread::PAR_ROOM_WIRING);
     // Append-only after the pool probe: `key_index::map_*` (minor 16).
     70 => |o, r| push_wiring(o, r, crate::map_table::MAP_TABLE_WIRING);
+    // Append-only after the map natives: `thread::Shared`'s freeze (minor 21).
+    71 => |o, r| push_wiring(o, r, crate::frozen::FREEZE_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -662,6 +664,9 @@ fn push_wiring(
             }),
             "env_exit" => HostClosureFn::new(sig, |heap, args| {
                 crate::env::try_host_exit(heap, args).map(Some).map_err(FfiError::Panic)
+            }),
+            common::THREAD_FREEZE_NATIVE => HostClosureFn::new(sig, |heap, args| {
+                crate::frozen::host_freeze(heap, args).map(Some).map_err(FfiError::Panic)
             }),
             // Inside a scope the runtime suspends the task instead of calling it.
             common::CLOCK_SLEEP_MS_NATIVE => HostClosureFn::new(sig, move |heap, args| Ok(Some(host(heap, args)))),
@@ -1345,7 +1350,8 @@ mod tests {
         assert_eq!(names.get(217).map(String::as_str), Some(common::MAP_TABLE_NATIVE));
         assert_eq!(names.get(226).map(String::as_str), Some(common::MAP_CLEAR_NATIVE));
         assert_eq!(names.get(227).map(String::as_str), Some(common::MAP_PUT_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::MAP_WORD_MODE_NATIVE));
+        assert_eq!(names.get(228).map(String::as_str), Some(common::MAP_WORD_MODE_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::THREAD_FREEZE_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1786,7 +1792,11 @@ mod tests {
             registrations.get(end + 92).map(|(n, _)| n.as_str()),
             Some(common::MAP_WORD_MODE_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 93);
+        assert_eq!(
+            registrations.get(end + 93).map(|(n, _)| n.as_str()),
+            Some(common::THREAD_FREEZE_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 94);
     }
 
     #[test]

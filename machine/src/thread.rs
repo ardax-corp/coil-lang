@@ -1259,7 +1259,9 @@ struct Encode {
 }
 
 fn encode_value(heap: &Heap, v: Value, cx: &mut Encode) -> Result<PortableValue, ThreadErrorTag> {
-    if is_immediate_value(heap, v) {
+    // A `thread::Shared` value crosses as its word: every thread reads the
+    // frozen arena in place.
+    if is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
         return Ok(PortableValue::Immediate(v.bits()));
     }
     let addr = v.bits();
@@ -1298,9 +1300,18 @@ fn encode_value(heap: &Heap, v: Value, cx: &mut Encode) -> Result<PortableValue,
             kinds: 0,
         });
     }
+    // `visited` holds the objects on the path from the root: one seen
+    // again there is a cycle, which a copy cannot keep. One reached twice
+    // by two paths (`[s, s]`) is copied twice.
     if !cx.visited.insert(addr) {
         return Err(ThreadErrorTag::NotSendable);
     }
+    let out = encode_object(heap, obj, cx);
+    cx.visited.remove(&addr);
+    out
+}
+
+fn encode_object(heap: &Heap, obj: Object, cx: &mut Encode) -> Result<PortableValue, ThreadErrorTag> {
     match obj {
         Object::String(gc) => Ok(PortableValue::String(gc.as_ref().data.to_string())),
         Object::Array(gc) if gc.as_ref().is_packed() => {

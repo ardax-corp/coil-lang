@@ -1,0 +1,64 @@
+// `thread::Shared`: eight threads look up keys in one table of 200k
+// strings. `Shared::new` copies the table once and each thread reads it in
+// place (`docs/internals/send-sync.md`, "Shared"); without it each `spawn`
+// copies the whole table into the thread's heap. A last argument `copy`
+// runs the copying version, for the comparison.
+use env::args;
+use io::sync::print;
+use string::format;
+use thread::{spawn, join, Shared, Thread};
+
+fn build(int n) -> Vec<string> {
+    let v: Vec<string> = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(format("key-%i", i * 7919 % 1000003));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn probe(readonly Vec<string> t, int seed) -> int {
+    let acc = 0;
+    let i = 0;
+    while i < 2000 {
+        acc = acc + t[(seed * 131 + i * 977) % t.len()].len();
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let table = build(200000);
+    let argv = match args() {
+        Result::Ok(a) => a,
+        Result::Err(_) => Vec::new(),
+    };
+    let copy = argv.len() > 1 && argv[argv.len() - 1] == "copy";
+    let shared = Shared::new(table);
+    let total = 0;
+    let round = 0;
+    while round < 8 {
+        let ts: Vec<Thread<int>> = Vec::new();
+        let w = 0;
+        while w < 8 {
+            if copy {
+                ts.push(
+                    spawn(fn (int s) use (table) => probe(table, s), round * 8 + w).ok() ??
+                    panic "spawn",
+                );
+            } else {
+                ts.push(
+                    spawn(fn (int s) use (shared) => probe(shared.get(), s), round * 8 + w).ok() ??
+                    panic "spawn",
+                );
+            }
+            w = w + 1;
+        }
+        for t in ts {
+            total = total + (join(t).ok() ?? 0);
+        }
+        round = round + 1;
+    }
+    let _ = print(format("%i", total));
+}

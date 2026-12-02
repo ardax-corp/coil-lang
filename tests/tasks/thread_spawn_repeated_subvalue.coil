@@ -1,0 +1,20 @@
+// A value that names one object twice (`[s, s]`) crosses `spawn` and
+// `Shared::new`: the copy walk refuses only a cycle, and copies an object
+// reached by two paths twice.
+use tests::assert;
+use thread::{spawn, join, Shared};
+
+test("spawn a Vec naming one string twice") {
+    let s = "x" + "y";
+    let v: Vec<string> = [s, s];
+    let t = spawn(fn (Vec<string> w) => w[0].len() + w[1].len(), v).ok() ?? panic "spawn";
+    assert!((join(t).ok() ?? -1) == 4);
+}
+
+test("share a Vec naming one string twice") {
+    let s = "x" + "y";
+    let v: Vec<string> = [s, s];
+    let sh = Shared::new(v);
+    assert!(sh.get()[1] == "xy");
+    assert!(sh.get()[0] == sh.get()[1]);
+}
