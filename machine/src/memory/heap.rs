@@ -400,6 +400,10 @@ pub struct Heap {
     /// kept in place while it is open ([`Heap::rc_inc_obj`]); debug and
     /// rc-check builds also guard writes with it ([`EpochWriteScope`]).
     epoch_gen: u8,
+    /// The published chunk span's `[lo, hi)` ([`super::published_span`]),
+    /// for native code's test of a word outside this heap's own span
+    /// ([`HEAP_PUBLISHED_SPAN_OFFSET`]).
+    published_span: *const u64,
 }
 
 /// A runtime's own heap that can borrow the root Heap for a C1 steal job.
@@ -451,6 +455,7 @@ impl Default for Heap {
             epoch_gc_ceiling: 0,
             alloc_lock: ptr::null(),
             epoch_gen: 0,
+            published_span: super::published_span(),
         };
         inline::make_inline_classes(&mut heap.slab);
         heap
@@ -1720,8 +1725,15 @@ impl Heap {
         bytes
     }
 
+    /// Other threads left objects of this heap to free
+    /// ([`Self::drain_remote_frees`]).
+    #[inline]
+    pub fn slab_remote_frees_due(&self) -> bool {
+        self.slab.remote_frees_due()
+    }
+
     pub fn safepoint_due(&self) -> bool {
-        !self.rc_due.is_empty() || self.cycles_due() || self.over_byte_cap()
+        !self.rc_due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due()
     }
 
     /// The heap grew past its threshold since the last cycle collection
@@ -2023,7 +2035,7 @@ impl Heap {
     /// The span check of the typed reads (`fn_at`, `str_at`, `array_at`):
     /// this heap's chunks or a published heap's.
     #[inline]
-    fn typed_may_contain(&self, addr: u64) -> bool {
+    pub(super) fn typed_may_contain(&self, addr: u64) -> bool {
         self.slab.may_contain(addr) || super::published_may_contain(addr)
     }
 
@@ -2470,6 +2482,21 @@ impl Object {
     pub(crate) fn generation(&self) -> u8 {
         // SAFETY: every kind shares the `repr(C)` header at the slot start.
         unsafe { &*(self.addr() as *const GcHeader) }.generation.get()
+    }
+
+    /// Whether another thread's heap may name this object ([`FLAG_XHEAP`]).
+    #[inline]
+    pub fn is_xheap(&self) -> bool {
+        // SAFETY: every kind shares the `repr(C)` header at the slot start.
+        unsafe { &*(self.addr() as *const GcHeader) }.flag(FLAG_XHEAP)
+    }
+
+    /// Mark this object reachable from another thread's heap
+    /// ([`FLAG_XHEAP`]), before any other thread can see it.
+    #[inline]
+    pub fn set_xheap(&self) {
+        // SAFETY: every kind shares the `repr(C)` header at the slot start.
+        unsafe { &*(self.addr() as *const GcHeader) }.set_flag(FLAG_XHEAP, true);
     }
 
     /// Copy-on-write: whether a second place may name this object.
@@ -4757,6 +4784,12 @@ pub const FLAG_PINNED: u8 = 1 << 4;
 /// A `gc::weak` handle names this object: its release clears them
 /// ([`Heap::clear_weaks_to`]).
 pub(super) const FLAG_WEAK_TARGET: u8 = 1 << 5;
+/// Reachable from more than one thread's heap: every thread, its owner's
+/// too, counts it atomically, and a thread that takes its last owner hands
+/// it to the owning heap to free ([`super::remote_free`]). Set before the
+/// object is reachable from another heap and never cleared while it lives
+/// (B2 of `docs/internals/send-sync.md`).
+pub const FLAG_XHEAP: u8 = 1 << 6;
 
 /// A count that never changes: interned and constant objects that live as
 /// long as the program.
@@ -4801,6 +4834,10 @@ pub const HEAP_EPOCH_GEN_OFFSET: i32 = std::mem::offset_of!(Heap, epoch_gen) as 
 /// [`UNIT_ENUM_FAST`] reads the shared immortal variant at `8 * tag` past it,
 /// `0` until [`Heap::immortal_unit_enum`] made it.
 pub const HEAP_UNIT_ENUMS_OFFSET: i32 = std::mem::offset_of!(Heap, unit_enums) as i32;
+/// Byte offset of [`Heap`]'s pointer to the published chunk span's
+/// `[lo, hi)` words: native code's object test reads it for a word outside
+/// the heap's own span, in a program that spawns threads.
+pub const HEAP_PUBLISHED_SPAN_OFFSET: i32 = std::mem::offset_of!(Heap, published_span) as i32;
 /// Offsets of the heap's chunk span `[lo, hi)`: every object lies in it.
 pub const HEAP_SLAB_LO_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_LO_OFFSET) as i32;
 pub const HEAP_SLAB_HI_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_HI_OFFSET) as i32;

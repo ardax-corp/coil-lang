@@ -293,16 +293,30 @@ mod global {
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
     static ROOT: [AtomicPtr<DirLeafPair>; DIR_LEN] = [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_LEN];
-    /// `[lo, hi)` of every published chunk ever: a cheap reject that only
-    /// grows.
-    static LO: AtomicU64 = AtomicU64::new(u64::MAX);
-    static HI: AtomicU64 = AtomicU64::new(0);
     /// Set once any heap publishes, so a program that never shares pays one
     /// load on a lookup miss.
     static ANY: AtomicBool = AtomicBool::new(false);
     /// Heap ids in use, 1..=254 (0: unpublished; 255 is the shared owner
     /// mark of B2.2).
     static IDS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+    /// Per heap id: the objects another thread took the last owner of,
+    /// for the owning heap to free ([`super::remote_free`]).
+    static REMOTE: [Remote; 256] = [const { Remote { due: AtomicBool::new(false), list: Mutex::new(Vec::new()) } }; 256];
+
+    struct Remote {
+        due: AtomicBool,
+        list: Mutex<Vec<u64>>,
+    }
+
+    /// `[lo, hi)` of every published chunk ever: a cheap reject that only
+    /// grows. Native code's object test reads it too
+    /// ([`super::published_span`]).
+    #[repr(C)]
+    pub(super) struct Span {
+        pub(super) lo: AtomicU64,
+        pub(super) hi: AtomicU64,
+    }
+    pub(super) static SPAN: Span = Span { lo: AtomicU64::new(u64::MAX), hi: AtomicU64::new(0) };
 
     const PTR_MASK: u64 = (1 << 56) - 1;
 
@@ -314,7 +328,26 @@ mod global {
     }
 
     pub(super) fn free_id(id: u8) {
+        let r = &REMOTE[id as usize];
+        r.list.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        r.due.store(false, Ordering::Release);
         IDS.lock().unwrap_or_else(|e| e.into_inner())[id as usize] = false;
+    }
+
+    pub(super) fn remote_push(id: u8, addr: u64) {
+        let r = &REMOTE[id as usize];
+        r.list.lock().unwrap_or_else(|e| e.into_inner()).push(addr);
+        r.due.store(true, Ordering::Release);
+    }
+
+    pub(super) fn remote_due(id: u8) -> bool {
+        id != 0 && REMOTE[id as usize].due.load(Ordering::Acquire)
+    }
+
+    pub(super) fn remote_take(id: u8) -> Vec<u64> {
+        let r = &REMOTE[id as usize];
+        r.due.store(false, Ordering::Release);
+        std::mem::take(&mut *r.list.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn split(addr: u64) -> Option<(usize, usize)> {
@@ -360,8 +393,8 @@ mod global {
             let placed = pair.iter().any(|e| e.compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire).is_ok());
             assert!(placed, "more than two published chunks in one 64 KiB bucket");
         }
-        LO.fetch_min(start, Ordering::AcqRel);
-        HI.fetch_max(start + CHUNK as u64, Ordering::AcqRel);
+        SPAN.lo.fetch_min(start, Ordering::AcqRel);
+        SPAN.hi.fetch_max(start + CHUNK as u64, Ordering::AcqRel);
         ANY.store(true, Ordering::Release);
     }
 
@@ -384,7 +417,7 @@ mod global {
 
     #[inline]
     pub(super) fn may_contain(addr: u64) -> bool {
-        ANY.load(Ordering::Acquire) && addr >= LO.load(Ordering::Acquire) && addr < HI.load(Ordering::Acquire)
+        ANY.load(Ordering::Acquire) && addr >= SPAN.lo.load(Ordering::Acquire) && addr < SPAN.hi.load(Ordering::Acquire)
     }
 
     /// The id of the published heap with an object slot at `addr`.
@@ -428,6 +461,22 @@ type DirLeafPair = [[AtomicU64; 2]; DIR_LEN];
 #[inline]
 pub fn published_owner(addr: u64) -> Option<u8> {
     global::owner_of_slot(addr)
+}
+
+/// Another thread took the last owner of the object at `addr`, of a
+/// published heap: it goes on that heap's list, which the heap frees at
+/// its next safepoint ([`Slab::take_remote_frees`]). `false` when no
+/// published heap owns `addr`.
+pub fn remote_free(addr: u64) -> bool {
+    let Some(id) = global::owner_of_slot(addr) else { return false };
+    global::remote_push(id, addr);
+    true
+}
+
+/// The address of the published chunk span's `[lo, hi)` words, which a
+/// heap hands native code ([`super::HEAP_PUBLISHED_SPAN_OFFSET`]).
+pub fn published_span() -> *const u64 {
+    std::ptr::from_ref(&global::SPAN).cast()
 }
 
 /// Whether `addr` lies in the span of the published heaps' chunks (a cheap
@@ -556,6 +605,21 @@ impl Slab {
             }
         }
         self.chunks.published
+    }
+
+    /// Whether other threads left objects of this slab to free
+    /// ([`remote_free`]).
+    #[inline]
+    pub fn remote_frees_due(&self) -> bool {
+        global::remote_due(self.chunks.published)
+    }
+
+    /// The objects other threads left to free, emptying the list.
+    pub fn take_remote_frees(&self) -> Vec<u64> {
+        if self.chunks.published == 0 {
+            return Vec::new();
+        }
+        global::remote_take(self.chunks.published)
     }
 
     /// This slab's heap id, 0 while unpublished.

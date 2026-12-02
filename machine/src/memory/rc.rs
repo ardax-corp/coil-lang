@@ -128,7 +128,7 @@ impl Heap {
     /// mutators may share the object.
     #[inline]
     pub(crate) fn rc_inc_obj(&self, o: Object) {
-        if self.alloc_lock.is_null() {
+        if self.alloc_lock.is_null() && !o.is_xheap() {
             o.rc_inc();
         } else {
             o.header().inc_shared();
@@ -144,9 +144,57 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn rc_dec_obj(&self, o: Object) -> bool {
         if self.alloc_lock.is_null() {
+            if o.is_xheap() {
+                return self.rc_dec_xheap(o);
+            }
             return o.rc_dec();
         }
         self.rc_dec_obj_epoch(o)
+    }
+
+    /// [`Self::rc_dec_obj`] of an object other threads' heaps may name
+    /// ([`FLAG_XHEAP`]): an atomic decrement. Whether this heap frees it
+    /// now: the last owner of one of its own objects; another heap's goes
+    /// to that heap's list ([`crate::memory::remote_free`]).
+    #[inline(never)]
+    fn rc_dec_xheap(&self, o: Object) -> bool {
+        if !o.header().dec_shared() {
+            return false;
+        }
+        // See what the other owners wrote before their decrements.
+        std::sync::atomic::fence(Ordering::Acquire);
+        self.rc_keep_foreign(o)
+    }
+
+    /// `o` lost its last owner on this thread: `true` when it is this
+    /// heap's to free, else it goes to its owning heap's list.
+    fn rc_keep_foreign(&self, o: Object) -> bool {
+        if self.slab.contains_slot(o.addr()) {
+            return true;
+        }
+        let handed = crate::memory::remote_free(o.addr());
+        debug_assert!(handed, "an object of no live heap lost its last owner");
+        false
+    }
+
+    /// Free what other threads left to this heap ([`crate::memory::remote_free`]):
+    /// objects whose last owner went elsewhere. Waits while a steal epoch
+    /// is open. Returns how many objects it freed.
+    pub fn drain_remote_frees(&mut self) -> usize {
+        if !self.slab.remote_frees_due() || self.epoch_stw || !self.alloc_lock.is_null() {
+            return 0;
+        }
+        let mut n = 0;
+        for addr in self.slab.take_remote_frees() {
+            // SAFETY: a slot of this heap whose last owner went, untouched
+            // since: nothing else frees it.
+            if let Some(o) = unsafe { Object::from_header(addr) }
+                && o.rc_count() == 0
+            {
+                n += self.rc_release(o);
+            }
+        }
+        n + self.rc_release_pending()
     }
 
     /// [`Self::rc_dec_obj`] while a steal epoch is open.
@@ -154,6 +202,12 @@ impl Heap {
     fn rc_dec_obj_epoch(&self, o: Object) -> bool {
         if !o.header().dec_shared() {
             return false;
+        }
+        if o.is_xheap() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if !self.rc_keep_foreign(o) {
+                return false;
+            }
         }
         if !self.epoch_born(o) {
             self.rc_log_zero(o);
@@ -170,6 +224,9 @@ impl Heap {
     /// ([`Self::rc_epoch_free`]), at the epoch's end when not.
     pub fn rc_epoch_zero(&self, w: Value) {
         if let Some(o) = self.rc_object(w) {
+            if o.is_xheap() && !self.rc_keep_foreign(o) {
+                return;
+            }
             if self.epoch_born(o) {
                 self.rc_epoch_free(o);
             } else {
@@ -561,7 +618,7 @@ impl Heap {
     pub(super) fn rc_object_of_kind(&self, v: Value, kind: u8) -> Option<Object> {
         if kind == common::WORD_POINTER {
             let addr = v.heap_addr() & !1;
-            if addr == 0 || !addr.is_multiple_of(8) || !self.slab.may_contain(addr) {
+            if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
                 return None;
             }
             // SAFETY: a pointer word in the slab's range is a live object's
@@ -826,7 +883,19 @@ impl Heap {
             let v = unsafe { *ptr.add(i) };
             let o = if let Some(sf) = &strings {
                 let addr = v.heap_addr() & !1;
-                if addr == 0 || !addr.is_multiple_of(8) || !self.slab.may_contain(addr) {
+                if addr == 0 || !addr.is_multiple_of(8) {
+                    continue;
+                }
+                if !self.slab.may_contain(addr) {
+                    // Another heap's object: counted, never freed here.
+                    if !crate::memory::published_may_contain(addr) {
+                        continue;
+                    }
+                    // SAFETY: as below.
+                    let Some(o) = (unsafe { Object::from_header(addr) }) else { continue };
+                    if self.rc_dec_obj(o) {
+                        stack.push(o);
+                    }
                     continue;
                 }
                 // SAFETY: a pointer word in the slab's range is a live
@@ -1002,7 +1071,7 @@ impl Heap {
     #[inline(always)]
     fn rc_typed(&self, v: Value) -> Option<Object> {
         let addr = v.heap_addr() & !1;
-        if addr == 0 || !addr.is_multiple_of(8) || !self.slab.may_contain(addr) {
+        if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: the slab's span stays mapped and the word names a slot start.
@@ -1025,6 +1094,7 @@ impl Heap {
             && !self.epoch_stw
             && self.alloc_lock.is_null()
             && o.rc_count() == 1
+            && !o.is_xheap()
             && !o.is_weak_target()
             && !o.is_pinned()
             && !self.finalizer_object(o);
@@ -1507,6 +1577,62 @@ mod tests {
         heap.exit_epoch_stw();
         assert_eq!(old.rc_count(), 1, "the array's owner came and went");
         assert_eq!(heap.live_object_count(), live);
+    }
+
+    /// B2.2: eight threads, each on a heap of its own, count one graph of
+    /// a published heap (marked [`FLAG_XHEAP`]) at once; whoever takes the
+    /// last owner, the owning heap frees the graph whole.
+    #[test]
+    fn threads_count_one_shared_graph_and_its_heap_frees_it() {
+        const THREADS: u32 = 8;
+        let mut heap = Heap::default();
+        heap.set_rc_counting(true);
+        heap.set_rc_frees(true);
+        heap.publish();
+        let live = heap.live_object_count();
+        let strings: Vec<Object> = (0..16).map(|i| heap.alloc(ObjString::from(format!("s{i}").as_str()), Object::String).0).collect();
+        let words = strings.iter().map(|o| Value::from(o.addr())).collect();
+        let (arr, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_POINTER), Object::Array);
+        for &o in strings.iter().chain([&arr]) {
+            o.rc_set_count(1);
+            o.set_shared();
+            o.set_xheap();
+        }
+        // One owner per thread, besides this one.
+        arr.rc_set_count(1 + THREADS);
+        let (arr_addr, first) = (arr.addr(), strings[0].addr());
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut mine = Heap::default();
+                    mine.set_rc_counting(true);
+                    mine.set_rc_frees(true);
+                    // SAFETY: this thread owns one count of the array.
+                    let a = unsafe { Object::from_header(arr_addr) }.unwrap();
+                    let s = mine.find_object_by_addr(first).expect("another heap's object reads in place");
+                    for _ in 0..20_000 {
+                        mine.rc_inc_obj(a);
+                        mine.rc_inc_obj(s);
+                        assert!(!mine.rc_dec_obj(s));
+                        assert!(!mine.rc_dec_obj(a), "the array keeps other owners");
+                    }
+                    // Never this heap's to free: its heap's, at its next drain.
+                    assert!(!mine.rc_dec_obj(a));
+                })
+            })
+            .collect();
+        let last_here = heap.rc_dec_obj(arr);
+        for t in threads {
+            t.join().unwrap();
+        }
+        if last_here {
+            heap.rc_release(arr);
+        } else {
+            assert!(heap.slab_remote_frees_due(), "the last thread left the array to its heap");
+            heap.drain_remote_frees();
+        }
+        assert!(!heap.slab_remote_frees_due());
+        assert_eq!(heap.live_object_count(), live, "the array and every string it named are freed");
     }
 
     #[test]
