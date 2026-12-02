@@ -407,3 +407,38 @@ V3f v3f_add(V3f a, V3f b) {
 float scaled_value(Scaled s) {
     return s.r * (float)s.n;
 }
+
+/* Structs with fixed-size array fields: a 4x4 matrix passed in memory, a
+ * byte array beside an int in one register, a float pair in registers. */
+typedef struct {
+    float m[16];
+} Mat4;
+
+typedef struct {
+    uint8_t c[4];
+    int32_t id;
+} Rgba;
+
+typedef struct {
+    float xy[2];
+} P2;
+
+Mat4 mat4_scale(Mat4 a, float k) {
+    for (int i = 0; i < 16; i++) a.m[i] *= k;
+    return a;
+}
+
+float mat4_trace(Mat4 a) {
+    return a.m[0] + a.m[5] + a.m[10] + a.m[15];
+}
+
+Rgba rgba_bump(Rgba p) {
+    for (int i = 0; i < 4; i++) p.c[i] += 1;
+    p.id *= 2;
+    return p;
+}
+
+P2 p2_swap(P2 p) {
+    P2 r = {{p.xy[1], p.xy[0]}};
+    return r;
+}

@@ -4245,6 +4245,10 @@ pub enum FfiType {
     /// A 32-bit C `float`: a coil `float` narrowed on the way in, widened on
     /// the way out.
     Float32,
+    /// A fixed-size C array `elem[len]` in an `extern struct` field: the
+    /// element's tag (a number or bool) and the length. Its value is a
+    /// coil `[T; len]`.
+    Array(u32, u32),
 }
 
 impl FfiType {
@@ -4268,6 +4272,10 @@ impl FfiType {
             x if x == t::BYTES => Self::Bytes,
             x if x == t::CONST_BYTES => Self::ConstBytes,
             x if x == t::FLOAT32 => Self::Float32,
+            x if x == t::ARRAY => {
+                let (elem, len) = common::decode_array_aux(aux);
+                Self::Array(elem, len)
+            }
             _ => Self::Int,
         }
     }
@@ -4293,18 +4301,28 @@ impl FfiType {
             Self::Bytes => t::BYTES,
             Self::ConstBytes => t::CONST_BYTES,
             Self::Float32 => t::FLOAT32,
+            Self::Array(..) => t::ARRAY,
         }
     }
 
     pub fn aux(&self) -> u32 {
         match self {
             Self::Callback(id) | Self::Struct(id) => *id,
+            Self::Array(elem, len) => common::encode_array_aux(*elem, *len).unwrap_or(0),
             _ => 0,
         }
     }
 
     pub fn is_void(self) -> bool {
         matches!(self, Self::Void)
+    }
+
+    /// A C array's `(element type, length)`.
+    pub fn as_array(self) -> Option<(FfiType, usize)> {
+        match self {
+            Self::Array(elem, len) => Some((Self::from_tag(elem, 0), len as usize)),
+            _ => None,
+        }
     }
 }
 
