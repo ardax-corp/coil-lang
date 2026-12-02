@@ -118,11 +118,13 @@ object there is old, immortal and marked shared, so no thread ever changes
 a count in it, and a write through any name would copy out first. The field
 of the handle holds the arena word.
 
-- **Reads.** `Heap::find_object_by_addr` falls back to the arena when the
-  address is not a slot of the heap's own slab, and `fn_at`, `str_at`,
-  `array_at` and `may_be_ref` take the arena's span too, so equality,
-  hashing, printing and indexing read an arena object like one of the
-  heap's own. Native code reads fields through the pointer as always.
+- **Reads.** The arena heap is published in the process-wide chunk
+  directory (below). `Heap::find_object_by_addr` falls back to that
+  directory when the address is not a slot of the heap's own slab, and
+  `fn_at`, `str_at`, `array_at` and `may_be_ref` take the published span
+  too, so equality, hashing, printing and indexing read an arena object
+  like one of the heap's own. Native code reads fields through the pointer
+  as always.
 - **Counts.** Native count ops and the runtime's typed count paths test the
   heap's own span; an arena object may lie inside it (chunks are mapped one
   by one), and then its header says immortal, which every count op checks
@@ -133,5 +135,35 @@ of the handle holds the arena word.
   uncounted word into it at any time. A program that freezes in a loop
   grows it; `Shared` is for values made once and read many times.
 
-The copy keeps the `spawn` walk's limits: a value whose graph reaches one
-object twice is refused (`NotSendable`, a panic in `Shared::new`).
+The copy keeps the `spawn` walk's limits: a value whose graph closes a cycle
+is refused (`NotSendable`, a panic in `Shared::new`); one that reaches an
+object twice (a DAG) gets a copy per name.
+
+## Thread heaps that share objects (B2)
+
+The plan (option B, step B2) keeps a heap per thread and lets threads name
+each other's objects instead of copying them. In place so far:
+
+- **Process-wide chunk directory** (B2.1, `machine/src/memory/slab.rs`,
+  `mod global`). `Heap::publish` gives a heap an id (1 to 254) and puts each
+  of its chunks, then and later, in one radix keyed by `addr >> 16`, each
+  bucket two words `(id << 56) | chunk entry`, written by compare-and-swap.
+  `published_owner(addr)` says which published heap has an object slot
+  there; `published_may_contain` is its cheap reject (a span that only
+  grows, and a flag no program that never publishes sets). A slab's drop
+  takes its chunks out and frees its id. A published heap must outlive
+  every thread that may still hold a word into it.
+- **Atomic counts for shared objects** (B2.2). `FLAG_XHEAP` in the header
+  flags marks an object another thread's heap may name. Every thread, its
+  owner's too, counts such an object atomically (`Heap::rc_inc_obj`,
+  `rc_dec_obj`). A thread that takes the last owner of another heap's
+  object hands it to that heap (`remote_free`, a list per heap id); the
+  owner frees it at its next safepoint (`Heap::drain_remote_frees`), so a
+  `drop` it owes runs on its own thread. Its words are released there, and
+  what they name is counted the same way. The cycle collector treats such
+  an object as live. Native code tests the flag only in a program that
+  calls `thread_spawn` (`Plan::shares` in `coil-native`): there an inline
+  count op sends a flagged object to the runtime, and the object test
+  takes words in the published span too. Other programs pay nothing.
+  Nothing sets the flag yet; B2.3 moves `spawn`, `send`, locks and
+  statics onto a marking walk that does.
