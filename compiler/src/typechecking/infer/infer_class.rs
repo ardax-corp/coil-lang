@@ -1439,6 +1439,11 @@ impl Checker {
                             .or_default()
                             .insert(name.to_string());
                     }
+                    // A forward call instantiated the stub's parameters.
+                    if let Some((_, stub)) = self.methods.get(&owner_key).and_then(|m| m.get(*name)) {
+                        let stub = stub.clone();
+                        self.param_reqs.alias_scheme(&stub, &scheme);
+                    }
                     self.methods
                         .entry(owner_key.clone())
                         .or_default()

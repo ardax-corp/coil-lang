@@ -84,6 +84,10 @@ pub(in crate::typechecking::infer) struct ParamRequirements {
     required: HashMap<TyVarId, Vec<Requirement>>,
     /// A forward stub's type parameter → the parameter of the body it stands for.
     aliases: HashMap<TyVarId, TyVarId>,
+    /// A forward stub's scheme type → the type of the scheme that replaced
+    /// it (an inherent method called before its impl is checked): an
+    /// instantiation of the stub is one of the method.
+    scheme_aliases: Vec<(Ty, Ty)>,
     /// Enclosing functions of the recorded sites; `stack` indexes into it.
     fns: Vec<FnCtx>,
     stack: Vec<usize>,
@@ -163,6 +167,17 @@ impl ParamRequirements {
             if s != p {
                 self.aliases.insert(s, p);
             }
+        }
+    }
+
+    /// A method's forward stub scheme `stub` is `real`.
+    pub(super) fn alias_scheme(&mut self, stub: &Scheme, real: &Scheme) {
+        if stub.bounds.is_empty() || stub.bounds.len() != real.bounds.len() {
+            return;
+        }
+        self.alias(&stub.bounds, &real.bounds);
+        if stub.ty != real.ty {
+            self.scheme_aliases.push((stub.ty.clone(), real.ty.clone()));
         }
     }
 
@@ -310,7 +325,7 @@ impl Checker {
                     };
                     for req in reqs {
                         if let (Some(want), Some(have)) = (&req.scheme_ty, &inst.scheme_ty)
-                            && apply_ty_prune(&self.subst, have) != *want
+                            && self.instantiated_scheme_ty(have) != *want
                         {
                             continue;
                         }
@@ -331,6 +346,17 @@ impl Checker {
                 }
             }
         }
+    }
+
+    /// The type of the scheme an instantiation was of, a forward stub's
+    /// replaced by the real scheme's.
+    fn instantiated_scheme_ty(&self, have: &Ty) -> Ty {
+        let have = apply_ty_prune(&self.subst, have);
+        self.param_reqs
+            .scheme_aliases
+            .iter()
+            .find(|(stub, _)| apply_ty_prune(&self.subst, stub) == have)
+            .map_or(have, |(_, real)| apply_ty_prune(&self.subst, real))
     }
 
     fn report_use(&mut self, ty: &Ty, why: Failure, prop: Prop, kind: &UseKind, range: Range<usize>) {
