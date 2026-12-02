@@ -111,6 +111,11 @@ fn run_on(rt: &mut Runtime, job: Job) {
         // spawner's, which has the table already and which other workers
         // read while this one runs (#2908).
         rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+        if !shared {
+            // A thread's own heap: values cross to and from it by pointer
+            // (B2.3).
+            rt.heap.owned_mut().publish_for_threads();
+        }
         rt.live_threads = Arc::clone(&live_threads);
         rt.reactor = Arc::clone(&reactor);
         rt.io_reactor = Arc::clone(&io_reactor);
