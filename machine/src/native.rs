@@ -2286,6 +2286,13 @@ pub unsafe extern "C" fn coil_native_string(ctx: *mut NativeCtx, idx: u64) -> u6
         return unsafe { bail(ctx) };
     };
     let data = unsafe { &*c.strings.add(idx as usize) };
+    // A heap that shares objects takes the frozen arena's copy, which any
+    // thread names in place (B3.2).
+    if heap.shares_objects() {
+        let handle = common::Value::from(crate::frozen::program_string(data).addr());
+        unsafe { *c.string_cache.add(idx as usize) = handle };
+        return handle.bits();
+    }
     let s = heap.intern_str(data);
     // A program string is constant data: counts leave it to the program's end.
     if heap.rc_counting() {

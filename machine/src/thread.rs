@@ -75,7 +75,8 @@ thread_local! {
     static PORTABLE_ENCODE_COUNT: AtomicU64 = const { AtomicU64::new(0) };
 }
 
-/// Times [`value_to_portable`] ran on this thread (C1/C2 prove: shared spawn stays 0).
+/// Graph copies a crossing made on this thread ([`encode_root`]); a word
+/// that names no object is none. Tests use it to tell a copy from a share.
 pub fn portable_encode_count() -> u64 {
     PORTABLE_ENCODE_COUNT.with(|c| c.load(Ordering::Relaxed))
 }
@@ -1211,9 +1212,12 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
     if !statics && let Some(w) = share_root(heap, v) {
         return Ok(PortableValue::Shared(w));
     }
-    PORTABLE_ENCODE_COUNT.with(|c| {
-        c.fetch_add(1, Ordering::Relaxed);
-    });
+    // A copy of a graph, not of a word that names none.
+    if !is_immediate_value(heap, v) {
+        PORTABLE_ENCODE_COUNT.with(|c| {
+            c.fetch_add(1, Ordering::Relaxed);
+        });
+    }
     let mut cx = Encode {
         visited: HashSet::default(),
         statics,
@@ -1228,9 +1232,11 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 /// atomically from then on), and the word gains the owner it crosses with.
 /// `None`: copy it instead. That is a value with no object, or one that
 /// reaches an object that cannot be shared: one written in place by design
-/// (an identity class, a pinned object), one this heap keeps for the
-/// program's life (a constant string, a unit variant from before the first
-/// spawn), or a kind no copy takes either (a function, a stream).
+/// (an identity class, a pinned object), an immortal one of a heap that may
+/// go before the receiver (a thread's constant from before its first
+/// spawn), or a kind no copy takes either (a function, a stream). The main
+/// heap's constants cross unmarked ([`Heap::constant_for_threads`]), and a
+/// heap that shares objects takes its constants from the frozen arena.
 ///
 /// The walk stops at an object marked before: everything it names was
 /// marked with it, and an object so marked is never written in place
@@ -1252,7 +1258,9 @@ fn share_root(heap: &Heap, v: Value) -> Option<SharedWord> {
     let mut marked = Vec::new();
     let mut shareable = true;
     while let Some(o) = stack.pop() {
-        if o.is_xheap() {
+        // Marked before, or a constant of the main heap, which other
+        // threads name in place unmarked.
+        if o.is_xheap() || heap.constant_for_threads(o) {
             continue;
         }
         if o.rc_count() == crate::memory::COUNT_IMMORTAL || o.is_pinned() {
@@ -1313,6 +1321,10 @@ fn encode_value(heap: &Heap, v: Value, cx: &mut Encode) -> Result<PortableValue,
     let Some(obj) = heap.find_object_by_addr(addr) else {
         return Ok(PortableValue::Immediate(v.bits()));
     };
+    // So does a constant of the main heap, which outlives the receiver.
+    if !cx.statics && heap.shares_objects() && heap.constant_for_threads(obj) {
+        return Ok(PortableValue::Immediate(v.bits()));
+    }
     // Host handles share an `Arc` — no heap graph to traverse, and the same
     // handle may appear twice in a tuple/record without being a cycle.
     match &obj {

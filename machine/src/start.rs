@@ -68,6 +68,8 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
         crate::io::set_shared_print_redirect(shared_print.clone());
     }
     let mut rt = runtime_for(&program, start);
+    // The main heap: it outlives the threads `finish` joins.
+    rt.heap.get_mut().set_lives_for_program();
     rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
     let driver_program = DriverProgram {
         startup: Arc::clone(&program.startup),
