@@ -58,8 +58,9 @@ type DirLeaf = [AtomicU64; DIR_LEN];
 /// (shared-heap workers) only see indices that `ChunkTable::get` resolves.
 struct ChunkDir {
     root: AtomicPtr<[AtomicPtr<DirLeaf>; DIR_LEN]>,
-    /// Allocated leaves, for `Drop` (writer-only; readers never touch it).
-    leaves: std::cell::UnsafeCell<Vec<*mut DirLeaf>>,
+    /// Allocated leaves and their root slots, for `Drop` (writer-only;
+    /// readers never touch it).
+    leaves: std::cell::UnsafeCell<Vec<(usize, *mut DirLeaf)>>,
 }
 
 impl ChunkDir {
@@ -76,13 +77,33 @@ impl ChunkDir {
         (hi < DIR_LEN).then_some((hi, (key as usize) & (DIR_LEN - 1)))
     }
 
+    /// A zeroed level: one a dropped heap gave back ([`reuse`]), else
+    /// mapped as a chunk is (fresh pages, resident once touched). Through
+    /// the allocator, a heap made after another was dropped (a job's, B2.4)
+    /// would get the freed block back and pay to zero all of it.
     fn zeroed<T>() -> *mut T {
-        let layout = Layout::new::<T>();
-        let p = unsafe { std::alloc::alloc_zeroed(layout) };
-        if p.is_null() {
-            std::alloc::handle_alloc_error(layout);
+        const { assert!(std::mem::size_of::<T>() == reuse::LEVEL) };
+        reuse::take(reuse::Kind::Level).unwrap_or_else(|| map_chunk(reuse::LEVEL)).cast()
+    }
+
+    /// Take the entries [`Self::insert`] made for the chunk at `start` out
+    /// again, so the levels go back zeroed ([`Self::drop`]).
+    fn clear(&self, start: u64) {
+        let root = self.root.load(Ordering::Acquire);
+        if root.is_null() {
+            return;
         }
-        p.cast()
+        let mut key_addr = start & !0xffff;
+        while key_addr < start + CHUNK as u64 {
+            let Some((hi, lo)) = Self::split(key_addr) else {
+                return;
+            };
+            let leaf = unsafe { &(*root)[hi] }.load(Ordering::Acquire);
+            if !leaf.is_null() {
+                unsafe { &(*leaf)[lo] }.store(0, Ordering::Relaxed);
+            }
+            key_addr += 1 << 16;
+        }
     }
 
     /// Single writer, like [`ChunkTable::push`].
@@ -103,7 +124,7 @@ impl ChunkDir {
             if leaf.is_null() {
                 leaf = Self::zeroed();
                 // SAFETY: single writer; `leaves` is only read by `Drop`.
-                unsafe { (*self.leaves.get()).push(leaf) };
+                unsafe { (*self.leaves.get()).push((hi, leaf)) };
                 slot.store(leaf, Ordering::Release);
             }
             let entry = unsafe { &(*leaf)[lo] };
@@ -145,11 +166,14 @@ impl Drop for ChunkDir {
         if root.is_null() {
             return;
         }
+        // The table cleared every entry ([`ChunkTable::drop`]): with their
+        // root slots cleared too, the levels go back zeroed.
         unsafe {
-            for &leaf in (*self.leaves.get()).iter() {
-                std::alloc::dealloc(leaf.cast(), Layout::new::<DirLeaf>());
+            for &(hi, leaf) in (*self.leaves.get()).iter() {
+                (*root)[hi].store(std::ptr::null_mut(), Ordering::Relaxed);
+                reuse::give(reuse::Kind::Level, leaf.cast());
             }
-            std::alloc::dealloc(root.cast(), Layout::new::<[AtomicPtr<DirLeaf>; DIR_LEN]>());
+            reuse::give(reuse::Kind::Level, root.cast());
         }
     }
 }
@@ -266,6 +290,9 @@ impl ChunkTable {
 
 impl Drop for ChunkTable {
     fn drop(&mut self) {
+        for c in self.segments().flatten() {
+            self.dir.clear(c.ptr as u64);
+        }
         for (k, seg) in self.segs.iter().enumerate() {
             let seg = seg.load(Ordering::Relaxed);
             if !seg.is_null() {
@@ -829,7 +856,7 @@ impl Slab {
             self.set_released(i, false);
             i
         } else {
-            let ptr = map_chunk(CHUNK);
+            let ptr = reuse::chunk();
             let first_off = align_up(ptr as usize, align) - ptr as usize;
             self.chunks.push(Chunk {
                 ptr,
@@ -1268,7 +1295,7 @@ impl Slab {
             self.set_released(i, false);
             return self.carve_slots(ptr, slot_size, align, false);
         }
-        let ptr = map_chunk(CHUNK);
+        let ptr = reuse::chunk();
         self.carve_slots(ptr, slot_size, align, true)
     }
 
@@ -1289,7 +1316,7 @@ impl Slab {
         } else {
             None
         };
-        let ptr = reused.unwrap_or_else(|| map_chunk(CHUNK));
+        let ptr = reused.unwrap_or_else(reuse::chunk);
         let first = align_up(ptr as usize, align);
         if reused.is_none() {
             self.chunks.push(Chunk {
@@ -1388,8 +1415,81 @@ impl Drop for Slab {
             global::free_id(id);
         }
         for c in self.chunks.segments().flatten() {
-            unmap(c.ptr, CHUNK);
+            reuse::give(reuse::Kind::Chunk, c.ptr);
         }
+    }
+}
+
+/// Memory a dropped heap gives back for the next heap to take: its 64 KiB
+/// chunks, and its [`ChunkDir`] levels, which it zeroed. A job's heap lives
+/// as long as the job (an auto-par chunk, B2.4), and mapping and unmapping
+/// each chunk anew costs more than the job's own work on a small one; an
+/// unmap stops every thread to flush its TLB as well. A bounded stock: what
+/// does not fit is unmapped.
+mod reuse {
+    use std::sync::Mutex;
+
+    use super::{CHUNK, map_chunk, unmap};
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Kind {
+        Chunk,
+        /// A [`super::ChunkDir`] root or leaf: both [`LEVEL`] bytes.
+        Level,
+    }
+
+    pub(super) const LEVEL: usize = std::mem::size_of::<super::DirLeaf>();
+    const _: () = assert!(std::mem::size_of::<[std::sync::atomic::AtomicPtr<super::DirLeaf>; super::DIR_LEN]>() == LEVEL);
+
+    /// At most this many chunks (16 MiB) and levels wait.
+    const CHUNKS: usize = 256;
+    const LEVELS: usize = 32;
+
+    static STOCK: [Mutex<Vec<usize>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+    fn stock(kind: Kind) -> (&'static Mutex<Vec<usize>>, usize) {
+        match kind {
+            Kind::Chunk => (&STOCK[0], CHUNKS),
+            Kind::Level => (&STOCK[1], LEVELS),
+        }
+    }
+
+    fn len_of(kind: Kind) -> usize {
+        match kind {
+            Kind::Chunk => CHUNK,
+            Kind::Level => LEVEL,
+        }
+    }
+
+    /// A zeroed block of `kind` from the stock, if one waits.
+    pub(super) fn take(kind: Kind) -> Option<*mut u8> {
+        let (stock, _) = stock(kind);
+        let ptr = stock.lock().unwrap_or_else(|e| e.into_inner()).pop()? as *mut u8;
+        if let Kind::Chunk = kind {
+            // A chunk comes back with its objects in it: an untouched slot
+            // must read as a poisoned header (`kind == 0`).
+            // SAFETY: a whole chunk nothing else names.
+            unsafe { std::ptr::write_bytes(ptr, 0, CHUNK) };
+        }
+        Some(ptr)
+    }
+
+    /// Give `ptr` (a block of `kind`, a level zeroed) back to the stock, or
+    /// unmap it when the stock is full.
+    pub(super) fn give(kind: Kind, ptr: *mut u8) {
+        let (stock, cap) = stock(kind);
+        let mut s = stock.lock().unwrap_or_else(|e| e.into_inner());
+        if s.len() < cap {
+            s.push(ptr as usize);
+            return;
+        }
+        drop(s);
+        unmap(ptr, len_of(kind));
+    }
+
+    /// A chunk: from the stock, else a new mapping.
+    pub(super) fn chunk() -> *mut u8 {
+        take(Kind::Chunk).unwrap_or_else(|| map_chunk(CHUNK))
     }
 }
 
