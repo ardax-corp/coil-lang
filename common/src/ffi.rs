@@ -23,8 +23,11 @@ pub mod tag {
     /// Read-only byte view (`string` or `Vec<byte>`): passed as `const uint8_t *`,
     /// never copied back; a string is lent in place.
     pub const CONST_BYTES: u32 = 16;
+    /// A 32-bit C `float`: a coil `float` narrowed for an argument or a
+    /// struct field and widened back for a result (#2997).
+    pub const FLOAT32: u32 = 17;
     /// Highest tag; operands above it carry an aux id (see [`super::encode_tag_operand`]).
-    pub const LAST: u32 = CONST_BYTES;
+    pub const LAST: u32 = FLOAT32;
 }
 
 pub const BUILTIN_FFI_TYPE_ENUM: &str = "FFIType";
@@ -32,7 +35,7 @@ pub const BUILTIN_FFI_TYPE_ENUM: &str = "FFIType";
 /// Built-in `FFIType` variant names in tag order (must match runtime decoder).
 pub const BUILTIN_FFI_TYPE_VARIANTS: &[&str] = &[
     "Int", "Float", "String", "Void", "Bool", "Int8", "Int16", "Int32", "UInt8", "UInt16",
-    "UInt32", "UInt64", "Ptr", "Callback", "Struct", "Bytes", "ConstBytes",
+    "UInt32", "UInt64", "Ptr", "Callback", "Struct", "Bytes", "ConstBytes", "Float32",
 ];
 
 /// Map a bare type name (extern blocks, aliases) to a tag.
@@ -40,6 +43,7 @@ pub fn tag_from_type_name(name: &str) -> Option<u32> {
     match name.to_ascii_lowercase().as_str() {
         "int" | "int64" | "i64" => Some(tag::INT),
         "float" | "f64" | "double" => Some(tag::FLOAT),
+        "float32" => Some(tag::FLOAT32),
         "string" | "str" | "cstring" => Some(tag::STRING),
         "void" => Some(tag::VOID),
         "bool" | "boolean" => Some(tag::BOOL),
@@ -177,11 +181,16 @@ mod tests {
         assert_eq!(tag_from_variant_name("Ptr"), Some(tag::PTR));
         assert_eq!(tag_from_variant_name("Bytes"), Some(tag::BYTES));
         assert_eq!(tag_from_variant_name("ConstBytes"), Some(tag::CONST_BYTES));
+        assert_eq!(tag_from_variant_name("Float32"), Some(tag::FLOAT32));
+        assert_eq!(BUILTIN_FFI_TYPE_VARIANTS.len() as u32, tag::LAST + 1);
     }
 
     #[test]
     fn type_name_aliases_resolve() {
         assert_eq!(tag_from_type_name("int32"), Some(tag::INT32));
+        assert_eq!(tag_from_type_name("float32"), Some(tag::FLOAT32));
+        // A tag with no aux id round-trips as itself, the last one too.
+        assert_eq!(decode_tag_operand(encode_tag_operand(tag::FLOAT32, 0)), (tag::FLOAT32, 0));
         assert_eq!(tag_from_type_name("pointer"), Some(tag::PTR));
         assert_eq!(tag_from_type_name("const_bytes"), Some(tag::CONST_BYTES));
     }
