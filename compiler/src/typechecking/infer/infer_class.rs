@@ -80,6 +80,7 @@ impl Checker {
             type_params[0]
                 .bounds
                 .iter()
+                .filter(|b| self.marker_bound(b).is_none())
                 .map(|b| (*b).to_string())
                 .collect()
         } else {
@@ -850,7 +851,11 @@ impl Checker {
                         // of the trait method's own bounds and no others:
                         // one the instance method adds has none (#2007).
                         let own_bounds: Vec<(&str, &str)> =
-                            mparams.iter().flat_map(|p| p.bounds.iter().map(move |b| (p.name, *b))).collect();
+                            mparams
+                                .iter()
+                                .flat_map(|p| p.bounds.iter().map(move |b| (p.name, *b)))
+                                .filter(|(_, b)| self.marker_bound(b).is_none())
+                                .collect();
                         if let Some(scheme) = self.typeclass_method_scheme(class, mname)
                             && own_bounds.len() > scheme.constraints.len().saturating_sub(1)
                         {

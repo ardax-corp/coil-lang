@@ -1,0 +1,11 @@
+// @expected E0119 — a `T: Send` bound is checked at each instantiation,
+// even when the body never sends its `T`.
+use io::{stdout, Stream};
+
+fn keep<T: Send>(T x) -> T {
+    return x;
+}
+
+fn main() {
+    let s: Stream = keep(stdout());
+}

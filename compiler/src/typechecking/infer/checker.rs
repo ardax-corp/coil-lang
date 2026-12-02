@@ -253,6 +253,7 @@ impl Checker {
             open_operands: Vec::new(),
             open_empty_arrays: Vec::new(),
             class_param_bounds: HashMap::new(),
+            class_marker_bounds: HashMap::new(),
             deferred_goals: Vec::new(),
             retrying_deferred_goals: false,
             defer_empty_array: false,
@@ -2256,6 +2257,7 @@ impl Checker {
         type_params: &[parser::ast::TypeParam<'_>],
         range: &Range<usize>,
     ) {
+        self.class_marker_bounds.remove(key);
         if type_params.iter().all(|tp| tp.bounds.is_empty()) {
             self.class_param_bounds.remove(key);
             return;
@@ -2268,9 +2270,14 @@ impl Checker {
         let var_to_name: HashMap<TyVarId, String> =
             frame.iter().map(|(n, id)| (*id, n.clone())).collect();
         let mut bounds = Vec::new();
-        for tp in type_params {
+        let mut markers = Vec::new();
+        for (i, tp) in type_params.iter().enumerate() {
             let var = *frame.get(tp.name).expect("type param registered in frame");
             for bound in &tp.bounds {
+                if let Some(prop) = self.marker_bound(bound) {
+                    markers.push((i, prop));
+                    continue;
+                }
                 if let Some(c) = self.constraint_from_bound(bound, Ty::Var(var), range) {
                     bounds.push(Constraint {
                         class: c.class,
@@ -2280,6 +2287,9 @@ impl Checker {
             }
         }
         self.class_param_bounds.insert(key.to_string(), bounds);
+        if !markers.is_empty() {
+            self.class_marker_bounds.insert(key.to_string(), markers);
+        }
     }
 
     /// The class's bounds at `args`, the type arguments standing for its
@@ -4460,6 +4470,13 @@ impl Checker {
                 // (#2085). No dictionary is recorded: the class's methods
                 // take theirs at their own call sites.
                 bound_goals = self.class_param_bounds_at(&class_name, &app_args);
+                // `class Pool<T: Send>`: a requirement on the argument.
+                for (i, prop) in self.class_marker_bounds.get(&class_name).cloned().unwrap_or_default() {
+                    if let Some(arg) = app_args.get(i) {
+                        let kind = requirements::UseKind::Bound;
+                        self.param_reqs.record_use(requirements::Prop::Thread(prop), kind, arg.clone(), range.clone());
+                    }
+                }
                 (
                     field_tys,
                     Ty::App(Box::new(Ty::Con(class_name.clone())), app_args),
@@ -12028,6 +12045,14 @@ impl Checker {
         arg: Ty,
         range: &Range<usize>,
     ) -> Option<Constraint> {
+        // `T: Send` / `T: Sync` is a requirement on `T`, checked at each
+        // instantiation, and passes no dictionary.
+        if let Some(prop) = self.marker_bound(bound) {
+            if let Ty::Var(var) = arg {
+                self.require_declared(var, prop, range);
+            }
+            return None;
+        }
         // `use prelude::ops::Eq as PreludeEq`: the alias names the builtin.
         if let Some(BuiltinExport::TypeClass { name }) = self.scope_bindings.get(bound).cloned()
             && name != bound
@@ -16029,7 +16054,7 @@ impl Checker {
                 .iter()
                 .flat_map(|tp| {
                     let var = param_map.get(tp.name).copied();
-                    tp.bounds.iter().filter_map(move |b| {
+                    tp.bounds.iter().filter(|b| self.marker_bound(b).is_none()).filter_map(move |b| {
                         var.map(|v| Constraint {
                             class: (*b).to_string(),
                             args: vec![Ty::Var(v)],
@@ -16689,7 +16714,7 @@ impl Checker {
         let mut impl_constraints: Vec<Constraint> = Vec::new();
         if pushed {
             for (tp, var) in type_params.iter().zip(param_vars.iter()) {
-                for bound in &tp.bounds {
+                for bound in tp.bounds.iter().filter(|b| self.marker_bound(b).is_none()) {
                     impl_constraints.push(Constraint {
                         class: self.canonical_trait_name(bound),
                         args: vec![Ty::Var(*var)],
@@ -16731,7 +16756,7 @@ impl Checker {
                     .map(|tp| *frame.get(tp.name).expect("type param registered in frame"))
                     .collect();
                 for (tp, var) in method_type_params.iter().zip(method_vars.iter()) {
-                    for bound in &tp.bounds {
+                    for bound in tp.bounds.iter().filter(|b| self.marker_bound(b).is_none()) {
                         constraints.push(Constraint {
                             class: self.canonical_trait_name(bound),
                             args: vec![Ty::Var(*var)],
@@ -17343,7 +17368,7 @@ impl Checker {
 
         let mut param_constraints: Vec<Constraint> = Vec::new();
         for (tp, var) in type_params.iter().zip(param_vars.iter()) {
-            for bound in &tp.bounds {
+            for bound in tp.bounds.iter().filter(|b| self.marker_bound(b).is_none()) {
                 param_constraints.push(Constraint {
                     class: self.canonical_trait_name(bound),
                     args: vec![Ty::Var(*var)],

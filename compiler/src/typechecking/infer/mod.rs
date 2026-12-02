@@ -625,6 +625,11 @@ pub struct Checker {
     /// not resolve to a `Vec<T>` or `[T; 0]` (#1876).
     open_empty_arrays: Vec<(Ty, Range<usize>)>,
 
+    /// `class Pool<T: Send>`: each class's `Send` / `Sync` bounds, by
+    /// parameter index, required of the type arguments at every `new`
+    /// ([`send_sync`](checker::send_sync)).
+    class_marker_bounds: HashMap<String, Vec<(usize, checker::send_sync::ThreadProp)>>,
+
     /// The bounds on a class's type parameters (`class Sorted<T: Ord>`),
     /// by class FQN, each argument schemaized to its parameter name
     /// (`Ord<T>`): checked at every `new` and shared by the class's

@@ -1,0 +1,10 @@
+// @expected E0119 — a class's `T: Send` bound holds at every construction.
+use io::stdout;
+
+class Parcel<T: Send> {
+    pub v: T,
+}
+
+fn main() {
+    let p = new Parcel(stdout());
+}

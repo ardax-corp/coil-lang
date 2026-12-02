@@ -1,0 +1,13 @@
+// @expected E0119 — a mutable `shared class` instance may be written in
+// place, so it is not `Sync`.
+shared class Counter {
+    pub n: int,
+}
+
+fn read_all<T: Sync>(T x) -> T {
+    return x;
+}
+
+fn main() {
+    let c = read_all(new Counter(1));
+}
