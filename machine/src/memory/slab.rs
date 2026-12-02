@@ -328,6 +328,8 @@ mod global {
     }
 
     pub(super) fn free_id(id: u8) {
+        XLIVE[id as usize].store(0, Ordering::Release);
+        ORPHANED[id as usize].store(false, Ordering::Release);
         let r = &REMOTE[id as usize];
         r.list.lock().unwrap_or_else(|e| e.into_inner()).clear();
         r.due.store(false, Ordering::Release);
@@ -338,6 +340,45 @@ mod global {
         let r = &REMOTE[id as usize];
         r.list.lock().unwrap_or_else(|e| e.into_inner()).push(addr);
         r.due.store(true, Ordering::Release);
+        if ORPHANED[id as usize].load(Ordering::Acquire) {
+            ORPHAN_DUE.store(true, Ordering::Release);
+        }
+    }
+
+    /// Per heap id: how many of its objects other heaps may name
+    /// ([`super::super::FLAG_XHEAP`]) are alive. A heap whose thread ends
+    /// with some still alive outlives it as an orphan.
+    static XLIVE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    /// Per heap id: its thread ended and it lives on as an orphan.
+    static ORPHANED: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+    /// Some orphan has objects to free ([`remote_push`]).
+    static ORPHAN_DUE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn xlive_add(id: u8, n: u64) {
+        XLIVE[id as usize].fetch_add(n, Ordering::AcqRel);
+    }
+
+    pub(super) fn xlive_sub(id: u8) {
+        XLIVE[id as usize].fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn xlive(id: u8) -> u64 {
+        XLIVE[id as usize].load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_orphaned(id: u8, on: bool) {
+        ORPHANED[id as usize].store(on, Ordering::Release);
+        if on && remote_due(id) {
+            ORPHAN_DUE.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn orphan_due() -> bool {
+        ORPHAN_DUE.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take_orphan_due() -> bool {
+        ORPHAN_DUE.load(Ordering::Acquire) && ORPHAN_DUE.swap(false, Ordering::AcqRel)
     }
 
     pub(super) fn remote_due(id: u8) -> bool {
@@ -471,6 +512,19 @@ pub fn remote_free(addr: u64) -> bool {
     let Some(id) = global::owner_of_slot(addr) else { return false };
     global::remote_push(id, addr);
     true
+}
+
+/// Whether some orphan heap has objects to free ([`take_orphan_due`]
+/// clears it).
+#[inline]
+pub fn orphans_due() -> bool {
+    global::orphan_due()
+}
+
+/// Whether some orphan heap has objects to free, clearing the mark: the
+/// caller reaps the orphans ([`super::reap_orphans`]).
+pub fn take_orphan_due() -> bool {
+    global::take_orphan_due()
 }
 
 /// The address of the published chunk span's `[lo, hi)` words, which a
@@ -620,6 +674,34 @@ impl Slab {
             return Vec::new();
         }
         global::remote_take(self.chunks.published)
+    }
+
+    /// One more (`n` more) of this slab's objects that other heaps may name
+    /// ([`super::FLAG_XHEAP`]).
+    pub fn xlive_add(&self, n: u64) {
+        if self.chunks.published != 0 {
+            global::xlive_add(self.chunks.published, n);
+        }
+    }
+
+    /// One of this slab's objects other heaps may name was freed.
+    pub fn xlive_sub(&self) {
+        if self.chunks.published != 0 {
+            global::xlive_sub(self.chunks.published);
+        }
+    }
+
+    /// How many of this slab's objects other heaps may name are alive.
+    pub fn xlive(&self) -> u64 {
+        if self.chunks.published == 0 { 0 } else { global::xlive(self.chunks.published) }
+    }
+
+    /// Mark this slab's heap an orphan (its thread ended, objects of it
+    /// still named elsewhere) or not.
+    pub fn set_orphaned(&self, on: bool) {
+        if self.chunks.published != 0 {
+            global::set_orphaned(self.chunks.published, on);
+        }
     }
 
     /// This slab's heap id, 0 while unpublished.

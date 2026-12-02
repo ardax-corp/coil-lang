@@ -73,7 +73,13 @@ pub fn host_gc_weak(heap: &mut Heap, args: &[Value]) -> Value {
     let v = args.first().copied().unwrap_or(Value::from(0i64));
     // Its release clears the handle once counts free it (plan step 7).
     if let Member::Object(o) = member_from_value(heap, v) {
-        o.set_weak_target();
+        if o.is_xheap() {
+            // Another thread's heap may free it, which clears no handle of
+            // this heap: the handle keeps it alive instead (B2.3).
+            o.rc_inc_atomic();
+        } else {
+            o.set_weak_target();
+        }
     }
     let (obj, _) = heap.alloc(
         ObjWeak {

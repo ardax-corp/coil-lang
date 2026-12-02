@@ -301,7 +301,7 @@ fn probe_string_free() -> StringFree {
         buf_at: (tag_at + shared.buf_at) as u32,
         accounted_at: (tag_at + shared.accounted_at) as u32,
         refs_at: shared.refs_at as u32,
-        header_mask: (0xff << kind) | (u64::from(FLAG_WEAK_TARGET) << flags) | (u64::from(GEN_YOUNG) << generation),
+        header_mask: (0xff << kind) | (u64::from(FLAG_WEAK_TARGET | FLAG_XHEAP) << flags) | (u64::from(GEN_YOUNG) << generation),
         header_want: (u64::from(KIND_STRING) << kind) | (u64::from(GEN_YOUNG) << generation),
         header_keep: u64::from(FLAG_FINALIZED) << flags,
     }

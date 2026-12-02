@@ -287,6 +287,50 @@ pub enum PortableValue {
     /// handle stays with the spawner, and the worker gets a stream whose
     /// use panics (`StreamKind::Unsent`, #1684, #1708).
     UnsentStream,
+    /// A value shared by pointer with the receiving thread (B2.3): its
+    /// graph is marked [`crate::memory::FLAG_XHEAP`] and the word carries
+    /// one owner of its own ([`SharedWord`]).
+    Shared(SharedWord),
+}
+
+/// A word of an object other threads' heaps may name, holding one owner of
+/// it while it crosses (B2.3): a clone counts another, a drop gives its
+/// owner up (the object's heap frees it when that was the last), and
+/// [`decode_portable`] hands the owner to the receiving heap.
+pub struct SharedWord(u64);
+
+impl SharedWord {
+    fn object(&self) -> Option<Object> {
+        // SAFETY: the word holds an owner, so the object is alive.
+        unsafe { Object::from_header(self.0) }
+    }
+
+    /// The word, its owner now the caller's.
+    fn into_raw(self) -> u64 {
+        let w = self.0;
+        std::mem::forget(self);
+        w
+    }
+}
+
+impl Clone for SharedWord {
+    fn clone(&self) -> Self {
+        if let Some(o) = self.object() {
+            o.rc_inc_atomic();
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for SharedWord {
+    fn drop(&mut self) {
+        if let Some(o) = self.object()
+            && o.rc_dec_atomic()
+        {
+            // Its heap frees it, at that heap's next safepoint.
+            crate::memory::remote_free(self.0);
+        }
+    }
 }
 
 impl std::fmt::Debug for PortableValue {
@@ -320,6 +364,7 @@ impl std::fmt::Debug for PortableValue {
             Self::RwLockHandle(_) => write!(f, "RwLockHandle(..)"),
             Self::StdStream(s) => write!(f, "StdStream({:?})", s.kind),
             Self::UnsentStream => write!(f, "UnsentStream"),
+            Self::Shared(w) => write!(f, "Shared({:#x})", w.0),
         }
     }
 }
@@ -354,6 +399,7 @@ impl PartialEq for PortableValue {
             (Self::RwLockHandle(a), Self::RwLockHandle(b)) => Arc::ptr_eq(a, b),
             (Self::StdStream(a), Self::StdStream(b)) => a == b,
             (Self::UnsentStream, Self::UnsentStream) => true,
+            (Self::Shared(a), Self::Shared(b)) => a.0 == b.0,
             _ => false,
         }
     }
@@ -1238,6 +1284,10 @@ pub fn value_to_portable(heap: &Heap, v: Value) -> Result<PortableValue, ThreadE
 }
 
 fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, ThreadErrorTag> {
+    // A static stays each thread's own: copied.
+    if !statics && let Some(w) = share_root(heap, v) {
+        return Ok(PortableValue::Shared(w));
+    }
     PORTABLE_ENCODE_COUNT.with(|c| {
         c.fetch_add(1, Ordering::Relaxed);
     });
@@ -1246,6 +1296,62 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
         statics,
     };
     encode_value(heap, v, &mut cx)
+}
+
+/// Share `v` with another thread by pointer instead of copying it (B2.3):
+/// when this heap shares objects ([`Heap::shares_objects`]) and every
+/// object `v` reaches can be named from another heap, the graph is marked
+/// shared (copy-on-write) and [`crate::memory::FLAG_XHEAP`] (counted
+/// atomically from then on), and the word gains the owner it crosses with.
+/// `None`: copy it instead. That is a value with no object, or one that
+/// reaches an object that cannot be shared: one written in place by design
+/// (an identity class, a pinned object), one this heap keeps for the
+/// program's life (a constant string, a unit variant from before the first
+/// spawn), or a kind no copy takes either (a function, a stream).
+///
+/// The walk stops at an object marked before: everything it names was
+/// marked with it, and an object so marked is never written in place
+/// ([`Heap::cow_unique`]), so nothing unmarked hangs under it later.
+fn share_root(heap: &Heap, v: Value) -> Option<SharedWord> {
+    if !heap.shares_objects() || is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
+        return None;
+    }
+    let root = heap.find_object_by_addr(v.bits())?;
+    let mut seen: HashSet<u64, AddrHashBuilder> = HashSet::default();
+    let (mut stack, mut fresh) = (vec![root], Vec::new());
+    while let Some(o) = stack.pop() {
+        if !seen.insert(o.addr()) || o.is_xheap() || crate::frozen::contains(o.addr()) {
+            continue;
+        }
+        if o.rc_count() == crate::memory::COUNT_IMMORTAL || o.is_pinned() || !heap.owns_slot(o.addr()) {
+            return None;
+        }
+        match o {
+            Object::String(_) | Object::Array(_) | Object::Enum(_) => {}
+            Object::Instance(gc) => {
+                let t = gc.as_ref().type_id;
+                if t == 0 || heap.is_identity_type(t) {
+                    return None;
+                }
+            }
+            // A handle: an `Arc` under it, no heap graph.
+            Object::Sender(_) | Object::Receiver(_) | Object::Mutex(_) | Object::RwLock(_) => {}
+            _ => return None,
+        }
+        fresh.push(o);
+        o.for_each_reference(heap, &mut |child, _| {
+            if let Some(c) = heap.find_object_by_addr(child) {
+                stack.push(c);
+            }
+        });
+    }
+    for o in &fresh {
+        o.set_shared();
+        o.set_xheap();
+    }
+    heap.xlive_add(fresh.len() as u64);
+    root.rc_inc_atomic();
+    Some(SharedWord(root.addr()))
 }
 
 /// One [`value_to_portable`] walk.
@@ -1384,6 +1490,21 @@ pub fn portable_to_value(heap: &mut Heap, p: PortableValue) -> Result<Value, Thr
     decode_portable(heap, p)
 }
 
+/// [`portable_to_value`] for a value the runtime passes straight to a call
+/// (a spawned thread's entry, its captures, a lock's callback): a callee
+/// writes its parameters in place, as its callers make them unique first,
+/// so a shared value ([`PortableValue::Shared`]) is copied at its top here,
+/// as a caller's `Cow` would (its words stay shared and are copied on their
+/// own writes).
+fn portable_to_arg(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErrorTag> {
+    let shared = matches!(p, PortableValue::Shared(_));
+    let v = decode_portable(heap, p)?;
+    if shared && let Some(copy) = heap.cow_unique(v) {
+        return Ok(copy);
+    }
+    Ok(v)
+}
+
 fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErrorTag> {
     match p {
         PortableValue::Immediate(raw) => Ok(Value::from(raw)),
@@ -1451,6 +1572,13 @@ fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
             crate::io::stream_std_reopen(heap, &std).map_err(|_| ThreadErrorTag::Other)
         }
         PortableValue::UnsentStream => Ok(crate::io::alloc_unsent_stream(heap)),
+        // The word's owner gives way once the code it is handed to has
+        // counted it ([`Heap::rc_owe`]), as a fresh copy starts with none.
+        PortableValue::Shared(w) => {
+            let v = Value::from(w.into_raw());
+            heap.rc_owe(v);
+            Ok(v)
+        }
     }
 }
 
@@ -1525,7 +1653,7 @@ fn spawn_arg_from(heap: &Heap, v: Value, statics: bool) -> Result<SpawnArg, Thre
 
 pub(crate) fn spawn_arg_to_value(heap: &mut Heap, arg: SpawnArg) -> Result<Value, ThreadErrorTag> {
     match arg {
-        SpawnArg::Value(pv) => portable_to_value(heap, pv),
+        SpawnArg::Value(pv) => portable_to_arg(heap, pv),
         SpawnArg::Shared(raw) => Ok(Value::from(raw)),
         SpawnArg::Sender(inner) => {
             let (obj, _) = heap.alloc(ObjSender { inner }, Object::Sender);
@@ -1695,6 +1823,8 @@ pub fn host_spawn(heap: &mut Heap, args: &[Value]) -> Value {
 /// `speculative`: the job is an attempt its spawner discards when it fails
 /// ([`crate::reactor::Job::speculative`]).
 fn try_host_spawn(heap: &mut Heap, args: &[Value], speculative: bool) -> Result<Value, ThreadErrorTag> {
+    // From the first thread on, values cross by pointer (B2.3).
+    heap.publish_for_threads();
     // A closure's frame starts with its captures, then its parameters.
     let (entry, arity, mut spawn_args) = spawn_fn_from_value(heap, args[0])?;
     if args.len() > 1 {
@@ -2055,7 +2185,7 @@ fn try_host_with_lock(
         return Err(ThreadErrorTag::WouldBlock);
     }
     let _unlock = RawUnlock(&inner);
-    let t_val = portable_to_value(heap, unsafe { (*inner.value()).clone() })?;
+    let t_val = portable_to_arg(heap, unsafe { (*inner.value()).clone() })?;
     let ret = host_call_function(entry, &callback_args(captures, t_val))?;
     let (new_t, out_r) = parse_lock_callback_result(heap, ret)?;
     unsafe { *inner.value() = value_to_portable(heap, new_t)? };
@@ -2188,7 +2318,7 @@ fn read_with(heap: &mut Heap, lock: Value, callback: Value, try_only: bool) -> R
         let _unlock = RwUnlock(&inner, false);
         unsafe { (*inner.value()).clone() }
     };
-    let t_val = portable_to_value(heap, value)?;
+    let t_val = portable_to_arg(heap, value)?;
     host_call_function(entry, &callback_args(captures, t_val))
 }
 
@@ -2202,7 +2332,7 @@ fn write_with(heap: &mut Heap, lock: Value, callback: Value, try_only: bool) -> 
         return Err(ThreadErrorTag::WouldBlock);
     }
     let _unlock = RwUnlock(&inner, true);
-    let t_val = portable_to_value(heap, unsafe { (*inner.value()).clone() })?;
+    let t_val = portable_to_arg(heap, unsafe { (*inner.value()).clone() })?;
     let ret = host_call_function(entry, &callback_args(captures, t_val))?;
     let (new_t, out_r) = parse_lock_callback_result(heap, ret)?;
     unsafe { *inner.value() = value_to_portable(heap, new_t)? };

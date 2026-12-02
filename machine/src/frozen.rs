@@ -80,6 +80,22 @@ pub fn freeze(src: &Heap, v: Value) -> Result<Value, ThreadErrorTag> {
     Ok(frozen)
 }
 
+/// The arena's unit variant of `tag` (B2.3): a heap that shares objects
+/// with other threads takes its unit variants from here
+/// ([`Heap::publish_for_threads`]), so a value naming one never ties a
+/// thread heap's life to it.
+pub fn unit_enum(tag: u32) -> crate::memory::Object {
+    let a = arena();
+    let _write = a.write.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the one writer, under `write`.
+    let heap = unsafe { &mut *a.heap };
+    let obj = heap.immortal_unit_enum(tag);
+    // Old like the rest of the arena: nothing moves or frees it.
+    heap.promote_young();
+    obj.set_shared();
+    obj
+}
+
 /// `prelude::thread::freeze(v) -> T`: [`freeze`] as a host native. A value
 /// the copy refuses panics; the type checker's `Sync` bound on
 /// `Shared::new` leaves none.

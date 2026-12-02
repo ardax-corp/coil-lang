@@ -404,6 +404,10 @@ pub struct Heap {
     /// for native code's test of a word outside this heap's own span
     /// ([`HEAP_PUBLISHED_SPAN_OFFSET`]).
     published_span: *const u64,
+    /// Published for threads that share objects ([`Self::publish_for_threads`]):
+    /// its unit variants come from the frozen arena, so a value that names
+    /// one can be shared without tying this heap's life to it.
+    immortals_in_arena: bool,
 }
 
 /// A runtime's own heap that can borrow the root Heap for a C1 steal job.
@@ -456,6 +460,7 @@ impl Default for Heap {
             alloc_lock: ptr::null(),
             epoch_gen: 0,
             published_span: super::published_span(),
+            immortals_in_arena: false,
         };
         inline::make_inline_classes(&mut heap.slab);
         heap
@@ -731,6 +736,9 @@ impl Heap {
     /// its count reached zero, and its words were released.
     pub(crate) unsafe fn epoch_dealloc(&self, object: Object, freed: &mut EpochFreed) {
         freed.bytes += object.size();
+        if object.is_xheap() {
+            self.slab.xlive_sub();
+        }
         let key = object.slot_key();
         let addr = object.addr();
         // SAFETY: the caller's.
@@ -1037,7 +1045,7 @@ impl Heap {
     }
 
     /// A class with a `drop` is an identity: [`Self::cow_unique`] never copies it.
-    fn is_identity_type(&self, type_id: u32) -> bool {
+    pub(crate) fn is_identity_type(&self, type_id: u32) -> bool {
         self.has_finalizer(type_id)
     }
 
@@ -1067,7 +1075,10 @@ impl Heap {
     /// design (a `mut` capture, a view) counts an owner but shares nothing.
     #[inline]
     fn cow_is_shared(&self, obj: Object) -> bool {
-        obj.is_shared() && (!self.rc_counts_live() || obj.rc_count() > 1)
+        // One another thread's heap may name is never written in place,
+        // whatever its count: a write could hang an object of this heap
+        // under it that no marking walk saw (B2.3).
+        obj.is_shared() && (!self.rc_counts_live() || obj.rc_count() > 1 || obj.is_xheap())
     }
 
     /// A copy's child now has a second owner: marked shared.
@@ -1332,8 +1343,10 @@ impl Heap {
             return s;
         }
         // A young string's slot goes back to its bump chunk's free list;
-        // the table keeps an old copy instead.
-        if string.header.generation.get() & GEN_YOUNG != 0 {
+        // the table keeps an old copy instead. So does one other threads'
+        // heaps may name: its own heap frees it, and the table must not
+        // outlive it (B2.3).
+        if string.header.generation.get() & GEN_YOUNG != 0 || string.header.flag(FLAG_XHEAP) {
             let hash = data.hash_code();
             return self.intern_new(data.data.to_string(), hash);
         }
@@ -1733,7 +1746,7 @@ impl Heap {
     }
 
     pub fn safepoint_due(&self) -> bool {
-        !self.rc_due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due()
+        !self.rc_due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
     }
 
     /// The heap grew past its threshold since the last cycle collection
@@ -1881,6 +1894,10 @@ impl Heap {
         self.counts.live_count -= 1;
         let p = gc.as_ptr();
         // SAFETY: the slot holds a live object until `recycle` below.
+        if unsafe { (*p).header.flag(FLAG_XHEAP) } {
+            self.slab.xlive_sub();
+        }
+        // SAFETY: as above.
         let young = unsafe { (*p).header.generation.get() } & GEN_YOUNG != 0;
         let ptr = unsafe { NonNull::new_unchecked(p as *mut u8) };
         // The slot's class is its kind's layout's (every allocation path
@@ -1954,6 +1971,11 @@ impl Heap {
         let _epoch_guard = self.epoch_guard();
         let obj = match self.immortal_enums.get(&tag) {
             Some(obj) => *obj,
+            None if self.immortals_in_arena => {
+                let object = crate::frozen::unit_enum(tag);
+                self.immortal_enums.insert(tag, object);
+                object
+            }
             None => {
                 let obj_enum = crate::memory::ObjEnum::new(tag, EnumPayload::empty());
                 let (object, _) = self.alloc_unlocked(obj_enum, Object::Enum);
@@ -2025,6 +2047,50 @@ impl Heap {
     /// The heap must then outlive every thread that may hold a word into it.
     pub fn publish(&mut self) -> u8 {
         self.slab.publish()
+    }
+
+    /// [`Self::publish`] for a program whose threads share objects (B2.3):
+    /// later unit variants come from the frozen arena, which every thread
+    /// reads and nothing frees. Returns the heap id.
+    pub fn publish_for_threads(&mut self) -> u8 {
+        if !self.immortals_in_arena {
+            self.immortals_in_arena = true;
+            // The variants made before stay this heap's: a value naming one
+            // is copied, not shared.
+            self.immortal_enums.clear();
+            for slot in &self.unit_enums {
+                slot.store(0, Ordering::Release);
+            }
+        }
+        self.publish()
+    }
+
+    /// Whether this heap shares objects with other threads' heaps
+    /// ([`Self::publish_for_threads`]).
+    #[inline]
+    pub fn shares_objects(&self) -> bool {
+        self.immortals_in_arena
+    }
+
+    /// Whether `addr` is an object slot of this heap's own.
+    #[inline]
+    pub fn owns_slot(&self, addr: u64) -> bool {
+        self.slab.contains_slot(addr)
+    }
+
+    /// `n` more of this heap's objects may be named by other heaps.
+    pub(crate) fn xlive_add(&self, n: u64) {
+        self.slab.xlive_add(n);
+    }
+
+    /// How many of this heap's objects other heaps may name are alive.
+    pub fn xlive(&self) -> u64 {
+        self.slab.xlive()
+    }
+
+    /// Mark this heap an orphan or not ([`super::adopt_orphan`]).
+    pub(super) fn set_orphaned(&self, on: bool) {
+        self.slab.set_orphaned(on);
     }
 
     /// This heap's id, 0 while unpublished ([`Self::publish`]).

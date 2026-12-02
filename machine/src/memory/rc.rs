@@ -93,6 +93,25 @@ impl Object {
         self.header().count.store(n, Ordering::Relaxed);
     }
 
+    /// One more owner, counted atomically: for an object other threads'
+    /// heaps may name ([`FLAG_XHEAP`]), off any heap.
+    #[inline]
+    pub fn rc_inc_atomic(&self) {
+        self.header().inc_shared();
+    }
+
+    /// One owner fewer, counted atomically ([`Self::rc_inc_atomic`]).
+    /// Whether that was the last; the caller then sees what the other
+    /// owners wrote.
+    #[inline]
+    pub fn rc_dec_atomic(&self) -> bool {
+        let last = self.header().dec_shared();
+        if last {
+            std::sync::atomic::fence(Ordering::Acquire);
+        }
+        last
+    }
+
     /// One owner fewer; nothing is freed at zero yet (step 2). Returns
     /// whether that was the last.
     #[inline]
@@ -671,6 +690,22 @@ impl Heap {
         }
     }
 
+    /// `v`, a word another thread handed over with an owner of its own
+    /// (a shared value off a channel, a lock, a join or a spawn, B2.3),
+    /// gives that owner up at the next runtime `RcDec`, by when the code
+    /// it was handed to has counted it: until then the word keeps it
+    /// alive. As [`Self::rc_dec_pending`] does for a fresh copy, which
+    /// starts with no owner.
+    pub fn rc_owe(&self, v: Value) {
+        let addr = v.heap_addr() & !1;
+        if addr == 0 {
+            return;
+        }
+        // Tagged: an owner to give up, not a zero to look at again.
+        self.rc_pending.borrow_mut().push(addr | 1);
+        self.free_gate.set(0);
+    }
+
     /// Release what [`Self::rc_dec_pending`] left at zero and still is.
     #[inline]
     pub(crate) fn rc_release_pending(&mut self) -> usize {
@@ -684,6 +719,19 @@ impl Heap {
     fn rc_release_pending_slow(&mut self) -> usize {
         let mut n = 0;
         let mut pending = std::mem::take(self.rc_pending.get_mut());
+        // The owners handed over first ([`Self::rc_owe`]), each once.
+        pending.retain(|&w| {
+            if w & 1 == 0 {
+                return true;
+            }
+            if let Some(o) = self.find_object_by_addr(w & !1)
+                && self.rc_dec_obj(o)
+                && self.rc_frees
+            {
+                n += self.rc_release(o);
+            }
+            false
+        });
         pending.sort_unstable();
         pending.dedup();
         for addr in pending {
