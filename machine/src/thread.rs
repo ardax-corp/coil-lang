@@ -1806,7 +1806,7 @@ fn try_host_join(heap: &mut Heap, handle: Value) -> Result<Value, ThreadErrorTag
                 let published = Value::from(raw);
                 host_end_shared_steal(published);
                 // The job's count on its result goes once the joiner's
-                // code counts what it was handed (plan step 8).
+                // code counts what it was handed.
                 heap.rc_dec_word(published, common::WORD_UNKNOWN);
                 Ok(published)
             }
