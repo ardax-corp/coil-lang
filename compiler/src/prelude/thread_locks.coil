@@ -6,8 +6,35 @@
 // running task while the lock is held, and a hold lasts until its release,
 // which each function `defer`s right after the acquire, so a panic or a
 // cancel in the callback releases the lock too.
-use prelude::thread::{lock_acquire, lock_release, lock_load, lock_store, rw_acquire_read, rw_acquire_write, rw_try_read, rw_try_write, rw_release_read, rw_release_write, rw_load, rw_store};
+//
+// `thread::Shared` is here too: a handle to a value frozen once in the
+// process-wide arena (`prelude::thread::freeze`, `machine/src/frozen.rs`),
+// which every thread reads in place.
+use prelude::thread::{lock_acquire, lock_release, lock_load, lock_store, rw_acquire_read, rw_acquire_write, rw_try_read, rw_try_write, rw_release_read, rw_release_write, rw_load, rw_store, freeze};
 use thread::{LockError, Mutex, RwLock};
+
+/// One value that any number of threads read at once, in place.
+///
+/// `Shared::new` copies the value once into memory every thread can read,
+/// and the handle crosses `spawn` and channels as one word: no thread
+/// copies the value again. `T` must be `Sync`. The value is read-only from
+/// then on; `get` gives it as `readonly T`, and a copy you change is your
+/// own. A shared value lives until the program ends.
+readonly class Shared<T: Sync> {
+    value: T,
+}
+
+impl Shared<T: Sync> {
+    /// Freeze `value` for every thread to read.
+    pub static fn new(T value) -> Shared<T> {
+        return new Shared(freeze(value));
+    }
+
+    /// The shared value.
+    pub fn get() -> readonly T {
+        return self.value;
+    }
+}
 
 /// Lock `m`, call `f` with its value, keep the first value `f` returns and
 /// return the second.

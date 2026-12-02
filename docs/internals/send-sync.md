@@ -98,3 +98,40 @@ through the one pointer. The runtime takes every argument of
 `thread_spawn_shared` by pointer without a check of its own, and the job
 borrows it. How counts work while such jobs run is in
 [shared-heap-sendability.md](shared-heap-sendability.md).
+
+## Shared
+
+`thread::Shared<T: Sync>` lets user threads read one value without each
+copying it. It is a `readonly class` of one private field in the embedded
+`thread_locks` module (`compiler/src/prelude/thread_locks.coil`, reached by
+`use thread::Shared` through `macros::forward_thread_uses`), so its own
+`Send` and `Sync` follow from `T` by the structural rules above, and the
+`T: Sync` bound on the class and its `impl` is checked where `Shared::new`
+is called. `get` returns `readonly T`.
+
+`Shared::new` calls `prelude::thread::freeze` (host native **229**
+`thread_freeze`, archive 8.21; `machine/src/frozen.rs`). It copies the
+value's graph once, with the walk a `spawn` argument takes
+(`value_to_portable` and `portable_to_value`), into the frozen arena: one
+`Heap` for the whole process, leaked, and written only under its lock. Every
+object there is old, immortal and marked shared, so no thread ever changes
+a count in it, and a write through any name would copy out first. The field
+of the handle holds the arena word.
+
+- **Reads.** `Heap::find_object_by_addr` falls back to the arena when the
+  address is not a slot of the heap's own slab, and `fn_at`, `str_at`,
+  `array_at` and `may_be_ref` take the arena's span too, so equality,
+  hashing, printing and indexing read an arena object like one of the
+  heap's own. Native code reads fields through the pointer as always.
+- **Counts.** Native count ops and the runtime's typed count paths test the
+  heap's own span; an arena object may lie inside it (chunks are mapped one
+  by one), and then its header says immortal, which every count op checks
+  first. The cycle collector and `rc_check` skip immortal objects.
+- **Crossing threads.** `encode_value` passes an arena word through as an
+  immediate, so a `Shared` crosses `spawn` and channels as its one field.
+- **Lifetime.** The arena is never freed: a thread heap may hold an
+  uncounted word into it at any time. A program that freezes in a loop
+  grows it; `Shared` is for values made once and read many times.
+
+The copy keeps the `spawn` walk's limits: a value whose graph reaches one
+object twice is refused (`NotSendable`, a panic in `Shared::new`).

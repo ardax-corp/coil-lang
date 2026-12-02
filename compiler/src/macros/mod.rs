@@ -67,7 +67,7 @@ pub const THREAD_LOCKS_SOURCE: &str = include_str!("../prelude/thread_locks.coil
 
 /// The `thread` names [`THREAD_LOCKS_MODULE`] defines: a `use thread::x`
 /// of one is a `use thread_locks::x` ([`forward_thread_uses`]).
-pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", "try_read", "try_write"];
+pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", "try_read", "try_write", "Shared"];
 
 /// Module path of the embedded `io::Read` / `io::Write` / `io::Close`
 /// traits and `Stream`'s impls of them, in Coil. Every program that uses

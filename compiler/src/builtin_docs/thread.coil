@@ -132,6 +132,40 @@ class Mutex<T> {}
 /// ```
 class RwLock<T> {}
 
+/// One value that any number of threads read at once, in place, made by
+/// `Shared::new`.
+///
+/// `Shared::new` copies the value once into memory every thread can read.
+/// The handle crosses `spawn` (as an argument or a `use` capture) and
+/// channels as one word, so no thread copies the value again, however large
+/// it is. `T` must be `Sync`: a stream, a function or a mutable `shared`
+/// class cannot be shared. The value is read-only from then on: `get` gives
+/// it as `readonly T`. A shared value lives until the program ends.
+///
+/// # Examples
+///
+/// ```
+/// use thread::{spawn, join, Shared};
+/// # use tests::assert;
+/// let names: Vec<string> = ["ada", "grace", "edsger"];
+/// let table = Shared::new(names);
+/// let t = match spawn(fn (int i) use (table) => table.get()[i].len(), 1) {
+///     Result::Ok(t) => t,
+///     Result::Err(_) => panic "spawn failed",
+/// };
+/// assert!((join(t).ok() ?? 0) == 5);
+/// assert!(table.get()[0] == "ada");
+/// ```
+class Shared<T> {}
+
+impl Shared<T> {
+    /// Freeze `value` for every thread to read. `T` must be `Sync`.
+    pub static fn new(T value) -> Shared<T> {}
+
+    /// The shared value, read-only.
+    pub fn get() -> readonly T {}
+}
+
 /// Why starting, joining or detaching a thread failed.
 ///
 /// Channel functions report a `ChannelError` and lock functions a
