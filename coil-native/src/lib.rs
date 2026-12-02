@@ -8768,23 +8768,19 @@ impl<'a> Lower<'a> {
 
     /// [`Self::emit_rc`]'s test for an open steal epoch, for a program that
     /// may open one ([`Plan::forks`]): with none open it goes on to
-    /// `count_b`, the plain count. In an epoch an object born in it is
-    /// counted in place, with an atomic change (its mutators share it); the
-    /// runtime logs the change to any other (plan step 8, #2927).
+    /// `count_b`, the plain count. In an epoch the count changes in place
+    /// with an atomic change, as its mutators may share the object; a
+    /// decrement that takes the last owner calls the runtime, which frees
+    /// an object born in the epoch and leaves one from before to its end.
     fn emit_rc_epoch(&mut self, s: cranelift_codegen::ir::Value, o: cranelift_codegen::ir::Value, dec: bool, count_b: Block, join: Block) {
         let t = MemFlagsData::trusted();
-        let logged = self.b.create_block();
+        let epoch = self.b.create_block();
         let heap = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HEAP);
         let lock = self.b.ins().load(types::I64, t, heap, machine::HEAP_ALLOC_LOCK_OFFSET);
-        self.b.ins().brif(lock, logged, &[], count_b, &[]);
-        let (born, runtime, shared) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        self.b.set_cold_block(logged);
-        self.b.switch_to_block(logged);
-        let g = self.b.ins().uload8(types::I64, t, heap, machine::HEAP_EPOCH_GEN_OFFSET);
-        let e = self.b.ins().uload8(types::I64, t, o, machine::HEADER_EPOCH_OFFSET);
-        let same = self.b.ins().icmp(IntCC::Equal, g, e);
-        self.b.ins().brif(same, born, &[], runtime, &[]);
-        self.b.switch_to_block(born);
+        self.b.ins().brif(lock, epoch, &[], count_b, &[]);
+        let shared = self.b.create_block();
+        self.b.set_cold_block(epoch);
+        self.b.switch_to_block(epoch);
         let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
         // Immortal, or (a decrement) already at zero: unchanged, as the
         // runtime's [`machine::memory::Heap::rc_dec_obj`] leaves it.
@@ -8802,7 +8798,6 @@ impl<'a> Lower<'a> {
         let op = if dec { AtomicRmwOp::Sub } else { AtomicRmwOp::Add };
         let was = self.b.ins().atomic_rmw(types::I32, t, op, at, one);
         if dec {
-            // Its last owner went: the epoch's end releases it.
             let zero_b = self.b.create_block();
             let last = self.b.ins().icmp_imm_s(IntCC::Equal, was, 1);
             self.b.ins().brif(last, zero_b, &[], join, &[]);
@@ -8810,14 +8805,7 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(zero_b);
             let flag = self.b.ins().iconst(types::I64, 2);
             self.b.ins().call(self.rc, &[self.ctx, s, flag]);
-            self.b.ins().jump(join, &[]);
-        } else {
-            self.b.ins().jump(join, &[]);
         }
-        self.b.set_cold_block(runtime);
-        self.b.switch_to_block(runtime);
-        let flag = self.b.ins().iconst(types::I64, i64::from(dec));
-        self.b.ins().call(self.rc, &[self.ctx, s, flag]);
         self.b.ins().jump(join, &[]);
     }
 

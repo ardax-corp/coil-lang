@@ -80,6 +80,7 @@ impl Checker {
             type_params[0]
                 .bounds
                 .iter()
+                .filter(|b| self.marker_bound(b).is_none())
                 .map(|b| (*b).to_string())
                 .collect()
         } else {
@@ -850,7 +851,11 @@ impl Checker {
                         // of the trait method's own bounds and no others:
                         // one the instance method adds has none (#2007).
                         let own_bounds: Vec<(&str, &str)> =
-                            mparams.iter().flat_map(|p| p.bounds.iter().map(move |b| (p.name, *b))).collect();
+                            mparams
+                                .iter()
+                                .flat_map(|p| p.bounds.iter().map(move |b| (p.name, *b)))
+                                .filter(|(_, b)| self.marker_bound(b).is_none())
+                                .collect();
                         if let Some(scheme) = self.typeclass_method_scheme(class, mname)
                             && own_bounds.len() > scheme.constraints.len().saturating_sub(1)
                         {
@@ -1049,7 +1054,7 @@ impl Checker {
                     a.collect_vars(&mut now);
                 }
                 if was.len() == now.len() {
-                    self.weak_checks.alias(&was, &now);
+                    self.param_reqs.alias(&was, &now);
                 }
                 self.generics.update_instance(idx, |inst| {
                     inst.method_fqns = method_fqns;
@@ -1438,6 +1443,11 @@ impl Checker {
                             .entry(owner_key.clone())
                             .or_default()
                             .insert(name.to_string());
+                    }
+                    // A forward call instantiated the stub's parameters.
+                    if let Some((_, stub)) = self.methods.get(&owner_key).and_then(|m| m.get(*name)) {
+                        let stub = stub.clone();
+                        self.param_reqs.alias_scheme(&stub, &scheme);
                     }
                     self.methods
                         .entry(owner_key.clone())

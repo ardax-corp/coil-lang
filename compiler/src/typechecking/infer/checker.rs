@@ -49,8 +49,12 @@ mod infer_fn;
 mod infer_match;
 #[path = "variadic.rs"]
 pub(super) mod variadic;
+#[path = "requirements.rs"]
+pub(super) mod requirements;
 #[path = "weak_check.rs"]
 pub(super) mod weak_check;
+#[path = "send_sync.rs"]
+pub mod send_sync;
 
 /// Max nesting depth of [`Checker::infer`]: past it an expression is
 /// `E` `ExpressionNestingTooDeep`. A chain of binary operators counts as
@@ -249,12 +253,13 @@ impl Checker {
             open_operands: Vec::new(),
             open_empty_arrays: Vec::new(),
             class_param_bounds: HashMap::new(),
+            class_marker_bounds: HashMap::new(),
             deferred_goals: Vec::new(),
             retrying_deferred_goals: false,
             defer_empty_array: false,
             mixed_literals: Vec::new(),
             fn_body_depth: 0,
-            weak_checks: Default::default(),
+            param_reqs: Default::default(),
             open_structural_goals: Vec::new(),
             async_depth: 0,
             current_yield_ty: None,
@@ -1368,8 +1373,16 @@ impl Checker {
         }
     }
 
+    /// A value of type `ty` crosses threads at `range`, so it must be
+    /// `Send`: checked once substitution is closed, or required of the type
+    /// parameters it is made of ([`requirements`]).
+    fn require_sendable(&mut self, kind: requirements::UseKind, ty: Ty, range: &Range<usize>) {
+        let prop = requirements::Prop::Thread(send_sync::ThreadProp::Send);
+        self.param_reqs.record_use(prop, kind, ty, range.clone());
+    }
+
     /// A spawned closure's `use` captures are copied to the thread like its
-    /// argument, so each must be sendable too.
+    /// argument, so each must be `Send` too.
     fn check_spawn_captures_sendable(&mut self, work: Option<&Output>, range: &Range<usize>) {
         let Some(Expression::Lambda { captures, .. }) = work.map(|w| w.1.as_ref()) else {
             return;
@@ -1378,43 +1391,25 @@ impl Checker {
             let Some(scheme) = self.env.lookup(cap).cloned() else {
                 continue;
             };
-            let ty = self.instantiate_ty(&scheme);
-            let ty = apply_ty_prune(&self.subst, &ty);
-            if !self.is_thread_sendable_ty(&ty) {
-                self.error_with_help(
-                    ErrorCode::GenericTypeError,
-                    format!("spawn closure capture `{cap}` of type `{}` is not sendable across threads", self.diag_ty(&ty)),
-                    range.clone(),
-                    Some("a spawned closure's `use` captures are copied to the thread, so they must be sendable".to_string()),
-                );
-            }
+            let ty = if scheme.bounds.is_empty() { scheme.ty.clone() } else { self.instantiate_ty(&scheme) };
+            self.require_sendable(requirements::UseKind::SpawnCapture(cap.to_string()), ty, range);
         }
     }
 
     /// `send` / `try_send` copy their value to the channel and `mutex` /
     /// `rwlock` copy theirs into the lock, so like a `spawn` argument the
-    /// value must be sendable. Checked here so the runtime never reports it.
+    /// value must be `Send`. Checked here so the runtime never reports it.
     fn check_thread_value_sendable(&mut self, ident: &str, arg_tys: &[Ty], range: &Range<usize>) {
-        let (what, arg) = match self.thread_fn_in_scope(ident) {
-            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) => ("sent value", arg_tys.get(1)),
-            Some(ThreadBuiltin::Mutex | ThreadBuiltin::Rwlock) => ("lock value", arg_tys.first()),
+        use requirements::UseKind;
+        let (kind, arg) = match self.thread_fn_in_scope(ident) {
+            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) => (UseKind::Sent(ident.to_string()), arg_tys.get(1)),
+            Some(ThreadBuiltin::Mutex | ThreadBuiltin::Rwlock) => (UseKind::Locked(ident.to_string()), arg_tys.first()),
             _ => return,
         };
         let Some(arg) = arg else {
             return;
         };
-        let resolved = apply_ty_prune(&self.subst, arg);
-        if !self.is_thread_sendable_ty(&resolved) {
-            self.error_with_help(
-                ErrorCode::GenericTypeError,
-                format!(
-                    "{ident} {what} type `{}` is not sendable across threads",
-                    self.diag_ty(&resolved)
-                ),
-                range.clone(),
-                Some("only immediates, strings, and aggregates of sendable values may cross threads".to_string()),
-            );
-        }
+        self.require_sendable(kind, arg.clone(), range);
     }
 
     fn infer_thread_spawn_call(
@@ -1446,6 +1441,7 @@ impl Checker {
                     "spawn function",
                 );
                 self.check_spawn_captures_sendable(arg_exprs.and_then(|a| a.first()), &range);
+                self.require_sendable(requirements::UseKind::SpawnResult, Ty::Var(t), &range);
                 res_thread(t)
             }
             2 => {
@@ -1467,21 +1463,8 @@ impl Checker {
                     "spawn argument",
                 );
                 self.check_spawn_captures_sendable(arg_exprs.and_then(|a| a.first()), &range);
-                let arg_resolved = apply_ty_prune(&self.subst, &arg_tys[1]);
-                if !self.is_thread_sendable_ty(&arg_resolved) {
-                    self.error_with_help(
-                        ErrorCode::GenericTypeError,
-                        format!(
-                            "spawn argument type `{}` is not sendable across threads",
-                            self.diag_ty(&arg_resolved)
-                        ),
-                        range.clone(),
-                        Some(
-                            "only immediates, strings, and aggregates of sendable values may cross threads"
-                                .to_string(),
-                        ),
-                    );
-                }
+                self.require_sendable(requirements::UseKind::SpawnArg, arg_tys[1].clone(), &range);
+                self.require_sendable(requirements::UseKind::SpawnResult, Ty::Var(t), &range);
                 res_thread(t)
             }
             n => self.error_with_help(
@@ -1493,78 +1476,11 @@ impl Checker {
         }
     }
 
-    /// Whether `ty` may be deep-copied across OS thread boundaries (best-effort).
+    /// Whether `ty` is `Send` ([`send_sync`]): a value of it may be handed
+    /// to another thread. A type variable passes here; its instantiations are
+    /// checked where they are made.
     pub fn is_thread_sendable_ty(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Var(_) => true, // re-checked on concrete spawn arg after unify
-            Ty::Con(name) => {
-                let n = name.to_ascii_lowercase();
-                if matches!(
-                    n.as_str(),
-                    "stream"
-                        | "thread"
-                        | "coroutine"
-                        | "library"
-                        | "fn"
-                        | "polyfn"
-                        | "root"
-                        | "weak"
-                ) {
-                    return false;
-                }
-                if crate::typechecking::ty::is_builtin_scalar(&n)
-                    || n == "void"
-                    || crate::typechecking::ty::FFI_INTS.contains(&n.as_str())
-                {
-                    return true;
-                }
-                // A `#[repr(..)]` enum is an immediate word (#1904).
-                if self.is_scalar_enum(name) {
-                    return true;
-                }
-                // User class: sendable when every field type is sendable
-                // (so `spawn(f, mailbox)` works for a class of channel ends).
-                if let Some(fields) = self.classes.get(name) {
-                    return fields
-                        .iter()
-                        .all(|(_, _, field_ty)| self.is_thread_sendable_ty(field_ty));
-                }
-                false
-            }
-            Ty::App(head, args) => {
-                if matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") {
-                    return false;
-                }
-                if matches!(
-                    head.as_ref(),
-                    Ty::Con(n) if n == common::BUILTIN_ROOT_TYPE || n == common::BUILTIN_WEAK_TYPE
-                ) {
-                    return false;
-                }
-                // Channel ends and locks are shared handles whatever they
-                // carry; a `Thread<T>` join handle stays with its spawner.
-                if let Ty::Con(n) = head.as_ref()
-                    && crate::typechecking::ty::THREAD_HANDLES.contains(&n.as_str())
-                {
-                    return n != crate::typechecking::ty::THREAD;
-                }
-                args.iter().all(|t| self.is_thread_sendable_ty(t))
-            }
-            Ty::Fun(_, _) => false,
-            Ty::Array { element, .. } => self.is_thread_sendable_ty(element),
-            Ty::Readonly(inner) => self.is_thread_sendable_ty(inner),
-            Ty::Tuple(elems) => elems.iter().all(|t| self.is_thread_sendable_ty(t)),
-            Ty::Record { fields } => fields.iter().all(|(_, t)| self.is_thread_sendable_ty(t)),
-            Ty::Sum { variants, .. } => variants.iter().all(|(_, payload)| {
-                payload
-                    .field_types()
-                    .iter()
-                    .all(|t| self.is_thread_sendable_ty(t))
-            }),
-            Ty::Existential { .. } | Ty::Constructor { .. } | Ty::Forall { .. } | Ty::Never => {
-                false
-            }
-        }
+        self.is_thread_safe(send_sync::ThreadProp::Send, ty)
     }
 
     /// Set the free-function name used when resolving bare param `invoke`
@@ -1779,7 +1695,7 @@ impl Checker {
         self.ffi_exec_names.clear();
         self.variadic_call_arg_tags.clear();
         self.pending_exhaustive.clear();
-        self.weak_checks.clear_module();
+        self.param_reqs.clear_module();
         self.async_depth = 0;
         self.current_yield_ty = None;
         self.coro_body = false;
@@ -1914,7 +1830,7 @@ impl Checker {
         // Frame stays open; see doc-comment above.
         self.check_mixed_literals(0);
         self.run_pending_exhaustiveness();
-        self.run_pending_weak_checks();
+        self.run_pending_requirement_checks();
 
         // `test("…") { … }` cases provide a virtual main, reject a
         // user-written `fn main` in the same file.
@@ -2341,6 +2257,7 @@ impl Checker {
         type_params: &[parser::ast::TypeParam<'_>],
         range: &Range<usize>,
     ) {
+        self.class_marker_bounds.remove(key);
         if type_params.iter().all(|tp| tp.bounds.is_empty()) {
             self.class_param_bounds.remove(key);
             return;
@@ -2353,9 +2270,14 @@ impl Checker {
         let var_to_name: HashMap<TyVarId, String> =
             frame.iter().map(|(n, id)| (*id, n.clone())).collect();
         let mut bounds = Vec::new();
-        for tp in type_params {
+        let mut markers = Vec::new();
+        for (i, tp) in type_params.iter().enumerate() {
             let var = *frame.get(tp.name).expect("type param registered in frame");
             for bound in &tp.bounds {
+                if let Some(prop) = self.marker_bound(bound) {
+                    markers.push((i, prop));
+                    continue;
+                }
                 if let Some(c) = self.constraint_from_bound(bound, Ty::Var(var), range) {
                     bounds.push(Constraint {
                         class: c.class,
@@ -2365,6 +2287,9 @@ impl Checker {
             }
         }
         self.class_param_bounds.insert(key.to_string(), bounds);
+        if !markers.is_empty() {
+            self.class_marker_bounds.insert(key.to_string(), markers);
+        }
     }
 
     /// The class's bounds at `args`, the type arguments standing for its
@@ -2512,7 +2437,7 @@ impl Checker {
         let id = self.ids.resolve_walk_id(expr, seq_id);
         self.maybe_attach_def_id(id, expr);
         self.node_ids_by_span.insert((expr.0.start, expr.0.end), id);
-        let outer_range = std::mem::replace(&mut self.weak_checks.range, expr.0.into_range());
+        let outer_range = std::mem::replace(&mut self.param_reqs.range, expr.0.into_range());
 
         // `current_expected` is the expected type of *this* node: hand it to
         // the node (`expected_here`) and clear it for its operands, unless
@@ -2535,7 +2460,7 @@ impl Checker {
     /// Undo [`Self::enter_node`] once the node's rule gave it `ty`, and
     /// record that type.
     fn exit_node(&mut self, expr: &Output, entered: EnteredNode, ty: &Ty) {
-        self.weak_checks.range = entered.outer_range;
+        self.param_reqs.range = entered.outer_range;
         self.current_expected = entered.outer;
         self.expected_here = entered.prev_here;
         self.cache.insert(entered.id, ty.clone());
@@ -4545,6 +4470,13 @@ impl Checker {
                 // (#2085). No dictionary is recorded: the class's methods
                 // take theirs at their own call sites.
                 bound_goals = self.class_param_bounds_at(&class_name, &app_args);
+                // `class Pool<T: Send>`: a requirement on the argument.
+                for (i, prop) in self.class_marker_bounds.get(&class_name).cloned().unwrap_or_default() {
+                    if let Some(arg) = app_args.get(i) {
+                        let kind = requirements::UseKind::Bound;
+                        self.param_reqs.record_use(requirements::Prop::Thread(prop), kind, arg.clone(), range.clone());
+                    }
+                }
                 (
                     field_tys,
                     Ty::App(Box::new(Ty::Con(class_name.clone())), app_args),
@@ -6205,7 +6137,7 @@ impl Checker {
         if self.gc_fn_in_scope(&ident) == Some(GcBuiltin::Weak)
             && let Some(arg) = arg_tys.first()
         {
-            self.weak_checks.record_arg(arg.clone(), range.clone());
+            self.param_reqs.record_use(requirements::Prop::Weakable, requirements::UseKind::Weak, arg.clone(), range.clone());
         }
 
         self.maybe_record_ffi_param_invoke_flow_for_call(&ident, &flat_args);
@@ -11421,7 +11353,7 @@ impl Checker {
                     self.open_structural_goals.push(goal);
                 }
                 // Its methods' `weak()` calls on the head's parameters (#1670).
-                self.weak_checks.record_instance(fresh_vars, range);
+                self.param_reqs.record_instance(fresh_vars, range);
                 Ok(Some(inst))
             }
             _ => {
@@ -12113,6 +12045,14 @@ impl Checker {
         arg: Ty,
         range: &Range<usize>,
     ) -> Option<Constraint> {
+        // `T: Send` / `T: Sync` is a requirement on `T`, checked at each
+        // instantiation, and passes no dictionary.
+        if let Some(prop) = self.marker_bound(bound) {
+            if let Ty::Var(var) = arg {
+                self.require_declared(var, prop, range);
+            }
+            return None;
+        }
         // `use prelude::ops::Eq as PreludeEq`: the alias names the builtin.
         if let Some(BuiltinExport::TypeClass { name }) = self.scope_bindings.get(bound).cloned()
             && name != bound
@@ -13293,7 +13233,7 @@ impl Checker {
             })
             .collect();
         self.var_kinds.extend(fresh_kinds);
-        self.weak_checks.record_inst(scheme, mapping.iter().map(|(&b, &f)| (b, f)));
+        self.param_reqs.record_inst(scheme, mapping.iter().map(|(&b, &f)| (b, f)));
         let ty = substitute_vars(&scheme.ty, &mapping);
         let constraints = scheme
             .constraints
@@ -16114,7 +16054,7 @@ impl Checker {
                 .iter()
                 .flat_map(|tp| {
                     let var = param_map.get(tp.name).copied();
-                    tp.bounds.iter().filter_map(move |b| {
+                    tp.bounds.iter().filter(|b| self.marker_bound(b).is_none()).filter_map(move |b| {
                         var.map(|v| Constraint {
                             class: (*b).to_string(),
                             args: vec![Ty::Var(v)],
@@ -16774,7 +16714,7 @@ impl Checker {
         let mut impl_constraints: Vec<Constraint> = Vec::new();
         if pushed {
             for (tp, var) in type_params.iter().zip(param_vars.iter()) {
-                for bound in &tp.bounds {
+                for bound in tp.bounds.iter().filter(|b| self.marker_bound(b).is_none()) {
                     impl_constraints.push(Constraint {
                         class: self.canonical_trait_name(bound),
                         args: vec![Ty::Var(*var)],
@@ -16816,7 +16756,7 @@ impl Checker {
                     .map(|tp| *frame.get(tp.name).expect("type param registered in frame"))
                     .collect();
                 for (tp, var) in method_type_params.iter().zip(method_vars.iter()) {
-                    for bound in &tp.bounds {
+                    for bound in tp.bounds.iter().filter(|b| self.marker_bound(b).is_none()) {
                         constraints.push(Constraint {
                             class: self.canonical_trait_name(bound),
                             args: vec![Ty::Var(*var)],
@@ -17428,7 +17368,7 @@ impl Checker {
 
         let mut param_constraints: Vec<Constraint> = Vec::new();
         for (tp, var) in type_params.iter().zip(param_vars.iter()) {
-            for bound in &tp.bounds {
+            for bound in tp.bounds.iter().filter(|b| self.marker_bound(b).is_none()) {
                 param_constraints.push(Constraint {
                     class: self.canonical_trait_name(bound),
                     args: vec![Ty::Var(*var)],

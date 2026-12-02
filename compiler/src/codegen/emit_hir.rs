@@ -11721,7 +11721,10 @@ impl Compiler {
             None => Some(*outer.get(&site.index)?),
         };
         let int = |l: LocalId| hir.local(l).ty.as_ref().and_then(classify::primitive) == Some("int");
-        if !args.iter().chain(&index).all(|&l| int(l)) {
+        // The live captures may also be `Sync` collections the chunks only
+        // read, which the analysis admitted by their type.
+        let live = 1..1 + site.live_captures.len();
+        if !args.iter().enumerate().filter(|(i, _)| !live.contains(i)).map(|(_, l)| l).chain(&index).all(|&l| int(l)) {
             return None;
         }
         // The index after the loop: a const range's last value; a dynamic
@@ -12106,8 +12109,16 @@ impl Compiler {
                 else {
                     panic!("internal error: parallel loop worker without direct MIR");
                 };
+                // A live capture is an `int`, or a `Sync` collection the
+                // chunks only read ([`crate::hir::par::LoopParSite`]).
+                let live_tys: Vec<Ty> = par
+                    .site
+                    .live_captures
+                    .iter()
+                    .map(|n| par.outer.get(n).and_then(|&l| hir.local(l).ty.clone()).unwrap_or_else(crate::typechecking::ty::int))
+                    .collect();
                 let HirParSite { site, driver, natives, begin, end, .. } = par;
-                if !self.hir_par_driver_fn(&site, &driver, &worker, natives, (begin, end)) {
+                if !self.hir_par_driver_fn(&site, &live_tys, &driver, &worker, natives, (begin, end)) {
                     panic!("internal error: parallel loop driver without direct MIR");
                 }
             }
@@ -12123,6 +12134,7 @@ impl Compiler {
     fn hir_par_driver_fn(
         &mut self,
         site: &crate::hir::par::LoopParSite,
+        live_tys: &[Ty],
         driver: &str,
         worker: &str,
         (spawn_id, join_id): (usize, usize),
@@ -12132,7 +12144,7 @@ impl Compiler {
         let (Some(spawn), Some(join)) = (name_of(spawn_id), name_of(join_id)) else {
             return false;
         };
-        let hir = self.hir_par_driver_body(site, driver, worker, (spawn, join), (begin, end));
+        let hir = self.hir_par_driver_body(site, live_tys, driver, worker, (spawn, join), (begin, end));
         let words = hir.params.len() as u32;
         let arity = 3 + site.live_captures.len();
         self.fn_arities.insert(driver.to_string(), (words, false));
@@ -12162,6 +12174,7 @@ impl Compiler {
     fn hir_par_driver_body(
         &self,
         site: &crate::hir::par::LoopParSite,
+        live_tys: &[Ty],
         driver: &str,
         worker: &str,
         (spawn, join): (&str, &str),
@@ -12180,17 +12193,18 @@ impl Compiler {
         let int = coil_ty::int();
         let mut b = Synth::new(&self.checker, driver, int.clone());
         let mut arg = 0usize;
-        let mut param = |b: &mut Synth| {
+        let mut param = |b: &mut Synth, ty: Ty| {
             arg += 1;
-            b.local(&format!("__coil_par_arg{}", arg - 1), coil_ty::int(), LocalKind::Param)
+            b.local(&format!("__coil_par_arg{}", arg - 1), ty, LocalKind::Param)
         };
-        let acc = param(&mut b);
-        let live: Vec<LocalId> = site.live_captures.iter().map(|_| param(&mut b)).collect();
-        let begin = has_begin.then(|| param(&mut b));
-        let end = has_end.then(|| param(&mut b));
+        let acc = param(&mut b, coil_ty::int());
+        let live: Vec<LocalId> = live_tys.iter().map(|t| param(&mut b, t.clone())).collect();
+        let begin = has_begin.then(|| param(&mut b, coil_ty::int()));
+        let end = has_end.then(|| param(&mut b, coil_ty::int()));
 
-        let arity = 3 + live.len();
-        let worker_ty = (0..arity).fold(int.clone(), |acc, _| Ty::Fun(Box::new(coil_ty::int()), Box::new(acc)));
+        // `(index, hi, acc, …live captures) -> acc`.
+        let worker_params = [coil_ty::int(), coil_ty::int(), coil_ty::int()].into_iter().chain(live_tys.iter().cloned()).collect::<Vec<_>>();
+        let worker_ty = worker_params.iter().rev().fold(int.clone(), |acc, p| Ty::Fun(Box::new(p.clone()), Box::new(acc)));
         let thread_err = Ty::Con(common::BUILTIN_THREAD_ERROR_ENUM.into());
         let spawned_ty = coil_ty::result_ty(coil_ty::thread_ty(int.clone()), thread_err.clone());
         let joined_ty = coil_ty::result_ty(int.clone(), thread_err);

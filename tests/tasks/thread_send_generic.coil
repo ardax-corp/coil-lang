@@ -1,0 +1,114 @@
+// Generics that hand their type parameter to another thread: `spawn`'s
+// argument and result, a channel message and a lock's value must be `Send`,
+// a requirement checked at each instantiation (`docs/internals/send-sync.md`).
+// A `T: Send` or `T: Sync` bound declares it and passes no dictionary.
+use tests::assert;
+use thread::{spawn, join, mutex, with_lock, channel, send, recv};
+
+fn must<T, E>(Result<T, E> r) -> T {
+    return match r {
+        Ok(v) => v,
+        Err(_) => panic "unexpected error",
+    };
+}
+
+/// Immutable: one instance may be read by several threads at once.
+shared readonly class Config {
+    pub name: string,
+    pub size: int,
+}
+
+enum Tree {
+    Leaf(int),
+    Node(Tree, Tree),
+}
+
+fn sum(Tree t) -> int {
+    return match t {
+        Tree::Leaf(n) => n,
+        Tree::Node(l, r) => sum(l) + sum(r),
+    };
+}
+
+/// Spawns its `T`: the requirement moves to `T`.
+fn on_thread<T>(T x) -> T {
+    let t = must(spawn(fn (T v) => v, x));
+    return must(join(t));
+}
+
+/// Two levels deep: `T` reaches `spawn` through `on_thread`.
+fn twice<T>(T x) -> T {
+    return on_thread(on_thread(x));
+}
+
+/// A declared bound: inside the body `T` is `Send`.
+fn sent<T: Send>(T x) -> T {
+    let t = must(spawn(fn (T v) => v, x));
+    return must(join(t));
+}
+
+/// `Sync` is a marker as well.
+fn shared_read<T: Sync>(T x) -> T {
+    return x;
+}
+
+fn locked<T>(T x) -> T {
+    let m = must(mutex(x));
+    let out = must(with_lock(m, fn (T v) => (v, v)));
+    return out;
+}
+
+fn through_channel<T>(T x) -> T {
+    let pair = must(channel());
+    must(send(pair[0], x));
+    return must(recv(pair[1]));
+}
+
+/// Class and impl parameters take the bounds too.
+class Parcel<T: Send> {
+    pub v: T,
+}
+
+impl Parcel<T: Send> {
+    pub fn carry() -> T {
+        return on_thread(self.v);
+    }
+}
+
+test("a generic spawns its sendable parameter") {
+    assert!(on_thread(41) == 41);
+    assert!(on_thread("s") == "s");
+    assert!(on_thread([1, 2, 3]).len() == 3);
+}
+
+test("the requirement passes through two generics") {
+    assert!(twice(7) == 7);
+    assert!(twice((1, "a"))[1] == "a");
+}
+
+test("a readonly shared class is sendable") {
+    let c = new Config("x", 3);
+    assert!(on_thread(c).size == 3);
+    assert!(sent(c).name == "x");
+}
+
+test("a recursive enum is sendable") {
+    let t = Tree::Node(Tree::Leaf(1), Tree::Node(Tree::Leaf(2), Tree::Leaf(3)));
+    assert!(sum(on_thread(t)) == 6);
+}
+
+test("Send and Sync bounds take sendable types") {
+    assert!(sent(5) == 5);
+    assert!(sent([1, 2]).len() == 2);
+    assert!(shared_read("r") == "r");
+}
+
+test("locks and channels of a generic's parameter") {
+    assert!(locked(9) == 9);
+    assert!(through_channel("m") == "m");
+}
+
+test("class and impl Send bounds") {
+    let p = new Parcel([4, 5]);
+    assert!(p.carry().len() == 2);
+}

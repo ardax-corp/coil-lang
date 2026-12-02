@@ -43,7 +43,8 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Native code](native.md) | MIR to Cranelift, JIT and AOT; program start, panics, stack depth, roots and collections, host calls, tasks, generators, the driver |
 | [MIR interpreter](mir-interp.md) | `--mir`, `--engine mir`: raw MIR as the reference output; the native ABI with frames of its own; comptime, debugger and parking on it; the engine plan |
 | [Par lock hints](par-lock-hints.md) | F3 (COI-369): userland locks + E0805 call-bag escape hints (no compiler locks) |
-| [Shared-heap sendability](shared-heap-sendability.md) | COI-363 C0 whitelist; C1 loop steal (E6); C2 expression IPA without PortableValue copy (E7) |
+| [Shared-heap sendability](shared-heap-sendability.md) | What an auto-par fork shares: `Sync` arguments by pointer, borrowed; atomic in-place counts in a steal epoch |
+| [Send and Sync](send-sync.md) | Structural `Send` / `Sync` rules; `T: Send` / `T: Sync` marker bounds (no dictionary); the type-parameter requirement engine shared with `gc::weak` |
 | [Shared-heap guard](shared-heap-guard.md) | #1892: debug / rc-check check that a shared-heap job writes only objects allocated in its epoch (header epoch stamp, per-thread job scope); mutation-path inventory; what release relies on |
 | [Contracts](contracts.md) | `requires` / `ensures`: syntax, typing, effect-free clauses, HIR checks, caller blame (`contract_fail`, HostInvoke **159**), `--contracts` levels, generated tests, `coil verify` (SMT) |
 | [Tasks](tasks.md) | `task::scope` / `spawn` / `join` / `sleep` / `yield_now` / `cancel` / `timeout` / `shield` / `channel` / `blocking` on one runtime: scheduler, suspension points, child panics, cancellation, the `defer` unwinder, waits on other threads; HostInvoke **144–158** |

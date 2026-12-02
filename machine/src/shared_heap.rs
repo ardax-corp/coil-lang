@@ -1,35 +1,16 @@
-//! C1/C2 shared-heap steal epoch (Layer A STW).
+//! The shared-heap steal epoch of auto-par forks.
 //!
-//! Counted-loop chunks and expression IPA arms run as stolen jobs on one
-//! [`Heap`] and several stacks. No collect during the epoch; a job that would
-//! GC aborts to isolate / sequential fallback. Shared-heap spawn is always
-//! on; debugger-attached runs and programs without stack maps still use
-//! isolate `PortableValue` spawn. See
-//! `docs/internals/shared-heap-sendability.md`.
+//! Counted-loop chunks and call-fork arms run as stolen jobs on one
+//! [`Heap`] and several stacks. The cycle collector does not run during the
+//! epoch; a job that would need it aborts to the sequential fallback. What a
+//! job is handed was proved `Sync` by the compiler, so every word goes by
+//! pointer; a run with a debugger attached spawns isolate jobs instead. See
+//! `docs/internals/send-sync.md`.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::Value;
-
-use crate::memory::{Heap, Object};
-use crate::thread::is_immediate_value;
-
-/// C1 share whitelist: immediates, immortal unit enums, Arc handles already
-/// on this Heap. Arrays / strings / Fn / cycles stay isolate.
-pub fn is_c1_shareable(heap: &Heap, v: Value) -> bool {
-    if is_immediate_value(heap, v) {
-        return true;
-    }
-    let Some(obj) = heap.find_object_by_addr(v.bits()) else {
-        return true;
-    };
-    match obj {
-        Object::Enum(gc) if gc.as_ref().payload.is_empty() => true,
-        Object::Sender(_) | Object::Receiver(_) | Object::Mutex(_) | Object::RwLock(_) => true,
-        _ => false,
-    }
-}
+use crate::memory::Heap;
 
 /// One steal epoch: several stacks, one Heap, no in-epoch collect.
 pub struct SharedHeapEpoch {
@@ -67,18 +48,5 @@ impl SharedHeapEpoch {
 
     pub fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::memory::Heap;
-
-    #[test]
-    fn immediates_are_shareable() {
-        let heap = Heap::default();
-        assert!(is_c1_shareable(&heap, Value::from(42_i64)));
-        assert!(is_c1_shareable(&heap, Value::from(0_i64)));
     }
 }

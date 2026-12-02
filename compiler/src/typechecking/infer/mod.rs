@@ -625,6 +625,11 @@ pub struct Checker {
     /// not resolve to a `Vec<T>` or `[T; 0]` (#1876).
     open_empty_arrays: Vec<(Ty, Range<usize>)>,
 
+    /// `class Pool<T: Send>`: each class's `Send` / `Sync` bounds, by
+    /// parameter index, required of the type arguments at every `new`
+    /// ([`send_sync`](checker::send_sync)).
+    class_marker_bounds: HashMap<String, Vec<(usize, checker::send_sync::ThreadProp)>>,
+
     /// The bounds on a class's type parameters (`class Sorted<T: Ord>`),
     /// by class FQN, each argument schemaized to its parameter name
     /// (`Ord<T>`): checked at every `new` and shared by the class's
@@ -653,10 +658,12 @@ pub struct Checker {
     /// alias's right-hand side) is reported where it stands.
     fn_body_depth: usize,
 
-    /// `gc::weak` arguments and generic instantiations, checked once
-    /// substitution is closed: a readonly class instance may not be
-    /// weakened, directly (#1644) or through a type parameter (#1670).
-    weak_checks: checker::weak_check::WeakChecks,
+    /// Operands that must have a property (`gc::weak`'s argument is
+    /// weakable, a value handed to another thread is `Send`), declared
+    /// `Send` / `Sync` bounds, and generic instantiations, checked once
+    /// substitution is closed: directly, or through the type parameters the
+    /// requirement moves to (#1670, `docs/internals/send-sync.md`).
+    param_reqs: checker::requirements::ParamRequirements,
 
     /// The goals a structural instance with open items met (`Show<Option<T>>`
     /// under `T: Show`, #2554), at the goal's types: a per-type clone of
@@ -947,6 +954,8 @@ impl Default for Checker {
 
 mod checker;
 pub use checker::InstanceTail;
+#[allow(unused_imports)]
+pub use checker::send_sync::{NotThreadSafe, NotThreadSafeWhy, ThreadProp};
 mod coverage;
 mod side_table;
 mod sidecar;

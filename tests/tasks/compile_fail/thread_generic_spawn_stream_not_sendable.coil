@@ -1,0 +1,20 @@
+// @expected E0119 — a generic that spawns its `T` requires `T: Send`, so
+// setting `T` to a `Stream` is refused at the instantiating call.
+use io::stdout;
+use thread::{spawn, join};
+
+fn must<T, E>(Result<T, E> r) -> T {
+    return match r {
+        Ok(v) => v,
+        Err(_) => panic "unexpected error",
+    };
+}
+
+fn on_thread<T>(T x) -> T {
+    let t = must(spawn(fn (T v) => v, x));
+    return must(join(t));
+}
+
+fn main() {
+    let s = on_thread(stdout());
+}

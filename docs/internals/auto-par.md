@@ -353,7 +353,7 @@ only when **every** gate holds:
 | Induction | `while`: exactly one `i = i + 1` / `i += 1` / `i++` on a const-initialized local. `for`: the binding is the IV; the Q6 `+ 1` latch is implicit (no extra step in the body) |
 | Trip count | compile-time `[begin, end)` with iteration count `> DEFAULT_LOOP_GRAIN` (default **20**), or a dynamic int bound checked once at runtime |
 | Reduction | exactly one `acc = acc ⊕ e` / `acc = e ⊕ acc` / `acc ⊕= e` for associative `⊕` (`+` / `*` / `^`) on a const-initialized local. A pure `if` is admitted when every arm uses that same fold |
-| Independence | `e` never reads `acc`; the body reads only the IV, its own `let` temps, int literals, enclosing **const-int** locals (worker immediates), and enclosing **int** parameters/locals (extra worker args) |
+| Independence | `e` never reads `acc`; the body reads only the IV, its own `let` temps, int literals, enclosing **const-int** locals (worker immediates), enclosing **int** parameters/locals (extra worker args), and elements of an enclosing `Vec`, array or string whose type is `Sync` (`a[e]`, `s[e]`: the object goes to the workers by pointer, [send-sync.md](send-sync.md)) |
 | Purity | body calls only pure user functions; no index / field / static writes, no `break`, `return` or `yield`. Division and modulo need a non-zero literal divisor |
 | Stride | unit `+ 1`, or a positive constant `i = i + k` |
 | Types | the induction variable and `e` both infer to `int` — float reduction is not associative |
@@ -693,7 +693,8 @@ C1 shared-heap loop steal (COI-365 E6): counted-loop chunks submit
 `SpawnArg::Shared` `Value` bits onto one Heap (helpers **bind** that Heap;
 they do not reset it). Layer A epoch STW: no collect
 during the steal; a stolen chunk that outgrows the epoch GC ceiling aborts to sequential /
-isolate fallback; the joiner collects after `end_steal`. See
+isolate fallback; the joiner collects after `end_steal`. Counts change
+atomically in place in the epoch; see
 [shared-heap-sendability.md](shared-heap-sendability.md).
 
 C2 expression IPA (COI-364 E7 / COI-366 F1): parameterized AlwaysPar

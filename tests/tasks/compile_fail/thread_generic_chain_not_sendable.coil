@@ -1,0 +1,28 @@
+// @expected E0119 — the `Send` requirement of a spawned `T` passes through
+// a generic calling a generic: `outer`'s caller sets it to a `Stream`.
+use io::stdout;
+use thread::{spawn, join};
+
+fn must<T, E>(Result<T, E> r) -> T {
+    return match r {
+        Ok(v) => v,
+        Err(_) => panic "unexpected error",
+    };
+}
+
+fn on_thread<T>(T x) -> T {
+    let t = must(spawn(fn (T v) => v, x));
+    return must(join(t));
+}
+
+fn middle<U>(U x) -> U {
+    return on_thread(x);
+}
+
+fn outer<V>(V x) -> V {
+    return middle(x);
+}
+
+fn main() {
+    let s = outer(stdout());
+}

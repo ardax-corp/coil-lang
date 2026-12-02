@@ -598,7 +598,7 @@ impl Checker {
         if let Some(self_ty) = self_ty {
             fun_ty = Ty::Fun(Box::new(self_ty.clone()), Box::new(fun_ty));
         }
-        self.weak_checks.enter_fn(param_vars.clone(), fun_ty.clone());
+        self.param_reqs.enter_fn(param_vars.clone(), fun_ty.clone());
 
         // Monomorphic recursion: bind a fresh α so the body can call this
         // function. Inherent methods bind `Owner::name` only — never the
@@ -672,7 +672,7 @@ impl Checker {
         } else {
             // A forward call instantiated the stub's parameters (#1670).
             if let Some(stub) = self.forward_free_fn_schemes.remove(name) {
-                self.weak_checks.alias(&stub.bounds, &param_vars);
+                self.param_reqs.alias(&stub.bounds, &param_vars);
             }
             let own = self.own_call_scheme(alpha, declared.as_ref(), &param_vars, &param_kinds, &param_constraints, &fn_assoc_projections);
             self.env.insert_top(name.to_string(), own);
@@ -892,7 +892,7 @@ impl Checker {
         }
 
         // Pop type param scope.
-        self.weak_checks.leave_fn();
+        self.param_reqs.leave_fn();
         self.last_body_dicts.clone_from(&self.active_constraints);
         self.active_constraints.truncate(prev_constraints_len);
         self.type_params_in_scope.pop();

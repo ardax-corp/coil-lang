@@ -6380,15 +6380,20 @@ impl Lower<'_> {
     /// result the new accumulator.
     fn par_loop(&mut self, id: HirId, par: &HirParLoop) -> Result<Val, Refusal> {
         let mut words = Vec::with_capacity(par.args.len());
+        let mut params = Vec::with_capacity(par.args.len());
         for &local in &par.args {
-            if self.local_ty(local)? != MirTy::I64 {
+            // An `int` word, or a `Sync` heap object the loop only reads
+            // (borrowed for the fork, `docs/internals/send-sync.md`).
+            let ty = self.local_ty(local)?;
+            if !matches!(ty, MirTy::I64 | MirTy::HeapRef) {
                 return Err("parallel loop word".into());
             }
             let slot = self.slot(local)?;
-            words.push(self.b.use_local(slot, MirTy::I64).map_err(mir)?);
+            words.push(self.b.use_local(slot, ty).map_err(mir)?);
+            params.push(ty);
         }
         let abi = CallAbi {
-            params: vec![MirTy::I64; words.len()],
+            params,
             ret: MirTy::I64,
             ret_hi: None,
         };

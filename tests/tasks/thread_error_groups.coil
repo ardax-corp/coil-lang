@@ -3,7 +3,7 @@
 // and spawn / join / detach a `ThreadError`.
 use tests::assert;
 use thread::{channel, close, send, try_recv, mutex, lock, try_lock, unlock, spawn, join, detach, ThreadError, ChannelError, LockError};
-use task::{scope, Scope, TaskError, Channel};
+use task::Channel;
 
 fn channel_case(Result<int, ChannelError> r) -> string {
     return match r {
@@ -67,29 +67,4 @@ test("join after detach reports ThreadError") {
         default => false,
     };
     assert!(refused);
-}
-
-// A generic value passes the compile-time sendable check; one that turns
-// out not to be sendable is a panic, since `ChannelError` has no case for it.
-fn forward<T>(T value) -> bool {
-    let (tx, rx) = match channel() {
-        Ok(pair) => pair,
-        Err(_) => panic "channel failed",
-    };
-    let _ = send(tx, value);
-    return true;
-}
-
-test("a generic non-sendable send panics") {
-    let r = scope(fn (Scope s) {
-        let _ = s.spawn(fn () => forward(fn (int n) => n + 1));
-        0
-    });
-    let msg = match r {
-        Err(TaskError::Panicked(m)) => m,
-        default => "",
-    };
-    assert!(
-        msg == "value is not sendable across threads (a closure, stream, coroutine, gc handle, partially applied function or cycle)",
-    );
 }
