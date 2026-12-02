@@ -1,0 +1,90 @@
+# Send and Sync
+
+Two marker traits say which values may cross threads. The compiler works
+both out from a type's parts; nobody implements them.
+
+- `Send`: a value of the type may be handed to another thread. `spawn`'s
+  argument, the value the spawned function returns, a spawned closure's
+  `use` captures, a value `send` / `try_send` puts on a channel and a value
+  `mutex` / `rwlock` puts in a lock must be `Send`.
+- `Sync`: several threads may read one value of the type through a shared
+  pointer at the same time, none writing it.
+
+The rules live in `compiler/src/typechecking/infer/send_sync.rs`
+(`Checker::thread_safety`):
+
+| Type | `Send` / `Sync` |
+|------|-----------------|
+| numbers, `bool`, `byte`, `string`, `()`, scalar enums, FFI integers | both |
+| tuple, record, array, `Vec`, `HashMap`, `Option`, `Result`, enum, value class | what all its parts are (a recursive enum is what its other parts are) |
+| `Mutex<T>`, `RwLock<T>`, `Sender<T>`, `Receiver<T>` | both when `T` is `Send` |
+| `shared`, `view` or `drop` class | both only when every field is `readonly` (or the class is `shared readonly class`) and `Sync`, or is a lock or a channel end |
+| `Stream`, coroutine, `Thread`, library, `gc::Weak`, `gc::Root`, FFI pointer | neither |
+| function value | neither: `spawn` checks a lambda's captures at the call |
+
+A mutable `shared` / `view` / `drop` instance is one identity: two threads
+holding it would race on its fields. It used to be deep-copied into the
+thread, which silently lost its identity; it is now a compile error. Hold
+the state in a `Mutex` instead, or make every field `readonly`.
+
+## Bounds
+
+`T: Send` and `T: Sync` may bound a function's, an impl's or a class's type
+parameter:
+
+```coil
+fn on_thread<T: Send>(T x) -> T {
+    let t = spawn(fn (T v) => v, x).expect("spawn");
+    return join(t).expect("join");
+}
+```
+
+They are not dictionary traits: a marker bound adds no constraint to the
+scheme, no dictionary parameter and no instance lookup
+(`Checker::marker_bound`, filtered wherever binder bounds become
+`Constraint`s). It becomes a requirement on its type variable instead
+(below), so each instantiation with a type that is not `Send` is an error at
+the call, and inside the body the parameter counts as `Send` (spawning it
+adds nothing new). `Send` is also the prelude's method-less trait that
+`#[derive(Send)]` implements; that impl adds nothing, since the property is
+structural. A module's own `trait Send` keeps the name for itself. `Sync`
+is not registered as a trait: only a bound names it.
+
+A bound is optional: a generic that spawns its `T` without declaring
+`T: Send` gets the requirement inferred.
+
+## The requirement engine
+
+`compiler/src/typechecking/infer/requirements.rs` (`ParamRequirements`)
+serves every property an operand must have when the checker cannot tell at
+the operation, because the operand's type is a type parameter: `Send` /
+`Sync` here, and `Prop::Weakable` for `gc::weak` (`weak_check.rs`, #1670).
+
+- Each operation records a *use*: its operand's type, the property, the
+  enclosing function and the call's range.
+- Each scheme instantiation records its bound-variable → fresh-variable
+  mapping; a generic trait instance selected for a goal records its head's.
+- A forward stub's parameters are aliased to the body's.
+- A declared bound is a requirement on its parameter from the start.
+
+Once substitution is closed (`run_pending_requirement_checks`, at the end
+of each module), each use is checked: a type that fails is reported at the
+operation; the type variables it leaves (a `T` itself, the `T` of a
+`Vec<T>`, the `T` of a `Mutex<T>` as `Send` whatever the lock needs) become
+requirements on those variables. Then, to a fixed point, every
+instantiation that maps a required variable checks what it maps it to: a
+type that fails is reported at the instantiating call (E0119, naming the
+part of the type that is not `Send` and why, with a label at the operation
+or bound the requirement comes from when it is in the same module); type
+variables it leaves carry the requirement on to the caller's own
+parameters. Requirements stay across modules, since a later module
+instantiates an earlier one's generics.
+
+A requirement on a parameter of an enclosing scope (an `impl`'s `T`, met
+in one method) is tied to that method's scheme, so other methods of the
+impl do not carry it; a declared bound holds for every scheme that
+quantifies the parameter.
+
+The runtime still refuses a value it cannot copy to another thread
+(`NotSendable` in `machine/src/thread.rs`); the checks above make that
+unreachable for checked programs.
