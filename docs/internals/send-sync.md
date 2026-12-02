@@ -175,11 +175,14 @@ each other's objects instead of copying them. In place so far:
   gives it up). The receiving heap takes that owner over at its next
   runtime `RcDec` (`Heap::rc_owe`), by when its code has counted the word.
   A value is copied as before when it reaches an object that cannot be
-  shared: an identity class, a pinned object, a function or stream, or an
-  object the heap keeps for the program's life (a constant string, or a
-  unit variant made before the first spawn; later ones come from the
-  frozen arena, `frozen::unit_enum`). Statics stay each thread's own
-  copy.
+  shared: an identity class (one with a `drop`), a pinned object, a
+  function or stream. Constants cross in place (B3.2): a heap that shares
+  objects takes its program strings and unit variants from the frozen
+  arena (`frozen::program_string`, `frozen::unit_enum`), and the main
+  heap's own constants from before its first spawn are named in place,
+  unmarked, as it outlives every thread it joins
+  (`Heap::constant_for_threads`). Statics stay each thread's own copy, so
+  `PortableValue` remains the path of statics and identity classes.
 - **Writes.** A marked object is never written in place, whatever its
   count (`cow_is_shared`), so nothing unmarked ever hangs under one and
   the walk may stop at it. A callee writes its parameters in place, since
@@ -194,7 +197,7 @@ each other's objects instead of copying them. In place so far:
   (`SpawnArg::Read`), with no copy of their top: the fork's body only
   reads them. A tree a fork builds comes back by pointer. Native code of
   a program that forks makes the shared-object tests (`Plan::shares`)
-  and no longer the epoch's (`Plan::forks`). A marked object of the
+  and no longer the epoch's (`Plan::forks`, removed in B3.1). A marked object of the
   spawner's own heap whose one owner is the spawner again loses
   `FLAG_XHEAP` on its next write and is written in place
   (`Heap::cow_reclaim`): every word that crossed carried an owner, so no

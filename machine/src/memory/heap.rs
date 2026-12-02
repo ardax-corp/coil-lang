@@ -260,6 +260,10 @@ pub struct Heap {
     /// its unit variants come from the frozen arena, so a value that names
     /// one can be shared without tying this heap's life to it.
     immortals_in_arena: bool,
+    /// The program's main heap ([`Self::set_lives_for_program`]): it
+    /// outlives every thread the program joins, so its constants can cross
+    /// to them by pointer ([`Self::constant_for_threads`]).
+    lives_for_program: bool,
 }
 
 /// A runtime's own heap.
@@ -307,6 +311,7 @@ impl Default for Heap {
             ffi_strings: Vec::new(),
             published_span: super::published_span(),
             immortals_in_arena: false,
+            lives_for_program: false,
         };
         inline::make_inline_classes(&mut heap.slab);
         heap
@@ -1567,6 +1572,28 @@ impl Heap {
             }
         }
         self.publish()
+    }
+
+    /// This is the program's main heap, which lives until the threads it
+    /// started are joined.
+    pub fn set_lives_for_program(&mut self) {
+        self.lives_for_program = true;
+    }
+
+    /// Whether `o` is a constant other threads may name in place, as they
+    /// do the frozen arena's objects: an immortal string or unit variant of
+    /// the program's main heap, made before its first thread (later ones
+    /// come from the arena). Its count never changes and nothing frees it
+    /// while a thread runs.
+    pub(crate) fn constant_for_threads(&self, o: Object) -> bool {
+        self.lives_for_program
+            && o.rc_count() == COUNT_IMMORTAL
+            && match o {
+                Object::String(_) => true,
+                Object::Enum(e) => e.as_ref().payload.is_empty(),
+                _ => false,
+            }
+            && self.owns_slot(o.addr())
     }
 
     /// Whether this heap shares objects with other threads' heaps

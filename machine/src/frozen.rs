@@ -96,6 +96,21 @@ pub fn unit_enum(tag: u32) -> crate::memory::Object {
     obj
 }
 
+/// The arena's interned copy of the program string `data`: a heap that
+/// shares objects with other threads takes its constants from here, so a
+/// value naming one crosses by pointer whichever heap made it.
+pub fn program_string(data: &str) -> crate::memory::Object {
+    let a = arena();
+    let _write = a.write.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the one writer, under `write`.
+    let heap = unsafe { &mut *a.heap };
+    let obj = crate::memory::Object::String(heap.intern_str(data));
+    heap.promote_young();
+    obj.rc_set_immortal();
+    obj.set_shared();
+    obj
+}
+
 /// `prelude::thread::freeze(v) -> T`: [`freeze`] as a host native. A value
 /// the copy refuses panics; the type checker's `Sync` bound on
 /// `Shared::new` leaves none.

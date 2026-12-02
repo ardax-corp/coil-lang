@@ -1,0 +1,130 @@
+// Constants cross threads by pointer (B3.2 of `docs/internals/send-sync.md`):
+// a string literal or a unit variant inside a value no longer forces a copy
+// of the value. The main heap's constants from before the first spawn are
+// named in place; later ones, and every thread's, come from the frozen
+// arena. A thread passes them on, keys a map with them, appends to them and
+// sends them back, and every side sees the same values. A main program, so
+// the main heap's own constants are covered.
+// @output 6 fast 9 slow 7 early-x 6 late-x 13 3 ok
+use io::sync::print;
+use string::format;
+use thread::{Sender, ThreadError, spawn, join, channel, send, recv, ChannelError};
+
+enum Mode {
+    Fast,
+    Slow,
+}
+
+class Job {
+    pub name: string,
+    pub mode: Mode,
+    pub data: Vec<int>,
+}
+
+fn label(Mode m) -> string {
+    return match m {
+        Mode::Fast => "fast",
+        Mode::Slow => "slow",
+    };
+}
+
+fn weigh(Job j) -> (int, string) {
+    let t = 0;
+    for x in j.data {
+        t += x;
+    }
+    return (t, label(j.mode));
+}
+
+fn suffix(Job j) -> string {
+    // A literal of the sending heap, appended to on this thread.
+    return j.name + "-x";
+}
+
+// A thread hands a constant it was given on to a thread of its own.
+fn relay(Job j) -> Result<int, ThreadError> {
+    let inner = join(spawn(weigh, j)?)?;
+    return Result::Ok(inner[0] + j.name.len());
+}
+
+// Distinct keys, compared by value with the receiver's own literals.
+fn count_keys(Vec<string> keys) -> int {
+    let seen: Vec<string> = [];
+    for k in keys {
+        let found = false;
+        for s in seen {
+            if s == k {
+                found = true;
+            }
+        }
+        if !found {
+            seen.push(k);
+        }
+    }
+    return seen.len() + if seen[0] == "a" {
+        0
+    } else {
+        100
+    };
+}
+
+fn shout((Sender, string) p) -> Result<int, ChannelError> {
+    send(p[0], p[1] + "k")?;
+    return p[1].len();
+}
+
+// A literal crosses a channel and comes back appended to.
+fn talk() -> Result<string, ChannelError> {
+    let ends = channel()?;
+    let t = spawn(shout, (ends[0], "ok"));
+    let got: string = recv(ends[1])?;
+    match t {
+        Result::Ok(h) => {
+            let _ = join(h);
+        },
+        Result::Err(_) => {},
+    }
+    return Result::Ok(got);
+}
+
+fn job(string name, Mode mode) -> Job {
+    return new Job(name, mode, [1, 2, 3]);
+}
+
+fn main() {
+    // Made before the first spawn: the main heap's own constants.
+    let early = job("early", Mode::Fast());
+    let a = join(spawn(weigh, early)?)?;
+    let late = new Job("late", Mode::Slow(), [2, 3, 4]);
+    let b = join(spawn(weigh, late)?)?;
+    let e = join(spawn(suffix, early)?)?;
+    let l = join(spawn(suffix, late)?)?;
+    let r = (join(spawn(relay, late)?)?)?;
+    let keys: Vec<string> = ["a", "b", "a", "c", "b"];
+    let n = join(spawn(count_keys, keys)?)?;
+    let got = match talk() {
+        Result::Ok(s) => s,
+        Result::Err(_) => "lost",
+    };
+    let same = early.name == "early" && late.name == "late" && got == "okk";
+    let _ = print(
+        format(
+            "%i %s %i %s %i %s %i %s %i %i %s",
+            a[0],
+            a[1],
+            b[0],
+            b[1],
+            e.len(),
+            e,
+            l.len(),
+            l,
+            r,
+            n,
+            if same {
+                "ok"
+            } else {
+                "bad"
+            },
+        ),
+    );
+}
