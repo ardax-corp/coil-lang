@@ -91,13 +91,13 @@ unreachable for checked programs.
 
 ## Auto-par forks
 
-A fork's jobs share the spawner's heap, so what it hands them must be
-`Sync`. Loop forks admit an `int` word and a `Vec`, an array or a string
-the loop body only reads (`Scan::shared_readable`); the chunks read it
-through the one pointer. The runtime takes every argument of
-`thread_spawn_shared` by pointer without a check of its own, and the job
-borrows it. How counts work while such jobs run is in
-[shared-heap-sendability.md](shared-heap-sendability.md).
+What a fork hands its jobs must be `Sync`. Loop forks admit an `int` word
+and a `Vec`, an array or a string the loop body only reads
+(`Scan::shared_readable`); the chunks read it through the one pointer.
+Since B2.4 each job runs on a heap of its own, as a user thread does (see
+below): `thread_spawn_shared` is `thread_spawn` with the job marked
+speculative. No steal epoch opens any more; the epoch code
+([shared-heap-sendability.md](shared-heap-sendability.md)) goes in B3.
 
 ## Shared
 
@@ -189,6 +189,19 @@ each other's objects instead of copying them. In place so far:
   table never takes a marked string (`intern_ref` copies it), and a
   `gc::weak` handle to a marked object holds an owner instead of being
   cleared.
+- **Auto-par on thread heaps** (B2.4). A fork's arguments and the
+  spawner's statics cross as marked words and are taken as they came
+  (`SpawnArg::Read`), with no copy of their top: the fork's body only
+  reads them. A tree a fork builds comes back by pointer. Native code of
+  a program that forks makes the shared-object tests (`Plan::shares`)
+  and no longer the epoch's (`Plan::forks`). A marked object of the
+  spawner's own heap whose one owner is the spawner again loses
+  `FLAG_XHEAP` on its next write and is written in place
+  (`Heap::cow_reclaim`): every word that crossed carried an owner, so no
+  other thread names it. A job's heap lives as long as the job, so a
+  dropped heap gives its chunks and its directory levels back to a
+  bounded stock the next heap takes from (`slab.rs`, `mod reuse`),
+  instead of an unmap and a fresh map per job.
 - **Heaps that outlive their thread** (`machine/src/memory/orphans.rs`).
   Each heap id counts its marked objects that are alive. A job whose heap
   still has some when it ends leaves it as an orphan; what other threads

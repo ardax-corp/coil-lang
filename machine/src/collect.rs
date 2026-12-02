@@ -281,27 +281,6 @@ pub(crate) fn collect_cycles<H: GcHost + ?Sized>(h: &mut H) {
     }
 }
 
-/// Drain the collector and open a Layer A steal epoch on `h`'s heap (or
-/// join the one open).
-pub(crate) fn begin_shared_steal<H: GcHost + ?Sized>(
-    h: &mut H,
-) -> Result<Arc<crate::shared_heap::SharedHeapEpoch>, crate::thread::ThreadErrorTag> {
-    if let Some(e) = &h.rt().shared_epoch {
-        e.jobs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        return Ok(Arc::clone(e));
-    }
-    if h.rt().heap.get().cycles_due() {
-        collect(h);
-    }
-    let rt = h.rt_mut();
-    let ptr = rt.heap.owned_ptr();
-    let epoch = crate::shared_heap::SharedHeapEpoch::new(ptr);
-    rt.heap.owned_mut().enter_epoch_stw(epoch.alloc_lock());
-    epoch.jobs.store(1, std::sync::atomic::Ordering::SeqCst);
-    rt.shared_epoch = Some(Arc::clone(&epoch));
-    Ok(epoch)
-}
-
 /// Close one shared-heap job. `published` is the join result, which no
 /// root holds yet: a collection that runs now keeps it.
 pub(crate) fn end_shared_steal<H: GcHost + ?Sized>(h: &mut H, published: Value) {

@@ -411,6 +411,10 @@ pub enum SpawnArg {
     Value(PortableValue),
     /// Raw bits into the epoch Heap (C1). No [`value_to_portable`] walk.
     Shared(u64),
+    /// An argument of a compiler-made fork, or a static handed to one
+    /// (B2.4): taken as it crossed, with no copy of its top, as the fork's
+    /// body only reads it (`Scan::shared_readable`).
+    Read(PortableValue),
     Sender(Arc<ChannelInner>),
     Receiver(Arc<ChannelInner>),
     Mutex(Arc<MutexInner>),
@@ -663,12 +667,6 @@ impl JoinState {
     /// Whether [`Self::cancel`] stopped the job.
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.as_deref().is_some_and(|c| c.flag.load(Ordering::SeqCst))
-    }
-
-    pub(crate) fn with_shared_epoch(epoch: Arc<crate::shared_heap::SharedHeapEpoch>) -> Self {
-        let mut s = Self::new();
-        s.shared_epoch = Some(epoch);
-        s
     }
 
     pub(crate) fn shared_epoch(&self) -> bool {
@@ -933,15 +931,12 @@ thread_local! {
 pub(crate) struct MachineHostState {
     raw: *mut (),
     call_function: unsafe fn(*mut (), u32, &[Value]) -> Value,
-    begin_shared_steal: unsafe fn(*mut ()) -> Result<Arc<crate::shared_heap::SharedHeapEpoch>, ThreadErrorTag>,
     end_shared_steal: unsafe fn(*mut (), Value),
     speculative_out: unsafe fn(*mut (), Arc<JoinState>),
-    debugger_attached: bool,
     // Built on demand from `raw`: `execute` is re-entered after every FFI
     // call, so cloning these up front (the natives) cost more than the
     // call itself.
     spawn_context: unsafe fn(*mut ()) -> Option<ThreadSpawnContext>,
-    static_words: unsafe fn(*mut ()) -> Arc<Vec<u64>>,
     io_reactor: Option<std::sync::Arc<crate::io_reactor::IoReactor>>,
     cpu_reactor: Option<std::sync::Arc<crate::reactor::Reactor>>,
 }
@@ -961,28 +956,19 @@ impl HostStateGuard {
         unsafe fn no_call(_: *mut (), _: u32, _: &[Value]) -> Value {
             Value::default()
         }
-        unsafe fn no_steal(_: *mut ()) -> Result<Arc<crate::shared_heap::SharedHeapEpoch>, ThreadErrorTag> {
-            Err(ThreadErrorTag::Other)
-        }
         unsafe fn no_end(_: *mut (), _: Value) {}
         unsafe fn no_out(_: *mut (), _: Arc<JoinState>) {}
         unsafe fn no_context(_: *mut ()) -> Option<ThreadSpawnContext> {
             None
-        }
-        unsafe fn no_statics(_: *mut ()) -> Arc<Vec<u64>> {
-            Arc::default()
         }
         let prev = HOST_STATE.with(|c| c.borrow_mut().take());
         HOST_STATE.with(|c| {
             *c.borrow_mut() = Some(MachineHostState {
                 raw: std::ptr::null_mut(),
                 call_function: no_call,
-                begin_shared_steal: no_steal,
                 end_shared_steal: no_end,
                 speculative_out: no_out,
-                debugger_attached: false,
                 spawn_context: no_context,
-                static_words: no_statics,
                 io_reactor: Some(io),
                 cpu_reactor: None,
             });
@@ -1000,12 +986,9 @@ impl HostStateGuard {
             *c.borrow_mut() = Some(MachineHostState {
                 raw: std::ptr::from_mut(d).cast(),
                 call_function: Self::driver_call,
-                begin_shared_steal: Self::driver_begin_steal,
                 end_shared_steal: Self::driver_end_steal,
                 speculative_out: Self::driver_speculative_out,
-                debugger_attached: false,
                 spawn_context: Self::driver_spawn_context,
-                static_words: Self::driver_static_words,
                 io_reactor,
                 cpu_reactor,
             });
@@ -1026,14 +1009,6 @@ impl HostStateGuard {
 
     unsafe fn driver_spawn_context(raw: *mut ()) -> Option<ThreadSpawnContext> {
         unsafe { Self::driver(raw) }.thread_spawn_context()
-    }
-
-    unsafe fn driver_static_words(raw: *mut ()) -> Arc<Vec<u64>> {
-        unsafe { Self::driver(raw) }.rt.static_words()
-    }
-
-    unsafe fn driver_begin_steal(raw: *mut ()) -> Result<Arc<crate::shared_heap::SharedHeapEpoch>, ThreadErrorTag> {
-        crate::collect::begin_shared_steal(unsafe { Self::driver(raw) })
     }
 
     unsafe fn driver_end_steal(raw: *mut (), published: Value) {
@@ -1096,30 +1071,6 @@ fn host_par_room(_heap: &mut Heap, _args: &[Value]) -> Value {
 
 /// The host wiring of [`host_par_room`].
 pub const PAR_ROOM_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::THREAD_PAR_ROOM_NATIVE, 0, host_par_room)];
-
-/// The running runtime's static words as they are now.
-fn host_static_words() -> Option<Arc<Vec<u64>>> {
-    HOST_STATE.with(|c| c.borrow().as_ref().map(|s| unsafe { (s.static_words)(s.raw) }))
-}
-
-fn host_debugger_attached() -> bool {
-    HOST_STATE.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|s| s.debugger_attached)
-            .unwrap_or(false)
-    })
-}
-
-fn host_begin_shared_steal() -> Result<Arc<crate::shared_heap::SharedHeapEpoch>, ThreadErrorTag> {
-    HOST_STATE.with(|c| {
-        let state = c.borrow();
-        let Some(state) = state.as_ref() else {
-            return Err(ThreadErrorTag::Other);
-        };
-        Ok(unsafe { (state.begin_shared_steal)(state.raw) })
-    })?
-}
 
 /// Note a shared-heap job the bound run has out, until it is joined.
 fn host_speculative_out(job: &Arc<JoinState>) {
@@ -1311,45 +1262,61 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 ///
 /// The walk stops at an object marked before: everything it names was
 /// marked with it, and an object so marked is never written in place
-/// ([`Heap::cow_unique`]), so nothing unmarked hangs under it later.
+/// ([`Heap::cow_unique`]), so nothing unmarked hangs under it later. It
+/// marks as it goes, so the mark is its visited set; a walk that then
+/// meets an object it cannot share takes its marks off again, so no later
+/// walk stops above that object.
+/// Another heap's object under `v` is one that crossed to this heap, so it
+/// is marked already, or one of the frozen arena's: skipped either way.
 fn share_root(heap: &Heap, v: Value) -> Option<SharedWord> {
     if !heap.shares_objects() || is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
         return None;
     }
     let root = heap.find_object_by_addr(v.bits())?;
-    let mut seen: HashSet<u64, AddrHashBuilder> = HashSet::default();
-    let (mut stack, mut fresh) = (vec![root], Vec::new());
+    if !root.is_xheap() && !heap.owns_slot(root.addr()) {
+        return None;
+    }
+    let mut stack = vec![root];
+    let mut marked = Vec::new();
+    let mut shareable = true;
     while let Some(o) = stack.pop() {
-        if !seen.insert(o.addr()) || o.is_xheap() || crate::frozen::contains(o.addr()) {
+        if o.is_xheap() {
             continue;
         }
-        if o.rc_count() == crate::memory::COUNT_IMMORTAL || o.is_pinned() || !heap.owns_slot(o.addr()) {
-            return None;
+        if o.rc_count() == crate::memory::COUNT_IMMORTAL || o.is_pinned() {
+            shareable = false;
+            break;
         }
         match o {
             Object::String(_) | Object::Array(_) | Object::Enum(_) => {}
             Object::Instance(gc) => {
                 let t = gc.as_ref().type_id;
                 if t == 0 || heap.is_identity_type(t) {
-                    return None;
+                    shareable = false;
+                    break;
                 }
             }
             // A handle: an `Arc` under it, no heap graph.
             Object::Sender(_) | Object::Receiver(_) | Object::Mutex(_) | Object::RwLock(_) => {}
-            _ => return None,
-        }
-        fresh.push(o);
-        o.for_each_reference(heap, &mut |child, _| {
-            if let Some(c) = heap.find_object_by_addr(child) {
-                stack.push(c);
+            _ => {
+                shareable = false;
+                break;
             }
-        });
-    }
-    for o in &fresh {
-        o.set_shared();
+        }
         o.set_xheap();
+        marked.push(o);
+        o.for_each_own_reference(heap, &mut |c| stack.push(c));
     }
-    heap.xlive_add(fresh.len() as u64);
+    if !shareable {
+        for o in &marked {
+            o.clear_xheap();
+        }
+        return None;
+    }
+    for o in &marked {
+        o.set_shared();
+    }
+    heap.xlive_add(marked.len() as u64);
     root.rc_inc_atomic();
     Some(SharedWord(root.addr()))
 }
@@ -1654,6 +1621,7 @@ fn spawn_arg_from(heap: &Heap, v: Value, statics: bool) -> Result<SpawnArg, Thre
 pub(crate) fn spawn_arg_to_value(heap: &mut Heap, arg: SpawnArg) -> Result<Value, ThreadErrorTag> {
     match arg {
         SpawnArg::Value(pv) => portable_to_arg(heap, pv),
+        SpawnArg::Read(pv) => decode_portable(heap, pv),
         SpawnArg::Shared(raw) => Ok(Value::from(raw)),
         SpawnArg::Sender(inner) => {
             let (obj, _) = heap.alloc(ObjSender { inner }, Object::Sender);
@@ -1694,17 +1662,6 @@ pub(crate) fn spawn_arg_to_value(heap: &mut Heap, arg: SpawnArg) -> Result<Value
             Ok(Value::from(obj.addr()))
         }
     }
-}
-
-fn fn_entry_from_value(heap: &Heap, v: Value) -> Result<(u32, u32), ThreadErrorTag> {
-    let Some(Object::Fn(gc)) = heap.find_object_by_addr(v.bits()) else {
-        return Err(ThreadErrorTag::NotSendable);
-    };
-    let f = gc.as_ref();
-    if f.is_rest || !f.captures.is_empty() || !f.captured_args.is_empty() || f.filled_mask != 0 || f.dicts.is_some() {
-        return Err(ThreadErrorTag::NotSendable);
-    }
-    Ok((f.entry, f.arity))
 }
 
 pub(crate) struct SharedPrintWriter(pub(crate) Arc<Mutex<Vec<u8>>>);
@@ -1794,7 +1751,9 @@ pub struct StdStreamCopy {
 /// any other stream becomes one that panics when used (#1684, #1708). A
 /// slot that is unset, or holds another value that cannot cross threads (a
 /// cyclic graph), starts zeroed.
-fn copy_statics_out(heap: &Heap, words: &[u64], kinds: &[u8]) -> Vec<Option<SpawnArg>> {
+/// `read`: for a compiler-made fork, which only reads them (B2.4): each
+/// static goes by pointer when it can ([`share_root`]), else it is copied.
+fn copy_statics_out(heap: &Heap, words: &[u64], kinds: &[u8], read: bool) -> Vec<Option<SpawnArg>> {
     words
         .iter()
         .enumerate()
@@ -1810,6 +1769,9 @@ fn copy_statics_out(heap: &Heap, words: &[u64], kinds: &[u8]) -> Vec<Option<Spaw
             // copy the first time it calls through this handle (#2902).
             if matches!(heap.find_object_by_addr(w), Some(crate::memory::Object::Library(_))) {
                 return Some(SpawnArg::Value(PortableValue::Immediate(w)));
+            }
+            if read && let Some(w) = share_root(heap, v) {
+                return Some(SpawnArg::Read(PortableValue::Shared(w)));
             }
             value_to_static_arg(heap, v).ok()
         })
@@ -1832,14 +1794,20 @@ fn try_host_spawn(heap: &mut Heap, args: &[Value], speculative: bool) -> Result<
             return Err(ThreadErrorTag::Other);
         }
         for v in &args[1..] {
-            spawn_args.push(value_to_spawn_arg(heap, *v)?);
+            let arg = match value_to_spawn_arg(heap, *v)? {
+                // A fork's body only reads what it is handed: no copy of
+                // the top (B2.4).
+                SpawnArg::Value(pv @ PortableValue::Shared(_)) if speculative => SpawnArg::Read(pv),
+                arg => arg,
+            };
+            spawn_args.push(arg);
         }
     }
     let ctx = host_spawn_context()?;
     let live_threads = Arc::clone(&ctx.live_threads);
     let reactor = Arc::clone(&ctx.reactor);
     let state = Arc::new(if speculative { JoinState::new().speculative() } else { JoinState::new() });
-    let statics = copy_statics_out(heap, &ctx.statics, &ctx.program.static_word_kinds);
+    let statics = copy_statics_out(heap, &ctx.statics, &ctx.program.static_word_kinds, speculative);
     let mut job = crate::reactor::job_from_spawn_context(
         ctx,
         entry,
@@ -1860,53 +1828,15 @@ fn try_host_spawn(heap: &mut Heap, args: &[Value], speculative: bool) -> Result<
     Ok(Value::from(obj.addr()))
 }
 
-/// Spawn an auto-par chunk or arm on the spawner's heap. Only compiler-made
-/// fork-joins call this, and each runs the same code itself when the join
-/// fails, so the job is speculative: its panic is the join's failure and
-/// is not reported. That holds when it falls back to an isolate job too.
+/// Spawn an auto-par chunk or arm. Only compiler-made fork-joins call this,
+/// and each runs the same code itself when the join fails, so the job is
+/// speculative: its panic is the join's failure and is not reported. It
+/// runs on a heap of its own, like any thread (B2.4): its arguments and the
+/// statics cross by pointer, marked, and its body reads them in place. No
+/// steal epoch opens on the spawner's heap.
 pub fn host_spawn_shared(heap: &mut Heap, args: &[Value]) -> Value {
-    let r = try_host_spawn_shared(heap, args);
+    let r = try_host_spawn(heap, args, true);
     as_result_value(heap, ErrorSet::Thread, r)}
-
-fn try_host_spawn_shared(heap: &mut Heap, args: &[Value]) -> Result<Value, ThreadErrorTag> {
-    if host_debugger_attached() {
-        return try_host_spawn(heap, args, true);
-    }
-    let ctx = match host_spawn_context() {
-        Ok(c) => c,
-        Err(_) => return try_host_spawn(heap, args, true),
-    };
-    let (entry, arity) = fn_entry_from_value(heap, args[0])?;
-    if args.len() > 1 && args.len() - 1 != arity as usize {
-        return Err(ThreadErrorTag::Other);
-    }
-    // Only the compiler calls this native, for a fork whose arguments it
-    // proved `Sync` (`docs/internals/send-sync.md`): every word goes by
-    // pointer, the spawner keeping what it names alive until the join.
-    let spawn_args: Vec<SpawnArg> = args[1..].iter().map(|v| SpawnArg::Shared(v.bits())).collect();
-    let epoch = host_begin_shared_steal()?;
-    let live_threads = Arc::clone(&ctx.live_threads);
-    let reactor = Arc::clone(&ctx.reactor);
-    let state = Arc::new(JoinState::with_shared_epoch(Arc::clone(&epoch)).speculative());
-    // Opening the epoch may collect and move objects, so the statics are
-    // read again after it: `ctx`'s copy can name a moved object's old slot.
-    let statics = host_static_words().unwrap_or_else(|| Arc::clone(&ctx.statics));
-    let mut job = crate::reactor::job_from_spawn_context(
-        ctx,
-        entry,
-        spawn_args,
-        Arc::clone(&state),
-    );
-    job.epoch = Some(epoch);
-    job.statics = Some(crate::reactor::JobStatics::Shared(statics));
-    job.speculative = true;
-    note_child(&state);
-    host_speculative_out(&state);
-    reactor.submit(job);
-    register_live_thread(&live_threads, Arc::clone(&state));
-    let (obj, _) = heap.alloc(ObjThread { state }, Object::Thread);
-    Ok(Value::from(obj.addr()))
-}
 
 pub fn host_join(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_join(heap, args[0]);

@@ -1078,7 +1078,27 @@ impl Heap {
         // One another thread's heap may name is never written in place,
         // whatever its count: a write could hang an object of this heap
         // under it that no marking walk saw (B2.3).
-        obj.is_shared() && (!self.rc_counts_live() || obj.rc_count() > 1 || obj.is_xheap())
+        obj.is_shared() && (!self.rc_counts_live() || obj.rc_count() > 1 || (obj.is_xheap() && !self.cow_reclaim(obj)))
+    }
+
+    /// An object of this heap that other threads' heaps named once, now with
+    /// its one owner here: no other thread can name it, as every word that
+    /// crosses carries an owner (B2.3), so it loses [`FLAG_XHEAP`] and is
+    /// written in place again. What it names stays marked. Without this, a
+    /// `Vec` an auto-par fork read would be copied on the spawner's next
+    /// write, and on every write after each later fork (B2.4). Whether it
+    /// was reclaimed.
+    #[cold]
+    #[inline(never)]
+    fn cow_reclaim(&self, obj: Object) -> bool {
+        if obj.rc_count() != 1 || !self.owns_slot(obj.addr()) {
+            return false;
+        }
+        // See what the owners that went wrote before their decrements.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        obj.clear_xheap();
+        self.slab.xlive_sub();
+        true
     }
 
     /// A copy's child now has a second owner: marked shared.
@@ -2543,6 +2563,45 @@ impl Object {
         self.visit_slots(heap, &mut Tracer { heap, visit });
     }
 
+    /// [`Self::for_each_reference`] limited to the objects of `heap`'s own
+    /// slab, which it tests with no lookup of another heap's: the marking
+    /// walk that shares a value with another thread (B2.3) goes no further.
+    pub(crate) fn for_each_own_reference(&self, heap: &Heap, visit: &mut dyn FnMut(Object)) {
+        struct Own<'a, 'v> {
+            heap: &'a Heap,
+            visit: &'v mut dyn FnMut(Object),
+        }
+        impl Own<'_, '_> {
+            #[inline(always)]
+            fn resolve(&mut self, addr: u64) {
+                if addr != 0
+                    && self.heap.owns_slot(addr)
+                    // SAFETY: an object slot of this heap that a live object names.
+                    && let Some(o) = unsafe { Object::from_header(addr) }
+                {
+                    (self.visit)(o);
+                }
+            }
+        }
+        impl SlotVisitor for Own<'_, '_> {
+            #[inline(always)]
+            fn word(&mut self, &v: &Value, kind: u8) {
+                if kind != common::WORD_SCALAR {
+                    self.resolve(v.heap_addr());
+                }
+            }
+
+            #[inline(always)]
+            fn member(&mut self, m: &Member) {
+                match m {
+                    Member::Object(o) => self.resolve(o.addr()),
+                    Member::Value(v) => self.resolve(v.heap_addr()),
+                }
+            }
+        }
+        self.visit_slots(heap, &mut Own { heap, visit });
+    }
+
     /// Header nursery bits ([`GEN_YOUNG`] and friends).
     #[inline]
     pub(crate) fn generation(&self) -> u8 {
@@ -2563,6 +2622,14 @@ impl Object {
     pub fn set_xheap(&self) {
         // SAFETY: every kind shares the `repr(C)` header at the slot start.
         unsafe { &*(self.addr() as *const GcHeader) }.set_flag(FLAG_XHEAP, true);
+    }
+
+    /// Take [`FLAG_XHEAP`] off again: no other thread's heap can name the
+    /// object any more ([`Heap::cow_reclaim`]).
+    #[inline]
+    pub(crate) fn clear_xheap(&self) {
+        // SAFETY: every kind shares the `repr(C)` header at the slot start.
+        unsafe { &*(self.addr() as *const GcHeader) }.set_flag(FLAG_XHEAP, false);
     }
 
     /// Copy-on-write: whether a second place may name this object.

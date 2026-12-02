@@ -997,24 +997,23 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
 }
 
 /// Whether any body of the program, compiled or left to the runtime, starts
-/// a thread of its own (`thread_spawn`): only then may an object be named
-/// from another thread's heap ([`Plan::shares`]).
+/// a thread of its own: `thread_spawn`, or `thread_spawn_shared` (an
+/// auto-par fork, whose jobs run on heaps of their own since B2.4). Only
+/// then may an object be named from another thread's heap
+/// ([`Plan::shares`]).
 fn may_share(bodies: &[NativeBody]) -> bool {
     bodies
         .iter()
         .flat_map(|b| b.mir.blocks.iter().flat_map(|bb| &bb.insts))
-        .any(|x| matches!(x, MirInst::HostInvoke { native_id, .. } if *native_id == common::THREAD_SPAWN_ID))
+        .any(|x| matches!(x, MirInst::HostInvoke { native_id, .. } if *native_id == common::THREAD_SPAWN_ID || *native_id == common::THREAD_SPAWN_SHARED_ID))
 }
 
 /// Whether any body of the program, compiled or left to the runtime, opens a
-/// shared-heap steal epoch: only `thread_spawn_shared` does (auto-par's fork
-/// workers and loop chunks). A user `thread::spawn` runs on a heap of its
-/// own, where no epoch opens either.
-fn may_fork(bodies: &[NativeBody]) -> bool {
-    bodies
-        .iter()
-        .flat_map(|b| b.mir.blocks.iter().flat_map(|bb| &bb.insts))
-        .any(|x| matches!(x, MirInst::HostInvoke { native_id, .. } if *native_id == common::THREAD_SPAWN_SHARED_ID))
+/// shared-heap steal epoch. None does since B2.4: auto-par's fork workers
+/// and loop chunks (`thread_spawn_shared`) run on heaps of their own, as a
+/// user `thread::spawn` does ([`may_share`]). The epoch code goes in B3.
+fn may_fork(_bodies: &[NativeBody]) -> bool {
+    false
 }
 
 /// The labels `inst` names: a call's target, a function value's or code
