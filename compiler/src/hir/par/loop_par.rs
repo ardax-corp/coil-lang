@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::super::{BinOp, BodyKind, HirBody, HirFlags, HirId, HirKind, HirModule, HirPat, Lit, LocalId, LocalKind, MakeKind, UnOp, query};
+use super::super::{BinOp, BodyKind, HirBody, HirFlags, HirId, HirKind, HirModule, HirPat, IndexKind, Lit, LocalId, LocalKind, MakeKind, UnOp, query};
 use crate::typechecking::infer::Checker;
 use super::par_profit::DEFAULT_LOOP_GRAIN;
 use super::sign::{Env, Interval, Range, Signs};
@@ -372,8 +372,23 @@ impl Scan<'_> {
         &self.body.local(l).name
     }
 
-    /// Whether local `l` is an `int`, the one type the fork-join's words
-    /// have (`ints` also holds `byte` locals).
+    /// Whether local `l` holds an array, a `Vec` or a string whose value is
+    /// `Sync`: chunk workers may read it through the one pointer together.
+    fn shared_readable(&self, l: LocalId) -> bool {
+        let Some(ty) = self.body.local(l).ty.as_ref() else {
+            return false;
+        };
+        let collection = match crate::typechecking::ty::strip_readonly(ty) {
+            Ty::Array { .. } => true,
+            Ty::App(head, _) => matches!(head.as_ref(), Ty::Con(n) if n == common::BUILTIN_VEC_TYPE),
+            Ty::Con(n) => n == coil_ty::STRING,
+            _ => false,
+        };
+        collection && self.checker.is_thread_safe(crate::typechecking::infer::ThreadProp::Sync, ty)
+    }
+
+    /// Whether local `l` is an `int`, the fork-join's scalar word
+    /// (`ints` also holds `byte` locals).
     fn is_int(&self, l: LocalId) -> bool {
         self.body.local(l).ty.as_ref().and_then(crate::hir::classify::primitive) == Some(coil_ty::INT)
     }
@@ -649,7 +664,7 @@ impl Scan<'_> {
         // The fork-join reads these at the loop's start, and the loop
         // writes none of them.
         let mut invariants: Vec<LocalId> = Vec::new();
-        for l in [begin_local, end_local].into_iter().flatten().chain(live.values().copied()) {
+        for l in [begin_local, end_local].into_iter().flatten().chain(live.values().copied().filter(|&l| self.is_int(l))) {
             if !invariants.contains(&l) {
                 invariants.push(l);
             }
@@ -936,6 +951,21 @@ impl Scan<'_> {
                     }
                     _ => false,
                 }
+            }
+            // An element of a collection from before the loop that the
+            // chunks only read: `Sync`, so every chunk may read it through
+            // the one pointer at once (`docs/internals/send-sync.md`). The
+            // body writes no index, field or static (the purity gate), so
+            // nothing changes it while the chunks run.
+            HirKind::Index { base, index, kind: IndexKind::Array | IndexKind::String } => {
+                let HirKind::Local(l) = body.expr(*base).kind else {
+                    return false;
+                };
+                if l == scan.acc || l == scan.index || locals.contains(&l) || self.name(l) == self.name(scan.index) || !self.shared_readable(l) {
+                    return false;
+                }
+                scan.live.insert(self.name(l).to_string(), l);
+                self.independent(*index, locals, scan)
             }
             HirKind::Un { op: UnOp::Neg | UnOp::BitNot | UnOp::Not, operand } => self.independent(*operand, locals, scan),
             HirKind::Logic { lhs, rhs, .. } => self.independent(*lhs, locals, scan) && self.independent(*rhs, locals, scan),
