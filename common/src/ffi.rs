@@ -90,6 +90,20 @@ const CALLBACK_PARAMS: [u32; 5] = [tag::INT, tag::FLOAT, tag::BOOL, tag::PTR, ta
 /// The result tags a C callback can return, by their digit.
 const CALLBACK_RETS: [u32; 5] = [tag::VOID, tag::INT, tag::FLOAT, tag::BOOL, tag::PTR];
 
+/// An `extern fn`: a Coil function a host application calls through the C
+/// ABI by the symbol `symbol` (docs/internals/embedding.md). Its C entry is
+/// the thunk a callback of signature `sig` gets, calling into the runtime
+/// the host started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportedFn {
+    /// The C symbol: the function's name.
+    pub symbol: String,
+    /// The function's table key, as `ProgramDebug::fn_symbols` names its body.
+    pub function: String,
+    /// Its signature, as [`encode_callback_sig`] encodes it.
+    pub sig: u32,
+}
+
 /// The most parameters a callback signature (a [`tag::CALLBACK`] aux) holds.
 pub const CALLBACK_MAX_PARAMS: usize = 5;
 

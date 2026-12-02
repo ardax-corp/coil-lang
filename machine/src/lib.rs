@@ -3,6 +3,7 @@
 mod apply;
 mod collect;
 mod driver;
+pub mod embed;
 mod gen_fiber;
 mod isolate;
 mod lanes;
@@ -66,6 +67,7 @@ pub use packed_la::{
     packed_matmul, packed_matrix_neg, packed_matrix_zip, packed_vec_arith,
 };
 pub use runtime_wire::class_kind_table;
+pub use embed::Embedded;
 pub use isolate::{Isolate, IsolateProgram};
 pub use driver::{FFI_HOOK, FFI_LINKED_HOOK};
 pub use start::{NativeStart, run_natively, spawn_context, standard_host_natives};

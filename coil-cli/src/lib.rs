@@ -84,9 +84,24 @@ pub fn execute_archived_program(
     host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
     ffi: Option<machine::native::MachineHostFn>,
 ) -> bool {
+    let (program, start) = program_start(loaded, entry, ffi_search_paths, dload_gate, host_natives, ffi);
+    if let Some(panicked) = machine::run_natively(program, start) {
+        return panicked;
+    }
+    eprintln!("coil: this archive's code does not cover the program");
+    true
+}
+
+/// What the driver takes to run `loaded`: the program and how it starts.
+fn program_start(
+    loaded: &LoadedArchive,
+    entry: Option<&Path>,
+    ffi_search_paths: Vec<PathBuf>,
+    dload_gate: Option<DloadGate>,
+    host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
+    ffi: Option<machine::native::MachineHostFn>,
+) -> (std::sync::Arc<machine::ThreadProgram>, machine::NativeStart) {
     let base_dir = entry.and_then(|p| p.parent()).map(PathBuf::from);
-    // Native code that covers every body (an AOT executable's) runs the
-    // program on the driver, with no interpreter.
     let program = std::sync::Arc::new(machine::ThreadProgram {
         startup: std::sync::Arc::new(loaded.startup.clone()),
         main: loaded.main,
@@ -106,11 +121,7 @@ pub fn execute_archived_program(
         host_natives,
         ffi,
     };
-    if let Some(panicked) = machine::run_natively(program, start) {
-        return panicked;
-    }
-    eprintln!("coil: this archive's code does not cover the program");
-    true
+    (program, start)
 }
 
 /// Natives-cache directories that hold a lock entry's library (size checked).
@@ -210,32 +221,61 @@ fn run_package(
     ffi: Option<&FfiLink>,
     prepare: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Option<bool> {
-    let trailer = read_package_trailer(data)?;
-    let archive = embedded_archive_slice(data, trailer)?;
+    let (program, start) = match package_start(data, &exe, host_natives, ffi, prepare) {
+        Ok(Some(ok)) => ok,
+        Ok(None) => return None,
+        Err(msg) => {
+            eprintln!("{msg}");
+            exit(1);
+        }
+    };
+    if let Some(panicked) = machine::run_natively(program, start) {
+        return Some(panicked);
+    }
+    eprintln!("coil: this archive's code does not cover the program");
+    Some(true)
+}
+
+/// Start the package linked into this process for a host application to
+/// call (`coil_runtime_new`, docs/internals/embedding.md): its startup runs,
+/// and its `extern fn`s then run on the runtime returned.
+pub fn start_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Result<Box<machine::Embedded>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this executable: {e}"))?;
+    let (program, start) = package_start(package, &exe, machine::native::aot_host_natives(), ffi, |_| Ok(()))?
+        .ok_or_else(|| "the linked Coil package is corrupt".to_string())?;
+    machine::Embedded::start(program, start).ok_or_else(|| "the linked native code does not cover the Coil program".to_string())
+}
+
+/// The program that ends `data` and how it starts; `Ok(None)` when `data`
+/// holds no package, `Err` the message when it cannot start.
+fn package_start(
+    data: &[u8],
+    exe: &Path,
+    host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
+    ffi: Option<&FfiLink>,
+    prepare: impl FnOnce(&[u8]) -> Result<(), String>,
+) -> Result<Option<(std::sync::Arc<machine::ThreadProgram>, machine::NativeStart)>, String> {
+    let Some(trailer) = read_package_trailer(data) else { return Ok(None) };
+    let Some(archive) = embedded_archive_slice(data, trailer) else { return Ok(None) };
 
     if !archive_version_compatible(trailer.archive_version, ARCHIVE_VERSION) {
-        eprintln!(
+        return Err(format!(
             "embedded archive version {} does not match this runner ({}); rebuild with `coil package`",
             format_archive_version(trailer.archive_version),
             format_archive_version(ARCHIVE_VERSION)
-        );
-        exit(1);
+        ));
     }
 
     let loaded = match load_archive_bytes(archive) {
         Ok(ok) => ok,
         Err(LoadErr::Version(v)) => {
-            eprintln!(
+            return Err(format!(
                 "embedded archive version {} is not compatible with runner {}",
                 format_archive_version(v),
                 format_archive_version(ARCHIVE_VERSION)
-            );
-            exit(1);
+            ));
         }
-        Err(_) => {
-            eprintln!("embedded archive is corrupt");
-            exit(1);
-        }
+        Err(_) => return Err("embedded archive is corrupt".to_string()),
     };
 
     let mut ffi_search_paths = Vec::new();
@@ -243,8 +283,7 @@ fn run_package(
         Some(ffi) => (ffi.lock)(data, trailer, &mut ffi_search_paths),
         // `coil package` links FFI whenever the program makes an FFI call.
         None if trailer.uses_ffi() || trailer.has_native_lock() => {
-            eprintln!("error: this executable was linked without FFI, but its package uses FFI");
-            exit(1);
+            return Err("error: this executable was linked without FFI, but its package uses FFI".to_string());
         }
         None => None,
     };
@@ -255,13 +294,8 @@ fn run_package(
         ffi_search_paths.push(parent.join("lib"));
     }
 
-    if let Err(msg) = prepare(&loaded.native_mir) {
-        eprintln!("error: {msg}");
-        exit(1);
-    }
-    let panicked =
-        execute_archived_program(&loaded, Some(exe.as_path()), ffi_search_paths, dload_gate, host_natives, ffi.map(|f| f.hook));
-    Some(panicked)
+    prepare(&loaded.native_mir).map_err(|msg| format!("error: {msg}"))?;
+    Ok(Some(program_start(&loaded, Some(exe), ffi_search_paths, dload_gate, host_natives, ffi.map(|f| f.hook))))
 }
 
 /// Path of `name` beside `exe`, including the host suffix (`.exe` on Windows).

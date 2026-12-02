@@ -205,10 +205,13 @@ pub struct AotObject {
 /// the object imports each symbol and records its address. `all_linked`:
 /// they are every `extern` function the program declares. `package` is
 /// the program's data (`common::linked_package`), as `coil_aot_package`.
-pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8]) -> Result<AotObject, String> {
+pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints) -> Result<AotObject, String> {
     let mut excluded = HashMap::new();
     loop {
-        let plan = plan_without(bodies, &excluded, body_ids);
+        let mut plan = plan_without(bodies, &excluded, body_ids);
+        // The host may call an `extern fn` from inside any C call Coil
+        // makes: every extern call is one a callback may come back through.
+        plan.ffi_callbacks |= !entry.exports.is_empty();
         let refused = plan.refused.clone();
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
@@ -301,9 +304,72 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         static_symbol_table(&mut module, statics)?;
         host_group_table(&mut module, bodies)?;
         ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())?;
+        define_entry_points(&mut module, entry, body_ids)?;
         let bytes = module.finish().emit().map_err(|e| e.to_string())?;
         return Ok(AotObject { bytes, compiled, refused });
     }
+}
+
+/// The C symbols an AOT object defines for whoever links it
+/// (docs/internals/embedding.md).
+#[derive(Clone, Debug, Default)]
+pub struct AotEntryPoints {
+    /// Define `main`, which calls the runtime's `coil_rt_main`: the program
+    /// has a `main`. A library for a host application has none.
+    pub main: bool,
+    /// The program's `extern fn`s: each a C function of its name that
+    /// calls the runtime's `coil_native_export` on its body.
+    pub exports: Vec<common::ExportedFn>,
+}
+
+/// Define `entry`'s `main` and exports in `module`.
+fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &HashMap<String, u32>) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    if entry.main {
+        // int main(int argc, char **argv) { return coil_rt_main(argc, argv); }
+        let mut sig = module.make_signature();
+        sig.params.extend([AbiParam::new(types::I32), AbiParam::new(types::I64)]);
+        sig.returns.push(AbiParam::new(types::I32));
+        let rt_main = module.declare_function("coil_rt_main", Linkage::Import, &sig).map_err(e)?;
+        let main = module.declare_function("main", Linkage::Export, &sig).map_err(e)?;
+        ctx.func.signature = sig;
+        let callee = module.declare_func_in_func(rt_main, &mut ctx.func);
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let blk = b.create_block();
+        b.append_block_params_for_function_params(blk);
+        b.switch_to_block(blk);
+        let params = b.block_params(blk).to_vec();
+        let call = b.ins().call(callee, &params);
+        let r = b.inst_results(call)[0];
+        b.ins().return_(&[r]);
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(main, &mut ctx).map_err(|e| format!("cranelift main: {e:?}"))?;
+        module.clear_context(&mut ctx);
+    }
+    if entry.exports.is_empty() {
+        return Ok(());
+    }
+    let mut words = module.make_signature();
+    words.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
+    words.returns.push(AbiParam::new(types::I64));
+    let export_call = module.declare_function("coil_native_export", Linkage::Import, &words).map_err(e)?;
+    for x in &entry.exports {
+        let pc = *body_ids.get(&x.function).ok_or_else(|| format!("`extern fn {}` has no body", x.symbol))?;
+        let sig = callback_signature(module, x.sig).ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
+        let id = module.declare_function(&x.symbol, Linkage::Export, &sig).map_err(e)?;
+        ctx.func.signature = sig;
+        let callee = module.declare_func_in_func(export_call, &mut ctx.func);
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        thunk_body(&mut b, callee, pc, x.sig);
+        b.finalize(fcfg);
+        module.define_function(id, &mut ctx).map_err(|err| format!("cranelift export `{}`: {err:?}", x.symbol))?;
+        module.clear_context(&mut ctx);
+    }
+    Ok(())
 }
 
 /// The name of an AOT executable's native start ([`start_body`]).
@@ -2709,6 +2775,54 @@ fn callback_signature(module: &impl Module, aux: u32) -> Option<Signature> {
     Some(sig)
 }
 
+/// A C-convention entry's body for the body at `pc` of callback signature
+/// `aux` (the function's own signature): its arguments stored as words,
+/// `callee(pc, aux, words, n)` (`coil_native_callback` or
+/// `coil_native_export`), and the result word returned as C's type.
+fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u32) {
+    let ret = b.func.signature.returns.first().map(|p| p.value_type);
+    let blk = b.create_block();
+    b.append_block_params_for_function_params(blk);
+    b.switch_to_block(blk);
+    let params = b.block_params(blk).to_vec();
+    let n = params.len();
+    let slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, (n.max(1) * 8) as u32, 3));
+    for (k, &p) in params.iter().enumerate() {
+        let w = match b.func.dfg.value_type(p) {
+            types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), p),
+            types::I8 => {
+                let nz = b.ins().icmp_imm_u(IntCC::NotEqual, p, 0);
+                b.ins().uextend(types::I64, nz)
+            }
+            _ => p,
+        };
+        b.ins().stack_store(types::I64, w, slot, (k * 8) as i32);
+    }
+    let at = b.ins().stack_addr(types::I64, slot, 0);
+    let pc = b.ins().iconst(types::I64, i64::from(pc));
+    let aux = b.ins().iconst(types::I64, i64::from(aux));
+    let n = b.ins().iconst(types::I64, n as i64);
+    let call = b.ins().call(callee, &[pc, aux, at, n]);
+    let w = b.inst_results(call)[0];
+    match ret {
+        None => {
+            b.ins().return_(&[]);
+        }
+        Some(types::F64) => {
+            let x = b.ins().bitcast(types::F64, MemFlagsData::new(), w);
+            b.ins().return_(&[x]);
+        }
+        Some(types::I8) => {
+            let x = b.ins().ireduce(types::I8, w);
+            b.ins().return_(&[x]);
+        }
+        Some(_) => {
+            b.ins().return_(&[w]);
+        }
+    }
+    b.seal_all_blocks();
+}
+
 /// Define the module's `coil_rc_last(ctx, word)`, which an inline
 /// decrement calls when it reads the last owner of a typed object word: a
 /// young string that no weak handle names, held
@@ -2862,50 +2976,10 @@ fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds, mut recorder: Option<
     for (&(pc, aux), &id) in thunks {
         // words = [args as words]; w = callback(pc, aux, words, n); return w as C's
         let Some(sig) = callback_signature(module, aux) else { continue };
-        let ret = sig.returns.first().map(|p| p.value_type);
         ctx.func.signature = sig;
         let callback = module.declare_func_in_func(cb.callback, &mut ctx.func);
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-        let blk = b.create_block();
-        b.append_block_params_for_function_params(blk);
-        b.switch_to_block(blk);
-        let params = b.block_params(blk).to_vec();
-        let n = params.len();
-        let slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, (n.max(1) * 8) as u32, 3));
-        for (k, &p) in params.iter().enumerate() {
-            let w = match b.func.dfg.value_type(p) {
-                types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), p),
-                types::I8 => {
-                    let nz = b.ins().icmp_imm_u(IntCC::NotEqual, p, 0);
-                    b.ins().uextend(types::I64, nz)
-                }
-                _ => p,
-            };
-            b.ins().stack_store(types::I64, w, slot, (k * 8) as i32);
-        }
-        let at = b.ins().stack_addr(types::I64, slot, 0);
-        let pc = b.ins().iconst(types::I64, i64::from(pc));
-        let aux = b.ins().iconst(types::I64, i64::from(aux));
-        let n = b.ins().iconst(types::I64, n as i64);
-        let call = b.ins().call(callback, &[pc, aux, at, n]);
-        let w = b.inst_results(call)[0];
-        match ret {
-            None => {
-                b.ins().return_(&[]);
-            }
-            Some(types::F64) => {
-                let x = b.ins().bitcast(types::F64, MemFlagsData::new(), w);
-                b.ins().return_(&[x]);
-            }
-            Some(types::I8) => {
-                let x = b.ins().ireduce(types::I8, w);
-                b.ins().return_(&[x]);
-            }
-            Some(_) => {
-                b.ins().return_(&[w]);
-            }
-        }
-        b.seal_all_blocks();
+        thunk_body(&mut b, callback, pc, aux);
         b.finalize(fcfg);
         finish(module, id, &mut ctx)?;
     }
