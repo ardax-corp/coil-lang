@@ -280,7 +280,12 @@ native code reloads its words.
   of one and padding, is one vector register loaded as its 8 bytes), and four or fewer
   of them are an AArch64 homogeneous aggregate of `s` registers, four bytes apart.
   The MIR interpreter's libffi call passes `ffi_type_float`. A callback cannot take or
-  return one yet. A C callback (an extern parameter of function type, `fn(int x) ->
+  return one yet. A struct field `[T; N]` is a C array of numbers or bools (`float
+  m[16]` is `m: [float32; 16]`, FFI tag `ARRAY` with the element and length in its aux):
+  its value is a coil `[T; N]`, laid out in place as `N` elements, and classified as
+  `N` fields of the element type (`flat_c_struct_fields`), which is what both ABIs
+  do with an array member. libffi has no array type, so the runtime's call describes
+  one as a struct of its elements. A C callback (an extern parameter of function type, `fn(int x) ->
   int cb`, whose argument names a top-level function) goes direct as the address of
   a thunk the backend emits per callback function and signature,
   `coil_cb_thunk_<body>_<aux>`: a C-convention entry that stores its arguments as
