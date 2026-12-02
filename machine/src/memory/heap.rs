@@ -23,6 +23,85 @@ pub(super) enum SideList {
     Finalizable,
 }
 
+// Owner write check (debug / rc-check only): see
+// `docs/internals/shared-heap-guard.md`.
+#[cfg(any(debug_assertions, feature = "rc-check"))]
+thread_local! {
+    /// The id of the published heap whose job this thread is running, or 0
+    /// when it runs none or the heap is not published. While non-zero,
+    /// every [`GcData::as_mut`] on this thread must target an object no
+    /// other published heap owns.
+    static WRITE_OWNER: Cell<u8> = const { Cell::new(0) };
+}
+
+/// While alive, this thread runs one reactor job on `heap`: it may write
+/// only objects of its own heap, never one another thread's heap owns,
+/// which it shares and must copy first. Dropping it restores the enclosing
+/// job's rule (a join that help-steals nests jobs on one thread).
+/// Zero-sized and a no-op unless `debug_assertions` or the `rc-check`
+/// feature is on.
+#[must_use]
+pub struct OwnerWriteScope {
+    #[cfg(any(debug_assertions, feature = "rc-check"))]
+    prev: u8,
+}
+
+impl OwnerWriteScope {
+    /// Enter a job on `heap`, the job runtime's own heap.
+    #[inline]
+    pub fn enter(heap: &Heap) -> Self {
+        #[cfg(any(debug_assertions, feature = "rc-check"))]
+        return Self::set(heap.heap_id());
+        #[cfg(not(any(debug_assertions, feature = "rc-check")))]
+        {
+            let _ = heap;
+            Self {}
+        }
+    }
+
+    /// Lift the check until dropped: a join that help-steals runs the
+    /// stolen job (and the reset of its helper runtime's own heap) on this
+    /// thread.
+    #[inline]
+    pub fn unchecked() -> Self {
+        #[cfg(any(debug_assertions, feature = "rc-check"))]
+        return Self::set(0);
+        #[cfg(not(any(debug_assertions, feature = "rc-check")))]
+        Self {}
+    }
+
+    #[cfg(any(debug_assertions, feature = "rc-check"))]
+    fn set(owner: u8) -> Self {
+        Self { prev: WRITE_OWNER.with(|g| g.replace(owner)) }
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "rc-check"))]
+impl Drop for OwnerWriteScope {
+    fn drop(&mut self) {
+        let _ = WRITE_OWNER.try_with(|g| g.set(self.prev));
+    }
+}
+
+/// A job wrote an object another thread's heap owns: a value that crossed
+/// threads by pointer was written without its copy (`cow_unique`). A
+/// worker's Rust panic is caught and turned into a failed join, which would
+/// hide this, so outside the crate's own unit tests the process aborts.
+#[cfg(any(debug_assertions, feature = "rc-check"))]
+#[cold]
+#[inline(never)]
+fn owner_write_violation(addr: u64, owner: u8, writer: u8) -> ! {
+    let msg = format!(
+        "owner write check: a job on heap {writer} wrote object {addr:#x} of \
+         heap {owner}; see docs/internals/shared-heap-guard.md"
+    );
+    if cfg!(test) {
+        panic!("{msg}");
+    }
+    eprintln!("{msg}");
+    std::process::abort()
+}
+
 /// The heap's allocation counters and the gate of native code's inline
 /// allocation, boxed so native code updates them in place
 /// ([`InlineLayout`]).
@@ -4450,7 +4529,31 @@ impl<T> AsRef<T> for GcData<T> {
 
 impl<T> AsMut<T> for GcData<T> {
     fn as_mut(&mut self) -> &mut T {
+        #[cfg(any(debug_assertions, feature = "rc-check"))]
+        self.check_owner_write();
         &mut self.data
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "rc-check"))]
+impl<T> GcData<T> {
+    /// Inside a job on a published heap, a payload write must not target
+    /// an object another published heap owns ([`OwnerWriteScope`]). Every
+    /// runtime payload write reaches the object through [`AsMut::as_mut`]
+    /// (directly or via [`Gc::payload_mut`]), so this one check covers
+    /// field stores, index stores, pushes, `may_hold_refs` and resize
+    /// bookkeeping.
+    #[inline]
+    fn check_owner_write(&self) {
+        let me = WRITE_OWNER.try_with(Cell::get).unwrap_or(0);
+        if me != 0 {
+            let addr = std::ptr::from_ref(self) as u64;
+            if let Some(owner) = super::published_owner(addr)
+                && owner != me
+            {
+                owner_write_violation(addr, owner, me);
+            }
+        }
     }
 }
 
@@ -5388,6 +5491,42 @@ mod tests {
         let fresh = heap.alloc_string("only-runtime".to_owned());
         assert!(heap.strings.find("only-runtime", ObjString::hash("only-runtime")).is_none());
         assert!(Gc::ptr_eq(heap.intern_ref(fresh), fresh));
+    }
+
+    /// A job may write its own heap's objects, and an unchecked scope (a
+    /// help-stolen job) anything; outside a job the check is off.
+    #[test]
+    fn owner_write_check_allows_own_objects() {
+        let mut own = Heap::default();
+        let mut other = Heap::default();
+        own.publish();
+        other.publish();
+        let (_, mut mine) = own.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let (_, mut theirs) = other.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        {
+            let _scope = OwnerWriteScope::enter(&own);
+            mine.as_mut().set(0, Value::from(1_i64));
+            let _help = OwnerWriteScope::unchecked();
+            theirs.as_mut().set(0, Value::from(2_i64));
+        }
+        theirs.as_mut().set(0, Value::from(3_i64));
+        assert_eq!(mine.as_ref().get(0), Some(Value::from(1_i64)));
+        assert_eq!(theirs.as_ref().get(0), Some(Value::from(3_i64)));
+    }
+
+    /// A job that writes an object another thread's heap owns (a shared
+    /// value written without its copy) is caught.
+    #[cfg(any(debug_assertions, feature = "rc-check"))]
+    #[test]
+    #[should_panic(expected = "owner write check")]
+    fn owner_write_check_rejects_another_heaps_object() {
+        let mut own = Heap::default();
+        let mut other = Heap::default();
+        own.publish();
+        other.publish();
+        let (_, mut theirs) = other.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let _scope = OwnerWriteScope::enter(&own);
+        theirs.as_mut().set(0, Value::from(1_i64));
     }
 
     fn words(vals: &[i64]) -> Vec<Value> {

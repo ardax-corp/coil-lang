@@ -159,6 +159,8 @@ fn run_on(rt: &mut Runtime, job: Job) {
             d.rt.fuel = crate::thread::FUEL_SLICE;
         }
         let guard = HostStateGuard::enter_driver(&mut d);
+        // The job writes only its own heap's objects (debug and rc-check).
+        let write_scope = crate::memory::OwnerWriteScope::enter(d.rt.heap.get());
         let out = (|| {
             if let Some(test) = &test {
                 d.rt.begin_probes(test.probes);
@@ -197,6 +199,7 @@ fn run_on(rt: &mut Runtime, job: Job) {
             }
             out
         })();
+        drop(write_scope);
         drop(guard);
         out
     }));

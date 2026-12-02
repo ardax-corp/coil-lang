@@ -587,6 +587,9 @@ fn worker_loop(reactor: Arc<Reactor>) {
 
 fn run_help_job(reactor: &Reactor, job: Job) {
     bump(&reactor.join_helps);
+    // The waiting job's owner check does not cover the helped job, nor the
+    // reset of the helper runtime's own heap afterwards.
+    let _write_scope = crate::memory::OwnerWriteScope::unchecked();
     run_job_here(job);
 }
 
