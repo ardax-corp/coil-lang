@@ -2814,6 +2814,7 @@ impl<'pratt> Pratt<'pratt> {
             self.mod_(),
             self.enum_decl(),
             self.defer(stmt.clone()),
+            self.extern_fn(stmt.clone()),
             self.extern_struct(),
             self.extern_block(),
             self.orphan_doc_comment(),
@@ -3048,6 +3049,34 @@ impl<'pratt> Pratt<'pratt> {
                 )
             })
             .labelled("mod declaration")
+    }
+
+    /// `extern fn name(args) -> ret { body }` — a function the host
+    /// application calls through the C ABI: the symbol `name`
+    /// (docs/internals/embedding.md). It is a function carrying the
+    /// [`crate::ast::EXPORT_ATTR`] attribute, which source cannot spell.
+    fn extern_fn<
+        T: Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>>
+            + Clone
+            + 'pratt,
+    >(
+        &self,
+        stmt: T,
+    ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
+    {
+        self.docs_prefix()
+            .then(self.attr_list())
+            .then_ignore(keyword!("extern"))
+            .then(self.func_after_docs(stmt))
+            .map_with(|((docs, attrs_before), mut func), e| {
+                if let Expression::Function { docs: d, attrs, .. } = func.1.as_mut() {
+                    *d = docs;
+                    attrs.splice(0..0, attrs_before);
+                    attrs.push(Attribute { name: crate::ast::EXPORT_ATTR, args: AttrArgs::Empty });
+                }
+                (e.span(), func.1)
+            })
+            .labelled("extern fn")
     }
 
     /// `extern struct Name { field: type, ... };` — C-layout FFI struct.
@@ -3285,9 +3314,14 @@ impl<'pratt> Pratt<'pratt> {
 
         let attribute = text::ident()
             .then(attr_args.or_not())
-            .map(|(name, args)| Attribute {
-                name,
-                args: args.unwrap_or(AttrArgs::Empty),
+            .validate(|(name, args), e, emitter| {
+                if name == crate::ast::EXPORT_ATTR {
+                    emitter.emit(Rich::custom(e.span(), "`#[extern]` is not an attribute: write `extern fn name(...) { ... }`"));
+                }
+                Attribute {
+                    name,
+                    args: args.unwrap_or(AttrArgs::Empty),
+                }
             });
 
         op!("#")
