@@ -33,9 +33,9 @@ the state in a `Mutex` instead, or make every field `readonly`.
 parameter:
 
 ```coil
-fn on_thread<T: Send>(T x) -> T {
-    let t = spawn(fn (T v) => v, x).expect("spawn");
-    return join(t).expect("join");
+fn on_thread<T: Send>(T x) -> Result<T, ThreadError> {
+    let t = spawn(fn (T v) => v, x)?;
+    return join(t);
 }
 ```
 
