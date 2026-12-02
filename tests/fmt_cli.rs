@@ -178,6 +178,87 @@ fn  add ( int x ) -> int {
     let _ = std::fs::remove_dir_all(&cwd);
 }
 
+/// Runs `coil fmt` on `src` and returns the rewritten text, asserting that a
+/// second run changes nothing.
+fn fmt_roundtrip(suffix: &str, src: &str) -> String {
+    ensure_coil_fmt();
+    let cwd = scratch_dir(suffix);
+    let path = cwd.join("case.coil");
+    std::fs::write(&path, src).expect("write");
+    let out = Command::new(coil_bin())
+        .args(["fmt", path.to_str().unwrap()])
+        .output()
+        .expect("spawn coil fmt");
+    assert!(
+        out.status.success(),
+        "fmt failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rewritten = std::fs::read_to_string(&path).expect("read");
+    let check = Command::new(coil_bin())
+        .args(["fmt", "--check", path.to_str().unwrap()])
+        .output()
+        .expect("spawn coil fmt --check");
+    assert!(
+        check.status.success(),
+        "formatted output should pass --check:\n{rewritten}"
+    );
+    let _ = std::fs::remove_dir_all(&cwd);
+    rewritten
+}
+
+/// A `//` comment between declarations of an `extern` block stays inside it
+/// (coil-lang#2910).
+#[test]
+fn fmt_keeps_comments_inside_extern_block() {
+    let src = "\
+extern \"sum\" {
+    // Before the first.
+    fn sum(int a, int b) -> int;
+    // Between.
+    fn widen(int x) -> int;
+    // After the last.
+}
+
+fn main() {}
+";
+    let out = fmt_roundtrip("extern_comments", src);
+    assert_eq!(out, src, "extern block comments moved:\n{out}");
+}
+
+/// `///` before an `impl` is accepted as its docs and survives `coil fmt`.
+#[test]
+fn fmt_accepts_docs_before_impl() {
+    let src = "\
+class Point {
+    x: int,
+    y: int,
+}
+
+/// Inherent methods.
+impl Point {
+    pub fn sum() -> int {
+        return self.x + self.y;
+    }
+}
+
+trait Show {
+    fn show(self) -> int;
+}
+
+/// The trait instance.
+impl Show for Point {
+    pub fn show(self) -> int {
+        return self.x;
+    }
+}
+
+fn main() {}
+";
+    let out = fmt_roundtrip("impl_docs", src);
+    assert_eq!(out, src, "impl docs lost:\n{out}");
+}
+
 /// `coil fmt` and the compiler share the parser, so `pub` on a top-level
 /// item is rejected by both with the same message (coil-lang#1725).
 #[test]
