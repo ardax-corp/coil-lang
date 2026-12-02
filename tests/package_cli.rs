@@ -955,6 +955,115 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A host application owns `main` and calls the program's `extern fn`s
+    /// each frame (docs/internals/embedding.md): statics live across calls, a
+    /// panic is reported and stops calls until cleared, and the header
+    /// `--emit` writes declares it all.
+    #[test]
+    fn a_host_main_calls_extern_fns() {
+        let dir = temp_dir("embed_host");
+        let lib = dir.join("libgame.a");
+        let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
+                   extern fn update(float dt, int frame) -> int {\n    total = total + frame;\n    return total;\n}\n\
+                   extern fn greet(string name) {\n    let _ = println(format(\"hello, %s\", name));\n}\n\
+                   extern fn boom(int x) -> int {\n    if x > 2 {\n        panic \"boom\";\n    }\n    return x;\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
+        for decl in ["coil_runtime *coil_runtime_new(void);", "int64_t update(double, int64_t);", "void greet(const char *);", "int64_t boom(int64_t);"] {
+            assert!(header.contains(decl), "{decl} not in:\n{header}");
+        }
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include \"game.h\"\n\
+             int main(void) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 coil_runtime *rt = coil_runtime_new();\n    if (!rt) { printf(\"no runtime: %s\\n\", coil_last_error()); return 1; }\n\
+                 int64_t t = 0;\n    for (int f = 0; f < 4; f++) t = update(0.016, f);\n    printf(\"total %lld\\n\", (long long)t);\n\
+                 greet(\"host\");\n\
+                 int64_t b = boom(5);\n    printf(\"boom %lld %d\\n\", (long long)b, coil_runtime_panicked(rt));\n\
+                 printf(\"blocked %lld\\n\", (long long)update(0.0, 1));\n\
+                 coil_runtime_clear_panic(rt);\n    printf(\"cleared %lld\\n\", (long long)update(0.0, 10));\n\
+                 coil_runtime_free(rt);\n    printf(\"second %d\\n\", coil_runtime_new() == NULL);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-I").arg(&dir).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, 60);
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(stdout, "total 6\nhello, host\nboom 0 1\nblocked 0\ncleared 16\nsecond 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert!(String::from_utf8_lossy(&run.stderr).contains("panic: boom"), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(run.status.code(), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Host code that Coil calls may call an `extern fn` back: it runs on
+    /// the call Coil is in, as a C callback does.
+    #[test]
+    fn host_code_coil_calls_may_call_an_extern_fn() {
+        let dir = temp_dir("embed_reenter");
+        let c = dir.join("engine.c");
+        std::fs::write(&c, "long long twice(long long x);\nlong long engine_step(long long x) { return twice(x) + 1; }\n").unwrap();
+        let c_obj = dir.join("engine.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&c_obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let engine = dir.join("libengine.a");
+        let ar = Command::new("ar").arg("rs").arg(&engine).arg(&c_obj).output().expect("spawn ar");
+        assert!(ar.status.success(), "{}", String::from_utf8_lossy(&ar.stderr));
+        let src = "extern \"engine\" {\n    fn engine_step(int x) -> int;\n}\n\
+                   extern fn twice(int x) -> int {\n    return x * 2;\n}\n\
+                   extern fn run(int x) -> int {\n    return engine_step(x) * 10;\n}\n";
+        let lib = dir.join("libgame.a");
+        let flag = format!("engine={}", engine.display());
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--link-static", &flag, "--allow-dload", "engine", "--dload-trusted", "engine"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let host = dir.join("host.c");
+        std::fs::write(
+            &host,
+            "#include <stdio.h>\n#include \"game.h\"\n\
+             int main(void) {\n    coil_runtime *rt = coil_runtime_new();\n    printf(\"%lld\\n\", (long long)run(4));\n    coil_runtime_free(rt);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&host).arg("-I").arg(&dir).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib, &engine], &exe);
+        let run = run_with_timeout(&exe, 60);
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "90\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `extern fn` on a thread with no runtime attached does nothing and
+    /// says why, instead of ending the process.
+    #[test]
+    fn an_extern_fn_with_no_runtime_returns_zero() {
+        let dir = temp_dir("embed_detached");
+        let lib = dir.join("libgame.a");
+        let o = package_to(&dir, &lib, "extern fn one() -> int {\n    return 1;\n}\n", &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let host = dir.join("host.c");
+        std::fs::write(
+            &host,
+            "#include <stdio.h>\n#include \"game.h\"\n\
+             int main(void) {\n    coil_runtime *rt = coil_runtime_new();\n    printf(\"%lld \", (long long)one());\n\
+                 coil_thread_detach();\n    long long d = one();\n    printf(\"%lld %d \", d, coil_last_error() != NULL);\n\
+                 coil_thread_attach(rt);\n    printf(\"%lld\\n\", (long long)one());\n    coil_runtime_free(rt);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&host).arg("-I").arg(&dir).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, 60);
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "1 0 1 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The reason to link an object yourself: code of your own beside it.
     #[test]
     fn an_object_links_with_c_code_it_declares() {
