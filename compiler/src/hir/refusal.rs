@@ -676,7 +676,9 @@ impl Walk<'_> {
                 self.scalar(*lhs)?;
                 self.scalar(*rhs)?;
                 let shift = matches!(op, BinOp::Shl | BinOp::Shr);
-                if !shift && self.ty(*lhs) != self.ty(*rhs) {
+                // `readonly int` (a generic `readonly T` at `int`) is an
+                // `int` operand.
+                if !shift && self.ty(*lhs).map(strip_readonly) != self.ty(*rhs).map(strip_readonly) {
                     return Err("mixed-operands");
                 }
                 self.value(*lhs)?;
