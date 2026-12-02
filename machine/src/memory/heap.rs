@@ -5889,6 +5889,25 @@ mod tests {
         assert_eq!(heap.live_object_count(), 2);
     }
 
+    /// An immortal object keeps its count in an epoch, gaining owners or
+    /// losing them.
+    #[test]
+    fn epoch_counts_leave_an_immortal_object_alone() {
+        let lock = Mutex::new(());
+        let mut heap = Heap::default();
+        heap.set_rc_counting(true);
+        heap.set_rc_frees(true);
+        let forever = heap.alloc(ObjString::from("forever"), Object::String).0;
+        forever.rc_set_immortal();
+        heap.enter_epoch_stw(&lock);
+        heap.rc_inc_obj(forever);
+        assert!(!heap.rc_dec_obj(forever));
+        assert_eq!(forever.rc_count(), COUNT_IMMORTAL);
+        heap.flush_epoch_batch();
+        heap.exit_epoch_stw();
+        assert_eq!(forever.rc_count(), COUNT_IMMORTAL);
+    }
+
     #[test]
     fn stashed_epoch_batch_keeps_heaps_apart() {
         let (lock_a, lock_b) = (Mutex::new(()), Mutex::new(()));
