@@ -20,7 +20,8 @@ fn main() {
         let i = 0;
         while i < n {
             let x = v[i];
-            acc = acc + ((x * x + round) % 977 + (x * x + 3 * round) % 1009 + (x * x + 7 * round) % 31);
+            acc = acc +
+                  ((x * x + round) % 977 + (x * x + 3 * round) % 1009 + (x * x + 7 * round) % 31);
             i = i + 1;
         }
         total = total + acc;
