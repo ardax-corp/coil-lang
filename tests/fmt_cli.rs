@@ -243,13 +243,13 @@ impl Point {
 }
 
 trait Show {
-    fn show(self) -> int;
+    fn show(Point p) -> int {}
 }
 
 /// The trait instance.
 impl Show for Point {
-    pub fn show(self) -> int {
-        return self.x;
+    pub fn show(Point p) -> int {
+        return p.x;
     }
 }
 
