@@ -736,6 +736,77 @@ impl Compiler {
         &self.extern_symbols
     }
 
+    /// The program's `extern fn`s: what a host application calls.
+    pub fn exports(&self) -> &[common::ExportedFn] {
+        &self.exports
+    }
+
+    /// Record `extern fn name` (table key `table_key`) as an export, or
+    /// report why its signature cannot cross the C ABI: up to
+    /// [`common::CALLBACK_MAX_PARAMS`] `int`, `float`, `bool`, `ptr` or
+    /// `string` parameters and an `int`, `float`, `bool`, `ptr` or no result,
+    /// as a C callback takes.
+    fn record_export(&mut self, span: &SimpleSpan, function: &Expression<'_>, table_key: &str) {
+        let Expression::Function { name, type_params, is_coro, args, returns, .. } = function else {
+            return;
+        };
+        let (name, type_params, is_coro, returns) = (*name, !type_params.is_empty(), *is_coro, returns.as_ref());
+        let fail = |why: String| {
+            let mut m = Message::error(ErrorCode::GenericTypeError, format!("`extern fn {name}` cannot be called from C: {why}"), span.into_range());
+            m.with_help("an `extern fn` takes up to 5 `int`, `float`, `bool`, `ptr` or `string` parameters and returns an `int`, `float`, `bool`, `ptr` or nothing".to_string());
+            m
+        };
+        if !self.namespace.is_empty() {
+            self.messages.push(fail("it is declared inside a module; declare it in the program's entry file".to_string()));
+            return;
+        }
+        if type_params {
+            self.messages.push(fail("it is generic".to_string()));
+            return;
+        }
+        if is_coro {
+            self.messages.push(fail("it is a generator".to_string()));
+            return;
+        }
+        if self.exports.iter().any(|e| e.symbol == name) {
+            self.messages.push(fail("another `extern fn` has the same name".to_string()));
+            return;
+        }
+        let mut params = Vec::new();
+        if let Expression::Fragment(items) = args.1.as_ref() {
+            for item in items {
+                let Expression::Argument { ty: Some(ty), is_rest: false, .. } = item.1.as_ref() else {
+                    self.messages.push(fail("each parameter needs a type, and none may be a rest parameter".to_string()));
+                    return;
+                };
+                match ffi_type_tag_from_output(&self.checker, ty) {
+                    Some((t, _)) if matches!(t, tag::INT | tag::FLOAT | tag::BOOL | tag::PTR | tag::STRING) => params.push(t),
+                    _ => {
+                        self.messages.push(fail("a parameter's type has no C form an export takes".to_string()));
+                        return;
+                    }
+                }
+            }
+        }
+        let ret = match returns.map(|r| (r, r.1.as_ref())) {
+            None => tag::VOID,
+            Some((_, Expression::Tuple(items))) if items.is_empty() => tag::VOID,
+            Some((_, Expression::Type(n) | Expression::Identifier(n))) if *n == crate::typechecking::ty::UNIT => tag::VOID,
+            Some((r, _)) => match ffi_type_tag_from_output(&self.checker, r) {
+                Some((t, _)) if matches!(t, tag::INT | tag::FLOAT | tag::BOOL | tag::PTR) => t,
+                _ => {
+                    self.messages.push(fail("its result type has no C form an export returns".to_string()));
+                    return;
+                }
+            },
+        };
+        let Some(sig) = common::encode_callback_sig(&params, ret) else {
+            self.messages.push(fail(format!("it takes {} parameters", params.len())));
+            return;
+        };
+        self.exports.push(common::ExportedFn { symbol: name.to_string(), function: table_key.to_string(), sig });
+    }
+
     /// Record a user-visible local/param for `coil debug` / dissect.
     ///
     /// Skips synthetic `__pad*` / `__dict*` names. `__shadow_name_N` is stored
@@ -6890,13 +6961,13 @@ impl Compiler {
     ) {
         let Expression::Function {
                 docs: _,
-                attrs: _,
+                attrs,
                 name,
                 is_coro,
                 is_static: _,
                 type_params,
                 args,
-                returns: _returns,
+                returns: _,
                 where_constraints: _,
                 effects: _,
                 contracts: _,
@@ -6930,6 +7001,9 @@ impl Compiler {
                 } else {
                     qualified.clone()
                 };
+            if attrs.iter().any(|a| a.name == parser::ast::EXPORT_ATTR) && !inherent_method {
+                self.record_export(span, ast.1.borrow(), &table_key);
+            }
             let _ = self.bind_function_entry(table_key.clone());
             // Its clones compile from this body from now on.
             if let Some(src) = self.inst_clone_srcs.get_mut(&qualified)
