@@ -48,16 +48,11 @@ fn bump(counter: &AtomicUsize) {
 }
 
 /// One unit of work for the reactor (isolated `call_function` on a worker runtime).
-/// A job's starting statics (see [`Job::statics`]).
-pub enum JobStatics {
-    /// The spawning runtime's static words, raw: they name objects of the one
-    /// heap a shared-heap job is bound to (#1561).
-    Shared(Arc<Vec<u64>>),
-    /// The spawning runtime's statics copied out of its heap for an isolate job,
-    /// one entry per slot; `None` (a slot that is unset, or holds a value
-    /// that cannot cross threads) starts zeroed (#1663).
-    Copied(Vec<Option<crate::thread::SpawnArg>>),
-}
+/// A job's starting statics (see [`Job::statics`]): the spawning runtime's
+/// statics as they cross to the job's heap, one entry per slot; `None` (a
+/// slot that is unset, or holds a value that cannot cross threads) starts
+/// zeroed (#1663).
+pub type JobStatics = Vec<Option<crate::thread::SpawnArg>>;
 
 pub struct Job {
     pub entry: u32,
@@ -76,8 +71,6 @@ pub struct Job {
     pub ffi_base_dir: Option<PathBuf>,
     pub ffi_search_paths: Vec<PathBuf>,
     pub dload_gate: DloadGate,
-    /// C1 shared-heap steal (None = isolate + PortableValue).
-    pub epoch: Option<Arc<crate::shared_heap::SharedHeapEpoch>>,
     /// C struct layouts for pass-by-value FFI (ids are indices, so the
     /// worker runtime takes the parent's list as is).
     pub struct_layouts: Arc<Vec<crate::CStructLayout>>,
@@ -594,12 +587,6 @@ fn worker_loop(reactor: Arc<Reactor>) {
 
 fn run_help_job(reactor: &Reactor, job: Job) {
     bump(&reactor.join_helps);
-    // The waiting job may be mid-epoch on its own heap; the helped one must
-    // not allocate from (or flush into) that batch (#766, #779).
-    let _stash = crate::memory::stash_epoch_batch();
-    // The waiting job's shared-heap write guard does not cover the helped
-    // job, nor the reset of the helper runtime's own heap afterwards.
-    let _write_scope = crate::memory::EpochWriteScope::unchecked();
     run_job_here(job);
 }
 
@@ -955,7 +942,6 @@ pub fn job_from_spawn_context(
         ffi_base_dir: ctx.ffi_base_dir,
         ffi_search_paths: ctx.ffi_search_paths,
         dload_gate: ctx.dload_gate,
-        epoch: None,
         struct_layouts: ctx.struct_layouts,
         ffi_recipes: ctx.ffi_recipes,
         test: None,
@@ -1021,8 +1007,7 @@ mod tests {
             ffi_base_dir: None,
             ffi_search_paths: Vec::new(),
             dload_gate: DloadGate::deny_all(),
-            epoch: None,
-            struct_layouts: Arc::default(),
+                struct_layouts: Arc::default(),
             ffi_recipes: Default::default(),
             test: None,
             statics: None,
@@ -1282,8 +1267,7 @@ mod tests {
             ffi_base_dir: None,
             ffi_search_paths: Vec::new(),
             dload_gate: DloadGate::deny_all(),
-            epoch: None,
-            struct_layouts: Arc::default(),
+                struct_layouts: Arc::default(),
             ffi_recipes: Default::default(),
             test: None,
             statics: None,

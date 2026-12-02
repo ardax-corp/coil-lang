@@ -8,9 +8,9 @@ use std::sync::Arc;
 use common::Value;
 
 use crate::driver::{Driver, DriverProgram};
-use crate::reactor::{Job, JobStatics};
+use crate::reactor::Job;
 use crate::runtime::Runtime;
-use crate::thread::{HostStateGuard, PortableValue, SharedPrintWriter, ThreadErrorTag};
+use crate::thread::{HostStateGuard, SharedPrintWriter, ThreadErrorTag};
 
 thread_local! {
     /// Idle job runtimes of this thread: a joining job help-steals another
@@ -72,7 +72,6 @@ fn run_on(rt: &mut Runtime, job: Job) {
         ffi_base_dir,
         ffi_search_paths,
         dload_gate,
-        epoch,
         struct_layouts,
         ffi_recipes,
         test,
@@ -95,11 +94,6 @@ fn run_on(rt: &mut Runtime, job: Job) {
     let prev_shared_stdout = redirected.then(|| crate::io::set_shared_stdout_redirect(None)).flatten();
     let prev_shared_stderr = redirected.then(|| crate::io::set_shared_stderr_redirect(None)).flatten();
     let prev_captures = crate::io::take_captures();
-    let shared = epoch.is_some();
-    if let Some(e) = &epoch {
-        rt.heap.bind(e.heap_ptr());
-        rt.shared_epoch = Some(Arc::clone(e));
-    }
     // A list of its own: a job of an earlier run must not find it.
     rt.speculative_out = crate::thread::SpeculativeOut::default();
     let outer_exit = crate::env::take_exit_request();
@@ -107,15 +101,10 @@ fn run_on(rt: &mut Runtime, job: Job) {
     let mut panic_message = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.natives = natives.clone_registry();
-        // The job's own heap: bound to a shared epoch's, `rt.heap` is the
-        // spawner's, which has the table already and which other workers
-        // read while this one runs (#2908).
+        // The job's own heap (#2908): values cross to and from it by
+        // pointer (B2.3).
         rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
-        if !shared {
-            // A thread's own heap: values cross to and from it by pointer
-            // (B2.3).
-            rt.heap.owned_mut().publish_for_threads();
-        }
+        rt.heap.owned_mut().publish_for_threads();
         rt.live_threads = Arc::clone(&live_threads);
         rt.reactor = Arc::clone(&reactor);
         rt.io_reactor = Arc::clone(&io_reactor);
@@ -144,21 +133,14 @@ fn run_on(rt: &mut Runtime, job: Job) {
         let native = native.expect("runs_natively checked the native code");
         rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
         // A job reads the spawner's statics, as on the runtime.
-        match statics {
-            Some(JobStatics::Shared(words)) if shared => rt.statics = words.iter().map(|&w| Value::from(w)).collect(),
-            statics => {
-                rt.statics = vec![Value::default(); program.static_slot_count as usize];
-                if let Some(JobStatics::Copied(slots)) = statics {
-                    for (i, arg) in slots.into_iter().enumerate().take(rt.statics.len()) {
-                        if let Some(arg) = arg
-                            && let Ok(v) = crate::thread::spawn_arg_to_value(rt.heap.get_mut(), arg)
-                        {
-                            // The static owns its copy (reference counts).
-                            rt.heap.get_mut().rc_retain(v);
-                            rt.statics[i] = v;
-                        }
-                    }
-                }
+        rt.statics = vec![Value::default(); program.static_slot_count as usize];
+        for (i, arg) in statics.into_iter().flatten().enumerate().take(rt.statics.len()) {
+            if let Some(arg) = arg
+                && let Ok(v) = crate::thread::spawn_arg_to_value(rt.heap.get_mut(), arg)
+            {
+                // The static owns its copy (reference counts).
+                rt.heap.get_mut().rc_retain(v);
+                rt.statics[i] = v;
             }
         }
         let driver_program = DriverProgram {
@@ -177,7 +159,6 @@ fn run_on(rt: &mut Runtime, job: Job) {
             d.rt.fuel = crate::thread::FUEL_SLICE;
         }
         let guard = HostStateGuard::enter_driver(&mut d);
-        let write_scope = crate::memory::EpochWriteScope::enter(d.rt.heap.get(), shared);
         let out = (|| {
             if let Some(test) = &test {
                 d.rt.begin_probes(test.probes);
@@ -198,27 +179,15 @@ fn run_on(rt: &mut Runtime, job: Job) {
             for a in args {
                 child_args.push(crate::thread::spawn_arg_to_value(d.rt.heap.get_mut(), a)?);
             }
-            // An isolate job owns its copied arguments and the entry's
-            // result (reference counts): released once the result is copied
-            // out. A shared job's arguments are borrowed for the fork: its
-            // spawner owns them until the join (`docs/internals/send-sync.md`).
-            if !shared {
-                for &a in &child_args {
-                    d.rt.heap.get_mut().rc_retain(a);
-                }
+            // The job owns its arguments and the entry's result (reference
+            // counts): released once the result crosses out.
+            for &a in &child_args {
+                d.rt.heap.get_mut().rc_retain(a);
             }
             let ret = d.call(entry as usize, &child_args).map_or_else(Value::default, |(lo, _)| Value::from(lo));
-            if epoch.as_ref().is_some_and(|e| e.is_aborted()) {
-                return Err(ThreadErrorTag::JoinFailed);
-            }
             if d.panicked() {
                 panic_message = Some(d.take_panic_message());
                 return Err(ThreadErrorTag::Panicked);
-            }
-            if shared {
-                // The result keeps the job's count until the joiner takes
-                // it (`thread::join`).
-                return Ok(PortableValue::Immediate(ret.bits()));
             }
             let out = crate::thread::value_to_portable(d.rt.heap.get(), ret);
             let heap = d.rt.heap.get_mut();
@@ -228,7 +197,6 @@ fn run_on(rt: &mut Runtime, job: Job) {
             }
             out
         })();
-        drop(write_scope);
         drop(guard);
         out
     }));
@@ -261,20 +229,9 @@ fn run_on(rt: &mut Runtime, job: Job) {
     // The next job on this runtime starts with no budget.
     rt.fuel = u64::MAX;
     rt.step_budget_hit = false;
-    if shared {
-        // Before the joiner can see the result and close the epoch.
-        rt.heap.get_mut().flush_epoch_batch();
-    }
     state.store_result_with_panic(stored, panic_message);
     reactor.job_done();
     rt.native = None;
     rt.output = None;
-    if shared {
-        rt.statics.clear();
-        rt.heap.unbind();
-        rt.shared_epoch = None;
-        rt.reset_shared();
-    } else {
-        rt.reset_isolate();
-    }
+    rt.reset_isolate();
 }

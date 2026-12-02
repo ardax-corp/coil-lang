@@ -92,8 +92,8 @@ pub struct LoopParSite {
     /// whatever the values.
     pub guard: Vec<SignTest>,
     /// The body computes a heap value (it builds a tree, a string, a
-    /// collection), which a chunk worker allocates and frees in the
-    /// shared-heap steal epoch, freeing what dies there in place. Such a
+    /// collection), which a chunk worker allocates and frees on its own
+    /// heap, freeing what dies there in place. Such a
     /// loop forks like any other (unlike a heap-building call fork,
     /// [`super::ParForkSite::worth_forking`]).
     pub heap_values: bool,

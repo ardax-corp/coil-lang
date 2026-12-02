@@ -409,8 +409,6 @@ impl PartialEq for PortableValue {
 #[derive(Clone)]
 pub enum SpawnArg {
     Value(PortableValue),
-    /// Raw bits into the epoch Heap (C1). No [`value_to_portable`] walk.
-    Shared(u64),
     /// An argument of a compiler-made fork, or a static handed to one
     /// (B2.4): taken as it crossed, with no copy of its top, as the fork's
     /// body only reads it (`Scan::shared_readable`).
@@ -438,7 +436,6 @@ pub struct JoinState {
     /// tell a finished job from one still running after the result was
     /// taken ([`Self::is_done`]).
     done: AtomicBool,
-    shared_epoch: Option<Arc<crate::shared_heap::SharedHeapEpoch>>,
     /// Tasks waiting in `join` (woken when the result is stored).
     waiters: ThreadWaiters,
     /// How a speculative job is stopped ([`Self::cancel`]); `None` for
@@ -602,7 +599,6 @@ impl JoinState {
             detached: AtomicBool::new(false),
             joined: AtomicBool::new(false),
             done: AtomicBool::new(false),
-            shared_epoch: None,
             waiters: ThreadWaiters::default(),
             cancel: None,
             spawned_in: OnceLock::new(),
@@ -667,10 +663,6 @@ impl JoinState {
     /// Whether [`Self::cancel`] stopped the job.
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.as_deref().is_some_and(|c| c.flag.load(Ordering::SeqCst))
-    }
-
-    pub(crate) fn shared_epoch(&self) -> bool {
-        self.shared_epoch.is_some()
     }
 
     #[cfg(test)]
@@ -931,7 +923,6 @@ thread_local! {
 pub(crate) struct MachineHostState {
     raw: *mut (),
     call_function: unsafe fn(*mut (), u32, &[Value]) -> Value,
-    end_shared_steal: unsafe fn(*mut (), Value),
     speculative_out: unsafe fn(*mut (), Arc<JoinState>),
     // Built on demand from `raw`: `execute` is re-entered after every FFI
     // call, so cloning these up front (the natives) cost more than the
@@ -956,7 +947,6 @@ impl HostStateGuard {
         unsafe fn no_call(_: *mut (), _: u32, _: &[Value]) -> Value {
             Value::default()
         }
-        unsafe fn no_end(_: *mut (), _: Value) {}
         unsafe fn no_out(_: *mut (), _: Arc<JoinState>) {}
         unsafe fn no_context(_: *mut ()) -> Option<ThreadSpawnContext> {
             None
@@ -966,7 +956,6 @@ impl HostStateGuard {
             *c.borrow_mut() = Some(MachineHostState {
                 raw: std::ptr::null_mut(),
                 call_function: no_call,
-                end_shared_steal: no_end,
                 speculative_out: no_out,
                 spawn_context: no_context,
                 io_reactor: Some(io),
@@ -986,7 +975,6 @@ impl HostStateGuard {
             *c.borrow_mut() = Some(MachineHostState {
                 raw: std::ptr::from_mut(d).cast(),
                 call_function: Self::driver_call,
-                end_shared_steal: Self::driver_end_steal,
                 speculative_out: Self::driver_speculative_out,
                 spawn_context: Self::driver_spawn_context,
                 io_reactor,
@@ -1009,10 +997,6 @@ impl HostStateGuard {
 
     unsafe fn driver_spawn_context(raw: *mut ()) -> Option<ThreadSpawnContext> {
         unsafe { Self::driver(raw) }.thread_spawn_context()
-    }
-
-    unsafe fn driver_end_steal(raw: *mut (), published: Value) {
-        crate::collect::end_shared_steal(unsafe { Self::driver(raw) }, published);
     }
 
     unsafe fn driver_speculative_out(raw: *mut (), state: Arc<JoinState>) {
@@ -1081,10 +1065,9 @@ fn host_speculative_out(job: &Arc<JoinState>) {
     });
 }
 
-/// Join a shared-heap job whose fork-join a panic unwound before its
-/// join, and close the job's share of the steal epoch. The fork-join's
-/// own `join` of it, should it still run (another task's), fails, and
-/// that fork reruns sequentially.
+/// Join a fork's job whose fork-join a panic unwound before its join. The
+/// fork-join's own `join` of it, should it still run (another task's),
+/// fails, and that fork reruns sequentially.
 pub(crate) fn join_abandoned<H: crate::collect::GcHost + ?Sized>(h: &mut H, state: &JoinState) {
     if state.detached.load(Ordering::SeqCst) || state.joined.swap(true, Ordering::SeqCst) {
         return;
@@ -1094,17 +1077,6 @@ pub(crate) fn join_abandoned<H: crate::collect::GcHost + ?Sized>(h: &mut H, stat
     if let Some(handle) = state.join_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = handle.join();
     }
-    if state.shared_epoch() {
-        crate::collect::end_shared_steal(h, Value::default());
-    }
-}
-
-fn host_end_shared_steal(published: Value) {
-    HOST_STATE.with(|c| {
-        if let Some(state) = c.borrow().as_ref() {
-            unsafe { (state.end_shared_steal)(state.raw, published) }
-        }
-    });
 }
 
 /// Block on IO readiness using the bound runtime's reactors. Queued CPU jobs run on
@@ -1622,7 +1594,6 @@ pub(crate) fn spawn_arg_to_value(heap: &mut Heap, arg: SpawnArg) -> Result<Value
     match arg {
         SpawnArg::Value(pv) => portable_to_arg(heap, pv),
         SpawnArg::Read(pv) => decode_portable(heap, pv),
-        SpawnArg::Shared(raw) => Ok(Value::from(raw)),
         SpawnArg::Sender(inner) => {
             let (obj, _) = heap.alloc(ObjSender { inner }, Object::Sender);
             Ok(Value::from(obj.addr()))
@@ -1814,7 +1785,7 @@ fn try_host_spawn(heap: &mut Heap, args: &[Value], speculative: bool) -> Result<
         spawn_args,
         Arc::clone(&state),
     );
-    job.statics = Some(crate::reactor::JobStatics::Copied(statics));
+    job.statics = Some(statics);
     job.speculative = speculative;
     if speculative {
         // Listed and noted as a shared-heap job is, so a failed join or
@@ -1832,8 +1803,7 @@ fn try_host_spawn(heap: &mut Heap, args: &[Value], speculative: bool) -> Result<
 /// and each runs the same code itself when the join fails, so the job is
 /// speculative: its panic is the join's failure and is not reported. It
 /// runs on a heap of its own, like any thread (B2.4): its arguments and the
-/// statics cross by pointer, marked, and its body reads them in place. No
-/// steal epoch opens on the spawner's heap.
+/// statics cross by pointer, marked, and its body reads them in place.
 pub fn host_spawn_shared(heap: &mut Heap, args: &[Value]) -> Value {
     let r = try_host_spawn(heap, args, true);
     as_result_value(heap, ErrorSet::Thread, r)}
@@ -1860,7 +1830,6 @@ fn try_host_join(heap: &mut Heap, handle: Value) -> Result<Value, ThreadErrorTag
     if state.joined.swap(true, Ordering::SeqCst) {
         return Err(ThreadErrorTag::JoinFailed);
     }
-    let shared = state.shared_epoch();
     let joined = match host_spawn_context() {
         Ok(ctx) => ctx.reactor.wait_join(&state),
         Err(_) => state.wait_result(),
@@ -1871,28 +1840,7 @@ fn try_host_join(heap: &mut Heap, handle: Value) -> Result<Value, ThreadErrorTag
     if let Err(ThreadErrorTag::Panicked) = joined {
         set_join_panic(state.take_panic_message().unwrap_or_default());
     }
-    if shared {
-        match joined {
-            Ok(PortableValue::Immediate(raw)) => {
-                let published = Value::from(raw);
-                host_end_shared_steal(published);
-                // The job's count on its result goes once the joiner's
-                // code counts what it was handed.
-                heap.rc_dec_word(published, common::WORD_UNKNOWN);
-                Ok(published)
-            }
-            Ok(pv) => {
-                host_end_shared_steal(Value::default());
-                portable_to_value(heap, pv)
-            }
-            Err(tag) => {
-                host_end_shared_steal(Value::default());
-                Err(tag)
-            }
-        }
-    } else {
-        portable_to_value(heap, joined?)
-    }
+    portable_to_value(heap, joined?)
 }
 
 pub fn host_detach(heap: &mut Heap, args: &[Value]) -> Value {

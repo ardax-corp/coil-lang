@@ -45,12 +45,6 @@ pub(crate) trait GcHost {
     /// Run the `drop`s of the objects counts released at zero
     /// ([`crate::memory::Heap::take_rc_due`]), then free them.
     fn run_due_drops(&mut self) {}
-    /// A collection was asked for in a shared-heap epoch: end the epoch.
-    fn epoch_abort(&mut self) {
-        if let Some(e) = &self.rt().shared_epoch {
-            e.abort();
-        }
-    }
 }
 
 impl Runtime {
@@ -171,10 +165,6 @@ pub(crate) fn for_each_root<H: GcHost + ?Sized>(h: &H, visit: &mut dyn FnMut(u64
 /// the `drop`s counts left due, then the cycle collector. One asked for
 /// while a `drop` runs is run after.
 pub(crate) fn collect<H: GcHost + ?Sized>(h: &mut H) {
-    if h.rt().heap.epoch_stw() {
-        h.epoch_abort();
-        return;
-    }
     if h.rt().gc_in_progress {
         h.rt_mut().gc_deferred = true;
         return;
@@ -191,9 +181,6 @@ pub(crate) fn collect<H: GcHost + ?Sized>(h: &mut H) {
 /// collector on allocation pressure.
 pub(crate) fn safepoint<H: GcHost + ?Sized>(h: &mut H) {
     if h.rt().gc_in_progress {
-        return;
-    }
-    if h.rt().heap.epoch_stw() {
         return;
     }
     // What other threads took the last owner of (B2.2): freed here, where
@@ -237,9 +224,6 @@ fn over_cap<H: GcHost + ?Sized>(h: &mut H) {
 /// meanwhile; a cycle a `drop` let go of is then freed by its counts, and
 /// what is left by a second pass.
 pub(crate) fn collect_cycles<H: GcHost + ?Sized>(h: &mut H) {
-    if h.rt().heap.epoch_stw() {
-        return;
-    }
     #[cfg(feature = "rc-check")]
     h.rt().heap.rc_check();
     for pass in 0..2 {
@@ -279,31 +263,4 @@ pub(crate) fn collect_cycles<H: GcHost + ?Sized>(h: &mut H) {
             h.rt_mut().heap.rc_drop(w);
         }
     }
-}
-
-/// Close one shared-heap job. `published` is the join result, which no
-/// root holds yet: a collection that runs now keeps it.
-pub(crate) fn end_shared_steal<H: GcHost + ?Sized>(h: &mut H, published: Value) {
-    let rt = h.rt_mut();
-    let Some(e) = &rt.shared_epoch else {
-        return;
-    };
-    if e.jobs.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) != 1 {
-        return;
-    }
-    // Exit STW on the epoch Heap (root owned slab, or the borrowed ptr).
-    // Every worker flushed its batch before publishing; this thread's goes
-    // back while the lock is still installed.
-    unsafe {
-        (*e.heap_ptr()).flush_epoch_batch();
-        (*e.heap_ptr()).exit_epoch_stw();
-    }
-    rt.shared_epoch = None;
-    if rt.heap.is_borrowed() || !rt.heap.get().cycles_due() {
-        return;
-    }
-    // The cycle collector, with `published` rooted.
-    rt.ffi_arg_roots.push(published);
-    collect(h);
-    h.rt_mut().ffi_arg_roots.pop();
 }

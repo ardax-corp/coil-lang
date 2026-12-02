@@ -1,7 +1,7 @@
 //! Young chunks: instances, payload enums, tuples, arrays and closures are
 //! bump-allocated into them ([`super::Slab::alloc_young`]), and a freed slot
 //! goes on its class's free list. [`Heap::promote_young`] makes them old
-//! chunks where nothing may allocate young (a steal epoch).
+//! chunks.
 
 use std::ptr::NonNull;
 
