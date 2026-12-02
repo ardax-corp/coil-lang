@@ -2185,29 +2185,53 @@ impl CAbi {
 }
 
 /// A struct's C shape for a call: its eightbytes' types when it travels in
-/// registers (`float` eightbytes in floating-point ones), and whether it is
-/// a homogeneous float aggregate (AArch64: one `double` register per
-/// field). `None`: a field a direct call does not place (a string, a
+/// registers (`float` eightbytes in floating-point ones), and, for a
+/// homogeneous float aggregate, its register type (AArch64: one `d`
+/// register per `double` field, one `s` per C `float`). `None`: a field a direct call does not place (a string, a
 /// pointer, a callback) or an empty struct.
-fn c_struct_shape(st: &compiler::native_mir::MirCStruct) -> Option<(Vec<Type>, bool)> {
+fn c_struct_shape(st: &compiler::native_mir::MirCStruct) -> Option<(Vec<Type>, Option<Type>)> {
     use common::tag;
     if st.size == 0 || st.fields.is_empty() {
         return None;
     }
-    let plain = |t: u32| matches!(t, tag::INT | tag::FLOAT | tag::BOOL | tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32 | tag::UINT64);
+    let plain = |t: u32| {
+        matches!(t, tag::INT | tag::FLOAT | tag::FLOAT32 | tag::BOOL | tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32 | tag::UINT64)
+    };
     if !st.fields.iter().all(|&(_, t)| plain(t)) {
         return None;
     }
+    let is_float = |t: u32| matches!(t, tag::FLOAT | tag::FLOAT32);
     let words = st.size.div_ceil(8) as usize;
+    // An eightbyte of floats only (two C `float`s, or one with padding) is
+    // SSE class: its 8 bytes travel in one vector register as they are.
     let eightbytes = (0..words)
         .map(|w| {
             let lo = (w * 8) as u32;
-            let all_float = st.fields.iter().filter(|&&(off, _)| off >= lo && off < lo + 8).all(|&(_, t)| t == tag::FLOAT);
+            let all_float = st.fields.iter().filter(|&&(off, _)| off >= lo && off < lo + 8).all(|&(_, t)| is_float(t));
             if all_float { types::F64 } else { types::I64 }
         })
         .collect();
-    let hfa = st.fields.len() <= 4 && st.fields.iter().all(|&(_, t)| t == tag::FLOAT);
+    // AArch64: up to four fields of one floating-point type, one register
+    // each (`s` for a C `float`, `d` for a `double`).
+    let hfa = match st.fields.first() {
+        Some(&(_, first)) if st.fields.len() <= 4 && is_float(first) && st.fields.iter().all(|&(_, t)| t == first) => {
+            Some(if first == tag::FLOAT32 { types::F32 } else { types::F64 })
+        }
+        _ => None,
+    };
     Some((eightbytes, hfa))
+}
+
+/// The byte offset of register `k` of a struct passed or returned in
+/// registers `tys`: four bytes apart for an AArch64 aggregate of C
+/// `float`s, eight for eightbytes and `double`s.
+fn reg_offset(tys: &[Type], k: usize) -> i32 {
+    if tys.first() == Some(&types::F32) { (k * 4) as i32 } else { (k * 8) as i32 }
+}
+
+/// Whether a C argument of type `ty` takes a floating-point register.
+fn is_float_reg(ty: Type) -> bool {
+    ty == types::F64 || ty == types::F32
 }
 
 /// A sized C integer tag's Cranelift type and whether it is signed.
@@ -2250,6 +2274,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
         (tag::VOID, _) => CRet::Void,
         (tag::INT | tag::PTR | tag::UINT64, _) => CRet::Word(types::I64),
         (tag::FLOAT, _) => CRet::Word(types::F64),
+        (tag::FLOAT32, _) => CRet::Word(types::F32),
         (t @ (tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32), _) => {
             let (ty, signed) = sized_int(t);
             CRet::Int(ty, signed)
@@ -2262,7 +2287,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             let size = st.size.next_multiple_of(8);
             let regs = match abi {
                 CAbi::SysV64 if st.size <= 16 => words,
-                CAbi::Arm64 { .. } if hfa => vec![types::F64; st.fields.len()],
+                CAbi::Arm64 { .. } if hfa.is_some() => vec![hfa.unwrap_or(types::F64); st.fields.len()],
                 CAbi::Arm64 { .. } if st.size <= 16 => vec![types::I64; words.len()],
                 CAbi::Win64 if matches!(st.size, 1 | 2 | 4 | 8) => vec![types::I64],
                 // Any other size through a hidden pointer (`rcx` on Windows).
@@ -2283,12 +2308,13 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
     let mut params = Vec::with_capacity(sig.params.len());
     for &t in &sig.params {
         let take = |gprs: &mut usize, fprs: &mut usize, ty: Type| {
-            let r = if ty == types::F64 { fprs } else { gprs };
+            let r = if is_float_reg(ty) { fprs } else { gprs };
             *r = r.saturating_sub(1);
         };
         let p = match common::decode_tag_operand(t) {
             (tag::INT | tag::UINT64, _) => CArg::Word(types::I64),
             (tag::FLOAT, _) => CArg::Word(types::F64),
+            (tag::FLOAT32, _) => CArg::Word(types::F32),
             (tag::BOOL, _) => CArg::Word(types::I8),
             (t @ (tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32), _) => {
                 let (ty, signed) = sized_int(t);
@@ -2304,7 +2330,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
                 let (words, hfa) = c_struct_shape(st)?;
                 let size = st.size.next_multiple_of(8);
                 let regs = |tys: &[Type], gprs: &mut usize, fprs: &mut usize| {
-                    let ints = tys.iter().filter(|&&t| t != types::F64).count();
+                    let ints = tys.iter().filter(|&&t| !is_float_reg(t)).count();
                     let floats = tys.len() - ints;
                     (ints <= *gprs && floats <= *fprs).then(|| {
                         *gprs -= ints;
@@ -2319,7 +2345,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
                     CAbi::SysV64 => SPass::Stack,
                     // One that does not fit in the registers left would
                     // go on the stack, which this path does not lay out.
-                    CAbi::Arm64 { .. } if hfa => regs(&vec![types::F64; st.fields.len()], &mut gprs, &mut fprs)?,
+                    CAbi::Arm64 { .. } if hfa.is_some() => regs(&vec![hfa.unwrap_or(types::F64); st.fields.len()], &mut gprs, &mut fprs)?,
                     CAbi::Arm64 { .. } if st.size <= 16 => regs(&vec![types::I64; words.len()], &mut gprs, &mut fprs)?,
                     CAbi::Win64 if matches!(st.size, 1 | 2 | 4 | 8) => SPass::Regs(regs_of(&[types::I64]), 1),
                     CAbi::Arm64 { .. } | CAbi::Win64 => {
@@ -2351,8 +2377,9 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             (tag::INT | tag::BOOL, _) => CArg::Word(types::I64),
             // Windows x64 reads a variadic `double` from the integer
             // register of its position.
-            (tag::FLOAT, _) if abi == CAbi::Win64 => CArg::Word(types::I64),
-            (tag::FLOAT, _) => CArg::Word(types::F64),
+            // A C `float` is promoted to `double`, which the word already is.
+            (tag::FLOAT | tag::FLOAT32, _) if abi == CAbi::Win64 => CArg::Word(types::I64),
+            (tag::FLOAT | tag::FLOAT32, _) => CArg::Word(types::F64),
             (tag::STRING, _) => CArg::Ptr(FFI_ARG_CSTR),
             (tag::CONST_BYTES, _) => CArg::Ptr(FFI_ARG_CONST_BYTES),
             (tag::BYTES, _) => CArg::Ptr(FFI_ARG_BYTES),
@@ -2363,7 +2390,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             CArg::Word(ty) => ty,
             _ => types::I64,
         };
-        let r = if ty == types::F64 { &mut fprs } else { &mut gprs };
+        let r = if is_float_reg(ty) { &mut fprs } else { &mut gprs };
         *r = r.saturating_sub(1);
         params.push(p);
     }
@@ -7432,6 +7459,11 @@ impl<'a> Lower<'a> {
                     let w = self.get(f, a);
                     cargs.push(match t {
                         types::F64 => self.coerce(w, types::F64),
+                        // A C `float`: the `float` word rounded to 32 bits.
+                        types::F32 => {
+                            let w = self.coerce(w, types::F64);
+                            self.b.ins().fdemote(types::F32, w)
+                        }
                         types::I64 => self.coerce(w, types::I64),
                         // A `bool` word is `0` or `1`: its low byte.
                         _ => {
@@ -7453,7 +7485,7 @@ impl<'a> Lower<'a> {
                         SPass::Regs(tys, n) => {
                             for (k, &t) in tys.iter().take(n as usize).enumerate() {
                                 csig.params.push(AbiParam::new(t));
-                                cargs.push(self.b.ins().stack_load(types::I64, t, slot, (k * 8) as i32));
+                                cargs.push(self.b.ins().stack_load(types::I64, t, slot, reg_offset(&tys, k)));
                             }
                         }
                         SPass::Stack => {
@@ -7519,13 +7551,15 @@ impl<'a> Lower<'a> {
                 let call = self.call_checked(self.ffi_str, &[self.ctx, r]);
                 self.b.inst_results(call)[0]
             }
+            // A C `float` result widened exactly to a `float`.
+            (CRet::Word(types::F32), Some(r)) => self.b.ins().fpromote(types::F64, r),
             (CRet::Word(_), Some(r)) => r,
             (CRet::Int(_, true), Some(r)) => self.b.ins().sextend(types::I64, r),
             (CRet::Int(_, false), Some(r)) => self.b.ins().uextend(types::I64, r),
-            (CRet::Struct { id, .. }, _) => {
+            (CRet::Struct { id, regs, n, .. }, _) => {
                 let slot = ret_slot.expect("a struct result has its buffer");
                 for (k, &w) in results.iter().enumerate() {
-                    self.b.ins().stack_store(types::I64, w, slot, (k * 8) as i32);
+                    self.b.ins().stack_store(types::I64, w, slot, reg_offset(&regs[..usize::from(n)], k));
                 }
                 let id_v = self.b.ins().iconst(types::I64, i64::from(id));
                 let at = self.b.ins().stack_addr(types::I64, slot, 0);
