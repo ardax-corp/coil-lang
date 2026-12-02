@@ -1739,15 +1739,10 @@ fn try_host_spawn_shared(heap: &mut Heap, args: &[Value]) -> Result<Value, Threa
     if args.len() > 1 && args.len() - 1 != arity as usize {
         return Err(ThreadErrorTag::Other);
     }
-    let _all_immediate = args[1..].iter().all(|v| is_immediate_value(heap, *v));
-    let mut spawn_args = Vec::with_capacity(args.len().saturating_sub(1));
-    for v in &args[1..] {
-        if crate::shared_heap::is_c1_shareable(heap, *v) {
-            spawn_args.push(SpawnArg::Shared(v.bits()));
-        } else {
-            return try_host_spawn(heap, args, true);
-        }
-    }
+    // Only the compiler calls this native, for a fork whose arguments it
+    // proved `Sync` (`docs/internals/send-sync.md`): every word goes by
+    // pointer, the spawner keeping what it names alive until the join.
+    let spawn_args: Vec<SpawnArg> = args[1..].iter().map(|v| SpawnArg::Shared(v.bits())).collect();
     let epoch = host_begin_shared_steal()?;
     let live_threads = Arc::clone(&ctx.live_threads);
     let reactor = Arc::clone(&ctx.reactor);
