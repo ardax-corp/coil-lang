@@ -2656,11 +2656,10 @@ mod tests {
         ));
     }
 
-    /// Non-unit enums are not immortal singletons — address sharing is a real
-    /// cycle/DAG and must stay NotSendable so the unit-leaf carve-out cannot
-    /// widen to payload-bearing nodes.
+    /// A payload enum named twice (a DAG, not a cycle) is copied once per
+    /// name: only a cycle is refused (#2989).
     #[test]
-    fn portable_rejects_shared_payload_enum_dag() {
+    fn portable_copies_shared_payload_enum_dag() {
         let mut heap = Heap::default();
         let (shared, _) = heap.alloc(
             ObjEnum::new(0, EnumPayload::one(Value::from(7_i64))),
@@ -2670,10 +2669,7 @@ mod tests {
             ObjEnum::new(1, EnumPayload::two(Value::from(shared.addr()), Value::from(shared.addr()))),
             Object::Enum,
         );
-        assert_eq!(
-            value_to_portable(&heap, Value::from(node.addr())),
-            Err(ThreadErrorTag::NotSendable)
-        );
+        assert!(value_to_portable(&heap, Value::from(node.addr())).is_ok());
     }
 
     #[test]
