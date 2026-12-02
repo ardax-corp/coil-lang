@@ -6,7 +6,7 @@ locks. This note is the first-cut contract. **Discard freely** if the
 wording, coverage rule, or sequential-on-cover choice is wrong.
 
 Related: [auto-par.md](auto-par.md) (F0–F2 IPA),
-[shared-heap-sendability.md](shared-heap-sendability.md) (C0 refuse).
+[shared-heap-sendability.md](shared-heap-sendability.md) (what a fork may share).
 
 ## Goal
 

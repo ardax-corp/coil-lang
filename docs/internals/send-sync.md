@@ -88,3 +88,13 @@ quantifies the parameter.
 The runtime still refuses a value it cannot copy to another thread
 (`NotSendable` in `machine/src/thread.rs`); the checks above make that
 unreachable for checked programs.
+
+## Auto-par forks
+
+A fork's jobs share the spawner's heap, so what it hands them must be
+`Sync`. Loop forks admit an `int` word and a `Vec`, an array or a string
+the loop body only reads (`Scan::shared_readable`); the chunks read it
+through the one pointer. The runtime takes every argument of
+`thread_spawn_shared` by pointer without a check of its own, and the job
+borrows it. How counts work while such jobs run is in
+[shared-heap-sendability.md](shared-heap-sendability.md).

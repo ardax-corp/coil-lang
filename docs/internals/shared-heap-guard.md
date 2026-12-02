@@ -1,7 +1,7 @@
 # Shared-heap epoch write guard
 
-[#1892](https://github.com/ardax-corp/coil-lang/issues/1892). Answers Q2
-("runtime freeze bit") of [shared-heap-sendability.md](shared-heap-sendability.md)
+[#1892](https://github.com/ardax-corp/coil-lang/issues/1892). The runtime
+freeze bit behind [shared-heap-sendability.md](shared-heap-sendability.md),
 for debug and `rc-check` builds. Release builds are unchanged.
 
 ## Why

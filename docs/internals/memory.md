@@ -120,10 +120,12 @@ own a count; the scheduler's released list is drained at safepoints).
 
 ## Auto-par and threads
 
-Shared-heap epoch workers borrow objects from before the parallel section and never write their
-counts: the spawner's frame keeps them alive until the join. Objects born in the epoch count
-normally, and their net count changes are applied at the end of the epoch (an object born there
-whose count ends at zero is freed). Values sent to another thread are copies, as before.
+Shared-heap epoch workers borrow what a fork hands them (its arguments are `Sync`,
+[send-sync.md](send-sync.md)): the spawner's frame keeps them alive until the join, and the job
+neither retains nor releases them. In the epoch every count change is atomic and in place. An
+object born there whose last owner goes is freed on that thread; any other that reaches zero waits
+for the epoch's end ([shared-heap-sendability.md](shared-heap-sendability.md)). Values sent to
+another thread are copies, as before.
 
 Only `thread_spawn_shared` opens an epoch. Native code of a program that never calls it (no
 auto-par fork in any body, `Plan::forks` in `coil-native`) leaves the epoch test out of every
