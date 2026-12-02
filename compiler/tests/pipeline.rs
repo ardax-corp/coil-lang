@@ -3091,15 +3091,17 @@ fn main() {
     );
 }
 
-/// User `thread::spawn` stays isolate + `PortableValue` (C0 Q4).
+/// A user thread keeps a copy of its own of each static (B2.3): a static
+/// that holds an object still crosses through `PortableValue`.
 #[test]
-fn user_thread_spawn_still_encodes_portable_args() {
+fn user_thread_spawn_copies_heap_statics() {
     let src = r#"
 use thread::{join, spawn};
 use io::{stdout, write};
 use string::{format, to_bytes};
+static let BASE: Vec<int> = [40, 1];
 fn add1(int n) -> int {
-    return n + 1;
+    return n + BASE[1];
 }
 fn main() {
     let t = spawn(add1, 41)?;
@@ -3120,8 +3122,63 @@ fn main() {
     let encoded = machine::thread::portable_encode_count() - before;
     assert!(
         encoded >= 1,
-        "isolate spawn must still encode PortableValue args (saw {encoded})"
+        "a heap static must still be copied for the thread (saw {encoded})"
     );
+}
+
+/// A value that holds string literals and unit variants crosses to a thread
+/// by pointer (B3.2): the main heap's constants from before the first spawn
+/// are named in place, and later ones come from the frozen arena, so none
+/// forces a copy of the value around it.
+#[test]
+fn thread_spawn_shares_values_holding_constants() {
+    let src = r#"
+use thread::{join, spawn};
+use io::{stdout, write};
+use string::{format, to_bytes};
+enum Mode {
+    Fast,
+    Slow,
+}
+class Job {
+    pub name: string,
+    pub mode: Mode,
+    pub data: Vec<int>,
+}
+fn weigh(Job j) -> int {
+    let t = j.name.len();
+    for x in j.data {
+        t += x;
+    }
+    return match j.mode {
+        Mode::Fast => t,
+        Mode::Slow => t * 2,
+    };
+}
+fn make(string name, Mode mode) -> Job {
+    let data: Vec<int> = Vec::new();
+    for i in 0..1000 {
+        data.push(i);
+    }
+    return new Job(name, mode, data);
+}
+fn main() {
+    let early = make("early", Mode::Fast());
+    let a = join(spawn(weigh, early)?)?;
+    let late = make("late", Mode::Slow());
+    let b = join(spawn(weigh, late)?)?;
+    write(stdout(), to_bytes(format("%i %i", a, b)));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_call_fold(false);
+    let compiled = compile(&mut pipeline, src).expect("spawn of a value with constants should compile");
+    machine::thread::reset_portable_encode_count();
+    let before = machine::thread::portable_encode_count();
+    let output = run_compiled(compiled, &pipeline, None);
+    assert_eq!(output, "499505 999008");
+    let encoded = machine::thread::portable_encode_count() - before;
+    assert_eq!(encoded, 0, "a value holding constants should cross by pointer (saw {encoded} copies)");
 }
 
 /// Two independent loops in one function each get their own chunk worker.
