@@ -55,6 +55,28 @@ pub fn standard_host_natives() -> Vec<Arc<dyn crate::ffi::NativeFn>> {
 /// [`crate::native::install_aot`]): `Some(panicked)`. `None` when that code
 /// does not cover every body: nothing ran.
 pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<bool> {
+    let (mut rt, driver_program) = prepare(program, start)?;
+    let mut driver = Driver::new(&mut rt, driver_program);
+    let guard = crate::thread::HostStateGuard::enter_driver(&mut driver);
+    driver.run_program();
+    driver.run_remaining_finalizers();
+    driver.print_cow_report();
+    drop(guard);
+    let panicked = driver.panicked();
+    drop(driver);
+    if std::env::var_os("COIL_NATIVE_STATS").is_some() {
+        eprintln!("native: the driver ran the program");
+        if let Some(t) = rt.native.as_deref() {
+            crate::native::print_stats(t);
+        }
+    }
+    finish(&mut rt);
+    Some(panicked)
+}
+
+/// The main runtime `program` runs on and what its driver takes, once the
+/// installed native code covers it. `None`: it does not.
+pub(crate) fn prepare(program: Arc<ThreadProgram>, start: NativeStart) -> Option<(Runtime, DriverProgram)> {
     if !crate::native::pending_is_complete() {
         return None;
     }
@@ -83,22 +105,7 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
     if std::env::var_os("COIL_COW_REPORT").is_some() {
         rt.heap.get_mut().report_cow();
     }
-    let mut driver = Driver::new(&mut rt, driver_program);
-    let guard = crate::thread::HostStateGuard::enter_driver(&mut driver);
-    driver.run_program();
-    driver.run_remaining_finalizers();
-    driver.print_cow_report();
-    drop(guard);
-    let panicked = driver.panicked();
-    drop(driver);
-    if std::env::var_os("COIL_NATIVE_STATS").is_some() {
-        eprintln!("native: the driver ran the program");
-        if let Some(t) = rt.native.as_deref() {
-            crate::native::print_stats(t);
-        }
-    }
-    finish(&mut rt);
-    Some(panicked)
+    Some((rt, driver_program))
 }
 
 /// What a job needs to run `program`, for a host that only submits jobs (the
@@ -141,7 +148,7 @@ fn runtime_for(program: &ThreadProgram, start: NativeStart) -> Runtime {
 
 /// After `main`: join the threads it left running and stop the reactor's
 /// workers (as the runtime's run does).
-fn finish(rt: &mut Runtime) {
+pub(crate) fn finish(rt: &mut Runtime) {
     if crate::reactor::NO_THREADS {
         while rt.reactor.help_local_once() {}
     }

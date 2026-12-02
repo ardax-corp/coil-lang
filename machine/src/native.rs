@@ -3173,6 +3173,38 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
     unsafe { (c.host.callback)(c.machine, ctx, CB_CALL, pc, aux, words, n as usize) }
 }
 
+/// An `extern fn`'s C entry: the host application calls the body at `pc`
+/// of callback signature `aux` on its `n` argument words
+/// (docs/internals/embedding.md). Inside a C call Coil made it is a
+/// callback ([`coil_native_callback`]); otherwise it runs on the runtime
+/// attached to this thread ([`crate::embed`]). With neither, or while that
+/// runtime is in a call this one did not come from, it does nothing and
+/// returns `0`, and `coil_last_error` says why.
+///
+/// # Safety
+/// `words` holds `n` argument words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_export(pc: u64, aux: u64, words: *const u64, n: u64) -> u64 {
+    if !CB_CTX.get().is_null() {
+        // SAFETY: as the caller's.
+        return unsafe { coil_native_callback(pc, aux, words, n) };
+    }
+    let e = crate::embed::attached();
+    if e.is_null() {
+        crate::embed::set_last_error("a Coil function was called on a thread with no Coil runtime attached (coil_runtime_new, coil_thread_attach)");
+        return 0;
+    }
+    // SAFETY: `coil_thread_attach` takes a live runtime, which the host keeps until `coil_runtime_free` detaches it.
+    let e = unsafe { &mut *e };
+    if e.busy() {
+        crate::embed::set_last_error("a Coil function was called while the runtime ran another call, from outside a C call that call made");
+        return 0;
+    }
+    // SAFETY: the thunk passes its `n` argument words.
+    let words = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(words, n as usize) } };
+    e.call_export(pc as u32, aux as u32, words)
+}
+
 /// A direct call to a variadic C function on x86-64 System V goes through
 /// this: the C function's address is the sixth integer argument (`r9`,
 /// after zero words), and `al` must bound the vector registers the call
