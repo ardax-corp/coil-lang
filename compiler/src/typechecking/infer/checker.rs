@@ -3875,6 +3875,7 @@ impl Checker {
                 args,
                 type_params,
                 methods,
+                ..
             } => {
                 let class = self.impl_trait_key(class);
                 self.infer_typeclass_impl(class, args, type_params, methods, range)
@@ -15999,6 +16000,7 @@ impl Checker {
                 owner,
                 type_params,
                 methods,
+                ..
             } = stmt.1.as_ref()
             {
                 if !what.is_empty() {
@@ -16032,6 +16034,7 @@ impl Checker {
                 args,
                 type_params,
                 methods,
+                ..
             } = stmt.1.as_ref()
             else {
                 continue;
