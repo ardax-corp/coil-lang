@@ -50,7 +50,7 @@ impl GcHeader {
     #[inline]
     fn inc_shared(&self) {
         let _ = self.count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-            (c < COUNT_IMMORTAL - 1).then_some(c + 1)
+            (c < COUNT_IMMORTAL - 1).then(|| c + 1)
         });
     }
 
