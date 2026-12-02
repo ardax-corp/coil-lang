@@ -237,10 +237,12 @@ native code reloads its words.
   as its byte and comes back as `true` for any nonzero byte. Each pointer argument
   comes from `coil_native_ffi_arg`: a `string` as a NUL-terminated copy for the call
   (dropped by `coil_native_ffi_done` once the result is read), a byte view or a
-  `Vec<byte>` buffer lent in place (C's writes land in it), a `ptr` word as it is. When
-  the runtime's call must make one instead (an interior NUL, an empty or word
-  buffer it copies, a buffer that is also another argument, an array a `ptr`
-  copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A
+  `Vec<byte>` buffer lent in place (C's writes land in it), a `Vec<int>` or
+  `Vec<float>` given to a `ptr` lent in place as its words (an `int64_t[]` or
+  `double[]`, one scalar word per element), any other `ptr` word as it is. When
+  the runtime's call must make one instead (an interior NUL, an empty buffer, a
+  buffer that is also another argument, an array that may hold references or
+  a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A
   returned C string becomes a coil string (`coil_native_ffi_str`). Nothing collects
   during native code, so a lent buffer stays put. An `extern struct` argument or
   result (a record) goes direct too when its fields are numbers and bools: the
