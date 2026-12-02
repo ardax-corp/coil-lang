@@ -476,6 +476,11 @@ host_natives! {
     /// `key_index_eq_mode`. See `docs/internals/key-index.md`, "Map objects".
     227 "map_put" (7) HEAP_R, NO_CAP => MAP_PUT_ID, MAP_PUT_NATIVE;
     228 "map_word_mode" (1) PURE, NO_CAP => MAP_WORD_MODE_ID, MAP_WORD_MODE_NATIVE;
+    /// `prelude::thread::freeze(v)` (archive 8.21), behind
+    /// `thread::Shared::new`: `v`'s graph copied once into the process-wide
+    /// frozen arena, immortal and shared, which every thread reads in place.
+    /// See `docs/internals/send-sync.md`, "Shared".
+    229 "thread_freeze" (1) THREAD_R, NO_CAP => THREAD_FREEZE_ID, THREAD_FREEZE_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -577,7 +582,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 229);
+    assert!(HOST_NATIVES.len() == 230);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

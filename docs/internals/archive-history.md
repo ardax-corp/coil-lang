@@ -14,8 +14,8 @@ Major 8 minor 0 drops what no engine reads or makes any more. It is the one
 format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
-only add something to the format raise the minor (minor 20, below, is the
-current version, 8.20 with MIR section `FORMAT` 29). A runtime refuses a major
+only add something to the format raise the minor (minor 21, below, is the
+current version, 8.21 with MIR section `FORMAT` 29). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -276,6 +276,12 @@ element of numbers calls them as before. The MIR section is a new
 `FORMAT`, 29 (`common::MIR_SECTION_NESTED_LANES_FORMAT`), and the reader
 refuses 28, whose `LaneIndex` has no shape: an 8.19 archive's code is
 compiled again. A snapshot's lane array keeps its mask as before.
+
+Minor 21 (`thread::Shared`) adds host native **229** `thread_freeze`
+(`prelude::thread::freeze`, behind `Shared::new`): it copies a `Sync` value
+once into the process-wide frozen arena, whose objects are immortal and
+shared, and returns its word there ([send-sync.md](send-sync.md), "Shared").
+An 8.20 archive loads unchanged: it never calls it.
 
 ## Major 7
 

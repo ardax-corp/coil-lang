@@ -1259,7 +1259,9 @@ struct Encode {
 }
 
 fn encode_value(heap: &Heap, v: Value, cx: &mut Encode) -> Result<PortableValue, ThreadErrorTag> {
-    if is_immediate_value(heap, v) {
+    // A `thread::Shared` value crosses as its word: every thread reads the
+    // frozen arena in place.
+    if is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
         return Ok(PortableValue::Immediate(v.bits()));
     }
     let addr = v.bits();

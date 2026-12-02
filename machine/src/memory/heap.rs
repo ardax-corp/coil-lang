@@ -1996,10 +1996,34 @@ impl Heap {
     /// Find a heap object by its address (mapped slot + header kind).
     #[inline]
     pub fn find_object_by_addr(&self, addr: u64) -> Option<Object> {
-        if addr == 0 || !self.slab.contains_slot(addr) {
+        if addr == 0 {
             return None;
         }
+        if !self.slab.contains_slot(addr) {
+            // A `thread::Shared` value reads in place from the frozen arena.
+            return crate::frozen::find(addr);
+        }
         unsafe { Object::from_header(addr) }
+    }
+
+    /// Whether `addr` is an object slot of this heap's own slab, not of
+    /// the frozen arena ([`Self::find_object_by_addr`] takes both).
+    #[inline]
+    pub fn slab_contains_slot(&self, addr: u64) -> bool {
+        self.slab.contains_slot(addr)
+    }
+
+    /// Whether `addr` lies in the span of this heap's own chunks.
+    #[inline]
+    pub fn slab_may_contain(&self, addr: u64) -> bool {
+        self.slab.may_contain(addr)
+    }
+
+    /// The span check of the typed reads (`fn_at`, `str_at`, `array_at`):
+    /// this heap's chunks or the frozen arena's.
+    #[inline]
+    fn typed_may_contain(&self, addr: u64) -> bool {
+        self.slab.may_contain(addr) || crate::frozen::may_contain(addr)
     }
 
     /// The function object at `addr`, for a word whose static type is a
@@ -2008,7 +2032,7 @@ impl Heap {
     /// which a typed word does not need. `None` for anything else.
     #[inline]
     pub fn fn_at(&self, addr: u64) -> Option<Gc<ObjFn>> {
-        if addr == 0 || !addr.is_multiple_of(8) || !self.slab.may_contain(addr) {
+        if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: the slab's range stays mapped and a function value's
@@ -2023,7 +2047,7 @@ impl Heap {
     /// reads a function. `None` for anything else.
     #[inline]
     pub fn str_at(&self, addr: u64) -> Option<RefString> {
-        if addr == 0 || !addr.is_multiple_of(8) || !self.slab.may_contain(addr) {
+        if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: as in `fn_at`: a string value's word is a slot start in
@@ -2039,7 +2063,7 @@ impl Heap {
     /// `None` for anything else.
     #[inline]
     pub fn array_at(&self, addr: u64) -> Option<Gc<ObjArray>> {
-        if addr == 0 || !addr.is_multiple_of(8) || !self.slab.may_contain(addr) {
+        if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: as in `str_at`: an array value's word is a slot start in
@@ -2080,7 +2104,7 @@ impl Heap {
     #[inline]
     pub fn may_be_ref(&self, v: Value) -> bool {
         let addr = v.heap_addr();
-        addr != 0 && self.slab.may_contain(addr)
+        addr != 0 && self.typed_may_contain(addr)
     }
 
     pub fn contains_addr(&self, addr: u64) -> bool {

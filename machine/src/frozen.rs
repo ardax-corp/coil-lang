@@ -1,0 +1,167 @@
+//! The frozen arena behind `thread::Shared<T>`: one process-wide heap that
+//! holds deep copies of `Sync` values, which every thread reads in place.
+//!
+//! [`freeze`] copies a value's graph into the arena (the walk a `spawn`
+//! argument takes, [`crate::thread::value_to_portable`]) and marks every
+//! object there immortal and shared: no thread ever changes a count in the
+//! arena, and a write through any name copies out first, as a write to a
+//! shared value does anywhere. The arena lives as long as the program: a
+//! thread heap may hold a word into it that it never counted, so no point
+//! is safe to free it at.
+//!
+//! A thread heap's lookups ([`crate::memory::Heap::find_object_by_addr`]
+//! and the typed `*_at` reads) fall back to [`find`] and [`may_contain`],
+//! so an arena object reads like one of the heap's own; the count paths do
+//! not (an arena object is immortal anyway).
+
+use std::sync::{Mutex, OnceLock};
+
+use common::Value;
+
+use crate::memory::{Heap, Object};
+use crate::thread::{ThreadErrorTag, portable_to_value, value_to_portable};
+
+/// The arena: allocated once, leaked, and only written under [`ARENA`]'s
+/// lock. Readers on any thread go through [`arena_ref`], which the slab's
+/// chunk directory supports alongside the one writer.
+struct Arena {
+    heap: *mut Heap,
+    write: Mutex<()>,
+}
+
+// SAFETY: the heap is written only under `write`; reads go through the
+// slab's chunk directory, which takes one writer and concurrent readers.
+unsafe impl Send for Arena {}
+unsafe impl Sync for Arena {}
+
+static ARENA: OnceLock<Arena> = OnceLock::new();
+
+#[inline]
+fn arena_ref() -> Option<&'static Heap> {
+    // SAFETY: the heap is leaked, so it lives as long as the program.
+    ARENA.get().map(|a| unsafe { &*a.heap })
+}
+
+fn arena() -> &'static Arena {
+    ARENA.get_or_init(|| Arena {
+        heap: Box::into_raw(Box::default()),
+        write: Mutex::new(()),
+    })
+}
+
+/// Copy `v`'s graph into the arena and return its word there. A value that
+/// is no object (an `int`, a unit variant) or already frozen comes back as
+/// it is. `Err` for a value the cross-thread copy refuses (a function, a
+/// stream); the type checker's `Sync` bound rules those out.
+pub fn freeze(src: &Heap, v: Value) -> Result<Value, ThreadErrorTag> {
+    if contains(v.bits()) || src.find_object_by_addr(v.bits()).is_none() {
+        return Ok(v);
+    }
+    let portable = value_to_portable(src, v)?;
+    let a = arena();
+    let _write = a.write.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the one writer, under `write`.
+    let heap = unsafe { &mut *a.heap };
+    let frozen = portable_to_value(heap, portable)?;
+    // Nothing in the arena is ever collected or moved: old, immortal, and
+    // shared, so a write anywhere copies out of it.
+    heap.promote_young();
+    let mut stack = vec![frozen.bits()];
+    while let Some(addr) = stack.pop() {
+        let Some(obj) = heap.find_object_by_addr(addr) else {
+            continue;
+        };
+        if obj.rc_count() == crate::memory::COUNT_IMMORTAL && obj.is_shared() {
+            continue;
+        }
+        obj.rc_set_immortal();
+        obj.set_shared();
+        obj.for_each_reference(heap, &mut |child, _| stack.push(child));
+    }
+    Ok(frozen)
+}
+
+/// `prelude::thread::freeze(v) -> T`: [`freeze`] as a host native. A value
+/// the copy refuses panics; the type checker's `Sync` bound on
+/// `Shared::new` leaves none.
+pub fn host_freeze(heap: &mut Heap, args: &[Value]) -> Result<Value, String> {
+    let v = args.first().copied().unwrap_or(Value::from(0i64));
+    freeze(heap, v).map_err(|e| format!("thread::Shared::new: the value cannot be shared ({e:?})"))
+}
+
+fn host_freeze_value(heap: &mut Heap, args: &[Value]) -> Value {
+    host_freeze(heap, args).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// HostInvoke wiring for [`host_freeze`] (archive 8.21), last.
+pub const FREEZE_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::THREAD_FREEZE_NATIVE, 1, host_freeze_value)];
+
+/// Whether `addr` is an object slot in the arena.
+#[inline]
+pub fn contains(addr: u64) -> bool {
+    arena_ref().is_some_and(|h| h.slab_contains_slot(addr))
+}
+
+/// The arena object at `addr`, if there is one.
+#[inline]
+pub fn find(addr: u64) -> Option<Object> {
+    // The arena's own slab only: its lookup would fall back here again.
+    let h = arena_ref()?;
+    if !h.slab_contains_slot(addr) {
+        return None;
+    }
+    h.find_object_by_addr(addr)
+}
+
+/// Whether `addr` lies in the span of the arena's chunks (a cheap reject,
+/// as [`Heap::may_be_ref`] is for a thread heap).
+#[inline]
+pub fn may_contain(addr: u64) -> bool {
+    arena_ref().is_some_and(|h| h.slab_may_contain(addr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::ObjArray;
+
+    #[test]
+    fn frozen_graph_is_immortal_shared_and_readable_from_threads() {
+        let mut heap = Heap::default();
+        let s = heap.alloc_string("leaf".to_string());
+        let leaf = Value::from(s.as_ptr() as *mut u8 as u64);
+        let (arr, _) = heap.alloc(ObjArray::from_values(vec![leaf, Value::from(7u64 << 1)], &heap), Object::Array);
+        let frozen = freeze(&heap, Value::from(arr.addr())).expect("freeze");
+        assert_ne!(frozen.bits(), arr.addr());
+        assert!(contains(frozen.bits()));
+        assert!(!contains(arr.addr()));
+        // Freezing a frozen word is the word.
+        assert_eq!(freeze(&heap, frozen).unwrap().bits(), frozen.bits());
+        let Some(Object::Array(a)) = find(frozen.bits()) else {
+            panic!("frozen array")
+        };
+        assert_eq!(a.as_ref().len(), 2);
+        let first = a.as_ref().iter().next().unwrap();
+        let Some(Object::String(fs)) = find(first.bits()) else {
+            panic!("frozen string")
+        };
+        assert_eq!(Object::String(fs).rc_count(), crate::memory::COUNT_IMMORTAL);
+        // Another heap reads it through its own lookups.
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let w = frozen.bits();
+                std::thread::spawn(move || {
+                    let local = Heap::default();
+                    let Some(Object::Array(a)) = local.find_object_by_addr(w) else {
+                        return 0;
+                    };
+                    let first = a.as_ref().iter().next().unwrap();
+                    local.str_at(first.bits()).map_or(0, |s| s.as_ref().data.len())
+                })
+            })
+            .collect();
+        for r in readers {
+            assert_eq!(r.join().unwrap(), 4);
+        }
+    }
+}

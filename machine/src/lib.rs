@@ -17,6 +17,7 @@ pub mod debug;
 pub mod env;
 mod simd;
 mod ffi;
+pub mod frozen;
 pub mod fs;
 pub mod gc_handles;
 pub mod host_enum;
