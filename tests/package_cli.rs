@@ -884,6 +884,11 @@ mod linked {
         assert!(o.status.success(), "cc: {}", String::from_utf8_lossy(&o.stderr));
     }
 
+    /// A C host's stdout, with Windows' text-mode `\r\n` as `\n`.
+    fn c_stdout(run: &std::process::Output) -> String {
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n")
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("coil_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -993,7 +998,7 @@ mod linked {
         let exe = dir.join("host");
         link(&[&obj, &lib], &exe);
         let run = run_with_timeout(&exe, 60);
-        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stdout = c_stdout(&run);
         assert_eq!(stdout, "total 6\nhello, host\nboom 0 1\nblocked 0\ncleared 16\nsecond 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         assert!(String::from_utf8_lossy(&run.stderr).contains("panic: boom"), "{}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(run.status.code(), Some(0));
@@ -1033,7 +1038,7 @@ mod linked {
         let exe = dir.join("host");
         link(&[&obj, &lib, &engine], &exe);
         let run = run_with_timeout(&exe, 60);
-        assert_eq!(String::from_utf8_lossy(&run.stdout), "90\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(c_stdout(&run), "90\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1060,7 +1065,7 @@ mod linked {
         let exe = dir.join("host");
         link(&[&obj, &lib], &exe);
         let run = run_with_timeout(&exe, 60);
-        assert_eq!(String::from_utf8_lossy(&run.stdout), "1 0 1 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(c_stdout(&run), "1 0 1 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
