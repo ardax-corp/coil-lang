@@ -1,0 +1,74 @@
+// Auto-par forks run on heaps of their own (B2.4 of
+// `docs/internals/send-sync.md`): a tree a fork builds comes back by
+// pointer, a fork's `Vec` argument crosses by pointer and its body reads it
+// in place, and the spawner writes that `Vec` in place again once the
+// forks have let it go. Every result matches the sequential run's. A main
+// program: test cases are not forked.
+// @output 43674 6 200006 7 12 5
+use io::sync::print;
+use string::format;
+
+enum Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+fn build(int depth) -> Tree {
+    if depth == 0 {
+        return Tree::Leaf();
+    }
+    return Tree::Node(build(depth - 1), build(depth - 1));
+}
+
+fn count(Tree t) -> int {
+    return match t {
+        Tree::Leaf => 1,
+        Tree::Node(left, right) => 1 + count(left) + count(right),
+    };
+}
+
+fn weigh(Vec<int> v, int round) -> int {
+    let acc = 0;
+    for i in 0..v.len() {
+        acc = acc + (v[i] * v[i] + round) % 977;
+    }
+    return acc;
+}
+
+fn weigh_seq(Vec<int> v, int round) -> int {
+    let acc = 0;
+    let i = 0;
+    while i < v.len() {
+        acc = acc + (v[i] * v[i] + round) % 977;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() {
+    // 2^(d+1) - 1 nodes for each depth 4, 6, ..., 14.
+    let total = 0;
+    let d = 4;
+    while d <= 14 {
+        total = total + count(build(d));
+        d = d + 2;
+    }
+    let v: Vec<int> = Vec::new();
+    let k = 0;
+    while k < 200000 {
+        v.push(k % 1013);
+        k = k + 1;
+    }
+    let round = 0;
+    let same = 0;
+    while round < 6 {
+        if weigh(v, round) == weigh_seq(v, round) {
+            same = same + 1;
+        }
+        // In place again once the forks are done with it.
+        v[round] = v[round] + 7;
+        v.push(round);
+        round = round + 1;
+    }
+    let _ = print(format("%i %i %i %i %i %i", total, same, v.len(), v[0], v[5], v[200005]));
+}
