@@ -653,10 +653,12 @@ pub struct Checker {
     /// alias's right-hand side) is reported where it stands.
     fn_body_depth: usize,
 
-    /// `gc::weak` arguments and generic instantiations, checked once
-    /// substitution is closed: a readonly class instance may not be
-    /// weakened, directly (#1644) or through a type parameter (#1670).
-    weak_checks: checker::weak_check::WeakChecks,
+    /// Operands that must have a property (`gc::weak`'s argument is
+    /// weakable, a value handed to another thread is `Send`), declared
+    /// `Send` / `Sync` bounds, and generic instantiations, checked once
+    /// substitution is closed: directly, or through the type parameters the
+    /// requirement moves to (#1670, `docs/internals/send-sync.md`).
+    param_reqs: checker::requirements::ParamRequirements,
 
     /// The goals a structural instance with open items met (`Show<Option<T>>`
     /// under `T: Show`, #2554), at the goal's types: a per-type clone of

@@ -1049,7 +1049,7 @@ impl Checker {
                     a.collect_vars(&mut now);
                 }
                 if was.len() == now.len() {
-                    self.weak_checks.alias(&was, &now);
+                    self.param_reqs.alias(&was, &now);
                 }
                 self.generics.update_instance(idx, |inst| {
                     inst.method_fqns = method_fqns;

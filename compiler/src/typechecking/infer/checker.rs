@@ -49,6 +49,8 @@ mod infer_fn;
 mod infer_match;
 #[path = "variadic.rs"]
 pub(super) mod variadic;
+#[path = "requirements.rs"]
+pub(super) mod requirements;
 #[path = "weak_check.rs"]
 pub(super) mod weak_check;
 #[path = "send_sync.rs"]
@@ -256,7 +258,7 @@ impl Checker {
             defer_empty_array: false,
             mixed_literals: Vec::new(),
             fn_body_depth: 0,
-            weak_checks: Default::default(),
+            param_reqs: Default::default(),
             open_structural_goals: Vec::new(),
             async_depth: 0,
             current_yield_ty: None,
@@ -1714,7 +1716,7 @@ impl Checker {
         self.ffi_exec_names.clear();
         self.variadic_call_arg_tags.clear();
         self.pending_exhaustive.clear();
-        self.weak_checks.clear_module();
+        self.param_reqs.clear_module();
         self.async_depth = 0;
         self.current_yield_ty = None;
         self.coro_body = false;
@@ -1849,7 +1851,7 @@ impl Checker {
         // Frame stays open; see doc-comment above.
         self.check_mixed_literals(0);
         self.run_pending_exhaustiveness();
-        self.run_pending_weak_checks();
+        self.run_pending_requirement_checks();
 
         // `test("…") { … }` cases provide a virtual main, reject a
         // user-written `fn main` in the same file.
@@ -2447,7 +2449,7 @@ impl Checker {
         let id = self.ids.resolve_walk_id(expr, seq_id);
         self.maybe_attach_def_id(id, expr);
         self.node_ids_by_span.insert((expr.0.start, expr.0.end), id);
-        let outer_range = std::mem::replace(&mut self.weak_checks.range, expr.0.into_range());
+        let outer_range = std::mem::replace(&mut self.param_reqs.range, expr.0.into_range());
 
         // `current_expected` is the expected type of *this* node: hand it to
         // the node (`expected_here`) and clear it for its operands, unless
@@ -2470,7 +2472,7 @@ impl Checker {
     /// Undo [`Self::enter_node`] once the node's rule gave it `ty`, and
     /// record that type.
     fn exit_node(&mut self, expr: &Output, entered: EnteredNode, ty: &Ty) {
-        self.weak_checks.range = entered.outer_range;
+        self.param_reqs.range = entered.outer_range;
         self.current_expected = entered.outer;
         self.expected_here = entered.prev_here;
         self.cache.insert(entered.id, ty.clone());
@@ -6140,7 +6142,7 @@ impl Checker {
         if self.gc_fn_in_scope(&ident) == Some(GcBuiltin::Weak)
             && let Some(arg) = arg_tys.first()
         {
-            self.weak_checks.record_arg(arg.clone(), range.clone());
+            self.param_reqs.record_use(requirements::Prop::Weakable, requirements::UseKind::Weak, arg.clone(), range.clone());
         }
 
         self.maybe_record_ffi_param_invoke_flow_for_call(&ident, &flat_args);
@@ -11356,7 +11358,7 @@ impl Checker {
                     self.open_structural_goals.push(goal);
                 }
                 // Its methods' `weak()` calls on the head's parameters (#1670).
-                self.weak_checks.record_instance(fresh_vars, range);
+                self.param_reqs.record_instance(fresh_vars, range);
                 Ok(Some(inst))
             }
             _ => {
@@ -13228,7 +13230,7 @@ impl Checker {
             })
             .collect();
         self.var_kinds.extend(fresh_kinds);
-        self.weak_checks.record_inst(scheme, mapping.iter().map(|(&b, &f)| (b, f)));
+        self.param_reqs.record_inst(scheme, mapping.iter().map(|(&b, &f)| (b, f)));
         let ty = substitute_vars(&scheme.ty, &mapping);
         let constraints = scheme
             .constraints

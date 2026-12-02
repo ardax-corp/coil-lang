@@ -21,11 +21,15 @@
 //! checked at the call that spawns it, where its captures are known).
 
 use std::collections::HashSet;
+use std::ops::Range;
+
+use reporting::{ErrorCode, Label, Message};
 
 use crate::typechecking::subst::apply_ty_prune;
-use crate::typechecking::ty::{EnumVariantPayloadTy, Ty, nominal_enum};
+use crate::typechecking::ty::{EnumVariantPayloadTy, Ty, TyVarId, nominal_enum};
 
 use super::Checker;
+use super::requirements::{Prop, Requirement, UseKind};
 
 /// One of the two marker traits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,8 +101,16 @@ impl Checker {
     /// not. A type variable passes: a generic's requirement is checked where
     /// it is instantiated.
     pub fn thread_safety(&self, prop: ThreadProp, ty: &Ty) -> Result<(), NotThreadSafe> {
-        let mut seen = HashSet::new();
-        self.thread_safety_in(prop, &apply_ty_prune(&self.subst, ty), &mut seen)
+        self.thread_safety_vars(prop, ty).map(|_| ())
+    }
+
+    /// [`Self::thread_safety`], and on success the type variables in `ty`
+    /// with the property each must have for `ty` to have `prop` (`T` of a
+    /// `Mutex<T>` is `Send` whatever the lock must be).
+    pub(super) fn thread_safety_vars(&self, prop: ThreadProp, ty: &Ty) -> Result<Vec<(TyVarId, ThreadProp)>, NotThreadSafe> {
+        let mut walk = Walk { seen: HashSet::new(), vars: Vec::new() };
+        self.thread_safety_in(prop, &apply_ty_prune(&self.subst, ty), &mut walk)?;
+        Ok(walk.vars)
     }
 
     /// Whether `ty` is `Send` (`prop` = [`ThreadProp::Send`]) or `Sync`.
@@ -106,12 +118,18 @@ impl Checker {
         self.thread_safety(prop, ty).is_ok()
     }
 
-    fn thread_safety_in(&self, prop: ThreadProp, ty: &Ty, seen: &mut HashSet<String>) -> Result<(), NotThreadSafe> {
+    fn thread_safety_in(&self, prop: ThreadProp, ty: &Ty, walk: &mut Walk) -> Result<(), NotThreadSafe> {
         use crate::typechecking::ty::{FFI_INTS, THREAD, THREAD_HANDLES, is_builtin_scalar};
         let fail = |why| Err(NotThreadSafe { part: self.diag_ty(ty), why });
         match ty {
-            Ty::Var(_) | Ty::Never => Ok(()),
-            Ty::Readonly(inner) => self.thread_safety_in(prop, inner, seen),
+            Ty::Var(v) => {
+                if *v != FIELD_PARAM && !walk.vars.contains(&(*v, prop)) {
+                    walk.vars.push((*v, prop));
+                }
+                Ok(())
+            }
+            Ty::Never => Ok(()),
+            Ty::Readonly(inner) => self.thread_safety_in(prop, inner, walk),
             Ty::Con(name) => {
                 let lower = name.to_ascii_lowercase();
                 if matches!(lower.as_str(), "stream" | "thread" | "coroutine" | "library" | "root" | "weak" | "ptr") {
@@ -123,7 +141,7 @@ impl Checker {
                 if is_builtin_scalar(&lower) || lower == "void" || FFI_INTS.contains(&lower.as_str()) || self.is_scalar_enum(name) {
                     return Ok(());
                 }
-                self.named_thread_safety(prop, name, &[], seen)
+                self.named_thread_safety(prop, name, &[], walk)
             }
             Ty::App(head, args) => {
                 let Ty::Con(name) = head.as_ref() else {
@@ -136,39 +154,39 @@ impl Checker {
                 // carries, and what goes in or out of it is `Send`.
                 if THREAD_HANDLES.contains(&name.as_str()) {
                     for a in args {
-                        self.thread_safety_in(ThreadProp::Send, a, seen)?;
+                        self.thread_safety_in(ThreadProp::Send, a, walk)?;
                     }
                     return Ok(());
                 }
                 for a in args {
-                    self.thread_safety_in(prop, a, seen)?;
+                    self.thread_safety_in(prop, a, walk)?;
                 }
-                self.named_thread_safety(prop, name, args, seen)
+                self.named_thread_safety(prop, name, args, walk)
             }
             Ty::Fun(_, _) => fail(NotThreadSafeWhy::Function),
-            Ty::Array { element, .. } => self.thread_safety_in(prop, element, seen),
-            Ty::Tuple(items) => items.iter().try_for_each(|t| self.thread_safety_in(prop, t, seen)),
-            Ty::Record { fields } => fields.iter().try_for_each(|(_, t)| self.thread_safety_in(prop, t, seen)),
-            Ty::Sum { variants, .. } => variants.iter().try_for_each(|(_, p)| self.payload_thread_safety(prop, p, seen)),
-            Ty::Constructor { .. } => self.thread_safety_in(prop, &nominal_enum(ty.clone()), seen),
+            Ty::Array { element, .. } => self.thread_safety_in(prop, element, walk),
+            Ty::Tuple(items) => items.iter().try_for_each(|t| self.thread_safety_in(prop, t, walk)),
+            Ty::Record { fields } => fields.iter().try_for_each(|(_, t)| self.thread_safety_in(prop, t, walk)),
+            Ty::Sum { variants, .. } => variants.iter().try_for_each(|(_, p)| self.payload_thread_safety(prop, p, walk)),
+            Ty::Constructor { .. } => self.thread_safety_in(prop, &nominal_enum(ty.clone()), walk),
             Ty::Existential { .. } | Ty::Forall { .. } => fail(NotThreadSafeWhy::Opaque),
         }
     }
 
-    fn payload_thread_safety(&self, prop: ThreadProp, p: &EnumVariantPayloadTy, seen: &mut HashSet<String>) -> Result<(), NotThreadSafe> {
+    fn payload_thread_safety(&self, prop: ThreadProp, p: &EnumVariantPayloadTy, walk: &mut Walk) -> Result<(), NotThreadSafe> {
         match p {
             EnumVariantPayloadTy::Unit => Ok(()),
-            EnumVariantPayloadTy::Tuple(items) => items.iter().try_for_each(|t| self.thread_safety_in(prop, t, seen)),
-            EnumVariantPayloadTy::Record(fields) => fields.iter().try_for_each(|(_, t)| self.thread_safety_in(prop, t, seen)),
+            EnumVariantPayloadTy::Tuple(items) => items.iter().try_for_each(|t| self.thread_safety_in(prop, t, walk)),
+            EnumVariantPayloadTy::Record(fields) => fields.iter().try_for_each(|(_, t)| self.thread_safety_in(prop, t, walk)),
         }
     }
 
     /// A class or an enum by name (`args` instantiate a generic one; its
     /// own parameters pass, as they were checked as `args`).
-    fn named_thread_safety(&self, prop: ThreadProp, name: &str, args: &[Ty], seen: &mut HashSet<String>) -> Result<(), NotThreadSafe> {
+    fn named_thread_safety(&self, prop: ThreadProp, name: &str, args: &[Ty], walk: &mut Walk) -> Result<(), NotThreadSafe> {
         // A recursive type (`enum Tree { Node(Tree, Tree) }`) is what its
         // other parts are.
-        if !seen.insert(name.to_string()) {
+        if !walk.seen.insert(name.to_string()) {
             return Ok(());
         }
         let shown = || if args.is_empty() { name.to_string() } else { self.diag_ty(&Ty::App(Box::new(Ty::Con(name.to_string())), args.to_vec())) };
@@ -178,20 +196,23 @@ impl Checker {
             // what `args` are, checked by the caller.
             let params: Vec<String> = self.generics().generic_type_ctors.get(name).cloned().unwrap_or_default();
             let unbound = |t: &Ty| match t {
-                Ty::Con(n) if params.contains(n) => Some(Ty::Var(crate::typechecking::ty::TyVarId(u32::MAX))),
+                Ty::Con(n) if params.contains(n) => Some(Ty::Var(FIELD_PARAM)),
                 _ => None,
             };
+            // `shared readonly class`: every field is `readonly`.
+            let all_readonly = self.is_readonly_class(name);
             for (_, _, field) in fields {
                 let field = replace_cons(&apply_ty_prune(&self.subst, field), &unbound);
-                if identity && !matches!(field, Ty::Readonly(_)) && !is_thread_handle(&field) {
+                if identity && !all_readonly && !matches!(field, Ty::Readonly(_)) && !is_thread_handle(&field) {
                     return Err(NotThreadSafe { part: shown(), why: NotThreadSafeWhy::MutableIdentity });
                 }
-                self.thread_safety_in(prop, &field, seen)?;
+                // Threads holding one identity read its fields at once.
+                self.thread_safety_in(if identity { ThreadProp::Sync } else { prop }, &field, walk)?;
             }
             return Ok(());
         }
         if let Some(variants) = self.instantiated_variants(&Ty::Con(name.to_string())) {
-            return variants.iter().try_for_each(|(_, p)| self.payload_thread_safety(prop, p, seen));
+            return variants.iter().try_for_each(|(_, p)| self.payload_thread_safety(prop, p, walk));
         }
         // A builtin collection (`Vec`, `HashMap`, `Option`, ...) is its
         // arguments, checked by the caller; any other named type is not
@@ -202,6 +223,97 @@ impl Checker {
         Err(NotThreadSafe { part: shown(), why: NotThreadSafeWhy::Opaque })
     }
 }
+
+impl Checker {
+    /// The marker trait a bound names: `Send` or `Sync`, unless a trait of
+    /// the module's own takes the name. A marker bound is a requirement on
+    /// its parameter ([`Checker::require_declared`]), never a dictionary.
+    pub(super) fn marker_bound(&self, bound: &str) -> Option<ThreadProp> {
+        let prop = ThreadProp::from_bound(bound)?;
+        match self.generics().typeclass(bound) {
+            Some(class) if class.defined_module != crate::typechecking::virtual_modules::PRELUDE_MODULE => None,
+            _ => Some(prop),
+        }
+    }
+
+    /// ` (`X` in it is not)` when the offending part is not the whole type.
+    fn not_thread_safe_detail(&self, shown: &str, not: &NotThreadSafe) -> String {
+        if not.part == shown { String::new() } else { format!(" (`{}` in it is not)", not.part) }
+    }
+
+    /// E0119 for a value an operation hands to another thread whose type is
+    /// not `Send`, or a class argument its `Send` / `Sync` bound refuses.
+    pub(super) fn report_not_thread_safe(&mut self, ty: &Ty, not: NotThreadSafe, prop: ThreadProp, kind: &UseKind, range: Range<usize>) {
+        let shown = self.diag_ty(ty);
+        let detail = self.not_thread_safe_detail(&shown, &not);
+        let name = prop.name();
+        let text = match kind {
+            UseKind::SpawnArg => format!("spawn argument type `{shown}` is not `{name}`{detail}, so it cannot cross threads"),
+            UseKind::SpawnResult => {
+                format!("the spawned function's result type `{shown}` is not `{name}`{detail}, so it cannot cross threads")
+            }
+            UseKind::SpawnCapture(cap) => {
+                format!("spawn closure capture `{cap}` of type `{shown}` is not `{name}`{detail}, so it cannot cross threads")
+            }
+            UseKind::Sent(f) => format!("{f} sent value type `{shown}` is not `{name}`{detail}, so it cannot cross threads"),
+            UseKind::Locked(f) => format!("{f} lock value type `{shown}` is not `{name}`{detail}, so it cannot cross threads"),
+            UseKind::Weak | UseKind::Bound => {
+                format!("`{shown}` is not `{name}`{detail}, which a `{name}` bound on the class's type parameter requires")
+            }
+        };
+        self.error_with_help(ErrorCode::GenericTypeError, text, range, Some(not.why.help(prop).to_string()));
+    }
+
+    /// E0119 for an instantiation that sets a type parameter required to be
+    /// `Send` or `Sync` to a type that is not.
+    pub(super) fn report_thread_instantiation(
+        &mut self,
+        ty: &Ty,
+        not: NotThreadSafe,
+        range: Range<usize>,
+        req: &Requirement,
+        module: &str,
+    ) {
+        let Prop::Thread(prop) = req.prop else {
+            return;
+        };
+        let name = prop.name();
+        let shown = self.diag_ty(ty);
+        let detail = self.not_thread_safe_detail(&shown, &not);
+        let text = match req.kind {
+            UseKind::Bound => format!(
+                "`{shown}` is not `{name}`{detail}, which a `{name}` bound on the type parameter it is passed for requires"
+            ),
+            _ => format!(
+                "`{shown}` is not `{name}`{detail}: this call passes it to a generic that {}",
+                req.kind.generic_does()
+            ),
+        };
+        let mut msg = Message::error(ErrorCode::GenericTypeError, text, range.clone());
+        msg.push(Label::new(format!("this call sets a type parameter to `{shown}`"), range));
+        if req.module == module {
+            let label = match req.kind {
+                UseKind::Bound => format!("`{name}` is required here"),
+                _ => format!("it {} here", req.kind.generic_does()),
+            };
+            msg.push(Label::new(label, req.origin.clone()));
+        }
+        msg.with_help(not.why.help(prop).to_string());
+        self.messages.push(msg);
+    }
+}
+
+/// The state of one [`Checker::thread_safety_in`] walk.
+struct Walk {
+    /// Named types entered: a recursive type is what its other parts are.
+    seen: HashSet<String>,
+    /// Type variables met, with what each must be.
+    vars: Vec<(TyVarId, ThreadProp)>,
+}
+
+/// Stands for a generic class's own parameter in its fields: what it is
+/// set to is checked as the class's argument.
+const FIELD_PARAM: TyVarId = TyVarId(u32::MAX);
 
 /// A lock or a channel end: an identity whose state is guarded.
 fn is_thread_handle(ty: &Ty) -> bool {
