@@ -55,7 +55,7 @@ impl DirectCopies {
                 p as u64
             }
             DirectPtr::Ptr => {
-                let (p, back) = array_buffer_from_value(heap, &value, &mut self.ints)?;
+                let (p, back) = array_buffer_from_value(heap, &value, lend, &mut self.ints)?;
                 if let Some(addr) = back {
                     self.ints_back.push((addr, self.ints.len() - 1));
                 }
@@ -83,13 +83,32 @@ impl DirectCopies {
     }
 }
 
+/// A `ptr` argument as C sees it: an `int` or `float` array as an
+/// `int64_t[]` / `double[]` (a word is the element's bits), a tuple as a
+/// copy of its words, anything else as its word (an address). `Some(addr)`
+/// when the words are a copy that goes back into that array after the call.
+///
+/// An array of numbers is lent in place when `lend` (no coil callback can
+/// run during the call and no other argument is the same array, the rules
+/// [`byte_arg_from_value`] lends by): its words are the C array, so the
+/// callee reads and writes it with no copy either way. An array that may
+/// hold references, or that is not stored one word per element, is copied.
 pub(super) fn array_buffer_from_value(
     heap: &Heap,
     value: &Value,
+    lend: bool,
     bufs: &mut Vec<Vec<i64>>,
 ) -> Result<(*mut c_void, Option<u64>), FfiError> {
     let addr = value.bits();
     if let Some(obj) = heap.find_object_by_addr(addr) {
+        if lend
+            && let Object::Array(gc) = &obj
+            && gc.as_ref().holds_no_refs()
+            && let Some((words, n)) = gc.as_ref().words_view_for_load()
+            && n > 0
+        {
+            return Ok((words.cast::<c_void>(), None));
+        }
         let mut buf: Vec<i64> = match &obj {
             Object::Array(gc) => gc.as_ref().iter().map(|v| v.as_int()).collect(),
             Object::Enum(gc) if gc.as_ref().is_tuple() => gc.as_ref().elements().iter().map(|v| v.as_int()).collect(),

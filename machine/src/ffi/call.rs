@@ -701,8 +701,11 @@ pub fn invoke_via_libffi(
                 ptr_storage.push(ptr as *mut c_void);
             }
             FfiType::Ptr => {
+                // Lent only when no other argument is the same word.
+                let lend = ctx.lend_arrays
+                    && args.iter().filter(|a| a.bits() == value.bits()).count() == 1;
                 let (ptr, heap_addr) =
-                    array_buffer_from_value(ctx.heap(), value, &mut array_buffers)?;
+                    array_buffer_from_value(ctx.heap(), value, lend, &mut array_buffers)?;
                 if let Some(addr) = heap_addr {
                     array_copy_back.push((addr, array_buffers.len() - 1));
                 }
