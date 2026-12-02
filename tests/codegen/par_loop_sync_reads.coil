@@ -1,0 +1,73 @@
+// An auto-parallel loop may read a `Vec`, an array or a string built
+// before it: their values are `Sync`, so every chunk reads the one
+// object through its pointer (`docs/internals/send-sync.md`). The sums
+// match the sequential run's.
+use tests::assert;
+
+fn squares(Vec<int> v) -> int {
+    let acc = 0;
+    let i = 0;
+    while i < v.len() {
+        acc = acc + v[i] * v[i];
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn offset_sum(Vec<int> v, int round) -> int {
+    let acc = 0;
+    for i in 0..v.len() {
+        acc = acc + (v[i] * v[i] + round) % 977;
+    }
+    return acc;
+}
+
+fn byte_sum(string s) -> int {
+    let acc = 0;
+    let i = 0;
+    while i < s.len() {
+        acc = acc + (s[i] as int);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn filled(int n) -> Vec<int> {
+    let v: Vec<int> = Vec::new();
+    let k = 0;
+    while k < n {
+        v.push(k % 1013);
+        k = k + 1;
+    }
+    return v;
+}
+
+test("a Vec read by every chunk") {
+    let v = filled(200000);
+    let want = 0;
+    let k = 0;
+    while k < 200000 {
+        want = want + (k % 1013) * (k % 1013);
+        k = k + 1;
+    }
+    assert!(squares(v) == want);
+    assert!(v.len() == 200000);
+}
+
+test("a Vec read with a live int beside it") {
+    let v = filled(200000);
+    let a = offset_sum(v, 3);
+    let b = offset_sum(v, 3);
+    assert!(a == b);
+    assert!(a > 0);
+}
+
+test("a string's bytes") {
+    let s = "";
+    let k = 0;
+    while k < 20000 {
+        s = s + "abcdefghij";
+        k = k + 1;
+    }
+    assert!(byte_sum(s) == 20000 * (97 + 98 + 99 + 100 + 101 + 102 + 103 + 104 + 105 + 106));
+}
