@@ -5,12 +5,19 @@ type rules are in [send-sync.md](send-sync.md); the write guard is in
 [shared-heap-guard.md](shared-heap-guard.md); the forks themselves are in
 [auto-par.md](auto-par.md).
 
-## Two kinds of job
+## Jobs
+
+Since B2.4 every job runs on a heap of its own:
 
 | Job | Started by | Heap | Arguments |
 |-----|------------|------|-----------|
-| Shared | `thread_spawn_shared` (host id 137): auto-par's loop chunks and call-fork arms, never user code | the spawner's, in a steal epoch | every word by pointer (`SpawnArg::Shared`) |
-| Isolate | `thread::spawn`, and a shared spawn with a debugger attached or no spawn context | its own | copied (`PortableValue`), the type checker having proved them `Send` |
+| Fork | `thread_spawn_shared` (host id 137): auto-par's loop chunks and call-fork arms, never user code | its own | marked and passed by pointer, taken in place (`SpawnArg::Read`) |
+| Thread | `thread::spawn` | its own | marked and passed by pointer, the top copied for the callee (`portable_to_arg`); a value that cannot be marked is copied (`PortableValue`) |
+
+How a value crosses is in [send-sync.md](send-sync.md), "Thread heaps that
+share objects (B2)". Until B2.4 a fork's jobs shared the spawner's heap in a
+*steal epoch*; the sections on the epoch below describe that code, which no
+longer runs and goes in step B3.
 
 ## What a fork may share
 
@@ -18,16 +25,17 @@ The compiler forks only over values whose type is `Sync`
 (`Checker::is_thread_safe`): `int` words, and since the Send/Sync work a
 `Vec`, an array or a string that the loop only reads
 (`Scan::shared_readable` in `hir/par/loop_par.rs`). The runtime trusts that
-proof: there is no whitelist left (`is_c1_shareable` went). A shared job's
-arguments are borrowed for the fork. The spawner's frame owns them until
-the join, so the job neither retains nor releases them.
+proof: there is no whitelist left (`is_c1_shareable` went). A fork's
+arguments cross marked, each with one owner that its job gives up when it
+ends; the spawner writes them in place again once it is their only owner
+(`Heap::cow_reclaim`).
 
 A forked body is pure (the purity gate of `loop_par` and of the call-fork
 planner): it writes no index, field or static of an object from before the
-fork and calls no host native that shares state. So no object from before
-the epoch loses its last owner inside it.
+fork and calls no host native that shares state, so taking its arguments
+in place, with no copy of their top, is safe.
 
-## Counts in an epoch
+## Counts in an epoch (retired)
 
 Several stacks run on one heap while an epoch is open
 (`Heap::alloc_lock` set), so every count change is an atomic one, in place
@@ -52,8 +60,9 @@ the epoch test out of every inline count op and allocation.
 
 ## Reads of a shared object
 
-Audited for the Send/Sync work (2026-12). Reading a `Sync` value through
-the one pointer writes none of its words:
+Audited for the Send/Sync work (2026-12). It holds for any object several
+threads name, a marked one (`FLAG_XHEAP`) or the frozen arena's. Reading a
+`Sync` value through the one pointer writes none of its words:
 
 | Read | Path | Writes |
 |------|------|--------|
@@ -67,7 +76,7 @@ the one pointer writes none of its words:
 A `HashMap` read is safe, but loop forks do not admit one yet: its lookups
 are host calls, which the purity gate refuses.
 
-## Copy-on-write in an epoch
+## Copy-on-write in an epoch (retired)
 
 `Heap::rc_counts_live` is false while an epoch is open. Several threads
 change counts at once, so a count of one does not prove that the writer is
@@ -76,6 +85,8 @@ copies more often but is never wrong.
 
 ## The cycle collector
 
-It never runs in an epoch. A safepoint or `gc::collect` that would need it
-aborts the epoch (`SharedHeapEpoch::abort`), and the fork falls back to its
-sequential run.
+On thread heaps it runs per heap and treats a marked object as live
+(`cycle_freeable`): a cycle runs only through identity classes, which are
+never marked. It never ran in an epoch: a safepoint or `gc::collect` that
+would have needed it aborted the epoch (`SharedHeapEpoch::abort`), and the
+fork fell back to its sequential run.
