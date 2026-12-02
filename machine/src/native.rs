@@ -189,7 +189,6 @@ pub const COUNTS_FIN_WORDS: i32 = std::mem::offset_of!(crate::memory::HeapCounts
 pub const COUNTS_FIN_LEN: i32 = std::mem::offset_of!(crate::memory::HeapCounts, fin_len) as i32;
 pub const COUNTS_ALLOC_BYTES: i32 = std::mem::offset_of!(crate::memory::HeapCounts, alloc_bytes) as i32;
 pub const COUNTS_LIVE_COUNT: i32 = std::mem::offset_of!(crate::memory::HeapCounts, live_count) as i32;
-pub const COUNTS_HEADER_XOR: i32 = std::mem::offset_of!(crate::memory::HeapCounts, header_xor) as i32;
 pub const BUMP_NEXT: i32 = std::mem::offset_of!(crate::memory::Bump, next) as i32;
 pub const BUMP_END: i32 = std::mem::offset_of!(crate::memory::Bump, end) as i32;
 /// Head of a nursery class's early-freed slots ([`crate::memory::Bump::free`]).
@@ -1865,9 +1864,7 @@ pub unsafe fn cow_unpin(ctx: *mut NativeCtx, word: u64, saved: u64) {
 /// `RcInc` (`dec` zero) or `RcDec` (one) of the heap word `word`: its object
 /// gains or loses an owner, and one that lost its last is released
 /// ([`crate::memory::Heap::rc_drop`]). Nothing when counts are not kept or
-/// `word` names no object. `dec` two: native code counted `word`, born in
-/// the open steal epoch, in place and took its last owner. `dec` three: a
-/// decrement of a typed object word (a slot start) whose count native code
+/// `word` names no object. `dec` three: a decrement of a typed object word (a slot start) whose count native code
 /// read as its last ([`crate::memory::Heap::rc_drop_typed`]). Returns `0`.
 ///
 /// # Safety
@@ -1880,10 +1877,8 @@ pub unsafe extern "C" fn coil_native_rc(ctx: *mut NativeCtx, word: u64, dec: u64
     let w = common::Value::from(word);
     match dec {
         0 => heap.rc_retain(w),
-        // Native code counted it in place and took its last owner.
-        2 => heap.rc_epoch_zero(w),
-        // An inline decrement found the last owner of a typed object word
-        // with no steal epoch open: no slot search.
+        // An inline decrement found the last owner of a typed object word:
+        // no slot search.
         3 => {
             heap.rc_drop_typed(w);
         }
@@ -1910,8 +1905,7 @@ pub unsafe extern "C" fn coil_native_rc_reuse(ctx: *mut NativeCtx, word: u64, mo
 }
 
 /// [`coil_native_rc_reuse`] where native code read the word as an object
-/// of this heap whose owner is its last, with no steal epoch open: no slot
-/// search ([`Heap::rc_take_last`]).
+/// of this heap whose owner is its last: no slot search ([`Heap::rc_take_last`]).
 ///
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `word` is a typed object word.

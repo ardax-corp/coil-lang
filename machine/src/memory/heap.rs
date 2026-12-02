@@ -4,7 +4,6 @@
 use std::alloc::Layout;
 use std::collections::HashMap;
 use std::ptr::{self, NonNull};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use common::{promise, unlikely};
@@ -14,93 +13,8 @@ use super::AddrHashBuilder;
 
 const GC_NEXT_THRESHOLD: usize = 1024 * 1024;
 const GC_GROWTH_FACTOR: usize = 2;
-/// A steal epoch cannot collect, so crossing the normal threshold aborts it
-/// and its forks rerun sequentially. Inside an epoch the heap may instead grow
-/// to this multiple of the threshold it entered with...
-const EPOCH_GC_HEADROOM_FACTOR: usize = 4;
-/// ...and never to less than this many bytes past the entry heap size.
-const EPOCH_GC_HEADROOM_MIN: usize = 256 * 1024 * 1024;
 /// Unmarked objects considered at one alloc safepoint during lazy sweep.
 pub const GC_SWEEP_QUANTUM: usize = 128;
-
-/// Slots one steal-epoch mutator takes per size class under the epoch lock.
-const EPOCH_BATCH: usize = 64;
-
-/// One size class's untaken slots: `(slot size, align)` and the slots.
-type BatchClass = ((u32, u32), Vec<NonNull<u8>>);
-
-/// One thread's allocation batch for the open steal epoch.
-///
-/// During a Layer A epoch every mutator shares one [`Heap`], so a plain
-/// `alloc` takes the epoch lock. Instead, a mutator takes [`EPOCH_BATCH`]
-/// slots of a size class under the lock once, then writes objects into them
-/// without it, and folds the byte / object counts back in on the next refill.
-/// Untaken slots stay poisoned (`kind == 0`), which is what a free slot looks
-/// like, and no collection runs inside an epoch, so a batch is invisible to
-/// the GC. [`Heap::flush_epoch_batch`] returns the leftovers before the
-/// epoch's last job ends (workers before publishing their result, the root
-/// before it leaves the epoch).
-#[derive(Default)]
-struct EpochBatch {
-    /// The epoch heap the slots belong to; null while the batch is empty.
-    heap: *const Heap,
-    classes: Vec<BatchClass>,
-    bytes: usize,
-    objects: usize,
-    /// Fresh `Weak` / finalizable objects for [`Heap::weaks`] /
-    /// [`Heap::finalizable`].
-    weaks: Vec<u64>,
-    finalizable: Vec<u64>,
-    /// Native code's inline allocation in the epoch, on this thread: its
-    /// own counters and cursors ([`Heap::inline_alloc_ptrs`]). Boxed, as
-    /// native code holds their address.
-    inline: Option<Box<EpochInline>>,
-    /// Objects whose last owner went in the epoch but that are not freed
-    /// on the spot ([`Heap::rc_log_zero`]), for [`Heap::epoch_zeros`].
-    zeros: Vec<u64>,
-    /// Bytes and objects this thread freed in place in the epoch
-    /// ([`Heap::epoch_dealloc`]), taken off the heap's counts with the rest.
-    freed_bytes: usize,
-    freed_objects: usize,
-}
-
-/// What one [`Heap::rc_epoch_free`] freed, kept for this thread's batch in
-/// one go ([`Heap::epoch_keep_freed`]): the bytes, and each slot by class.
-#[derive(Default)]
-pub(crate) struct EpochFreed {
-    bytes: usize,
-    slots: Vec<((u32, u32), u64)>,
-}
-
-/// One thread's inline allocation in a steal epoch: the counters native
-/// code bumps (folded into the heap's with the batch's) and, per nursery
-/// cursor, a run of old-space slots to bump through (a whole chunk taken
-/// under the lock, [`Slab::alloc_run`]). A cursor's free list holds the
-/// slots this thread freed in place in the epoch ([`Heap::epoch_dealloc`]),
-/// taken once the run is spent, as in the nursery.
-struct EpochInline {
-    counts: HeapCounts,
-    bumps: [super::slab::Bump; super::slab::YOUNG_CLASSES],
-}
-
-impl EpochInline {
-    fn is_empty(&self) -> bool {
-        self.counts.alloc_bytes == 0 && self.counts.live_count == 0 && self.bumps.iter().all(|b| b.next == b.end && b.free == 0)
-    }
-}
-
-impl EpochBatch {
-    fn is_empty(&self) -> bool {
-        self.inline.as_ref().is_none_or(|i| i.is_empty())
-            && self.classes.iter().all(|(_, v)| v.is_empty())
-            && self.bytes == 0
-            && self.objects == 0
-            && self.freed_objects == 0
-            && self.weaks.is_empty()
-            && self.finalizable.is_empty()
-            && self.zeros.is_empty()
-    }
-}
 
 /// The GC side lists ([`Heap::weaks`], [`Heap::finalizable`]).
 #[derive(Clone, Copy)]
@@ -109,117 +23,77 @@ pub(super) enum SideList {
     Finalizable,
 }
 
-thread_local! {
-    static EPOCH_BATCH_TLS: std::cell::RefCell<EpochBatch> =
-        std::cell::RefCell::new(EpochBatch::default());
-}
-
-/// This thread's epoch batch, set aside while it helps with a job that may
-/// allocate in another heap's epoch (a join help-steals unrelated jobs: other
-/// test cases, other runtimes' auto-par work). Dropping it puts the batch back.
-#[must_use]
-pub struct EpochBatchStash(Option<EpochBatch>);
-
-/// Set aside this thread's epoch batch until the returned stash drops.
-pub fn stash_epoch_batch() -> EpochBatchStash {
-    EpochBatchStash(Some(EPOCH_BATCH_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))))
-}
-
-impl Drop for EpochBatchStash {
-    fn drop(&mut self) {
-        let Some(saved) = self.0.take() else {
-            return;
-        };
-        EPOCH_BATCH_TLS.with(|cell| {
-            let mut batch = cell.borrow_mut();
-            debug_assert!(batch.is_empty(), "a helped job left its epoch batch unflushed");
-            *batch = saved;
-        });
-    }
-}
-
-// Shared-heap epoch write guard (debug / rc-check only, #1892): see
+// Owner write check (debug / rc-check only): see
 // `docs/internals/shared-heap-guard.md`.
 #[cfg(any(debug_assertions, feature = "rc-check"))]
 thread_local! {
-    /// Generation of the steal epoch whose shared-heap job this thread is
-    /// running, or 0 when it runs none. While non-zero, every
-    /// [`GcData::as_mut`] on this thread must target an object allocated in
-    /// that epoch.
-    static EPOCH_WRITE_GEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// The id of the published heap whose job this thread is running, or 0
+    /// when it runs none or the heap is not published. While non-zero,
+    /// every [`GcData::as_mut`] on this thread must target an object no
+    /// other published heap owns.
+    static WRITE_OWNER: Cell<u8> = const { Cell::new(0) };
 }
 
-/// While alive, this thread runs one reactor job: a shared-heap job may then
-/// write only objects allocated in its epoch, an isolate job anything in its
-/// own heap. Dropping it restores the enclosing job's rule (a join that
-/// help-steals nests jobs on one thread). Zero-sized and a no-op unless
-/// `debug_assertions` or the `rc-check` feature is on.
+/// While alive, this thread runs one reactor job on `heap`: it may write
+/// only objects of its own heap, never one another thread's heap owns,
+/// which it shares and must copy first. Dropping it restores the enclosing
+/// job's rule (a join that help-steals nests jobs on one thread).
+/// Zero-sized and a no-op unless `debug_assertions` or the `rc-check`
+/// feature is on.
 #[must_use]
-pub struct EpochWriteScope {
+pub struct OwnerWriteScope {
     #[cfg(any(debug_assertions, feature = "rc-check"))]
     prev: u8,
 }
 
-impl EpochWriteScope {
-    /// Enter a job on `heap` (the heap the job's runtime is bound to): a
-    /// shared-heap job of `heap`'s open epoch when `shared`, otherwise a job
-    /// that may write anything ([`Self::unchecked`]).
-    #[cfg(any(debug_assertions, feature = "rc-check"))]
+impl OwnerWriteScope {
+    /// Enter a job on `heap`, the job runtime's own heap.
     #[inline]
-    pub fn enter(heap: &Heap, shared: bool) -> Self {
-        Self::set(if shared { heap.epoch_gen } else { 0 })
-    }
-
-    /// Lift the guard until dropped: a join that help-steals runs the stolen
-    /// job (and the reset of its helper runtime's own heap) on this thread.
-    #[cfg(any(debug_assertions, feature = "rc-check"))]
-    #[inline]
-    pub fn unchecked() -> Self {
-        Self::set(0)
-    }
-
-    #[cfg(any(debug_assertions, feature = "rc-check"))]
-    fn set(generation: u8) -> Self {
-        Self {
-            prev: EPOCH_WRITE_GEN.with(|g| g.replace(generation)),
+    pub fn enter(heap: &Heap) -> Self {
+        #[cfg(any(debug_assertions, feature = "rc-check"))]
+        return Self::set(heap.heap_id());
+        #[cfg(not(any(debug_assertions, feature = "rc-check")))]
+        {
+            let _ = heap;
+            Self {}
         }
     }
 
-    /// Release build: no guard.
-    #[cfg(not(any(debug_assertions, feature = "rc-check")))]
-    #[inline(always)]
-    pub fn enter(_heap: &Heap, _shared: bool) -> Self {
+    /// Lift the check until dropped: a join that help-steals runs the
+    /// stolen job (and the reset of its helper runtime's own heap) on this
+    /// thread.
+    #[inline]
+    pub fn unchecked() -> Self {
+        #[cfg(any(debug_assertions, feature = "rc-check"))]
+        return Self::set(0);
+        #[cfg(not(any(debug_assertions, feature = "rc-check")))]
         Self {}
     }
 
-    /// Release build: no guard.
-    #[cfg(not(any(debug_assertions, feature = "rc-check")))]
-    #[inline(always)]
-    pub fn unchecked() -> Self {
-        Self {}
+    #[cfg(any(debug_assertions, feature = "rc-check"))]
+    fn set(owner: u8) -> Self {
+        Self { prev: WRITE_OWNER.with(|g| g.replace(owner)) }
     }
 }
 
 #[cfg(any(debug_assertions, feature = "rc-check"))]
-impl Drop for EpochWriteScope {
+impl Drop for OwnerWriteScope {
     fn drop(&mut self) {
-        let _ = EPOCH_WRITE_GEN.try_with(|g| g.set(self.prev));
+        let _ = WRITE_OWNER.try_with(|g| g.set(self.prev));
     }
 }
 
-/// A shared-heap job wrote an object that was not allocated in its epoch:
-/// the compiler's purity / disjointness proof was wrong. A worker's Rust
-/// panic is caught and turned into a failed join (the arm reruns
-/// sequentially), which would hide this, so outside the crate's own unit
-/// tests the process aborts.
+/// A job wrote an object another thread's heap owns: a value that crossed
+/// threads by pointer was written without its copy (`cow_unique`). A
+/// worker's Rust panic is caught and turned into a failed join, which would
+/// hide this, so outside the crate's own unit tests the process aborts.
 #[cfg(any(debug_assertions, feature = "rc-check"))]
 #[cold]
 #[inline(never)]
-fn epoch_write_violation(addr: u64, object_gen: u8, epoch_gen: u8) -> ! {
+fn owner_write_violation(addr: u64, owner: u8, writer: u8) -> ! {
     let msg = format!(
-        "shared-heap epoch guard: a worker wrote object {addr:#x} that is not \
-         from its epoch (object epoch {object_gen}, job epoch {epoch_gen}); \
-         see docs/internals/shared-heap-guard.md (#1892)"
+        "owner write check: a job on heap {writer} wrote object {addr:#x} of \
+         heap {owner}; see docs/internals/shared-heap-guard.md"
     );
     if cfg!(test) {
         panic!("{msg}");
@@ -245,10 +119,6 @@ pub struct HeapCounts {
     pub alloc_bytes: usize,
     /// Live object count (alloc +1, sweep/dealloc −1). Not a membership set.
     pub live_count: usize,
-    /// XORed into an inline image's header word: zero for the heap's own
-    /// counters; a steal epoch's mutator clears the nursery bit and stamps
-    /// the epoch ([`EpochInline`]).
-    pub header_xor: u64,
 }
 
 /// `$body` with `$r` bound to `$obj`'s handle, whatever its kind.
@@ -331,9 +201,7 @@ pub struct Heap {
     /// Immortal arity-0 enum singletons keyed by tag (never swept).
     immortal_enums: HashMap<u32, Object, AddrHashBuilder>,
     /// [`Self::immortal_unit_enum`]'s objects of the low tags, by tag (`0`:
-    /// none yet). Read without the epoch lock: unit constructors (binary
-    /// tree leaves) are common in parallel sections, and a slot is written
-    /// once, under the lock.
+    /// none yet).
     unit_enums: [AtomicU64; UNIT_ENUM_FAST],
     /// A slot [`Self::rc_take_slot`] emptied, offered to the next
     /// allocation, which takes it when its layout and generation are these
@@ -377,10 +245,6 @@ pub struct Heap {
     /// program's life, so the leak report leaves them out
     /// ([`Heap::rc_leaks_exempt`]).
     pub(super) leak_exempt: std::collections::HashSet<u64>,
-    /// The objects of the open steal epoch whose last owner went there and
-    /// that wait for its end ([`Heap::rc_log_zero`]), folded in from the
-    /// mutators' batches.
-    epoch_zeros: Vec<u64>,
     /// The class type ids whose objects can close a reference cycle, a
     /// bitset ([`Heap::register_cyclic_type`]): the cycle collector's starts.
     pub(crate) cyclic_types: Vec<u64>,
@@ -388,18 +252,6 @@ pub struct Heap {
     nursery: bool,
     /// CString arena for the current FFI invoke (reset after each call).
     ffi_strings: Vec<std::ffi::CString>,
-    /// Layer A steal epoch: no collect; `alloc` takes [`Self::alloc_lock`].
-    epoch_stw: bool,
-    /// Non-null while a C1 steal epoch is live (points at the epoch mutex).
-    alloc_lock: *const Mutex<()>,
-    /// `alloc_bytes` past which a steal epoch aborts (see
-    /// [`EPOCH_GC_HEADROOM_FACTOR`]); only meaningful while `epoch_stw`.
-    epoch_gc_ceiling: usize,
-    /// Generation of the current (or last) steal epoch, never 0 once an
-    /// epoch opened; stamped on objects allocated in it. Their counts are
-    /// kept in place while it is open ([`Heap::rc_inc_obj`]); debug and
-    /// rc-check builds also guard writes with it ([`EpochWriteScope`]).
-    epoch_gen: u8,
     /// The published chunk span's `[lo, hi)` ([`super::published_span`]),
     /// for native code's test of a word outside this heap's own span
     /// ([`HEAP_PUBLISHED_SPAN_OFFSET`]).
@@ -410,11 +262,10 @@ pub struct Heap {
     immortals_in_arena: bool,
 }
 
-/// A runtime's own heap that can borrow the root Heap for a C1 steal job.
+/// A runtime's own heap.
 #[derive(Default)]
 pub struct HeapSlot {
     owned: Heap,
-    borrowed: Option<NonNull<Heap>>,
 }
 
 impl Default for Heap {
@@ -451,14 +302,9 @@ impl Default for Heap {
             rc_stack: Vec::new(),
             rc_due: Vec::new(),
             leak_exempt: std::collections::HashSet::new(),
-            epoch_zeros: Vec::new(),
             cyclic_types: Vec::new(),
             nursery: false,
             ffi_strings: Vec::new(),
-            epoch_stw: false,
-            epoch_gc_ceiling: 0,
-            alloc_lock: ptr::null(),
-            epoch_gen: 0,
             published_span: super::published_span(),
             immortals_in_arena: false,
         };
@@ -470,17 +316,11 @@ impl Default for Heap {
 
 impl HeapSlot {
     pub fn get(&self) -> &Heap {
-        match self.borrowed {
-            Some(p) => unsafe { p.as_ref() },
-            None => &self.owned,
-        }
+        &self.owned
     }
 
     pub fn get_mut(&mut self) -> &mut Heap {
-        match self.borrowed {
-            Some(mut p) => unsafe { p.as_mut() },
-            None => &mut self.owned,
-        }
+        &mut self.owned
     }
 
     pub fn owned_mut(&mut self) -> &mut Heap {
@@ -489,20 +329,6 @@ impl HeapSlot {
 
     pub fn owned_ptr(&mut self) -> *mut Heap {
         &mut self.owned
-    }
-
-    pub fn is_borrowed(&self) -> bool {
-        self.borrowed.is_some()
-    }
-
-    /// Bind this slot to the epoch Heap. The owned isolate slab is unused
-    /// until [`Self::unbind`].
-    pub fn bind(&mut self, heap: *mut Heap) {
-        self.borrowed = NonNull::new(heap);
-    }
-
-    pub fn unbind(&mut self) {
-        self.borrowed = None;
     }
 }
 
@@ -554,319 +380,18 @@ impl Heap {
         Ok(Some(self.intern_ffi_bytes(&bytes)?))
     }
 
-    /// Layer A C1: steal epoch is live; collect is forbidden.
-    pub fn epoch_stw(&self) -> bool {
-        self.epoch_stw
-    }
-
-    pub fn enter_epoch_stw(&mut self, lock: &Mutex<()>) {
-        // Epoch mutators allocate old and have no barrier of their own: no
-        // young object may exist for them to store.
-        self.promote_young();
-        self.epoch_stw = true;
-        self.sync_inline_gate();
-        self.epoch_gc_ceiling = self
-            .gc_next_threshold
-            .saturating_mul(EPOCH_GC_HEADROOM_FACTOR)
-            .max(self.counts.alloc_bytes.saturating_add(EPOCH_GC_HEADROOM_MIN));
-        self.alloc_lock = lock as *const Mutex<()>;
-        // Skip 0, which marks objects allocated outside any epoch.
-        self.epoch_gen = self.epoch_gen.wrapping_add(1).max(1);
-    }
-
-    pub fn exit_epoch_stw(&mut self) {
-        self.epoch_stw = false;
-        self.sync_inline_gate();
-        self.alloc_lock = ptr::null();
-        self.release_epoch_zeros();
-    }
-
     /// Allocates an object and returns its handle. The object is pushed to the
     /// front of the list of allocated objects.
     pub fn alloc<T: GcSized, F>(&mut self, data: T, map: F) -> (Object, Gc<T>)
     where
         F: Fn(Gc<T>) -> Object,
     {
-        let out = if unlikely(!self.alloc_lock.is_null()) { self.alloc_from_epoch_batch(data, map) } else { self.alloc_unlocked(data, map) };
+        let out = self.alloc_unlocked(data, map);
         // Its first words gain their owner (reference-count plan step 2).
         if T::HOLDS_REFS && unlikely(self.rc_counting()) {
             self.rc_inc_slots(out.0);
         }
         out
-    }
-
-    /// Steal-epoch alloc: write into this thread's batch, taking the epoch
-    /// lock only to refill it (see [`EpochBatch`]).
-    #[inline(never)]
-    fn alloc_from_epoch_batch<T: GcSized, F>(&mut self, data: T, map: F) -> (Object, Gc<T>)
-    where
-        F: Fn(Gc<T>) -> Object,
-    {
-        let layout = Layout::new::<GcData<T>>();
-        let key = Slab::class_of(layout);
-        // A class native code allocates inline keeps its slots on this
-        // thread's free list for it ([`EpochInline`]).
-        let cursor = T::NURSERY.then(|| self.slab.young_cursor(key)).flatten();
-        let me: *const Heap = self;
-        let slot = EPOCH_BATCH_TLS.with(|cell| {
-            let mut batch = cell.borrow_mut();
-            debug_assert!(
-                batch.heap.is_null() || batch.heap == me,
-                "epoch batch left over from another heap"
-            );
-            batch.heap = me;
-            if let Some(c) = cursor {
-                let size = u64::from(key.0);
-                let b = &mut self.epoch_inline(&mut batch).bumps[c];
-                if b.next + size > b.end && b.free != 0 {
-                    // A slot this thread freed in the epoch.
-                    let p = b.free;
-                    // SAFETY: a freed slot links the next at `FREE_LINK`.
-                    b.free = unsafe { *((p + super::slab::FREE_LINK) as *const u64) };
-                    // SAFETY: a slot of the class, freed and poisoned.
-                    return unsafe { NonNull::new_unchecked(p as *mut u8) };
-                }
-                if b.next + size > b.end {
-                    let _epoch_guard = self.epoch_guard();
-                    let b = &mut batch.inline.as_mut().expect("epoch inline state").bumps[c];
-                    if b.next != b.end {
-                        self.slab.give_back_run(key, b.next, b.end);
-                    }
-                    (b.next, b.end) = self.slab.alloc_run(layout);
-                    self.fold_epoch_counts(&mut batch);
-                }
-                let b = &mut batch.inline.as_mut().expect("epoch inline state").bumps[c];
-                let p = b.next;
-                b.next += size;
-                // SAFETY: a slot of the run, never handed out.
-                return unsafe { NonNull::new_unchecked(p as *mut u8) };
-            }
-            let at = match batch.classes.iter().position(|(k, _)| *k == key) {
-                Some(at) => at,
-                None => {
-                    batch.classes.push((key, Vec::with_capacity(EPOCH_BATCH)));
-                    batch.classes.len() - 1
-                }
-            };
-            if let Some(p) = batch.classes[at].1.pop() {
-                return p;
-            }
-            let _epoch_guard = self.epoch_guard();
-            self.fold_epoch_counts(&mut batch);
-            let slots = &mut batch.classes[at].1;
-            self.slab.alloc_batch(layout, EPOCH_BATCH, slots);
-            slots.pop().expect("epoch batch refill")
-        });
-        let (object, content) = Self::init_slot(slot.cast::<GcData<T>>(), data, map);
-        content.header.epoch.set(self.epoch_gen);
-        EPOCH_BATCH_TLS.with(|cell| {
-            let mut batch = cell.borrow_mut();
-            batch.bytes += object.size();
-            batch.objects += 1;
-            match self.side_list_of(object) {
-                Some(SideList::Weak) => batch.weaks.push(object.addr()),
-                Some(SideList::Finalizable) => batch.finalizable.push(object.addr()),
-                None => {}
-            }
-        });
-        (object, content)
-    }
-
-    /// This thread's inline allocation state in the open epoch, made and
-    /// stamped for it ([`EpochInline`]): no nursery (an epoch allocates old),
-    /// the epoch's generation in each header, and the heap's finalizer types.
-    fn epoch_inline<'b>(&self, batch: &'b mut EpochBatch) -> &'b mut EpochInline {
-        let inline = batch.inline.get_or_insert_with(|| {
-            Box::new(EpochInline { counts: HeapCounts::default(), bumps: [super::slab::Bump::default(); super::slab::YOUNG_CLASSES] })
-        });
-        let probe = GcHeader::new();
-        let at = |f: *const u8| 8 * (f as usize - std::ptr::from_ref(&probe) as usize);
-        let c = &mut inline.counts;
-        c.inline_gate = u64::from(!cfg!(feature = "rc-check"));
-        c.header_xor = (u64::from(GEN_YOUNG) << at(probe.generation.as_ptr())) | (u64::from(self.epoch_gen) << at(probe.epoch.as_ptr()));
-        c.fin_words = self.counts.fin_words;
-        c.fin_len = self.counts.fin_len;
-        inline
-    }
-
-    /// Add a batch's pending byte / object counts to the heap (lock held).
-    fn fold_epoch_counts(&mut self, batch: &mut EpochBatch) {
-        if let Some(inline) = batch.inline.as_mut() {
-            batch.bytes += std::mem::take(&mut inline.counts.alloc_bytes);
-            batch.objects += std::mem::take(&mut inline.counts.live_count);
-        }
-        // Another thread's batch may hold what this one freed: the sums
-        // are right once every batch is in.
-        self.counts.alloc_bytes = self.counts.alloc_bytes.wrapping_add(std::mem::take(&mut batch.bytes)).wrapping_sub(std::mem::take(&mut batch.freed_bytes));
-        let freed = std::mem::take(&mut batch.freed_objects);
-        self.counts.live_count = self.counts.live_count.wrapping_add(std::mem::take(&mut batch.objects)).wrapping_sub(freed);
-        if freed != 0 {
-            self.freed_early = true;
-        }
-        self.weaks.append(&mut batch.weaks);
-        self.finalizable.append(&mut batch.finalizable);
-        self.epoch_zeros.append(&mut batch.zeros);
-    }
-
-    /// `o`'s last owner went in the open steal epoch, and it is not freed
-    /// there: one from before the epoch, or one that owes more than its slot
-    /// ([`Self::rc_epoch_free`]). Counts change in place in an epoch, so
-    /// its end releases it if no owner came back by then
-    /// ([`Self::release_epoch_zeros`]).
-    #[cold]
-    pub(crate) fn rc_log_zero(&self, o: Object) {
-        let me: *const Heap = self;
-        EPOCH_BATCH_TLS.with(|cell| {
-            let mut batch = cell.borrow_mut();
-            debug_assert!(batch.heap.is_null() || batch.heap == me, "epoch batch left over from another heap");
-            batch.heap = me;
-            batch.zeros.push(o.addr());
-        });
-    }
-
-    /// Free `object`, born in the open steal epoch, on this thread: its
-    /// payload drops and its slot goes on `freed`, which
-    /// [`Self::epoch_keep_freed`] hands to this thread's batch for its next
-    /// allocations of the class (the heap's lists take what is left when
-    /// the batch is flushed). No lock: nothing the other mutators read
-    /// changes.
-    ///
-    /// # Safety
-    /// `object` was born in the open epoch and nothing will read it again:
-    /// its count reached zero, and its words were released.
-    pub(crate) unsafe fn epoch_dealloc(&self, object: Object, freed: &mut EpochFreed) {
-        freed.bytes += object.size();
-        if object.is_xheap() {
-            self.slab.xlive_sub();
-        }
-        let key = object.slot_key();
-        let addr = object.addr();
-        // SAFETY: the caller's.
-        unsafe { object.recycle_payload() };
-        freed.slots.push((key, addr));
-    }
-
-    /// Put what [`Self::epoch_dealloc`] freed on this thread's batch: a
-    /// nursery class's slots on its cursor's free list (native code's
-    /// inline allocation takes them too), any other class's on its list.
-    pub(crate) fn epoch_keep_freed(&self, freed: &mut EpochFreed) {
-        if freed.slots.is_empty() {
-            return;
-        }
-        let me: *const Heap = self;
-        EPOCH_BATCH_TLS.with(|cell| {
-            let mut batch = cell.borrow_mut();
-            debug_assert!(batch.heap.is_null() || batch.heap == me, "epoch batch left over from another heap");
-            batch.heap = me;
-            batch.freed_bytes += std::mem::take(&mut freed.bytes);
-            batch.freed_objects += freed.slots.len();
-            if batch.inline.is_none() {
-                self.epoch_inline(&mut batch);
-            }
-            let batch = &mut *batch;
-            let inline = batch.inline.as_mut().expect("epoch inline state");
-            let mut last: Option<((u32, u32), Option<usize>)> = None;
-            for (key, addr) in freed.slots.drain(..) {
-                let cursor = match last {
-                    Some((k, c)) if k == key => c,
-                    _ => {
-                        let c = self.slab.young_cursor(key).filter(|_| u64::from(key.0) >= super::slab::FREE_LINK + 8);
-                        last = Some((key, c));
-                        c
-                    }
-                };
-                if let Some(c) = cursor {
-                    let b = &mut inline.bumps[c];
-                    // SAFETY: the slot is freed and poisoned; its first
-                    // payload word is free to hold the link.
-                    unsafe { *((addr + super::slab::FREE_LINK) as *mut u64) = b.free };
-                    b.free = addr;
-                    continue;
-                }
-                // SAFETY: a slot address, never null.
-                let slot = unsafe { NonNull::new_unchecked(addr as *mut u8) };
-                if let Some((_, slots)) = batch.classes.iter_mut().find(|(k, _)| *k == key) {
-                    slots.push(slot);
-                } else {
-                    batch.classes.push((key, vec![slot]));
-                }
-            }
-        });
-    }
-
-    /// Once the epoch ended, release the objects whose last owner went in
-    /// it ([`Self::rc_log_zero`]) and that are still at zero: a host's zero
-    /// may come back, as a join hands its result over before the joiner's
-    /// code counts it.
-    fn release_epoch_zeros(&mut self) {
-        if self.epoch_zeros.is_empty() {
-            return;
-        }
-        let mut zeros = std::mem::take(&mut self.epoch_zeros);
-        // One object may reach zero more than once (an owner came back).
-        zeros.sort_unstable();
-        zeros.dedup();
-        // SAFETY: nothing logged here is freed while an epoch is open: a
-        // logged address still names its object.
-        zeros.retain(|&addr| unsafe { Object::from_header(addr) }.is_some_and(|o| o.rc_count() == 0));
-        if self.rc_frees() {
-            self.rc_pending.get_mut().extend(zeros.iter().copied());
-            self.rc_release_pending();
-        }
-        zeros.clear();
-        self.epoch_zeros = zeros;
-    }
-
-    /// Give this thread's unused epoch slots back and fold its counts in.
-    ///
-    /// Every mutator calls this before the epoch's last job ends: a worker
-    /// before it publishes its join result, the root before it leaves the
-    /// epoch. A no-op outside an epoch or with an empty batch.
-    pub fn flush_epoch_batch(&mut self) {
-        EPOCH_BATCH_TLS.with(|cell| {
-            let mut batch = cell.borrow_mut();
-            if batch.is_empty() {
-                batch.heap = ptr::null();
-                return;
-            }
-            debug_assert!(
-                std::ptr::eq(batch.heap, self),
-                "epoch batch flushed into another heap"
-            );
-            let _epoch_guard = self.epoch_guard();
-            self.fold_epoch_counts(&mut batch);
-            if let Some(inline) = batch.inline.as_mut() {
-                for (c, b) in inline.bumps.iter_mut().enumerate() {
-                    if b.next != b.end {
-                        self.slab.give_back_run(self.slab.young_key(c), b.next, b.end);
-                        (b.next, b.end) = (0, 0);
-                    }
-                    if b.free == 0 {
-                        continue;
-                    }
-                    let key = self.slab.young_key(c);
-                    while b.free != 0 {
-                        let p = b.free;
-                        // SAFETY: a freed slot links the next at `FREE_LINK`.
-                        b.free = unsafe { *((p + super::slab::FREE_LINK) as *const u64) };
-                        // SAFETY: a slot of class `key`, freed and poisoned.
-                        self.slab.free_in_class(key, unsafe { NonNull::new_unchecked(p as *mut u8) });
-                    }
-                }
-            }
-            for (key, slots) in &mut batch.classes {
-                self.slab.give_back(*key, slots);
-            }
-            batch.heap = ptr::null();
-        });
-    }
-
-    /// Serializes heap-structure mutation while a shared-heap steal epoch is
-    /// open (workers share this `Heap`). `None` outside an epoch.
-    fn epoch_guard(&self) -> Option<std::sync::MutexGuard<'static, ()>> {
-        let lock = self.alloc_lock;
-        // The epoch's Mutex outlives every job bound to it.
-        (!lock.is_null()).then(|| unsafe { &*lock }.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn alloc_unlocked<T: GcSized, F>(&mut self, data: T, map: F) -> (Object, Gc<T>)
@@ -886,7 +411,6 @@ impl Heap {
         let young = T::NURSERY
             && may_young
             && self.nursery
-            && !self.epoch_stw
             && (self.finalizer_types.is_empty()
                 || data.finalizer_type_id().is_none_or(|t| !self.has_finalizer(t)));
         let slot = match self.reuse {
@@ -932,9 +456,7 @@ impl Heap {
     /// ([`HeapCounts::inline_gate`]): called wherever one of the
     /// object-independent conditions of a young allocation changes.
     pub(crate) fn sync_inline_gate(&mut self) {
-        let open = !cfg!(feature = "rc-check")
-            && self.nursery
-            && !self.epoch_stw;
+        let open = !cfg!(feature = "rc-check") && self.nursery;
         self.counts.inline_gate = u64::from(open);
         self.sync_free_gate();
     }
@@ -947,20 +469,7 @@ impl Heap {
 
     /// Where native code's inline allocation reads and bumps: the
     /// counters and the nursery cursors ([`InlineLayout`]).
-    ///
-    /// In a steal epoch, this thread's own ([`EpochInline`]): its mutators
-    /// share the heap, so each allocates inline from its batch.
     pub fn inline_alloc_ptrs(&mut self) -> (*mut HeapCounts, *mut super::slab::Bump) {
-        if !self.alloc_lock.is_null() {
-            let me: *const Heap = self;
-            return EPOCH_BATCH_TLS.with(|cell| {
-                let mut batch = cell.borrow_mut();
-                debug_assert!(batch.heap.is_null() || batch.heap == me, "epoch batch left over from another heap");
-                batch.heap = me;
-                let inline = self.epoch_inline(&mut batch);
-                (std::ptr::from_mut(&mut inline.counts), inline.bumps.as_mut_ptr())
-            });
-        }
         (std::ptr::from_mut(self.counts.as_mut()), self.slab.bumps_ptr())
     }
 
@@ -1322,7 +831,6 @@ impl Heap {
     /// Interns a string and returns its handle. The same reference is returned
     /// for two equal strings.
     pub fn intern(&mut self, data: String) -> RefString {
-        let _epoch_guard = self.epoch_guard();
         let hash = ObjString::hash(&data);
         if let Some(s) = self.strings.find(&data, hash) {
             return s;
@@ -1347,7 +855,6 @@ impl Heap {
 
     /// Intern a borrowed string without allocating when it is already cached.
     pub fn intern_str(&mut self, data: &str) -> RefString {
-        let _epoch_guard = self.epoch_guard();
         let hash = ObjString::hash(data);
         if let Some(s) = self.strings.find(data, hash) {
             return s;
@@ -1357,7 +864,6 @@ impl Heap {
 
     /// Register an existing string object in the intern table when needed.
     pub fn intern_ref(&mut self, string: RefString) -> RefString {
-        let _epoch_guard = self.epoch_guard();
         let data = string.as_ref();
         if let Some(s) = self.strings.find(&data.data, data.hash_code()) {
             return s;
@@ -1416,8 +922,7 @@ impl Heap {
     /// pins); those and anything this cannot free safely stay for the GC:
     /// interned strings, the shared unit variants and `()`, objects whose
     /// `drop` has not run (the runtime runs it first when [`Self::early_drops`]
-    /// lists it), handles, and everything while a cycle or a steal epoch is
-    /// open. `check` frees nothing and checks the free instead
+    /// lists it), handles, and everything while a cycle is open. `check` frees nothing and checks the free instead
     /// ([`Self::check_early_free`]). Returns how many objects it freed.
     /// [`Self::early_freed`] lists the addresses it freed.
     pub fn free_early(&mut self, v: Value, deep: bool, check: bool, keep: &dyn Fn(u64) -> bool) -> usize {
@@ -1596,12 +1101,9 @@ impl Heap {
         Some((found, reaches_drop, blocked))
     }
 
-    /// The object an early free of `v` starts at: `None` while a collection
-    /// or a steal epoch is open, or when it is kept or not freeable.
+    /// The object an early free of `v` starts at: `None` when it is kept or
+    /// not freeable.
     fn early_root(&self, v: Value, keep: &dyn Fn(u64) -> bool) -> Option<Object> {
-        if self.epoch_stw || !self.alloc_lock.is_null() {
-            return None;
-        }
         let root = self.find_object_by_addr(v.heap_addr())?;
         (self.early_freeable(root) && !keep(root.addr())).then_some(root)
     }
@@ -1741,11 +1243,8 @@ impl Heap {
     /// Give the pages of empty chunks back to the OS when the slab holds
     /// well over twice what is live ([`RELEASE_SLACK`] past it), and the
     /// heap shrank or grew by that much since the last release, so a steady
-    /// program never rescans. Not in a steal epoch. Returns bytes released.
+    /// program never rescans. Returns bytes released.
     pub fn release_chunks_if_due(&mut self) -> usize {
-        if self.epoch_stw || !self.alloc_lock.is_null() {
-            return 0;
-        }
         let live = self.counts.alloc_bytes;
         let resident = self.slab.resident_bytes();
         let moved = resident >= self.release_resident + RELEASE_SLACK || live + RELEASE_SLACK <= self.release_live;
@@ -1769,17 +1268,11 @@ impl Heap {
         !self.rc_due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
     }
 
-    /// The heap grew past its threshold since the last cycle collection
-    /// (in a steal epoch, past the epoch's ceiling): run the cycle
-    /// collector.
+    /// The heap grew past its threshold since the last cycle collection:
+    /// run the cycle collector.
     #[inline]
     pub fn cycles_due(&self) -> bool {
-        let limit = if self.epoch_stw {
-            self.epoch_gc_ceiling
-        } else {
-            self.gc_next_threshold
-        };
-        cfg!(feature = "rc-check") || self.counts.alloc_bytes > limit
+        cfg!(feature = "rc-check") || self.counts.alloc_bytes > self.gc_next_threshold
     }
 
     /// Allocate instances, enums, boxes, tuples, arrays and closures in the
@@ -1811,7 +1304,6 @@ impl Heap {
     /// Adjust tracked heap bytes after an in-place grow/shrink of a managed
     /// object's internal Rust allocation (for example `ObjArray.elements`).
     pub fn account_resize(&mut self, old_size: usize, new_size: usize) {
-        let _epoch_guard = self.epoch_guard();
         if new_size >= old_size {
             self.counts.alloc_bytes += new_size - old_size;
         } else {
@@ -1949,19 +1441,12 @@ impl Heap {
     /// nothing. Such a value holds only its entry and arity, so every
     /// evaluation of a lambda without captures (one per loop pass) can be
     /// one object instead of a nursery allocation per pass (#2251).
-    ///
-    /// While a steal epoch is open other workers share the heap, so the
-    /// table is only read: `None` when this one is not in it yet, and the
-    /// caller allocates as for any function value.
     pub fn immortal_plain_fn(&mut self, entry: u32, arity: u32, is_rest: bool) -> Option<Object> {
         // One word per value (a lambda's evaluation looks it up each time):
         // the entry, then the arity and the rest flag above it.
         let key = u64::from(entry) | (u64::from(arity) << 32) | (u64::from(is_rest) << 63);
         if let Some(obj) = self.immortal_fns.get(&key) {
             return Some(*obj);
-        }
-        if !self.alloc_lock.is_null() {
-            return None;
         }
         let pfn = ObjFn { entry, arity, is_rest, filled_mask: 0, captured_args: Vec::new(), captures: Vec::new(), dicts: None, word_kinds: 0 };
         // Old: a root for the runtime's lifetime, never worth a nursery copy.
@@ -1988,7 +1473,6 @@ impl Heap {
         {
             return obj;
         }
-        let _epoch_guard = self.epoch_guard();
         let obj = match self.immortal_enums.get(&tag) {
             Some(obj) => *obj,
             None if self.immortals_in_arena => {
@@ -2753,11 +2237,6 @@ impl Object {
         }
     }
 
-    /// The slab size class of the object's slot.
-    fn slot_key(self) -> (u32, u32) {
-        each_kind!(self, r => Slab::class_of(r.data_layout()))
-    }
-
     /// Drop the payload and poison `kind = 0`. Slot memory stays mapped.
     unsafe fn recycle_payload(self) {
         each_kind!(self, r => unsafe { r.recycle() })
@@ -3223,7 +2702,7 @@ impl GcSized for ObjEnum {
 pub struct ObjString {
     pub data: super::StrData,
     /// `HASH_SET | hash` once computed, 0 before. Atomic (relaxed) because
-    /// steal-epoch workers may hash the same shared string concurrently.
+    /// threads that share the string may hash it concurrently.
     hash: AtomicU64,
 }
 
@@ -3998,7 +3477,7 @@ impl ObjArray {
     /// The element words in place, for native code (`None` for a byte
     /// array). `for_store` marks the array as a runtime store would.
     /// [`Self::words_view`] for loads only: no write to the object, so a
-    /// shared-heap worker may view an array from before its epoch.
+    /// thread may view an array it shares with others.
     pub(crate) fn words_view_for_load(&self) -> Option<(*mut Value, usize)> {
         match &self.data {
             ArrayData::Words(w) => Some((w.as_ptr().cast_mut(), w.len())),
@@ -4889,15 +4368,12 @@ struct GcHeader {
     flags: Cell<u8>,
     /// Nursery bits ([`GEN_YOUNG`], [`GEN_PINNED`]).
     generation: Cell<u8>,
-    /// Generation of the steal epoch the object was allocated in, 0 outside
-    /// any epoch: while that epoch is open its count is kept in place, with
-    /// atomic updates ([`Heap::rc_inc_obj`]); debug and rc-check builds also
-    /// guard writes with it ([`EpochWriteScope`]).
-    epoch: Cell<u8>,
+    /// Unused, always zero: the count stays 4-aligned in a one-word header.
+    spare: Cell<u8>,
     /// Reference count: the number of places that own this object.
-    /// [`COUNT_IMMORTAL`] never changes. Atomic, as an epoch's mutators
-    /// count the objects born in it in place (relaxed loads and stores
-    /// otherwise, plain moves).
+    /// [`COUNT_IMMORTAL`] never changes. Atomic, as threads that share the
+    /// object ([`FLAG_XHEAP`]) count it with atomic changes (relaxed loads
+    /// and stores otherwise, plain moves).
     count: AtomicU32,
 }
 
@@ -4947,10 +4423,6 @@ pub const HEADER_KIND_OFFSET: i32 = std::mem::offset_of!(GcHeader, kind) as i32;
 /// inline share sets [`FLAG_SHARED`] there, and its `CowPin` / `CowUnpin`
 /// set and clear [`FLAG_PINNED`].
 pub const HEADER_FLAGS_OFFSET: i32 = std::mem::offset_of!(GcHeader, flags) as i32;
-/// Byte offset of [`Heap`]'s steal-epoch allocation lock: non-null while
-/// counts are not kept ([`Heap::rc_counting`]); native code's inline count
-/// ops test it.
-pub const HEAP_ALLOC_LOCK_OFFSET: i32 = std::mem::offset_of!(Heap, alloc_lock) as i32;
 
 /// Byte offset of [`Heap`]'s inline free gate, a byte (`Heap::free_gate`):
 /// native code frees a string inline only while it is non-zero.
@@ -4959,10 +4431,6 @@ pub const HEAP_FREE_GATE_OFFSET: i32 = std::mem::offset_of!(Heap, free_gate) as 
 /// inline free sets as the runtime's does.
 pub const HEAP_FREED_EARLY_OFFSET: i32 = std::mem::offset_of!(Heap, freed_early) as i32;
 
-/// Byte offset of [`Heap`]'s steal-epoch generation, a byte: native code
-/// counts an object born in the open epoch in place when its header's
-/// [`HEADER_EPOCH_OFFSET`] byte matches.
-pub const HEAP_EPOCH_GEN_OFFSET: i32 = std::mem::offset_of!(Heap, epoch_gen) as i32;
 /// Byte offset of [`Heap`]'s unit-variant table: `tag` below
 /// [`UNIT_ENUM_FAST`] reads the shared immortal variant at `8 * tag` past it,
 /// `0` until [`Heap::immortal_unit_enum`] made it.
@@ -4978,9 +4446,6 @@ pub const HEAP_SLAB_HI_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::
 /// Byte offset of a header's reference count ([`GcHeader::count`]), a
 /// 32-bit word.
 pub const HEADER_COUNT_OFFSET: i32 = std::mem::offset_of!(GcHeader, count) as i32;
-
-/// Byte offset of a header's steal-epoch generation ([`GcHeader::epoch`]).
-pub const HEADER_EPOCH_OFFSET: i32 = std::mem::offset_of!(GcHeader, epoch) as i32;
 
 // Native code reads and writes the kind and the flags as bytes.
 const _: () = assert!(std::mem::size_of::<Cell<u8>>() == 1);
@@ -5002,7 +4467,7 @@ impl GcHeader {
             kind: Cell::new(0),
             flags: Cell::new(0),
             generation: Cell::new(0),
-            epoch: Cell::new(0),
+            spare: Cell::new(0),
             count: AtomicU32::new(0),
         }
     }
@@ -5065,25 +4530,28 @@ impl<T> AsRef<T> for GcData<T> {
 impl<T> AsMut<T> for GcData<T> {
     fn as_mut(&mut self) -> &mut T {
         #[cfg(any(debug_assertions, feature = "rc-check"))]
-        self.check_epoch_write();
+        self.check_owner_write();
         &mut self.data
     }
 }
 
 #[cfg(any(debug_assertions, feature = "rc-check"))]
 impl<T> GcData<T> {
-    /// Inside a shared-heap job, a payload write must target an object
-    /// allocated in that job's epoch ([`EpochWriteScope`]). Every runtime
-    /// payload write reaches the object through [`AsMut::as_mut`] (directly
-    /// or via [`Gc::payload_mut`]), so this one check covers field stores,
-    /// index stores, pushes, `may_hold_refs` and resize bookkeeping.
+    /// Inside a job on a published heap, a payload write must not target
+    /// an object another published heap owns ([`OwnerWriteScope`]). Every
+    /// runtime payload write reaches the object through [`AsMut::as_mut`]
+    /// (directly or via [`Gc::payload_mut`]), so this one check covers
+    /// field stores, index stores, pushes, `may_hold_refs` and resize
+    /// bookkeeping.
     #[inline]
-    fn check_epoch_write(&self) {
-        let job = EPOCH_WRITE_GEN.try_with(std::cell::Cell::get).unwrap_or(0);
-        if job != 0 {
-            let own = self.header.epoch.get();
-            if own != job {
-                epoch_write_violation(self as *const Self as u64, own, job);
+    fn check_owner_write(&self) {
+        let me = WRITE_OWNER.try_with(Cell::get).unwrap_or(0);
+        if me != 0 {
+            let addr = std::ptr::from_ref(self) as u64;
+            if let Some(owner) = super::published_owner(addr)
+                && owner != me
+            {
+                owner_write_violation(addr, owner, me);
             }
         }
     }
@@ -5136,7 +4604,6 @@ impl<T> Gc<T> {
             // shared a byte.
             (*p).header.flags.set((*p).header.flags.get() & FLAG_FINALIZED);
             (*p).header.generation.set(0);
-            (*p).header.epoch.set(0);
             (*p).header.count.store(0, Ordering::Relaxed);
         }
     }
@@ -6010,44 +5477,6 @@ mod tests {
         assert_eq!(heap.free_early(Value::from(late.addr()), false, false, &keep), 1);
     }
 
-    /// Shared-heap workers intern and allocate concurrently inside a steal
-    /// epoch; the intern table and slab must stay consistent.
-    #[test]
-    fn epoch_workers_intern_and_alloc_concurrently() {
-        struct HeapPtr(*mut Heap);
-        unsafe impl Send for HeapPtr {}
-        unsafe impl Sync for HeapPtr {}
-        let lock = Mutex::new(());
-        let mut heap = Heap::default();
-        heap.enter_epoch_stw(&lock);
-        let shared = HeapPtr(&mut heap);
-        std::thread::scope(|scope| {
-            for t in 0..4 {
-                let shared = &shared;
-                scope.spawn(move || {
-                    let heap = unsafe { &mut *shared.0 };
-                    for i in 0..2000 {
-                        let s = heap.intern_str(&format!("k{}", (i * 7 + t) % 500));
-                        assert!(heap.find_object_by_addr(s.as_ptr() as u64).is_some());
-                        let (o, _) = heap.alloc(ObjString::from("x"), Object::String);
-                        assert!(heap.find_object_by_addr(o.addr()).is_some());
-                    }
-                    // A worker hands its batch back before it publishes.
-                    heap.flush_epoch_batch();
-                });
-            }
-        });
-        heap.exit_epoch_stw();
-        // 500 interned keys plus 4 × 2000 batch allocations, all counted.
-        assert_eq!(heap.live_object_count(), 500 + 4 * 2000);
-        for i in 0..500 {
-            let key = format!("k{i}");
-            let a = heap.intern_str(&key);
-            let b = heap.intern_str(&key);
-            assert!(Gc::ptr_eq(a, b), "{key} interned twice");
-        }
-    }
-
     /// `alloc_string` skips the intern table; `intern_ref` later resolves it
     /// to the interned copy, and its lazy hash matches the eager one.
     #[test]
@@ -6064,170 +5493,40 @@ mod tests {
         assert!(Gc::ptr_eq(heap.intern_ref(fresh), fresh));
     }
 
-    /// Inside a steal epoch the normal threshold does not trigger a collect
-    /// (which would abort the epoch); only the epoch ceiling does.
+    /// A job may write its own heap's objects, and an unchecked scope (a
+    /// help-stolen job) anything; outside a job the check is off.
     #[test]
-    #[cfg(not(feature = "rc-check"))]
-    fn epoch_defers_collect_until_ceiling() {
-        let lock = Mutex::new(());
-        let mut heap = Heap::default();
-        heap.counts.alloc_bytes = GC_NEXT_THRESHOLD + 1;
-        assert!(heap.cycles_due());
-        heap.enter_epoch_stw(&lock);
-        assert!(!heap.cycles_due(), "past threshold, under epoch ceiling");
-        heap.counts.alloc_bytes = heap.epoch_gc_ceiling + 1;
-        assert!(heap.cycles_due(), "past the epoch ceiling");
-        heap.exit_epoch_stw();
-        heap.counts.alloc_bytes = GC_NEXT_THRESHOLD + 1;
-        assert!(heap.cycles_due(), "normal threshold again after the epoch");
-        heap.counts.alloc_bytes = 0;
-    }
-
-    /// A thread that waits mid-epoch on heap A and helps with a job in heap
-    /// B's epoch keeps the two batches apart (#766, #779): B's objects land
-    /// in B, and A's batch comes back intact for A's flush.
-    /// In a steal epoch counts change in place, atomically. An object born
-    /// in the epoch is freed there when its last owner goes; one from
-    /// before whose last owner goes is freed at the end.
-    #[test]
-    fn epoch_count_changes_are_in_place() {
-        let lock = Mutex::new(());
-        let mut heap = Heap::default();
-        heap.set_rc_counting(true);
-        heap.set_rc_frees(true);
-        let old = heap.alloc(ObjString::from("old"), Object::String).0;
-        let dropped = heap.alloc(ObjString::from("dropped"), Object::String).0;
-        old.rc_inc();
-        dropped.rc_inc();
-        heap.enter_epoch_stw(&lock);
-        let born = heap.alloc(ObjString::from("born"), Object::String).0;
-        let gone = heap.alloc(ObjString::from("gone"), Object::String).0;
-        heap.rc_inc_obj(old);
-        heap.rc_inc_obj(born);
-        heap.rc_inc_obj(gone);
-        let gone_addr = gone.addr();
-        assert!(!heap.rc_dec_obj(gone), "freed in place, not released by the caller");
-        // SAFETY: the slot stays mapped; a freed one reads as no object.
-        assert!(unsafe { Object::from_header(gone_addr) }.is_none(), "born in the epoch: freed there");
-        heap.rc_inc_obj(born);
-        assert!(!heap.rc_dec_obj(dropped));
-        assert_eq!((old.rc_count(), dropped.rc_count(), born.rc_count()), (2, 0, 2), "counted in place");
-        assert!(heap.find_object_by_addr(dropped.addr()).is_some(), "from before the epoch: kept until its end");
-        heap.flush_epoch_batch();
-        heap.exit_epoch_stw();
-        assert_eq!((old.rc_count(), born.rc_count()), (2, 2));
-        // `dropped` reached zero and was freed at the end.
-        assert_eq!(heap.live_object_count(), 2);
-    }
-
-    /// An immortal object keeps its count in an epoch, gaining owners or
-    /// losing them.
-    #[test]
-    fn epoch_counts_leave_an_immortal_object_alone() {
-        let lock = Mutex::new(());
-        let mut heap = Heap::default();
-        heap.set_rc_counting(true);
-        heap.set_rc_frees(true);
-        let forever = heap.alloc(ObjString::from("forever"), Object::String).0;
-        forever.rc_set_immortal();
-        heap.enter_epoch_stw(&lock);
-        heap.rc_inc_obj(forever);
-        assert!(!heap.rc_dec_obj(forever));
-        assert_eq!(forever.rc_count(), COUNT_IMMORTAL);
-        heap.flush_epoch_batch();
-        heap.exit_epoch_stw();
-        assert_eq!(forever.rc_count(), COUNT_IMMORTAL);
-    }
-
-    #[test]
-    fn stashed_epoch_batch_keeps_heaps_apart() {
-        let (lock_a, lock_b) = (Mutex::new(()), Mutex::new(()));
-        let (mut a, mut b) = (Heap::default(), Heap::default());
-        a.enter_epoch_stw(&lock_a);
-        let in_a = a.alloc(ObjString::from("a"), Object::String).0.addr();
+    fn owner_write_check_allows_own_objects() {
+        let mut own = Heap::default();
+        let mut other = Heap::default();
+        own.publish();
+        other.publish();
+        let (_, mut mine) = own.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let (_, mut theirs) = other.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
         {
-            let _stash = stash_epoch_batch();
-            b.enter_epoch_stw(&lock_b);
-            let in_b = b.alloc(ObjString::from("b"), Object::String).0.addr();
-            assert!(b.find_object_by_addr(in_b).is_some());
-            assert!(a.find_object_by_addr(in_b).is_none());
-            b.flush_epoch_batch();
-            b.exit_epoch_stw();
+            let _scope = OwnerWriteScope::enter(&own);
+            mine.as_mut().set(0, Value::from(1_i64));
+            let _help = OwnerWriteScope::unchecked();
+            theirs.as_mut().set(0, Value::from(2_i64));
         }
-        let again = a.alloc(ObjString::from("a2"), Object::String).0.addr();
-        assert!(a.find_object_by_addr(in_a).is_some() && a.find_object_by_addr(again).is_some());
-        a.flush_epoch_batch();
-        a.exit_epoch_stw();
-        assert_eq!(a.live_object_count(), 2);
-        assert_eq!(b.live_object_count(), 1);
+        theirs.as_mut().set(0, Value::from(3_i64));
+        assert_eq!(mine.as_ref().get(0), Some(Value::from(1_i64)));
+        assert_eq!(theirs.as_ref().get(0), Some(Value::from(3_i64)));
     }
 
-    /// An epoch batch hands out the same slots a plain alloc would, and its
-    /// unused slots go back to the free list on flush.
-    #[test]
-    fn epoch_batch_matches_plain_alloc_and_returns_leftovers() {
-        let mut plain = Heap::default();
-        let plain_addrs: Vec<u64> = (0..3)
-            .map(|_| plain.alloc(ObjString::from("p"), Object::String).0.addr())
-            .collect();
-        let next_plain = plain.alloc(ObjString::from("p"), Object::String).0.addr();
-
-        let lock = Mutex::new(());
-        let mut heap = Heap::default();
-        heap.enter_epoch_stw(&lock);
-        let addrs: Vec<u64> = (0..3)
-            .map(|_| heap.alloc(ObjString::from("p"), Object::String).0.addr())
-            .collect();
-        heap.flush_epoch_batch();
-        heap.exit_epoch_stw();
-        assert_eq!(heap.live_object_count(), 3);
-        // Same carve, so the same offsets inside each heap's first chunk.
-        let rel = |v: &[u64]| v.iter().map(|a| a - v[0]).collect::<Vec<_>>();
-        assert_eq!(rel(&addrs), rel(&plain_addrs));
-        let next = heap.alloc(ObjString::from("p"), Object::String).0.addr();
-        assert_eq!(next - addrs[0], next_plain - plain_addrs[0]);
-        assert_eq!(heap.live_object_count(), 4);
-    }
-
-    /// The shared-heap write guard (#1892) lets a job write what it
-    /// allocated in its epoch, and lets an unchecked scope (a help-stolen
-    /// job) write anything.
+    /// A job that writes an object another thread's heap owns (a shared
+    /// value written without its copy) is caught.
     #[cfg(any(debug_assertions, feature = "rc-check"))]
     #[test]
-    fn epoch_write_guard_allows_epoch_objects() {
-        let lock = Mutex::new(());
-        let mut heap = Heap::default();
-        let (_, mut old) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
-        heap.enter_epoch_stw(&lock);
-        {
-            let _scope = EpochWriteScope::enter(&heap, true);
-            let (_, mut fresh) = heap.alloc(ObjArray::with_capacity(4), Object::Array);
-            fresh.as_mut().push(Value::from(1_i64));
-            heap.account_array(fresh.as_mut());
-            {
-                let _help = EpochWriteScope::unchecked();
-                old.as_mut().set(0, Value::from(2_i64));
-            }
-        }
-        heap.flush_epoch_batch();
-        heap.exit_epoch_stw();
-        // Outside any job the guard is off.
-        old.as_mut().set(0, Value::from(3_i64));
-        assert_eq!(old.as_ref().get(0), Some(Value::from(3_i64)));
-    }
-
-    /// A shared-heap job that writes an object from before its epoch (a
-    /// wrong purity proof) is caught.
-    #[cfg(any(debug_assertions, feature = "rc-check"))]
-    #[test]
-    #[should_panic(expected = "shared-heap epoch guard")]
-    fn epoch_write_guard_rejects_pre_epoch_object() {
-        let lock = Mutex::new(());
-        let mut heap = Heap::default();
-        let (_, mut old) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
-        heap.enter_epoch_stw(&lock);
-        let _scope = EpochWriteScope::enter(&heap, true);
-        old.as_mut().set(0, Value::from(1_i64));
+    #[should_panic(expected = "owner write check")]
+    fn owner_write_check_rejects_another_heaps_object() {
+        let mut own = Heap::default();
+        let mut other = Heap::default();
+        own.publish();
+        other.publish();
+        let (_, mut theirs) = other.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let _scope = OwnerWriteScope::enter(&own);
+        theirs.as_mut().set(0, Value::from(1_i64));
     }
 
     fn words(vals: &[i64]) -> Vec<Value> {

@@ -328,9 +328,9 @@ floor cannot explode archive size via extra clones.
 
 A site whose function returns a heap object (an enum such as
 `Tree::Node(f(a), f(b))`, a tuple, a class, a string, a collection) forks like
-any other (`ParForkSite::heap_result` records it). Its arms allocate in the
-shared-heap steal epoch, which counts the objects born in it in place and frees
-them on the worker (`Heap::rc_epoch_free`). A worker that finds the pool full
+any other (`ParForkSite::heap_result` records it). Its arms allocate on their
+jobs' own heaps, which free what dies there; what an arm returns crosses to
+the spawner by pointer ([send-sync.md](send-sync.md)). A worker that finds the pool full
 runs the function on its own thread (`thread_par_room`). A heap-building
 counted loop forks the same way (`LoopParSite::heap_values`). On binary_trees
 (4 cores, Nov 2026) this runs in 0.29 s against 0.36 s sequential; leaving the
@@ -548,8 +548,8 @@ arm the worker runs on its own thread can panic while later arms are still
 jobs, which unwinds the worker past its joins. The run that panicked
 cancels and joins those jobs itself, once the panic is reported
 (`Driver::settle_speculative` over `Runtime::speculative_out`, which every
-speculative spawn is added to): no job runs on while the heap is used or
-dropped under it, and the steal epoch closes. That holds for a panic a
+speculative spawn is added to): no job runs on while what it reads is used
+or dropped under it. That holds for a panic a
 task scope catches and for a quiet job's panic too.
 
 ### Cancelling a failed attempt
@@ -591,8 +591,8 @@ later arm does not terminate.
   fails its join with no message. A speculative job runs a pure body (and
   the compiler-made fork-joins in it), which takes no lock and has no
   `defer`; its frames' heap words are stack-map roots that go with the
-  frames, and its allocations are on the steal epoch's heap like those of
-  a job that panics. A job it had out is cancelled and joined by its own
+  frames, and its allocations are on its own heap like those of a job
+  that panics. A job it had out is cancelled and joined by its own
   settle.
 
 - **A loop with no call.** A native loop may run without a function

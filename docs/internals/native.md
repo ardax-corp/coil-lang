@@ -638,8 +638,8 @@ keeps counts (`COIL_RC_CHECK` today) and the word names an object
 (`Heap::rc_retain` / `Heap::rc_drop`); a decrement of the last owner releases the
 object once `Heap::set_rc_frees` is on: what it names loses an owner in turn, and
 it is freed (strings, arrays, enums and instances; anything else, an object with
-a pending `drop`, and everything during a collection or a steal epoch stays for
-the collector at count zero). The interpreter calls the same helper. An inline
+a pending `drop`, and everything during a collection stays for the collector at
+count zero). The interpreter calls the same helper. An inline
 increment and decrement come with the insertion pass (steps 4 and 6).
 
 A pinned object (archive 8.2, [cow-calls.md](cow-calls.md), "Pinned objects") is

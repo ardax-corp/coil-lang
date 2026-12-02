@@ -96,8 +96,8 @@ and a `Vec`, an array or a string the loop body only reads
 (`Scan::shared_readable`); the chunks read it through the one pointer.
 Since B2.4 each job runs on a heap of its own, as a user thread does (see
 below): `thread_spawn_shared` is `thread_spawn` with the job marked
-speculative. No steal epoch opens any more; the epoch code
-([shared-heap-sendability.md](shared-heap-sendability.md)) goes in B3.
+speculative. The steal epoch, in which the jobs shared the spawner's heap,
+is gone (B3.1).
 
 ## Shared
 

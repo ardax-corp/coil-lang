@@ -664,11 +664,6 @@ struct Plan {
     /// every extern call goes through the runtime, which roots the caller's
     /// words and reports a panic in the callback.
     ffi_callbacks: bool,
-    /// The program may open a shared-heap steal epoch: some body, compiled or
-    /// not, calls `thread_spawn_shared` ([`may_fork`]). Without one no epoch
-    /// ever opens on the program's heap, so inline count ops and allocations
-    /// leave out their epoch tests.
-    forks: bool,
     /// The program may start a thread of its own (`thread_spawn`,
     /// [`may_share`]): objects may then be named from more than one
     /// thread's heap ([`machine::FLAG_XHEAP`]), so inline count ops send
@@ -991,9 +986,8 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     compile.sort_unstable();
     let pins = pin_reach(bodies, &by_label);
     let ffi_callbacks = may_call_back(bodies);
-    let forks = may_fork(bodies);
     let shares = may_share(bodies);
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, ffi_callbacks, forks, shares }
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, ffi_callbacks, shares }
 }
 
 /// Whether any body of the program, compiled or left to the runtime, starts
@@ -1006,14 +1000,6 @@ fn may_share(bodies: &[NativeBody]) -> bool {
         .iter()
         .flat_map(|b| b.mir.blocks.iter().flat_map(|bb| &bb.insts))
         .any(|x| matches!(x, MirInst::HostInvoke { native_id, .. } if *native_id == common::THREAD_SPAWN_ID || *native_id == common::THREAD_SPAWN_SHARED_ID))
-}
-
-/// Whether any body of the program, compiled or left to the runtime, opens a
-/// shared-heap steal epoch. None does since B2.4: auto-par's fork workers
-/// and loop chunks (`thread_spawn_shared`) run on heaps of their own, as a
-/// user `thread::spawn` does ([`may_share`]). The epoch code goes in B3.
-fn may_fork(_bodies: &[NativeBody]) -> bool {
-    false
 }
 
 /// The labels `inst` names: a call's target, a function value's or code
@@ -2724,8 +2710,8 @@ fn callback_signature(module: &impl Module, aux: u32) -> Option<Signature> {
 }
 
 /// Define the module's `coil_rc_last(ctx, word)`, which an inline
-/// decrement calls when it reads the last owner of a typed object word with
-/// no steal epoch open: a young string that no weak handle names, held
+/// decrement calls when it reads the last owner of a typed object word: a
+/// young string that no weak handle names, held
 /// inline or as a view of a buffer some other string still holds, is freed
 /// here, in generated code, when the heap's free gate is open
 /// (`machine::native::string_free`): it drops its hold on the buffer, the
@@ -6151,7 +6137,7 @@ impl<'a> Lower<'a> {
                 let (helper, shared) = (self.b.create_block(), self.b.create_block());
                 // An object someone else still owns loses this owner in
                 // place, as `rc.dec` does, and keeps no slot: the helper is
-                // for a last owner (or a steal epoch, an immortal).
+                // for a last owner (or an immortal).
                 let (object, none) = self.maybe_object(s);
                 self.b.switch_to_block(none);
                 let zero = self.b.ins().iconst(types::I64, 0);
@@ -6164,15 +6150,6 @@ impl<'a> Lower<'a> {
                     self.xheap_test(o, helper, local);
                     self.b.switch_to_block(local);
                 }
-                // In a steal epoch the helper decides; a program that never
-                // opens one ([`Plan::forks`]) does not test for it.
-                if self.plan.forks {
-                    let heap = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HEAP);
-                    let lock = self.b.ins().load(types::I64, t, heap, machine::HEAP_ALLOC_LOCK_OFFSET);
-                    let count_b = self.b.create_block();
-                    self.b.ins().brif(lock, helper, &[], count_b, &[]);
-                    self.b.switch_to_block(count_b);
-                }
                 let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
                 let (last, test) = (self.b.create_block(), self.b.create_block());
                 let one = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, c, 1);
@@ -6181,7 +6158,7 @@ impl<'a> Lower<'a> {
                 let immortal = self.b.ins().icmp_imm_s(IntCC::Equal, c, i64::from(machine::COUNT_IMMORTAL));
                 self.b.ins().brif(immortal, helper, &[], shared, &[]);
                 // The last owner: the lean helper, which knows the word an
-                // object of this heap and no epoch open.
+                // object of this heap.
                 self.b.switch_to_block(last);
                 let m = self.b.ins().iconst(types::I64, i64::from(*moved));
                 let call = self.b.ins().call(self.rc_take, &[self.ctx, s, m]);
@@ -7177,7 +7154,7 @@ impl<'a> Lower<'a> {
     fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32) {
         use machine::native::{
             BUMP_BYTES, BUMP_END, BUMP_FREE, BUMP_FREE_LINK, BUMP_NEXT, COUNTS_ALLOC_BYTES, COUNTS_FIN_LEN, COUNTS_FIN_WORDS, COUNTS_INLINE_GATE,
-            COUNTS_HEADER_XOR, COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS,
+            COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS,
         };
         let mem = MemFlagsData::trusted();
         let slow = self.b.create_block();
@@ -7259,13 +7236,6 @@ impl<'a> Lower<'a> {
                 Some(&v) => {
                     let x = self.get(f, v);
                     self.coerce(x, types::I64)
-                }
-                // The header: a steal epoch's mutator makes it old and
-                // stamps its epoch (`HeapCounts::header_xor`, zero else,
-                // and always zero in a program that never opens one).
-                None if i == 0 && self.plan.forks => {
-                    let xor = self.b.ins().load(types::I64, mem, counts, COUNTS_HEADER_XOR);
-                    self.b.ins().bxor_imm_s(xor, img as i64)
                 }
                 None => self.b.ins().iconst(types::I64, img as i64),
             };
@@ -8544,7 +8514,7 @@ impl<'a> Lower<'a> {
     /// `join`; `slow` when inline allocation is gated off or the chunk is
     /// spent with no slot free. Ends in no block.
     fn inline_string(&mut self, from: cranelift_codegen::ir::Value, len: cranelift_codegen::ir::Value, join: Block, slow: Block) {
-        use machine::native::{BUMP_BYTES, BUMP_END, BUMP_FREE, BUMP_FREE_LINK, BUMP_NEXT, COUNTS_ALLOC_BYTES, COUNTS_HEADER_XOR, COUNTS_INLINE_GATE, COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS};
+        use machine::native::{BUMP_BYTES, BUMP_END, BUMP_FREE, BUMP_FREE_LINK, BUMP_NEXT, COUNTS_ALLOC_BYTES, COUNTS_INLINE_GATE, COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS};
         let t = MemFlagsData::trusted();
         let sa = machine::native::string_alloc();
         let blocks: Vec<Block> = (0..5).map(|_| self.b.create_block()).collect();
@@ -8576,15 +8546,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(fill);
         let o = self.b.block_params(fill)[0];
         for (i, &img) in sa.image.iter().enumerate() {
-            let x = if i == 0 && self.plan.forks {
-                // A steal epoch's mutator makes it old and stamps its epoch
-                // (`HeapCounts::header_xor`, zero else, and always zero in a
-                // program that never opens one).
-                let xor = self.b.ins().load(types::I64, t, counts, COUNTS_HEADER_XOR);
-                self.b.ins().bxor_imm_s(xor, img as i64)
-            } else {
-                self.b.ins().iconst(types::I64, img as i64)
-            };
+            let x = self.b.ins().iconst(types::I64, img as i64);
             self.b.ins().store(t, x, o, (i * 8) as i32);
         }
         let len8 = self.b.ins().ireduce(types::I8, len);
@@ -8757,12 +8719,6 @@ impl<'a> Lower<'a> {
     /// enum's payload word (a tuple's item), one store at one offset.
     /// Branches to the first block, with the slot's address as its
     /// parameter, or to the second. A `store` takes instances only.
-    /// An inline `RcInc` / `RcDec` of `s`, a word that is an object or null
-    /// (a tag bit allowed): the header count is read and written here, and
-    /// the runtime is called only for a decrement that may release the
-    /// object. In a steal epoch only an object born in it is counted here
-    /// (atomically); nothing for an immortal object. Leaves the builder
-    /// after it.
     /// Branch to the returned block when the word `s` (of a type that may
     /// hold a number) may name an object: 8-aligned but for a `Result`'s
     /// `Err` bit, and inside the heap's chunk span. Anything else goes on to
@@ -8818,56 +8774,18 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(x, xheap, &[], plain, &[]);
     }
 
-    /// [`Self::emit_rc`]'s test for an open steal epoch, for a program that
-    /// may open one ([`Plan::forks`]): with none open it goes on to
-    /// `count_b`, the plain count. In an epoch the count changes in place
-    /// with an atomic change, as its mutators may share the object; a
-    /// decrement that takes the last owner calls the runtime, which frees
-    /// an object born in the epoch and leaves one from before to its end.
-    fn emit_rc_epoch(&mut self, s: cranelift_codegen::ir::Value, o: cranelift_codegen::ir::Value, dec: bool, count_b: Block, join: Block) {
-        let t = MemFlagsData::trusted();
-        let epoch = self.b.create_block();
-        let heap = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HEAP);
-        let lock = self.b.ins().load(types::I64, t, heap, machine::HEAP_ALLOC_LOCK_OFFSET);
-        self.b.ins().brif(lock, epoch, &[], count_b, &[]);
-        let shared = self.b.create_block();
-        self.b.set_cold_block(epoch);
-        self.b.switch_to_block(epoch);
-        let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
-        // Immortal, or (a decrement) already at zero: unchanged, as the
-        // runtime's [`machine::memory::Heap::rc_dec_obj`] leaves it.
-        let fixed = self.b.ins().icmp_imm_s(IntCC::Equal, c, i64::from(machine::COUNT_IMMORTAL));
-        let fixed = if dec {
-            let zero = self.b.ins().icmp_imm_s(IntCC::Equal, c, 0);
-            self.b.ins().bor(fixed, zero)
-        } else {
-            fixed
-        };
-        self.b.ins().brif(fixed, join, &[], shared, &[]);
-        self.b.switch_to_block(shared);
-        let at = self.b.ins().iadd_imm_s(o, i64::from(machine::HEADER_COUNT_OFFSET));
-        let one = self.b.ins().iconst(types::I32, 1);
-        let op = if dec { AtomicRmwOp::Sub } else { AtomicRmwOp::Add };
-        let was = self.b.ins().atomic_rmw(types::I32, t, op, at, one);
-        if dec {
-            let zero_b = self.b.create_block();
-            let last = self.b.ins().icmp_imm_s(IntCC::Equal, was, 1);
-            self.b.ins().brif(last, zero_b, &[], join, &[]);
-            self.b.set_cold_block(zero_b);
-            self.b.switch_to_block(zero_b);
-            let flag = self.b.ins().iconst(types::I64, 2);
-            self.b.ins().call(self.rc, &[self.ctx, s, flag]);
-        }
-        self.b.ins().jump(join, &[]);
-    }
-
+    /// An inline `RcInc` / `RcDec` of `s`, a word that is an object or null
+    /// (a tag bit allowed): the header count is read and written here, and
+    /// the runtime is called only for a decrement that may release the
+    /// object, or for an object another thread's heap may name; nothing for
+    /// an immortal object. Leaves the builder after it.
     fn emit_rc(&mut self, s: cranelift_codegen::ir::Value, dec: bool) {
         let t = MemFlagsData::trusted();
         // A word of an object type may still name none (a function value's
         // code offset, a static's): only one in the heap's span is counted.
-        let (lock_b, join) = self.maybe_object(s);
-        let (count_b, change) = (self.b.create_block(), self.b.create_block());
-        self.b.switch_to_block(lock_b);
+        let (object, join) = self.maybe_object(s);
+        let change = self.b.create_block();
+        self.b.switch_to_block(object);
         let o = self.b.ins().band_imm_u(s, !1i64);
         if self.plan.shares {
             // Another thread's heap may name it: the runtime counts it
@@ -8881,13 +8799,6 @@ impl<'a> Lower<'a> {
             self.b.ins().jump(join, &[]);
             self.b.switch_to_block(local);
         }
-        if self.plan.forks {
-            self.emit_rc_epoch(s, o, dec, count_b, join);
-        } else {
-            // No steal epoch ever opens on this program's heap.
-            self.b.ins().jump(count_b, &[]);
-        }
-        self.b.switch_to_block(count_b);
         let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
         let immortal = self.b.ins().icmp_imm_s(IntCC::Equal, c, i64::from(machine::COUNT_IMMORTAL));
         if dec {

@@ -61,9 +61,6 @@ pub(crate) struct Runtime {
     pub(crate) gc_in_progress: bool,
     /// Nested collection during a finalizer; run another cycle after.
     pub(crate) gc_deferred: bool,
-    /// The open shared-heap steal epoch (auto-par workers run on this heap
-    /// meanwhile): nothing moves.
-    pub(crate) shared_epoch: Option<std::sync::Arc<crate::shared_heap::SharedHeapEpoch>>,
     /// The fork-join jobs this run spawned on its heap and may not have
     /// joined yet. A panic that unwinds a fork-join past its joins leaves
     /// its jobs here: the run joins them before it goes on
@@ -163,13 +160,11 @@ impl Runtime {
     /// climb with successive jobs.
     pub(crate) fn reset_isolate(&mut self) {
         // The job's statics owned their words: released with them.
-        if !self.heap.is_borrowed() {
-            let heap = self.heap.owned_mut();
-            for &v in &self.statics {
-                heap.rc_drop(v);
-            }
-            heap.rc_release_pending();
+        let heap = self.heap.owned_mut();
+        for &v in &self.statics {
+            heap.rc_drop(v);
         }
+        heap.rc_release_pending();
         self.statics.fill(Value::default());
         self.program_string_cache.fill(Value::default());
         self.task_drop_scheduler();
@@ -184,9 +179,6 @@ impl Runtime {
         self.closeables = false;
         self.gc_in_progress = false;
         self.gc_deferred = false;
-        if self.heap.is_borrowed() {
-            return;
-        }
         self.heap.owned_mut().clear_finalizer_types();
         // Counts freed what the job let go; what it leaked goes with its
         // chunks.
@@ -199,13 +191,6 @@ impl Runtime {
                 crate::memory::adopt_orphan(done);
             }
         }
-    }
-
-    /// After a shared-heap job (the epoch's heap unbound).
-    pub(crate) fn reset_shared(&mut self) {
-        self.task_drop_scheduler();
-        self.gc_in_progress = false;
-        self.gc_deferred = false;
     }
 
     /// Send `print` to `writer`; the sink it replaces.
@@ -260,7 +245,7 @@ impl Runtime {
     pub(crate) fn new() -> Self {
         let mut heap = crate::memory::HeapSlot::default();
         heap.get_mut().set_nursery(true);
-        Self { heap, natives: crate::ffi::Natives::new(), sched: None, reactor: crate::reactor::Reactor::new(0), io_reactor: crate::io_reactor::IoReactor::new(), live_threads: crate::thread::new_live_thread_registry(), worker_cap: crate::thread::WorkerCap::new(), statics: Vec::new(), program_strings: Arc::new(Vec::new()), program_string_cache: Vec::new(), native_roots: Vec::new(), ffi_arg_roots: Vec::new(), finalizer_by_type: std::collections::HashMap::default(), finalizer_pcs: std::collections::HashSet::default(), output: None, shared_stdout: None, shared_stderr: None, ffi: FfiState::default(), native: None, closeables: false, gc_in_progress: false, gc_deferred: false, shared_epoch: None, speculative_out: crate::thread::SpeculativeOut::default(), probes: Vec::new(), fuel: u64::MAX, step_budget_hit: false, fuel_start: u64::MAX, heap_cap: usize::MAX, heap_cap_hit: false }
+        Self { heap, natives: crate::ffi::Natives::new(), sched: None, reactor: crate::reactor::Reactor::new(0), io_reactor: crate::io_reactor::IoReactor::new(), live_threads: crate::thread::new_live_thread_registry(), worker_cap: crate::thread::WorkerCap::new(), statics: Vec::new(), program_strings: Arc::new(Vec::new()), program_string_cache: Vec::new(), native_roots: Vec::new(), ffi_arg_roots: Vec::new(), finalizer_by_type: std::collections::HashMap::default(), finalizer_pcs: std::collections::HashSet::default(), output: None, shared_stdout: None, shared_stderr: None, ffi: FfiState::default(), native: None, closeables: false, gc_in_progress: false, gc_deferred: false, speculative_out: crate::thread::SpeculativeOut::default(), probes: Vec::new(), fuel: u64::MAX, step_budget_hit: false, fuel_start: u64::MAX, heap_cap: usize::MAX, heap_cap_hit: false }
     }
 }
 
@@ -408,7 +393,7 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
         if opens_fd {
             let _ = crate::io::take_fd_exhausted();
         }
-        // A native may collect (a shared-heap spawn opens its epoch): the
+        // A native may collect: the
         // native frames' words stay rooted.
         let depth = h.frame_depth();
         let rt = h.rt();

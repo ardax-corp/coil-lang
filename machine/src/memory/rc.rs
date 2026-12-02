@@ -6,16 +6,6 @@
 
 use super::*;
 
-thread_local! {
-    /// Set while this thread frees objects born in the open steal epoch
-    /// ([`Heap::rc_epoch_free`]): one of them whose count reaches zero
-    /// goes on its worklist ([`Heap::rc_dec_obj`] says it was the last)
-    /// instead of starting a release of its own.
-    static EPOCH_FREEING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// That worklist and what it freed, kept between releases.
-    static EPOCH_FREE_STACK: std::cell::Cell<(Vec<Object>, EpochFreed)> = std::cell::Cell::new(Default::default());
-}
-
 /// `COIL_RC_LEAKS=1`: a heap that goes away names on stderr the objects
 /// still in it that are not immortal: what a static still held, or what
 /// counts leaked (no collector frees it).
@@ -46,7 +36,7 @@ impl GcHeader {
         c == 1
     }
 
-    /// [`Self::inc`] by an epoch's mutators, which share the object.
+    /// [`Self::inc`] by threads that share the object ([`FLAG_XHEAP`]).
     #[inline]
     fn inc_shared(&self) {
         let _ = self.count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
@@ -54,12 +44,11 @@ impl GcHeader {
         });
     }
 
-    /// [`Self::dec`] by an epoch's mutators. Returns whether that was the
-    /// last owner.
+    /// [`Self::dec`] by threads that share the object. Returns whether
+    /// that was the last owner.
     #[inline]
     fn dec_shared(&self) -> bool {
-        // Only a count kept outside an epoch becomes immortal, and an owner
-        // that goes had a count: one subtraction.
+        // An owner that goes had a count: one subtraction.
         let c = self.count.load(Ordering::Relaxed);
         if c == COUNT_IMMORTAL || c == 0 {
             return false;
@@ -127,48 +116,31 @@ impl Heap {
         self.rc_on
     }
 
-    /// Counts are kept and no steal epoch is open. In one, several threads
-    /// change counts at once, so a count tells no writer it is the only
-    /// owner (copy-on-write goes by the share mark alone there).
+    /// Counts are kept: a count of one tells a writer it is the only
+    /// owner.
     #[inline]
     pub fn rc_counts_live(&self) -> bool {
-        self.rc_on && self.alloc_lock.is_null()
+        self.rc_on
     }
 
-    /// Born in the open steal epoch: freed on the thread that takes its
-    /// last owner ([`Self::rc_epoch_free`]). One from before is never freed
-    /// in the epoch.
-    #[inline]
-    fn epoch_born(&self, o: Object) -> bool {
-        o.header().epoch.get() == self.epoch_gen
-    }
-
-    /// `o` gains an owner: atomically while a steal epoch is open, as its
-    /// mutators may share the object.
+    /// `o` gains an owner: atomically when other threads' heaps may name it
+    /// ([`FLAG_XHEAP`]).
     #[inline]
     pub(crate) fn rc_inc_obj(&self, o: Object) {
-        if self.alloc_lock.is_null() && !o.is_xheap() {
-            o.rc_inc();
-        } else {
+        if o.is_xheap() {
             o.header().inc_shared();
+        } else {
+            o.rc_inc();
         }
     }
 
-    /// `o` loses an owner; whether that was the last. While a steal epoch
-    /// is open the count changes atomically in place; an object born in
-    /// the epoch is freed on this thread when that was its last owner
-    /// ([`Self::rc_epoch_free`]), one from before waits for the epoch's end
-    /// ([`Self::rc_log_zero`]). What a fork reads it only borrows
-    /// (`docs/internals/send-sync.md`): its spawner owns it until the join.
+    /// `o` loses an owner; whether that was the last.
     #[inline(always)]
     pub(crate) fn rc_dec_obj(&self, o: Object) -> bool {
-        if self.alloc_lock.is_null() {
-            if o.is_xheap() {
-                return self.rc_dec_xheap(o);
-            }
-            return o.rc_dec();
+        if o.is_xheap() {
+            return self.rc_dec_xheap(o);
         }
-        self.rc_dec_obj_epoch(o)
+        o.rc_dec()
     }
 
     /// [`Self::rc_dec_obj`] of an object other threads' heaps may name
@@ -197,10 +169,10 @@ impl Heap {
     }
 
     /// Free what other threads left to this heap ([`crate::memory::remote_free`]):
-    /// objects whose last owner went elsewhere. Waits while a steal epoch
-    /// is open. Returns how many objects it freed.
+    /// objects whose last owner went elsewhere. Returns how many objects it
+    /// freed.
     pub fn drain_remote_frees(&mut self) -> usize {
-        if !self.slab.remote_frees_due() || self.epoch_stw || !self.alloc_lock.is_null() {
+        if !self.slab.remote_frees_due() {
             return 0;
         }
         let mut n = 0;
@@ -214,105 +186,6 @@ impl Heap {
             }
         }
         n + self.rc_release_pending()
-    }
-
-    /// [`Self::rc_dec_obj`] while a steal epoch is open.
-    #[inline(never)]
-    fn rc_dec_obj_epoch(&self, o: Object) -> bool {
-        if !o.header().dec_shared() {
-            return false;
-        }
-        if o.is_xheap() {
-            std::sync::atomic::fence(Ordering::Acquire);
-            if !self.rc_keep_foreign(o) {
-                return false;
-            }
-        }
-        if !self.epoch_born(o) {
-            self.rc_log_zero(o);
-        } else if EPOCH_FREEING.get() {
-            return true;
-        } else {
-            self.rc_epoch_free(o);
-        }
-        false
-    }
-
-    /// Native code took the last owner of `w` in the open steal epoch,
-    /// counting it in place: freed here when it was born in the epoch
-    /// ([`Self::rc_epoch_free`]), at the epoch's end when not.
-    pub fn rc_epoch_zero(&self, w: Value) {
-        if let Some(o) = self.rc_object(w) {
-            if o.is_xheap() && !self.rc_keep_foreign(o) {
-                return;
-            }
-            if self.epoch_born(o) {
-                self.rc_epoch_free(o);
-            } else {
-                self.rc_log_zero(o);
-            }
-        }
-    }
-
-    /// Free `obj`, born in the open steal epoch, whose last owner just
-    /// went: on this thread, without the lock. Its words lose an owner;
-    /// those born in the epoch that reach zero are freed in turn (a
-    /// worklist), one from before that reaches zero waits for the epoch's
-    /// end. Its slot is this thread's for its next allocation of the
-    /// class ([`Self::epoch_dealloc`]).
-    ///
-    /// Sound because an object born in the epoch is counted in place by
-    /// every mutator: a zero is its last owner, on any thread. A fork's
-    /// arguments are no exception: its spawner owns them until the join.
-    /// What owes more than its slot at its end (a `drop`, a close, a weak
-    /// handle to clear, an interned string's table entry) is left to the
-    /// epoch's end, as before ([`Self::rc_log_zero`]).
-    #[inline(never)]
-    pub(crate) fn rc_epoch_free(&self, obj: Object) {
-        if !self.rc_frees() {
-            self.rc_log_zero(obj);
-            return;
-        }
-        EPOCH_FREEING.set(true);
-        let (mut stack, mut freed) = EPOCH_FREE_STACK.take();
-        stack.push(obj);
-        while let Some(obj) = stack.pop() {
-            if !self.epoch_freeable(obj) {
-                self.rc_log_zero(obj);
-                continue;
-            }
-            // Its last owner may have gone on another thread: see what it
-            // wrote before (the decrement's release).
-            std::sync::atomic::fence(Ordering::Acquire);
-            match obj {
-                Object::Enum(e) => self.rc_dec_payload(&e.as_ref().payload, &mut stack),
-                Object::Instance(i) => self.rc_dec_fields(i.as_ref(), &mut stack),
-                _ if self.rc_leaf(obj) => {}
-                _ => self.rc_dec_children(obj, &mut stack),
-            }
-            // SAFETY: born in the epoch, its count is zero and its words
-            // were released.
-            unsafe { self.epoch_dealloc(obj, &mut freed) };
-        }
-        EPOCH_FREEING.set(false);
-        self.epoch_keep_freed(&mut freed);
-        EPOCH_FREE_STACK.set((stack, freed));
-    }
-
-    /// Whether [`Self::rc_epoch_free`] frees `obj` in place: a plain enum,
-    /// instance, array, closure or string with nothing owed at its end.
-    fn epoch_freeable(&self, obj: Object) -> bool {
-        let kind = match obj {
-            Object::Enum(e) => !e.as_ref().payload.is_empty(),
-            Object::String(s) => !s.as_ref().interned(),
-            Object::Instance(_) | Object::Array(_) | Object::Fn(_) => true,
-            _ => false,
-        };
-        kind && obj.rc_count() == 0
-            && !obj.is_weak_target()
-            && !obj.is_pinned()
-            && !self.pending_drop(obj)
-            && self.side_list_of(obj).is_none()
     }
 
     /// A `FreeEarly` has nothing to do: counts free what dies, and with no
@@ -673,16 +546,6 @@ impl Heap {
     /// in [`Heap::rc_pending`] for the next `RcDec`.
     #[inline]
     fn rc_dec_pending(&self, o: Object) {
-        if !self.alloc_lock.is_null() && self.epoch_born(o) {
-            // Not freed in place ([`Self::rc_epoch_free`]): a host's zero
-            // may come back, as a join hands its result over before the
-            // joiner's code counts it. The epoch's end releases what stays
-            // at zero.
-            if o.header().dec_shared() {
-                self.rc_log_zero(o);
-            }
-            return;
-        }
         if self.rc_dec_obj(o) && self.rc_frees {
             self.rc_pending.borrow_mut().push(o.addr());
             // The next `RcDec` goes through the runtime, which releases it.
@@ -709,7 +572,7 @@ impl Heap {
     /// Release what [`Self::rc_dec_pending`] left at zero and still is.
     #[inline]
     pub(crate) fn rc_release_pending(&mut self) -> usize {
-        if self.rc_pending.get_mut().is_empty() || !self.alloc_lock.is_null() {
+        if self.rc_pending.get_mut().is_empty() {
             return 0;
         }
         self.rc_release_pending_slow()
@@ -826,16 +689,11 @@ impl Heap {
     /// Free `obj`, whose count reached zero: each object its words name
     /// loses an owner, and those that reach zero are released in turn (a
     /// worklist, not recursion). An object the runtime cannot free here
-    /// stays, at count zero, for the collector: a
-    /// root handle, and every
-    /// object while a collection or a steal epoch is open (one that owes a
-    /// `drop` or a close waits for it in [`Self::rc_due`]). The last
+    /// stays, at count zero, for the collector: a root handle (one that owes
+    /// a `drop` or a close waits for it in [`Self::rc_due`]). The last
     /// collection's root buffer is no test: it is stale once that ends, and
     /// frames count their words. Returns how many objects it freed.
     pub(super) fn rc_release(&mut self, obj: Object) -> usize {
-        if self.epoch_stw || !self.alloc_lock.is_null() {
-            return 0;
-        }
         if self.rc_free_plain_string(obj) {
             return 1;
         }
@@ -921,9 +779,9 @@ impl Heap {
         }
         let Some(words) = a.as_ref().gc_words() else { return 0 };
         let (ptr, len) = (words.as_ptr(), words.len());
-        // Pointer words with no steal epoch open: a young inline string at
-        // its last owner frees without the general tests.
-        let strings = (!cfg!(feature = "rc-check") && kind == common::WORD_POINTER && self.alloc_lock.is_null()).then(string_free);
+        // Pointer words: a young inline string at its last owner frees
+        // without the general tests.
+        let strings = (!cfg!(feature = "rc-check") && kind == common::WORD_POINTER).then(string_free);
         let mut n = 0;
         for i in 0..len {
             // SAFETY: the array is live until this release frees it, and
@@ -1139,8 +997,6 @@ impl Heap {
         let keep = (instance || !words.is_empty())
             && o.generation() & GEN_YOUNG != 0
             && self.rc_frees
-            && !self.epoch_stw
-            && self.alloc_lock.is_null()
             && o.rc_count() == 1
             && !o.is_xheap()
             && !o.is_weak_target()
@@ -1595,36 +1451,6 @@ mod tests {
         let _ = heap.alloc(ObjArray::new(vec![Value::from(s.addr())]).of_kind(common::WORD_POINTER), Object::Array);
         let why = heap.early_free_violation(&[arr, s]).expect("a second holder owns the string");
         assert!(why.contains("count 2, 1 owners"), "{why}");
-    }
-
-    /// In a steal epoch an object born in it is freed on the thread that
-    /// took its last owner: what only it named from the epoch goes too, an
-    /// object from before loses the owner at the epoch's end.
-    #[test]
-    fn an_object_born_in_an_epoch_is_freed_there() {
-        let lock = std::sync::Mutex::new(());
-        let mut heap = Heap::default();
-        heap.set_rc_counting(true);
-        heap.set_rc_frees(true);
-        let ptr = |o: Object| Value::from(o.addr());
-        let (old, _) = heap.alloc(ObjString::from("old"), Object::String);
-        old.rc_inc();
-        let live = heap.live_object_count();
-        heap.enter_epoch_stw(&lock);
-        let (child, _) = heap.alloc(ObjString::from("child"), Object::String);
-        let (arr, _) = heap.alloc(ObjArray::new(vec![ptr(child), ptr(old)]).of_kind(common::WORD_POINTER), Object::Array);
-        heap.rc_inc_obj(arr);
-        assert_eq!(child.rc_count(), 1, "the array owns it");
-        let (arr_addr, child_addr) = (arr.addr(), child.addr());
-        assert!(!heap.rc_dec_obj(arr));
-        // SAFETY: the slots stay mapped; a freed one reads as no object.
-        assert!(unsafe { Object::from_header(arr_addr) }.is_none(), "the array is freed");
-        assert!(unsafe { Object::from_header(child_addr) }.is_none(), "so is what only it named");
-        assert_eq!(old.rc_count(), 1, "an older header waits for the epoch's end");
-        heap.flush_epoch_batch();
-        heap.exit_epoch_stw();
-        assert_eq!(old.rc_count(), 1, "the array's owner came and went");
-        assert_eq!(heap.live_object_count(), live);
     }
 
     /// B2.2: eight threads, each on a heap of its own, count one graph of

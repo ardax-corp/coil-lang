@@ -202,8 +202,8 @@ pub struct ParForkSite {
     /// Conditions, all of which must hold for the fork site to be reached.
     pub guards: Vec<ParGuard>,
     /// The function returns a heap object (an enum, a tuple, a class, a
-    /// string, a collection), so its arms build what they return in the
-    /// shared-heap steal epoch, which frees what dies there in place.
+    /// string, a collection), so its arms build what they return on their
+    /// own heaps, which free what dies there in place.
     pub heap_result: bool,
 }
 
