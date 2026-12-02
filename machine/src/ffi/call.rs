@@ -66,6 +66,7 @@ fn ffi_type_to_libffi(ty: FfiType, layouts: &[CStructLayout]) -> Result<Type, Ff
     match ty {
         FfiType::Int => Ok(Type::i64()),
         FfiType::Float => Ok(Type::f64()),
+        FfiType::Float32 => Ok(Type::f32()),
         FfiType::String
         | FfiType::Ptr
         | FfiType::Bytes
@@ -142,6 +143,8 @@ pub fn promote_variadic_arg_type(ty: FfiType) -> FfiType {
         FfiType::Bool | FfiType::Int8 | FfiType::Int16 | FfiType::UInt8 | FfiType::UInt16 => {
             FfiType::Int
         }
+        // C promotes a `float` passed through `...` to `double`.
+        FfiType::Float32 => FfiType::Float,
         // Float is already f64 in our ABI mapping (matches `float` → `double` promotion).
         other => other,
     }
@@ -258,6 +261,7 @@ fn write_field_at(
         FfiType::UInt32 => put_bytes(buf, offset, &(val.as_int() as u32).to_ne_bytes()),
         FfiType::UInt64 => put_bytes(buf, offset, &(val.as_int() as u64).to_ne_bytes()),
         FfiType::Float => put_bytes(buf, offset, &val.as_float().to_ne_bytes()),
+        FfiType::Float32 => put_bytes(buf, offset, &(val.as_float() as f32).to_ne_bytes()),
         FfiType::Bool => put_bytes(buf, offset, &[if val.as_bool() { 1 } else { 0 }]),
         FfiType::Ptr | FfiType::Callback(_) => {
             put_bytes(buf, offset, &(val.bits()).to_ne_bytes())
@@ -320,6 +324,7 @@ pub fn pack_struct_into(heap: &mut Heap, value: Value, id: u32, layouts: &[CStru
                 FfiType::Int16 | FfiType::UInt16 => put_bytes(&(v.as_int() as i16).to_ne_bytes())?,
                 FfiType::Int8 | FfiType::UInt8 => put_bytes(&[v.as_int() as u8])?,
                 FfiType::Float => put_bytes(&v.as_float().to_ne_bytes())?,
+                FfiType::Float32 => put_bytes(&(v.as_float() as f32).to_ne_bytes())?,
                 FfiType::Bool => put_bytes(&[u8::from(v.as_bool())])?,
                 FfiType::Struct(sub) if depth < 64 => put(heap, v.bits(), layouts.get(sub as usize)?, layouts, out, at, depth + 1)?,
                 _ => return None,
@@ -345,6 +350,7 @@ pub fn unpack_struct_from(heap: &mut Heap, id: u32, layouts: &[CStructLayout], b
                 FfiType::Int => Value::from(i64::from_ne_bytes(bytes(8)?.try_into().ok()?)),
                 FfiType::UInt64 => Value::from(u64::from_ne_bytes(bytes(8)?.try_into().ok()?) as i64),
                 FfiType::Float => Value::from(f64::from_ne_bytes(bytes(8)?.try_into().ok()?)),
+                FfiType::Float32 => Value::from(f64::from(f32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
                 FfiType::Int32 => Value::from(i64::from(i32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
                 FfiType::UInt32 => Value::from(i64::from(u32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
                 FfiType::Int16 => Value::from(i64::from(i16::from_ne_bytes(bytes(2)?.try_into().ok()?))),
@@ -367,7 +373,7 @@ pub fn unpack_struct_from(heap: &mut Heap, id: u32, layouts: &[CStructLayout], b
 fn field_byte_size(fty: FfiType, layouts: &[CStructLayout]) -> Result<usize, FfiError> {
     Ok(match fty {
         FfiType::Int | FfiType::UInt64 | FfiType::Float => 8,
-        FfiType::Int32 | FfiType::UInt32 => 4,
+        FfiType::Int32 | FfiType::UInt32 | FfiType::Float32 => 4,
         FfiType::Int16 | FfiType::UInt16 => 2,
         FfiType::Int8 | FfiType::UInt8 | FfiType::Bool => 1,
         FfiType::Struct(id) => {
@@ -406,6 +412,7 @@ fn read_field_bytes(
         FfiType::Int => Value::from(i64::from_ne_bytes(slice.try_into().unwrap())),
         FfiType::UInt64 => Value::from(u64::from_ne_bytes(slice.try_into().unwrap()) as i64),
         FfiType::Float => Value::from(f64::from_ne_bytes(slice.try_into().unwrap())),
+        FfiType::Float32 => Value::from(f64::from(f32::from_ne_bytes(slice.try_into().unwrap()))),
         FfiType::Int32 => Value::from(i32::from_ne_bytes(slice.try_into().unwrap()) as i64),
         FfiType::UInt32 => Value::from(u32::from_ne_bytes(slice.try_into().unwrap()) as i64),
         FfiType::Int16 => Value::from(i16::from_ne_bytes(slice.try_into().unwrap()) as i64),
@@ -528,6 +535,7 @@ pub fn invoke_via_libffi(
         U32(usize),
         U64(usize),
         F64(usize),
+        F32(usize),
         Ptr(usize),
         Struct(usize),
     }
@@ -541,6 +549,7 @@ pub fn invoke_via_libffi(
     let mut u32_storage: Vec<u32> = Vec::new();
     let mut u64_storage: Vec<u64> = Vec::new();
     let mut f64_storage: Vec<f64> = Vec::new();
+    let mut f32_storage: Vec<f32> = Vec::new();
     let mut ptr_storage: Vec<*mut c_void> = Vec::new();
     let mut array_buffers: Vec<Vec<i64>> = Vec::new();
     let mut array_copy_back: Vec<(u64, usize)> = Vec::new();
@@ -602,6 +611,10 @@ pub fn invoke_via_libffi(
             FfiType::Float => {
                 slots.push(ArgSlot::F64(f64_storage.len()));
                 f64_storage.push(value.as_float());
+            }
+            FfiType::Float32 => {
+                slots.push(ArgSlot::F32(f32_storage.len()));
+                f32_storage.push(value.as_float() as f32);
             }
             FfiType::Bool => {
                 slots.push(ArgSlot::U8(u8_storage.len()));
@@ -665,6 +678,7 @@ pub fn invoke_via_libffi(
             ArgSlot::U32(i) => Arg::new(&u32_storage[i]),
             ArgSlot::U64(i) => Arg::new(&u64_storage[i]),
             ArgSlot::F64(i) => Arg::new(&f64_storage[i]),
+            ArgSlot::F32(i) => Arg::new(&f32_storage[i]),
             ArgSlot::Ptr(i) => Arg::new(&ptr_storage[i]),
             ArgSlot::Struct(i) => {
                 // CIF type is the struct; libffi wants a pointer to the bytes.
@@ -702,6 +716,12 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             Ok(Some(Value::from(ret)))
+        }
+        FfiType::Float32 => {
+            let ret = unsafe { cif.call::<f32>(prepared.addr, &ffi_args) };
+            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
+            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            Ok(Some(Value::from(f64::from(ret))))
         }
         FfiType::Bool => {
             let ret = unsafe { cif.call::<u8>(prepared.addr, &ffi_args) };
