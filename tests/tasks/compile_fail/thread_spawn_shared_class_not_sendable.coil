@@ -1,0 +1,25 @@
+// @expected E0119 — a mutable `shared class` instance handed to `spawn`
+// would let two threads write one identity.
+use thread::{spawn, join};
+
+fn must<T, E>(Result<T, E> r) -> T {
+    return match r {
+        Ok(v) => v,
+        Err(_) => panic "unexpected error",
+    };
+}
+
+shared class Counter {
+    pub n: int,
+}
+
+fn bump(Counter c) -> int {
+    c.n += 1;
+    return c.n;
+}
+
+fn main() {
+    let c = new Counter(0);
+    let t = must(spawn(bump, c));
+    let n = must(join(t));
+}

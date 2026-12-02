@@ -1372,8 +1372,16 @@ impl Checker {
         }
     }
 
+    /// A value of type `ty` crosses threads at `range`, so it must be
+    /// `Send`: checked once substitution is closed, or required of the type
+    /// parameters it is made of ([`requirements`]).
+    fn require_sendable(&mut self, kind: requirements::UseKind, ty: Ty, range: &Range<usize>) {
+        let prop = requirements::Prop::Thread(send_sync::ThreadProp::Send);
+        self.param_reqs.record_use(prop, kind, ty, range.clone());
+    }
+
     /// A spawned closure's `use` captures are copied to the thread like its
-    /// argument, so each must be sendable too.
+    /// argument, so each must be `Send` too.
     fn check_spawn_captures_sendable(&mut self, work: Option<&Output>, range: &Range<usize>) {
         let Some(Expression::Lambda { captures, .. }) = work.map(|w| w.1.as_ref()) else {
             return;
@@ -1382,43 +1390,25 @@ impl Checker {
             let Some(scheme) = self.env.lookup(cap).cloned() else {
                 continue;
             };
-            let ty = self.instantiate_ty(&scheme);
-            let ty = apply_ty_prune(&self.subst, &ty);
-            if !self.is_thread_sendable_ty(&ty) {
-                self.error_with_help(
-                    ErrorCode::GenericTypeError,
-                    format!("spawn closure capture `{cap}` of type `{}` is not sendable across threads", self.diag_ty(&ty)),
-                    range.clone(),
-                    Some("a spawned closure's `use` captures are copied to the thread, so they must be sendable".to_string()),
-                );
-            }
+            let ty = if scheme.bounds.is_empty() { scheme.ty.clone() } else { self.instantiate_ty(&scheme) };
+            self.require_sendable(requirements::UseKind::SpawnCapture(cap.to_string()), ty, range);
         }
     }
 
     /// `send` / `try_send` copy their value to the channel and `mutex` /
     /// `rwlock` copy theirs into the lock, so like a `spawn` argument the
-    /// value must be sendable. Checked here so the runtime never reports it.
+    /// value must be `Send`. Checked here so the runtime never reports it.
     fn check_thread_value_sendable(&mut self, ident: &str, arg_tys: &[Ty], range: &Range<usize>) {
-        let (what, arg) = match self.thread_fn_in_scope(ident) {
-            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) => ("sent value", arg_tys.get(1)),
-            Some(ThreadBuiltin::Mutex | ThreadBuiltin::Rwlock) => ("lock value", arg_tys.first()),
+        use requirements::UseKind;
+        let (kind, arg) = match self.thread_fn_in_scope(ident) {
+            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) => (UseKind::Sent(ident.to_string()), arg_tys.get(1)),
+            Some(ThreadBuiltin::Mutex | ThreadBuiltin::Rwlock) => (UseKind::Locked(ident.to_string()), arg_tys.first()),
             _ => return,
         };
         let Some(arg) = arg else {
             return;
         };
-        let resolved = apply_ty_prune(&self.subst, arg);
-        if !self.is_thread_sendable_ty(&resolved) {
-            self.error_with_help(
-                ErrorCode::GenericTypeError,
-                format!(
-                    "{ident} {what} type `{}` is not sendable across threads",
-                    self.diag_ty(&resolved)
-                ),
-                range.clone(),
-                Some("only immediates, strings, and aggregates of sendable values may cross threads".to_string()),
-            );
-        }
+        self.require_sendable(kind, arg.clone(), range);
     }
 
     fn infer_thread_spawn_call(
@@ -1450,6 +1440,7 @@ impl Checker {
                     "spawn function",
                 );
                 self.check_spawn_captures_sendable(arg_exprs.and_then(|a| a.first()), &range);
+                self.require_sendable(requirements::UseKind::SpawnResult, Ty::Var(t), &range);
                 res_thread(t)
             }
             2 => {
@@ -1471,21 +1462,8 @@ impl Checker {
                     "spawn argument",
                 );
                 self.check_spawn_captures_sendable(arg_exprs.and_then(|a| a.first()), &range);
-                let arg_resolved = apply_ty_prune(&self.subst, &arg_tys[1]);
-                if !self.is_thread_sendable_ty(&arg_resolved) {
-                    self.error_with_help(
-                        ErrorCode::GenericTypeError,
-                        format!(
-                            "spawn argument type `{}` is not sendable across threads",
-                            self.diag_ty(&arg_resolved)
-                        ),
-                        range.clone(),
-                        Some(
-                            "only immediates, strings, and aggregates of sendable values may cross threads"
-                                .to_string(),
-                        ),
-                    );
-                }
+                self.require_sendable(requirements::UseKind::SpawnArg, arg_tys[1].clone(), &range);
+                self.require_sendable(requirements::UseKind::SpawnResult, Ty::Var(t), &range);
                 res_thread(t)
             }
             n => self.error_with_help(

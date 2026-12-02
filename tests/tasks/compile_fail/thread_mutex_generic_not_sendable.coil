@@ -1,0 +1,19 @@
+// @expected E0119 — `mutex` copies its value into the lock, so a generic
+// that locks its `T` requires `T: Send`; a `Stream` is not.
+use io::stdout;
+use thread::{mutex, Mutex};
+
+fn must<T, E>(Result<T, E> r) -> T {
+    return match r {
+        Ok(v) => v,
+        Err(_) => panic "unexpected error",
+    };
+}
+
+fn guard<T>(T x) -> Mutex<T> {
+    return must(mutex(x));
+}
+
+fn main() {
+    let m = guard(stdout());
+}
