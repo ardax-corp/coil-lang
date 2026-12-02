@@ -401,6 +401,8 @@ pub fn layout_fingerprint() -> u64 {
     (super::HEAP_UNIT_ENUMS_OFFSET, super::UNIT_ENUM_FAST).hash(&mut h);
     // Counts in place for objects born in the open steal epoch (#2927).
     (super::HEAP_EPOCH_GEN_OFFSET, super::HEADER_EPOCH_OFFSET).hash(&mut h);
+    // Atomic counts for objects other threads' heaps name (B2.2).
+    (super::FLAG_XHEAP, super::HEAP_PUBLISHED_SPAN_OFFSET).hash(&mut h);
     // The store view protocol: plain views only, no card table.
     (super::VIEW_PLAIN, "no cards").hash(&mut h);
     h.finish()

@@ -108,11 +108,14 @@ impl Heap {
     /// Whether a cycle pass may free `obj` once nothing outside its cycle
     /// owns it, or close it ([`Self::cycle_closes`]). Another coroutine, a
     /// thread, a stream or a library is kept (with all it reaches), as is
-    /// a pinned object.
+    /// a pinned object and one another thread's heap may name.
     fn cycle_freeable(obj: Object) -> bool {
         (matches!(obj, Object::Instance(_) | Object::Enum(_) | Object::Array(_) | Object::Fn(_) | Object::String(_) | Object::Root(_) | Object::Weak(_))
             || Self::cycle_closes(obj))
             && !obj.is_pinned()
+            // Other threads change its count as the pass reads it, and
+            // may own it from their heaps: live.
+            && !obj.is_xheap()
     }
 
     /// The garbage cycles of this heap: the objects only other garbage owns.

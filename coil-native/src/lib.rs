@@ -669,6 +669,12 @@ struct Plan {
     /// ever opens on the program's heap, so inline count ops and allocations
     /// leave out their epoch tests.
     forks: bool,
+    /// The program may start a thread of its own (`thread_spawn`,
+    /// [`may_share`]): objects may then be named from more than one
+    /// thread's heap ([`machine::FLAG_XHEAP`]), so inline count ops send
+    /// those to the runtime's atomic ones, and the object test takes words
+    /// in the published heaps' span too. Without one neither test is made.
+    shares: bool,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -986,7 +992,18 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     let pins = pin_reach(bodies, &by_label);
     let ffi_callbacks = may_call_back(bodies);
     let forks = may_fork(bodies);
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, ffi_callbacks, forks }
+    let shares = may_share(bodies);
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, ffi_callbacks, forks, shares }
+}
+
+/// Whether any body of the program, compiled or left to the runtime, starts
+/// a thread of its own (`thread_spawn`): only then may an object be named
+/// from another thread's heap ([`Plan::shares`]).
+fn may_share(bodies: &[NativeBody]) -> bool {
+    bodies
+        .iter()
+        .flat_map(|b| b.mir.blocks.iter().flat_map(|bb| &bb.insts))
+        .any(|x| matches!(x, MirInst::HostInvoke { native_id, .. } if *native_id == common::THREAD_SPAWN_ID))
 }
 
 /// Whether any body of the program, compiled or left to the runtime, opens a
@@ -6142,6 +6159,12 @@ impl<'a> Lower<'a> {
                 self.b.ins().jump(done, &[zero.into()]);
                 self.b.switch_to_block(object);
                 let o = self.b.ins().band_imm_u(s, !1i64);
+                // Another thread's heap may name it: the helper counts it.
+                if self.plan.shares {
+                    let local = self.b.create_block();
+                    self.xheap_test(o, helper, local);
+                    self.b.switch_to_block(local);
+                }
                 // In a steal epoch the helper decides; a program that never
                 // opens one ([`Plan::forks`]) does not test for it.
                 if self.plan.forks {
@@ -8756,14 +8779,44 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(heap, has_heap, &[], join, &[]);
         self.b.switch_to_block(has_heap);
         let o = self.b.ins().band_imm_u(s, !1i64);
+        // Outside this heap's span: another thread's heap's object, in a
+        // program that starts threads ([`Plan::shares`]), else none.
+        let outside = if self.plan.shares { self.b.create_block() } else { join };
         let lo = self.b.ins().load(types::I64, t, heap, machine::HEAP_SLAB_LO_OFFSET);
         let below = self.b.ins().icmp(IntCC::UnsignedLessThan, o, lo);
-        self.b.ins().brif(below, join, &[], low, &[]);
+        self.b.ins().brif(below, outside, &[], low, &[]);
         self.b.switch_to_block(low);
         let hi = self.b.ins().load(types::I64, t, heap, machine::HEAP_SLAB_HI_OFFSET);
         let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, o, hi);
-        self.b.ins().brif(inside, call, &[], join, &[]);
+        self.b.ins().brif(inside, call, &[], outside, &[]);
+        if self.plan.shares {
+            let high = self.b.create_block();
+            self.b.set_cold_block(outside);
+            self.b.switch_to_block(outside);
+            let span = self.b.ins().load(types::I64, t, heap, machine::HEAP_PUBLISHED_SPAN_OFFSET);
+            let lo = self.b.ins().load(types::I64, t, span, 0);
+            let below = self.b.ins().icmp(IntCC::UnsignedLessThan, o, lo);
+            self.b.ins().brif(below, join, &[], high, &[]);
+            self.b.switch_to_block(high);
+            let hi = self.b.ins().load(types::I64, t, span, 8);
+            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, o, hi);
+            self.b.ins().brif(inside, call, &[], join, &[]);
+        }
         (call, join)
+    }
+
+    /// In a program that starts threads ([`Plan::shares`]): object `o`
+    /// (word `s`) goes to `xheap` when another thread's heap may name it
+    /// ([`machine::FLAG_XHEAP`]), else on to `plain`. Nothing to test
+    /// otherwise: straight to `plain`.
+    fn xheap_test(&mut self, o: cranelift_codegen::ir::Value, xheap: Block, plain: Block) {
+        if !self.plan.shares {
+            self.b.ins().jump(plain, &[]);
+            return;
+        }
+        let flags = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), o, machine::HEADER_FLAGS_OFFSET);
+        let x = self.b.ins().band_imm_u(flags, i64::from(machine::FLAG_XHEAP));
+        self.b.ins().brif(x, xheap, &[], plain, &[]);
     }
 
     /// [`Self::emit_rc`]'s test for an open steal epoch, for a program that
@@ -8817,6 +8870,18 @@ impl<'a> Lower<'a> {
         let (count_b, change) = (self.b.create_block(), self.b.create_block());
         self.b.switch_to_block(lock_b);
         let o = self.b.ins().band_imm_u(s, !1i64);
+        if self.plan.shares {
+            // Another thread's heap may name it: the runtime counts it
+            // atomically and hands a last owner to its heap.
+            let (xheap, local) = (self.b.create_block(), self.b.create_block());
+            self.xheap_test(o, xheap, local);
+            self.b.set_cold_block(xheap);
+            self.b.switch_to_block(xheap);
+            let flag = self.b.ins().iconst(types::I64, i64::from(dec));
+            self.b.ins().call(self.rc, &[self.ctx, s, flag]);
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(local);
+        }
         if self.plan.forks {
             self.emit_rc_epoch(s, o, dec, count_b, join);
         } else {

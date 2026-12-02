@@ -197,7 +197,7 @@ host_natives! {
     65 "ord" (1) HOST_R, NO_CAP, LEAF;
     66 "char" (1) HOST_R, NO_CAP, LEAF;
     67 "hash_string" (1) HOST_R, NO_CAP => HASH_STRING_ID;
-    68 "thread_spawn" (1) THREAD_R, NO_CAP;
+    68 "thread_spawn" (1) THREAD_R, NO_CAP => THREAD_SPAWN_ID;
     69 "thread_join" (1) THREAD_R, NO_CAP;
     70 "thread_detach" (1) THREAD_R, NO_CAP;
     71 "thread_channel" (0) THREAD_R, NO_CAP;
