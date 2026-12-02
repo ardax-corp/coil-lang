@@ -50,6 +50,23 @@ place, that log and the hash map that summed it are gone.
 A program that never forks (`Plan::forks` false in `coil-native`) leaves
 the epoch test out of every inline count op and allocation.
 
+## Reads of a shared object
+
+Audited for the Send/Sync work (2026-12). Reading a `Sync` value through
+the one pointer writes none of its words:
+
+| Read | Path | Writes |
+|------|------|--------|
+| `a[i]`, `v[i]` | `ObjArray::read_indexed`, `words_view_for_load` / `lanes_view_for_load` (`coil_native_view`, `coil_native_lane_view` with `for_store` 0) | none: a byte-packed array is read packed; only stores unpack (`words_mut`, `words_view_for_store`) |
+| `s[i]`, `s.len()` | `coil_native_str_view`, `StrData::as_str` | none |
+| a string's hash | `ObjString::hash_code` | the cached hash, an `AtomicU64`: two threads store the same value |
+| `s + t` on a shared `s` | `StrData::concat` | a buffer's tail, claimed through its atomic `used`: one thread wins, the other copies |
+| `HashMap` lookup | `key_index::host_probe` / `host_find`, the native in-place probe | none (the table, hash and key arrays are read with `words`) |
+| a copy-on-write share | `Heap::cow_share` | the header's `FLAG_SHARED` bit: two threads set the same bit ([shared-heap-guard.md](shared-heap-guard.md)) |
+
+A `HashMap` read is safe, but loop forks do not admit one yet: its lookups
+are host calls, which the purity gate refuses.
+
 ## Copy-on-write in an epoch
 
 `Heap::rc_counts_live` is false while an epoch is open. Several threads
