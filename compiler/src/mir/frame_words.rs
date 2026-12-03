@@ -65,7 +65,7 @@ pub fn heap_word(t: MirTy) -> bool {
 
 /// The `int` words of an [`MirFunc::opaque_words`] body that may hold an
 /// object (a type variable's word): all but those an arithmetic, compare,
-/// constant or code pointer defines.
+/// constant, code pointer or number cast defines.
 pub fn opaque_words(f: &MirFunc) -> Vec<ValueId> {
     if !f.opaque_words {
         return Vec::new();
@@ -81,6 +81,8 @@ pub fn opaque_words(f: &MirFunc) -> Vec<ValueId> {
             | MirInst::Cmp { dest, .. }
             | MirInst::Unary { dest, .. }
             | MirInst::ArrayLen { dest, .. } => Some(*dest),
+            // A `float` or `bool` as its word (`SharedBuffer<float>::set`).
+            MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } if matches!(ty_of(f, *src), MirTy::F64 | MirTy::Bool) => Some(*dest),
             _ => None,
         })
         .collect();

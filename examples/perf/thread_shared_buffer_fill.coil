@@ -1,0 +1,57 @@
+// `thread::SharedBuffer`: four workers each fill a quarter of one buffer
+// of 4M floats, five times over, and the spawner sums it after `join`
+// (`docs/internals/send-sync.md`, "SharedBuffer"). The elements are read
+// and written in place in native code; no worker copies the buffer in or
+// out. A last argument `one` fills it all on one thread, for the
+// comparison.
+use env::args;
+use io::sync::print;
+use string::format;
+use thread::{spawn, join, SharedBuffer, Thread};
+
+fn fill(SharedBuffer<float> out, int from, int to) -> int {
+    let r = 0;
+    while r < 5 {
+        let i = from;
+        while i < to {
+            out.set(i, (i as float) * 0.5 + (r as float));
+            i = i + 1;
+        }
+        r = r + 1;
+    }
+    return to - from;
+}
+
+fn main() {
+    let n = 4000000;
+    let argv = match args() {
+        Result::Ok(a) => a,
+        Result::Err(_) => Vec::new(),
+    };
+    let one = argv.len() > 1 && argv[argv.len() - 1] == "one";
+    let out: SharedBuffer<float> = SharedBuffer::new(n);
+    if one {
+        let _ = fill(out, 0, n);
+    } else {
+        let ts: Vec<Thread<int>> = Vec::new();
+        let chunk = n / 4;
+        let w = 0;
+        while w < 4 {
+            ts.push(
+                spawn(fn (int k) use (out, chunk) => fill(out, k * chunk, (k + 1) * chunk), w).ok() ??
+                panic "spawn",
+            );
+            w = w + 1;
+        }
+        for t in ts {
+            let _ = join(t);
+        }
+    }
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        s = s + out.get(i);
+        i = i + 1;
+    }
+    let _ = print(format("%f", s));
+}

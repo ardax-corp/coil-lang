@@ -497,36 +497,36 @@ host_natives! {
     /// and writes in place, sequentially consistent. The cell lives in a
     /// `Mutex<int>` handle's shared inner (`machine/src/atomics.rs`).
     /// `prelude::thread::atomic_new(v)`: a new cell holding `v`.
-    233 "thread_atomic_new" (1) THREAD_R, NO_CAP => THREAD_ATOMIC_NEW_ID, THREAD_ATOMIC_NEW_NATIVE;
+    233 "thread_atomic_new" (1) THREAD_R, NO_CAP, LEAF => THREAD_ATOMIC_NEW_ID, THREAD_ATOMIC_NEW_NATIVE;
     /// `atomic_load(c)`: the cell's value.
-    234 "thread_atomic_load" (1) THREAD_R, NO_CAP => THREAD_ATOMIC_LOAD_ID, THREAD_ATOMIC_LOAD_NATIVE;
+    234 "thread_atomic_load" (1) THREAD_R, NO_CAP, LEAF => THREAD_ATOMIC_LOAD_ID, THREAD_ATOMIC_LOAD_NATIVE;
     /// `atomic_store(c, v)`: make `v` the cell's value.
-    235 "thread_atomic_store" (2) THREAD_R, NO_CAP => THREAD_ATOMIC_STORE_ID, THREAD_ATOMIC_STORE_NATIVE;
+    235 "thread_atomic_store" (2) THREAD_R, NO_CAP, LEAF => THREAD_ATOMIC_STORE_ID, THREAD_ATOMIC_STORE_NATIVE;
     /// `atomic_add(c, v)`: add `v` (wrapping), returning the value before.
-    236 "thread_atomic_add" (2) THREAD_R, NO_CAP => THREAD_ATOMIC_ADD_ID, THREAD_ATOMIC_ADD_NATIVE;
+    236 "thread_atomic_add" (2) THREAD_R, NO_CAP, LEAF => THREAD_ATOMIC_ADD_ID, THREAD_ATOMIC_ADD_NATIVE;
     /// `atomic_swap(c, v)`: make `v` the value, returning the value before.
-    237 "thread_atomic_swap" (2) THREAD_R, NO_CAP => THREAD_ATOMIC_SWAP_ID, THREAD_ATOMIC_SWAP_NATIVE;
+    237 "thread_atomic_swap" (2) THREAD_R, NO_CAP, LEAF => THREAD_ATOMIC_SWAP_ID, THREAD_ATOMIC_SWAP_NATIVE;
     /// `atomic_cas(c, expected, new)`: store `new` if the value is
     /// `expected`; returns the value seen, so it succeeded when that is
     /// `expected`.
-    238 "thread_atomic_cas" (3) THREAD_R, NO_CAP => THREAD_ATOMIC_CAS_ID, THREAD_ATOMIC_CAS_NATIVE;
+    238 "thread_atomic_cas" (3) THREAD_R, NO_CAP, LEAF => THREAD_ATOMIC_CAS_ID, THREAD_ATOMIC_CAS_NATIVE;
     /// `thread::SharedBuffer<T>` (archive 8.33): `int`, `float` or `byte`
     /// elements every thread reads and writes in place, each a relaxed
     /// atomic load or store, in the cells of a `Mutex<int>` handle
     /// (`machine/src/atomics.rs`). Each takes the element kind last
     /// (`0` int, `1` float, `2` byte); the prelude checks indices first.
     /// `buffer_new(n, kind)`: `n` zeroed elements.
-    239 "thread_buffer_new" (2) THREAD_R, NO_CAP => THREAD_BUFFER_NEW_ID, THREAD_BUFFER_NEW_NATIVE;
+    239 "thread_buffer_new" (2) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_NEW_ID, THREAD_BUFFER_NEW_NATIVE;
     /// `buffer_get(b, i, kind)`: element `i`.
-    240 "thread_buffer_get" (3) THREAD_R, NO_CAP => THREAD_BUFFER_GET_ID, THREAD_BUFFER_GET_NATIVE;
+    240 "thread_buffer_get" (3) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_GET_ID, THREAD_BUFFER_GET_NATIVE;
     /// `buffer_set(b, i, v, kind)`: store `v` at element `i`.
-    241 "thread_buffer_set" (4) THREAD_R, NO_CAP => THREAD_BUFFER_SET_ID, THREAD_BUFFER_SET_NATIVE;
+    241 "thread_buffer_set" (4) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_SET_ID, THREAD_BUFFER_SET_NATIVE;
     /// `buffer_fill(b, n, v, kind)`: `v` in each of the first `n` elements.
-    242 "thread_buffer_fill" (4) THREAD_R, NO_CAP => THREAD_BUFFER_FILL_ID, THREAD_BUFFER_FILL_NATIVE;
+    242 "thread_buffer_fill" (4) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_FILL_ID, THREAD_BUFFER_FILL_NATIVE;
     /// `buffer_to_vec(b, n, kind)`: a new `Vec` of the first `n` elements.
-    243 "thread_buffer_to_vec" (3) THREAD_R, NO_CAP => THREAD_BUFFER_TO_VEC_ID, THREAD_BUFFER_TO_VEC_NATIVE;
+    243 "thread_buffer_to_vec" (3) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_TO_VEC_ID, THREAD_BUFFER_TO_VEC_NATIVE;
     /// `buffer_copy_from(b, src, at, kind)`: `src`'s elements from `at` on.
-    244 "thread_buffer_copy_from" (4) THREAD_R, NO_CAP => THREAD_BUFFER_COPY_FROM_ID, THREAD_BUFFER_COPY_FROM_NATIVE;
+    244 "thread_buffer_copy_from" (4) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_COPY_FROM_ID, THREAD_BUFFER_COPY_FROM_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
