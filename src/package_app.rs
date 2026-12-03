@@ -89,7 +89,10 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
             eprintln!("warning: `--link-static {}`: no `extern \"{}\"` block declares a function", s.path.display(), s.stem);
         }
     }
-    let entry = coil_native::AotEntryPoints { main: pipeline.main_offset().is_some(), exports: pipeline.exports() };
+    // DWARF goes where a native debugger can read it: the object or library
+    // a host links (`--emit`), or an executable that keeps its debug info.
+    let dwarf = link.emit != Emit::Exe || link.strip == StripSymbols::None;
+    let entry = coil_native::AotEntryPoints { main: pipeline.main_offset().is_some(), exports: pipeline.exports(), debug: dwarf.then(|| debug.clone()) };
     let object = coil_native::aot(bodies, &pcs, &linked, linked.len() == declared, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
     if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
         for (name, why) in &object.refused {
