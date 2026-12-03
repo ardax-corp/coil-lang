@@ -1436,8 +1436,69 @@ fn align_up(addr: usize, align: usize) -> usize {
     (addr + align - 1) & !(align - 1)
 }
 
-#[cfg(unix)]
+/// The host's own allocator for heap chunks (an embedding,
+/// `coil_set_chunk_allocator`): `map(len, user)` returns `len` zeroed bytes
+/// aligned to 4096, or null; `unmap(ptr, len, user)` takes them back.
+#[derive(Clone, Copy)]
+pub struct ChunkAllocator {
+    pub map: unsafe extern "C" fn(len: usize, user: *mut std::ffi::c_void) -> *mut u8,
+    pub unmap: unsafe extern "C" fn(ptr: *mut u8, len: usize, user: *mut std::ffi::c_void),
+    pub user: *mut std::ffi::c_void,
+}
+
+// SAFETY: the host promises its functions may be called from any thread.
+unsafe impl Send for ChunkAllocator {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for ChunkAllocator {}
+
+static CHUNK_ALLOCATOR: std::sync::OnceLock<ChunkAllocator> = std::sync::OnceLock::new();
+/// A chunk was mapped: too late to change the allocator.
+static CHUNK_MAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Map heap chunks with `a` from now on; false once any chunk was mapped,
+/// or an allocator was set already (chunks must go back where they came
+/// from).
+pub fn set_chunk_allocator(a: ChunkAllocator) -> bool {
+    !CHUNK_MAPPED.load(std::sync::atomic::Ordering::Acquire) && CHUNK_ALLOCATOR.set(a).is_ok()
+}
+
 fn map_chunk(len: usize) -> *mut u8 {
+    CHUNK_MAPPED.store(true, std::sync::atomic::Ordering::Release);
+    match CHUNK_ALLOCATOR.get() {
+        Some(a) => {
+            // SAFETY: the host's allocator, as it promised.
+            let ptr = unsafe { (a.map)(len, a.user) };
+            if ptr.is_null() {
+                eprintln!("coil: the host's allocator gave no {len}-byte heap chunk");
+                std::alloc::handle_alloc_error(Layout::from_size_align(len, 4096).expect("layout"));
+            }
+            ptr
+        }
+        None => os_map_chunk(len),
+    }
+}
+
+fn unmap(ptr: *mut u8, len: usize) {
+    match CHUNK_ALLOCATOR.get() {
+        // SAFETY: `ptr` came from this allocator's `map`.
+        Some(a) => unsafe { (a.unmap)(ptr, len, a.user) },
+        None => os_unmap(ptr, len),
+    }
+}
+
+/// Give `len` bytes at `ptr` back (the OS's pages; the host's are only
+/// zeroed): they read as zeros after.
+fn release_pages(ptr: *mut u8, len: usize) {
+    if CHUNK_ALLOCATOR.get().is_some() {
+        // SAFETY: a range of a live chunk.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    } else {
+        os_release_pages(ptr, len);
+    }
+}
+
+#[cfg(unix)]
+fn os_map_chunk(len: usize) -> *mut u8 {
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -1480,17 +1541,17 @@ fn process_memory_note() -> String {
 
 /// Give `len` bytes at `ptr` back to the OS; they read as zeros after.
 #[cfg(unix)]
-fn release_pages(ptr: *mut u8, len: usize) {
+fn os_release_pages(ptr: *mut u8, len: usize) {
     unsafe {
         libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED);
     }
 }
 
 #[cfg(not(unix))]
-fn release_pages(_ptr: *mut u8, _len: usize) {}
+fn os_release_pages(_ptr: *mut u8, _len: usize) {}
 
 #[cfg(unix)]
-fn unmap(ptr: *mut u8, len: usize) {
+fn os_unmap(ptr: *mut u8, len: usize) {
     unsafe {
         libc::munmap(ptr.cast(), len);
     }
@@ -1499,7 +1560,7 @@ fn unmap(ptr: *mut u8, len: usize) {
 /// Zeroed like `mmap`: an untouched slot must read as a poisoned header
 /// (`kind == 0`), or the slot walk would take it for a live object.
 #[cfg(not(unix))]
-fn map_chunk(len: usize) -> *mut u8 {
+fn os_map_chunk(len: usize) -> *mut u8 {
     let layout = Layout::from_size_align(len, 4096).expect("layout");
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
@@ -1509,7 +1570,7 @@ fn map_chunk(len: usize) -> *mut u8 {
 }
 
 #[cfg(not(unix))]
-fn unmap(ptr: *mut u8, len: usize) {
+fn os_unmap(ptr: *mut u8, len: usize) {
     let layout = Layout::from_size_align(len, 4096).expect("layout");
     unsafe { std::alloc::dealloc(ptr, layout) };
 }

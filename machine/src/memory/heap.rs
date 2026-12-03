@@ -161,6 +161,12 @@ pub const UNIT_ENUM_FAST: usize = 64;
 pub struct Heap {
     counts: Box<HeapCounts>,
     gc_next_threshold: usize,
+    /// Run the cycle collector on allocation pressure ([`Self::cycles_due`]);
+    /// off, only an explicit collection runs it (an embedding host that
+    /// collects between frames).
+    auto_cycles: bool,
+    /// Cycle collections run ([`Self::cycle_runs`]).
+    cycle_runs: u64,
     /// The live and resident bytes at the last release of empty chunks
     /// ([`Self::release_chunks_if_due`]).
     release_live: usize,
@@ -277,6 +283,8 @@ impl Default for Heap {
         let mut heap = Self {
             counts: Box::default(),
             gc_next_threshold: GC_NEXT_THRESHOLD,
+            auto_cycles: true,
+            cycle_runs: 0,
             release_live: 0,
             release_resident: 0,
             byte_cap: usize::MAX,
@@ -1277,7 +1285,18 @@ impl Heap {
     /// run the cycle collector.
     #[inline]
     pub fn cycles_due(&self) -> bool {
-        cfg!(feature = "rc-check") || self.counts.alloc_bytes > self.gc_next_threshold
+        cfg!(feature = "rc-check") || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)
+    }
+
+    /// Whether allocation pressure runs the cycle collector; off, only an
+    /// explicit collection does. Counts still free what has no cycle.
+    pub fn set_auto_cycles(&mut self, on: bool) {
+        self.auto_cycles = on;
+    }
+
+    /// Cycle collections run on this heap.
+    pub fn cycle_runs(&self) -> u64 {
+        self.cycle_runs
     }
 
     /// Allocate instances, enums, boxes, tuples, arrays and closures in the

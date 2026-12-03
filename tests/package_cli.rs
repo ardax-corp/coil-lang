@@ -1236,6 +1236,165 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Compile a program whose `twice` spawns and joins a Coil thread, and
+    /// run a C host that calls `setup` (the thread settings) before it loads
+    /// it, then prints `twice()` and how often its thread starter ran.
+    fn run_thread_host(name: &str, setup: &str) -> String {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir(name);
+        let entry = dir.join("par.coil");
+        std::fs::write(
+            &entry,
+            "use thread::{join, spawn};\n\nfn work() -> int {\n    return 21;\n}\n\n\
+             extern fn twice() -> int {\n    let r = match spawn(work) {\n        Ok(t) => match join(t) {\n            Ok(v) => v * 2,\n            Err(_) => -1,\n        },\n        Err(_) => -2,\n    };\n    return r;\n}\n",
+        )
+        .unwrap();
+        let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join("par.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            format!(
+                "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+                 #ifdef _WIN32\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n\
+                 typedef struct coil_runtime coil_runtime;\n\
+                 coil_runtime *coil_runtime_load(const char *path);\n\
+                 const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+                 void coil_runtime_free(coil_runtime *rt);\n\
+                 int coil_set_thread_starter(int (*start)(void (*)(void *), void *, const char *, size_t, void *), void *user);\n\
+                 int coil_set_worker_threads(unsigned n);\n\
+                 const char *coil_last_error(void);\n\
+                 static long starts;\n\
+                 typedef struct {{ void (*entry)(void *); void *arg; }} job;\n\
+                 #ifdef _WIN32\n\
+                 static DWORD WINAPI tramp(LPVOID p) {{ job j = *(job *)p; free(p); j.entry(j.arg); return 0; }}\n\
+                 #else\n\
+                 static void *tramp(void *p) {{ job j = *(job *)p; free(p); j.entry(j.arg); return NULL; }}\n\
+                 #endif\n\
+                 static int start(void (*entry)(void *), void *arg, const char *name, size_t stack, void *user) {{\n\
+                     (void)name; (void)user;\n    job *j = malloc(sizeof *j);\n    if (!j) return 1;\n    j->entry = entry;\n    j->arg = arg;\n\
+                 #ifdef _WIN32\n\
+                     HANDLE h = CreateThread(NULL, stack, tramp, j, 0, NULL);\n    if (!h) {{ free(j); return 1; }}\n    CloseHandle(h);\n\
+                 #else\n\
+                     pthread_attr_t a;\n    pthread_attr_init(&a);\n    pthread_attr_setstacksize(&a, stack);\n    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);\n\
+                     pthread_t t;\n    int rc = pthread_create(&t, &a, tramp, j);\n    pthread_attr_destroy(&a);\n    if (rc) {{ free(j); return 1; }}\n\
+                 #endif\n\
+                     __atomic_fetch_add(&starts, 1, __ATOMIC_SEQ_CST);\n    return 0;\n}}\n\
+                 typedef int64_t (*twice_fn)(void);\n\
+                 int main(int argc, char **argv) {{\n    (void)argc;\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                     {setup}\n\
+                     coil_runtime *rt = coil_runtime_load(argv[1]);\n    if (!rt) {{ printf(\"load: %s\\n\", coil_last_error()); return 1; }}\n\
+                     int late = coil_set_worker_threads(3);\n    printf(\"late %d\\n\", late);\n\
+                     twice_fn twice = (twice_fn)coil_runtime_lookup(rt, \"twice\");\n\
+                     long r = (long)twice();\n    printf(\"twice %ld\\n\", r);\n\
+                     coil_runtime_free(rt);\n\
+                     printf(\"starts %d\\n\", __atomic_load_n(&starts, __ATOMIC_SEQ_CST) > 0);\n    return 0;\n}}\n"
+            ),
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let run = Command::new(&exe).arg(dir.join("par.ccoil")).output().expect("run host");
+        let out = c_stdout(&run);
+        assert!(run.status.success(), "stdout: {out}\nstderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    /// A host starts the runtime's worker threads with its own start function.
+    #[test]
+    fn a_host_starts_the_runtime_threads() {
+        let out = run_thread_host(
+            "embed_starter",
+            "printf(\"starter %d\\n\", coil_set_thread_starter(start, NULL));\n    printf(\"again %d\\n\", coil_set_thread_starter(start, NULL));\n    printf(\"workers %d\\n\", coil_set_worker_threads(2));",
+        );
+        assert_eq!(out, "starter 1\nagain 0\nworkers 1\nlate 0\ntwice 42\nstarts 1\n");
+    }
+
+    /// With no worker threads, a spawned Coil thread runs when it is joined,
+    /// on the host's thread: the runtime starts none.
+    #[test]
+    fn a_host_runs_without_worker_threads() {
+        let out = run_thread_host(
+            "embed_no_workers",
+            "printf(\"starter %d\\n\", coil_set_thread_starter(start, NULL));\n    printf(\"workers %d\\n\", coil_set_worker_threads(0));",
+        );
+        assert_eq!(out, "starter 1\nworkers 1\nlate 0\ntwice 42\nstarts 0\n");
+    }
+
+    /// A host maps the heap's chunks with its own allocator, reads a
+    /// runtime's numbers, and runs the cycle collector itself between frames
+    /// (docs/internals/embedding.md, phase 5).
+    #[test]
+    fn a_host_allocates_heap_chunks_reads_stats_and_collects() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_stats");
+        let entry = dir.join("ring.coil");
+        std::fs::write(
+            &entry,
+            "class Node {\n    pub next: Option<Node>,\n}\n\
+             extern fn ring() -> Node {\n    let a = new Node(None);\n    let b = new Node(Some(a));\n    a.next = Some(b);\n    return a;\n}\n",
+        )
+        .unwrap();
+        let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join("ring.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+             typedef struct coil_runtime coil_runtime;\n\
+             typedef struct coil_stats { uint64_t heap_bytes, heap_limit, live_objects, collections, handles; } coil_stats;\n\
+             coil_runtime *coil_runtime_load(const char *path);\n\
+             const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+             void coil_runtime_free(coil_runtime *rt);\n\
+             void coil_runtime_stats(const coil_runtime *rt, coil_stats *out);\n\
+             int coil_runtime_collect(coil_runtime *rt);\n\
+             void coil_runtime_set_auto_collect(coil_runtime *rt, int on);\n\
+             void coil_runtime_set_heap_limit(coil_runtime *rt, uint64_t bytes);\n\
+             int coil_handle_release(uint64_t h);\n\
+             int coil_set_chunk_allocator(void *(*map)(size_t, void *), void (*unmap)(void *, size_t, void *), void *user);\n\
+             const char *coil_last_error(void);\n\
+             static long maps;\nstatic void *orig[4096], *aligned[4096];\n\
+             static void *my_map(size_t len, void *user) {\n    (void)user;\n    if (maps == 4096) return NULL;\n    void *p = calloc(1, len + 4096);\n    if (!p) return NULL;\n    void *a = (void *)(((uintptr_t)p + 4095) & ~(uintptr_t)4095);\n    orig[maps] = p;\n    aligned[maps++] = a;\n    return a;\n}\n\
+             static void my_unmap(void *p, size_t len, void *user) {\n    (void)len;\n    (void)user;\n    for (long i = 0; i < maps; i++) if (aligned[i] == p) { free(orig[i]); aligned[i] = NULL; }\n}\n\
+             typedef uint64_t (*ring_fn)(void);\n\
+             int main(int argc, char **argv) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 printf(\"alloc %d\\n\", coil_set_chunk_allocator(my_map, my_unmap, NULL));\n\
+                 coil_runtime *rt = coil_runtime_load(argv[1]);\n    if (!rt) { printf(\"load: %s\\n\", coil_last_error()); return 1; }\n\
+                 int late = coil_set_chunk_allocator(my_map, my_unmap, NULL);\n    printf(\"late %d\\n\", late);\n\
+                 coil_runtime_set_auto_collect(rt, 0);\n    coil_runtime_set_heap_limit(rt, 1 << 30);\n\
+                 ring_fn ring = (ring_fn)coil_runtime_lookup(rt, \"ring\");\n\
+                 coil_stats a, b, c;\n    coil_runtime_stats(rt, &a);\n\
+                 static uint64_t hs[1000];\n    for (int i = 0; i < 1000; i++) hs[i] = ring();\n\
+                 coil_runtime_stats(rt, &b);\n\
+                 printf(\"held %d %d %d limit %d auto %d\\n\", b.live_objects >= a.live_objects + 2000, (int)b.handles, b.heap_bytes > a.heap_bytes, b.heap_limit == (1 << 30), b.collections == a.collections);\n\
+                 for (int i = 0; i < 1000; i++) coil_handle_release(hs[i]);\n\
+                 printf(\"collect %d\\n\", coil_runtime_collect(rt));\n\
+                 coil_runtime_stats(rt, &c);\n\
+                 printf(\"after %d %d ran %d maps %d\\n\", c.live_objects < b.live_objects, (int)c.handles, c.collections > b.collections, maps > 0);\n\
+                 coil_runtime_free(rt);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let run = Command::new(&exe).arg(dir.join("ring.ccoil")).output().expect("run host");
+        assert_eq!(
+            c_stdout(&run),
+            "alloc 1\nlate 0\nheld 1 1000 1 limit 1 auto 1\ncollect 1\nafter 1 0 ran 1 maps 1\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Host code that Coil calls may call an `extern fn` back: it runs on
     /// the call Coil is in, as a C callback does.
     #[test]

@@ -661,9 +661,7 @@ fn resolve_on_pool(host: &str, port: i64, lookup: &std::sync::Arc<Lookup>) -> bo
     });
     let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
     if q.idle == 0 && q.threads < RESOLVER_THREADS {
-        let started = std::thread::Builder::new()
-            .name("coil-resolve".into())
-            .spawn(move || resolver_loop(r));
+        let started = crate::host_threads::spawn("coil-resolve", 2 * 1024 * 1024, move || resolver_loop(r));
         if started.is_ok() {
             q.threads += 1;
         } else if q.threads == 0 {

@@ -149,7 +149,7 @@ fn runtime_for(program: &ThreadProgram, start: NativeStart) -> Runtime {
 /// After `main`: join the threads it left running and stop the reactor's
 /// workers (as the runtime's run does).
 pub(crate) fn finish(rt: &mut Runtime) {
-    if crate::reactor::NO_THREADS {
+    if crate::host_threads::no_threads() {
         while rt.reactor.help_local_once() {}
     }
     crate::thread::join_undetached_threads(&rt.live_threads);

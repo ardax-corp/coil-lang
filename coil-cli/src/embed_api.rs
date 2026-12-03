@@ -122,5 +122,96 @@ macro_rules! embed_api {
             e.export(name).map_or(std::ptr::null(), |f| f as *const std::ffi::c_void)
         }
 
+        /// Write `rt`'s numbers to `out`.
+        ///
+        /// # Safety
+        /// `rt` is a live runtime; `out` is null or points to a `coil_stats`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn coil_runtime_stats(rt: *const ::machine::Embedded, out: *mut ::machine::embed::EmbedStats) {
+            // SAFETY: as the caller promises.
+            if let (Some(e), Some(out)) = (unsafe { rt.as_ref() }, unsafe { out.as_mut() }) {
+                *out = e.stats();
+            }
+        }
+
+        /// Run `rt`'s cycle collector and the `drop`s due now (between
+        /// frames, say). 1, or 0 when a call is running on it or it panicked.
+        ///
+        /// # Safety
+        /// `rt` is a live runtime.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn coil_runtime_collect(rt: *mut ::machine::Embedded) -> i32 {
+            // SAFETY: as the caller promises.
+            unsafe { rt.as_mut() }.map_or(0, |e| i32::from(e.collect()))
+        }
+
+        /// Whether allocation pressure runs `rt`'s cycle collector (1, the
+        /// default) or only `coil_runtime_collect` does (0). Objects no cycle
+        /// holds are freed when let go either way.
+        ///
+        /// # Safety
+        /// `rt` is a live runtime with no call running on it.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn coil_runtime_set_auto_collect(rt: *mut ::machine::Embedded, on: i32) {
+            // SAFETY: as the caller promises.
+            if let Some(e) = unsafe { rt.as_mut() } {
+                e.set_auto_collect(on != 0);
+            }
+        }
+
+        /// Map Coil's heap chunks with the host's allocator: `map(len, user)`
+        /// returns `len` zeroed bytes aligned to 4096 (null: out of memory),
+        /// `unmap(ptr, len, user)` takes them back; both may be called from
+        /// any thread. Call it before the first runtime starts. 1, or 0 when
+        /// it is too late or an allocator was set already.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn coil_set_chunk_allocator(
+            map: Option<unsafe extern "C" fn(usize, *mut std::ffi::c_void) -> *mut u8>,
+            unmap: Option<unsafe extern "C" fn(*mut u8, usize, *mut std::ffi::c_void)>,
+            user: *mut std::ffi::c_void,
+        ) -> i32 {
+            let (Some(map), Some(unmap)) = (map, unmap) else {
+                ::machine::embed::set_last_error("coil_set_chunk_allocator needs both functions");
+                return 0;
+            };
+            if !::machine::set_chunk_allocator(::machine::ChunkAllocator { map, unmap, user }) {
+                ::machine::embed::set_last_error("coil_set_chunk_allocator: a heap chunk was already mapped, or an allocator was set");
+                return 0;
+            }
+            1
+        }
+
+        /// Every later runtime starts its threads (reactor workers, spares,
+        /// the resolver) through `start`, which runs `entry(arg)` on a new
+        /// thread of the host's and returns 0 (non-zero: it cannot). Call it
+        /// before the first runtime starts. 1, or 0 when one was set already.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn coil_set_thread_starter(
+            start: Option<::machine::host_threads::StartThreadFn>,
+            user: *mut std::ffi::c_void,
+        ) -> i32 {
+            let Some(start) = start else {
+                ::machine::embed::set_last_error("coil_set_thread_starter needs a function");
+                return 0;
+            };
+            if !::machine::host_threads::set_thread_starter(::machine::host_threads::ThreadStarter { start, user }) {
+                ::machine::embed::set_last_error("coil_set_thread_starter: a thread starter was set already");
+                return 0;
+            }
+            1
+        }
+
+        /// The worker count of every runtime this process starts: 1 to 512,
+        /// or 0 for none (a spawned thread runs when it is joined, auto-par
+        /// on the calling thread). Before the first runtime: 1, or 0 when
+        /// too late.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn coil_set_worker_threads(n: u32) -> i32 {
+            if !::machine::host_threads::set_worker_threads(n as usize) {
+                ::machine::embed::set_last_error("coil_set_worker_threads: a runtime already started, or it was set");
+                return 0;
+            }
+            1
+        }
     };
 }

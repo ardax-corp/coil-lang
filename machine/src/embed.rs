@@ -23,6 +23,22 @@ use crate::thread::ThreadProgram;
 /// `extern fn`'s name and C entry ([`Embedded::load`]).
 pub type LoadedCode = (Arc<crate::native::NativeCode>, Vec<(String, usize)>);
 
+/// A runtime's numbers for its host (`coil_stats` in `coil.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmbedStats {
+    /// Bytes of live objects.
+    pub heap_bytes: u64,
+    /// Its heap limit; 0: none.
+    pub heap_limit: u64,
+    /// Live objects.
+    pub live_objects: u64,
+    /// Cycle collections run.
+    pub collections: u64,
+    /// Handles the host holds.
+    pub handles: u64,
+}
+
 /// A started program: its main runtime and what a driver over it takes.
 pub struct Embedded {
     /// Its id among the process's runtimes ([`RUNTIMES`]).
@@ -252,6 +268,39 @@ impl Embedded {
     /// exceeded"; `None`: no limit.
     pub fn set_heap_limit(&mut self, bytes: Option<usize>) {
         self.rt.set_heap_cap(bytes);
+    }
+
+    /// Whether allocation pressure runs the cycle collector (on by
+    /// default); off, it runs only in [`Self::collect`]. Counts still free
+    /// every object no cycle holds, as it is let go.
+    pub fn set_auto_collect(&mut self, on: bool) {
+        self.rt.heap.get_mut().set_auto_cycles(on);
+    }
+
+    /// Run the cycle collector now, and the `drop`s due, when no call is
+    /// running (a host collects between frames); false when it could not.
+    pub fn collect(&mut self) -> bool {
+        if self.busy || self.panicked {
+            return false;
+        }
+        self.on_driver(|d| {
+            d.release_handles();
+            crate::collect::collect(d);
+        });
+        true
+    }
+
+    /// What its heap holds and has done.
+    pub fn stats(&self) -> EmbedStats {
+        let heap = self.rt.heap.get();
+        let handles = runtimes().get(self.id as usize).and_then(Option::as_ref).map_or(0, |t| t.slots.iter().filter(|s| s.1.is_some()).count());
+        EmbedStats {
+            heap_bytes: heap.size() as u64,
+            heap_limit: if self.rt.heap_cap == usize::MAX { 0 } else { self.rt.heap_cap as u64 },
+            live_objects: heap.live_object_count() as u64,
+            collections: heap.cycle_runs(),
+            handles: handles as u64,
+        }
     }
 
     /// Whether a call (or the startup) panicked since [`Self::clear_panic`].

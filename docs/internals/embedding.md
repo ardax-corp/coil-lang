@@ -240,35 +240,52 @@ coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: loo
   package --emit lib` writes for the same program with `COIL_LOAD`
   defined, which declares the loader's two functions); the code cache.
 
-## Phase 2b: extern structs by pointer
+## Phase 5: the host's threads, allocator and collection
 
-```coil
-extern struct Body {
-    at: Vec2,
-    mass: int32,
-};
-
-extern fn step(Body b, float dt) -> Body { ... }   // void step(const Body *, double, Body *out);
+```c
+coil_set_chunk_allocator(map, unmap, user);   /* before the first runtime */
+coil_set_thread_starter(start, user);         /* the engine's job system starts Coil's threads */
+coil_set_worker_threads(0);                   /* or none: spawned threads run when joined */
+coil_runtime *rt = coil_runtime_load("game.ccoil");
+coil_runtime_set_auto_collect(rt, 0);         /* collect cycles only when told to */
+/* each frame */
+coil_runtime_collect(rt);
+coil_stats s;
+coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects, collections, handles */
 ```
 
-- **Types.** An `extern struct`'s name is the type of its record anywhere
-  (`Checker::parse_type_name_str_with_range`), as an `extern` signature
-  already read it. Top-level extern structs are registered before
-  signatures (`pre_register_extern_structs`), so a function above the
-  declaration may name one.
-- **Signature.** `ExportType::Struct(layout id)`. The word has code 7 for
-  it; the ids do not fit, so the C entry stores them after its argument
-  words (`thunk_body`'s `extra`) and `native::export_words` reads them back
-  (`ExportSig::with_struct_ids`).
-- **In.** A parameter is `const T *`: `Driver::export_struct_in` makes a
-  record of its bytes (`ffi::unpack_struct_from`, the layout the program's
-  start installed), owned for the call. Null fails the call.
-- **Out.** A struct result adds a trailing `T *out` parameter and the C
-  function returns `void`: `export_struct_out` packs the record there
-  (`ffi::pack_struct_into`).
-- **Header.** `--emit` writes a `typedef struct` per extern struct from
-  `Pipeline::archived_struct_layouts`, the layout the runtime uses (C's
-  natural alignment).
+- **Allocator.** `machine::set_chunk_allocator` (`memory/slab.rs`) maps
+  and unmaps the slab heap's chunks through the host's two functions
+  instead of `mmap` / `VirtualAlloc`. It is process-wide and refused once a
+  chunk was mapped (`CHUNK_MAPPED`): a chunk goes back to the allocator
+  that made it. `map` returns zeroed bytes aligned to 4096. Releasing a chunk's free pages (`release_pages`) zero-fills them when
+  the host maps, since only the OS can drop pages it gave.
+- **Collection.** `Heap::set_auto_cycles(false)` stops the allocation
+  threshold from running the cycle collector (`cycles_due`);
+  `Embedded::collect` runs a collection when no call is on the runtime
+  (false while one is, or after a panic), after releasing the handles the
+  host let go of. Counting still frees acyclic garbage at once; only cycles
+  wait for the host.
+- **Stats.** `Embedded::stats` (`EmbedStats`, `#[repr(C)]` as
+  `coil_stats`): live bytes, the heap limit (0: none), live objects, cycle
+  collections run (`Heap::cycle_runs`) and the handles the host holds.
+- **Threads.** `machine::host_threads` starts every runtime thread (the
+  reactor's workers and spares, the resolver) through `spawn`: the host's
+  `StartThreadFn` when it set one, which runs `entry(arg)` on a thread of
+  its own (the name and stack size are hints), else `std::thread`. A
+  worker started that way is joined through a done flag the entry sets
+  (`Joiner::Host`), and a panic in it is caught before it reaches the
+  host's frames. `set_worker_threads(n)` fixes the pool size before any
+  runtime reads it (`WorkerCap`, which `COIL_MAX_WORKER_THREADS` sets
+  otherwise); 0 sets `host_threads::no_threads()`, the switch a target
+  without threads (wasm) has as a constant: no workers start, a join runs
+  queued jobs on the joining thread, and auto-par finds no room and runs
+  inline.
+- **Not yet.** A time bound on one collection (a collection runs to the
+  end); buffers outside the slab (string bytes, array elements, the slab's
+  own directory) still come from the runtime library's global allocator,
+  which the host cannot replace yet; `process` output readers still use
+  `std::thread`.
 
 ## Design
 
@@ -303,7 +320,7 @@ The boundary:
 | 2b | Extern structs by pointer; an extern struct's name is its record type | done |
 | 3 | Several runtimes, per-runtime handles, teardown, heap limit (step budget, run-time grants and a per-runtime frozen arena are left: see phase 3) | done |
 | 4 | Loaded programs on the JIT, whole-program reload in place (interpreter fallback, host import table and code cache are left: see phase 4) | done |
-| 5 | Host job-system hook, `workers = 0`, bounded cycle collection per frame, allocator hooks, stats | |
+| 5 | Host thread starter, `workers = 0`, collection between frames, heap chunk allocator, stats (a time bound per collection is left: see phase 5) | done |
 | 6 | spool `kind = "lib"` / `"module"`, debug server for loaded modules, DWARF for AOT objects | |
 
 Per-module reload needs the held linkable-`.ccoil` work and comes after
