@@ -18,6 +18,7 @@
 // the methods here check them first.
 use prelude::thread::{lock_acquire, lock_release, lock_load, lock_store, rw_acquire_read, rw_acquire_write, rw_try_read, rw_try_write, rw_release_read, rw_release_write, rw_load, rw_store, freeze, atomic_new, atomic_load, atomic_store, atomic_add, atomic_swap, atomic_cas, buffer_new, buffer_get, buffer_set, buffer_fill, buffer_to_vec, buffer_copy_from};
 use thread::{LockError, Mutex, RwLock};
+use string::format;
 
 /// One value that any number of threads read at once, in place.
 ///
@@ -114,6 +115,12 @@ impl BufferElement for byte {
     }
 }
 
+/// The panic of a `SharedBuffer` index out of range, out of line.
+#[cold]
+fn out_of_range(string op, int i, int n) {
+    panic format("SharedBuffer::%s: index %i out of range for length %i", op, i, n);
+}
+
 /// A fixed number of `int`, `float` or `byte` elements that any number of
 /// threads read and write in place.
 ///
@@ -155,7 +162,7 @@ impl SharedBuffer<T: BufferElement> {
     /// Element `i`; panics past the end.
     pub fn get(int i) -> T {
         if i < 0 || i >= self.size {
-            panic "SharedBuffer::get: index out of range";
+            out_of_range("get", i, self.size);
         }
         return buffer_get(self.cells, i, T::element_kind());
     }
@@ -163,7 +170,7 @@ impl SharedBuffer<T: BufferElement> {
     /// Store `value` at element `i`; panics past the end.
     pub fn set(int i, T value) {
         if i < 0 || i >= self.size {
-            panic "SharedBuffer::set: index out of range";
+            out_of_range("set", i, self.size);
         }
         buffer_set(self.cells, i, value, T::element_kind());
     }
