@@ -754,8 +754,9 @@ the [JIT runner](#jit-runner) instead):
    release workflow runs: the library, its length, `COILRT\0\1`), written once to
    `<cache>/runtime/<sha256 prefix>/` (`package_app::embedded_runtime`), else the file
    beside `coil` (a cargo build). `--strip-symbols` (`debug` by default, `none`, `all`)
-   sets what the linker strips: the runtime's DWARF, then its symbol table. Coil's
-   backtraces read the program's line table (`-g`), so stripping keeps them. The object
+   sets what the linker strips: the DWARF (the runtime's, and the program's, which
+   `none` keeps for a native debugger: embedding.md, phase 6), then the symbol table.
+   Coil's backtraces read the program's own line table (`-g`), so stripping keeps them. The object
    defines `main` when the program has one; it calls `coil-rt`'s `coil_rt_main`, which
    calls `machine::native::install_aot` with those symbols, then hands
    `coil_aot_package` to `coil_cli::run_linked_package`, and the driver runs it
