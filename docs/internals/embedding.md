@@ -287,6 +287,33 @@ coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects
   which the host cannot replace yet; `process` output readers still use
   `std::thread`.
 
+## Phase 6: building for a host, and native debuggers
+
+- **spool.** `[package] kind = "lib"` makes `spool build` run `coil package
+  --emit lib` into `target/lib<name>.a` (the header beside it);
+  `kind = "module"` runs `coil compile` into `target/<name>.ccoil` for
+  `coil_runtime_load`. Neither runs with `spool run` (spool README,
+  "Embedding").
+- **DWARF.** An object for the host's link (`--emit obj` / `lib`), or an
+  executable linked with `--strip-symbols none`, carries DWARF for the
+  Coil code (`coil_native::dwarf`): one compile unit, a `DW_TAG_subprogram`
+  per compiled body (its Coil name, `name (defer)` for a cleanup pad) and a
+  line table. `Lower::at` gives each op's instructions a Cranelift
+  `SourceLoc` that indexes the function's own `DebugLoc` table (a
+  terminator gets its block's `term_loc`); `compile_job` maps the
+  machine code's source ranges back to `DebugLoc`s (`image::Func::lines`),
+  and `dwarf::write` turns them into lines with `ProgramDebug::line_of`.
+  Addresses are relocations against the function symbols; offsets between
+  debug sections are relocations on ELF and COFF and plain numbers on
+  Mach-O, whose linker leaves DWARF in the objects. A native debugger then
+  stops at `file.coil:line` and names the Coil frame. Lines are as exact as
+  the code keeps them: Cranelift's optimizer drops the location of pure
+  instructions it moves, so a line's first address is often its first call,
+  check or branch.
+- **Not yet.** A debug server for loaded modules (`coil debug` attached to
+  a host, or the JIT code registered with a native debugger's JIT
+  interface); variables and types in the DWARF.
+
 ## Design
 
 One C API (`coil.h`), two loaders behind it:
@@ -321,7 +348,7 @@ The boundary:
 | 3 | Several runtimes, per-runtime handles, teardown, heap limit (step budget, run-time grants and a per-runtime frozen arena are left: see phase 3) | done |
 | 4 | Loaded programs on the JIT, whole-program reload in place (interpreter fallback, host import table and code cache are left: see phase 4) | done |
 | 5 | Host thread starter, `workers = 0`, collection between frames, heap chunk allocator, stats (a time bound per collection is left: see phase 5) | done |
-| 6 | spool `kind = "lib"` / `"module"`, debug server for loaded modules, DWARF for AOT objects | |
+| 6 | spool `kind = "lib"` / `"module"`, DWARF for AOT objects (a debug server for loaded modules is left: see phase 6) | done |
 
 Per-module reload needs the held linkable-`.ccoil` work and comes after
 phase 4 only if whole-program reload is too slow.
