@@ -3663,6 +3663,8 @@ impl<'a> Lower<'a> {
         self.b.ins().call(self.collect, &[self.ctx]);
         // Its `drop`s may resize an array.
         self.drop_views();
+        // A heap still over its cap after a full collection stops the call.
+        self.bail_on_helper();
         self.b.ins().jump(go, &[]);
         self.b.switch_to_block(go);
     }
