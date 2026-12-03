@@ -949,6 +949,12 @@ impl VirtualModules {
                 ("rw_load", "rw_load"),
                 ("rw_store", "rw_store"),
                 ("freeze", common::THREAD_FREEZE_NATIVE),
+                ("atomic_new", common::THREAD_ATOMIC_NEW_NATIVE),
+                ("atomic_load", common::THREAD_ATOMIC_LOAD_NATIVE),
+                ("atomic_store", common::THREAD_ATOMIC_STORE_NATIVE),
+                ("atomic_add", common::THREAD_ATOMIC_ADD_NATIVE),
+                ("atomic_swap", common::THREAD_ATOMIC_SWAP_NATIVE),
+                ("atomic_cas", common::THREAD_ATOMIC_CAS_NATIVE),
             ]),
         );
 

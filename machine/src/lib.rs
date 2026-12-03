@@ -19,6 +19,7 @@ pub mod env;
 mod simd;
 mod ffi;
 pub mod frozen;
+pub mod atomics;
 pub mod c_strings;
 pub mod float_bits;
 pub mod fs;

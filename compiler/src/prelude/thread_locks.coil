@@ -10,7 +10,10 @@
 // `thread::Shared` is here too: a handle to a value frozen once in the
 // process-wide arena (`prelude::thread::freeze`, `machine/src/frozen.rs`),
 // which every thread reads in place.
-use prelude::thread::{lock_acquire, lock_release, lock_load, lock_store, rw_acquire_read, rw_acquire_write, rw_try_read, rw_try_write, rw_release_read, rw_release_write, rw_load, rw_store, freeze};
+//
+// `thread::Atomic` is here too: an `int` cell every thread reads and
+// writes in place (`prelude::thread::atomic_*`, `machine/src/atomics.rs`).
+use prelude::thread::{lock_acquire, lock_release, lock_load, lock_store, rw_acquire_read, rw_acquire_write, rw_try_read, rw_try_write, rw_release_read, rw_release_write, rw_load, rw_store, freeze, atomic_new, atomic_load, atomic_store, atomic_add, atomic_swap, atomic_cas};
 use thread::{LockError, Mutex, RwLock};
 
 /// One value that any number of threads read at once, in place.
@@ -33,6 +36,53 @@ impl Shared<T: Sync> {
     /// The shared value.
     pub fn get() -> readonly T {
         return self.value;
+    }
+}
+
+/// An `int` that any number of threads read and write in place, with
+/// sequentially consistent ordering.
+///
+/// The handle crosses `spawn` (as an argument or a `use` capture) and
+/// channels as one word, and every thread sees the same cell. Use it for
+/// counters, flags and a work index that several threads share.
+readonly class Atomic {
+    cell: Mutex<int>,
+}
+
+impl Atomic {
+    /// A new cell holding `value`.
+    pub static fn new(int value) -> Atomic {
+        return new Atomic(atomic_new(value));
+    }
+
+    /// The current value.
+    pub fn load() -> int {
+        return atomic_load(self.cell);
+    }
+
+    /// Make `value` the current value.
+    pub fn store(int value) {
+        atomic_store(self.cell, value);
+    }
+
+    /// Add `delta` (wrapping on overflow) and return the value before.
+    pub fn add(int delta) -> int {
+        return atomic_add(self.cell, delta);
+    }
+
+    /// Make `value` the current value and return the value before.
+    pub fn swap(int value) -> int {
+        return atomic_swap(self.cell, value);
+    }
+
+    /// Store `new` if the current value is `expected`: `Ok(expected)` when
+    /// it did, else `Err` with the value it found.
+    pub fn compare_exchange(int expected, int new) -> Result<int, int> {
+        let seen = atomic_cas(self.cell, expected, new);
+        if seen == expected {
+            return Ok(seen);
+        }
+        return Err(seen);
     }
 }
 

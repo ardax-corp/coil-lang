@@ -139,6 +139,29 @@ The copy keeps the `spawn` walk's limits: a value whose graph closes a cycle
 is refused (`NotSendable`, a panic in `Shared::new`); one that reaches an
 object twice (a DAG) gets a copy per name.
 
+## Atomic
+
+`thread::Atomic` is an `int` that every thread holding it reads and writes
+in place, for counters, flags and a shared work index. It is a
+`readonly class` of one private field in `thread_locks`, next to `Shared`,
+so `use thread::Atomic` reaches it the same way. Its field is a
+`Mutex<int>` handle, which is `Send` and `Sync` whatever it holds, so
+`Atomic` is both by the structural rules, and it crosses `spawn`, `use`
+captures and channels as the handle does: by the `Arc` under it, never by
+a copy of the cell.
+
+The cell is not the lock's guarded value: `MutexInner` carries an
+`AtomicI64` beside it (`MutexInner::atomic`), which the lock never takes.
+`Atomic::new` calls `prelude::thread::atomic_new` (host native **233**,
+archive 8.32; `machine/src/atomics.rs`), which makes a fresh lock with the
+cell set. `load`, `store`, `add`, `swap` and `compare_exchange` are natives
+234 to 238. Every operation is sequentially consistent; `add` wraps on
+overflow and returns the value before, and `compare_exchange` returns
+`Ok(expected)` when it stored, else `Err` with the value it found.
+
+The natives carry `THREAD` effects, so no pass moves, merges or drops a
+call. A later step lowers them to inline atomics in native code (#3006).
+
 ## Thread heaps that share objects (B2)
 
 The plan (option B, step B2) keeps a heap per thread and lets threads name

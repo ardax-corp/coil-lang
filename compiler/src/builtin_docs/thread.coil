@@ -166,6 +166,54 @@ impl Shared<T> {
     pub fn get() -> readonly T {}
 }
 
+/// An `int` that any number of threads read and write in place, made by
+/// `Atomic::new`.
+///
+/// Every operation is atomic and sequentially consistent. The handle
+/// crosses `spawn` (as an argument or a `use` capture) and channels as one
+/// word, and every thread sees the same cell: use it for counters, flags
+/// and a work index shared by several threads. `Atomic` is `Send` and
+/// `Sync`.
+///
+/// # Examples
+///
+/// ```
+/// use thread::{spawn, join, Atomic};
+/// # use tests::assert;
+/// let hits = Atomic::new(0);
+/// let t = match spawn(fn (int n) use (hits) => hits.add(n), 5) {
+///     Result::Ok(t) => t,
+///     Result::Err(_) => panic "spawn failed",
+/// };
+/// let _ = join(t);
+/// let _ = hits.add(1);
+/// assert!(hits.load() == 6);
+/// assert!(hits.compare_exchange(6, 10) == Ok(6));
+/// assert!(hits.compare_exchange(6, 11) == Err(10));
+/// ```
+class Atomic {}
+
+impl Atomic {
+    /// A new cell holding `value`.
+    pub static fn new(int value) -> Atomic {}
+
+    /// The current value.
+    pub fn load() -> int {}
+
+    /// Make `value` the current value.
+    pub fn store(int value) {}
+
+    /// Add `delta` (wrapping on overflow) and return the value before.
+    pub fn add(int delta) -> int {}
+
+    /// Make `value` the current value and return the value before.
+    pub fn swap(int value) -> int {}
+
+    /// Store `new` if the current value is `expected`: `Ok(expected)` when
+    /// it did, else `Err` with the value it found.
+    pub fn compare_exchange(int expected, int new) -> Result<int, int> {}
+}
+
 /// Why starting, joining or detaching a thread failed.
 ///
 /// Channel functions report a `ChannelError` and lock functions a
