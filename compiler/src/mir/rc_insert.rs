@@ -1088,6 +1088,11 @@ impl Pass {
     fn borrow_loads_of_live_holders(&mut self, func: &MirFunc, quiet: &HashSet<ValueId>) {
         let live_in = self.live_in(func);
         let used = used_values(func);
+        // A load borrowed here lives only as long as the owned root that
+        // keeps its holder: a load from it must end before that root's last
+        // use, not just before its holder's (#3000). What was borrowed
+        // before (a parameter, a load from one) lives for the whole call.
+        let mut keeper: HashMap<ValueId, ValueId> = HashMap::new();
         let mut changed = true;
         while changed {
             changed = false;
@@ -1127,9 +1132,13 @@ impl Pass {
                     }
                     let rest = &block.insts[ii + 1..];
                     let Some(last) = rest.iter().rposition(|i| i.operands().contains(&dest)) else { continue };
-                    let kept = self.borrowed.contains(&h) || live_after[ii + 1 + last].contains(&h);
+                    let owner = keeper.get(&h).copied().unwrap_or(h);
+                    let kept = (self.borrowed.contains(&owner) && !keeper.contains_key(&owner)) || live_after[ii + 1 + last].contains(&owner);
                     if kept && rest[..=last].iter().all(|i| if i.operands().contains(&dest) { reads_only(i, dest, quiet) } else { !may_write_words(i, quiet) }) {
                         self.borrowed.insert(dest);
+                        if !(self.borrowed.contains(&owner) && !keeper.contains_key(&owner)) {
+                            keeper.insert(dest, owner);
+                        }
                         changed = true;
                     }
                 }

@@ -1,0 +1,52 @@
+// A read through a chain of loads from a local (`w.tables[i].worlds[j]`)
+// whose last index is itself read from that local: the local's last use
+// comes before the chain's last read, and the chain's loads must keep their
+// own counts past it (#3000).
+use tests::assert;
+
+readonly class M {
+    pub v: int,
+}
+
+class Table {
+    pub ids: Vec<int>,
+    pub worlds: Vec<M>,
+}
+
+class W {
+    pub tables: Vec<Table>,
+    pub table_of: Vec<int>,
+    pub row_of: Vec<int>,
+}
+
+impl W {
+    pub fn spawn() -> int {
+        let id = self.table_of.len();
+        self.table_of.push(0);
+        self.row_of.push(0);
+        if self.tables.len() == 0 {
+            let ids: Vec<int> = [];
+            let ws: Vec<M> = [];
+            self.tables.push(new Table(ids, ws));
+        }
+        self.tables[0].ids.push(id);
+        self.tables[0].worlds.push(new M(id + 7));
+        self.row_of[id] = self.tables[0].ids.len() - 1;
+        return id;
+    }
+}
+
+test("nested element read indexed by reads of the same local") {
+    let w = new W([], [], []);
+    let a = w.spawn();
+    let cached = w.tables[w.table_of[a]].worlds[w.row_of[a]];
+    assert!(cached.v == 7);
+}
+
+test("the last index read from the local") {
+    let w = new W([], [], []);
+    w.spawn();
+    let b = w.spawn();
+    let cached = w.tables[0].worlds[w.row_of[b]];
+    assert!(cached.v == 8);
+}
