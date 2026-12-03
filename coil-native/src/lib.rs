@@ -3538,6 +3538,11 @@ struct Lower<'a> {
     /// is never written once made; a value the body also reads or writes
     /// as a class's fields is left out.
     payload_views: HashMap<ValueId, (Variable, Variable)>,
+    /// The `tag | payload length << 32` word of each [`Self::payload_views`]
+    /// scrutinee, taken at its first tag test after the value is defined
+    /// ([`UNKNOWN_TAG`] until then): a match's later arm tests compare it
+    /// without reading the object's layout again.
+    tag_views: HashMap<ValueId, Variable>,
     /// Objects this body reads or writes fields of in two or more blocks:
     /// `(pointer, length)` of their slot words, taken at the first field
     /// access after the value is defined (length 0 until then), so the
@@ -3797,6 +3802,7 @@ impl<'a> Lower<'a> {
             views: HashMap::new(),
             str_views: HashMap::new(),
             payload_views: HashMap::new(),
+            tag_views: HashMap::new(),
             product_views: HashMap::new(),
             block_views: HashMap::new(),
             lane_views: HashMap::new(),
@@ -3862,6 +3868,10 @@ impl<'a> Lower<'a> {
         if let Some(&(_, len)) = self.payload_views.get(&v).or_else(|| self.product_views.get(&v)) {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.b.def_var(len, zero);
+        }
+        if let Some(&tag) = self.tag_views.get(&v) {
+            let unknown = self.b.ins().iconst(types::I64, UNKNOWN_TAG);
+            self.b.def_var(tag, unknown);
         }
     }
 
@@ -5795,12 +5805,17 @@ impl<'a> Lower<'a> {
         self.root_handles = root_handles(f);
         self.in_range = in_range_steps(f);
         self.payload_views.clear();
+        self.tag_views.clear();
         for s in payload_scrutinees(f) {
             let vars = (self.b.declare_var(types::I64), self.b.declare_var(types::I64));
             let zero = self.b.ins().iconst(types::I64, 0);
             self.b.def_var(vars.0, zero);
             self.b.def_var(vars.1, zero);
             self.payload_views.insert(s, vars);
+            let tag = self.b.declare_var(types::I64);
+            let unknown = self.b.ins().iconst(types::I64, UNKNOWN_TAG);
+            self.b.def_var(tag, unknown);
+            self.tag_views.insert(s, tag);
         }
         self.product_views.clear();
         for o in field_objects(f) {
@@ -8124,6 +8139,22 @@ impl<'a> Lower<'a> {
         self.b.block_params(done)[0]
     }
 
+    /// [`Self::enum_tag_word`] of `o`, read once per value: the word `var`
+    /// holds when a tag test of `o` ran before, else read and kept there.
+    fn cached_tag_word(&mut self, o: cranelift_codegen::ir::Value, view: Option<(Variable, Variable)>, var: Variable) -> cranelift_codegen::ir::Value {
+        let (read, done) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(done, types::I64);
+        let known = self.b.use_var(var);
+        let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, known, UNKNOWN_TAG);
+        self.b.ins().brif(unknown, read, &[], done, &[known.into()]);
+        self.b.switch_to_block(read);
+        let tl = self.enum_tag_word(o, view);
+        self.b.def_var(var, tl);
+        self.b.ins().jump(done, &[tl.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+
     /// Word `slot` of product object `o`, read in place
     /// ([`Self::product_slot`]). Only a compiler bug reads a slot of
     /// anything else, or past the object: that bails (a panic).
@@ -9612,7 +9643,10 @@ impl<'a> Lower<'a> {
                         // match with another payload width than the arm
                         // binds is left to the runtime.
                         let view = self.payload_views.get(scrutinee).copied();
-                        let tl = self.enum_tag_word(s, view);
+                        let tl = match self.tag_views.get(scrutinee).copied() {
+                            Some(var) => self.cached_tag_word(s, view, var),
+                            None => self.enum_tag_word(s, view),
+                        };
                         let not_enum = self.b.ins().icmp_imm_s(IntCC::Equal, tl, -1);
                         self.bail_if(not_enum, TRAP_HELPER);
                         let low = self.b.ins().band_imm_u(tl, 0xffff_ffff);
@@ -9644,6 +9678,10 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 }
+
+/// A [`Lower::tag_views`] word no tag test has taken yet: no enum's tag
+/// word (that is `-1` for a non-enum, else a tag and length below 2^48).
+const UNKNOWN_TAG: i64 = i64::MIN;
 
 /// The objects `f` reaches fields of (a field read, a field store, a
 /// field's copy test) at two or more places, in two or more blocks or with a
