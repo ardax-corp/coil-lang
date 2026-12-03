@@ -1,0 +1,38 @@
+// CPU: inner loops that allocate nothing (a byte scan, an int sum) inside
+// an outer loop that allocates a piece per round. Only the outer loop
+// polls for a due collection: nothing in the inner ones can make one due.
+use io::sync::println;
+use string::format;
+
+fn count_byte(string s, byte b) -> int {
+    let n = 0;
+    let i = 0;
+    while i < s.len() {
+        if s[i] == b {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn main() {
+    let line = "the quick brown fox jumps over the lazy dog and runs far away";
+    let total = 0;
+    let round = 0;
+    let parts: Vec<string> = Vec::new();
+    while round < 100000 {
+        total = total + count_byte(line, line[3]);
+        let k = 0;
+        while k < 16 {
+            total = total + k * round % 7;
+            k = k + 1;
+        }
+        parts.push(format("%i", round % 10));
+        if parts.len() > 64 {
+            parts = Vec::new();
+        }
+        round = round + 1;
+    }
+    let _ = println(format("%i %i", total, parts.len()));
+}

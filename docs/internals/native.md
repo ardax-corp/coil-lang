@@ -185,7 +185,9 @@ interpreter's frames do not use the machine stack, and its limit is
 
 ## Calls and collections
 
-A safepoint is the entry and loop headers of a body that may allocate, taken when
+A safepoint is the entry of a body that may allocate and the headers of its loops
+that hold an op that may allocate or call (only an allocation makes work due, so a
+loop without one, such as a byte scan, polls nowhere), taken when
 an allocation found work due (`NativeCtx::gc_due`: a `drop` counts left due, or the
 cycle collector on allocation pressure), and inside helpers that may run code. Nothing
 moves, so native code keeps its words in registers across them; only array views are

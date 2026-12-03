@@ -995,6 +995,39 @@ fn define_all<M: Module>(
     Ok(Ok((ids, defined, sites)))
 }
 
+/// Whether the natural loop of the back edge `src` -> `header` (the
+/// blocks that reach `src` without passing `header`) has an op that may
+/// allocate, or a call (its callee may).
+fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
+    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    for blk in &f.blocks {
+        let targets: Vec<BlockId> = match &blk.term {
+            Some(Terminator::Jump { dest }) => vec![*dest],
+            Some(Terminator::Br { taken, not_taken, .. }) | Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
+            _ => Vec::new(),
+        };
+        for t in targets {
+            preds.entry(t).or_default().push(blk.id);
+        }
+    }
+    let mut body: HashSet<BlockId> = HashSet::from([header]);
+    let mut work = vec![src];
+    while let Some(b) = work.pop() {
+        if body.insert(b) {
+            work.extend(preds.get(&b).into_iter().flatten().copied());
+        }
+    }
+    f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts).any(|inst| match inst {
+        // A byte read in place.
+        MirInst::HostInvoke { native_id, .. } if *native_id == common::STRING_BYTE_AT_ID => false,
+        MirInst::Call { .. } | MirInst::Cow { .. } | MirInst::VecLoop { .. } => true,
+        _ => {
+            let p = inst.props();
+            p.allocates || p.gc_edge
+        }
+    })
+}
+
 /// A function lowered to Cranelift IR, waiting to compile.
 struct Job {
     id: FuncId,
@@ -6026,6 +6059,7 @@ impl<'a> Lower<'a> {
         // safepoints too.
         let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
         let mut headers = HashSet::new();
+        let mut back = Vec::new();
         if gc {
             for (i, blk) in f.blocks.iter().enumerate() {
                 let targets: Vec<BlockId> = match &blk.term {
@@ -6034,8 +6068,15 @@ impl<'a> Lower<'a> {
                     Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
                     _ => Vec::new(),
                 };
-                headers.extend(targets.into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)));
+                for t in targets.into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
+                    back.push((t, blk.id));
+                }
             }
+            // A loop with nothing in it that allocates leaves `gc_due` as
+            // it found it (only an allocation sets it): it polls at none of
+            // its headers, and a collection due on entry waits for the next
+            // safepoint past it.
+            headers.extend(back.iter().filter(|&&(h, src)| loop_allocates(f, h, src)).map(|&(h, _)| h));
         }
         // A loop that may run forever with no call in it polls the stack
         // limit at its header as an entry does, so a cancelled

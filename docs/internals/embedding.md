@@ -181,7 +181,8 @@ coil_runtime_free(a);                        /* a's handles released, drops run 
   panics with "heap limit exceeded". Interpreted code stops at its next step
   charge; compiled code charges no fuel, so the collection hook
   (`Driver::host_collect`) sets the call's trap to `TRAP_BUDGET` and the
-  safepoint (loop headers and entries of bodies that may collect) bails
+  safepoint (entries of bodies that may collect, and their loop headers
+  with an op that may allocate) bails
   right after it. `coil_runtime_clear_panic` re-arms the limit.
 - **Not yet.** A step budget: compiled code has no step polls, and adding
   them to every loop header costs the hot path; it waits for phase 5's
