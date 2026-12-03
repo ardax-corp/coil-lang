@@ -885,7 +885,7 @@ impl Compiler {
                         let mut operands = vec![O::Static(lib), O::Static(func), O::Static(addr)];
                         operands.extend(items);
                         let owned_free = self.extern_owned_free(func);
-                        return Some(crate::mir::HirFfi { op: MirFfiOp::Invoke, operand: 0, operands, unwrap: true, niche: None, extern_sig: Some(sig), owned_free });
+                        return Some(crate::mir::HirFfi { op: MirFfiOp::Invoke, operand: 0, operands, extern_sig: Some(sig), owned_free });
                     }
                     operands.extend([O::Static(lib), O::Static(func), O::Tuple(items)]);
                 } else {
@@ -909,20 +909,11 @@ impl Compiler {
             }
             _ => return None,
         };
-        let unwrap = matches!(builtin, HirBuiltin::Ffi { .. });
-        // The runtime pushes a boxed `Result`; a niche-shaped one converts.
-        let niche = match Self::hir_call_rep(&emit.plan.calls[&id.0]) {
-            _ if unwrap => None,
-            Rep::Word(ValueLayout::NicheUnitResult) => Some(crate::mir::MirTy::NicheOpt),
-            Rep::Word(ValueLayout::NicheResult) => Some(crate::mir::MirTy::NicheRes),
-            Rep::Word(ValueLayout::Boxed) => None,
-            _ => return None,
-        };
         let owned_free = match builtin {
             HirBuiltin::Ffi { func, .. } => self.extern_owned_free(func),
             _ => None,
         };
-        Some(crate::mir::HirFfi { op, operand, operands, unwrap, niche, extern_sig: None, owned_free })
+        Some(crate::mir::HirFfi { op, operand, operands, extern_sig: None, owned_free })
     }
 
     /// An `#[owned]` extern's free function, as the operand of its address:
