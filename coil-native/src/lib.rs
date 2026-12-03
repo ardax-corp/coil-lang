@@ -11,6 +11,7 @@
 //! interpreter.
 #![cfg(not(target_family = "wasm"))]
 
+mod dwarf;
 mod image;
 pub mod section;
 
@@ -323,7 +324,25 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         host_group_table(&mut module, bodies)?;
         ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())?;
         define_entry_points(&mut module, entry, body_ids)?;
-        let bytes = module.finish().emit().map_err(|e| e.to_string())?;
+        let mut product = module.finish();
+        if let Some(debug) = &entry.debug {
+            let mut names = HashMap::new();
+            for (&i, &id) in &ids.imp {
+                names.insert(id, bodies[i].name.clone());
+            }
+            for (&i, &id) in &ids.pad {
+                names.insert(id, format!("{} (defer)", bodies[i].name));
+            }
+            let mut funcs: Vec<dwarf::DebugFunc> = ids
+                .lines
+                .take()
+                .into_iter()
+                .filter_map(|(id, len, lines)| Some(dwarf::DebugFunc { symbol: product.function_symbol(id), name: names.get(&id)?.clone(), len, lines }))
+                .collect();
+            funcs.sort_by(|a, b| a.name.cmp(&b.name));
+            dwarf::write(&mut product.object, &funcs, debug)?;
+        }
+        let bytes = product.emit().map_err(|e| e.to_string())?;
         return Ok(AotObject { bytes, compiled, refused });
     }
 }
@@ -338,6 +357,9 @@ pub struct AotEntryPoints {
     /// The program's `extern fn`s: each a C function of its name that
     /// calls the runtime's `coil_native_export` on its body.
     pub exports: Vec<common::ExportedFn>,
+    /// The program's debug info: write DWARF for the code (function names,
+    /// source lines) into the object. `None`: none.
+    pub debug: Option<common::ProgramDebug>,
 }
 
 /// Define `entry`'s `main` and exports in `module`.
@@ -699,7 +721,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -848,12 +870,13 @@ fn define_all<M: Module>(
                     lower.b.finalize(fcfg);
                 }
                 ids.runtime_ffi.set(ids.runtime_ffi.get() | lower.runtime_ffi);
-                r
+                r.map(|()| std::mem::take(&mut lower.src_locs))
             };
-            if let Err(why) = lowered {
-                return Err((i, why));
-            }
-            submit(Job::take(ids.imp[&i], i, "", &mut ctx));
+            let locs = match lowered {
+                Ok(locs) => locs,
+                Err(why) => return Err((i, why)),
+            };
+            submit(Job::take(ids.imp[&i], i, "", &mut ctx).with_locs(locs));
             module.clear_context(&mut ctx);
 
             if let (Some(pad), Some(&pad_id)) = (body.mir.cleanup.as_deref(), ids.pad.get(&i)) {
@@ -869,12 +892,13 @@ fn define_all<M: Module>(
                         lower.b.finalize(fcfg);
                     }
                     ids.runtime_ffi.set(ids.runtime_ffi.get() | lower.runtime_ffi);
-                    r
+                    r.map(|()| std::mem::take(&mut lower.src_locs))
                 };
-                if let Err(why) = lowered {
-                    return Err((i, format!("cleanup pad: {why}")));
-                }
-                submit(Job::take(pad_id, i, " pad", &mut ctx));
+                let locs = match lowered {
+                    Ok(locs) => locs,
+                    Err(why) => return Err((i, format!("cleanup pad: {why}"))),
+                };
+                submit(Job::take(pad_id, i, " pad", &mut ctx).with_locs(locs));
                 module.clear_context(&mut ctx);
             }
 
@@ -890,10 +914,13 @@ fn define_all<M: Module>(
         return Ok(Err(failed));
     }
     for done in done {
-        let func = match done {
+        let mut func = match done {
             Ok(func) => func,
             Err(failed) => return Ok(Err(failed)),
         };
+        if !func.lines.is_empty() {
+            ids.lines.borrow_mut().push((func.id, func.bytes.len() as u32, std::mem::take(&mut func.lines)));
+        }
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
         if let Some(r) = recorder.as_deref_mut() {
             r.add(func);
@@ -910,13 +937,20 @@ struct Job {
     owner: usize,
     /// What it is of that body, for an error.
     part: &'static str,
+    /// What its instructions' `SourceLoc`s index ([`Lower::at`]).
+    locs: Vec<common::DebugLoc>,
 }
 
 impl Job {
     /// The function `ctx` holds, leaving it empty.
     fn take(id: FuncId, owner: usize, part: &'static str, ctx: &mut cranelift_codegen::Context) -> Self {
         let func = std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new());
-        Self { id, func, owner, part }
+        Self { id, func, owner, part, locs: Vec::new() }
+    }
+
+    fn with_locs(mut self, locs: Vec<common::DebugLoc>) -> Self {
+        self.locs = locs;
+        self
     }
 }
 
@@ -930,7 +964,25 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
     if let Err(e) = ctx.compile(isa, &mut plane) {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
     }
-    image::Func::of(job.id, ctx).ok_or((job.owner, "cranelift: no code".to_string()))
+    let mut func = image::Func::of(job.id, ctx).ok_or((job.owner, "cranelift: no code".to_string()))?;
+    if !job.locs.is_empty()
+        && let Some(code) = ctx.compiled_code()
+    {
+        let base = ctx.func.params.base_srcloc();
+        func.lines = code
+            .buffer
+            .get_srclocs_sorted()
+            .iter()
+            .filter_map(|m| {
+                let loc = if m.loc.is_rel() { m.loc.as_rel().expand(base) } else { m.loc.as_abs() };
+                if loc.is_default() {
+                    return None;
+                }
+                job.locs.get(loc.bits() as usize).map(|&l| (m.start, m.end, l))
+            })
+            .collect();
+    }
+    Ok(func)
 }
 
 /// Functions a thread should have to itself before another is worth starting.
@@ -2096,7 +2148,13 @@ struct Ids {
     /// Set when a lowered body calls an extern function through the
     /// runtime's libffi call ([`Lower::runtime_extern_call`]).
     runtime_ffi: std::cell::Cell<bool>,
+    /// Each compiled function's code size and source lines, for DWARF
+    /// ([`dwarf::write`]).
+    lines: std::cell::RefCell<Vec<(FuncId, u32, CodeLines)>>,
 }
+
+/// A function's code ranges and their source locations: `(start, end, loc)`.
+type CodeLines = Vec<(u32, u32, common::DebugLoc)>;
 
 /// [`CbIds`] a body uses, and its code pointers' body ids.
 struct CbRefs {
@@ -2815,6 +2873,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         va_call_f,
         cb,
         runtime_ffi: Default::default(),
+        lines: Default::default(),
     })
 }
 
@@ -3230,6 +3289,10 @@ struct Lower<'a> {
     direct_externs: bool,
     /// This body calls an extern function through the runtime.
     runtime_ffi: bool,
+    /// The source locations its instructions carry: a `SourceLoc` is an
+    /// index into it ([`Lower::at`]).
+    src_locs: Vec<common::DebugLoc>,
+    src_keys: HashMap<common::DebugLoc, u32>,
     cow: FuncRef,
     cow_field: FuncRef,
     cow_index: FuncRef,
@@ -3591,6 +3654,8 @@ impl<'a> Lower<'a> {
             body_id: None,
             cur_loc: None,
             cur_site: None,
+            src_locs: Vec::new(),
+            src_keys: HashMap::new(),
             views: HashMap::new(),
             str_views: HashMap::new(),
             payload_views: HashMap::new(),
@@ -5563,6 +5628,24 @@ impl<'a> Lower<'a> {
     fn at(&mut self, loc: Option<common::DebugLoc>) {
         self.cur_loc = loc;
         self.cur_site = None;
+        self.src_at(loc.unwrap_or(common::DebugLoc::unknown()));
+    }
+
+    /// The source location of the code lowered next, for DWARF
+    /// ([`dwarf::write`]): a `SourceLoc` indexing [`Self::src_locs`].
+    fn src_at(&mut self, loc: common::DebugLoc) {
+        let src = match Some(loc).filter(|l| l.is_known()) {
+            Some(l) => {
+                let next = self.src_locs.len() as u32;
+                let k = *self.src_keys.entry(l).or_insert(next);
+                if k == next {
+                    self.src_locs.push(l);
+                }
+                cranelift_codegen::ir::SourceLoc::new(k)
+            }
+            None => cranelift_codegen::ir::SourceLoc::default(),
+        };
+        self.b.set_srcloc(src);
     }
 
     fn body(&mut self, f: &MirFunc) -> Result<(), String> {
@@ -5789,6 +5872,8 @@ impl<'a> Lower<'a> {
                 drop_transfer(inst, &viewed, &mut self.maybe_dropped);
             }
             self.at(None);
+            // A terminator has no site of its own, but its code is its line.
+            self.src_at(f.term_loc(blk.id));
             if !tail {
                 self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?;
             }
