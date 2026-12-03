@@ -1236,6 +1236,96 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Compile a program whose `twice` spawns and joins a Coil thread, and
+    /// run a C host that calls `setup` (the thread settings) before it loads
+    /// it, then prints `twice()` and how often its thread starter ran.
+    fn run_thread_host(name: &str, setup: &str) -> String {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir(name);
+        let entry = dir.join("par.coil");
+        std::fs::write(
+            &entry,
+            "use thread::{join, spawn};\n\nfn work() -> int {\n    return 21;\n}\n\n\
+             extern fn twice() -> int {\n    let r = match spawn(work) {\n        Ok(t) => match join(t) {\n            Ok(v) => v * 2,\n            Err(_) => -1,\n        },\n        Err(_) => -2,\n    };\n    return r;\n}\n",
+        )
+        .unwrap();
+        let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join("par.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            format!(
+                "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+                 #ifdef _WIN32\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n\
+                 typedef struct coil_runtime coil_runtime;\n\
+                 coil_runtime *coil_runtime_load(const char *path);\n\
+                 const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+                 void coil_runtime_free(coil_runtime *rt);\n\
+                 int coil_set_thread_starter(int (*start)(void (*)(void *), void *, const char *, size_t, void *), void *user);\n\
+                 int coil_set_worker_threads(unsigned n);\n\
+                 const char *coil_last_error(void);\n\
+                 static long starts;\n\
+                 typedef struct {{ void (*entry)(void *); void *arg; }} job;\n\
+                 #ifdef _WIN32\n\
+                 static DWORD WINAPI tramp(LPVOID p) {{ job j = *(job *)p; free(p); j.entry(j.arg); return 0; }}\n\
+                 #else\n\
+                 static void *tramp(void *p) {{ job j = *(job *)p; free(p); j.entry(j.arg); return NULL; }}\n\
+                 #endif\n\
+                 static int start(void (*entry)(void *), void *arg, const char *name, size_t stack, void *user) {{\n\
+                     (void)name; (void)user;\n    job *j = malloc(sizeof *j);\n    if (!j) return 1;\n    j->entry = entry;\n    j->arg = arg;\n\
+                 #ifdef _WIN32\n\
+                     HANDLE h = CreateThread(NULL, stack, tramp, j, 0, NULL);\n    if (!h) {{ free(j); return 1; }}\n    CloseHandle(h);\n\
+                 #else\n\
+                     pthread_attr_t a;\n    pthread_attr_init(&a);\n    pthread_attr_setstacksize(&a, stack);\n    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);\n\
+                     pthread_t t;\n    int rc = pthread_create(&t, &a, tramp, j);\n    pthread_attr_destroy(&a);\n    if (rc) {{ free(j); return 1; }}\n\
+                 #endif\n\
+                     __atomic_fetch_add(&starts, 1, __ATOMIC_SEQ_CST);\n    return 0;\n}}\n\
+                 typedef int64_t (*twice_fn)(void);\n\
+                 int main(int argc, char **argv) {{\n    (void)argc;\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                     {setup}\n\
+                     coil_runtime *rt = coil_runtime_load(argv[1]);\n    if (!rt) {{ printf(\"load: %s\\n\", coil_last_error()); return 1; }}\n\
+                     int late = coil_set_worker_threads(3);\n    printf(\"late %d\\n\", late);\n\
+                     twice_fn twice = (twice_fn)coil_runtime_lookup(rt, \"twice\");\n\
+                     long r = (long)twice();\n    printf(\"twice %ld\\n\", r);\n\
+                     coil_runtime_free(rt);\n\
+                     printf(\"starts %d\\n\", __atomic_load_n(&starts, __ATOMIC_SEQ_CST) > 0);\n    return 0;\n}}\n"
+            ),
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let run = Command::new(&exe).arg(dir.join("par.ccoil")).output().expect("run host");
+        let out = c_stdout(&run);
+        assert!(run.status.success(), "stdout: {out}\nstderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    /// A host starts the runtime's worker threads with its own start function.
+    #[test]
+    fn a_host_starts_the_runtime_threads() {
+        let out = run_thread_host(
+            "embed_starter",
+            "printf(\"starter %d\\n\", coil_set_thread_starter(start, NULL));\n    printf(\"again %d\\n\", coil_set_thread_starter(start, NULL));\n    printf(\"workers %d\\n\", coil_set_worker_threads(2));",
+        );
+        assert_eq!(out, "starter 1\nagain 0\nworkers 1\nlate 0\ntwice 42\nstarts 1\n");
+    }
+
+    /// With no worker threads, a spawned Coil thread runs when it is joined,
+    /// on the host's thread: the runtime starts none.
+    #[test]
+    fn a_host_runs_without_worker_threads() {
+        let out = run_thread_host(
+            "embed_no_workers",
+            "printf(\"starter %d\\n\", coil_set_thread_starter(start, NULL));\n    printf(\"workers %d\\n\", coil_set_worker_threads(0));",
+        );
+        assert_eq!(out, "starter 1\nworkers 1\nlate 0\ntwice 42\nstarts 0\n");
+    }
+
     /// A host maps the heap's chunks with its own allocator, reads a
     /// runtime's numbers, and runs the cycle collector itself between frames
     /// (docs/internals/embedding.md, phase 5).
