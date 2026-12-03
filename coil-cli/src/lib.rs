@@ -254,7 +254,7 @@ pub fn start_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Result<Box
 /// Start the `.ccoil` at `path` for a host application that loads it
 /// (docs/internals/embedding.md, phase 4): `jit` makes its code. Its FFI
 /// loads no library (a deny-all dload gate) for now.
-pub fn start_loaded_archive(path: &Path, jit: impl FnOnce(&[u8], &[common::ExportedFn]) -> Result<machine::embed::LoadedCode, String>) -> Result<Box<machine::Embedded>, String> {
+pub fn start_loaded_archive(path: &Path, jit: impl FnOnce(&[u8], &[common::ExportedFn], &ProgramDebug) -> Result<machine::embed::LoadedCode, String>) -> Result<Box<machine::Embedded>, String> {
     let shown = path.display();
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{shown}`: {e}"))?;
     let loaded = match load_archive_bytes(&bytes) {
@@ -272,7 +272,7 @@ pub fn start_loaded_archive(path: &Path, jit: impl FnOnce(&[u8], &[common::Expor
     for x in &loaded.exports {
         exports.push(x.exported().ok_or_else(|| format!("`{shown}`: `extern fn {}` has a signature this runtime cannot read", x.symbol))?);
     }
-    let (code, entries) = jit(&loaded.native_mir, &exports).map_err(|e| format!("`{shown}`: {e}"))?;
+    let (code, entries) = jit(&loaded.native_mir, &exports, &loaded.debug).map_err(|e| format!("`{shown}`: {e}"))?;
     let (program, start) = program_start(&loaded, Some(path), Vec::new(), Some(DloadGate::deny_all()), machine::standard_host_natives(), Some(FFI_LINK.hook));
     machine::Embedded::load(program, start, code, entries).ok_or_else(|| format!("`{shown}`: its native code does not cover the program"))
 }
