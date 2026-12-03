@@ -403,3 +403,21 @@ fn dissect_cross_module_clones_are_spliced() {
     let calls: Vec<&str> = text.lines().filter(|l| l.contains("CALL") && (l.contains("at_or$inst") || l.contains("has$inst"))).collect();
     assert!(calls.is_empty(), "`total` still calls the clones: {calls:?}");
 }
+
+/// Cross-module inlining of another module's non-generic methods
+/// (`Tally::add`, `Atomic::add`) and of a bounded generic class's clones
+/// whose bodies call `T::m()` (`SharedBuffer<float>::set` / `get`, #3072):
+/// their bodies' ops are in `sum`, which calls none of them.
+#[test]
+fn dissect_cross_module_plain_methods_are_spliced() {
+    ensure_coil_dissect();
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/cross_module_plain_inline.coil");
+    let out = coil_dissect(&coil_bin(), None, &entry).args(["-A", "--no-build-cache", "--fn", "sum"]).output().expect("run coil dissect");
+    assert!(out.status.success(), "dissect failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let body: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("func @sum(")).take_while(|l| *l != "}").collect();
+    assert!(!body.is_empty(), "no `sum` in the dump:\n{text}");
+    for op in ["heapsetfield", "host.thread_atomic_add", "host.thread_buffer_set", "host.thread_buffer_get"] {
+        assert!(body.iter().any(|l| l.contains(op)), "`sum` has no `{op}`: the method was not spliced:\n{}", body.join("\n"));
+    }
+}

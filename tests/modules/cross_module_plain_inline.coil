@@ -1,0 +1,30 @@
+// Another module's non-generic methods (`xm_tally::Tally`, `thread::Atomic`)
+// and a clone of a bounded generic class's methods (`SharedBuffer<float>`,
+// whose bodies call `T::element_kind()` and a function that only panics)
+// spliced into `sum` (cross-module inlining, #3072).
+// @output 45 45 67.5\n
+use io::sync::println;
+use string::format;
+use thread::{Atomic, SharedBuffer};
+use xm_tally::Tally;
+
+fn sum(Tally t, Atomic a, SharedBuffer<float> b, int n) -> float {
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        t.add(i);
+        let _ = a.add(i);
+        b.set(i, 1.5 * i as float);
+        s += b.get(i);
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    let t = new Tally(0);
+    let a = Atomic::new(0);
+    let b: SharedBuffer<float> = SharedBuffer::new(10);
+    let s = sum(t, a, b, 10);
+    let _ = println(format("%i %i %v", t.get(), a.load(), s));
+}
