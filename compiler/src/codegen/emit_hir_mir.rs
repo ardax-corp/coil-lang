@@ -869,24 +869,41 @@ impl Compiler {
                 // An extern call on its words: no argument tuple, no
                 // `Result` (the runtime panics with a call's error). One with
                 // more words than a host call takes keeps the tuple.
+                // A closure callback: coil passes the closure for the callback
+                // parameter, and it goes to C as the userdata (C passes it
+                // back to the thunk, which calls it); the callback is the
+                // signature's thunk.
+                let userdata = self.extern_userdata.get(&func).copied();
                 if let Some((mut sig, addr)) = self.extern_signatures.get(&func).cloned() {
                     // A callback parameter takes the named function's entry
                     // (the checker allows no other argument there).
-                    let mut items = Vec::with_capacity(args.len());
+                    let mut items = Vec::with_capacity(args.len() + 1);
                     for (i, (&a, &p)) in args.iter().zip(params).enumerate() {
-                        let callback = sig.params.get(i).is_some_and(|&t| common::decode_tag_operand(t).0 == common::tag::CALLBACK);
+                        let c = match userdata {
+                            Some((ud, _)) if i >= ud => i + 1,
+                            _ => i,
+                        };
+                        if userdata.is_some_and(|(_, cb)| c == cb) {
+                            items.push(O::Const(0));
+                            continue;
+                        }
+                        let callback = sig.params.get(c).is_some_and(|&t| common::decode_tag_operand(t).0 == common::tag::CALLBACK);
                         items.push(if callback {
                             O::CodePtr(self.bodies.entry_label_for_offset(self.hir_ffi_callback(hir, builtin, a)?? as usize)?)
                         } else {
                             value(self, a, p)?
                         });
                     }
+                    if let Some((ud, cb)) = userdata {
+                        let k = if cb > ud { cb - 1 } else { cb };
+                        items.insert(ud, value(self, args[k], params[k])?);
+                    }
                     if let Some(def) = variadic {
                         let tags = self.hir_variadic_tags(def, hir.expr(id).span, args.len())?;
                         sig.variadic = Some(tags.into_iter().map(|(t, aux)| encode_tag_operand(t, aux)).collect());
                     }
                     let tags = sig.variadic.as_ref().map_or(0, Vec::len);
-                    let arity_ok = if variadic.is_some() { tags == args.len() } else { sig.variadic.is_none() && sig.params.len() == args.len() };
+                    let arity_ok = if variadic.is_some() { tags == args.len() } else { sig.variadic.is_none() && sig.params.len() == items.len() };
                     if arity_ok && 2 + items.len() + tags <= crate::mir::EXTERN_CALL_MAX_WORDS {
                         let mut operands = vec![O::Static(lib), O::Static(func), O::Static(addr)];
                         operands.extend(items);
@@ -895,10 +912,17 @@ impl Compiler {
                     }
                     operands.extend([O::Static(lib), O::Static(func), O::Tuple(items)]);
                 } else {
+                    if userdata.is_some() {
+                        return None;
+                    }
                     let items = args.iter().zip(params).map(|(&a, &p)| value(self, a, p)).collect::<Option<Vec<_>>>()?;
                     operands.extend([O::Static(lib), O::Static(func), O::Tuple(items)]);
                 }
-                let mut operand = args.len() as u32 & 0xFFFF;
+                let nargs = match &operands[2] {
+                    O::Tuple(items) => items.len(),
+                    _ => args.len(),
+                };
+                let mut operand = nargs as u32 & 0xFFFF;
                 if let Some(def) = variadic {
                     let tags = self.hir_variadic_tags(def, hir.expr(id).span, args.len())?;
                     operands.push(O::Tuple(tags.into_iter().map(tag).collect()));
