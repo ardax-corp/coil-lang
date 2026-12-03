@@ -976,7 +976,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 check!();
                 set!(*dest, w);
             }
-            MirInst::StrEq { dest, lhs, rhs, ne } => {
+            MirInst::StrEq { dest, lhs, rhs, ne, .. } => {
                 let w = rt::coil_native_eq(ctx, get!(*lhs), get!(*rhs));
                 check!();
                 set!(*dest, if *ne { w ^ 1 } else { w });

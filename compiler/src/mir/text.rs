@@ -448,8 +448,9 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
                 None => Ok(()),
             }
         }
-        MirInst::StrEq { dest, lhs, rhs, ne } => {
-            write!(f, "{dest} = {} {lhs}, {rhs}", if *ne { "strne" } else { "streq" })
+        MirInst::StrEq { dest, lhs, rhs, ne, strings } => {
+            let op = if *ne { "strne" } else { "streq" };
+            write!(f, "{dest} = {op}{} {lhs}, {rhs}", if *strings { ".str" } else { "" })
         }
         MirInst::Phi { dest, ty, args } => {
             write!(f, "{dest} = phi.{ty} [")?;
@@ -1204,7 +1205,8 @@ impl<'a> Parser<'a> {
             ensure_ty(types, dest, MirTy::HeapRef);
             return Ok(MirInst::Stringify { dest, src, tag });
         }
-        if op == "streq" || op == "strne" {
+        if let Some(base @ ("streq" | "strne")) = op.strip_suffix(".str").or(Some(op.as_str())) {
+            let strings = op.len() != base.len();
             let lhs = self.value()?;
             self.expect(',')?;
             let rhs = self.value()?;
@@ -1213,7 +1215,8 @@ impl<'a> Parser<'a> {
                 dest,
                 lhs,
                 rhs,
-                ne: op == "strne",
+                ne: base == "strne",
+                strings,
             });
         }
         Err(ParseError(format!("unknown op {op}")))
@@ -1563,6 +1566,26 @@ bb3:
         let g = parse_func(&f.to_string()).unwrap();
         assert_eq!(f, g);
         let _ = LocalId(0);
+    }
+
+    #[test]
+    fn round_trip_string_eq() {
+        let src = r#"
+func @eq(v0: heapref, v1: heapref) -> bool {
+bb0:
+    v2 = streq.str v0, v1
+    v3 = strne v0, v1
+    return v3
+}
+"#;
+        let f = parse_func(src).unwrap();
+        let strings: Vec<_> = f.blocks[0].insts.iter().filter_map(|i| match i {
+            MirInst::StrEq { strings, .. } => Some(*strings),
+            _ => None,
+        }).collect();
+        assert_eq!(strings, [true, false]);
+        let g = parse_func(&f.to_string()).unwrap();
+        assert_eq!(f, g);
     }
 
     #[test]

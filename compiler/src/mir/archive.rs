@@ -795,12 +795,13 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.v(*src);
             w.u32(tag.unwrap_or(u32::MAX));
         }
-        MirInst::StrEq { dest, lhs, rhs, ne } => {
+        MirInst::StrEq { dest, lhs, rhs, ne, strings } => {
             w.u8(I_STR_EQ);
             w.v(*dest);
             w.v(*lhs);
             w.v(*rhs);
-            w.u8(*ne as u8);
+            // Bit 1: `strings` (archive minor 34).
+            w.u8(u8::from(*ne) | (u8::from(*strings) << 1));
         }
         MirInst::ClearWord { dest, value } => {
             w.u8(I_CLEAR_WORD);
@@ -1308,7 +1309,10 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
         I_FREE_EARLY => MirInst::FreeEarly { dest: r.v()?, value: r.v()?, deep: r.u8()? != 0 },
         I_FORMAT => MirInst::Format { dest: r.v()?, fmt: r.v()?, args: r.vs()? },
         I_STRINGIFY => MirInst::Stringify { dest: r.v()?, src: r.v()?, tag: Some(r.u32()?).filter(|&t| t != u32::MAX) },
-        I_STR_EQ => MirInst::StrEq { dest: r.v()?, lhs: r.v()?, rhs: r.v()?, ne: r.u8()? != 0 },
+        I_STR_EQ => {
+            let (dest, lhs, rhs, bits) = (r.v()?, r.v()?, r.v()?, r.u8()?);
+            MirInst::StrEq { dest, lhs, rhs, ne: bits & 1 != 0, strings: bits & 2 != 0 }
+        }
         I_CLEAR_WORD => MirInst::ClearWord { dest: r.v()?, value: r.v()? },
         I_KEEP_ALIVE => MirInst::KeepAlive { dest: r.v()?, value: r.v()? },
         I_PROBE => MirInst::Probe { dest: r.v()?, id: r.u32()? },

@@ -2225,6 +2225,7 @@ struct Ids {
     string: FuncId,
     /// Content / structural `==` (`StrEq`).
     eq: FuncId,
+    str_eq: FuncId,
     /// `STRINGIFY`.
     stringify: FuncId,
     /// `FORMAT`.
@@ -2976,6 +2977,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let format = module.declare_function("coil_native_format", Linkage::Import, &s4).map_err(e)?;
     let stringify = module.declare_function("coil_native_stringify", Linkage::Import, &s3).map_err(e)?;
     let eq = module.declare_function("coil_native_eq", Linkage::Import, &s3).map_err(e)?;
+    let str_eq = module.declare_function("coil_native_str_eq", Linkage::Import, &s3).map_err(e)?;
     let string = module.declare_function("coil_native_string", Linkage::Import, &s2).map_err(e)?;
     let enum_tag = module.declare_function("coil_native_enum_tag", Linkage::Import, &s1).map_err(e)?;
     let mut s3v = module.make_signature();
@@ -3050,6 +3052,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         enum_tag,
         string,
         eq,
+        str_eq,
         stringify,
         format,
         free_early,
@@ -3515,6 +3518,8 @@ struct Lower<'a> {
     enum_tag: FuncRef,
     string: FuncRef,
     eq: FuncRef,
+    /// `coil_native_str_eq`: `==` of two words of static type `string`.
+    str_eq: FuncRef,
     stringify: FuncRef,
     format: FuncRef,
     free_early: FuncRef,
@@ -3728,6 +3733,7 @@ impl<'a> Lower<'a> {
         let enum_tag = module.declare_func_in_func(ids.enum_tag, func);
         let string = module.declare_func_in_func(ids.string, func);
         let eq = module.declare_func_in_func(ids.eq, func);
+        let str_eq = module.declare_func_in_func(ids.str_eq, func);
         let stringify = module.declare_func_in_func(ids.stringify, func);
         let format = module.declare_func_in_func(ids.format, func);
         let free_early = module.declare_func_in_func(ids.free_early, func);
@@ -3837,6 +3843,7 @@ impl<'a> Lower<'a> {
             enum_tag,
             string,
             eq,
+            str_eq,
             stringify,
             format,
             free_early,
@@ -7425,12 +7432,13 @@ impl<'a> Lower<'a> {
                 let w = self.b.inst_results(call)[0];
                 self.set(f, *dest, w);
             }
-            MirInst::StrEq { dest, lhs, rhs, ne } => {
+            MirInst::StrEq { dest, lhs, rhs, ne, strings } => {
                 let a = self.get(f, *lhs);
                 let a = self.coerce(a, types::I64);
                 let c = self.get(f, *rhs);
                 let c = self.coerce(c, types::I64);
-                let call = self.call_checked(self.eq, &[self.ctx, a, c]);
+                let helper = if *strings { self.str_eq } else { self.eq };
+                let call = self.call_checked(helper, &[self.ctx, a, c]);
                 let w = self.b.inst_results(call)[0];
                 let w = if *ne { self.b.ins().bxor_imm_u(w, 1) } else { w };
                 self.set(f, *dest, w);

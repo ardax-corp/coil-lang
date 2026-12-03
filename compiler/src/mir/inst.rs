@@ -900,11 +900,14 @@ pub enum MirInst {
     /// [`MirTy::HeapRef`] words. Also a user type's `==` with no `Eq`
     /// instance, which the runtime compares structurally: that reads mutable
     /// objects, so it is never CSE'd or hoisted (it is not, as above).
+    /// `strings`: both operands are of static type `string` (archive minor
+    /// 34), so native code compares them as strings with no structural walk.
     StrEq {
         dest: ValueId,
         lhs: ValueId,
         rhs: ValueId,
         ne: bool,
+        strings: bool,
     },
     /// Byte-lane scan (`byte_scan`, archive minor 46). From `p = from` in
     /// steps of 64, while all 64 lanes `p + k` pass the loop's test
