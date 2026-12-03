@@ -296,9 +296,14 @@ native code reloads its words.
   `coil_cb_thunk_<body>_<aux>`: a C-convention entry that stores its arguments as
   words and calls `coil_native_callback`, which runs the body on the program through
   `Driver::callback` (a C string becomes a coil string) and returns the result word.
-  The signature (up to five `int`, `float`, `bool`, `ptr` or `string` parameters;
-  an `int`, `float`, `bool`, `ptr` or no result) is in the `CALLBACK` tag's aux
-  (`common::encode_callback_sig`), so the archive is unchanged. In a program that may
+  The signature (up to eight `int`, `float`, `float32`, `bool`, `ptr` or `string`
+  parameters; an `int`, `float`, `float32`, `bool`, `ptr` or no result) is in the
+  `CALLBACK` tag's aux (`common::encode_callback_sig`): a 16-bit form for up to five
+  parameters without `float32`, and above 2^16 a wider one (archive 8.26), whose
+  bits 16 to 26 sit in the tag word's bits 5 to 15 (`encode_tag_operand`; every tag
+  is below 32). A C `float` parameter is widened to the `float` coil takes, and a
+  `float32` result rounded, in the thunk (`thunk_body`) and the runtime's libffi
+  closure alike. In a program that may
   make a C callback into coil (an extern function that takes one: a library may keep
   a callback and run it during a later call, `may_call_back`), every direct extern call goes through a trampoline
   per call shape, `coil_cb_call_<k>`: it calls `coil_native_cb_enter` (which makes

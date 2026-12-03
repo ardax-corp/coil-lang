@@ -4115,7 +4115,33 @@ impl Checker {
             Some(common::tag::STRUCT) => self.ty_from_ffi_type_expr(t),
             Some(common::tag::FLOAT32) => float(),
             _ if Self::extern_sized_int(t) => crate::typechecking::ty::int(),
-            _ => self.parse_type_name(t),
+            // A callback: a C `float` parameter or result is a `float`.
+            _ => match t.1.as_ref() {
+                Expression::TypeFn { params, ret, .. } => {
+                    let c_float = |this: &mut Self, t: &Output| match this.ffi_type_tag_from_output(t) {
+                        Some((common::tag::FLOAT32, _)) => float(),
+                        _ => this.parse_type_name(t),
+                    };
+                    let mut tys = Vec::new();
+                    if let Expression::Fragment(items) = params.1.as_ref() {
+                        for item in items {
+                            let ty = match item.1.as_ref() {
+                                Expression::Argument { ty: Some(t), is_rest: false, .. } => t,
+                                _ => item,
+                            };
+                            tys.push(c_float(self, ty));
+                        }
+                    } else {
+                        return self.parse_type_name(t);
+                    }
+                    let ret = c_float(self, ret);
+                    if tys.is_empty() {
+                        return Ty::Fun(Box::new(unit_ty()), Box::new(ret));
+                    }
+                    tys.into_iter().rev().fold(ret, |acc, p| Ty::Fun(Box::new(p), Box::new(acc)))
+                }
+                _ => self.parse_type_name(t),
+            },
         }
     }
 
@@ -4240,6 +4266,7 @@ impl Checker {
                 })
                 .unwrap_or_else(unit_ty);
             self.check_extern_attrs(decl, declarations);
+            self.check_extern_callbacks(decl);
             // Register the fixed-prefix function type (extra `...` args
             // are accepted at call sites via `extern_variadic`).
             let fn_ty = Ty::fun(&arg_tys, ret_ty);
@@ -4281,6 +4308,37 @@ impl Checker {
             }
         }
         unit_ty()
+    }
+
+    /// An extern declaration's callback parameters: a signature a C
+    /// callback can have (`common::encode_callback_sig`).
+    fn check_extern_callbacks(&mut self, decl: &ExternFunction) {
+        let Expression::Fragment(items) = decl.args.1.as_ref() else { return };
+        for item in items {
+            let Expression::Argument { ty: Some(t), .. } = item.1.as_ref() else { continue };
+            let Expression::TypeFn { params, .. } = t.1.as_ref() else { continue };
+            if self.ffi_type_tag_from_output(t).is_some() {
+                continue;
+            }
+            let n = match params.1.as_ref() {
+                Expression::Fragment(ps) => ps.len(),
+                _ => 1,
+            };
+            let (msg, help) = if n > common::CALLBACK_MAX_PARAMS {
+                (
+                    format!("A C callback takes at most {} parameters, not {n}", common::CALLBACK_MAX_PARAMS),
+                    "pass the rest through a `ptr` to a struct or buffer".to_string(),
+                )
+            } else {
+                (
+                    "Expected a C callback signature".to_string(),
+                    "a callback's parameters are `int`, `float`, `float32`, `bool`, `ptr` or `string`, and its result `int`, `float`, `float32`, `bool`, `ptr` or none".to_string(),
+                )
+            };
+            let mut m = Message::error(ErrorCode::InvalidFfiType, msg, t.0.into_range());
+            m.push(Label::new(help, t.0.into_range()));
+            self.messages.push(m);
+        }
     }
 
     /// An extern declaration's attributes: only `#[owned]` (a `string`

@@ -2099,7 +2099,7 @@ fn may_call_back(bodies: &[NativeBody]) -> bool {
     let setup = |b: &NativeBody| b.name.ends_with("__module_setup");
     bodies.iter().any(|b| {
         b.mir.blocks.iter().flat_map(|blk| &blk.insts).any(|i| match i {
-            MirInst::ExternCall { sig, .. } => sig.params.iter().any(|&t| t & 0xFFFF == common::tag::CALLBACK),
+            MirInst::ExternCall { sig, .. } => sig.params.iter().any(|&t| common::decode_tag_operand(t).0 == common::tag::CALLBACK),
             MirInst::Ffi { op: compiler::native_mir::MirFfiOp::Invoke, .. } => true,
             MirInst::Ffi { op: compiler::native_mir::MirFfiOp::Declare, .. } => !setup(b),
             _ => false,
@@ -2184,6 +2184,7 @@ fn callback_c_types(aux: u32) -> Option<(Vec<Type>, Option<Type>)> {
     let (params, ret) = common::decode_callback_sig(aux)?;
     let ty = |t: u32| match t {
         tag::FLOAT => types::F64,
+        tag::FLOAT32 => types::F32,
         tag::BOOL => types::I8,
         _ => types::I64,
     };
@@ -2880,6 +2881,11 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, e
     for (k, &p) in params.iter().enumerate() {
         let w = match b.func.dfg.value_type(p) {
             types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), p),
+            // A C `float`, widened exactly to the `float` coil takes.
+            types::F32 => {
+                let x = b.ins().fpromote(types::F64, p);
+                b.ins().bitcast(types::I64, MemFlagsData::new(), x)
+            }
             types::I8 => {
                 let nz = b.ins().icmp_imm_u(IntCC::NotEqual, p, 0);
                 b.ins().uextend(types::I64, nz)
@@ -2904,6 +2910,12 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, e
         }
         Some(types::F64) => {
             let x = b.ins().bitcast(types::F64, MemFlagsData::new(), w);
+            b.ins().return_(&[x]);
+        }
+        // The `float` result rounded to a C `float`.
+        Some(types::F32) => {
+            let x = b.ins().bitcast(types::F64, MemFlagsData::new(), w);
+            let x = b.ins().fdemote(types::F32, x);
             b.ins().return_(&[x]);
         }
         Some(types::I8) => {
