@@ -830,9 +830,10 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let v = get!(*value);
                 rt::coil_native_store_index(ctx, get!(*array), get!(*index) as i64, v);
                 check!();
-                // The array took its own owner of the word: the frame's goes.
-                if *owned {
-                    rt::coil_native_rc(ctx, v, 1);
+                // The array took its own owner of the word: the frame's goes
+                // (of the name it counted).
+                if let Some(o) = owned {
+                    rt::coil_native_rc(ctx, get!(*o), 1);
                 }
                 set!(*dest, v);
             }
@@ -840,8 +841,8 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let v = get!(*value);
                 let w = rt::coil_native_set_field(ctx, get!(*object), u64::from(*index), v);
                 check!();
-                if *owned {
-                    rt::coil_native_rc(ctx, v, 1);
+                if let Some(o) = owned {
+                    rt::coil_native_rc(ctx, get!(*o), 1);
                 }
                 set!(*dest, w);
             }
@@ -876,8 +877,8 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 check!();
                 // The array took its own owner of the word: the frame's,
                 // which the push was handed, goes.
-                if *owned {
-                    rt::coil_native_rc(ctx, v, 1);
+                if let Some(o) = owned {
+                    rt::coil_native_rc(ctx, get!(*o), 1);
                 }
                 set!(*dest, w);
             }

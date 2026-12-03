@@ -6583,9 +6583,7 @@ impl<'a> Lower<'a> {
                     let old = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                     self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                     // An owned store moves the frame's owner in.
-                    if !*owned {
-                        self.emit_rc(v, false);
-                    }
+                    self.owned_moves_in(f, v, *value, *owned);
                     self.emit_rc(old, true);
                     self.b.ins().jump(join, &[]);
                 } else if *scalar || matches!(vt, MirTy::F64 | MirTy::Bool) {
@@ -6628,8 +6626,8 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(helper);
                 self.call_checked(self.store_index, &[self.ctx, a, i, v]);
                 // The helper counted the word: the frame's owner goes.
-                if *owned && counted_inline(vt) {
-                    self.emit_rc(v, true);
+                if counted_inline(vt) {
+                    self.owned_released(f, *owned);
                 }
                 // Only a word that is not a byte moves byte storage.
                 let wide = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, v, 255);
@@ -6666,9 +6664,7 @@ impl<'a> Lower<'a> {
                         let old = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                         // An owned store moves the frame's owner in.
-                        if !*owned {
-                            self.emit_rc(v, false);
-                        }
+                        self.owned_moves_in(f, v, *value, *owned);
                         self.emit_rc(old, true);
                     } else {
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
@@ -6679,8 +6675,8 @@ impl<'a> Lower<'a> {
                 let i = self.b.ins().iconst(types::I64, i64::from(*index));
                 self.call_checked(self.set_field, &[self.ctx, o, i, v]);
                 // The helper counted the word: the frame's owner goes.
-                if *owned && counted_inline(vt) {
-                    self.emit_rc(v, true);
+                if counted_inline(vt) {
+                    self.owned_released(f, *owned);
                 }
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
@@ -6868,13 +6864,11 @@ impl<'a> Lower<'a> {
                 let l = machine::native::array_slots();
                 // An owned push hands the array the frame's owner of the
                 // word: the helper counts it, so the frame's goes after it.
-                let moved = *owned && counted_inline(ty_of(f, *value));
+                let moved = owned.filter(|_| counted_inline(ty_of(f, *value)));
                 if !l.inline_push {
                     let call = self.call_checked(self.array_push, &[self.ctx, a, v]);
                     let w = self.b.inst_results(call)[0];
-                    if moved {
-                        self.emit_rc(v, true);
-                    }
+                    self.owned_released(f, moved);
                     self.drop_views();
                     self.set(f, *dest, w);
                     self.view_of(f, *dest);
@@ -6954,8 +6948,9 @@ impl<'a> Lower<'a> {
                     let one = self.b.ins().iconst(types::I8, 1);
                     self.b.ins().store(t, one, a, l.refs_at as i32);
                     let vt = ty_of(f, *value);
-                    if moved {
+                    if moved.is_some() {
                         // The frame's owner moves into the array.
+                        self.owned_moves_in(f, v, *value, moved);
                     } else if counted_inline(vt) {
                         self.emit_rc(v, false);
                     } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
@@ -6996,9 +6991,7 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(slow);
                     let call = self.call_checked(self.array_push, &[self.ctx, a, v]);
                     let w = self.b.inst_results(call)[0];
-                    if moved {
-                        self.emit_rc(v, true);
-                    }
+                    self.owned_released(f, moved);
                     self.drop_views();
                     self.set(f, *dest, w);
                     self.view_of(f, *dest);
@@ -9507,6 +9500,39 @@ impl<'a> Lower<'a> {
         let flags = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), o, machine::HEADER_FLAGS_OFFSET);
         let x = self.b.ins().band_imm_u(flags, i64::from(machine::FLAG_XHEAP));
         self.b.ins().brif(x, xheap, &[], plain, &[]);
+    }
+
+    /// A store of `v` (the word of `value`) that counted nothing for it: an
+    /// owned one moves the frame's owner in, as it is when the frame counted
+    /// `value` itself. When it counted another name (`owned`, a share's
+    /// source) and the share copied, the copy gains an owner and that name
+    /// loses the frame's. A store that is not owned counts `v`.
+    fn owned_moves_in(&mut self, f: &MirFunc, v: cranelift_codegen::ir::Value, value: ValueId, owned: Option<ValueId>) {
+        match owned {
+            None => self.emit_rc(v, false),
+            Some(o) if o == value => {}
+            Some(o) => {
+                let r = self.get(f, o);
+                let r = self.coerce(r, types::I64);
+                let same = self.b.ins().icmp(IntCC::Equal, v, r);
+                let (moved, kept) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(same, kept, &[], moved, &[]);
+                self.b.switch_to_block(moved);
+                self.emit_rc(v, false);
+                self.emit_rc(r, true);
+                self.b.ins().jump(kept, &[]);
+                self.b.switch_to_block(kept);
+            }
+        }
+    }
+
+    /// After a helper stored a word and counted it: an owned store releases the
+    /// frame's owner, of the name the frame counted (`owned`).
+    fn owned_released(&mut self, f: &MirFunc, owned: Option<ValueId>) {
+        let Some(o) = owned else { return };
+        let r = self.get(f, o);
+        let r = self.coerce(r, types::I64);
+        self.emit_rc(r, true);
     }
 
     /// An inline `RcInc` / `RcDec` of `s`, a word that is an object or null

@@ -94,6 +94,14 @@ fn write_block(
     Ok(())
 }
 
+/// An owned store's counted word, after its operands.
+fn owned_word(f: &mut std::fmt::Formatter<'_>, owned: Option<super::inst::ValueId>) -> std::fmt::Result {
+    match owned {
+        Some(w) => write!(f, ", {w}"),
+        None => Ok(()),
+    }
+}
+
 fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -> std::fmt::Result {
     match inst {
         MirInst::Const { dest, c } => {
@@ -261,7 +269,10 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             index,
             scalar,
             owned,
-        } => write!(f, "{dest} = heapsetfield.{} {object}, {value}, {index}", if *scalar { "num" } else if *owned { "owned" } else { "slot" }),
+        } => {
+            write!(f, "{dest} = heapsetfield.{} {object}, {value}, {index}", if *scalar { "num" } else if owned.is_some() { "owned" } else { "slot" })?;
+            owned_word(f, *owned)
+        }
         MirInst::Index {
             dest,
             array,
@@ -280,7 +291,7 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             scalar,
             owned,
         } => {
-            let name = match (*unchecked, *scalar, *owned) {
+            let name = match (*unchecked, *scalar, owned.is_some()) {
                 (true, true, _) => "storeindex.num.u",
                 (true, false, true) => "storeindex.owned.u",
                 (true, false, false) => "storeindex.u",
@@ -288,7 +299,8 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
                 (false, false, true) => "storeindex.owned",
                 (false, false, false) => "storeindex",
             };
-            write!(f, "{dest} = {name} {array}, {index}, {value}")
+            write!(f, "{dest} = {name} {array}, {index}, {value}")?;
+            owned_word(f, *owned)
         }
         MirInst::ArrayLen { dest, array } => write!(f, "{dest} = arraylen {array}"),
         MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } => {
@@ -346,7 +358,10 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
         MirInst::ClearWord { dest, value } => write!(f, "{dest} = clearword {value}"),
         MirInst::KeepAlive { dest, value } => write!(f, "{dest} = keepalive {value}"),
         MirInst::Probe { dest, id } => write!(f, "{dest} = probe {id}"),
-        MirInst::ArrayPush { dest, array, value, owned } => write!(f, "{dest} = arraypush{} {array}, {value}", if *owned { ".owned" } else { "" }),
+        MirInst::ArrayPush { dest, array, value, owned } => {
+            write!(f, "{dest} = arraypush{} {array}, {value}", if owned.is_some() { ".owned" } else { "" })?;
+            owned_word(f, *owned)
+        }
         MirInst::Alloc { dest, kind, elems, kinds } | MirInst::AllocAt { dest, kind, elems, kinds, .. } => {
             let at = if let MirInst::AllocAt { slot, owned, .. } = inst { Some((*slot, *owned)) } else { None };
             write!(f, "{dest} = {}.{}", if at.is_some() { "allocat" } else { "alloc" }, kind.as_str())?;
@@ -692,13 +707,14 @@ impl<'a> Parser<'a> {
                 ensure_ty(types, dest, peek_ty(types, value));
                 self.expect(',')?;
                 let index = self.uint()? as u32;
+                let owned = if op == "heapsetfield.owned" { Some(self.owned_word()?) } else { None };
                 return Ok(MirInst::HeapFieldStore {
                     dest,
                     object,
                     value,
                     index,
                     scalar: op == "heapsetfield.num",
-                    owned: op == "heapsetfield.owned",
+                    owned,
                 });
             }
         }
@@ -721,6 +737,7 @@ impl<'a> Parser<'a> {
             self.expect(',')?;
             let value = self.value()?;
             ensure_ty(types, dest, peek_ty(types, value));
+            let owned = if op.starts_with("storeindex.owned") { Some(self.owned_word()?) } else { None };
             return Ok(MirInst::StoreIndex {
                 dest,
                 array,
@@ -728,7 +745,7 @@ impl<'a> Parser<'a> {
                 value,
                 unchecked: op.ends_with(".u"),
                 scalar: op.starts_with("storeindex.num"),
-                owned: op.starts_with("storeindex.owned"),
+                owned,
             });
         }
         if op == "arraylen" {
@@ -837,12 +854,8 @@ impl<'a> Parser<'a> {
             self.expect(',')?;
             let value = self.value()?;
             ensure_ty(types, dest, MirTy::HeapRef);
-            return Ok(MirInst::ArrayPush {
-                dest,
-                array,
-                value,
-                owned: op == "arraypush.owned",
-            });
+            let owned = if op == "arraypush.owned" { Some(self.owned_word()?) } else { None };
+            return Ok(MirInst::ArrayPush { dest, array, value, owned });
         }
         if op == "ineg" || op == "fneg" || op == "bnot" {
             let src = self.value()?;
@@ -1361,6 +1374,12 @@ impl<'a> Parser<'a> {
             self.i += 1;
         }
         Ok(self.s[start..self.i].to_string())
+    }
+
+    /// An owned store's counted word: `, vN` after its operands.
+    fn owned_word(&mut self) -> Result<ValueId, ParseError> {
+        self.expect(',')?;
+        self.value()
     }
 
     fn value(&mut self) -> Result<ValueId, ParseError> {

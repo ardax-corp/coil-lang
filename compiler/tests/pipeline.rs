@@ -847,12 +847,12 @@ fn main() {
     pipeline.set_auto_par(false);
     let compiled = compile(&mut pipeline, src).expect("stores compile");
     let pushes: Vec<bool> = compiled.insts("fill").filter_map(|i| match i {
-        MirInst::ArrayPush { owned, .. } => Some(*owned),
+        MirInst::ArrayPush { owned, .. } => Some(owned.is_some()),
         _ => None,
     }).collect();
     assert!(!pushes.is_empty() && pushes.iter().all(|&o| o), "fill's push counts the new cell: {pushes:?}\n{}", compiled.body("fill"));
     let fields: Vec<bool> = compiled.insts("link").filter_map(|i| match i {
-        MirInst::HeapFieldStore { owned, scalar: false, .. } => Some(*owned),
+        MirInst::HeapFieldStore { owned, scalar: false, .. } => Some(owned.is_some()),
         _ => None,
     }).collect();
     assert!(!fields.is_empty() && fields.iter().all(|&o| o), "link's store counts the new cell: {fields:?}\n{}", compiled.body("link"));
