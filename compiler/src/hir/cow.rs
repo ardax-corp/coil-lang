@@ -1070,7 +1070,7 @@ impl Plan {
                 _ => None,
             }
         };
-        let needs_share = |l: LocalId, src_root: HirId, from: HirId| -> bool {
+        let needs_share = |l: LocalId, src: HirId, src_root: HirId, from: HirId| -> bool {
             if f.written_roots.contains(&l) || f.captured.contains(&l) {
                 return true;
             }
@@ -1080,10 +1080,12 @@ impl Plan {
                 _ => return true,
             };
             let (start, end) = f.live_span(l, from);
+            let src_fields = field_chain(body, src);
             f.writes.iter().any(|w| {
                 let o = f.order(w.at);
                 o >= start
                     && o <= end
+                    && !disjoint_fields(src_fields.as_ref(), field_chain(body, written_place(body, w)).as_ref())
                     && f.root_of(w.path).is_none_or(|r| match &body.expr(r).kind {
                         HirKind::Local(x) => *x == root_local || aliases(f, body, *x, root_local),
                         _ => true,
@@ -1114,7 +1116,7 @@ impl Plan {
                     continue;
                 }
                 let from = f.parent.get(&v).copied().unwrap_or(v);
-                if needs_share(l, r, from) {
+                if needs_share(l, v, r, from) {
                     copied_from.insert(l, v);
                     plan.share_value(body, f, v, &inout);
                 } else {
@@ -1138,7 +1140,7 @@ impl Plan {
                 // shared where it was stored.
                 continue;
             };
-            if needs_share(l, r, binder) {
+            if needs_share(l, src, r, binder) {
                 copied_from.insert(l, src);
                 plan.share_after.push((binder, l));
             } else {
@@ -2177,6 +2179,46 @@ fn may_hold_objects(ty: Option<&Ty>) -> bool {
         Some(Ty::Con(n)) if n == "string" => false,
         Some(Ty::Fun(..)) => false,
         t => !super::escape::no_heap(t),
+    }
+}
+
+/// The fields from a place's root local to the place (`a.b.c`: `b`, `c`),
+/// through `Cow` wrappers; `None` for a path with an element step.
+fn field_chain(body: &HirBody, mut id: HirId) -> Option<(LocalId, Vec<&str>)> {
+    let mut out = Vec::new();
+    loop {
+        match &body.expr(id).kind {
+            HirKind::Field { base, name } => {
+                out.push(name.as_str());
+                id = *base;
+            }
+            HirKind::Builtin { op: Builtin::Cow { .. }, args } if args.len() == 1 => id = args[0],
+            HirKind::Local(l) => {
+                out.reverse();
+                return Some((*l, out));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The place a write replaces: the field an assignment stores (`a.i` for
+/// `a.i = v`, whose path is `a`), else the write's path.
+fn written_place(body: &HirBody, w: &Write) -> HirId {
+    match &body.expr(w.at).kind {
+        HirKind::Assign { place, .. } if matches!(body.expr(*place).kind, HirKind::Field { base, .. } if base == w.path) => *place,
+        _ => w.path,
+    }
+}
+
+/// Whether two field paths from the same root local name places neither of
+/// which holds the other (`a.i` and `a.bytes`): a write to one leaves the
+/// object the other names as it was. Paths from different locals may
+/// alias, so they are not.
+fn disjoint_fields(a: Option<&(LocalId, Vec<&str>)>, b: Option<&(LocalId, Vec<&str>)>) -> bool {
+    match (a, b) {
+        (Some((ra, a)), Some((rb, b))) => ra == rb && a.iter().zip(b).any(|(x, y)| x != y),
+        _ => false,
     }
 }
 
