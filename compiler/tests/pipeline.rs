@@ -779,6 +779,45 @@ fn main() {
     );
 }
 
+/// A tree walk's `int` results and payloads are numbers: the frame counts
+/// none of them, so a call returning one needs no unwind home and no
+/// count op, and neither does an `int` payload it returns as it is. Before,
+/// every `int` read from a payload or handed back by a call was counted
+/// with a run-time address test unless arithmetic proved it a number,
+/// and `Num(n) => n` returns `n` unproved.
+#[test]
+fn int_payloads_and_results_of_a_tree_walk_are_not_counted() {
+    let src = r#"
+enum Expr {
+    Num(int),
+    Bin(int, Expr, Expr),
+}
+fn eval(Expr e, int x) -> int {
+    return match e {
+        Expr::Num(n) => n,
+        Expr::Bin(op, l, r) => {
+            let a = eval(l, x);
+            let b = eval(r, x);
+            if op == 0 { a + b } else { a * b + x }
+        },
+    };
+}
+fn main() {
+    let t = Expr::Bin(0, Expr::Num(2), Expr::Bin(1, Expr::Num(3), Expr::Num(4)));
+    let _ = eval(t, 5);
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_auto_par(false);
+    let compiled = compile(&mut pipeline, src).expect("tree walk compiles");
+    let counted: Vec<String> = compiled
+        .insts("eval")
+        .filter(|i| matches!(i, MirInst::RcInc { .. } | MirInst::RcDec { .. } | MirInst::HomeStore { .. }))
+        .map(|i| format!("{i:?}"))
+        .collect();
+    assert!(counted.is_empty(), "eval counts its numbers: {counted:?}\n{}", compiled.body("eval"));
+}
+
 #[test]
 fn panic_aborts_and_writes_message() {
     let mut pipeline = message_only_pipeline();
