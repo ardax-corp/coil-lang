@@ -298,6 +298,13 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 33 (`thread::SharedBuffer`) appends HostInvoke natives **239** to
+**244** (`thread_buffer_new`, `_get`, `_set`, `_fill`, `_to_vec` and
+`_copy_from`, `prelude::thread::buffer_*`): `int`, `float` or `byte`
+elements in a `Mutex<int>` handle's shared cells, each a relaxed atomic
+load or store, the element kind passed last. An 8.32 archive loads
+unchanged: it never names them.
+
 Minor 32 (`thread::Atomic`) appends HostInvoke natives **233** to **238**
 (`thread_atomic_new`, `_load`, `_store`, `_add`, `_swap` and `_cas`,
 `prelude::thread::atomic_*`): an `int` cell in a `Mutex<int>` handle's
