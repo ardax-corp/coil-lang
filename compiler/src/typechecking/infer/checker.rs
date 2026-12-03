@@ -267,6 +267,7 @@ impl Checker {
             current_send_ty: None,
             yield_receives_used: false,
             c_structs: Vec::new(),
+            pre_registered_c_structs: Vec::new(),
             ffi_fn_ret_tys: HashMap::new(),
             ffi_fn_ret_owner: HashMap::new(),
             ffi_prescan_fn: None,
@@ -1817,6 +1818,8 @@ impl Checker {
 
         // Imported classes first: a forward signature names them (#888).
         self.pre_import_classes(ast);
+        // Extern structs before signatures name them as record types.
+        self.pre_register_extern_structs(ast);
         // Forward-declare free fns so earlier `impl` methods can call them.
         self.pre_register_free_functions(ast);
         // Trait instances before the main walk so later `impl` still feeds
@@ -3816,34 +3819,12 @@ impl Checker {
                 unit_ty()
             }
             Expression::ExternStruct(decl) => {
-                use common::encode_tag_operand;
-                let span = expr.0.into_range();
-                if self.c_structs.iter().any(|s| s.name == decl.name) {
-                    self.messages.push(Message::error(
-                        ErrorCode::GenericTypeError,
-                        format!("Duplicate extern struct `{}`", decl.name),
-                        span.clone(),
-                    ));
-                } else {
-                    let mut fields = Vec::new();
-                    for (fname, fty) in &decl.fields {
-                        if let Some(enc) = self.extern_struct_array_field(fty) {
-                            fields.push((fname.clone(), enc));
-                            self.walk_declared_ty(fty);
-                            continue;
-                        }
-                        self.require_ffi_type_expr(fty);
-                        if let Some((tag, aux)) = self.ffi_type_tag_from_output(fty) {
-                            fields.push((fname.clone(), encode_tag_operand(tag, aux)));
-                        } else {
-                            fields.push((fname.clone(), 0));
-                        }
-                        let _ = self.infer(fty);
+                // The top level's were registered before the walk.
+                match self.pre_registered_c_structs.iter().position(|n| n == decl.name) {
+                    Some(i) => {
+                        self.pre_registered_c_structs.swap_remove(i);
                     }
-                    self.c_structs.push(CStructDef {
-                        name: decl.name.to_string(),
-                        fields,
-                    });
+                    None => self.register_extern_struct(expr),
                 }
                 unit_ty()
             }
@@ -12758,6 +12739,11 @@ impl Checker {
                 return alias_ty.clone();
             }
         }
+        // An `extern struct`'s name is the type of its record, as an
+        // `extern` signature reads it.
+        if let Some(id) = self.c_struct_id(name) {
+            return self.c_struct_record_ty(id, 0);
+        }
         // `Opt` after `use prelude::Option as Opt;` (#1700).
         if let Some(builtin) = self.builtin_enum_alias(name)
             && self.resolve_class_key(name).is_none()
@@ -17593,6 +17579,56 @@ impl Checker {
     fn drop_prelude_fn(&mut self, local: &str) {
         if matches!(self.scope_bindings.get(local), Some(BuiltinExport::Fn { .. })) {
             self.scope_bindings.remove(local);
+        }
+    }
+
+    /// Register `extern struct` `expr`'s C layout (`c_structs`).
+    fn register_extern_struct(&mut self, expr: &Output) {
+        use common::encode_tag_operand;
+        let Expression::ExternStruct(decl) = expr.1.as_ref() else { return };
+        let span = expr.0.into_range();
+        if self.c_structs.iter().any(|s| s.name == decl.name) {
+            self.messages.push(Message::error(
+                ErrorCode::GenericTypeError,
+                format!("Duplicate extern struct `{}`", decl.name),
+                span.clone(),
+            ));
+        } else {
+            let mut fields = Vec::new();
+            for (fname, fty) in &decl.fields {
+                if let Some(enc) = self.extern_struct_array_field(fty) {
+                    fields.push((fname.clone(), enc));
+                    self.walk_declared_ty(fty);
+                    continue;
+                }
+                self.require_ffi_type_expr(fty);
+                if let Some((tag, aux)) = self.ffi_type_tag_from_output(fty) {
+                    fields.push((fname.clone(), encode_tag_operand(tag, aux)));
+                } else {
+                    fields.push((fname.clone(), 0));
+                }
+                let _ = self.infer(fty);
+            }
+            self.c_structs.push(CStructDef {
+                name: decl.name.to_string(),
+                fields,
+            });
+        }
+    }
+
+    /// Register the file's top-level `extern struct`s before signatures are
+    /// read: an `extern fn` or any other function may name one as the type
+    /// of its record.
+    fn pre_register_extern_structs(&mut self, ast: &Output) {
+        let children = match ast.1.as_ref() {
+            Expression::Program(c) | Expression::Fragment(c) | Expression::Block(c) => c.as_slice(),
+            _ => return,
+        };
+        for child in children {
+            if let Expression::ExternStruct(decl) = child.1.as_ref() {
+                self.register_extern_struct(child);
+                self.pre_registered_c_structs.push(decl.name.to_string());
+            }
         }
     }
 

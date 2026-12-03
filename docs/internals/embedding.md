@@ -57,8 +57,7 @@ int main(void) {
 - **Signature.** Up to 16 parameters of `int`, `float`, `bool`, `ptr`,
   `string` or a class, and one of those or no result; not generic, not a
   generator, not in a module (`Compiler::record_export`, E0119). An array, a
-  tuple, an enum, an extern struct or a function has no C form here (phase
-  2b adds extern structs by pointer). The signature is a
+  tuple, an enum or a function has no C form here. The signature is a
   `common::ExportSig`, packed into one word the C entry passes.
 - **Code.** `coil_native::aot` takes `AotEntryPoints`: `main` (the object
   defines `main`, calling `coil_rt_main`, only when the program has one) and
@@ -119,6 +118,36 @@ coil_handle_release(p);                    /* Player's drop runs */
   `coil_aot_exports`, or null.
 - One handle table per process for now: phase 3 makes it the runtime's.
 
+## Phase 2b: extern structs by pointer
+
+```coil
+extern struct Body {
+    at: Vec2,
+    mass: int32,
+};
+
+extern fn step(Body b, float dt) -> Body { ... }   // void step(const Body *, double, Body *out);
+```
+
+- **Types.** An `extern struct`'s name is the type of its record anywhere
+  (`Checker::parse_type_name_str_with_range`), as an `extern` signature
+  already read it. Top-level extern structs are registered before
+  signatures (`pre_register_extern_structs`), so a function above the
+  declaration may name one.
+- **Signature.** `ExportType::Struct(layout id)`. The word has code 7 for
+  it; the ids do not fit, so the C entry stores them after its argument
+  words (`thunk_body`'s `extra`) and `native::export_words` reads them back
+  (`ExportSig::with_struct_ids`).
+- **In.** A parameter is `const T *`: `Driver::export_struct_in` makes a
+  record of its bytes (`ffi::unpack_struct_from`, the layout the program's
+  start installed), owned for the call. Null fails the call.
+- **Out.** A struct result adds a trailing `T *out` parameter and the C
+  function returns `void`: `export_struct_out` packs the record there
+  (`ffi::pack_struct_into`).
+- **Header.** `--emit` writes a `typedef struct` per extern struct from
+  `Pipeline::archived_struct_layouts`, the layout the runtime uses (C's
+  natural alignment).
+
 ## Design
 
 One C API (`coil.h`), two loaders behind it:
@@ -149,7 +178,7 @@ The boundary:
 | 0 | Docs say what works; #2279 closed with this plan | done |
 | 1 | `extern fn` exports, runtime lifecycle, `--emit lib` without `main`, header, panics as status (f32 in FFI: #2997, the FFI plan) | done |
 | 2a | Handles to class instances, string results, up to 16 parameters, lookup by name | done |
-| 2b | Extern structs by pointer, slices, richer callbacks (the FFI plan) | |
+| 2b | Extern structs by pointer; an extern struct's name is its record type | done |
 | 3 | Per-runtime state instead of `OnceLock`s, per-runtime frozen arena, teardown, several runtimes, budgets and run-time grants | |
 | 4 | Loaded modules on the JIT (interpreter fallback), code cache, whole-program hot reload | |
 | 5 | Host job-system hook, `workers = 0`, bounded cycle collection per frame, allocator hooks, stats | |

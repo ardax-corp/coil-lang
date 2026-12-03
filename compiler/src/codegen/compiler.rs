@@ -753,7 +753,7 @@ impl Compiler {
         let (name, type_params, is_coro, returns) = (*name, !type_params.is_empty(), *is_coro, returns.as_ref());
         let fail = |why: String| {
             let mut m = Message::error(ErrorCode::GenericTypeError, format!("`extern fn {name}` cannot be called from C: {why}"), span.into_range());
-            m.with_help("an `extern fn` takes up to 16 `int`, `float`, `bool`, `ptr`, `string` or class parameters and returns one of those or nothing".to_string());
+            m.with_help("an `extern fn` takes up to 16 `int`, `float`, `bool`, `ptr`, `string`, class or extern struct parameters and returns one of those or nothing".to_string());
             m
         };
         if !self.namespace.is_empty() {
@@ -808,8 +808,8 @@ impl Compiler {
 
     /// The C form type `ty` has in an `extern fn`'s signature: a scalar, a
     /// `ptr`, a `string`, or a class instance as a handle; `Void` for the
-    /// unit type. `None`: it has none (an array, a tuple, an enum, an
-    /// extern struct, a function).
+    /// unit type; an extern struct by its layout id. `None`: it has none
+    /// (an array, a tuple, an enum, a function).
     fn export_type(&self, ty: &Output) -> Option<common::ExportType> {
         use common::ExportType as E;
         let name = match ty.1.as_ref() {
@@ -821,7 +821,10 @@ impl Compiler {
         if name == crate::typechecking::ty::UNIT {
             return Some(E::Void);
         }
-        if self.checker.c_struct_id(name).is_none() && self.checker.is_class(name) {
+        if let Some(id) = self.checker.c_struct_id(name) {
+            return Some(E::Struct(id));
+        }
+        if self.checker.is_class(name) {
             return Some(E::Handle);
         }
         Some(match ffi_type_tag_from_output(&self.checker, ty)?.0 {

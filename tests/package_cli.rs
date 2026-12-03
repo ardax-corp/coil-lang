@@ -1065,6 +1065,46 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An extern struct crosses by pointer: a parameter is `const T *`, a
+    /// result goes through a trailing `T *out`, and the header lays the
+    /// struct out as the runtime does (docs/internals/embedding.md, phase 2b).
+    #[test]
+    fn extern_fns_take_and_return_extern_structs_by_pointer() {
+        let dir = temp_dir("embed_structs");
+        let lib = dir.join("libgame.a");
+        let src = "extern struct Vec2 {\n    x: float,\n    y: float,\n};\n\
+                   extern struct Body {\n    at: Vec2,\n    mass: int32,\n    alive: bool,\n    w: float32,\n    m: [float32; 4],\n};\n\
+                   extern fn step(Body b, float dt) -> Body {\n\
+                       return { at: { x: b.at.x + dt, y: b.at.y * 2.0 }, mass: b.mass + 1, alive: !b.alive, w: b.w * 2.0, m: [b.m[3], b.m[2], b.m[1], b.m[0]] };\n}\n\
+                   extern fn mass(Body b) -> int {\n    return b.mass;\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let header = std::fs::read_to_string(dir.join("game.h")).expect("game.h beside libgame.a");
+        for decl in ["typedef struct Vec2 {", "    Vec2 at;", "    int32_t mass;", "    float w;", "    float m[4];", "void step(const Body *, double, Body *out);", "int64_t mass(const Body *);"] {
+            assert!(header.contains(decl), "{decl} not in:\n{header}");
+        }
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include \"game.h\"\n\
+             int main(void) {\n    coil_runtime *rt = coil_runtime_new();\n\
+                 Body b = {{1.5, 2.0}, 7, true, 0.5f, {1, 2, 3, 4}};\n    Body o = {{0, 0}, 0, true, 0, {0}};\n    step(&b, 0.5, &o);\n\
+                 printf(\"%.1f %.1f %d %d %.1f %.0f%.0f%.0f%.0f\\n\", o.at.x, o.at.y, o.mass, o.alive, o.w, o.m[0], o.m[1], o.m[2], o.m[3]);\n\
+                 printf(\"mass %lld\\n\", (long long)mass(&b));\n\
+                 long long m = mass(NULL);\n    printf(\"null %lld %d\\n\", m, coil_last_error() != NULL);\n\
+                 coil_runtime_free(rt);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-I").arg(&dir).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, 60);
+        assert_eq!(c_stdout(&run), "2.0 4.0 8 0 1.0 4321\nmass 7\nnull 0 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Host code that Coil calls may call an `extern fn` back: it runs on
     /// the call Coil is in, as a C callback does.
     #[test]
