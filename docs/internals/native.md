@@ -351,6 +351,15 @@ way. `Alloc` of a function value (`Fn`, `PolyFn`, `PolyFnCapture`) builds the `O
 in `coil_native_alloc`; the body it names counts as a callee. `ObjFn` keeps a function
 value's arity in 8 bits, so calling a function value of 256 or more parameters panics.
 
+Before that, an exact call goes through `coil_native_fn_entry`, which writes the
+callee's words and returns the body's entry for native code to enter itself. A value
+with nothing captured skips even that: `NativeCode::fast` holds, by pc, the entry and
+arity of each body a value may enter on the words as given (no generator, no engine
+data, at most `FN_ENTRY_WORDS` words), and native code reads it inline for a code
+offset. A lambda with nothing captured is an immortal shared `ObjFn` (#2251), so its
+address is never reused: `fn_entry` records it with its fast word in
+`NativeCtx::fn_cache` (16 slots by `(addr >> 4) % 16`), which native code probes next.
+
 A `gen fn`'s body runs only on its coroutine, so a value of one never names the body
 (#2747): the call through it must make the coroutine as a direct call's `MakeCoro`
 does. A ground generator's value (its name, a partial application, a static method's
