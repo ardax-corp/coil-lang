@@ -423,6 +423,7 @@ mod tests {
             ],
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         let mut cov = Coverage::new(cwd.clone(), false);
         let prog = cov.register_program(&debug, &test_fn_ranges(&debug, [1]));
@@ -467,6 +468,7 @@ mod tests {
             ],
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         let mut cov = Coverage::new(cwd.clone(), true);
         let exclude = test_fn_ranges(&debug, [2]);

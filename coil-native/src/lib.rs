@@ -12,6 +12,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod dwarf;
+mod gdb_jit;
 mod image;
 pub mod section;
 
@@ -75,6 +76,8 @@ impl NativeProgram {
 /// dropped from here on, which is why it may cross threads.
 struct Code {
     module: ManuallyDrop<JITModule>,
+    /// The code's debug info, registered with a debugger until the code goes.
+    debug: Option<gdb_jit::Registration>,
 }
 
 // SAFETY: nothing reads the module after it is built; `drop` has it alone.
@@ -84,12 +87,18 @@ unsafe impl Sync for Code {}
 
 impl Code {
     fn keep(module: JITModule) -> Arc<dyn Any + Send + Sync> {
-        Arc::new(Self { module: ManuallyDrop::new(module) })
+        Self::keep_with(module, None)
+    }
+
+    fn keep_with(module: JITModule, debug: Option<gdb_jit::Registration>) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(Self { module: ManuallyDrop::new(module), debug })
     }
 }
 
 impl Drop for Code {
     fn drop(&mut self) {
+        // The debugger lets go of the code before it goes.
+        drop(self.debug.take());
         // SAFETY: this was the last handle, so no runtime can enter the code,
         // and `module` is not used again.
         unsafe { ManuallyDrop::take(&mut self.module).free_memory() };
@@ -112,7 +121,7 @@ pub fn jit(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<Nat
             None => Err("the code did not fit a code image".to_string()),
         };
     }
-    jit_with(bodies, body_ids, &[], false).map(|(p, _)| p)
+    jit_with(bodies, body_ids, &[], false, None).map(|(p, _)| p)
 }
 
 /// Bodies `COIL_NATIVE_REFUSE` (comma-separated names) leaves out, so a
@@ -134,16 +143,23 @@ fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
 /// [`jit`], with [`NativeProgram::image`] for [`load_image`] when every body
 /// compiled and the code fits an image.
 pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, &[], true).map(|(p, _)| p)
+    jit_with(bodies, body_ids, &[], true, None).map(|(p, _)| p)
 }
 
-/// [`jit`] with C entries for `exports`: each one's name and address.
-fn jit_with(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, exports: &[common::ExportedFn], keep_image: bool) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
+/// [`jit`] with C entries for `exports`: each one's name and address. With
+/// `debug`, the code's DWARF goes to a debugger ([`gdb_jit`]).
+fn jit_with(
+    bodies: &[NativeBody],
+    body_ids: &HashMap<String, u32>,
+    exports: &[common::ExportedFn],
+    keep_image: bool,
+    debug: Option<&common::ProgramDebug>,
+) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
     // A body `plan` admits may still fail to lower; its callers already
     // name it, so leave it out and build the module again.
     let mut excluded = forced_refusals(bodies);
     loop {
-        match jit_once(bodies, body_ids, &excluded, exports, keep_image)? {
+        match jit_once(bodies, body_ids, &excluded, exports, keep_image, debug)? {
             Attempt::Done(program, entries) => return Ok((program, entries)),
             Attempt::Without(i, why) => {
                 excluded.insert(i, why);
@@ -155,13 +171,15 @@ fn jit_with(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, exports: &[c
 /// A program a host application loads (`.ccoil`, docs/internals/embedding.md,
 /// phase 4): its code, which every body of the archive's native MIR
 /// `section` compiles to and which lives as long as the last runtime on it,
-/// and the C entry of each of its `exports`, by name.
-pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn]) -> Result<machine::embed::LoadedCode, String> {
+/// and the C entry of each of its `exports`, by name. The code's function
+/// names and source lines (from `debug`) go to a debugger for as long as the
+/// code lives (phase 6).
+pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn], debug: &common::ProgramDebug) -> Result<machine::embed::LoadedCode, String> {
     if section.is_empty() {
         return Err("the archive carries no native MIR".to_string());
     }
     let (bodies, pcs) = section::decode(section)?;
-    let (program, entries) = jit_with(&bodies, &pcs, exports, false)?;
+    let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug))?;
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot compile to native code: {why}"));
     }
@@ -246,7 +264,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         let compile_isa = isa.clone();
         let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         let mut module = cranelift_object::ObjectModule::new(builder);
-        let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None)? {
+        let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
             Ok(done) => done,
             Err((i, why)) => {
                 excluded.insert(i, why);
@@ -324,27 +342,49 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         host_group_table(&mut module, bodies)?;
         ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())?;
         define_entry_points(&mut module, entry, body_ids)?;
+        let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         if let Some(debug) = &entry.debug {
-            let mut names = HashMap::new();
-            for (&i, &id) in &ids.imp {
-                names.insert(id, bodies[i].name.clone());
-            }
-            for (&i, &id) in &ids.pad {
-                names.insert(id, format!("{} (defer)", bodies[i].name));
-            }
-            let mut funcs: Vec<dwarf::DebugFunc> = ids
+            let names = debug_names(bodies, &ids);
+            let mut funcs: Vec<dwarf::DebugFunc<_>> = ids
                 .lines
                 .take()
                 .into_iter()
-                .filter_map(|(id, len, lines)| Some(dwarf::DebugFunc { symbol: product.function_symbol(id), name: names.get(&id)?.clone(), len, lines }))
+                .filter_map(|f| Some(dwarf::DebugFunc { at: product.function_symbol(f.id), name: names.get(&f.id)?.clone(), len: f.len, lines: f.lines, frame: f.frame, locals: debug_func_locals(bodies, &ids, f.id, f.labels, debug) }))
                 .collect();
             funcs.sort_by(|a, b| a.name.cmp(&b.name));
-            dwarf::write(&mut product.object, &funcs, debug)?;
+            dwarf::write(&mut product.object, &funcs, debug, cie)?;
         }
         let bytes = product.emit().map_err(|e| e.to_string())?;
         return Ok(AotObject { bytes, compiled, refused });
     }
+}
+
+/// The named locals of function `id` (a body's own code; none for its pad
+/// or entry), each with where its labelled values are.
+fn debug_func_locals(bodies: &[NativeBody], ids: &Ids, id: FuncId, labels: dwarf::LabelRanges, debug: &common::ProgramDebug) -> Vec<(common::DebugLocal, dwarf::VarRanges)> {
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    let Some((&i, _)) = ids.imp.iter().find(|(_, f)| **f == id) else { return Vec::new() };
+    let Some(locals) = debug.fn_locals.iter().find(|f| f.function == bodies[i].name) else { return Vec::new() };
+    labels.into_iter().filter_map(|(k, rs)| Some((locals.locals.get(k as usize)?.clone(), rs))).collect()
+}
+
+/// The name a debugger shows for each compiled function of `bodies`: a
+/// body's own, and its `defer` cleanup pad's.
+fn debug_names(bodies: &[NativeBody], ids: &Ids) -> HashMap<FuncId, String> {
+    let mut names = HashMap::new();
+    for (&i, &id) in &ids.imp {
+        names.insert(id, bodies[i].name.clone());
+    }
+    for (&i, &id) in &ids.pad {
+        names.insert(id, format!("{} (defer)", bodies[i].name));
+    }
+    for (&i, &id) in &ids.entry {
+        names.insert(id, format!("{} (entry)", bodies[i].name));
+    }
+    names
 }
 
 /// The C symbols an AOT object defines for whoever links it
@@ -699,6 +739,7 @@ fn jit_once(
     excluded: &HashMap<usize, String>,
     exports: &[common::ExportedFn],
     keep_image: bool,
+    debug: Option<&common::ProgramDebug>,
 ) -> Result<Attempt, String> {
     let mut plan = plan_without(bodies, excluded, body_ids);
     // As for an AOT library: the host may call an export from inside any C
@@ -715,7 +756,7 @@ fn jit_once(
     let isa = jit_isa()?;
     let mut recorder = keep_image.then(image::Recorder::default);
 
-    let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, recorder.as_mut())? {
+    let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, recorder.as_mut(), &debug_locals(debug))? {
         Ok(done) => done,
         Err((i, why)) => return Ok(Attempt::Without(i, why)),
     };
@@ -752,7 +793,21 @@ fn jit_once(
     let image = recorder.filter(|_| refused.is_empty()).and_then(|recorder| {
         image::encode(image::Parts { module: &module, reserve, recorder, entries: &entry_funcs, sites: &sites, compiled: &compiled })
     });
-    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep(module) }, export_entries))
+    // The image is ELF, which gdb reads on the platforms whose objects are.
+    let registration = match debug.filter(|_| cfg!(all(unix, not(target_vendor = "apple")))) {
+        Some(debug) => {
+            let names = debug_names(bodies, &ids);
+            let funcs: Vec<dwarf::DebugFunc<u64>> = ids
+                .lines
+                .take()
+                .into_iter()
+                .filter_map(|f| Some(dwarf::DebugFunc { at: module.get_finalized_function(f.id) as u64, name: names.get(&f.id)?.clone(), len: f.len, lines: f.lines, frame: f.frame, locals: debug_func_locals(bodies, &ids, f.id, f.labels, debug) }))
+                .collect();
+            dwarf::jit_image(&funcs, debug, isa.create_systemv_cie())?.map(gdb_jit::register)
+        }
+        None => None,
+    };
+    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep_with(module, registration) }, export_entries))
 }
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
@@ -843,6 +898,7 @@ fn define_all<M: Module>(
     plan: &Plan,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     mut recorder: Option<&mut image::Recorder>,
+    locals: &DebugLocals,
 ) -> Result<Result<Defined, (usize, String)>, String> {
     let ids = declare(module, bodies, plan)?;
     if let Some(cb) = &ids.cb {
@@ -860,8 +916,14 @@ fn define_all<M: Module>(
         for &i in &plan.compile {
             let body = &bodies[i];
             ctx.func.signature = impl_signature(&*module, &body.mir, plan.tail_conv.contains(&i));
+            let labels = value_labels(&body.mir, locals.get(body.name.as_str()).copied().unwrap_or_default());
+            let has_labels = !labels.is_empty();
+            if has_labels {
+                ctx.func.collect_debug_info();
+            }
             let lowered = {
                 let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, &ids, plan, &mut sites, &body.mir);
+                lower.labels = labels;
                 lower.body_id = common::site_body_id(body_ids, &body.name);
                 lower.body_index = Some(i);
                 lower.pins = plan.pins.contains(&i);
@@ -876,7 +938,9 @@ fn define_all<M: Module>(
                 Ok(locs) => locs,
                 Err(why) => return Err((i, why)),
             };
-            submit(Job::take(ids.imp[&i], i, "", &mut ctx).with_locs(locs));
+            let mut job = Job::take(ids.imp[&i], i, "", &mut ctx).with_locs(locs);
+            job.labels = has_labels;
+            submit(job);
             module.clear_context(&mut ctx);
 
             if let (Some(pad), Some(&pad_id)) = (body.mir.cleanup.as_deref(), ids.pad.get(&i)) {
@@ -918,8 +982,10 @@ fn define_all<M: Module>(
             Ok(func) => func,
             Err(failed) => return Ok(Err(failed)),
         };
-        if !func.lines.is_empty() {
-            ids.lines.borrow_mut().push((func.id, func.bytes.len() as u32, std::mem::take(&mut func.lines)));
+        if !func.lines.is_empty() || func.frame.is_some() {
+            let id = func.id;
+            let len = func.bytes.len() as u32;
+            ids.lines.borrow_mut().push(FuncDebug { id, len, lines: std::mem::take(&mut func.lines), frame: func.frame.take(), labels: std::mem::take(&mut func.labels) });
         }
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
         if let Some(r) = recorder.as_deref_mut() {
@@ -939,13 +1005,15 @@ struct Job {
     part: &'static str,
     /// What its instructions' `SourceLoc`s index ([`Lower::at`]).
     locs: Vec<common::DebugLoc>,
+    /// Its values carry debug labels ([`value_labels`]).
+    labels: bool,
 }
 
 impl Job {
     /// The function `ctx` holds, leaving it empty.
     fn take(id: FuncId, owner: usize, part: &'static str, ctx: &mut cranelift_codegen::Context) -> Self {
         let func = std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new());
-        Self { id, func, owner, part, locs: Vec::new() }
+        Self { id, func, owner, part, locs: Vec::new(), labels: false }
     }
 
     fn with_locs(mut self, locs: Vec<common::DebugLoc>) -> Self {
@@ -981,6 +1049,16 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
                 job.locs.get(loc.bits() as usize).map(|&l| (m.start, m.end, l))
             })
             .collect();
+    }
+    if let Some(code) = ctx.compiled_code()
+        && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(frame))) = code.create_unwind_info(isa)
+    {
+        func.frame = Some(frame);
+    }
+    if job.labels
+        && let Some(code) = ctx.compiled_code()
+    {
+        func.labels = label_ranges(isa, &code.value_labels_ranges);
     }
     Ok(func)
 }
@@ -2148,10 +2226,67 @@ struct Ids {
     /// Set when a lowered body calls an extern function through the
     /// runtime's libffi call ([`Lower::runtime_extern_call`]).
     runtime_ffi: std::cell::Cell<bool>,
-    /// Each compiled function's code size and source lines, for DWARF
-    /// ([`dwarf::write`]).
-    lines: std::cell::RefCell<Vec<(FuncId, u32, CodeLines)>>,
+    /// Each compiled function's code size, source lines and unwind info,
+    /// for DWARF ([`dwarf::write`]).
+    lines: std::cell::RefCell<Vec<FuncDebug>>,
 }
+
+/// What a debugger needs of a compiled function.
+struct FuncDebug {
+    id: FuncId,
+    /// Its code size.
+    len: u32,
+    lines: CodeLines,
+    frame: Option<CodeFrame>,
+    /// Where each labelled value is ([`label_ranges`]).
+    labels: dwarf::LabelRanges,
+}
+
+/// Each function's named locals, by its body's name.
+type DebugLocals<'a> = HashMap<&'a str, &'a [common::DebugLocal]>;
+
+/// `debug`'s named locals as [`define_all`] looks them up.
+fn debug_locals(debug: Option<&common::ProgramDebug>) -> DebugLocals<'_> {
+    debug.map(|d| d.fn_locals.iter().map(|f| (f.function.as_str(), f.locals.as_slice())).collect()).unwrap_or_default()
+}
+
+/// The label of each value of `f` that binds a named local: the index in
+/// `locals` of the local it binds (`MirFunc::local_binds`).
+fn value_labels(f: &MirFunc, locals: &[common::DebugLocal]) -> HashMap<ValueId, u32> {
+    if locals.is_empty() {
+        return HashMap::new();
+    }
+    let by_local: HashMap<u32, u32> = locals.iter().enumerate().map(|(k, l)| (l.local, k as u32)).collect();
+    f.local_binds.iter().filter_map(|(local, v)| Some((*v, *by_local.get(&local.0)?))).collect()
+}
+
+/// Where Cranelift placed each labelled value, as DWARF registers and
+/// offsets from the canonical frame address.
+fn label_ranges(isa: &dyn cranelift_codegen::isa::TargetIsa, ranges: &cranelift_codegen::ValueLabelsRanges) -> dwarf::LabelRanges {
+    use cranelift_codegen::LabelValueLoc;
+    let mut out: dwarf::LabelRanges = ranges
+        .iter()
+        .map(|(label, rs)| {
+            let rs = rs
+                .iter()
+                .filter(|r| r.start < r.end)
+                .filter_map(|r| {
+                    let at = match r.loc {
+                        LabelValueLoc::Reg(reg) => dwarf::VarAt::Reg(isa.map_regalloc_reg_to_dwarf(reg).ok()?),
+                        LabelValueLoc::CFAOffset(off) => dwarf::VarAt::Cfa(off),
+                    };
+                    Some((r.start, r.end, at))
+                })
+                .collect();
+            (label.as_u32(), rs)
+        })
+        .collect();
+    out.sort_by_key(|l| l.0);
+    out
+}
+
+/// How to unwind through a function's code.
+type CodeFrame = cranelift_codegen::isa::unwind::systemv::UnwindInfo;
 
 /// A function's code ranges and their source locations: `(start, end, loc)`.
 type CodeLines = Vec<(u32, u32, common::DebugLoc)>;
@@ -3435,6 +3570,9 @@ struct Lower<'a> {
     by_label: &'a HashMap<Label, usize>,
     plan: &'a Plan,
     vars: Vec<Option<Variable>>,
+    /// The debug label of each value that binds a named local
+    /// ([`value_labels`]).
+    labels: HashMap<ValueId, u32>,
     blocks: HashMap<BlockId, Block>,
     ctx: cranelift_codegen::ir::Value,
     bail: Block,
@@ -3669,6 +3807,7 @@ impl<'a> Lower<'a> {
             by_label,
             plan,
             vars: Vec::new(),
+            labels: HashMap::new(),
             blocks: HashMap::new(),
             ctx,
             bail,
@@ -3713,6 +3852,9 @@ impl<'a> Lower<'a> {
         let var = self.var(f, v);
         let x = self.coerce(x, cl_ty(ty_of(f, v)));
         self.b.def_var(var, x);
+        if let Some(&label) = self.labels.get(&v) {
+            self.b.set_val_label(x, cranelift_codegen::ir::ValueLabel::from_u32(label));
+        }
         if let Some(&(known, _, _)) = self.str_views.get(&v) {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.b.def_var(known, zero);

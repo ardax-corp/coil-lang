@@ -16,7 +16,7 @@ use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 pub const ARCHIVE_MAJOR: u16 = 8;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 27;
+pub const ARCHIVE_MINOR: u16 = 28;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -475,6 +475,9 @@ pub struct ArchivedProgram {
     /// The program's `extern fn`s, for a host that loads the archive and
     /// calls them (docs/internals/embedding.md, phase 4).
     pub exports: Vec<ArchivedExport>,
+    /// Each function's named locals, for a native debugger
+    /// (`crate::ProgramDebug::fn_locals`).
+    pub fn_locals: Vec<crate::debug::FnDebugLocals>,
 }
 
 /// An `extern fn` as an archive keeps it ([`crate::ExportedFn`]).
@@ -518,6 +521,7 @@ impl ArchivedProgram {
             fn_symbols: self.fn_symbols.clone(),
             debug_lines: self.debug_lines.clone(),
             inline_scopes: crate::section_inline_scopes(&self.native_mir),
+            fn_locals: self.fn_locals.clone(),
         }
     }
 
@@ -528,6 +532,7 @@ impl ArchivedProgram {
         self.fn_symbols = debug.fn_symbols;
         self.debug_locs = debug.debug_locs.into_iter().map(SpanLoc::from).collect();
         self.debug_lines = debug.debug_lines;
+        self.fn_locals = debug.fn_locals;
     }
 }
 
@@ -634,6 +639,7 @@ mod tests {
             main: Some(4),
             native_mir: vec![1, 2],
             exports: Vec::new(),
+            fn_locals: Vec::new(),
         };
         rkyv::to_bytes::<rkyv::rancor::Error>(&p).unwrap().to_vec()
     }

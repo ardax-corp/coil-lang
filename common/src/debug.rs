@@ -110,6 +110,49 @@ pub struct FnDebugSym {
     pub body_id: u32,
 }
 
+/// How a debugger reads a named local's word ([`DebugLocal::kind`]).
+pub mod var_kind {
+    /// A signed 64-bit `int`.
+    pub const INT: u8 = 0;
+    /// A `float` (an `f64`).
+    pub const FLOAT: u8 = 1;
+    pub const BOOL: u8 = 2;
+    pub const BYTE: u8 = 3;
+    /// A reference to a heap object (a string, class instance, array,
+    /// tuple): the word is its address.
+    pub const REF: u8 = 4;
+    /// A word of another shape (an enum's, a function value's): shown raw.
+    pub const WORD: u8 = 5;
+}
+
+/// A named local of a function, as a native debugger sees it: the MIR
+/// local its values bind (`MirFunc::local_binds`), its type and where in
+/// the source it is visible (archive minor 28).
+#[derive(Clone, PartialEq, Eq, Archive, Serialize, Deserialize, Debug)]
+#[rkyv(compare(PartialEq))]
+pub struct DebugLocal {
+    pub name: String,
+    pub local: u32,
+    /// The type as the program spells it.
+    pub ty: String,
+    /// One of [`var_kind`].
+    pub kind: u8,
+    pub param: bool,
+    /// Its scope: the declaration to the end of the enclosing block (a
+    /// parameter's is the whole function), bytes of source file `file`.
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// The named locals of one function, by its entry-table name.
+#[derive(Clone, PartialEq, Eq, Archive, Serialize, Deserialize, Debug)]
+#[rkyv(compare(PartialEq))]
+pub struct FnDebugLocals {
+    pub function: String,
+    pub locals: Vec<DebugLocal>,
+}
+
 /// How much debug info a compiled program keeps (`-g0`, `-g1`, `-g2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum DebugLevel {
@@ -159,6 +202,8 @@ pub struct ProgramDebug {
     /// The inline scopes [`DebugLoc::scope`] names (archive minor 1 of
     /// major 8; an older archive has none).
     pub inline_scopes: Vec<InlineScope>,
+    /// Each function's named locals, for a native debugger (`-g2` only).
+    pub fn_locals: Vec<FnDebugLocals>,
 }
 
 impl ProgramDebug {
@@ -197,7 +242,8 @@ impl ProgramDebug {
     pub fn with_level(self, level: crate::DebugLevel) -> Self {
         match level {
             crate::DebugLevel::None => Self::default(),
-            _ => self,
+            crate::DebugLevel::Lines => Self { fn_locals: Vec::new(), ..self },
+            crate::DebugLevel::Full => self,
         }
     }
 

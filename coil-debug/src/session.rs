@@ -1519,6 +1519,7 @@ mod tests {
             fn_symbols: Vec::new(),
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         let ret_off = text.find("return").unwrap() as u32;
         debug.debug_locs[2] = DebugLoc::span(0, ret_off, ret_off + 6);
@@ -1541,6 +1542,7 @@ mod tests {
             fn_symbols: Vec::new(),
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         let ret_off = text.find("return").unwrap() as u32;
         debug.debug_locs[3] = DebugLoc::span(0, ret_off, ret_off + 6);

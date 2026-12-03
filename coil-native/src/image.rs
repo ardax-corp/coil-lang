@@ -47,6 +47,10 @@ pub(crate) struct Func {
     /// Its code's source locations, `(start, end, loc)` byte ranges of the
     /// code, sorted ([`crate::aot`] writes them as DWARF).
     pub(crate) lines: Vec<(u32, u32, common::DebugLoc)>,
+    /// How to unwind through it, for DWARF's `.debug_frame`.
+    pub(crate) frame: Option<cranelift_codegen::isa::unwind::systemv::UnwindInfo>,
+    /// Where its labelled values are, for DWARF's variables.
+    pub(crate) labels: crate::dwarf::LabelRanges,
 }
 
 impl Func {
@@ -54,7 +58,7 @@ impl Func {
     pub(crate) fn of(id: FuncId, ctx: &cranelift_codegen::Context) -> Option<Self> {
         let code = ctx.compiled_code()?;
         let relocs = code.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
-        Some(Self { id, align: u64::from(code.buffer.min_alignment), bytes: code.code_buffer().to_vec(), relocs, lines: Vec::new() })
+        Some(Self { id, align: u64::from(code.buffer.min_alignment), bytes: code.code_buffer().to_vec(), relocs, lines: Vec::new(), frame: None, labels: Vec::new() })
     }
 }
 
