@@ -298,6 +298,12 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 26 (callbacks of up to eight parameters, `float32` ones) adds a second
+form of the `CALLBACK` tag's aux, above 2^16, and stores an aux's bits 16 to 26
+in a tag word's bits 5 to 15 (`common::encode_tag_operand`). Every 8.25 word
+and aux reads the same: an aux below 2^16 is the first form, and no tag is 32
+or more.
+
 Minor 25 (`#[owned]` extern results) appends HostInvoke native **232**
 `ffi_take_c_string`: the call site of an `#[owned]` extern function copies
 the C string it returned into a Coil string and frees it, with the
