@@ -607,3 +607,92 @@ fn main() {
     check(&bin, &tmp, &src);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A program whose C code calls back passes buffers and structs too: a
+/// `Bytes` buffer C fills after a callback that makes extern calls with
+/// buffers of its own, a C `double *` array, and a struct too large for
+/// registers as an argument and a result (#3021).
+#[test]
+fn callback_program_buffers_and_structs() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_cb_buffers_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("cb_buffers.coil");
+    std::fs::write(
+        &src,
+        r#"
+use ffi::types::{Bytes, ConstBytes};
+use string::{to_bytes};
+
+extern struct Triple {
+    a: int,
+    b: int,
+    c: int,
+};
+
+extern "sum" {
+    fn fill_after_cb(Bytes buf, int n, int v, fn(int n) -> int cb) -> int;
+    fn fill_bytes(Bytes buf, int n, int v);
+    fn sum_bytes(ConstBytes buf, int n) -> int;
+    fn scale_doubles(Vec<float> xs, int n, float k);
+    fn triple_rot(Triple t) -> Triple;
+    fn triple_sum(int k, Triple t) -> int;
+}
+
+fn inner(int n) -> int {
+    let w: Vec<byte> = to_bytes("..");
+    fill_bytes(w, 2, 65);
+    let t = triple_rot({ a: n, b: 2, c: 3 });
+    return sum_bytes(w, 2) + t.c;
+}
+
+fn main() {
+    let v: Vec<byte> = to_bytes("abc");
+    let r = fill_after_cb(v, 3, 120, inner);
+    if r != 65 + 65 + 3 {
+        panic "callback's own buffers failed";
+    }
+    if v[0] != (120 as byte) || v[2] != (120 as byte) {
+        panic "Bytes write around a callback failed";
+    }
+    let fs = [1.5, 2.5];
+    scale_doubles(fs, 2, 2.0);
+    if fs[0] != 3.0 || fs[1] != 5.0 {
+        panic "Vec<float> in a callback program failed";
+    }
+    let t = triple_rot({ a: 1, b: 2, c: 3 });
+    if t.a != 2 || t.b != 3 || t.c != 1 || triple_sum(2, t) != 12 {
+        panic "large struct in a callback program failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
