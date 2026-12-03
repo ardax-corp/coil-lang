@@ -40,7 +40,7 @@ pub(crate) fn ffi_type_from_value(v: &Value, heap: &Heap) -> crate::memory::FfiT
     let (tag, aux) = if raw <= common::tag::LAST as u64 {
         (raw as u32, 0)
     } else if raw > 0xFFFF {
-        ((raw & 0xFFFF) as u32, (raw >> 16) as u32)
+        common::decode_tag_operand(raw as u32)
     } else if let Some(crate::memory::Object::Enum(gc)) = heap.find_object_by_addr(raw) {
         (gc.as_ref().tag, 0)
     } else {
