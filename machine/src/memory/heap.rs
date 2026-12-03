@@ -2871,6 +2871,12 @@ enum ArrayData {
 /// stores go in place.
 pub const VIEW_PLAIN: u64 = 1;
 
+/// `coil_native_view`'s state for a byte array's view (`-2`, below every
+/// word view's state): the pointer and length are its packed bytes'. A
+/// byte goes in place in either direction; a store of a word that is not
+/// a byte takes the helper, which may move the storage to words.
+pub const VIEW_BYTES: u64 = -2i64 as u64;
+
 /// The word stored as one byte, when it fits.
 #[inline(always)]
 fn byte_of(v: Value) -> Option<u8> {
@@ -2976,6 +2982,11 @@ pub struct ArraySlots {
     pub bytes_cap_at: u32,
     /// [`ObjArray::may_hold_refs`], a `bool` byte.
     pub refs_at: u32,
+    /// Native code may take a load's view of an array in place (its
+    /// storage tag, pointer and length) instead of from
+    /// `coil_native_view`. A debug or rc-check runtime checks every
+    /// access, so its views come from the helper.
+    pub inline_view: bool,
     /// Pushes may be written in place. A debug or rc-check runtime checks
     /// every write ([`GcData::as_mut`]), so its pushes take the helper.
     pub inline_push: bool,
@@ -3049,6 +3060,7 @@ pub fn array_slots() -> ArraySlots {
         bytes_cap_at,
         refs_at: data + at(base, std::ptr::from_ref(&a.may_hold_refs).cast()),
         inline_push: !cfg!(any(debug_assertions, feature = "rc-check")),
+        inline_view: !cfg!(any(debug_assertions, feature = "rc-check")),
     }
 }
 
@@ -3524,6 +3536,15 @@ impl ObjArray {
     /// array). `for_store` marks the array as a runtime store would.
     /// [`Self::words_view`] for loads only: no write to the object, so a
     /// thread may view an array it shares with others.
+    /// A byte array's packed bytes in place, for native code (`None` for
+    /// any other storage). Native code stores only bytes through it.
+    pub(crate) fn bytes_view(&self) -> Option<(*mut u8, usize)> {
+        match &self.data {
+            ArrayData::Bytes(b) => Some((b.as_ptr().cast_mut(), b.len())),
+            ArrayData::Words(_) | ArrayData::Lanes { .. } => None,
+        }
+    }
+
     pub(crate) fn words_view_for_load(&self) -> Option<(*mut Value, usize)> {
         match &self.data {
             ArrayData::Words(w) => Some((w.as_ptr().cast_mut(), w.len())),
