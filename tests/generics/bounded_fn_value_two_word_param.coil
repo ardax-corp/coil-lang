@@ -1,0 +1,47 @@
+// A bounded generic function used as a value takes a ground two-word
+// parameter (`Option<int>`, `Result<int, string>`) as a plain call does
+// (#2955).
+use tests::assert;
+
+fn g<W: Show>(Option<int> o, W w) -> string {
+    let n = match o {
+        Some(v) => v,
+        None => -1,
+    };
+    return w.show() + n.show();
+}
+
+fn h<W: Show>(Result<int, string> r, W w, Option<string> s) -> string {
+    let a = match r {
+        Ok(v) => v.show(),
+        Err(e) => e,
+    };
+    let b = match s {
+        Some(v) => v,
+        None => "-",
+    };
+    return w.show() + a + b;
+}
+
+fn seven() -> Option<int> {
+    return Some(7);
+}
+
+test("a variant made in place") {
+    let f = g;
+    assert!(f(Some(2), "a") == "a2");
+    assert!(f(None, 3) == "3-1");
+}
+
+test("a local and a call's result") {
+    let f = g;
+    let o: Option<int> = Some(5);
+    assert!(f(o, "b") == "b5");
+    assert!(f(seven(), "c") == "c7");
+}
+
+test("a Result and a niche Option") {
+    let f = h;
+    assert!(f(Ok(4), "x", Some("y")) == "x4y");
+    assert!(f(Err("e"), 1, None) == "1e-");
+}
