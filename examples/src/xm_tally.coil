@@ -1,0 +1,19 @@
+// A non-generic class whose methods another module splices
+// (`tests/modules/cross_module_plain_inline.coil`).
+
+/// A running count.
+class Tally {
+    pub n: int,
+}
+
+impl Tally {
+    /// The count.
+    pub fn get() -> int {
+        return self.n;
+    }
+
+    /// Add `k`.
+    pub fn add(int k) {
+        self.n = self.n + k;
+    }
+}
