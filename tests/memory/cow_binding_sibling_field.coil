@@ -1,0 +1,76 @@
+// A local bound from a field (`let b = self.bytes`) is a read-only borrow
+// when the body writes only other fields of the same object while it
+// lives (`self.i = i`): no share. A write to the bound field itself, or
+// to a place inside it, still leaves the binding its own value.
+use tests::assert;
+
+class Inner {
+    pub x: int,
+}
+
+class Scan {
+    pub bytes: Vec<int>,
+    pub i: int,
+    pub inner: Inner,
+}
+
+impl Scan {
+    pub fn skip(int v) -> int {
+        let b = self.bytes;
+        let i = self.i;
+        while i < b.len() && b[i] == v {
+            i = i + 1;
+            self.i = i;
+        }
+        return b.len();
+    }
+
+    pub fn replace_bound() -> int {
+        let b = self.bytes;
+        self.bytes = Vec::new();
+        self.bytes.push(9);
+        return b.len() * 100 + self.bytes.len();
+    }
+
+    pub fn write_inside_bound() -> int {
+        let n = self.inner;
+        self.inner.x = 5;
+        return n.x * 10 + self.inner.x;
+    }
+
+    pub fn write_element_of_bound() -> int {
+        let b = self.bytes;
+        self.bytes[0] = 7;
+        return b[0] * 10 + self.bytes[0];
+    }
+}
+
+fn scan() -> Scan {
+    let v: Vec<int> = Vec::new();
+    v.push(1);
+    v.push(1);
+    v.push(2);
+    return new Scan(v, 0, new Inner(3));
+}
+
+test("a binding read while another field is written") {
+    let s = scan();
+    assert!(s.skip(1) == 3);
+    assert!(s.i == 2);
+    assert!(s.bytes.len() == 3 && s.bytes[2] == 2);
+}
+
+test("replacing the bound field leaves the binding its value") {
+    let s = scan();
+    assert!(s.replace_bound() == 301);
+}
+
+test("a write inside the bound field leaves the binding its value") {
+    let s = scan();
+    assert!(s.write_inside_bound() == 35);
+}
+
+test("an element write to the bound field leaves the binding its value") {
+    let s = scan();
+    assert!(s.write_element_of_bound() == 17);
+}
