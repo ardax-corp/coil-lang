@@ -12,8 +12,11 @@
 // which every thread reads in place.
 //
 // `thread::Atomic` is here too: an `int` cell every thread reads and
-// writes in place (`prelude::thread::atomic_*`, `machine/src/atomics.rs`).
-use prelude::thread::{lock_acquire, lock_release, lock_load, lock_store, rw_acquire_read, rw_acquire_write, rw_try_read, rw_try_write, rw_release_read, rw_release_write, rw_load, rw_store, freeze, atomic_new, atomic_load, atomic_store, atomic_add, atomic_swap, atomic_cas};
+// writes in place (`prelude::thread::atomic_*`, `machine/src/atomics.rs`),
+// and `thread::SharedBuffer`, numbers every thread reads and writes in
+// place (`prelude::thread::buffer_*`). The natives trust their indices:
+// the methods here check them first.
+use prelude::thread::{lock_acquire, lock_release, lock_load, lock_store, rw_acquire_read, rw_acquire_write, rw_try_read, rw_try_write, rw_release_read, rw_release_write, rw_load, rw_store, freeze, atomic_new, atomic_load, atomic_store, atomic_add, atomic_swap, atomic_cas, buffer_new, buffer_get, buffer_set, buffer_fill, buffer_to_vec, buffer_copy_from};
 use thread::{LockError, Mutex, RwLock};
 
 /// One value that any number of threads read at once, in place.
@@ -83,6 +86,105 @@ impl Atomic {
             return Ok(seen);
         }
         return Err(seen);
+    }
+}
+
+/// An element type of a `SharedBuffer`: `int`, `float` or `byte`.
+trait BufferElement<T> {
+    /// How the runtime stores it: `0` an `int` word, `1` a `float` word,
+    /// `2` a byte.
+    static fn element_kind() -> int {}
+}
+
+impl BufferElement for int {
+    pub static fn element_kind() -> int {
+        return 0;
+    }
+}
+
+impl BufferElement for float {
+    pub static fn element_kind() -> int {
+        return 1;
+    }
+}
+
+impl BufferElement for byte {
+    pub static fn element_kind() -> int {
+        return 2;
+    }
+}
+
+/// A fixed number of `int`, `float` or `byte` elements that any number of
+/// threads read and write in place.
+///
+/// The handle crosses `spawn` (as an argument or a `use` capture) and
+/// channels as one word, and every thread sees the same elements, so
+/// workers can each fill their own part of one buffer and the spawner reads
+/// the results after `join`, with no copy. Each read and write of an
+/// element is atomic but unordered: two threads writing one element at
+/// once leave one of the two values, and a reader sees an old or a new
+/// value, never a mix. Use `join` or an `Atomic` to order the threads.
+/// An index out of range panics.
+readonly class SharedBuffer<T> {
+    cells: Mutex<int>,
+    size: int,
+}
+
+impl SharedBuffer<T: BufferElement> {
+    /// A buffer of `n` elements, each zero.
+    pub static fn new(int n) -> SharedBuffer<T> {
+        if n < 0 {
+            panic "SharedBuffer::new: negative length";
+        }
+        return new SharedBuffer(buffer_new(n, T::element_kind()), n);
+    }
+
+    /// A buffer of `values`' elements.
+    pub static fn from(Vec<T> values) -> SharedBuffer<T> {
+        let n = values.len();
+        let b: SharedBuffer<T> = new SharedBuffer(buffer_new(n, T::element_kind()), n);
+        buffer_copy_from(b.cells, values, 0, T::element_kind());
+        return b;
+    }
+
+    /// The number of elements.
+    pub fn len() -> int {
+        return self.size;
+    }
+
+    /// Element `i`; panics past the end.
+    pub fn get(int i) -> T {
+        if i < 0 || i >= self.size {
+            panic "SharedBuffer::get: index out of range";
+        }
+        return buffer_get(self.cells, i, T::element_kind());
+    }
+
+    /// Store `value` at element `i`; panics past the end.
+    pub fn set(int i, T value) {
+        if i < 0 || i >= self.size {
+            panic "SharedBuffer::set: index out of range";
+        }
+        buffer_set(self.cells, i, value, T::element_kind());
+    }
+
+    /// Store `value` in every element.
+    pub fn fill(T value) {
+        buffer_fill(self.cells, self.size, value, T::element_kind());
+    }
+
+    /// A new `Vec` of the elements as they are now.
+    pub fn to_vec() -> Vec<T> {
+        return buffer_to_vec(self.cells, self.size, T::element_kind());
+    }
+
+    /// Store `src`'s elements from element `offset` on; panics when they
+    /// do not fit.
+    pub fn copy_from(Vec<T> src, int offset) {
+        if offset < 0 || offset > self.size - src.len() {
+            panic "SharedBuffer::copy_from: range out of bounds";
+        }
+        buffer_copy_from(self.cells, src, offset, T::element_kind());
     }
 }
 

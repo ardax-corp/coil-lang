@@ -67,7 +67,7 @@ pub const THREAD_LOCKS_SOURCE: &str = include_str!("../prelude/thread_locks.coil
 
 /// The `thread` names [`THREAD_LOCKS_MODULE`] defines: a `use thread::x`
 /// of one is a `use thread_locks::x` ([`forward_thread_uses`]).
-pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", "try_read", "try_write", "Shared", "Atomic"];
+pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", "try_read", "try_write", "Shared", "Atomic", "SharedBuffer", "BufferElement"];
 
 /// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
 /// `prelude::ffi` float-bit natives.

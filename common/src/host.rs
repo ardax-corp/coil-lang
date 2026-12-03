@@ -510,6 +510,23 @@ host_natives! {
     /// `expected`; returns the value seen, so it succeeded when that is
     /// `expected`.
     238 "thread_atomic_cas" (3) THREAD_R, NO_CAP => THREAD_ATOMIC_CAS_ID, THREAD_ATOMIC_CAS_NATIVE;
+    /// `thread::SharedBuffer<T>` (archive 8.33): `int`, `float` or `byte`
+    /// elements every thread reads and writes in place, each a relaxed
+    /// atomic load or store, in the cells of a `Mutex<int>` handle
+    /// (`machine/src/atomics.rs`). Each takes the element kind last
+    /// (`0` int, `1` float, `2` byte); the prelude checks indices first.
+    /// `buffer_new(n, kind)`: `n` zeroed elements.
+    239 "thread_buffer_new" (2) THREAD_R, NO_CAP => THREAD_BUFFER_NEW_ID, THREAD_BUFFER_NEW_NATIVE;
+    /// `buffer_get(b, i, kind)`: element `i`.
+    240 "thread_buffer_get" (3) THREAD_R, NO_CAP => THREAD_BUFFER_GET_ID, THREAD_BUFFER_GET_NATIVE;
+    /// `buffer_set(b, i, v, kind)`: store `v` at element `i`.
+    241 "thread_buffer_set" (4) THREAD_R, NO_CAP => THREAD_BUFFER_SET_ID, THREAD_BUFFER_SET_NATIVE;
+    /// `buffer_fill(b, n, v, kind)`: `v` in each of the first `n` elements.
+    242 "thread_buffer_fill" (4) THREAD_R, NO_CAP => THREAD_BUFFER_FILL_ID, THREAD_BUFFER_FILL_NATIVE;
+    /// `buffer_to_vec(b, n, kind)`: a new `Vec` of the first `n` elements.
+    243 "thread_buffer_to_vec" (3) THREAD_R, NO_CAP => THREAD_BUFFER_TO_VEC_ID, THREAD_BUFFER_TO_VEC_NATIVE;
+    /// `buffer_copy_from(b, src, at, kind)`: `src`'s elements from `at` on.
+    244 "thread_buffer_copy_from" (4) THREAD_R, NO_CAP => THREAD_BUFFER_COPY_FROM_ID, THREAD_BUFFER_COPY_FROM_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -611,7 +628,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 239);
+    assert!(HOST_NATIVES.len() == 245);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
