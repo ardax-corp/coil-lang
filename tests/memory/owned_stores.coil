@@ -2,6 +2,8 @@
 // vector: the push counts nothing and the frame releases nothing after it.
 // The vector still frees what it holds, a word pushed twice or read after
 // its push stays counted (a write after it copies), and a push that panics still frees the word.
+// A call that keeps a parameter takes the owner of a dying argument, a
+// pinned one through the copy its share makes.
 use tests::assert;
 use gc::heap_bytes;
 use string::format;
@@ -115,6 +117,54 @@ test("a frame that panics after a push frees what it pushed") {
             default => false,
         };
         assert!(failed);
+        round += 1;
+    }
+    assert!(heap_bytes() - before < 1000000);
+}
+
+class Holder {
+    pub c: Cell,
+}
+
+fn keep(Holder h, Cell c) -> int {
+    h.c = c;
+    return 0;
+}
+
+fn add(Vec<Cell> xs, Cell c) -> Vec<Cell> {
+    xs.push(c);
+    return xs;
+}
+
+fn pinned_kept(Holder h) -> int {
+    let p = new Cell(1);
+    let k = keep;
+    let _ = k(h, p);
+    p.n += 10;
+    return keep(h, p);
+}
+
+fn pinned_pushed(Vec<Cell> xs, Holder h) -> Vec<Cell> {
+    let p = new Cell(1);
+    let k = keep;
+    let _ = k(h, p);
+    p.n += 10;
+    return add(xs, p);
+}
+
+// A body that hands a word to code not known here and writes it after pins
+// it, and a call that then keeps it gets a copy: the store counts the copy
+// and releases the word it was made from.
+test("a pinned word kept by a call that owns it") {
+    let before = heap_bytes();
+    let round = 0;
+    while round < 2000 {
+        let h = new Holder(new Cell(0));
+        let _ = pinned_kept(h);
+        assert!(h.c.n == 11);
+        let v: Vec<Cell> = Vec::new();
+        v = pinned_pushed(v, h);
+        assert!(v.len() == 1 && v[0].n == 11 && h.c.n == 1);
         round += 1;
     }
     assert!(heap_bytes() - before < 1000000);
