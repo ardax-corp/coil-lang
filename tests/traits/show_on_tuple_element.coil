@@ -1,0 +1,24 @@
+// `Show::show` declares its value `readonly` (#2853): `show` on a tuple
+// element or a `readonly` value of any type, built-in or derived, is a read.
+use tests::assert;
+
+#[derive(Show)]
+class P {
+    pub x: int,
+}
+
+test("tuple elements") {
+    let t = (4, "xy", new P(5), [1, 2]);
+    assert!(t[0].show() + t[1] == "4xy");
+    assert!(Show::show(t[0]) == "4");
+    assert!(t[3].show() == "[1, 2]");
+    assert!(t[2].x.show() == "5");
+    assert!(t[2].show() == "P { x: 5 }");
+}
+
+test("readonly values") {
+    let r = readonly [1, 2];
+    assert!(r.show() == "[1, 2]");
+    let p = readonly new P(7);
+    assert!(p.show() == "P { x: 7 }");
+}
