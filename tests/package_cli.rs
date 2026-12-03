@@ -989,7 +989,7 @@ mod linked {
                  int64_t b = boom(5);\n    printf(\"boom %lld %d\\n\", (long long)b, coil_runtime_panicked(rt));\n\
                  printf(\"blocked %lld\\n\", (long long)update(0.0, 1));\n\
                  coil_runtime_clear_panic(rt);\n    printf(\"cleared %lld\\n\", (long long)update(0.0, 10));\n\
-                 coil_runtime_free(rt);\n    printf(\"second %d\\n\", coil_runtime_new() == NULL);\n    return 0;\n}\n",
+                 coil_runtime_free(rt);\n    return 0;\n}\n",
         )
         .unwrap();
         let obj = dir.join("host.o");
@@ -999,7 +999,7 @@ mod linked {
         link(&[&obj, &lib], &exe);
         let run = run_with_timeout(&exe, 60);
         let stdout = c_stdout(&run);
-        assert_eq!(stdout, "total 6\nhello, host\nboom 0 1\nblocked 0\ncleared 16\nsecond 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(stdout, "total 6\nhello, host\nboom 0 1\nblocked 0\ncleared 16\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         assert!(String::from_utf8_lossy(&run.stderr).contains("panic: boom"), "{}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(run.status.code(), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1102,6 +1102,59 @@ mod linked {
         link(&[&obj, &lib], &exe);
         let run = run_with_timeout(&exe, 60);
         assert_eq!(c_stdout(&run), "2.0 4.0 8 0 1.0 4321\nmass 7\nnull 0 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process may start several runtimes of the program: each has its own
+    /// statics and handles, a freed one takes its objects with it, and a
+    /// heap limit stops a call that outgrows it (docs/internals/embedding.md,
+    /// phase 3).
+    #[test]
+    fn several_runtimes_keep_their_own_state() {
+        let dir = temp_dir("embed_runtimes");
+        let lib = dir.join("libgame.a");
+        let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
+                   class Tag {\n    pub name: string,\n}\n\
+                   impl Tag {\n    fn drop() {\n        let _ = println(format(\"drop %s\", self.name));\n    }\n}\n\
+                   extern fn add(int n) -> int {\n    total = total + n;\n    return total;\n}\n\
+                   extern fn tag(string name) -> Tag {\n    return new Tag(name);\n}\n\
+                   extern fn name(Tag t) -> string {\n    return t.name;\n}\n\
+                   extern fn hog(int n) -> int {\n    let v = Vec::new();\n    let i = 0;\n    while i < n {\n\
+                           v.push(format(\"item %i of many many many\", i));\n        i += 1;\n    }\n    return v.len();\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include \"game.h\"\n\
+             int main(void) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 coil_runtime *a = coil_runtime_new();\n    coil_runtime *b = coil_runtime_new();\n\
+                 coil_thread_attach(a);\n    add(5);\n    coil_handle ta = tag(\"a1\");\n\
+                 coil_thread_attach(b);\n    long long tb = add(1);\n    printf(\"b %lld\\n\", tb);\n\
+                 const char *other = name(ta);\n    printf(\"other %d %d\\n\", other == NULL, coil_last_error() != NULL);\n\
+                 coil_handle tb1 = tag(\"b1\");\n    printf(\"%s\\n\", name(tb1));\n\
+                 coil_thread_attach(a);\n    printf(\"a %lld %s\\n\", (long long)add(0), name(ta));\n\
+                 coil_runtime_free(a);\n\
+                 coil_thread_attach(b);\n    printf(\"b still %lld %s\\n\", (long long)add(0), name(tb1));\n\
+                 coil_runtime_set_heap_limit(b, 1 << 20);\n\
+                 long long h = hog(1000000);\n    printf(\"hog %lld %d\\n\", h, coil_runtime_panicked(b));\n\
+                 coil_runtime_free(b);\n\
+                 coil_runtime *c = coil_runtime_new();\n    printf(\"c %lld\\n\", (long long)add(2));\n    coil_runtime_free(c);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-I").arg(&dir).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, 120);
+        assert_eq!(
+            c_stdout(&run),
+            "b 1\nother 1 1\nb1\na 5 a1\ndrop a1\nb still 1 b1\nhog 0 1\ndrop b1\nc 2\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stderr).contains("heap limit exceeded"), "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
