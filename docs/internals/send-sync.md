@@ -150,8 +150,9 @@ so `use thread::Atomic` reaches it the same way. Its field is a
 captures and channels as the handle does: by the `Arc` under it, never by
 a copy of the cell.
 
-The cell is not the lock's guarded value: `MutexInner` carries an
-`AtomicI64` beside it (`MutexInner::atomic`), which the lock never takes.
+The cell is not the lock's guarded value: `MutexInner` carries words
+beside it (`MutexInner::cells`, empty for a lock), which the lock never
+takes; an `Atomic` has one.
 `Atomic::new` calls `prelude::thread::atomic_new` (host native **233**,
 archive 8.32; `machine/src/atomics.rs`), which makes a fresh lock with the
 cell set. `load`, `store`, `add`, `swap` and `compare_exchange` are natives
@@ -161,6 +162,33 @@ overflow and returns the value before, and `compare_exchange` returns
 
 The natives carry `THREAD` effects, so no pass moves, merges or drops a
 call. A later step lowers them to inline atomics in native code (#3006).
+
+## SharedBuffer
+
+`thread::SharedBuffer<T>` is a fixed number of `int`, `float` or `byte`
+elements that every thread holding it reads and writes in place, so
+workers can fill disjoint parts of one buffer and the spawner reads the
+results after `join`, with no copy. It sits in `thread_locks` beside
+`Atomic`: a `readonly class` of a `Mutex<int>` handle and the length, so
+it is `Send` and `Sync` and crosses threads as the handle does.
+
+The elements are the handle's cells (`MutexInner::with_cells`): one word
+per `int` or `float` (a `float` by its bits), and bytes packed eight to a
+word, read through an `AtomicU8` view. `T` is bounded by the prelude trait
+`BufferElement`, which `int`, `float` and `byte` implement; its static
+`element_kind()` (`0`, `1`, `2`) is the last argument of every native
+(**239** to **244**, archive 8.33; `machine/src/atomics.rs`), and any other
+`T` is an E0119 "No instance" error where the buffer is made or used. The
+bound is on the `impl`, not the class: a class bound naming a prelude trait
+is resolved in the using module, where `BufferElement` is not in scope.
+
+Every element read and write is a relaxed atomic load or store: a plain
+load or store on x86-64 and arm64, yet two threads racing on one element
+leave one of the two values and a reader never sees a torn one. Races are
+the program's to avoid; `join` and `Atomic` order threads. The methods
+check every index and range and panic outside it; the natives trust them.
+`get`, `set` and `fill` pass the element as its word, so their HostInvoke
+edges take an `f64` where `T` is `float` (`host_allow::buffer_element`).
 
 ## Thread heaps that share objects (B2)
 
