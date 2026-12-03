@@ -2135,6 +2135,7 @@ impl<'s> Formatter<'s> {
     }
 
     fn fmt_extern_function(&mut self, decl: &ExternFunction<'_>) {
+        self.fmt_member_attrs(&decl.attrs);
         self.push_str("fn ");
         self.push_str(decl.name);
         match decl.args.1.as_ref() {

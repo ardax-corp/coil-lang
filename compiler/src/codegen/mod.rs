@@ -270,6 +270,9 @@ pub struct Compiler {
     /// Each `extern` function's signature and its C address's static slot,
     /// by its function id's static slot.
     extern_signatures: HashMap<u32, (crate::mir::MirExternSig, u32)>,
+    /// `#[owned]` externs by function-id slot: the table name of the
+    /// extern that frees the result, or `None` for libc `free`.
+    extern_owned: HashMap<u32, Option<String>>,
     /// Each `extern` function's library (as the block names it) and C
     /// symbol, in declaration order: what a package links statically.
     extern_symbols: Vec<(String, String)>,
@@ -786,6 +789,7 @@ impl Default for Compiler {
             extern_runtime_libs: HashMap::with_capacity(4),
             extern_runtime_functions: HashMap::with_capacity(16),
             extern_signatures: HashMap::new(),
+            extern_owned: HashMap::new(),
             extern_symbols: Vec::new(),
             exports: Vec::new(),
             extern_runtime_libs_loaded: HashSet::new(),

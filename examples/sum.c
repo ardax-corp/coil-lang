@@ -29,6 +29,8 @@
 /// that name `sum` to it.
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int64_t sum(int64_t a, int64_t b) {
@@ -457,4 +459,35 @@ double sum_floats(const float *xs, int64_t n) {
     double s = 0;
     for (int64_t i = 0; i < n; i++) s += xs[i];
     return s;
+}
+
+/* Strings the caller owns (`#[owned]`): one freed with the library's own
+   `sum_free`, which counts its calls, and one with plain `free`. */
+static int64_t sum_freed = 0;
+
+char *owned_greeting(const char *name) {
+    size_t n = strlen(name) + 8;
+    char *s = malloc(n);
+    snprintf(s, n, "hello, %s", name);
+    return s;
+}
+
+char *owned_plain(const char *name) {
+    size_t n = strlen(name) + 7;
+    char *s = malloc(n);
+    snprintf(s, n, "plain %s", name);
+    return s;
+}
+
+char *owned_none(void) {
+    return NULL;
+}
+
+void sum_free(void *p) {
+    if (p) sum_freed++;
+    free(p);
+}
+
+int64_t sum_free_count(void) {
+    return sum_freed;
 }

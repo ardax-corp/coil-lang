@@ -1,0 +1,7 @@
+// @expected E0403 — the free function `#[owned(free = …)]` names is declared in the same block.
+extern "sum" {
+    #[owned(free = "sum_free")]
+    fn owned_greeting(string name) -> string;
+}
+
+fn main() {}

@@ -539,3 +539,71 @@ fn main() {
     assert!(!out.status.success() && err.contains("E0107"), "readonly Bytes argument compiled: {err}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// An `#[owned]` extern's string result is copied, then freed: with the
+/// library's own function (`#[owned(free = "sum_free")]`, which counts
+/// its calls) or with `free`. A null result frees nothing.
+#[test]
+fn extern_owned_string_results() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_extern_owned_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("owned.coil");
+    std::fs::write(
+        &src,
+        r##"
+extern "sum" {
+    #[owned(free = "sum_free")]
+    fn owned_greeting(string name) -> string;
+    #[owned]
+    fn owned_plain(string name) -> string;
+    fn sum_free(ptr p);
+    fn sum_free_count() -> int;
+}
+
+fn main() {
+    let i = 0;
+    while i < 1000 {
+        if owned_greeting("coil") != "hello, coil" {
+            panic "owned string copy failed";
+        }
+        i = i + 1;
+    }
+    if sum_free_count() != 1000 {
+        panic "owned string not freed with sum_free";
+    }
+    if owned_plain("x") != "plain x" || sum_free_count() != 1000 {
+        panic "#[owned] with free failed";
+    }
+}
+"##,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
