@@ -9802,8 +9802,11 @@ impl Checker {
         };
         // A trait object at any depth of a payload (`Option<(Tr, int)>`,
         // #2726), or an array literal the payload's `Vec` is built from
-        // (`f(Option::Some([1, 2]))`, #2781).
-        let literal = args.iter().any(|a| matches!(unwrap_expr_wrappers(a).1.as_ref(), Expression::Array(items) if !items.is_empty()));
+        // (`f(Option::Some([1, 2]))`, #2781), or a tuple literal whose items
+        // may coerce (`Option::Some((1, 2))` at `Option<(int, byte)>`, #2863).
+        let literal = args.iter().any(|a| {
+            matches!(unwrap_expr_wrappers(a).1.as_ref(), Expression::Array(items) | Expression::Tuple(items) if !items.is_empty())
+        });
         if !targs.iter().any(has_existential) && !literal {
             return None;
         }
@@ -9833,9 +9836,13 @@ impl Checker {
     /// A tuple or array literal where a type with a trait object among its
     /// items is expected (`(Tr, int)`, `Vec<Tr>`, `[Tr; 2]`): each item is
     /// coerced to its expected item type, so a class value packs as it does
-    /// at a `let` of the trait's type (#2726). `None` for any other shape.
+    /// at a `let` of the trait's type (#2726). A tuple literal at a tuple
+    /// type is always taken item by item, so each item gets the coercions
+    /// its slot allows on its own (an array literal at `Vec<T>`, an int
+    /// literal at `byte`, #2863). `None` for any other shape.
     fn coerce_literal_items(&mut self, expected: &Ty, node: &Output, context: &str) -> Option<Ty> {
-        if !has_existential(expected) {
+        let tuple = matches!((strip_readonly(expected), node.1.as_ref()), (Ty::Tuple(tys), Expression::Tuple(items)) if tys.len() == items.len() && !items.is_empty());
+        if !tuple && !has_existential(expected) {
             return None;
         }
         let item_ty = |this: &Self, item: &Output| {
