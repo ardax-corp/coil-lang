@@ -715,7 +715,8 @@ impl Heap {
         let mut n = 0;
         while let Some(obj) = stack.pop() {
             // The common case, an enum with a payload: its words released
-            // straight from their packed kinds, without the slot visitor.
+            // straight from their packed kinds, without the slot visitor,
+            // and the slot freed as an enum's (no kind dispatch).
             if let Object::Enum(e) = obj
                 && obj.rc_count() == 0
                 && !e.as_ref().payload.is_empty()
@@ -724,7 +725,7 @@ impl Heap {
                 self.rc_dec_payload(&e.as_ref().payload, &mut stack);
                 n += 1;
                 // SAFETY: as below.
-                unsafe { self.rc_free(obj) };
+                unsafe { self.rc_free_typed(obj, e) };
                 continue;
             }
             // An instance likewise, from its class row's kinds.
@@ -735,7 +736,7 @@ impl Heap {
                 self.rc_dec_fields(i.as_ref(), &mut stack);
                 n += 1;
                 // SAFETY: as below.
-                unsafe { self.rc_free(obj) };
+                unsafe { self.rc_free_typed(obj, i) };
                 continue;
             }
             if !self.rc_releasable(obj) {
@@ -895,6 +896,23 @@ impl Heap {
     ///
     /// # Safety
     /// Nothing that will be read again names `obj`.
+    /// [`Self::rc_free`] of an enum or an instance, whose kind the caller
+    /// matched: neither is ever interned or a weak handle, so only a weak
+    /// handle naming it is left to clear.
+    ///
+    /// ## Safety
+    ///
+    /// As [`Self::rc_free`]; `gc` is `obj`'s.
+    #[inline(always)]
+    unsafe fn rc_free_typed<T: GcSized>(&mut self, obj: Object, gc: Gc<T>) {
+        if obj.is_weak_target() {
+            self.clear_weaks_to(obj.addr());
+        }
+        self.freed_early = true;
+        // SAFETY: the caller's.
+        unsafe { self.dealloc_gc(gc) };
+    }
+
     pub(super) unsafe fn rc_free(&mut self, obj: Object) {
         if obj.is_weak_target() {
             self.clear_weaks_to(obj.addr());
@@ -1077,9 +1095,33 @@ impl Heap {
     #[inline(always)]
     fn rc_dec_payload(&self, payload: &EnumPayload, stack: &mut Vec<Object>) {
         let kinds = payload.kinds();
+        // This heap's span, read once for the payload.
+        let (lo, hi) = self.slab.bounds();
         for (i, v) in payload.as_slice().iter().enumerate() {
             let kind = common::packed_word_kind(kinds, i);
-            if let Some(o) = self.rc_object_of_kind(*v, kind)
+            let o = if kind == common::WORD_POINTER {
+                let addr = v.heap_addr() & !1;
+                if addr == 0 || !addr.is_multiple_of(8) || !((lo..hi).contains(&addr) || crate::memory::published_may_contain(addr)) {
+                    continue;
+                }
+                // SAFETY: a pointer word in a heap's span names a live
+                // object's slot start, as [`Self::rc_object_of_kind`] reads one.
+                let header = unsafe { &*(addr as *const GcHeader) };
+                // An enum of this heap, a tree's common child: counted
+                // without the kind dispatch.
+                if header.kind.get() == KIND_ENUM && !header.flag(FLAG_XHEAP) {
+                    if header.dec() {
+                        // SAFETY: an enum's slot start, as above.
+                        stack.push(Object::Enum(unsafe { Gc::from_addr(addr) }));
+                    }
+                    continue;
+                }
+                // SAFETY: as above.
+                unsafe { Object::from_header(addr) }
+            } else {
+                self.rc_object_of_kind(*v, kind)
+            };
+            if let Some(o) = o
                 && self.rc_dec_obj(o)
             {
                 stack.push(o);
