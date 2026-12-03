@@ -298,6 +298,12 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 25 (`#[owned]` extern results) appends HostInvoke native **232**
+`ffi_take_c_string`: the call site of an `#[owned]` extern function copies
+the C string it returned into a Coil string and frees it, with the
+library's own function named by `#[owned(free = "…")]` or with `free`. An
+8.24 archive loads unchanged: it never names it.
+
 Minor 24 (`ffi::types::Float32Buf`) appends HostInvoke natives **230**
 `ffi_f32_bits` and **231** `ffi_f32_from_bits` (`prelude::ffi::f32_bits` /
 `f32_from_bits`): a `float` as the bits of a C `float` and back, which the
