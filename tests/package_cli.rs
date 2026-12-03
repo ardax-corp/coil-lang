@@ -1236,6 +1236,75 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A host maps the heap's chunks with its own allocator, reads a
+    /// runtime's numbers, and runs the cycle collector itself between frames
+    /// (docs/internals/embedding.md, phase 5).
+    #[test]
+    fn a_host_allocates_heap_chunks_reads_stats_and_collects() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_stats");
+        let entry = dir.join("ring.coil");
+        std::fs::write(
+            &entry,
+            "class Node {\n    pub next: Option<Node>,\n}\n\
+             extern fn ring() -> Node {\n    let a = new Node(None);\n    let b = new Node(Some(a));\n    a.next = Some(b);\n    return a;\n}\n",
+        )
+        .unwrap();
+        let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join("ring.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+             typedef struct coil_runtime coil_runtime;\n\
+             typedef struct coil_stats { uint64_t heap_bytes, heap_limit, live_objects, collections, handles; } coil_stats;\n\
+             coil_runtime *coil_runtime_load(const char *path);\n\
+             const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+             void coil_runtime_free(coil_runtime *rt);\n\
+             void coil_runtime_stats(const coil_runtime *rt, coil_stats *out);\n\
+             int coil_runtime_collect(coil_runtime *rt);\n\
+             void coil_runtime_set_auto_collect(coil_runtime *rt, int on);\n\
+             void coil_runtime_set_heap_limit(coil_runtime *rt, uint64_t bytes);\n\
+             int coil_handle_release(uint64_t h);\n\
+             int coil_set_chunk_allocator(void *(*map)(size_t, void *), void (*unmap)(void *, size_t, void *), void *user);\n\
+             const char *coil_last_error(void);\n\
+             static long maps;\nstatic void *orig[4096], *aligned[4096];\n\
+             static void *my_map(size_t len, void *user) {\n    (void)user;\n    if (maps == 4096) return NULL;\n    void *p = calloc(1, len + 4096);\n    if (!p) return NULL;\n    void *a = (void *)(((uintptr_t)p + 4095) & ~(uintptr_t)4095);\n    orig[maps] = p;\n    aligned[maps++] = a;\n    return a;\n}\n\
+             static void my_unmap(void *p, size_t len, void *user) {\n    (void)len;\n    (void)user;\n    for (long i = 0; i < maps; i++) if (aligned[i] == p) { free(orig[i]); aligned[i] = NULL; }\n}\n\
+             typedef uint64_t (*ring_fn)(void);\n\
+             int main(int argc, char **argv) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 printf(\"alloc %d\\n\", coil_set_chunk_allocator(my_map, my_unmap, NULL));\n\
+                 coil_runtime *rt = coil_runtime_load(argv[1]);\n    if (!rt) { printf(\"load: %s\\n\", coil_last_error()); return 1; }\n\
+                 int late = coil_set_chunk_allocator(my_map, my_unmap, NULL);\n    printf(\"late %d\\n\", late);\n\
+                 coil_runtime_set_auto_collect(rt, 0);\n    coil_runtime_set_heap_limit(rt, 1 << 30);\n\
+                 ring_fn ring = (ring_fn)coil_runtime_lookup(rt, \"ring\");\n\
+                 coil_stats a, b, c;\n    coil_runtime_stats(rt, &a);\n\
+                 static uint64_t hs[1000];\n    for (int i = 0; i < 1000; i++) hs[i] = ring();\n\
+                 coil_runtime_stats(rt, &b);\n\
+                 printf(\"held %d %d %d limit %d auto %d\\n\", b.live_objects >= a.live_objects + 2000, (int)b.handles, b.heap_bytes > a.heap_bytes, b.heap_limit == (1 << 30), b.collections == a.collections);\n\
+                 for (int i = 0; i < 1000; i++) coil_handle_release(hs[i]);\n\
+                 printf(\"collect %d\\n\", coil_runtime_collect(rt));\n\
+                 coil_runtime_stats(rt, &c);\n\
+                 printf(\"after %d %d ran %d maps %d\\n\", c.live_objects < b.live_objects, (int)c.handles, c.collections > b.collections, maps > 0);\n\
+                 coil_runtime_free(rt);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let run = Command::new(&exe).arg(dir.join("ring.ccoil")).output().expect("run host");
+        assert_eq!(
+            c_stdout(&run),
+            "alloc 1\nlate 0\nheld 1 1000 1 limit 1 auto 1\ncollect 1\nafter 1 0 ran 1 maps 1\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Host code that Coil calls may call an `extern fn` back: it runs on
     /// the call Coil is in, as a C callback does.
     #[test]
