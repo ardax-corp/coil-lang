@@ -24,6 +24,9 @@ pub struct CachedAst {
     generated: Vec<Pin<Box<str>>>,
     /// `"\n" + snippet` for each generated snippet, in order.
     generated_text: String,
+    /// Path spellings the re-export pass wrote into `ast` (#2899). Dropped
+    /// after `ast`.
+    renamed_paths: RenamedPaths,
     macro_decls: Vec<MacroDecl>,
     expand: ExpandResult,
     parse_error: Option<Message>,
@@ -49,6 +52,7 @@ impl CachedAst {
                     variadic_templates: Vec::new(),
                     generated: Vec::new(),
                     generated_text: String::new(),
+                    renamed_paths: RenamedPaths::default(),
                     macro_decls: Vec::new(),
                     expand: ExpandResult::default(),
                     parse_error: None,
@@ -63,6 +67,7 @@ impl CachedAst {
                 variadic_templates: Vec::new(),
                 generated: Vec::new(),
                 generated_text: String::new(),
+                renamed_paths: RenamedPaths::default(),
                 macro_decls: Vec::new(),
                 expand: ExpandResult::default(),
                 parse_error: Some(parse_error),
@@ -117,6 +122,11 @@ impl CachedAst {
 
     pub fn ast_mut(&mut self) -> Option<&mut Output<'static>> {
         self.ast.as_mut()
+    }
+
+    /// The tree with the store of path spellings rewritten into it.
+    pub fn ast_and_renamed_paths_mut(&mut self) -> Option<(&mut Output<'static>, &mut RenamedPaths)> {
+        Some((self.ast.as_mut()?, &mut self.renamed_paths))
     }
 
     /// Expand attributes in place (module path `""`). Idempotent.
@@ -215,6 +225,46 @@ impl CachedAst {
         let parsed = parsed.map(|ast| unsafe { extend_ast_lifetime(ast) });
         self.generated.push(text);
         parsed.map(|ast| (ast, range))
+    }
+}
+
+/// Owned text for path strings a pass wrote into a cached AST in place of
+/// the spelling as written (the re-export pass, #2899), and the way back.
+/// The AST borrows the text as `'static`: it lives as long as the cache
+/// entry and is never removed, so a node (or a copy of one) never outlives
+/// it. One entry per written string and replacement, so it stays as small
+/// as the file's paths however often the file is compiled.
+#[derive(Default)]
+pub struct RenamedPaths {
+    /// (written string's address and length, replacement) -> its text.
+    texts: std::collections::HashMap<(usize, usize, Box<str>), Pin<Box<str>>>,
+    /// A replacement's address -> the string as written.
+    written: std::collections::HashMap<usize, &'static str>,
+}
+
+impl RenamedPaths {
+    /// The text `to` to put in place of `written`, remembering `written`.
+    pub fn rename(&mut self, written: &'static str, to: &str) -> &'static str {
+        let key = (written.as_ptr() as usize, written.len(), Box::<str>::from(to));
+        let text = self.texts.entry(key).or_insert_with(|| Pin::from(Box::<str>::from(to)));
+        self.written.insert(text.as_ptr() as usize, written);
+        // SAFETY: the text is pinned in `texts`, never removed, and dropped
+        // only with the cache entry, after the `ast` that borrows it.
+        unsafe { std::mem::transmute::<&str, &'static str>(&**text) }
+    }
+
+    /// The string as written, when `s` is a replacement [`Self::rename`]
+    /// gave.
+    pub fn written(&self, s: &str) -> Option<&'static str> {
+        let w = self.written.get(&(s.as_ptr() as usize))?;
+        self.texts
+            .get(&(w.as_ptr() as usize, w.len(), Box::<str>::from(s)))
+            .is_some_and(|t| std::ptr::eq(t.as_ptr(), s.as_ptr()) && t.len() == s.len())
+            .then_some(*w)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.written.is_empty()
     }
 }
 
