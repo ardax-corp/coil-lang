@@ -697,7 +697,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// A C callback takes up to eight parameters, and C `float`s
+/// A C callback takes up to eight parameters, and C `float`s (#3024)
 /// (`float32`) as parameters and its result.
 #[test]
 fn callback_eight_params_and_float32() {
