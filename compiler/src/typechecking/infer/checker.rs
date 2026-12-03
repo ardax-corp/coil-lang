@@ -3861,6 +3861,7 @@ impl Checker {
                 args,
                 type_params,
                 methods,
+                ..
             } => {
                 let class = self.impl_trait_key(class);
                 self.infer_typeclass_impl(class, args, type_params, methods, range)
@@ -4110,6 +4111,7 @@ impl Checker {
             }
             // An `extern struct` by value: the record `invoke` gives too.
             Some(common::tag::STRUCT) => self.ty_from_ffi_type_expr(t),
+            Some(common::tag::FLOAT32) => float(),
             _ if Self::extern_sized_int(t) => crate::typechecking::ty::int(),
             _ => self.parse_type_name(t),
         }
@@ -4229,6 +4231,8 @@ impl Checker {
                 .as_ref()
                 .map(|r| match self.ffi_type_tag_from_output(r) {
                     Some((common::tag::STRUCT, _)) => self.ty_from_ffi_type_expr(r),
+                    // A C `float` is a coil `float`, widened at the call (#2997).
+                    Some((common::tag::FLOAT32, _)) => float(),
                     _ if Self::extern_sized_int(r) => crate::typechecking::ty::int(),
                     _ => self.parse_type_name(r),
                 })
@@ -14465,6 +14469,40 @@ impl Checker {
 
     /// The structural record of `extern struct` `id`: its fields by name, a
     /// nested struct as its own record (`int` past a nesting no C layout has).
+    /// An `extern struct` field `[T; N]`: a C array of `N` numbers or
+    /// bools laid out in place (`float m[16]` is `m: [float32; 16]`). Its
+    /// encoded [`common::tag::ARRAY`] operand, or `None` when `fty` is not
+    /// a sized array. A sized array that is not a C array is an error here
+    /// (`0` stands in for the field).
+    fn extern_struct_array_field(&mut self, fty: &Output) -> Option<u32> {
+        use common::tag;
+        let Expression::Array(items) = fty.1.as_ref() else { return None };
+        let [elem, len] = items.as_slice() else { return None };
+        let elem_tag = self.ffi_type_tag_from_output(elem).map(|(t, _)| t);
+        let len = match len.1.as_ref() {
+            Expression::Integer(n) => u32::try_from(*n).ok(),
+            _ => None,
+        };
+        let aux = elem_tag.zip(len).and_then(|(e, n)| common::encode_array_aux(e, n));
+        if let Some(aux) = aux {
+            return Some(common::encode_tag_operand(tag::ARRAY, aux));
+        }
+        let mut m = Message::error(
+            ErrorCode::InvalidFfiType,
+            "Expected a C array of numbers or bools".to_string(),
+            fty.0.into_range(),
+        );
+        m.push(Label::new(
+            format!(
+                "a C array field is `[T; N]` with `T` a number type (`int32`, `float32`, `uint8`, …) or `bool` and `N` a literal from 1 to {}",
+                common::MAX_C_ARRAY_LEN
+            ),
+            fty.0.into_range(),
+        ));
+        self.messages.push(m);
+        Some(0)
+    }
+
     fn c_struct_record_ty(&self, id: u32, depth: u32) -> Ty {
         use common::tag;
         let Some(def) = self.c_structs.get(id as usize).filter(|_| depth < 64) else {
@@ -14477,7 +14515,16 @@ impl Checker {
                 let (t, aux) = common::decode_tag_operand(*enc);
                 let fty = match t {
                     tag::STRUCT => self.c_struct_record_ty(aux, depth + 1),
-                    tag::FLOAT => float(),
+                    tag::ARRAY => {
+                        let (elem, len) = common::decode_array_aux(aux);
+                        let elem = match elem {
+                            tag::FLOAT | tag::FLOAT32 => float(),
+                            tag::BOOL => boolean(),
+                            _ => int(),
+                        };
+                        crate::typechecking::ty::array_fixed(elem, len as usize)
+                    }
+                    tag::FLOAT | tag::FLOAT32 => float(),
                     tag::STRING => string(),
                     tag::BOOL => boolean(),
                     tag::VOID => unit_ty(),
@@ -14497,7 +14544,7 @@ impl Checker {
         use common::tag;
         match self.ffi_type_tag_from_output(expr) {
             Some((t, _)) if t == tag::VOID => unit_ty(),
-            Some((t, _)) if t == tag::FLOAT => float(),
+            Some((t, _)) if t == tag::FLOAT || t == tag::FLOAT32 => float(),
             Some((t, _)) if t == tag::STRING => string(),
             Some((t, _)) if t == tag::BOOL => boolean(),
             Some((t, id)) if t == tag::STRUCT => self.c_struct_record_ty(id, 0),
@@ -15987,6 +16034,7 @@ impl Checker {
                 owner,
                 type_params,
                 methods,
+                ..
             } = stmt.1.as_ref()
             {
                 if !what.is_empty() {
@@ -16020,6 +16068,7 @@ impl Checker {
                 args,
                 type_params,
                 methods,
+                ..
             } = stmt.1.as_ref()
             else {
                 continue;
@@ -17494,6 +17543,11 @@ impl Checker {
         } else {
             let mut fields = Vec::new();
             for (fname, fty) in &decl.fields {
+                if let Some(enc) = self.extern_struct_array_field(fty) {
+                    fields.push((fname.clone(), enc));
+                    self.walk_declared_ty(fty);
+                    continue;
+                }
                 self.require_ffi_type_expr(fty);
                 if let Some((tag, aux)) = self.ffi_type_tag_from_output(fty) {
                     fields.push((fname.clone(), encode_tag_operand(tag, aux)));

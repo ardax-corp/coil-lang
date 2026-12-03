@@ -27,6 +27,26 @@ no function summary, by its body's name (#2222). Before #2222 such a call
 was unknown, so its argument was made unique before every call and its
 result shared, a copy per call once the argument was shared.
 
+### Writes through a bound (#2921)
+
+A body that writes a parameter only by passing what it reaches to a trait
+method through a bound (`Blend::blend(self.values[0], ..)` in
+`impl Track<T: Blend>`, `w.write(buf)` on `W: Write`) writes it only when
+the impl the call site's type arguments pick writes that argument. The
+summary keeps such writes apart: `bound_writes` lists them as
+`(parameter, method, argument)`, and `bound_only` holds the bits of
+`mutates` that nothing else sets. Each call site (`resolve_bound_writes`,
+in the effects walk and in `ProgramEffects::call_summary`) looks up the
+impls of the method among the instances the checker picked for the call.
+It clears the parameter when none of them writes that argument. A call
+that passes on a bound of the calling body (`forwarded_dicts_at`) hands
+the write to that body's caller in the same way. Everything else keeps
+the write, including an impl body not known here (a builtin's) and a trait
+among the bounds' superclasses that has the method but no instance on the
+call. So `t.sample(0.5)` on a `Track<P>` of a `readonly class P` neither
+copies a shared `t` nor writes it, and a `Bump` impl that writes its
+argument still does (`tests/effects/bound_call_on_values_from_self.coil`).
+
 ## The callee
 
 A `return` of a parameter, or of a parameter's field or element, does

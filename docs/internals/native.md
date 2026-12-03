@@ -230,17 +230,19 @@ native code reloads its words.
   the caller.
 - FFI ops (`Load`, `Declare`, `Invoke`, `Addr`) run through `coil_native_ffi`.
 - An `extern` block's call is an `ExternCall` with the declared signature. When its
-  parameters are `int`, `float`, `bool`, `string`, `constbytes`, `bytes` or `ptr` and
-  its result is `int`, `float`, `bool`, `ptr`, `string` or `void`, native code calls
+  parameters are `int`, `float`, `float32`, `bool`, `string`, `constbytes`, `bytes` or `ptr` and
+  its result is `int`, `float`, `float32`, `bool`, `ptr`, `string` or `void`, native code calls
   the C function directly at the address module setup stored (`FFI_OP_ADDR`), with
   the platform's C calling convention: no runtime call and no libffi. A `bool` goes
   as its byte and comes back as `true` for any nonzero byte. Each pointer argument
   comes from `coil_native_ffi_arg`: a `string` as a NUL-terminated copy for the call
   (dropped by `coil_native_ffi_done` once the result is read), a byte view or a
-  `Vec<byte>` buffer lent in place (C's writes land in it), a `ptr` word as it is. When
-  the runtime's call must make one instead (an interior NUL, an empty or word
-  buffer it copies, a buffer that is also another argument, an array a `ptr`
-  copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A
+  `Vec<byte>` buffer lent in place (C's writes land in it), a `Vec<int>` or
+  `Vec<float>` given to a `ptr` lent in place as its words (an `int64_t[]` or
+  `double[]`, one scalar word per element), any other `ptr` word as it is. When
+  the runtime's call must make one instead (an interior NUL, an empty buffer, a
+  buffer that is also another argument, an array that may hold references or
+  a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A
   returned C string becomes a coil string (`coil_native_ffi_str`). Nothing collects
   during native code, so a lent buffer stays put. An `extern struct` argument or
   result (a record) goes direct too when its fields are numbers and bools: the
@@ -273,7 +275,19 @@ native code reloads its words.
   the runtime. A sized integer (`int32`, `uint8`, …) is an `int` in coil: an
   argument is narrowed to its C type and sign or zero extended to a whole register
   (what C callers do), a result sign or zero extended back, as the runtime's call
-  does. A C callback (an extern parameter of function type, `fn(int x) ->
+  does. A `float32` (C `float`, #2997) is a `float` in coil: an argument is rounded
+  to 32 bits (`fdemote`), a result widened exactly (`fpromote`); through `...` it goes
+  as the `double` C's promotion makes. In a struct, C `float` fields count as
+  floating-point for x86-64 System V's classification (an eightbyte of two of them, or
+  of one and padding, is one vector register loaded as its 8 bytes), and four or fewer
+  of them are an AArch64 homogeneous aggregate of `s` registers, four bytes apart.
+  The MIR interpreter's libffi call passes `ffi_type_float`. A callback cannot take or
+  return one yet. A struct field `[T; N]` is a C array of numbers or bools (`float
+  m[16]` is `m: [float32; 16]`, FFI tag `ARRAY` with the element and length in its aux):
+  its value is a coil `[T; N]`, laid out in place as `N` elements, and classified as
+  `N` fields of the element type (`flat_c_struct_fields`), which is what both ABIs
+  do with an array member. libffi has no array type, so the runtime's call describes
+  one as a struct of its elements. A C callback (an extern parameter of function type, `fn(int x) ->
   int cb`, whose argument names a top-level function) goes direct as the address of
   a thunk the backend emits per callback function and signature,
   `coil_cb_thunk_<body>_<aux>`: a C-convention entry that stores its arguments as

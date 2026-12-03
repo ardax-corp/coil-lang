@@ -363,3 +363,87 @@ int64_t widen_u16(uint16_t x) {
 int64_t sized_mix(int8_t a, uint32_t b, int16_t c) {
     return (int64_t)a * 1000000 + (int64_t)b + (int64_t)c;
 }
+
+/// 32-bit floats (#2997): a coil `float` narrowed to C `float` on the way
+/// in and widened back on the way out, alone and as struct fields.
+float half32(float x) {
+    return x * 0.5f;
+}
+
+double widen_f32(float x) {
+    return x;
+}
+
+typedef struct {
+    float x;
+    float y;
+} V2f;
+
+typedef struct {
+    float x;
+    float y;
+    float z;
+} V3f;
+
+typedef struct {
+    float r;
+    int32_t n;
+} Scaled;
+
+float v2f_sum(V2f v) {
+    return v.x + v.y;
+}
+
+V2f v2f_scale(V2f v, float k) {
+    V2f r = {v.x * k, v.y * k};
+    return r;
+}
+
+V3f v3f_add(V3f a, V3f b) {
+    V3f r = {a.x + b.x, a.y + b.y, a.z + b.z};
+    return r;
+}
+
+float scaled_value(Scaled s) {
+    return s.r * (float)s.n;
+}
+
+/* Structs with fixed-size array fields: a 4x4 matrix passed in memory, a
+ * byte array beside an int in one register, a float pair in registers. */
+typedef struct {
+    float m[16];
+} Mat4;
+
+typedef struct {
+    uint8_t c[4];
+    int32_t id;
+} Rgba;
+
+typedef struct {
+    float xy[2];
+} P2;
+
+Mat4 mat4_scale(Mat4 a, float k) {
+    for (int i = 0; i < 16; i++) a.m[i] *= k;
+    return a;
+}
+
+float mat4_trace(Mat4 a) {
+    return a.m[0] + a.m[5] + a.m[10] + a.m[15];
+}
+
+Rgba rgba_bump(Rgba p) {
+    for (int i = 0; i < 4; i++) p.c[i] += 1;
+    p.id *= 2;
+    return p;
+}
+
+P2 p2_swap(P2 p) {
+    P2 r = {{p.xy[1], p.xy[0]}};
+    return r;
+}
+
+/* Scale `n` doubles in place (a Vec<float> lent as double*). */
+void scale_doubles(double *xs, int64_t n, double k) {
+    for (int64_t i = 0; i < n; i++) xs[i] *= k;
+}

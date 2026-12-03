@@ -66,6 +66,7 @@ fn ffi_type_to_libffi(ty: FfiType, layouts: &[CStructLayout]) -> Result<Type, Ff
     match ty {
         FfiType::Int => Ok(Type::i64()),
         FfiType::Float => Ok(Type::f64()),
+        FfiType::Float32 => Ok(Type::f32()),
         FfiType::String
         | FfiType::Ptr
         | FfiType::Bytes
@@ -92,6 +93,13 @@ fn ffi_type_to_libffi(ty: FfiType, layouts: &[CStructLayout]) -> Result<Type, Ff
                 .map(|(_, fty)| ffi_type_to_libffi(*fty, layouts))
                 .collect();
             Ok(Type::structure(fields?))
+        }
+        // libffi has no array type: a C array lays out (and classifies)
+        // as a struct of its elements.
+        FfiType::Array(..) => {
+            let (elem, len) = ty.as_array().expect("an array");
+            let elem = ffi_type_to_libffi(elem, layouts)?;
+            Ok(Type::structure(std::iter::repeat_n(elem, len)))
         }
     }
 }
@@ -142,6 +150,8 @@ pub fn promote_variadic_arg_type(ty: FfiType) -> FfiType {
         FfiType::Bool | FfiType::Int8 | FfiType::Int16 | FfiType::UInt8 | FfiType::UInt16 => {
             FfiType::Int
         }
+        // C promotes a `float` passed through `...` to `double`.
+        FfiType::Float32 => FfiType::Float,
         // Float is already f64 in our ABI mapping (matches `float` → `double` promotion).
         other => other,
     }
@@ -258,6 +268,7 @@ fn write_field_at(
         FfiType::UInt32 => put_bytes(buf, offset, &(val.as_int() as u32).to_ne_bytes()),
         FfiType::UInt64 => put_bytes(buf, offset, &(val.as_int() as u64).to_ne_bytes()),
         FfiType::Float => put_bytes(buf, offset, &val.as_float().to_ne_bytes()),
+        FfiType::Float32 => put_bytes(buf, offset, &(val.as_float() as f32).to_ne_bytes()),
         FfiType::Bool => put_bytes(buf, offset, &[if val.as_bool() { 1 } else { 0 }]),
         FfiType::Ptr | FfiType::Callback(_) => {
             put_bytes(buf, offset, &(val.bits()).to_ne_bytes())
@@ -275,10 +286,37 @@ fn write_field_at(
             pack_struct(heap, val, &sub, layouts, &mut nested)?;
             put_bytes(buf, offset, &nested)
         }
+        FfiType::Array(..) => {
+            let (elem, len) = fty.as_array().expect("an array");
+            let size = field_byte_size(elem, layouts)?;
+            for (i, v) in c_array_elements(heap, val, len)?.iter().enumerate() {
+                write_field_at(buf, offset + i * size, v, elem, heap, layouts)?;
+            }
+            Ok(())
+        }
         other => Err(FfiError::Unsupported(format!(
             "field type `{other:?}` not supported in struct pack"
         ))),
     }
+}
+
+/// The `len` elements of the coil array `val`, a C array field's value.
+fn c_array_elements(heap: &Heap, val: &Value, len: usize) -> Result<Vec<Value>, FfiError> {
+    match heap.find_object_by_addr(val.bits()) {
+        Some(Object::Array(gc)) if gc.as_ref().len() == len => Ok((0..len).filter_map(|i| gc.as_ref().get(i)).collect()),
+        Some(Object::Array(gc)) => Err(FfiError::Unsupported(format!(
+            "a C array field of {len} elements was given {}",
+            gc.as_ref().len()
+        ))),
+        _ => Err(FfiError::Unsupported("a C array field must be an array".into())),
+    }
+}
+
+/// A new coil array of the C array field's `elements` (numbers or bools).
+fn new_c_array(heap: &mut Heap, elements: Vec<Value>) -> Value {
+    use crate::memory::ObjArray;
+    let (obj, _) = heap.alloc(ObjArray::new(elements).of_kind(common::WORD_SCALAR), Object::Array);
+    Value::from(obj.addr())
 }
 
 fn pack_struct(
@@ -313,19 +351,37 @@ pub fn pack_struct_into(heap: &mut Heap, value: Value, id: u32, layouts: &[CStru
         for (i, ((_, fty), &off)) in layout.fields.iter().zip(&layout.offsets).enumerate() {
             let v = gc.as_ref().slot(struct_record_slot(layout, i))?;
             let at = base + off;
-            let mut put_bytes = |b: &[u8]| out.get_mut(at..at + b.len()).map(|d| d.copy_from_slice(b));
             match *fty {
-                FfiType::Int | FfiType::UInt64 => put_bytes(&v.as_int().to_ne_bytes())?,
-                FfiType::Int32 | FfiType::UInt32 => put_bytes(&(v.as_int() as i32).to_ne_bytes())?,
-                FfiType::Int16 | FfiType::UInt16 => put_bytes(&(v.as_int() as i16).to_ne_bytes())?,
-                FfiType::Int8 | FfiType::UInt8 => put_bytes(&[v.as_int() as u8])?,
-                FfiType::Float => put_bytes(&v.as_float().to_ne_bytes())?,
-                FfiType::Bool => put_bytes(&[u8::from(v.as_bool())])?,
                 FfiType::Struct(sub) if depth < 64 => put(heap, v.bits(), layouts.get(sub as usize)?, layouts, out, at, depth + 1)?,
-                _ => return None,
+                FfiType::Array(..) => {
+                    let (elem, len) = fty.as_array()?;
+                    let size = field_byte_size(elem, layouts).ok()?;
+                    let Some(Object::Array(arr)) = heap.find_object_by_addr(v.bits()) else { return None };
+                    if arr.as_ref().len() != len {
+                        return None;
+                    }
+                    for i in 0..len {
+                        put_scalar(out, at + i * size, elem, arr.as_ref().get(i)?)?;
+                    }
+                }
+                _ => put_scalar(out, at, *fty, v)?,
             }
         }
         Some(())
+    }
+    /// A number or bool field's C bytes at `at`.
+    fn put_scalar(out: &mut [u8], at: usize, fty: FfiType, v: Value) -> Option<()> {
+        let mut put_bytes = |b: &[u8]| out.get_mut(at..at + b.len()).map(|d| d.copy_from_slice(b));
+        match fty {
+            FfiType::Int | FfiType::UInt64 => put_bytes(&v.as_int().to_ne_bytes()),
+            FfiType::Int32 | FfiType::UInt32 => put_bytes(&(v.as_int() as i32).to_ne_bytes()),
+            FfiType::Int16 | FfiType::UInt16 => put_bytes(&(v.as_int() as i16).to_ne_bytes()),
+            FfiType::Int8 | FfiType::UInt8 => put_bytes(&[v.as_int() as u8]),
+            FfiType::Float => put_bytes(&v.as_float().to_ne_bytes()),
+            FfiType::Float32 => put_bytes(&(v.as_float() as f32).to_ne_bytes()),
+            FfiType::Bool => put_bytes(&[u8::from(v.as_bool())]),
+            _ => None,
+        }
     }
     layouts.get(id as usize).is_some_and(|layout| put(heap, value.bits(), layout, layouts, out, 0, 0).is_some())
 }
@@ -340,25 +396,38 @@ pub fn unpack_struct_from(heap: &mut Heap, id: u32, layouts: &[CStructLayout], b
         let mut slots = vec![Value::default(); layout.fields.len()];
         for (i, ((_, fty), &off)) in layout.fields.iter().zip(&layout.offsets).enumerate() {
             let at = base + off;
-            let bytes = |n: usize| buf.get(at..at + n);
             let v = match *fty {
-                FfiType::Int => Value::from(i64::from_ne_bytes(bytes(8)?.try_into().ok()?)),
-                FfiType::UInt64 => Value::from(u64::from_ne_bytes(bytes(8)?.try_into().ok()?) as i64),
-                FfiType::Float => Value::from(f64::from_ne_bytes(bytes(8)?.try_into().ok()?)),
-                FfiType::Int32 => Value::from(i64::from(i32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
-                FfiType::UInt32 => Value::from(i64::from(u32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
-                FfiType::Int16 => Value::from(i64::from(i16::from_ne_bytes(bytes(2)?.try_into().ok()?))),
-                FfiType::UInt16 => Value::from(i64::from(u16::from_ne_bytes(bytes(2)?.try_into().ok()?))),
-                FfiType::Int8 => Value::from(i64::from(bytes(1)?[0] as i8)),
-                FfiType::UInt8 => Value::from(i64::from(bytes(1)?[0])),
-                FfiType::Bool => Value::from(bytes(1)?[0] != 0),
                 FfiType::Struct(sub) if depth < 64 => take(heap, layouts.get(sub as usize)?, layouts, buf, at, depth + 1)?,
-                _ => return None,
+                FfiType::Array(..) => {
+                    let (elem, len) = fty.as_array()?;
+                    let size = field_byte_size(elem, layouts).ok()?;
+                    let elements = (0..len).map(|i| take_scalar(buf, at + i * size, elem)).collect::<Option<Vec<_>>>()?;
+                    new_c_array(heap, elements)
+                }
+                _ => take_scalar(buf, at, *fty)?,
             };
             *slots.get_mut(struct_record_slot(layout, i))? = v;
         }
         let (obj, _) = heap.alloc(ObjInstance::with_slots(common::FFI_STRUCT_TYPE_ID, slots), Object::Instance);
         Some(Value::from(obj.addr()))
+    }
+    /// A number or bool field of its C bytes at `at`.
+    fn take_scalar(buf: &[u8], at: usize, fty: FfiType) -> Option<Value> {
+        let bytes = |n: usize| buf.get(at..at + n);
+        Some(match fty {
+            FfiType::Int => Value::from(i64::from_ne_bytes(bytes(8)?.try_into().ok()?)),
+            FfiType::UInt64 => Value::from(u64::from_ne_bytes(bytes(8)?.try_into().ok()?) as i64),
+            FfiType::Float => Value::from(f64::from_ne_bytes(bytes(8)?.try_into().ok()?)),
+            FfiType::Float32 => Value::from(f64::from(f32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
+            FfiType::Int32 => Value::from(i64::from(i32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
+            FfiType::UInt32 => Value::from(i64::from(u32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
+            FfiType::Int16 => Value::from(i64::from(i16::from_ne_bytes(bytes(2)?.try_into().ok()?))),
+            FfiType::UInt16 => Value::from(i64::from(u16::from_ne_bytes(bytes(2)?.try_into().ok()?))),
+            FfiType::Int8 => Value::from(i64::from(bytes(1)?[0] as i8)),
+            FfiType::UInt8 => Value::from(i64::from(bytes(1)?[0])),
+            FfiType::Bool => Value::from(bytes(1)?[0] != 0),
+            _ => return None,
+        })
     }
     let layout = layouts.get(id as usize)?;
     take(heap, layout, layouts, buf, 0, 0)
@@ -367,7 +436,7 @@ pub fn unpack_struct_from(heap: &mut Heap, id: u32, layouts: &[CStructLayout], b
 fn field_byte_size(fty: FfiType, layouts: &[CStructLayout]) -> Result<usize, FfiError> {
     Ok(match fty {
         FfiType::Int | FfiType::UInt64 | FfiType::Float => 8,
-        FfiType::Int32 | FfiType::UInt32 => 4,
+        FfiType::Int32 | FfiType::UInt32 | FfiType::Float32 => 4,
         FfiType::Int16 | FfiType::UInt16 => 2,
         FfiType::Int8 | FfiType::UInt8 | FfiType::Bool => 1,
         FfiType::Struct(id) => {
@@ -375,6 +444,10 @@ fn field_byte_size(fty: FfiType, layouts: &[CStructLayout]) -> Result<usize, Ffi
                 .get(id as usize)
                 .ok_or_else(|| FfiError::Unsupported(format!("unknown nested struct id {id}")))?;
             struct_byte_size(layout, layouts)?
+        }
+        FfiType::Array(..) => {
+            let (elem, len) = fty.as_array().expect("an array");
+            field_byte_size(elem, layouts)? * len
         }
         other => {
             return Err(FfiError::Unsupported(format!(
@@ -406,6 +479,7 @@ fn read_field_bytes(
         FfiType::Int => Value::from(i64::from_ne_bytes(slice.try_into().unwrap())),
         FfiType::UInt64 => Value::from(u64::from_ne_bytes(slice.try_into().unwrap()) as i64),
         FfiType::Float => Value::from(f64::from_ne_bytes(slice.try_into().unwrap())),
+        FfiType::Float32 => Value::from(f64::from(f32::from_ne_bytes(slice.try_into().unwrap()))),
         FfiType::Int32 => Value::from(i32::from_ne_bytes(slice.try_into().unwrap()) as i64),
         FfiType::UInt32 => Value::from(u32::from_ne_bytes(slice.try_into().unwrap()) as i64),
         FfiType::Int16 => Value::from(i16::from_ne_bytes(slice.try_into().unwrap()) as i64),
@@ -418,6 +492,14 @@ fn read_field_bytes(
                 .get(id as usize)
                 .ok_or_else(|| FfiError::Unsupported(format!("unknown nested struct id {id}")))?;
             unpack_struct(heap, sub, layouts, slice)?
+        }
+        FfiType::Array(..) => {
+            let (elem, len) = fty.as_array().expect("an array");
+            let size = field_byte_size(elem, layouts)?;
+            let elements = (0..len)
+                .map(|i| read_field_bytes(slice, i * size, elem, heap, layouts).map(|(v, _)| v))
+                .collect::<Result<Vec<_>, _>>()?;
+            new_c_array(heap, elements)
         }
         other => {
             return Err(FfiError::Unsupported(format!(
@@ -446,7 +528,7 @@ fn unpack_struct(
         let (val, _nbytes) = read_field_bytes(buf, off, *fty, heap, layouts)?;
         // A nested record is a new object the record owns (reference
         // counts); the allocation counted only its initial words.
-        if matches!(fty, FfiType::Struct(_)) {
+        if matches!(fty, FfiType::Struct(_) | FfiType::Array(..)) {
             heap.rc_retain(val);
         }
         gc.as_mut().set_slot(struct_record_slot(layout, i), val);
@@ -528,6 +610,7 @@ pub fn invoke_via_libffi(
         U32(usize),
         U64(usize),
         F64(usize),
+        F32(usize),
         Ptr(usize),
         Struct(usize),
     }
@@ -541,6 +624,7 @@ pub fn invoke_via_libffi(
     let mut u32_storage: Vec<u32> = Vec::new();
     let mut u64_storage: Vec<u64> = Vec::new();
     let mut f64_storage: Vec<f64> = Vec::new();
+    let mut f32_storage: Vec<f32> = Vec::new();
     let mut ptr_storage: Vec<*mut c_void> = Vec::new();
     let mut array_buffers: Vec<Vec<i64>> = Vec::new();
     let mut array_copy_back: Vec<(u64, usize)> = Vec::new();
@@ -603,6 +687,10 @@ pub fn invoke_via_libffi(
                 slots.push(ArgSlot::F64(f64_storage.len()));
                 f64_storage.push(value.as_float());
             }
+            FfiType::Float32 => {
+                slots.push(ArgSlot::F32(f32_storage.len()));
+                f32_storage.push(value.as_float() as f32);
+            }
             FfiType::Bool => {
                 slots.push(ArgSlot::U8(u8_storage.len()));
                 u8_storage.push(if value.as_bool() { 1 } else { 0 });
@@ -613,8 +701,11 @@ pub fn invoke_via_libffi(
                 ptr_storage.push(ptr as *mut c_void);
             }
             FfiType::Ptr => {
+                // Lent only when no other argument is the same word.
+                let lend = ctx.lend_arrays
+                    && args.iter().filter(|a| a.bits() == value.bits()).count() == 1;
                 let (ptr, heap_addr) =
-                    array_buffer_from_value(ctx.heap(), value, &mut array_buffers)?;
+                    array_buffer_from_value(ctx.heap(), value, lend, &mut array_buffers)?;
                 if let Some(addr) = heap_addr {
                     array_copy_back.push((addr, array_buffers.len() - 1));
                 }
@@ -649,6 +740,9 @@ pub fn invoke_via_libffi(
                 struct_bufs.push(buf);
                 slots.push(ArgSlot::Struct(struct_bufs.len() - 1));
             }
+            FfiType::Array(..) => {
+                return Err(FfiError::Unsupported("a C array is a struct field type, not an argument type".into()));
+            }
             FfiType::Void => return Err(FfiError::VoidArgument { index: i }),
         }
     }
@@ -665,6 +759,7 @@ pub fn invoke_via_libffi(
             ArgSlot::U32(i) => Arg::new(&u32_storage[i]),
             ArgSlot::U64(i) => Arg::new(&u64_storage[i]),
             ArgSlot::F64(i) => Arg::new(&f64_storage[i]),
+            ArgSlot::F32(i) => Arg::new(&f32_storage[i]),
             ArgSlot::Ptr(i) => Arg::new(&ptr_storage[i]),
             ArgSlot::Struct(i) => {
                 // CIF type is the struct; libffi wants a pointer to the bytes.
@@ -677,6 +772,7 @@ pub fn invoke_via_libffi(
         FfiType::Bytes | FfiType::ConstBytes => Err(FfiError::Unsupported(
             "Bytes and ConstBytes are argument types; return a Ptr instead".into(),
         )),
+        FfiType::Array(..) => Err(FfiError::Unsupported("a C array is a struct field type, not a result type".into())),
         FfiType::Void => {
             unsafe {
                 cif.call::<()>(prepared.addr, &ffi_args);
@@ -702,6 +798,12 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             Ok(Some(Value::from(ret)))
+        }
+        FfiType::Float32 => {
+            let ret = unsafe { cif.call::<f32>(prepared.addr, &ffi_args) };
+            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
+            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            Ok(Some(Value::from(f64::from(ret))))
         }
         FfiType::Bool => {
             let ret = unsafe { cif.call::<u8>(prepared.addr, &ffi_args) };

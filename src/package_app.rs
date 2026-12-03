@@ -265,7 +265,7 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
     for l in structs {
         out.push_str(&format!("typedef struct {0} {{\n", l.name));
         for (field, enc) in &l.fields {
-            out.push_str(&format!("    {} {field};\n", c_field_type(*enc, &name)));
+            out.push_str(&format!("    {};\n", c_field_decl(*enc, field, &name)));
         }
         out.push_str(&format!("}} {0};\n", l.name));
     }
@@ -288,10 +288,20 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
     out
 }
 
-/// The C type of an extern struct field of encoded FFI tag `enc`.
-fn c_field_type(enc: u32, struct_name: &impl Fn(u32) -> String) -> String {
-    use common::tag;
+/// The C declaration of extern struct field `field`, of encoded FFI tag
+/// `enc` (an array field is `elem field[len]`).
+fn c_field_decl(enc: u32, field: &str, struct_name: &impl Fn(u32) -> String) -> String {
     let (t, aux) = common::decode_tag_operand(enc);
+    if t == common::tag::ARRAY {
+        let (elem, len) = common::decode_array_aux(aux);
+        return format!("{} {field}[{len}]", c_field_type(elem, 0, struct_name));
+    }
+    format!("{} {field}", c_field_type(t, aux, struct_name))
+}
+
+/// The C type of a field of FFI tag `t` (`aux`: a struct's layout id).
+fn c_field_type(t: u32, aux: u32, struct_name: &impl Fn(u32) -> String) -> String {
+    use common::tag;
     match t {
         tag::BOOL => "bool".into(),
         tag::INT8 => "int8_t".into(),
@@ -302,6 +312,7 @@ fn c_field_type(enc: u32, struct_name: &impl Fn(u32) -> String) -> String {
         tag::UINT32 => "uint32_t".into(),
         tag::UINT64 => "uint64_t".into(),
         tag::FLOAT => "double".into(),
+        tag::FLOAT32 => "float".into(),
         tag::PTR | tag::CALLBACK => "void *".into(),
         tag::STRING => "const char *".into(),
         tag::STRUCT => struct_name(aux),

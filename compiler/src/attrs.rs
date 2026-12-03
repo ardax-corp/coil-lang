@@ -1077,6 +1077,7 @@ fn typeclass_impl<'a>(
     at(
         span,
         Expression::TypeClassImpl {
+            docs: Vec::new(),
             class,
             args: vec![ty_name(span, self_ty)],
             type_params: Vec::new(),

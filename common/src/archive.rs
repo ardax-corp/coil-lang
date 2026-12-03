@@ -16,7 +16,7 @@ use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 pub const ARCHIVE_MAJOR: u16 = 8;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 21;
+pub const ARCHIVE_MINOR: u16 = 23;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -338,7 +338,7 @@ fn c_scalar_size_align(tag: u32) -> Option<(u32, u32)> {
     match tag {
         x if x == t::BOOL || x == t::INT8 || x == t::UINT8 => Some((1, 1)),
         x if x == t::INT16 || x == t::UINT16 => Some((2, 2)),
-        x if x == t::INT32 || x == t::UINT32 => Some((4, 4)),
+        x if x == t::INT32 || x == t::UINT32 || x == t::FLOAT32 => Some((4, 4)),
         x if x == t::INT
             || x == t::UINT64
             || x == t::FLOAT
@@ -359,6 +359,13 @@ fn field_size_align(enc: u32, prior: &[CStructLayout]) -> Result<(u32, u32), Str
             .get(aux as usize)
             .ok_or_else(|| format!("unknown nested struct layout id {aux}"))?;
         return Ok((nested.size, nested.align));
+    }
+    if tag == crate::ffi::tag::ARRAY {
+        let (elem, len) = crate::ffi::decode_array_aux(aux);
+        let (size, align) = c_scalar_size_align(elem)
+            .filter(|_| crate::ffi::is_c_array_elem(elem))
+            .ok_or_else(|| format!("FFI tag {elem} cannot be a C array element"))?;
+        return Ok((size * len, align));
     }
     c_scalar_size_align(tag).ok_or_else(|| format!("FFI tag {tag} cannot be a C struct field"))
 }
@@ -389,7 +396,7 @@ pub fn compute_c_struct_layout(
     })
 }
 
-/// The scalar fields of layout `id`, nested structs flattened, as
+/// The scalar fields of layout `id`, nested structs and C arrays flattened, as
 /// `(byte offset, FFI tag)` in offset order: what a C calling convention
 /// sees when it passes the struct by value. `None` for an unknown id.
 pub fn flat_c_struct_fields(layouts: &[CStructLayout], id: u32) -> Option<Vec<(u32, u32)>> {
@@ -402,6 +409,11 @@ pub fn flat_c_struct_fields(layouts: &[CStructLayout], id: u32) -> Option<Vec<(u
             let (tag, aux) = crate::ffi::decode_tag_operand(*enc);
             if tag == crate::ffi::tag::STRUCT {
                 walk(layouts, aux, base + off, out, depth + 1)?;
+            } else if tag == crate::ffi::tag::ARRAY {
+                // A C array passes as its elements, one field each.
+                let (elem, len) = crate::ffi::decode_array_aux(aux);
+                let (size, _) = c_scalar_size_align(elem)?;
+                out.extend((0..len).map(|i| (base + off + i * size, elem)));
             } else {
                 out.push((base + off, tag));
             }
@@ -507,6 +519,22 @@ pub fn decode_archived_program(buffer: &[u8]) -> Result<ArchivedProgram, Archive
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c_array_fields_lay_out_as_their_elements() {
+        use crate::ffi::{encode_array_aux, encode_tag_operand, tag};
+        let arr = |elem, len| encode_tag_operand(tag::ARRAY, encode_array_aux(elem, len).unwrap());
+        // `struct { uint8_t c[3]; int32_t id; double m[2]; }`
+        let fields = vec![("c".into(), arr(tag::UINT8, 3)), ("id".into(), tag::INT32), ("m".into(), arr(tag::FLOAT, 2))];
+        let layouts = compute_c_struct_layouts([("S".to_string(), fields)]).unwrap();
+        assert_eq!(layouts[0].offsets, vec![0, 4, 8]);
+        assert_eq!((layouts[0].size, layouts[0].align), (24, 8));
+        let flat = flat_c_struct_fields(&layouts, 0).unwrap();
+        assert_eq!(
+            flat,
+            vec![(0, tag::UINT8), (1, tag::UINT8), (2, tag::UINT8), (4, tag::INT32), (8, tag::FLOAT), (16, tag::FLOAT)]
+        );
+    }
 
     #[test]
     fn lane_nest_round_trips() {

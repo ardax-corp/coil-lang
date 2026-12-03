@@ -615,6 +615,8 @@ pub enum Expression<'expr> {
         readonly: bool,
     },
     Implementation {
+        /// Leading `///` doc lines (without the `///` prefix).
+        docs: Vec<&'expr str>,
         /// Unused trait slot (`""` for inherent impls).
         what: &'expr str,
         owner: &'expr str,
@@ -723,6 +725,8 @@ pub enum Expression<'expr> {
     ///
     /// For the `impl Trait<A, B> for T` form, `args` is `[T, A, B]` (Self first).
     TypeClassImpl {
+        /// Leading `///` doc lines (without the `///` prefix).
+        docs: Vec<&'expr str>,
         class: &'expr str,
         /// Type annotations for the class type arguments, e.g. `[int]`.
         args: Vec<Output<'expr>>,
@@ -970,7 +974,8 @@ impl Clone for Expression<'_> {
                 invariants: Clone::clone(invariants),
                 readonly: Clone::clone(readonly),
             },
-            E::Implementation { what, owner, type_params, methods } => E::Implementation {
+            E::Implementation { docs, what, owner, type_params, methods } => E::Implementation {
+                docs: Clone::clone(docs),
                 what: Clone::clone(what),
                 owner: Clone::clone(owner),
                 type_params: Clone::clone(type_params),
@@ -1025,7 +1030,8 @@ impl Clone for Expression<'_> {
                 type_params: Clone::clone(type_params),
                 methods: Clone::clone(methods),
             },
-            E::TypeClassImpl { class, args, type_params, methods } => E::TypeClassImpl {
+            E::TypeClassImpl { docs, class, args, type_params, methods } => E::TypeClassImpl {
+                docs: Clone::clone(docs),
                 class: Clone::clone(class),
                 args: Clone::clone(args),
                 type_params: Clone::clone(type_params),
@@ -1072,6 +1078,8 @@ pub struct RecordFieldDecl<'expr> {
 /// One function declaration inside an `ExternBlock`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ExternFunction<'expr> {
+    /// Source span of the whole declaration, `fn` through `;`.
+    pub span: SimpleSpan,
     pub name: &'expr str,
     /// Optional C symbol when it differs from the Zero Script name (`#[ffi(name = "sym")]`).
     pub symbol: Option<&'expr str>,
@@ -2056,6 +2064,7 @@ impl<'a> Display for Expression<'a> {
                 )
             }
             Self::Implementation {
+                docs: _,
                 what,
                 owner,
                 type_params,
@@ -2108,6 +2117,7 @@ impl<'a> Display for Expression<'a> {
                 write!(f, "trait {}{} {{ {} }}", name, tp, ms.join(" "))
             }
             Self::TypeClassImpl {
+                docs: _,
                 class,
                 args,
                 type_params,

@@ -12238,15 +12238,17 @@ impl Compiler {
             }
         };
 
-        // A range of two or more chunks: spawn each but the last, run the
-        // last on this thread, then join the others and fold.
+        // A range of two or more chunks: spawn each but the first, run the
+        // first on this thread from the accumulator, then join the others
+        // and fold.
         let fork = |b: &mut Synth, chunks: &[(Bound, Bound)], whole: (Bound, Bound)| -> HirId {
             let spawned = chunks.len() - 1;
+            // `handles[i]` is chunk `i + 1`'s.
             let handles: Vec<LocalId> =
                 (0..spawned).map(|i| b.local(&format!("__coil_par_handle{i}"), coil_ty::thread_ty(coil_ty::int()), LocalKind::Pattern)).collect();
             let partials: Vec<LocalId> = (0..chunks.len())
                 .map(|i| {
-                    let kind = if i < spawned { LocalKind::Pattern } else { LocalKind::Temp };
+                    let kind = if i == 0 { LocalKind::Temp } else { LocalKind::Pattern };
                     b.local(&format!("__coil_par_part{i}"), coil_ty::int(), kind)
                 })
                 .collect();
@@ -12256,8 +12258,8 @@ impl Compiler {
             // loop takes too, so the whole range runs here instead and
             // panics where that loop does.
             let mut fold = Vec::new();
-            let mut value = acc;
-            for (j, &p) in partials.iter().enumerate() {
+            let mut value = partials[0];
+            for (j, &p) in partials.iter().enumerate().skip(1) {
                 if let Some(over) = crate::hir::synth::int_overflows(b, fold_op, value, p) {
                     let rerun = seq(b, whole.0, whole.1);
                     let rerun = b.block(vec![rerun], None, coil_ty::never());
@@ -12279,23 +12281,27 @@ impl Compiler {
                 let failed = b.block(failed, None, coil_ty::never());
                 let h = b.read(handles[j]);
                 let joining = b.call(join, vec![h], joined_ty.clone());
-                let (ok, err) = (b.result_pat(true, HirPat::Bind(partials[j])), b.result_pat(false, HirPat::Wild));
+                let (ok, err) = (b.result_pat(true, HirPat::Bind(partials[j + 1])), b.result_pat(false, HirPat::Wild));
                 tail = b.match_(joining, vec![(ok, tail), (err, failed)], coil_ty::never());
             }
             // The joiner's own chunk, while the others run: a thread that
-            // only waited would leave a worker's share idle.
-            let (lo, hi) = chunks[spawned];
-            let mut args = vec![read(b, lo), read(b, hi), b.int(site.op.identity())];
+            // only waited would leave a worker's share idle. It is the
+            // first, folded from the accumulator: the sequential loop's
+            // first trips, so its panic is the program's (this thread's
+            // run is not quiet), and the jobs still out are cancelled and
+            // joined by the panic's settle (#2987).
+            let (lo, hi) = chunks[0];
+            let mut args = vec![read(b, lo), read(b, hi), b.read(acc)];
             args.extend(live.iter().map(|&l| b.read(l)));
             let own = b.call(worker, args, coil_ty::int());
-            let own = b.let_(partials[spawned], own);
+            let own = b.let_(partials[0], own);
             tail = b.block(vec![own, tail], None, coil_ty::never());
             for i in (0..spawned).rev() {
                 let mut failed = Vec::new();
                 discard(b, &handles[..i], &mut failed);
                 failed.push(seq(b, whole.0, whole.1));
                 let failed = b.block(failed, None, coil_ty::never());
-                let (lo, hi) = chunks[i];
+                let (lo, hi) = chunks[i + 1];
                 let mut args = vec![b.read(f), read(b, lo), read(b, hi), b.int(site.op.identity())];
                 args.extend(live.iter().map(|&l| b.read(l)));
                 let spawning = b.call(spawn, args, spawned_ty.clone());

@@ -1582,11 +1582,13 @@ impl<'s> Formatter<'s> {
                 self.fmt_function(&bare, false);
             }
             Expression::Implementation {
+                docs,
                 what,
                 owner,
                 type_params,
                 methods,
             } => {
+                self.fmt_docs(docs);
                 self.push_str("impl ");
                 if !what.is_empty() {
                     self.push_str(what);
@@ -1609,11 +1611,13 @@ impl<'s> Formatter<'s> {
                 self.fmt_braced_items(methods);
             }
             Expression::TypeClassImpl {
+                docs,
                 class,
                 args,
                 type_params,
                 methods,
             } => {
+                self.fmt_docs(docs);
                 self.push_str("impl ");
                 self.push_str(class);
                 if let Some((for_ty, rest)) = args.split_first() {
@@ -1664,11 +1668,11 @@ impl<'s> Formatter<'s> {
                 self.newline();
                 self.with_indent(|f| {
                     for decl in declarations {
-                        f.write_indent();
-                        f.fmt_extern_function(decl);
-                        f.newline();
+                        f.body_item(decl.span, |f| f.fmt_extern_function(decl));
                     }
+                    f.body_close(declarations.last().map(|d| d.span), b'}');
                 });
+                self.write_indent();
                 self.push_str("}");
             }
             Expression::ExternStruct(decl) => self.fmt_extern_struct(decl),

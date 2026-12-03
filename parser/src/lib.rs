@@ -3221,7 +3221,8 @@ impl<'pratt> Pratt<'pratt> {
             // The trailing `;` is required (no body).
             .then_ignore(op!(";"))
             .map_with(
-                |(((_, name), (args, variadic)), returns), _e| ExternFunction {
+                |(((_, name), (args, variadic)), returns), e| ExternFunction {
+                    span: e.span(),
                     name,
                     symbol: None,
                     args,
@@ -3661,8 +3662,9 @@ impl<'pratt> Pratt<'pratt> {
         ));
 
         // Trait name may be module-qualified: `impl json::Serialize for T`.
-        keyword!("impl")
-            .ignore_then(self.item_path())
+        self.docs_prefix()
+            .then_ignore(keyword!("impl"))
+            .then(self.item_path())
             .then(opt_bracket_args)
             .then_ignore(keyword!("for"))
             .then(for_head)
@@ -3672,13 +3674,14 @@ impl<'pratt> Pratt<'pratt> {
                     .collect::<Vec<_>>()
                     .delimited_by(op!("{"), op!("}")),
             )
-            .map_with(|(((class, bracket_args), (for_ty, type_params)), methods), e| {
+            .map_with(|((((docs, class), bracket_args), (for_ty, type_params)), methods), e| {
                 let mut args = Vec::with_capacity(bracket_args.len() + 1);
                 args.push(for_ty);
                 args.extend(bracket_args);
                 (
                     e.span(),
                     Box::new(Expression::TypeClassImpl {
+                        docs,
                         class,
                         args,
                         type_params,
@@ -3701,8 +3704,9 @@ impl<'pratt> Pratt<'pratt> {
     {
         // The checker rejects a trait owner (`impl Show<Foo>`): trait
         // instances are `impl Trait for Type`.
-        keyword!("impl")
-            .ignore_then(text::ident())
+        self.docs_prefix()
+            .then_ignore(keyword!("impl"))
+            .then(text::ident())
             .then(self.type_param_list())
             .then(
                 self.method_decl(stmt)
@@ -3710,10 +3714,11 @@ impl<'pratt> Pratt<'pratt> {
                     .collect::<Vec<_>>()
                     .delimited_by(op!("{"), op!("}")),
             )
-            .map_with(|((name, type_params), methods), e| {
+            .map_with(|(((docs, name), type_params), methods), e| {
                 (
                     e.span(),
                     Box::new(Expression::Implementation {
+                        docs,
                         what: "",
                         owner: name,
                         type_params,

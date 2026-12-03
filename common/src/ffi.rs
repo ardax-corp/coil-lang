@@ -23,8 +23,56 @@ pub mod tag {
     /// Read-only byte view (`string` or `Vec<byte>`): passed as `const uint8_t *`,
     /// never copied back; a string is lent in place.
     pub const CONST_BYTES: u32 = 16;
+    /// A 32-bit C `float`: a coil `float` narrowed for an argument or a
+    /// struct field and widened back for a result (#2997).
+    pub const FLOAT32: u32 = 17;
     /// Highest tag; operands above it carry an aux id (see [`super::encode_tag_operand`]).
-    pub const LAST: u32 = CONST_BYTES;
+    pub const LAST: u32 = FLOAT32;
+    /// A fixed-size C array, as an `extern struct` field only (`float m[16]`
+    /// is `m: [float32; 16]`). Never bare: its aux holds the element tag and
+    /// the length ([`super::encode_array_aux`]), so it is not a variant of
+    /// `ffi::types` and sits above [`LAST`].
+    pub const ARRAY: u32 = 18;
+}
+
+const _: () = assert!(tag::ARRAY > tag::LAST && tag::ARRAY < (1 << ARRAY_ELEM_BITS));
+
+/// Bits of an [`tag::ARRAY`] operand's aux that hold the element tag.
+const ARRAY_ELEM_BITS: u32 = 5;
+
+/// The longest C array an `extern struct` field can be: the length shares
+/// the operand's 16 aux bits with the element tag.
+pub const MAX_C_ARRAY_LEN: u32 = (1 << (16 - ARRAY_ELEM_BITS)) - 1;
+
+/// Whether a C array field can hold elements of tag `elem`: numbers and
+/// bools (a pointer-sized word, a string or a struct cannot).
+pub fn is_c_array_elem(elem: u32) -> bool {
+    matches!(
+        elem,
+        tag::INT
+            | tag::FLOAT
+            | tag::FLOAT32
+            | tag::BOOL
+            | tag::INT8
+            | tag::INT16
+            | tag::INT32
+            | tag::UINT8
+            | tag::UINT16
+            | tag::UINT32
+            | tag::UINT64
+    )
+}
+
+/// The aux of a `[elem; len]` field's [`tag::ARRAY`] operand; `None` for an
+/// element [`is_c_array_elem`] refuses or a length outside
+/// `1..=`[`MAX_C_ARRAY_LEN`].
+pub fn encode_array_aux(elem: u32, len: u32) -> Option<u32> {
+    (is_c_array_elem(elem) && (1..=MAX_C_ARRAY_LEN).contains(&len)).then_some((len << ARRAY_ELEM_BITS) | elem)
+}
+
+/// `(element tag, length)` of an [`tag::ARRAY`] operand's aux.
+pub fn decode_array_aux(aux: u32) -> (u32, u32) {
+    (aux & ((1 << ARRAY_ELEM_BITS) - 1), aux >> ARRAY_ELEM_BITS)
 }
 
 pub const BUILTIN_FFI_TYPE_ENUM: &str = "FFIType";
@@ -32,7 +80,7 @@ pub const BUILTIN_FFI_TYPE_ENUM: &str = "FFIType";
 /// Built-in `FFIType` variant names in tag order (must match runtime decoder).
 pub const BUILTIN_FFI_TYPE_VARIANTS: &[&str] = &[
     "Int", "Float", "String", "Void", "Bool", "Int8", "Int16", "Int32", "UInt8", "UInt16",
-    "UInt32", "UInt64", "Ptr", "Callback", "Struct", "Bytes", "ConstBytes",
+    "UInt32", "UInt64", "Ptr", "Callback", "Struct", "Bytes", "ConstBytes", "Float32",
 ];
 
 /// Map a bare type name (extern blocks, aliases) to a tag.
@@ -40,6 +88,7 @@ pub fn tag_from_type_name(name: &str) -> Option<u32> {
     match name.to_ascii_lowercase().as_str() {
         "int" | "int64" | "i64" => Some(tag::INT),
         "float" | "f64" | "double" => Some(tag::FLOAT),
+        "float32" => Some(tag::FLOAT32),
         "string" | "str" | "cstring" => Some(tag::STRING),
         "void" => Some(tag::VOID),
         "bool" | "boolean" => Some(tag::BOOL),
@@ -312,11 +361,28 @@ mod tests {
         assert_eq!(tag_from_variant_name("Ptr"), Some(tag::PTR));
         assert_eq!(tag_from_variant_name("Bytes"), Some(tag::BYTES));
         assert_eq!(tag_from_variant_name("ConstBytes"), Some(tag::CONST_BYTES));
+        assert_eq!(tag_from_variant_name("Float32"), Some(tag::FLOAT32));
+        assert_eq!(BUILTIN_FFI_TYPE_VARIANTS.len() as u32, tag::LAST + 1);
+    }
+
+    #[test]
+    fn array_operands_round_trip() {
+        let aux = encode_array_aux(tag::FLOAT32, 16).unwrap();
+        assert_eq!(decode_tag_operand(encode_tag_operand(tag::ARRAY, aux)), (tag::ARRAY, aux));
+        assert_eq!(decode_array_aux(aux), (tag::FLOAT32, 16));
+        assert_eq!(decode_array_aux(encode_array_aux(tag::UINT8, MAX_C_ARRAY_LEN).unwrap()), (tag::UINT8, MAX_C_ARRAY_LEN));
+        assert_eq!(encode_array_aux(tag::INT, 0), None);
+        assert_eq!(encode_array_aux(tag::INT, MAX_C_ARRAY_LEN + 1), None);
+        assert_eq!(encode_array_aux(tag::STRING, 4), None);
+        assert_eq!(encode_array_aux(tag::STRUCT, 4), None);
     }
 
     #[test]
     fn type_name_aliases_resolve() {
         assert_eq!(tag_from_type_name("int32"), Some(tag::INT32));
+        assert_eq!(tag_from_type_name("float32"), Some(tag::FLOAT32));
+        // A tag with no aux id round-trips as itself, the last one too.
+        assert_eq!(decode_tag_operand(encode_tag_operand(tag::FLOAT32, 0)), (tag::FLOAT32, 0));
         assert_eq!(tag_from_type_name("pointer"), Some(tag::PTR));
         assert_eq!(tag_from_type_name("const_bytes"), Some(tag::CONST_BYTES));
     }

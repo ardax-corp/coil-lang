@@ -37,6 +37,35 @@ extern struct Flag {
     on: bool,
 };
 
+extern struct V2f {
+    x: float32,
+    y: float32,
+};
+
+extern struct V3f {
+    x: float32,
+    y: float32,
+    z: float32,
+};
+
+extern struct Scaled {
+    r: float32,
+    n: int32,
+};
+
+extern struct Mat4 {
+    m: [float32; 16],
+};
+
+extern struct Rgba {
+    c: [uint8; 4],
+    id: int32,
+};
+
+extern struct P2 {
+    xy: [float32; 2],
+};
+
 extern "sum" {
     fn vec2_make(float x, float y) -> Vec2;
     fn vec2_add(Vec2 a, Vec2 b) -> Vec2;
@@ -55,6 +84,14 @@ extern "sum" {
     fn flag_flip(Flag f) -> Flag;
     fn flag_code(Flag f) -> int;
     fn late_vec2(int a, int b, int c, int d, int e, int f, int g, Tagged t) -> int;
+    fn v2f_sum(V2f v) -> float32;
+    fn v2f_scale(V2f v, float32 k) -> V2f;
+    fn v3f_add(V3f a, V3f b) -> V3f;
+    fn scaled_value(Scaled s) -> float32;
+    fn mat4_scale(Mat4 a, float32 k) -> Mat4;
+    fn mat4_trace(Mat4 a) -> float32;
+    fn rgba_bump(Rgba p) -> Rgba;
+    fn p2_swap(P2 p) -> P2;
 }
 
 fn main() {
@@ -68,4 +105,32 @@ fn main() {
     let _ = print(format("%i %i %v %i ", g.at.x, g.at.y, g.on, flag_code(g)));
     let _ = print(format("%f %i ", vec2_code(v), point_code(point_make(5, 6))));
     let _ = print(format("%i", late_vec2(1, 2, 3, 4, 5, 6, 7, t)));
+    // Structs of 32-bit floats: two in one register, three over two.
+    let s = v2f_scale({ x: 1.5, y: -2.0 }, 3.0);
+    let w = v3f_add({ x: 1.0, y: 2.0, z: 3.0 }, { x: 0.5, y: 0.25, z: 0.125 });
+    let _ = print(
+        format(
+            " %f %f %f %f",
+            v2f_sum({ x: 1.5, y: 2.25 }),
+            s.x,
+            s.y,
+            scaled_value({ r: 2.5, n: 4 }),
+        ),
+    );
+    let _ = print(format(" %f %f %f", w.x, w.y, w.z));
+    // Array fields: a matrix in memory, bytes beside an int, a float pair.
+    let m = mat4_scale(
+        {
+            m: [
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0,
+            ],
+        },
+        0.5,
+    );
+    let c = rgba_bump({ c: [1, 2, 3, 4], id: 5 });
+    let q = p2_swap({ xy: [1.5, 2.5] });
+    let _ = print(format(" %f %f %f", mat4_trace(m), m.m[1], m.m[15]));
+    let _ = print(format(" %i %i %i", c.c[0], c.c[3], c.id));
+    let _ = print(format(" %f %f", q.xy[0], q.xy[1]));
 }
