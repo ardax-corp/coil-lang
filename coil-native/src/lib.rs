@@ -3581,6 +3581,12 @@ struct Lower<'a> {
     born: HashSet<ValueId>,
     /// The `RcInc` dests [`Self::born`] stands for: they count nothing.
     born_incs: HashSet<ValueId>,
+    /// Copy-on-write uniques whose source's owner moves to the result
+    /// ([`cow_moves`]): the source's decrement and the result's increment
+    /// after them count nothing, and only a copy counts at the op.
+    cow_moved: HashSet<ValueId>,
+    /// The `RcInc` / `RcDec` dests [`Self::cow_moved`] stands for.
+    cow_counts: HashSet<ValueId>,
     /// `GcBarrier` dest -> the object it names ([`barrier_pairs`]).
     barriers: HashMap<ValueId, ValueId>,
     /// The words `coil_native_view` (three) and the lane and string views
@@ -3825,6 +3831,8 @@ impl<'a> Lower<'a> {
             byte_read: HashSet::new(),
             born: HashSet::new(),
             born_incs: HashSet::new(),
+            cow_moved: HashSet::new(),
+            cow_counts: HashSet::new(),
             barriers: HashMap::new(),
             view_slot,
             by_label,
@@ -5831,6 +5839,7 @@ impl<'a> Lower<'a> {
             })
             .collect();
         (self.born, self.born_incs) = born_owned(f);
+        (self.cow_moved, self.cow_counts) = cow_moves(f);
         self.payload_views.clear();
         self.tag_views.clear();
         for s in payload_scrutinees(f) {
@@ -7439,7 +7448,7 @@ impl<'a> Lower<'a> {
             // A word that is an object or null by its type: the count is
             // read and written inline (reference-count plan step 6).
             // The count a new object was made with ([`Self::born`]).
-            MirInst::RcInc { dest, .. } if self.born_incs.contains(dest) => {
+            MirInst::RcInc { dest, .. } | MirInst::RcDec { dest, .. } if self.born_incs.contains(dest) || self.cow_counts.contains(dest) => {
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.set(f, *dest, zero);
             }
@@ -7544,6 +7553,18 @@ impl<'a> Lower<'a> {
                 };
                 let w = self.b.inst_results(call)[0];
                 self.bail_on_helper();
+                // A moved source: the copy gains the frame's owner and the
+                // source loses it here; the same object keeps it as it is.
+                if self.cow_moved.contains(dest) {
+                    let same = self.b.ins().icmp(IntCC::Equal, w, s);
+                    let (moved, kept) = (self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(same, kept, &[], moved, &[]);
+                    self.b.switch_to_block(moved);
+                    self.emit_rc(w, false);
+                    self.emit_rc(s, true);
+                    self.b.ins().jump(kept, &[]);
+                    self.b.switch_to_block(kept);
+                }
                 self.b.ins().jump(done, &[w.into()]);
                 self.b.switch_to_block(done);
                 self.set_word(f, *dest, word);
@@ -10008,6 +10029,45 @@ fn slice_in_place_fits(native_id: u16, layout: u8, args: &[ValueId]) -> bool {
 
 fn counted_inline(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
+}
+
+/// The copy-on-write uniques of `f` (of a word, not a field) whose result
+/// the frame increments and whose source it decrements later in the block,
+/// with nothing between that may unwind or reads the source but to clear
+/// it: the source's owner moves to the result. Returns them and the
+/// `RcInc` / `RcDec` dests that count them ([`Lower::cow_moved`]).
+fn cow_moves(f: &MirFunc) -> (HashSet<ValueId>, HashSet<ValueId>) {
+    let (mut moved, mut counts) = (HashSet::new(), HashSet::new());
+    for b in &f.blocks {
+        for (j, inst) in b.insts.iter().enumerate() {
+            let MirInst::Cow { dest, src, unique: true, field: None } = inst else { continue };
+            if !counted_inline(ty_of(f, *src)) {
+                continue;
+            }
+            let mut names = vec![*dest];
+            let (mut inc, mut dec) = (None, None);
+            for later in &b.insts[j + 1..] {
+                match later {
+                    MirInst::RcInc { dest: d, src: s, guard: None } if inc.is_none() && names.contains(s) => inc = Some(*d),
+                    MirInst::RcDec { dest: d, src: s, guard: None } if s == src => {
+                        dec = Some(*d);
+                        break;
+                    }
+                    MirInst::Cast { dest: d, src: s, kind: MirCastKind::Word, .. } | MirInst::GcBarrier { dest: d, object: s, .. } if names.contains(s) => names.push(*d),
+                    MirInst::ClearWord { value, .. } if value == src => {}
+                    MirInst::Const { .. } | MirInst::HomeStore { .. } | MirInst::RcInc { .. } | MirInst::Cast { .. } | MirInst::ClearWord { .. }
+                        if !later.operands().contains(src) => {}
+                    _ => break,
+                }
+            }
+            if let (Some(i), Some(d)) = (inc, dec) {
+                moved.insert(*dest);
+                counts.insert(i);
+                counts.insert(d);
+            }
+        }
+    }
+    (moved, counts)
 }
 
 /// Word `i` of an inline object's header image, with the count of one
