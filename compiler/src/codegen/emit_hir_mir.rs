@@ -2047,10 +2047,24 @@ impl Compiler {
     /// [`crate::mir::HirDictOp`].
     fn hir_mir_dict_ops(&mut self, generic: &HirGeneric) -> Option<Vec<crate::mir::HirDictOp>> {
         let mut ops = Vec::new();
-        for &i in &generic.forwarded {
+        for (k, &i) in generic.forwarded.iter().enumerate() {
             if let Some(slot) = self.frame_dict(i) {
                 if !self.hir_mir_dict_param(slot) {
                     return None;
+                }
+                // A superclass of the body's bound (`T: Sink` under
+                // `P: Port`), whose methods the bound's dictionary holds
+                // past its own: its dictionary of forwarders into the
+                // bound's (#2962).
+                if let Some(class) = generic.forwarded_classes.get(k)
+                    && let Some(sub) = self.frame_dict_class(i).filter(|sub| sub != class && self.has_superclass(sub, class))
+                {
+                    let steps = self.hir_mir_once(|this| {
+                        let mut steps = Vec::new();
+                        this.plan_super_projection(&mut steps, class, &sub, slot).then_some(steps)
+                    })?;
+                    ops.extend(self.hir_mir_dict_program(&steps)?);
+                    continue;
                 }
                 ops.push(crate::mir::HirDictOp::Load(slot));
             }
@@ -2094,6 +2108,12 @@ impl Compiler {
         let mut ops = self.hir_mir_dict_program(&steps)?;
         ops.extend(kinds);
         Some(ops)
+    }
+
+    /// Whether trait `sub` has `class` as a superclass.
+    fn has_superclass(&self, sub: &str, class: &str) -> bool {
+        let generics = self.checker.generics();
+        generics.typeclass(sub).is_some_and(|def| def.has_superclass(class, generics))
     }
 
     /// Whether frame slot `slot` is one of this body's dictionary

@@ -468,6 +468,12 @@ pub struct Checker {
     /// Open dictionaries forwarded from the enclosing generic function.
     call_site_forward_dicts: SideTable<Vec<usize>>,
 
+    /// Per forwarded dictionary, the class the callee asks for: a
+    /// superclass of the enclosing body's bound when only that bound
+    /// covers it, which the call projects out of the bound's dictionary
+    /// (#2962).
+    call_site_forward_classes: SideTable<Vec<String>>,
+
     /// A trait method body's dictionaries by its FQN, in frame order
     /// (`__dict0..`): the instance's (or the trait's, for a default
     /// body), the context, then the method's own bounds. What

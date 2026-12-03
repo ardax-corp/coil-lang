@@ -1,0 +1,73 @@
+// A shared generic body bounded by a subtrait (`P: Port`) that calls a
+// function bounded by its supertrait (`T: Sink`) passes the supertrait's
+// dictionary, projected out of the subtrait's, not the subtrait's own:
+// its first slot is the subtrait's own method (#2962).
+// @flags --clone-budget 0
+use tests::assert;
+
+trait Sink<S> {
+    fn put(S s, int n) -> int {}
+
+    fn scale(S s) -> int {
+        return 2;
+    }
+}
+
+trait Port<S: Sink> {
+    fn id(S s) -> int {}
+
+    fn tag(S s) -> int {}
+}
+
+class Adder {
+    pub base: int,
+}
+
+impl Sink for Adder {
+    fn put(Adder a, int n) -> int {
+        return a.base + n;
+    }
+}
+
+impl Port for Adder {
+    fn id(Adder a) -> int {
+        return 1;
+    }
+
+    fn tag(Adder a) -> int {
+        return 7;
+    }
+}
+
+impl Sink for Port {
+    fn put(Port p, int n) -> int {
+        return p.put(n);
+    }
+}
+
+impl Port for Port {
+    fn id(Port p) -> int {
+        return p.id();
+    }
+
+    fn tag(Port p) -> int {
+        return p.tag();
+    }
+}
+
+fn feed<T: Sink>(T s, int n) -> int {
+    return s.put(n) * s.scale();
+}
+
+fn route<P: Port>(P p, int n) -> int {
+    return 1000 * p.tag() + 100 * p.id() + feed(p, n);
+}
+
+test("a class under the subtrait bound") {
+    assert!(route(new Adder(10), 1) == 7122);
+}
+
+test("a subtrait value") {
+    let p: Port = new Adder(20);
+    assert!(route(p, 1) == 7142);
+}
