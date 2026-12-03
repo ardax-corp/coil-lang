@@ -264,7 +264,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         let compile_isa = isa.clone();
         let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         let mut module = cranelift_object::ObjectModule::new(builder);
-        let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None)? {
+        let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
             Ok(done) => done,
             Err((i, why)) => {
                 excluded.insert(i, why);
@@ -350,7 +350,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
                 .lines
                 .take()
                 .into_iter()
-                .filter_map(|(id, len, lines, frame)| Some(dwarf::DebugFunc { at: product.function_symbol(id), name: names.get(&id)?.clone(), len, lines, frame }))
+                .filter_map(|f| Some(dwarf::DebugFunc { at: product.function_symbol(f.id), name: names.get(&f.id)?.clone(), len: f.len, lines: f.lines, frame: f.frame, locals: debug_func_locals(bodies, &ids, f.id, f.labels, debug) }))
                 .collect();
             funcs.sort_by(|a, b| a.name.cmp(&b.name));
             dwarf::write(&mut product.object, &funcs, debug, cie)?;
@@ -358,6 +358,17 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         let bytes = product.emit().map_err(|e| e.to_string())?;
         return Ok(AotObject { bytes, compiled, refused });
     }
+}
+
+/// The named locals of function `id` (a body's own code; none for its pad
+/// or entry), each with where its labelled values are.
+fn debug_func_locals(bodies: &[NativeBody], ids: &Ids, id: FuncId, labels: dwarf::LabelRanges, debug: &common::ProgramDebug) -> Vec<(common::DebugLocal, dwarf::VarRanges)> {
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    let Some((&i, _)) = ids.imp.iter().find(|(_, f)| **f == id) else { return Vec::new() };
+    let Some(locals) = debug.fn_locals.iter().find(|f| f.function == bodies[i].name) else { return Vec::new() };
+    labels.into_iter().filter_map(|(k, rs)| Some((locals.locals.get(k as usize)?.clone(), rs))).collect()
 }
 
 /// The name a debugger shows for each compiled function of `bodies`: a
@@ -745,7 +756,7 @@ fn jit_once(
     let isa = jit_isa()?;
     let mut recorder = keep_image.then(image::Recorder::default);
 
-    let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, recorder.as_mut())? {
+    let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, recorder.as_mut(), &debug_locals(debug))? {
         Ok(done) => done,
         Err((i, why)) => return Ok(Attempt::Without(i, why)),
     };
@@ -790,7 +801,7 @@ fn jit_once(
                 .lines
                 .take()
                 .into_iter()
-                .filter_map(|(id, len, lines, frame)| Some(dwarf::DebugFunc { at: module.get_finalized_function(id) as u64, name: names.get(&id)?.clone(), len, lines, frame }))
+                .filter_map(|f| Some(dwarf::DebugFunc { at: module.get_finalized_function(f.id) as u64, name: names.get(&f.id)?.clone(), len: f.len, lines: f.lines, frame: f.frame, locals: debug_func_locals(bodies, &ids, f.id, f.labels, debug) }))
                 .collect();
             dwarf::jit_image(&funcs, debug, isa.create_systemv_cie())?.map(gdb_jit::register)
         }
@@ -887,6 +898,7 @@ fn define_all<M: Module>(
     plan: &Plan,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     mut recorder: Option<&mut image::Recorder>,
+    locals: &DebugLocals,
 ) -> Result<Result<Defined, (usize, String)>, String> {
     let ids = declare(module, bodies, plan)?;
     if let Some(cb) = &ids.cb {
@@ -904,8 +916,14 @@ fn define_all<M: Module>(
         for &i in &plan.compile {
             let body = &bodies[i];
             ctx.func.signature = impl_signature(&*module, &body.mir, plan.tail_conv.contains(&i));
+            let labels = value_labels(&body.mir, locals.get(body.name.as_str()).copied().unwrap_or_default());
+            let has_labels = !labels.is_empty();
+            if has_labels {
+                ctx.func.collect_debug_info();
+            }
             let lowered = {
                 let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, &ids, plan, &mut sites, &body.mir);
+                lower.labels = labels;
                 lower.body_id = common::site_body_id(body_ids, &body.name);
                 lower.body_index = Some(i);
                 lower.pins = plan.pins.contains(&i);
@@ -920,7 +938,9 @@ fn define_all<M: Module>(
                 Ok(locs) => locs,
                 Err(why) => return Err((i, why)),
             };
-            submit(Job::take(ids.imp[&i], i, "", &mut ctx).with_locs(locs));
+            let mut job = Job::take(ids.imp[&i], i, "", &mut ctx).with_locs(locs);
+            job.labels = has_labels;
+            submit(job);
             module.clear_context(&mut ctx);
 
             if let (Some(pad), Some(&pad_id)) = (body.mir.cleanup.as_deref(), ids.pad.get(&i)) {
@@ -963,7 +983,9 @@ fn define_all<M: Module>(
             Err(failed) => return Ok(Err(failed)),
         };
         if !func.lines.is_empty() || func.frame.is_some() {
-            ids.lines.borrow_mut().push((func.id, func.bytes.len() as u32, std::mem::take(&mut func.lines), func.frame.take()));
+            let id = func.id;
+            let len = func.bytes.len() as u32;
+            ids.lines.borrow_mut().push(FuncDebug { id, len, lines: std::mem::take(&mut func.lines), frame: func.frame.take(), labels: std::mem::take(&mut func.labels) });
         }
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
         if let Some(r) = recorder.as_deref_mut() {
@@ -983,13 +1005,15 @@ struct Job {
     part: &'static str,
     /// What its instructions' `SourceLoc`s index ([`Lower::at`]).
     locs: Vec<common::DebugLoc>,
+    /// Its values carry debug labels ([`value_labels`]).
+    labels: bool,
 }
 
 impl Job {
     /// The function `ctx` holds, leaving it empty.
     fn take(id: FuncId, owner: usize, part: &'static str, ctx: &mut cranelift_codegen::Context) -> Self {
         let func = std::mem::replace(&mut ctx.func, cranelift_codegen::ir::Function::new());
-        Self { id, func, owner, part, locs: Vec::new() }
+        Self { id, func, owner, part, locs: Vec::new(), labels: false }
     }
 
     fn with_locs(mut self, locs: Vec<common::DebugLoc>) -> Self {
@@ -1030,6 +1054,11 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
         && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(frame))) = code.create_unwind_info(isa)
     {
         func.frame = Some(frame);
+    }
+    if job.labels
+        && let Some(code) = ctx.compiled_code()
+    {
+        func.labels = label_ranges(isa, &code.value_labels_ranges);
     }
     Ok(func)
 }
@@ -2202,8 +2231,59 @@ struct Ids {
     lines: std::cell::RefCell<Vec<FuncDebug>>,
 }
 
-/// A compiled function's id, code size, source lines and unwind info.
-type FuncDebug = (FuncId, u32, CodeLines, Option<CodeFrame>);
+/// What a debugger needs of a compiled function.
+struct FuncDebug {
+    id: FuncId,
+    /// Its code size.
+    len: u32,
+    lines: CodeLines,
+    frame: Option<CodeFrame>,
+    /// Where each labelled value is ([`label_ranges`]).
+    labels: dwarf::LabelRanges,
+}
+
+/// Each function's named locals, by its body's name.
+type DebugLocals<'a> = HashMap<&'a str, &'a [common::DebugLocal]>;
+
+/// `debug`'s named locals as [`define_all`] looks them up.
+fn debug_locals(debug: Option<&common::ProgramDebug>) -> DebugLocals<'_> {
+    debug.map(|d| d.fn_locals.iter().map(|f| (f.function.as_str(), f.locals.as_slice())).collect()).unwrap_or_default()
+}
+
+/// The label of each value of `f` that binds a named local: the index in
+/// `locals` of the local it binds (`MirFunc::local_binds`).
+fn value_labels(f: &MirFunc, locals: &[common::DebugLocal]) -> HashMap<ValueId, u32> {
+    if locals.is_empty() {
+        return HashMap::new();
+    }
+    let by_local: HashMap<u32, u32> = locals.iter().enumerate().map(|(k, l)| (l.local, k as u32)).collect();
+    f.local_binds.iter().filter_map(|(local, v)| Some((*v, *by_local.get(&local.0)?))).collect()
+}
+
+/// Where Cranelift placed each labelled value, as DWARF registers and
+/// offsets from the canonical frame address.
+fn label_ranges(isa: &dyn cranelift_codegen::isa::TargetIsa, ranges: &cranelift_codegen::ValueLabelsRanges) -> dwarf::LabelRanges {
+    use cranelift_codegen::LabelValueLoc;
+    let mut out: dwarf::LabelRanges = ranges
+        .iter()
+        .map(|(label, rs)| {
+            let rs = rs
+                .iter()
+                .filter(|r| r.start < r.end)
+                .filter_map(|r| {
+                    let at = match r.loc {
+                        LabelValueLoc::Reg(reg) => dwarf::VarAt::Reg(isa.map_regalloc_reg_to_dwarf(reg).ok()?),
+                        LabelValueLoc::CFAOffset(off) => dwarf::VarAt::Cfa(off),
+                    };
+                    Some((r.start, r.end, at))
+                })
+                .collect();
+            (label.as_u32(), rs)
+        })
+        .collect();
+    out.sort_by_key(|l| l.0);
+    out
+}
 
 /// How to unwind through a function's code.
 type CodeFrame = cranelift_codegen::isa::unwind::systemv::UnwindInfo;
@@ -3490,6 +3570,9 @@ struct Lower<'a> {
     by_label: &'a HashMap<Label, usize>,
     plan: &'a Plan,
     vars: Vec<Option<Variable>>,
+    /// The debug label of each value that binds a named local
+    /// ([`value_labels`]).
+    labels: HashMap<ValueId, u32>,
     blocks: HashMap<BlockId, Block>,
     ctx: cranelift_codegen::ir::Value,
     bail: Block,
@@ -3724,6 +3807,7 @@ impl<'a> Lower<'a> {
             by_label,
             plan,
             vars: Vec::new(),
+            labels: HashMap::new(),
             blocks: HashMap::new(),
             ctx,
             bail,
@@ -3768,6 +3852,9 @@ impl<'a> Lower<'a> {
         let var = self.var(f, v);
         let x = self.coerce(x, cl_ty(ty_of(f, v)));
         self.b.def_var(var, x);
+        if let Some(&label) = self.labels.get(&v) {
+            self.b.set_val_label(x, cranelift_codegen::ir::ValueLabel::from_u32(label));
+        }
         if let Some(&(known, _, _)) = self.str_views.get(&v) {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.b.def_var(known, zero);

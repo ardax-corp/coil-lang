@@ -8,7 +8,7 @@
 use cranelift_object::object::write::{Object, Relocation as ObjReloc, SectionId as ObjSectionId, SymbolId};
 use cranelift_object::object::{BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 use gimli::write::{
-    Address, AttributeValue, CommonInformationEntry, DwarfUnit, EndianVec, FileId, FrameTable, LineProgram, LineString, Range, RangeList, RelocateWriter, Relocation, RelocationTarget, Sections,
+    Address, AttributeValue, CommonInformationEntry, DwarfUnit, Expression, Location, LocationList, UnitEntryId, EndianVec, FileId, FrameTable, LineProgram, LineString, Range, RangeList, RelocateWriter, Relocation, RelocationTarget, Sections,
 };
 use gimli::{Encoding, Format, LineEncoding, RunTimeEndian, SectionId};
 
@@ -21,7 +21,24 @@ pub(crate) struct DebugFunc<At> {
     pub(crate) lines: Vec<(u32, u32, common::DebugLoc)>,
     /// How to unwind through its code, for `.debug_frame`.
     pub(crate) frame: Option<cranelift_codegen::isa::unwind::systemv::UnwindInfo>,
+    /// Its named locals, each with where its value is over which code.
+    pub(crate) locals: Vec<(common::DebugLocal, VarRanges)>,
 }
+
+/// Where a local's value is over a range of code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VarAt {
+    /// In this DWARF register.
+    Reg(u16),
+    /// In memory at this offset from the canonical frame address.
+    Cfa(i64),
+}
+
+/// A value's ranges of code and where it is over each: `(start, end, where)`.
+pub(crate) type VarRanges = Vec<(u32, u32, VarAt)>;
+
+/// Each debug label's ranges of code.
+pub(crate) type LabelRanges = Vec<(u32, VarRanges)>;
 
 /// A section's bytes and the relocations gimli asked for.
 #[derive(Clone)]
@@ -98,6 +115,7 @@ fn build<At>(
         .collect();
 
     let root = dwarf.unit.root();
+    let mut types = Types::default();
     let mut ranges = Vec::new();
     for (k, f) in funcs.iter().enumerate() {
         let at = at(k, f);
@@ -122,8 +140,8 @@ fn build<At>(
             lp.end_sequence(u64::from(f.len));
         }
 
-        let die = dwarf.unit.add(root, gimli::DW_TAG_subprogram);
-        let die = dwarf.unit.get_mut(die);
+        let sub = dwarf.unit.add(root, gimli::DW_TAG_subprogram);
+        let die = dwarf.unit.get_mut(sub);
         die.set(gimli::DW_AT_name, AttributeValue::String(f.name.clone().into_bytes()));
         die.set(gimli::DW_AT_external, AttributeValue::Flag(true));
         die.set(gimli::DW_AT_low_pc, AttributeValue::Address(at));
@@ -131,6 +149,32 @@ fn build<At>(
         if let Some((file, line)) = first {
             die.set(gimli::DW_AT_decl_file, AttributeValue::FileIndex(Some(file)));
             die.set(gimli::DW_AT_decl_line, AttributeValue::Udata(u64::from(line)));
+        }
+        if f.locals.is_empty() {
+            continue;
+        }
+        let mut cfa = Expression::new();
+        cfa.op(gimli::DW_OP_call_frame_cfa);
+        dwarf.unit.get_mut(sub).set(gimli::DW_AT_frame_base, AttributeValue::Exprloc(cfa));
+        for (local, ranges) in &f.locals {
+            let list: Vec<Location> = ranges
+                .iter()
+                .map(|&(start, end, place)| Location::StartEnd { begin: offset(at, start), end: offset(at, end), data: var_expr(place) })
+                .collect();
+            if list.is_empty() {
+                continue;
+            }
+            let ty = types.of(&mut dwarf.unit, root, local);
+            let list = dwarf.unit.locations.add(LocationList(list));
+            let tag = if local.param { gimli::DW_TAG_formal_parameter } else { gimli::DW_TAG_variable };
+            let var = dwarf.unit.add(sub, tag);
+            let die = dwarf.unit.get_mut(var);
+            die.set(gimli::DW_AT_name, AttributeValue::String(local.name.clone().into_bytes()));
+            die.set(gimli::DW_AT_type, AttributeValue::UnitRef(ty));
+            die.set(gimli::DW_AT_location, AttributeValue::LocationListRef(list));
+            if let Some(&file) = files.get(local.file as usize) {
+                die.set(gimli::DW_AT_decl_file, AttributeValue::FileIndex(Some(file)));
+            }
         }
     }
     let ranges = dwarf.unit.ranges.add(RangeList(ranges));
@@ -327,6 +371,76 @@ fn place_nobits(elf: &mut [u8], name: &[u8], addr: u64) -> Result<(), String> {
         }
     }
     Err(format!("DWARF: the JIT debug image has no {}", String::from_utf8_lossy(name)))
+}
+
+/// `at` moved on by `n` bytes.
+fn offset(at: Address, n: u32) -> Address {
+    match at {
+        Address::Constant(a) => Address::Constant(a + u64::from(n)),
+        Address::Symbol { symbol, addend } => Address::Symbol { symbol, addend: addend + i64::from(n) },
+    }
+}
+
+/// The DWARF location of a value at `place`.
+fn var_expr(place: VarAt) -> Expression {
+    let mut e = Expression::new();
+    match place {
+        VarAt::Reg(r) => e.op_reg(gimli::Register(r)),
+        VarAt::Cfa(off) => {
+            e.op(gimli::DW_OP_call_frame_cfa);
+            e.op_consts(off);
+            e.op(gimli::DW_OP_plus);
+        }
+    }
+    e
+}
+
+/// The type entries of a unit, each made once.
+#[derive(Default)]
+struct Types {
+    made: std::collections::HashMap<(u8, String), UnitEntryId>,
+}
+
+impl Types {
+    /// The type of `local`: a base type for a scalar, a pointer to a
+    /// structure of the type's name for a heap reference (the fields are
+    /// not described), a word of the type's name otherwise.
+    fn of(&mut self, unit: &mut gimli::write::Unit, root: UnitEntryId, local: &common::DebugLocal) -> UnitEntryId {
+        use common::var_kind;
+        let key = (local.kind, local.ty.clone());
+        if let Some(&id) = self.made.get(&key) {
+            return id;
+        }
+        let name = AttributeValue::String(local.ty.clone().into_bytes());
+        let base = |unit: &mut gimli::write::Unit, enc: gimli::DwAte, size: u64| {
+            let id = unit.add(root, gimli::DW_TAG_base_type);
+            let die = unit.get_mut(id);
+            die.set(gimli::DW_AT_name, name.clone());
+            die.set(gimli::DW_AT_encoding, AttributeValue::Encoding(enc));
+            die.set(gimli::DW_AT_byte_size, AttributeValue::Udata(size));
+            id
+        };
+        let id = match local.kind {
+            var_kind::INT => base(unit, gimli::DW_ATE_signed, 8),
+            var_kind::FLOAT => base(unit, gimli::DW_ATE_float, 8),
+            var_kind::BOOL => base(unit, gimli::DW_ATE_boolean, 1),
+            var_kind::BYTE => base(unit, gimli::DW_ATE_unsigned_char, 1),
+            var_kind::REF => {
+                let object = unit.add(root, gimli::DW_TAG_structure_type);
+                let die = unit.get_mut(object);
+                die.set(gimli::DW_AT_name, name.clone());
+                die.set(gimli::DW_AT_declaration, AttributeValue::Flag(true));
+                let id = unit.add(root, gimli::DW_TAG_pointer_type);
+                let die = unit.get_mut(id);
+                die.set(gimli::DW_AT_type, AttributeValue::UnitRef(object));
+                die.set(gimli::DW_AT_byte_size, AttributeValue::Udata(8));
+                id
+            }
+            _ => base(unit, gimli::DW_ATE_unsigned, 8),
+        };
+        self.made.insert(key, id);
+        id
+    }
 }
 
 /// `loc`'s line and column, when the program kept them.

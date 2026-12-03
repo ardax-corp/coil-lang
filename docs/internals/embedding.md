@@ -329,8 +329,28 @@ coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects
   `__jit_debug_register_code`, are one per process, so a host that also
   links another JIT defining them (LLVM's) cannot link `coil-load` beside
   it.
-- **Not yet.** Variables and types in the DWARF; `coil debug` attached to a
-  host's runtime.
+- **Variables.** Each function's named locals go to the DWARF as
+  `DW_TAG_formal_parameter` / `DW_TAG_variable` with a location list
+  (archive 8.28, `ProgramDebug::fn_locals`, `-g2` only). Codegen records
+  each binding's name, frame slot, type and scope (`compiler::debug_vars`,
+  as `coil debug` shows them); `Compiler::fn_debug_locals` keeps those in
+  one slot, which is the MIR local their values bind (`MirFunc::local_binds`),
+  and leaves out `$` temporaries and `_`. `define_all` gives each value that
+  binds one a Cranelift value label (`value_labels`, `Lower::set`), and
+  `compile_job` reads where register allocation put it
+  (`value_labels_ranges`): a DWARF register, or an offset from the frame
+  address the `.debug_frame` CFI gives (`label_ranges`, `dwarf::VarAt`).
+  Types: `int` a signed 8-byte base type, `float` an 8-byte float, `bool`
+  and `byte` 1-byte base types, a heap reference (string, class instance,
+  array, tuple) a pointer to an incomplete structure of the type's name,
+  anything else (an enum's word, a function value) an unsigned word of the
+  type's name. Where a value is in no register or slot, the debugger says
+  `<optimized out>`: at `-O2` that is common, and a function inlined into
+  another has no frame of its own (its locals are not described); `-Og`
+  keeps more.
+- **Not yet.** Object fields and string contents (the layouts are the
+  runtime's; a pretty-printer could read them), the locals of inlined
+  calls, and `coil debug` attached to a host's runtime.
 
 ## Design
 
@@ -366,7 +386,7 @@ The boundary:
 | 3 | Several runtimes, per-runtime handles, teardown, heap limit (step budget, run-time grants and a per-runtime frozen arena are left: see phase 3) | done |
 | 4 | Loaded programs on the JIT, whole-program reload in place (interpreter fallback, host import table and code cache are left: see phase 4) | done |
 | 5 | Host thread starter, `workers = 0`, collection between frames, heap chunk allocator, stats (a time bound per collection is left: see phase 5) | done |
-| 6 | spool `kind = "lib"` / `"module"`, DWARF for AOT objects and loaded programs (variables and types are left: see phase 6) | done |
+| 6 | spool `kind = "lib"` / `"module"`, DWARF with lines, frames and locals for AOT objects and loaded programs | done |
 
 Per-module reload needs the held linkable-`.ccoil` work and comes after
 phase 4 only if whole-program reload is too slow.
