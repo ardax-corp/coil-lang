@@ -3154,8 +3154,9 @@ pub unsafe extern "C" fn coil_native_cb_leave(ctx: *mut NativeCtx, saved: u64) -
 /// A C callback into coil (a native thunk calls it): run body `pc`, of
 /// callback signature `aux` (`common::decode_callback_sig`), on the `n` C
 /// argument words at `words`, in the context of the extern call it runs
-/// in. Its C result word; `0` after a panic, which the call reports when
-/// it returns.
+/// in, or on this thread's own runtime when C started the thread
+/// ([`crate::foreign`]). Its C result word; `0` after a panic, which the
+/// call reports when it returns.
 ///
 /// # Safety
 /// `words` points at `n` words.
@@ -3163,10 +3164,11 @@ pub unsafe extern "C" fn coil_native_cb_leave(ctx: *mut NativeCtx, saved: u64) -
 pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u64, n: u64) -> u64 {
     let ctx = CB_CTX.get();
     if ctx.is_null() {
-        // A library kept the function pointer and called it from another
-        // thread, or after every extern call returned.
-        eprintln!("coil: a C callback into coil ran outside an extern call on its thread");
-        std::process::abort();
+        // C called it on a thread of its own, outside any extern call on
+        // this thread: it runs on this thread's own runtime.
+        // SAFETY: the thunk passes its `n` argument words.
+        let words = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(words, n as usize) } };
+        return crate::foreign::callback(pc as u32, aux as u32, words);
     }
     let c = unsafe { &mut *ctx };
     if c.machine.is_null() {

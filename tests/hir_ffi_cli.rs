@@ -844,3 +844,132 @@ fn main() {
     check(&bin, &tmp, &src);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// C calls Coil callbacks on threads it started itself: each such thread
+/// runs them on a runtime of its own, which reads the program's statics as
+/// they were when the first C call that can call back began. A panic in
+/// one ends the program.
+#[cfg(unix)]
+#[test]
+fn foreign_thread_callbacks() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_cb_foreign_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("fthread"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args(["-O2", "-o", so.to_str().unwrap()])
+        .arg(manifest_dir.join("examples/foreign_thread.c"))
+        .arg("-lpthread")
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let run = |src: &Path, mode: &[&str]| {
+        Command::new(&bin)
+            .args(mode)
+            .args(["--allow-dload", "fthread", "--dload-trusted", "fthread", "--ffi-search-path"])
+            .arg(&tmp)
+            .arg(src)
+            .output()
+            .expect("coil run")
+    };
+
+    let ok = tmp.join("foreign_ok.coil");
+    std::fs::write(
+        &ok,
+        r#"
+extern "fthread" {
+    fn call_on_thread(fn(int x) -> int cb, int x) -> int;
+    fn sum_on_threads(fn(int x) -> int cb, int threads, int per) -> int;
+}
+
+const BASE = 1000;
+const NAMES = readonly ["zero", "one", "two"];
+
+fn plus_base(int x) -> int {
+    return x + BASE;
+}
+
+fn name_len(int x) -> int {
+    let s = NAMES[0];
+    let i = 1;
+    while i <= x % 3 {
+        s = s + "," + NAMES[i];
+        i = i + 1;
+    }
+    return s.len();
+}
+
+fn main() {
+    if call_on_thread(plus_base, 5) != 1005 {
+        panic "callback on a foreign thread failed";
+    }
+    if call_on_thread(name_len, 2) != 12 {
+        panic "allocating callback on a foreign thread failed";
+    }
+    // 4 threads at once, 500 calls each.
+    let want = 0;
+    let x = 0;
+    while x < 2000 {
+        want = want + name_len(x);
+        x = x + 1;
+    }
+    if sum_on_threads(name_len, 4, 500) != want {
+        panic "concurrent foreign-thread callbacks failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
+        let out = run(&ok, mode);
+        assert!(
+            out.status.success(),
+            "{mode:?} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let bad = tmp.join("foreign_panic.coil");
+    std::fs::write(
+        &bad,
+        r#"
+extern "fthread" {
+    fn call_on_thread(fn(int x) -> int cb, int x) -> int;
+}
+
+fn boom(int x) -> int {
+    if x > 2 {
+        panic "boom on a foreign thread";
+    }
+    return x;
+}
+
+fn main() {
+    call_on_thread(boom, 3);
+    panic "not reached";
+}
+"#,
+    )
+    .unwrap();
+    let out = run(&bad, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a panic on a foreign thread must end the program");
+    assert!(stderr.contains("boom on a foreign thread"), "panic message missing: {stderr}");
+    assert!(!stderr.contains("not reached"), "the program went on after the panic: {stderr}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

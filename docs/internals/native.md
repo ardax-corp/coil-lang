@@ -322,7 +322,17 @@ native code reloads its words.
   (`FFI_ARG_SHARED`), written back after the call, as the runtime's call makes it:
   coil code may grow or drop the buffer while C holds the pointer. A callback runs
   with copies of its own (`own_ffi_copies`), so its extern calls leave the outer
-  call's in place (#3021). A call into `sum` costs about 3.5 ns direct against 270 ns through
+  call's in place (#3021). C may also call a callback on a thread it started
+  itself (a library's worker pool, an audio thread), outside any extern call on
+  that thread: `coil_native_callback` finds no context there, and the libffi
+  closure finds its driver bound to another thread (`driver_bound_here`). The
+  callback then runs on that thread's own runtime (`machine/src/foreign.rs`):
+  made on its first callback and kept, with its own heap, the program's code
+  and copies of the program's statics as they were when the first C call that
+  can call back began (`foreign::register`, from `CB_ENTER` and the runtime's
+  `call`/`invoke`; copied as a spawned thread copies them). Such a callback
+  cannot be a closure from the main heap; a panic in it ends the program
+  (exit 101), as no coil call is under it. A call into `sum` costs about 3.5 ns direct against 270 ns through
   `invoke` on a tuple, and about 10 ns against 125 ns through the trampoline in a
   program that may call back; one passing a 12-byte string about 40 ns against
   315 ns; one passing a 16-byte struct about 18 ns against 400 ns through the
