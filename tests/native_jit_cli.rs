@@ -1092,6 +1092,59 @@ fn a_vector_loop_trap_names_the_trapping_op() {
     assert!(compiled(&stderr, "run"), "stderr: {stderr}");
 }
 
+/// `src` run with `args`, which panics: its stdout and its panic report
+/// (stderr from the `panic:` line, compile warnings left out).
+fn run_with(name: &str, src: &str, args: &[&str]) -> (String, String) {
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join(format!("{name}.coil"));
+    std::fs::write(&file, src).expect("write source");
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off"]).args(args);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let out = cmd.output().expect("spawn coil");
+    assert!(!out.status.success(), "{name} {args:?}: expected a panic");
+    let stderr = program_stderr(&out);
+    let report = stderr.find("panic:").map_or(stderr.as_str(), |at| &stderr[at..]).to_string();
+    (String::from_utf8_lossy(&out.stdout).into_owned(), report)
+}
+
+#[test]
+fn a_vector_loop_trap_in_the_callers_op_reports_the_caller() {
+    // `f` inlines into `run`'s loop, which becomes a `VecLoop`; the overflow
+    // is `run`'s `acc + _`, not `f`'s `3 * x + 1`. Every configuration
+    // reports what `-O 0` does: `run`'s `+`, with no frame in `f` (#2860).
+    let src = format!(
+        "{HEADER}fn f(int x) -> int {{\n    return 3 * x + 1;\n}}\n\
+         fn run(int n) -> int {{\n    let acc = 9223372036854774807;\n    for i in 0..n {{\n        acc = acc + f(i);\n    }}\n    return acc;\n}}\n\
+         fn main() {{ let _ = println(format(\"%i\", run(100))); }}\n"
+    );
+    let (_, want) = run_with("vector_trap_caller", &src, &["-O", "0"]);
+    assert!(want.contains("panic: integer overflow at ") && want.contains("  in run at "), "-O 0: {want}");
+    assert!(!want.contains("  in f at "), "-O 0: {want}");
+    for args in [&[][..], &["-O", "3"], &["--mir", "-O", "2"], &["--clone-budget", "0"]] {
+        let (_, got) = run_with("vector_trap_caller", &src, args);
+        assert_eq!(got, want, "{args:?}");
+    }
+}
+
+#[test]
+fn a_vector_loop_that_traps_stores_and_folds_as_the_scalar_loop() {
+    // A store loop and a reduce whose lane 1000 divides by zero: the lanes
+    // before it store and fold, lane 1000 stores nothing twice, so `main`'s
+    // defer sees the same array as at `-O 0` (#2860).
+    let src = format!(
+        "{HEADER}fn step(Vec<int> xs, int k) -> int {{\n    let s = 0;\n    for i in 0..xs.len() {{\n        xs[i] = xs[i] + 1;\n        s = s + 100 / (i - k);\n    }}\n    return s;\n}}\n\
+         fn main() {{\n    let xs: Vec<int> = Vec::new();\n    for j in 0..3000 {{\n        xs.push(j);\n    }}\n    defer use (xs) {{\n        let t = 0;\n        for x in xs {{\n            t = t + x;\n        }}\n        let _ = println(format(\"%i %i %i\", t, xs[999], xs[1000]));\n    }}\n    let _ = println(format(\"%i\", step(xs, 1000)));\n}}\n"
+    );
+    let want = run_with("vector_trap_stores", &src, &["-O", "0"]);
+    for args in [&[][..], &["--mir", "-O", "2"]] {
+        assert_eq!(run_with("vector_trap_stores", &src, args), want, "{args:?}");
+    }
+}
+
 #[test]
 fn an_archive_carries_generators_and_vector_loops() {
     // Every instruction steps 6 to 8 added goes through the native MIR
