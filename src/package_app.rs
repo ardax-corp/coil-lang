@@ -227,6 +227,7 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
 /// Where `--emit` writes the header for `output`: beside it, named after it
 /// without the extension or a static library's `lib` prefix (`libgame.a`
 /// and `game.o` both get `game.h`).
+#[cfg(not(target_family = "wasm"))]
 fn header_path(output: &Path) -> PathBuf {
     let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("coil");
     let stem = stem.strip_prefix("lib").filter(|s| !s.is_empty()).unwrap_or(stem);
@@ -235,6 +236,7 @@ fn header_path(output: &Path) -> PathBuf {
 
 /// The C header `--emit` writes beside its output: the runtime's embedding
 /// API and a prototype per `extern fn` (docs/internals/embedding.md).
+#[cfg(not(target_family = "wasm"))]
 fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStructLayout]) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("coil");
     let guard: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
@@ -325,6 +327,7 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
 
 /// The C declaration of extern struct field `field`, of encoded FFI tag
 /// `enc` (an array field is `elem field[len]`).
+#[cfg(not(target_family = "wasm"))]
 fn c_field_decl(enc: u32, field: &str, struct_name: &impl Fn(u32) -> String) -> String {
     let (t, aux) = common::decode_tag_operand(enc);
     if t == common::tag::ARRAY {
@@ -335,6 +338,7 @@ fn c_field_decl(enc: u32, field: &str, struct_name: &impl Fn(u32) -> String) -> 
 }
 
 /// The C type of a field of FFI tag `t` (`aux`: a struct's layout id).
+#[cfg(not(target_family = "wasm"))]
 fn c_field_type(t: u32, aux: u32, struct_name: &impl Fn(u32) -> String) -> String {
     use common::tag;
     match t {
