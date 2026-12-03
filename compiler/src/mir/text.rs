@@ -260,7 +260,8 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             value,
             index,
             scalar,
-        } => write!(f, "{dest} = heapsetfield.{} {object}, {value}, {index}", if *scalar { "num" } else { "slot" }),
+            owned,
+        } => write!(f, "{dest} = heapsetfield.{} {object}, {value}, {index}", if *scalar { "num" } else if *owned { "owned" } else { "slot" }),
         MirInst::Index {
             dest,
             array,
@@ -277,12 +278,15 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             value,
             unchecked,
             scalar,
+            owned,
         } => {
-            let name = match (*unchecked, *scalar) {
-                (true, true) => "storeindex.num.u",
-                (true, false) => "storeindex.u",
-                (false, true) => "storeindex.num",
-                (false, false) => "storeindex",
+            let name = match (*unchecked, *scalar, *owned) {
+                (true, true, _) => "storeindex.num.u",
+                (true, false, true) => "storeindex.owned.u",
+                (true, false, false) => "storeindex.u",
+                (false, true, _) => "storeindex.num",
+                (false, false, true) => "storeindex.owned",
+                (false, false, false) => "storeindex",
             };
             write!(f, "{dest} = {name} {array}, {index}, {value}")
         }
@@ -342,11 +346,7 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
         MirInst::ClearWord { dest, value } => write!(f, "{dest} = clearword {value}"),
         MirInst::KeepAlive { dest, value } => write!(f, "{dest} = keepalive {value}"),
         MirInst::Probe { dest, id } => write!(f, "{dest} = probe {id}"),
-        MirInst::ArrayPush {
-            dest,
-            array,
-            value,
-        } => write!(f, "{dest} = arraypush {array}, {value}"),
+        MirInst::ArrayPush { dest, array, value, owned } => write!(f, "{dest} = arraypush{} {array}, {value}", if *owned { ".owned" } else { "" }),
         MirInst::Alloc { dest, kind, elems, kinds } | MirInst::AllocAt { dest, kind, elems, kinds, .. } => {
             let at = if let MirInst::AllocAt { slot, owned, .. } = inst { Some((*slot, *owned)) } else { None };
             write!(f, "{dest} = {}.{}", if at.is_some() { "allocat" } else { "alloc" }, kind.as_str())?;
@@ -656,6 +656,7 @@ impl<'a> Parser<'a> {
             || op == "productload"
             || op == "heapsetfield"
             || op == "heapsetfield.slot"
+            || op == "heapsetfield.owned"
         {
             if op == "lnot" {
                 let src = self.value()?;
@@ -684,7 +685,7 @@ impl<'a> Parser<'a> {
                 ensure_ty(types, dest, MirTy::I64);
                 return Ok(MirInst::ProductLoad { dest, object, slot: index });
             }
-            if op == "heapsetfield.slot" || op == "heapsetfield.num" {
+            if op == "heapsetfield.slot" || op == "heapsetfield.num" || op == "heapsetfield.owned" {
                 let object = self.value()?;
                 self.expect(',')?;
                 let value = self.value()?;
@@ -697,6 +698,7 @@ impl<'a> Parser<'a> {
                     value,
                     index,
                     scalar: op == "heapsetfield.num",
+                    owned: op == "heapsetfield.owned",
                 });
             }
         }
@@ -712,7 +714,7 @@ impl<'a> Parser<'a> {
                 unchecked: op.ends_with(".u"),
             });
         }
-        if matches!(op.as_str(), "storeindex" | "storeindex.u" | "storeindex.num" | "storeindex.num.u") {
+        if matches!(op.as_str(), "storeindex" | "storeindex.u" | "storeindex.num" | "storeindex.num.u" | "storeindex.owned" | "storeindex.owned.u") {
             let array = self.value()?;
             self.expect(',')?;
             let index = self.value()?;
@@ -726,6 +728,7 @@ impl<'a> Parser<'a> {
                 value,
                 unchecked: op.ends_with(".u"),
                 scalar: op.starts_with("storeindex.num"),
+                owned: op.starts_with("storeindex.owned"),
             });
         }
         if op == "arraylen" {
@@ -829,7 +832,7 @@ impl<'a> Parser<'a> {
             ensure_ty(types, dest, MirTy::HeapRef);
             return Ok(MirInst::LanesToWords { dest, array, shape });
         }
-        if op == "arraypush" {
+        if op == "arraypush" || op == "arraypush.owned" {
             let array = self.value()?;
             self.expect(',')?;
             let value = self.value()?;
@@ -838,6 +841,7 @@ impl<'a> Parser<'a> {
                 dest,
                 array,
                 value,
+                owned: op == "arraypush.owned",
             });
         }
         if op == "ineg" || op == "fneg" || op == "bnot" {

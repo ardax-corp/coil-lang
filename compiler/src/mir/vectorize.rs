@@ -464,7 +464,7 @@ pub(super) fn match_push_on(func: &MirFunc, lp: &super::licm::LoopInfo) -> Optio
         let mut push = None;
         for inst in &func.block(b).insts {
             match inst {
-                MirInst::ArrayPush { dest, array, value } if *array == acc && push.is_none() => push = Some((*dest, *value)),
+                MirInst::ArrayPush { dest, array, value, .. } if *array == acc && push.is_none() => push = Some((*dest, *value)),
                 MirInst::Bin { dest, .. } if *dest == step => {}
                 _ if arm && !arm_ok(func, inst, &lp.blocks, bounds) => return None,
                 _ if !pure(inst) => return None,

@@ -1860,7 +1860,7 @@ fn eligible_in(f: &MirFunc, by_label: &HashMap<Label, usize>, pad: bool) -> Resu
                             other => return Err(format!("allocation {other:?}")),
                         }
                     }
-                    MirInst::ArrayPush { dest, array, value } => {
+                    MirInst::ArrayPush { dest, array, value, .. } => {
                         need(dest)?;
                         need_heap(array)?;
                         need(value)?;
@@ -6547,7 +6547,7 @@ impl<'a> Lower<'a> {
                 self.set_word(f, *dest, w);
                 self.view_of(f, *dest);
             }
-            MirInst::StoreIndex { dest, array, index, value, scalar, .. } => {
+            MirInst::StoreIndex { dest, array, index, value, scalar, owned, .. } => {
                 // A store goes in place in a plain view
                 // when it can count the store itself: the new word gains an
                 // owner and the old one loses one. A word that may or may
@@ -6564,7 +6564,10 @@ impl<'a> Lower<'a> {
                 if counted_inline(vt) {
                     let old = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                     self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
-                    self.emit_rc(v, false);
+                    // An owned store moves the frame's owner in.
+                    if !*owned {
+                        self.emit_rc(v, false);
+                    }
                     self.emit_rc(old, true);
                     self.b.ins().jump(join, &[]);
                 } else if *scalar || matches!(vt, MirTy::F64 | MirTy::Bool) {
@@ -6606,6 +6609,10 @@ impl<'a> Lower<'a> {
                 };
                 self.b.switch_to_block(helper);
                 self.call_checked(self.store_index, &[self.ctx, a, i, v]);
+                // The helper counted the word: the frame's owner goes.
+                if *owned && counted_inline(vt) {
+                    self.emit_rc(v, true);
+                }
                 // Only a word that is not a byte moves byte storage.
                 let wide = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, v, 255);
                 let (moved, kept) = (self.b.create_block(), self.b.create_block());
@@ -6620,7 +6627,7 @@ impl<'a> Lower<'a> {
                 let v = self.get(f, *value);
                 self.set(f, *dest, v);
             }
-            MirInst::HeapFieldStore { dest, object, value, index, scalar } => {
+            MirInst::HeapFieldStore { dest, object, value, index, scalar, owned } => {
                 let o = self.get(f, *object);
                 let o = self.coerce(o, types::I64);
                 let v = self.get(f, *value);
@@ -6640,7 +6647,10 @@ impl<'a> Lower<'a> {
                     if counted_inline(vt) {
                         let old = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
-                        self.emit_rc(v, false);
+                        // An owned store moves the frame's owner in.
+                        if !*owned {
+                            self.emit_rc(v, false);
+                        }
                         self.emit_rc(old, true);
                     } else {
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
@@ -6650,6 +6660,10 @@ impl<'a> Lower<'a> {
                 }
                 let i = self.b.ins().iconst(types::I64, i64::from(*index));
                 self.call_checked(self.set_field, &[self.ctx, o, i, v]);
+                // The helper counted the word: the frame's owner goes.
+                if *owned && counted_inline(vt) {
+                    self.emit_rc(v, true);
+                }
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
                 self.set(f, *dest, v);
@@ -6824,14 +6838,20 @@ impl<'a> Lower<'a> {
                 self.set(f, *dest, w);
                 self.view_of(f, *dest);
             }
-            MirInst::ArrayPush { dest, array, value } => {
+            MirInst::ArrayPush { dest, array, value, owned } => {
                 let a = self.get(f, *array);
                 let v = self.get(f, *value);
                 let v = self.coerce(v, types::I64);
                 let l = machine::native::array_slots();
+                // An owned push hands the array the frame's owner of the
+                // word: the helper counts it, so the frame's goes after it.
+                let moved = *owned && counted_inline(ty_of(f, *value));
                 if !l.inline_push {
                     let call = self.call_checked(self.array_push, &[self.ctx, a, v]);
                     let w = self.b.inst_results(call)[0];
+                    if moved {
+                        self.emit_rc(v, true);
+                    }
                     self.drop_views();
                     self.set(f, *dest, w);
                     self.view_of(f, *dest);
@@ -6911,7 +6931,9 @@ impl<'a> Lower<'a> {
                     let one = self.b.ins().iconst(types::I8, 1);
                     self.b.ins().store(t, one, a, l.refs_at as i32);
                     let vt = ty_of(f, *value);
-                    if counted_inline(vt) {
+                    if moved {
+                        // The frame's owner moves into the array.
+                    } else if counted_inline(vt) {
                         self.emit_rc(v, false);
                     } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
                         // A word that may name an object: the runtime counts it
@@ -6951,6 +6973,9 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(slow);
                     let call = self.call_checked(self.array_push, &[self.ctx, a, v]);
                     let w = self.b.inst_results(call)[0];
+                    if moved {
+                        self.emit_rc(v, true);
+                    }
                     self.drop_views();
                     self.set(f, *dest, w);
                     self.view_of(f, *dest);
