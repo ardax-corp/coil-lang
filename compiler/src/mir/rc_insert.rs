@@ -346,6 +346,8 @@ fn number_words(func: &MirFunc, numbers: &HashSet<Label>, wide: &HashMap<Label, 
             .flat_map(MirInst::dests)
             .filter(|&d| matches!(ty_of(func, d), MirTy::I64 | MirTy::F64 | MirTy::Bool)),
     );
+    // A word whose source type is a ground number.
+    out.extend(func.scalar_words.iter().copied().filter(|&v| ty_of(func, v).is_int()));
     // A ground body's `int` parameter is a number, unless it is a pair's
     // low word, typed [`MirTy::MaybeObj`] (it may carry a heap payload).
     if !func.opaque_words {
@@ -882,6 +884,8 @@ impl Pass {
                 _ => {}
             }
         }
+        // A word of a ground number type holds no object.
+        counted.retain(|v| !func.scalar_words.contains(v));
         // A φ that merges a counted word may hold its object.
         let mut changed = true;
         while changed {

@@ -121,6 +121,11 @@ impl MirBuilder {
         Ok(dest)
     }
 
+    /// `v` is a word of a ground number type ([`MirFunc::scalar_words`]).
+    pub fn mark_scalar_word(&mut self, v: ValueId) {
+        self.func.scalar_words.insert(v);
+    }
+
     /// `dest` is an `Index` read of a `byte` element
     /// ([`MirFunc::byte_loads`]).
     pub fn mark_byte_load(&mut self, dest: ValueId) {
