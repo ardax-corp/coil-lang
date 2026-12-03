@@ -268,7 +268,13 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
          void coil_runtime_set_auto_collect(coil_runtime *rt, int on);\n\
          /* Heap chunks from the host's allocator; before the first runtime. */\n\
          int coil_set_chunk_allocator(void *(*map)(size_t len, void *user),\n\
-                                      void (*unmap)(void *ptr, size_t len, void *user), void *user);\n\n\
+                                      void (*unmap)(void *ptr, size_t len, void *user), void *user);\n\
+         /* Runtime threads from the host: start runs entry(arg) on a new\n\
+          * thread and returns 0. Before the first runtime. */\n\
+         int coil_set_thread_starter(int (*start)(void (*entry)(void *), void *arg, const char *name,\n\
+                                                  size_t stack, void *user), void *user);\n\
+         /* Worker threads per runtime, 0 for none. Before the first runtime. */\n\
+         int coil_set_worker_threads(unsigned n);\n\n\
          /* A Coil object an extern fn returned: the host holds it until it\n\
           * releases the handle (any thread may). 0 is no handle. */\n\
          typedef uint64_t coil_handle;\n\

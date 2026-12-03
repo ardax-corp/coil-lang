@@ -180,5 +180,38 @@ macro_rules! embed_api {
             }
             1
         }
+
+        /// Every later runtime starts its threads (reactor workers, spares,
+        /// the resolver) through `start`, which runs `entry(arg)` on a new
+        /// thread of the host's and returns 0 (non-zero: it cannot). Call it
+        /// before the first runtime starts. 1, or 0 when one was set already.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn coil_set_thread_starter(
+            start: Option<::machine::host_threads::StartThreadFn>,
+            user: *mut std::ffi::c_void,
+        ) -> i32 {
+            let Some(start) = start else {
+                ::machine::embed::set_last_error("coil_set_thread_starter needs a function");
+                return 0;
+            };
+            if !::machine::host_threads::set_thread_starter(::machine::host_threads::ThreadStarter { start, user }) {
+                ::machine::embed::set_last_error("coil_set_thread_starter: a thread starter was set already");
+                return 0;
+            }
+            1
+        }
+
+        /// The worker count of every runtime this process starts: 1 to 512,
+        /// or 0 for none (a spawned thread runs when it is joined, auto-par
+        /// on the calling thread). Before the first runtime: 1, or 0 when
+        /// too late.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn coil_set_worker_threads(n: u32) -> i32 {
+            if !::machine::host_threads::set_worker_threads(n as usize) {
+                ::machine::embed::set_last_error("coil_set_worker_threads: a runtime already started, or it was set");
+                return 0;
+            }
+            1
+        }
     };
 }
