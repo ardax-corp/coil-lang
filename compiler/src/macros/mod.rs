@@ -69,6 +69,17 @@ pub const THREAD_LOCKS_SOURCE: &str = include_str!("../prelude/thread_locks.coil
 /// of one is a `use thread_locks::x` ([`forward_thread_uses`]).
 pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", "try_read", "try_write", "Shared"];
 
+/// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
+/// `prelude::ffi` float-bit natives.
+pub const FFI_BUFFERS_MODULE: &str = "ffi_buffers";
+
+/// Source of the embedded `ffi_buffers` module.
+pub const FFI_BUFFERS_SOURCE: &str = include_str!("../prelude/ffi_buffers.coil");
+
+/// The `ffi::types` names [`FFI_BUFFERS_MODULE`] defines: a `use
+/// ffi::types::x` of one is a `use ffi_buffers::x` ([`forward_thread_uses`]).
+pub const FFI_BUFFERS_TYPES: &[&str] = &["Float32Buf"];
+
 /// Module path of the embedded `io::Read` / `io::Write` / `io::Close`
 /// traits and `Stream`'s impls of them, in Coil. Every program that uses
 /// `io` depends on it.
@@ -94,6 +105,9 @@ pub fn forward_thread_uses(ast: &mut parser::ast::Output<'_>) {
                 }
                 if path.len() == 1 && path[0] == "io" && STREAM_IO_TRAITS.contains(&name.as_str()) {
                     path[0] = STREAM_IO_MODULE.to_string();
+                }
+                if path.len() == 2 && path[0] == "ffi" && path[1] == "types" && FFI_BUFFERS_TYPES.contains(&name.as_str()) {
+                    *path = vec![FFI_BUFFERS_MODULE.to_string()];
                 }
             }
             Expression::Fragment(items) => items.iter_mut().for_each(|i| visit(&mut i.1)),
@@ -210,6 +224,11 @@ pub fn thread_locks_module_path() -> PathBuf {
     PathBuf::from("<coil>/thread_locks.coil")
 }
 
+/// Pseudo path of the embedded `ffi_buffers` module.
+pub fn ffi_buffers_module_path() -> PathBuf {
+    PathBuf::from("<coil>/ffi_buffers.coil")
+}
+
 /// Pseudo path of the embedded `stream_io` module.
 pub fn stream_io_module_path() -> PathBuf {
     PathBuf::from("<coil>/stream_io.coil")
@@ -238,6 +257,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(THREAD_LOCKS_SOURCE)
     } else if path == stream_io_module_path() {
         Some(STREAM_IO_SOURCE)
+    } else if path == ffi_buffers_module_path() {
+        Some(FFI_BUFFERS_SOURCE)
     } else {
         None
     }
@@ -261,6 +282,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(THREAD_LOCKS_MODULE)
     } else if path == stream_io_module_path() {
         Some(STREAM_IO_MODULE)
+    } else if path == ffi_buffers_module_path() {
+        Some(FFI_BUFFERS_MODULE)
     } else {
         None
     }
@@ -286,6 +309,9 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == STREAM_IO_MODULE {
         return Some((stream_io_module_path(), STREAM_IO_MODULE));
+    }
+    if head == FFI_BUFFERS_MODULE {
+        return Some((ffi_buffers_module_path(), FFI_BUFFERS_MODULE));
     }
     (head == DERIVE_MODULE).then(|| (derive_module_path(), DERIVE_MODULE))
 }

@@ -14,8 +14,8 @@ Major 8 minor 0 drops what no engine reads or makes any more. It is the one
 format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
-only add something to the format raise the minor (minor 23, below, is the
-current version, 8.23 with MIR section `FORMAT` 29). A runtime refuses a major
+only add something to the format raise the minor (minor 24, below, is the
+current version, 8.24 with MIR section `FORMAT` 29). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -297,6 +297,12 @@ element tag in its low 5 bits and the length above them
 (`common::encode_array_aux`, at most 2047 elements), so `tag::LAST` stays
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
+
+Minor 24 (`ffi::types::Float32Buf`) appends HostInvoke natives **230**
+`ffi_f32_bits` and **231** `ffi_f32_from_bits` (`prelude::ffi::f32_bits` /
+`f32_from_bits`): a `float` as the bits of a C `float` and back, which the
+embedded `ffi_buffers` module stores a buffer's elements with. An 8.23
+archive loads unchanged: it never names them.
 
 ## Major 7
 

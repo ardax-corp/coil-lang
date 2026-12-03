@@ -385,7 +385,7 @@ fn extern_byte_buffer_params() {
     std::fs::write(
         &src,
         r#"
-use ffi::types::{Bytes, ConstBytes};
+use ffi::types::{Bytes, ConstBytes, Float32Buf};
 use string::{format, to_bytes};
 
 extern "sum" {
@@ -395,6 +395,8 @@ extern "sum" {
     fn scale_ints(Vec<int> xs, int n, int k);
     fn sum_array(Vec<int> xs, int n) -> int;
     fn scale_doubles(Vec<float> xs, int n, float k);
+    fn scale_floats(Bytes xs, int n, float32 k);
+    fn sum_floats(ConstBytes xs, int n) -> float;
 }
 
 fn main() {
@@ -441,6 +443,12 @@ fn main() {
     scale_ints(big, 1000, 3);
     if big[999] != 21 || sum_array(big, 1000) != 21 {
         panic "large Vec<int> write failed";
+    }
+    // A Float32Buf is a C `float *` through a byte parameter.
+    let f = Float32Buf::from([1.5, -2.0, 0.25]);
+    scale_floats(f.bytes(), f.len(), 4.0);
+    if f.get(0) != 6.0 || f.get(1) != -8.0 || f.get(2) != 1.0 || sum_floats(f.bytes(), 3) != -1.0 {
+        panic "Float32Buf as float* failed";
     }
     // A function returning an `Option` / `Result` around an extern's int
     // result: the int cannot hold the buffer, so the caller does not share

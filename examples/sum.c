@@ -447,3 +447,14 @@ P2 p2_swap(P2 p) {
 void scale_doubles(double *xs, int64_t n, double k) {
     for (int64_t i = 0; i < n; i++) xs[i] *= k;
 }
+
+/* A Float32Buf's elements as float*: scale in place, and sum. */
+void scale_floats(float *xs, int64_t n, float k) {
+    for (int64_t i = 0; i < n; i++) xs[i] *= k;
+}
+
+double sum_floats(const float *xs, int64_t n) {
+    double s = 0;
+    for (int64_t i = 0; i < n; i++) s += xs[i];
+    return s;
+}

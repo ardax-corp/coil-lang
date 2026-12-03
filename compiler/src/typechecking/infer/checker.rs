@@ -1341,6 +1341,8 @@ impl Checker {
                 };
                 return Scheme::poly(vec![t], vec![], ty);
             }
+            "ffi_f32_bits" => Ty::fun(&[float()], int()),
+            "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
             "thread_freeze" => {
                 // `prelude::thread::freeze`: the value, frozen (`Shared::new`).
                 let t = self.counter.fresh();

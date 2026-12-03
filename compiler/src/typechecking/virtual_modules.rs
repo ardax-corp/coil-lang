@@ -75,6 +75,10 @@ pub const PRELUDE_PROCESS_MODULE: &str = "prelude::process";
 /// and kin, in Coil) builds on: raw holds and value loads / stores.
 pub const PRELUDE_THREAD_MODULE: &str = "prelude::thread";
 
+/// The float-bit natives the embedded `ffi_buffers` module
+/// (`ffi::types::Float32Buf`, in Coil) stores C `float`s with.
+pub const PRELUDE_FFI_MODULE: &str = "prelude::ffi";
+
 /// Which userland FFI builtin a virtual export names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FfiBuiltin {
@@ -975,6 +979,14 @@ impl VirtualModules {
                 ("rw_load", "rw_load"),
                 ("rw_store", "rw_store"),
                 ("freeze", common::THREAD_FREEZE_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            PRELUDE_FFI_MODULE,
+            host_exports(&[
+                ("f32_bits", common::FFI_F32_BITS_NATIVE),
+                ("f32_from_bits", common::FFI_F32_FROM_BITS_NATIVE),
             ]),
         );
 

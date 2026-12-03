@@ -1,0 +1,35 @@
+// `ffi::types::Float32Buf`: C `float` elements, each a `float` in Coil
+// rounded to 32 bits when stored, four bytes each.
+// @output 3 0.0 1.5 -2.25 0.10000000149011612 12 [1.5, 0.0, 8.0] 0 0 192 63\n
+use ffi::types::Float32Buf;
+use io::sync::println;
+use string::format;
+
+fn main() {
+    let buf = Float32Buf::new(3);
+    let zero = buf.get(1);
+    buf.set(0, 1.5);
+    buf.set(1, -2.25);
+    buf.set(2, 0.1);
+    let a = buf.get(0);
+    let b = buf.get(1);
+    let c = buf.get(2);
+    let v = Float32Buf::from([1.5, 0.0, 8.0]);
+    let bytes = v.bytes();
+    let _ = println(
+        format(
+            "%i %f %f %f %f %i %v %i %i %i %i",
+            buf.len(),
+            zero,
+            a,
+            b,
+            c,
+            buf.bytes().len(),
+            v.to_vec(),
+            bytes[0] as int,
+            bytes[1] as int,
+            bytes[2] as int,
+            bytes[3] as int,
+        ),
+    );
+}
