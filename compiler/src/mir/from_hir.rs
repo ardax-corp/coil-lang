@@ -3803,6 +3803,14 @@ impl Lower<'_> {
 
     fn value_level(&mut self, id: HirId) -> Result<Val, Refusal> {
         let mut val = self.value_unpacked(id)?;
+        // A word of a ground number type holds no object, whatever reads
+        // or hands it back (a payload, a load, a call).
+        if let Val::V(v) = val
+            && matches!(self.b.value_ty(v), MirTy::I64 | MirTy::F64 | MirTy::Bool)
+            && self.number_ty(self.expr_ty(id))
+        {
+            self.b.mark_scalar_word(v);
+        }
         // A `-> ()` function stored where a shared body reads its result
         // as a type parameter: wrapped to return the empty tuple object.
         if let (Val::V(v), Some(&(target, operand))) = (val, self.cx.packs().unit_fns.get(&id.0)) {
