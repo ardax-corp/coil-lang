@@ -481,6 +481,13 @@ host_natives! {
     /// frozen arena, immortal and shared, which every thread reads in place.
     /// See `docs/internals/send-sync.md`, "Shared".
     229 "thread_freeze" (1) THREAD_R, NO_CAP => THREAD_FREEZE_ID, THREAD_FREEZE_NATIVE;
+    /// `prelude::ffi::f32_bits(v)` (archive 8.24), behind
+    /// `ffi::types::Float32Buf::set`: `v` rounded to a C `float`, as the
+    /// `int` of its 32 bits (`0..2^32`).
+    230 "ffi_f32_bits" (1) PURE, NO_CAP, LEAF => FFI_F32_BITS_ID, FFI_F32_BITS_NATIVE;
+    /// `prelude::ffi::f32_from_bits(b)`: the C `float` of the low 32 bits of
+    /// `b`, widened exactly to a `float` (`Float32Buf::get`).
+    231 "ffi_f32_from_bits" (1) PURE, NO_CAP, LEAF => FFI_F32_FROM_BITS_ID, FFI_F32_FROM_BITS_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -582,7 +589,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 230);
+    assert!(HOST_NATIVES.len() == 232);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

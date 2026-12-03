@@ -19,6 +19,7 @@ pub mod env;
 mod simd;
 mod ffi;
 pub mod frozen;
+pub mod float_bits;
 pub mod fs;
 pub mod gc_handles;
 pub mod host_enum;
