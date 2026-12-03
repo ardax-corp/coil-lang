@@ -4125,7 +4125,22 @@ impl fmt::Display for ObjReceiver {
 
 pub struct ObjThreadMutex {
     pub inner: std::sync::Arc<crate::thread::MutexInner>,
+    /// The address of `inner`'s cells (`thread::Atomic`,
+    /// `thread::SharedBuffer`), which native code reads and writes in place
+    /// ([`MUTEX_CELLS_OFFSET`]). They never move while `inner` lives.
+    pub cells: usize,
 }
+
+impl ObjThreadMutex {
+    pub fn new(inner: std::sync::Arc<crate::thread::MutexInner>) -> Self {
+        let cells = inner.cells().as_ptr() as usize;
+        Self { inner, cells }
+    }
+}
+
+/// Where a lock object's [`ObjThreadMutex::cells`] word is, from the object.
+pub const MUTEX_CELLS_OFFSET: i32 =
+    (std::mem::offset_of!(GcData<ObjThreadMutex>, data) + std::mem::offset_of!(ObjThreadMutex, cells)) as i32;
 
 impl GcSized for ObjThreadMutex {
     fn size(&self) -> usize {

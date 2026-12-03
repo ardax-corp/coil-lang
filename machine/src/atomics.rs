@@ -43,7 +43,7 @@ fn as_bytes(words: &[AtomicU64]) -> &[AtomicU8] {
 
 fn new_cells(heap: &mut Heap, words: usize) -> Value {
     let inner = Arc::new(MutexInner::with_cells(words));
-    let (obj, _) = heap.alloc(ObjThreadMutex { inner }, Object::Mutex);
+    let (obj, _) = heap.alloc(ObjThreadMutex::new(inner), Object::Mutex);
     Value::from(obj.addr())
 }
 

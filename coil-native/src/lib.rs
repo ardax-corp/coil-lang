@@ -2781,6 +2781,35 @@ fn const_i64(f: &MirFunc, v: ValueId) -> Option<i64> {
     })
 }
 
+/// A `thread::Atomic` or `thread::SharedBuffer` host call that native code
+/// runs in place on the lock object's cells ([`machine::native::MUTEX_CELLS`]):
+/// an element read or write with its kind a constant (`byte` packed, else a
+/// word), or an atomic operation on the one cell.
+#[derive(Clone, Copy)]
+enum CellsOp {
+    Get { byte: bool },
+    Set { byte: bool },
+    Load,
+    Store,
+    Add,
+    Swap,
+    Cas,
+}
+
+fn cells_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<CellsOp> {
+    let byte = |at: usize| args.get(at).and_then(|&k| const_i64(f, k)).map(|k| k == 2);
+    match (native_id, args.len()) {
+        (common::THREAD_BUFFER_GET_ID, 3) => byte(2).map(|byte| CellsOp::Get { byte }),
+        (common::THREAD_BUFFER_SET_ID, 4) => byte(3).map(|byte| CellsOp::Set { byte }),
+        (common::THREAD_ATOMIC_LOAD_ID, 1) => Some(CellsOp::Load),
+        (common::THREAD_ATOMIC_STORE_ID, 2) => Some(CellsOp::Store),
+        (common::THREAD_ATOMIC_ADD_ID, 2) => Some(CellsOp::Add),
+        (common::THREAD_ATOMIC_SWAP_ID, 2) => Some(CellsOp::Swap),
+        (common::THREAD_ATOMIC_CAS_ID, 3) => Some(CellsOp::Cas),
+        _ => None,
+    }
+}
+
 /// Which map table op host call `native_id(args)` is, when native code
 /// runs it in place: a find or upsert only with its key mode a constant the
 /// probe compares itself (word or string), and an upsert only where pushes
@@ -7157,6 +7186,10 @@ impl<'a> Lower<'a> {
                     self.set(f, *dest, zero);
                 }
             }
+            MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } if cells_op(f, *native_id, args).is_some() => {
+                let op = cells_op(f, *native_id, args).expect("guarded");
+                self.lower_cells_op(f, op, *dest, args);
+            }
             MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args } if map_op(f, *native_id, args).is_some() => {
                 let op = map_op(f, *native_id, args).expect("guarded");
                 self.lower_map_op(f, op, *dest, *native_id, *layout, args);
@@ -8853,6 +8886,57 @@ impl<'a> Lower<'a> {
     /// what the native reads and gives the same result; `map_upsert` also
     /// writes what the native writes when no growth is due and the table's
     /// storage has room, else leaves everything to the native.
+    /// [`CellsOp`] in place: the lock object's cells address, then a plain
+    /// load or store of the element (a relaxed access: the prelude checked
+    /// the index), or a sequentially consistent atomic on the cell. Nothing
+    /// here reaches the runtime, so views and counts are untouched.
+    fn lower_cells_op(&mut self, f: &MirFunc, op: CellsOp, dest: ValueId, args: &[ValueId]) {
+        let t = MemFlagsData::trusted();
+        let arg = |this: &mut Self, i: usize| {
+            let v = this.get(f, args[i]);
+            this.coerce(v, types::I64)
+        };
+        let obj = arg(self, 0);
+        let cells = self.b.ins().load(types::I64, t, obj, machine::native::MUTEX_CELLS);
+        let element = |this: &mut Self, byte: bool| {
+            let i = arg(this, 1);
+            let off = if byte { i } else { this.b.ins().ishl_imm_u(i, 3) };
+            this.b.ins().iadd(cells, off)
+        };
+        let w = match op {
+            CellsOp::Get { byte } => {
+                let at = element(self, byte);
+                if byte { self.b.ins().uload8(types::I64, t, at, 0) } else { self.b.ins().load(types::I64, t, at, 0) }
+            }
+            CellsOp::Set { byte } => {
+                let at = element(self, byte);
+                let v = arg(self, 2);
+                if byte {
+                    self.b.ins().istore8(t, v, at, 0);
+                } else {
+                    self.b.ins().store(t, v, at, 0);
+                }
+                self.b.ins().iconst(types::I64, 0)
+            }
+            CellsOp::Load => self.b.ins().atomic_load(types::I64, t, cells),
+            CellsOp::Store => {
+                let v = arg(self, 1);
+                self.b.ins().atomic_store(t, v, cells);
+                self.b.ins().iconst(types::I64, 0)
+            }
+            CellsOp::Add | CellsOp::Swap => {
+                let v = arg(self, 1);
+                let rmw = if matches!(op, CellsOp::Add) { AtomicRmwOp::Add } else { AtomicRmwOp::Xchg };
+                self.b.ins().atomic_rmw(types::I64, t, rmw, cells, v)
+            }
+            CellsOp::Cas => {
+                let (expected, new) = (arg(self, 1), arg(self, 2));
+                self.b.ins().atomic_cas(t, cells, expected, new)
+            }
+        };
+        self.set(f, dest, w);
+    }
+
     fn lower_map_op(&mut self, f: &MirFunc, op: MapOp, dest: ValueId, native_id: u16, layout: u8, args: &[ValueId]) {
         let t = MemFlagsData::trusted();
         let (slow, join) = (self.b.create_block(), self.b.create_block());

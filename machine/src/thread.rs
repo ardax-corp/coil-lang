@@ -1543,7 +1543,7 @@ fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
             Ok(Value::from(obj.addr()))
         }
         PortableValue::MutexHandle(inner) => {
-            let (obj, _) = heap.alloc(ObjThreadMutex { inner }, Object::Mutex);
+            let (obj, _) = heap.alloc(ObjThreadMutex::new(inner), Object::Mutex);
             Ok(Value::from(obj.addr()))
         }
         PortableValue::RwLockHandle(inner) => {
@@ -1646,7 +1646,7 @@ pub(crate) fn spawn_arg_to_value(heap: &mut Heap, arg: SpawnArg) -> Result<Value
             Ok(Value::from(obj.addr()))
         }
         SpawnArg::Mutex(inner) => {
-            let (obj, _) = heap.alloc(ObjThreadMutex { inner }, Object::Mutex);
+            let (obj, _) = heap.alloc(ObjThreadMutex::new(inner), Object::Mutex);
             Ok(Value::from(obj.addr()))
         }
         SpawnArg::RwLock(inner) => {
@@ -2060,7 +2060,7 @@ pub fn host_mutex(heap: &mut Heap, args: &[Value]) -> Value {
 fn try_host_mutex(heap: &mut Heap, initial: Value) -> Result<Value, ThreadErrorTag> {
     let pv = value_to_portable(heap, initial)?;
     let inner = Arc::new(MutexInner::new(pv));
-    let (obj, _) = heap.alloc(ObjThreadMutex { inner }, Object::Mutex);
+    let (obj, _) = heap.alloc(ObjThreadMutex::new(inner), Object::Mutex);
     Ok(Value::from(obj.addr()))
 }
 
