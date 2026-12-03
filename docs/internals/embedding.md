@@ -207,7 +207,7 @@ coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: loo
   `coil-rt` through `coil_cli::embed_api!`, which defines the functions in
   each library's own crate, so they are its exported symbols. A host links
   one of the two.
-- **Archive.** 8.26 keeps the program's exports (`ArchivedExport`: C name,
+- **Archive.** 8.27 keeps the program's exports (`ArchivedExport`: C name,
   function key, `ExportSig` word, struct layout ids), which `coil compile`
   writes from `Pipeline::exports`. A program without `main` compiles as a
   library does.

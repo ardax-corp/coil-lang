@@ -273,6 +273,9 @@ pub struct Compiler {
     /// `#[owned]` externs by function-id slot: the table name of the
     /// extern that frees the result, or `None` for libc `free`.
     extern_owned: HashMap<u32, Option<String>>,
+    /// Externs with a closure callback, by function-id slot: the C index
+    /// of the `userdata` parameter and of the callback that takes it.
+    extern_userdata: HashMap<u32, (usize, usize)>,
     /// Each `extern` function's library (as the block names it) and C
     /// symbol, in declaration order: what a package links statically.
     extern_symbols: Vec<(String, String)>,
@@ -790,6 +793,7 @@ impl Default for Compiler {
             extern_runtime_functions: HashMap::with_capacity(16),
             extern_signatures: HashMap::new(),
             extern_owned: HashMap::new(),
+            extern_userdata: HashMap::new(),
             extern_symbols: Vec::new(),
             exports: Vec::new(),
             extern_runtime_libs_loaded: HashSet::new(),

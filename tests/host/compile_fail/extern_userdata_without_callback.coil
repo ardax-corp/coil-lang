@@ -1,0 +1,6 @@
+// @expected E0403 — a `userdata` parameter goes with one callback that takes it back.
+extern "sum" {
+    fn sum_with(fn(int x) -> int cb, userdata ud, int n) -> int;
+}
+
+fn main() {}

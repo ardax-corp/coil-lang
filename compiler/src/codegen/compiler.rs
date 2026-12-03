@@ -7492,10 +7492,16 @@ impl Compiler {
                 // store the fn id in a static slot.
                 for decl in declarations {
                     let fn_name = decl.name.to_string();
+                    // Coil passes no argument for a `userdata` parameter.
+                    let is_ud = |c: &crate::typechecking::Checker, t: &parser::ast::Output| ffi_type_tag_from_output(c, t).map(|(t, _)| t) == Some(tag::USERDATA);
                     let nfixed = if let Expression::Fragment(items) = decl.args.1.as_ref() {
                         items
                             .iter()
-                            .filter(|a| matches!(a.1.as_ref(), Expression::Argument { .. }))
+                            .filter(|a| match a.1.as_ref() {
+                                Expression::Argument { ty: Some(t), .. } => !is_ud(&self.checker, t),
+                                Expression::Argument { .. } => true,
+                                _ => false,
+                            })
                             .count()
                     } else {
                         0
@@ -7527,6 +7533,8 @@ impl Compiler {
                                 if let Some((tag, aux)) =
                                     ffi_type_tag_from_output(&self.checker, type_expr)
                                 {
+                                    // The userdata is the closure's word, passed as it is.
+                                    let tag = if tag == tag::USERDATA { tag::INT } else { tag };
                                     tag_words.push(encode_tag_operand(tag, aux));
                                     arg_type_tags.push(tag);
                                 } else {
@@ -7610,6 +7618,24 @@ impl Compiler {
                         slot: fn_id_slot,
                         addr_slot,
                     });
+                    // A closure callback: where its userdata goes, and the callback.
+                    if let Expression::Fragment(items) = decl.args.1.as_ref() {
+                        let tys: Vec<_> = items
+                            .iter()
+                            .filter_map(|a| match a.1.as_ref() {
+                                Expression::Argument { ty: Some(t), .. } => Some(t),
+                                _ => None,
+                            })
+                            .collect();
+                        let ud = tys.iter().position(|t| is_ud(&self.checker, t));
+                        let cb = tys.iter().position(|t| {
+                            matches!(ffi_type_tag_from_output(&self.checker, t), Some((tag::CALLBACK, aux))
+                                if common::decode_callback_sig(aux).is_some_and(|(ps, _)| ps.contains(&tag::USERDATA)))
+                        });
+                        if let (Some(ud), Some(cb)) = (ud, cb) {
+                            self.extern_userdata.insert(fn_id_slot, (ud, cb));
+                        }
+                    }
                     self.extern_runtime_functions
                         .insert(table_name, (lib_slot, fn_id_slot));
                 }

@@ -14,8 +14,8 @@ Major 8 minor 0 drops what no engine reads or makes any more. It is the one
 format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
-only add something to the format raise the minor (minor 26, below, is the
-current version, 8.26 with MIR section `FORMAT` 29). A runtime refuses a major
+only add something to the format raise the minor (minor 27, below, is the
+current version, 8.27 with MIR section `FORMAT` 29). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -298,11 +298,19 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
-Minor 26 (embedding, phase 4) adds `ArchivedProgram::exports`: each
+Minor 27 (embedding, phase 4) adds `ArchivedProgram::exports`: each
 `extern fn`'s C name, function key, `ExportSig` word and struct layout ids
 (`ArchivedExport`), so a host that loads the archive (`coil-load`) can make
-their C entries. It is a new field of the archived struct, so an 8.25
+their C entries. It is a new field of the archived struct, so an 8.26
 archive no longer decodes (rebuild it); no 8.x archive has shipped.
+
+Minor 26 (callbacks of up to eight parameters, `float32` ones) adds a second
+form of the `CALLBACK` tag's aux, above 2^16, and stores an aux's bits 16 to 26
+in a tag word's bits 5 to 15 (`common::encode_tag_operand`). Every 8.25 word
+and aux reads the same: an aux below 2^16 is the first form, and no tag is 32
+or more. The second form's parameters include `tag::USERDATA` (19, never bare):
+a closure callback's `void *`, where C passes back the closure the extern call
+gave it.
 
 Minor 25 (`#[owned]` extern results) appends HostInvoke native **232**
 `ffi_take_c_string`: the call site of an `#[owned]` extern function copies
