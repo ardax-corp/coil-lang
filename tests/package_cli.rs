@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -80,30 +79,66 @@ fn build_shared_library(source: &Path, dir: &Path, stem: &str) -> PathBuf {
     lib
 }
 
+/// Run `cmd` to its end, or kill it after `secs`. A hang panics with what
+/// the process printed until then and how long it ran, so a log tells a
+/// hang at startup (nothing printed) from one at exit (the output is all
+/// there, #3068).
 fn run_command_with_timeout(mut cmd: Command, secs: u64) -> std::process::Output {
-    let child = cmd
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+    let started = std::time::Instant::now();
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("run packaged binary");
-    let pid = child.id();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(Duration::from_secs(secs)) {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => panic!("run packaged binary: {e}"),
-        Err(_) => {
-            #[cfg(unix)]
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-            #[cfg(windows)]
-            let _ = Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
-                .status();
-            panic!("packaged app hung for {secs}s (runner/compiler feature mismatch?)");
+    // Each pipe is read as it fills, so the child never blocks on a full
+    // pipe and a hang still shows what came out.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&buf);
+        let reader = thread::spawn(move || {
+            let Some(mut pipe) = pipe else { return };
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                into.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        (buf, reader)
+    };
+    let (stdout, out_reader) = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let (stderr, err_reader) = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Duration::from_secs(secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => break None,
+            Err(e) => panic!("run packaged binary: {e}"),
         }
-    }
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        // A process the child started may still hold the pipes: read what
+        // came so far and leave the readers.
+        thread::sleep(Duration::from_millis(100));
+        drop((out_reader, err_reader));
+        let text = |b: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&b.lock().unwrap()).into_owned();
+        panic!(
+            "packaged app hung for {secs}s (killed after {:.1}s)\n--- stdout so far ---\n{}\n--- stderr so far ---\n{}",
+            started.elapsed().as_secs_f64(),
+            text(&stdout),
+            text(&stderr)
+        );
+    };
+    let _ = out_reader.join();
+    let _ = err_reader.join();
+    let take = |b: Arc<Mutex<Vec<u8>>>| std::mem::take(&mut *b.lock().unwrap());
+    std::process::Output { status, stdout: take(stdout), stderr: take(stderr) }
 }
 
 fn run_with_timeout(bin: &Path, secs: u64) -> std::process::Output {
@@ -154,6 +189,16 @@ fn run_with_timeout_returns_fast_process_output() {
 fn run_with_timeout_kills_hung_process() {
     let mut cmd = Command::new("sleep");
     cmd.arg("30");
+    let _ = run_command_with_timeout(cmd, 1);
+}
+
+/// A hung process's panic carries what it printed before the timeout.
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "printed before the hang")]
+fn run_with_timeout_reports_output_before_a_hang() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "echo printed before the hang; sleep 30"]);
     let _ = run_command_with_timeout(cmd, 1);
 }
 
