@@ -673,10 +673,7 @@ pub enum MakeKind {
 pub enum Builtin {
     Panic,
     TypeOf,
-    Dload,
     Done,
-    Declare,
-    Invoke,
     Default,
     /// `PRINT` of a string (compiler-made bodies only: the test-runner
     /// `main`).

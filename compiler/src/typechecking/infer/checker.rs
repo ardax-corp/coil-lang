@@ -3477,9 +3477,6 @@ impl Checker {
                 self.resolve_type_projection(owner, name, &arg_tys, &range)
             }
 
-            //
-            // Legacy AST form (tests / older parsers). Prefer Call + `use ffi::{…}`.
-            Expression::Dload(path) => self.infer_ffi_dload(std::slice::from_ref(path), range),
             // `done(h)`, true when coroutine handle `h` is Done.
             Expression::Done(handle) => {
                 let handle_ty = self.infer(handle);
@@ -3530,9 +3527,6 @@ impl Checker {
                 record_fields.sort_by(|a, b| a.0.cmp(&b.0));
                 crate::typechecking::ty::record(record_fields)
             }
-            // `declare`: args/ret must be `FFIType::X`; returns function id (`int`).
-            Expression::Declare(args) => self.infer_ffi_declare(args, range),
-            Expression::Invoke(args) => self.infer_ffi_invoke(args, range),
 
             Expression::Defer { captures, borrows, body } => {
                 // An assignment must reach a variable that is alive when the
@@ -13945,7 +13939,6 @@ impl Checker {
             _ => init,
         };
         match init.1.as_ref() {
-            Expression::Declare(dargs) => Some(dargs.as_slice()),
             Expression::Call { name: callee, args }
                 if matches!(callee.1.as_ref(), Expression::Identifier("declare")) =>
             {
@@ -17333,9 +17326,7 @@ impl Checker {
             | Expression::Spread(expr) => {
                 self.pre_pass_ffi_invoke_param_flow_walk(expr, local_class_scopes);
             }
-            Expression::Tuple(items)
-            | Expression::Declare(items)
-            | Expression::Invoke(items) => {
+            Expression::Tuple(items) => {
                 for item in items {
                     self.pre_pass_ffi_invoke_param_flow_walk(item, local_class_scopes);
                 }
@@ -17359,9 +17350,6 @@ impl Checker {
                     self.pre_pass_ffi_invoke_param_flow_walk(ty, local_class_scopes);
                 }
                 self.pre_pass_ffi_invoke_param_flow_walk(init, local_class_scopes);
-            }
-            Expression::Dload(path) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(path, local_class_scopes);
             }
             Expression::Done(handle) => {
                 self.pre_pass_ffi_invoke_param_flow_walk(handle, local_class_scopes);
@@ -18380,14 +18368,11 @@ impl Checker {
 
             Expression::Block(cs)
             | Expression::Program(cs)
-            | Expression::Fragment(cs)
-            | Expression::Declare(cs)
-            | Expression::Invoke(cs) => {
+            | Expression::Fragment(cs) => {
                 for c in cs {
                     self.pre_register_enums_walk(c, errors);
                 }
             }
-            Expression::Dload(path) => self.pre_register_enums_walk(path, errors),
             Expression::Done(handle) => self.pre_register_enums_walk(handle, errors),
             Expression::Tuple(items) => {
                 for c in items {

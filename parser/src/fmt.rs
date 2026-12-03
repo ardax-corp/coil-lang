@@ -1082,24 +1082,10 @@ impl<'s> Formatter<'s> {
                 self.fmt_delimited_outputs("(", ")", args.as_deref().unwrap_or(&[]), false);
             }
 
-            Expression::Dload(path) => {
-                self.push_str("dload(");
-                self.fmt_output(path);
-                self.push_str(")");
-            }
             Expression::Done(handle) => {
                 self.push_str("done(");
                 self.fmt_output(handle);
                 self.push_str(")");
-            }
-            Expression::Declare(args) | Expression::Invoke(args) => {
-                let kw = if matches!(expr, Expression::Declare(_)) {
-                    "declare"
-                } else {
-                    "invoke"
-                };
-                self.push_str(kw);
-                self.fmt_delimited_outputs("(", ")", args, false);
             }
 
             Expression::Use { path, name, alias, public, written } => {

@@ -492,17 +492,8 @@ pub enum Expression<'expr> {
         lifted: bool,
     },
 
-    /// Dynamic library load: `dload(path)`.
-    Dload(Output<'expr>),
-
     /// Coroutine completion check: `done(handle)`.
     Done(Output<'expr>),
-
-    /// Runtime FFI registration: `declare(lib, name, args_tuple, ret_type)`.
-    Declare(Vec<Output<'expr>>),
-
-    /// Runtime FFI call: `invoke(lib, fn_id, args_tuple)`.
-    Invoke(Vec<Output<'expr>>),
 
     /// `use path::name as alias;`, or `pub use …;` (`public`), which
     /// re-exports the imported name from this module.
@@ -907,10 +898,7 @@ impl Clone for Expression<'_> {
                 init: Clone::clone(init),
                 lifted: Clone::clone(lifted),
             },
-            E::Dload(a0) => E::Dload(Clone::clone(a0)),
             E::Done(a0) => E::Done(Clone::clone(a0)),
-            E::Declare(a0) => E::Declare(Clone::clone(a0)),
-            E::Invoke(a0) => E::Invoke(Clone::clone(a0)),
             E::Use { path, name, alias, public, written } => E::Use {
                 path: Clone::clone(path),
                 name: Clone::clone(name),
@@ -1530,7 +1518,6 @@ impl<'a> Display for Expression<'a> {
                 _ => writeln!(f, "{};", s.1),
             },
             Self::String(s) => write!(f, "\"{}\"", s),
-            Self::Dload(path) => write!(f, "dload({})", path.1),
             Self::Done(handle) => write!(f, "done({})", handle.1),
             Self::Tuple(items) => write!(
                 f,
@@ -1576,22 +1563,6 @@ impl<'a> Display for Expression<'a> {
                     "static let"
                 };
                 write!(f, "{}{} {} = {};", kw, ty_str, name, init.1)
-            }
-            Self::Declare(args) | Self::Invoke(args) => {
-                let kw = if matches!(self, Self::Declare(_)) {
-                    "declare"
-                } else {
-                    "invoke"
-                };
-                write!(
-                    f,
-                    "{}({})",
-                    kw,
-                    args.iter()
-                        .map(|a| a.1.to_string())
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                )
             }
             Self::Function {
                 docs,
@@ -2324,7 +2295,6 @@ impl<'expr> Expression<'expr> {
             | E::ExprStatement(a)
             | E::Statement(a)
             | E::Readonly(a)
-            | E::Dload(a)
             | E::Done(a)
             | E::NamedArg(_, a)
             | E::Method(_, a)
@@ -2406,8 +2376,6 @@ impl<'expr> Expression<'expr> {
             | E::Block(items)
             | E::Program(items)
             | E::Tuple(items)
-            | E::Declare(items)
-            | E::Invoke(items)
             | E::If(items) => items.iter().for_each(f),
             E::Defer { body, .. } => f(body),
             E::Dict(fields) => fields.iter().for_each(|field| f(&field.value)),
@@ -2570,7 +2538,6 @@ impl<'expr> Expression<'expr> {
             | E::ExprStatement(a)
             | E::Statement(a)
             | E::Readonly(a)
-            | E::Dload(a)
             | E::Done(a)
             | E::NamedArg(_, a)
             | E::Method(_, a)
@@ -2652,8 +2619,6 @@ impl<'expr> Expression<'expr> {
             | E::Block(items)
             | E::Program(items)
             | E::Tuple(items)
-            | E::Declare(items)
-            | E::Invoke(items)
             | E::If(items) => items.iter_mut().for_each(f),
             E::Defer { body, .. } => f(body),
             E::Dict(fields) => fields.iter_mut().for_each(|field| f(&mut field.value)),
@@ -2912,10 +2877,7 @@ impl Expression<'_> {
             | E::Readonly(..)
             | E::QualifiedAccess { .. }
             | E::StaticDecl { .. }
-            | E::Dload(..)
             | E::Done(..)
-            | E::Declare(..)
-            | E::Invoke(..)
             | E::Use { .. }
             | E::ExternBlock { .. }
             | E::Branch(..)
