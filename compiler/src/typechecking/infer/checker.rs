@@ -4258,6 +4258,7 @@ impl Checker {
                     _ => self.parse_type_name(r),
                 })
                 .unwrap_or_else(unit_ty);
+            self.check_extern_attrs(decl, declarations);
             // Register the fixed-prefix function type (extra `...` args
             // are accepted at call sites via `extern_variadic`).
             let fn_ty = Ty::fun(&arg_tys, ret_ty);
@@ -4299,6 +4300,56 @@ impl Checker {
             }
         }
         unit_ty()
+    }
+
+    /// An extern declaration's attributes: only `#[owned]` (a `string`
+    /// result C allocated, freed with `free`) or `#[owned(free = "f")]`
+    /// (freed with `f`, declared in the same block as `fn f(ptr p);`).
+    fn check_extern_attrs(&mut self, decl: &ExternFunction, declarations: &[ExternFunction]) {
+        use parser::ast::OwnedFree;
+        let span = decl.span.into_range();
+        let fail = |this: &mut Self, msg: &str, help: String| {
+            let mut m = Message::error(ErrorCode::InvalidFfiType, msg.to_string(), span.clone());
+            m.push(Label::new(help, span.clone()));
+            this.messages.push(m);
+        };
+        if let Some(attr) = decl.attrs.iter().find(|a| a.name != parser::ast::OWNED_ATTR) {
+            fail(self, &format!("Unknown attribute `{}` on an extern function", attr.name), "an extern function takes only `#[owned]` or `#[owned(free = \"name\")]`".to_string());
+            return;
+        }
+        let Some(owned) = decl.owned_free() else { return };
+        let Ok(owned) = owned else {
+            fail(self, "Expected `#[owned]` or `#[owned(free = \"name\")]`", "`free` names the extern function that frees the string".to_string());
+            return;
+        };
+        let returns_string = decl.returns.as_ref().and_then(|r| self.ffi_type_tag_from_output(r)).map(|(t, _)| t) == Some(common::tag::STRING);
+        if !returns_string {
+            fail(self, "Expected a `string` result for `#[owned]`", "`#[owned]` frees the C string a function returns, once it is copied into a Coil string".to_string());
+            return;
+        }
+        if let OwnedFree::Named(name) = owned {
+            let free = declarations.iter().find(|d| d.name == name);
+            let shape_ok = free.is_some_and(|d| {
+                let params: Vec<_> = match d.args.1.as_ref() {
+                    Expression::Fragment(items) => items
+                        .iter()
+                        .filter_map(|item| match item.1.as_ref() {
+                            Expression::Argument { ty: Some(t), .. } => Some(self.ffi_type_tag_from_output(t).map(|(t, _)| t)),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                !d.variadic && d.returns.is_none() && d.attrs.is_empty() && params == [Some(common::tag::PTR)]
+            });
+            if !shape_ok {
+                fail(
+                    self,
+                    &format!("Expected `fn {name}(ptr p);` in this extern block"),
+                    format!("`#[owned(free = \"{name}\")]` frees the string with `{name}`, declared in the same block with one `ptr` parameter and no result"),
+                );
+            }
+        }
     }
 
     #[inline(never)]
