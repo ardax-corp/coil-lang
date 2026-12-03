@@ -309,10 +309,28 @@ coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects
   stops at `file.coil:line` and names the Coil frame. Lines are as exact as
   the code keeps them: Cranelift's optimizer drops the location of pure
   instructions it moves, so a line's first address is often its first call,
-  check or branch.
-- **Not yet.** A debug server for loaded modules (`coil debug` attached to
-  a host, or the JIT code registered with a native debugger's JIT
-  interface); variables and types in the DWARF.
+  check or branch. Each function's System V unwind info goes to
+  `.debug_frame` as well, so a debugger walks the stack through Coil frames
+  (an entry stub is described too, as `name (entry)`, with no lines).
+- **Loaded programs.** A program a host loads (`coil_runtime_load` /
+  `coil_runtime_reload`) registers the same DWARF with the GDB JIT
+  interface (`coil_native::gdb_jit`): `jit_loaded` builds it from the
+  archive's `ProgramDebug` once the code is placed, with each function's
+  address as a constant, in an in-memory ELF object whose `.text` is a
+  `SHT_NOBITS` section at the code's address (`dwarf::jit_image`, as LLVM's
+  JIT registers its objects; offsets between debug sections are plain
+  numbers, so nothing needs relocating). The registration lives in the
+  code's keep (`Code`) and is dropped, which unregisters it, before the code
+  is freed: a reload swaps the old program's entry for the new one's, and
+  `coil_runtime_free` of the last runtime on it removes it. gdb stops at
+  `file.coil:line` in loaded code, including a pending breakpoint set
+  before the load. ELF platforms only (not macOS or Windows). The
+  interface's two symbols, `__jit_debug_descriptor` and
+  `__jit_debug_register_code`, are one per process, so a host that also
+  links another JIT defining them (LLVM's) cannot link `coil-load` beside
+  it.
+- **Not yet.** Variables and types in the DWARF; `coil debug` attached to a
+  host's runtime.
 
 ## Design
 
@@ -348,7 +366,7 @@ The boundary:
 | 3 | Several runtimes, per-runtime handles, teardown, heap limit (step budget, run-time grants and a per-runtime frozen arena are left: see phase 3) | done |
 | 4 | Loaded programs on the JIT, whole-program reload in place (interpreter fallback, host import table and code cache are left: see phase 4) | done |
 | 5 | Host thread starter, `workers = 0`, collection between frames, heap chunk allocator, stats (a time bound per collection is left: see phase 5) | done |
-| 6 | spool `kind = "lib"` / `"module"`, DWARF for AOT objects (a debug server for loaded modules is left: see phase 6) | done |
+| 6 | spool `kind = "lib"` / `"module"`, DWARF for AOT objects and loaded programs (variables and types are left: see phase 6) | done |
 
 Per-module reload needs the held linkable-`.ccoil` work and comes after
 phase 4 only if whole-program reload is too slow.

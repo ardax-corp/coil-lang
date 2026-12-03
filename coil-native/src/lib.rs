@@ -342,6 +342,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         host_group_table(&mut module, bodies)?;
         ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())?;
         define_entry_points(&mut module, entry, body_ids)?;
+        let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
         if let Some(debug) = &entry.debug {
             let names = debug_names(bodies, &ids);
@@ -349,10 +350,10 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
                 .lines
                 .take()
                 .into_iter()
-                .filter_map(|(id, len, lines)| Some(dwarf::DebugFunc { at: product.function_symbol(id), name: names.get(&id)?.clone(), len, lines }))
+                .filter_map(|(id, len, lines, frame)| Some(dwarf::DebugFunc { at: product.function_symbol(id), name: names.get(&id)?.clone(), len, lines, frame }))
                 .collect();
             funcs.sort_by(|a, b| a.name.cmp(&b.name));
-            dwarf::write(&mut product.object, &funcs, debug)?;
+            dwarf::write(&mut product.object, &funcs, debug, cie)?;
         }
         let bytes = product.emit().map_err(|e| e.to_string())?;
         return Ok(AotObject { bytes, compiled, refused });
@@ -368,6 +369,9 @@ fn debug_names(bodies: &[NativeBody], ids: &Ids) -> HashMap<FuncId, String> {
     }
     for (&i, &id) in &ids.pad {
         names.insert(id, format!("{} (defer)", bodies[i].name));
+    }
+    for (&i, &id) in &ids.entry {
+        names.insert(id, format!("{} (entry)", bodies[i].name));
     }
     names
 }
@@ -786,9 +790,9 @@ fn jit_once(
                 .lines
                 .take()
                 .into_iter()
-                .filter_map(|(id, len, lines)| Some(dwarf::DebugFunc { at: module.get_finalized_function(id) as u64, name: names.get(&id)?.clone(), len, lines }))
+                .filter_map(|(id, len, lines, frame)| Some(dwarf::DebugFunc { at: module.get_finalized_function(id) as u64, name: names.get(&id)?.clone(), len, lines, frame }))
                 .collect();
-            dwarf::jit_image(&funcs, debug)?.map(gdb_jit::register)
+            dwarf::jit_image(&funcs, debug, isa.create_systemv_cie())?.map(gdb_jit::register)
         }
         None => None,
     };
@@ -958,8 +962,8 @@ fn define_all<M: Module>(
             Ok(func) => func,
             Err(failed) => return Ok(Err(failed)),
         };
-        if !func.lines.is_empty() {
-            ids.lines.borrow_mut().push((func.id, func.bytes.len() as u32, std::mem::take(&mut func.lines)));
+        if !func.lines.is_empty() || func.frame.is_some() {
+            ids.lines.borrow_mut().push((func.id, func.bytes.len() as u32, std::mem::take(&mut func.lines), func.frame.take()));
         }
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
         if let Some(r) = recorder.as_deref_mut() {
@@ -1021,6 +1025,11 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
                 job.locs.get(loc.bits() as usize).map(|&l| (m.start, m.end, l))
             })
             .collect();
+    }
+    if let Some(code) = ctx.compiled_code()
+        && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(frame))) = code.create_unwind_info(isa)
+    {
+        func.frame = Some(frame);
     }
     Ok(func)
 }
@@ -2188,10 +2197,16 @@ struct Ids {
     /// Set when a lowered body calls an extern function through the
     /// runtime's libffi call ([`Lower::runtime_extern_call`]).
     runtime_ffi: std::cell::Cell<bool>,
-    /// Each compiled function's code size and source lines, for DWARF
-    /// ([`dwarf::write`]).
-    lines: std::cell::RefCell<Vec<(FuncId, u32, CodeLines)>>,
+    /// Each compiled function's code size, source lines and unwind info,
+    /// for DWARF ([`dwarf::write`]).
+    lines: std::cell::RefCell<Vec<FuncDebug>>,
 }
+
+/// A compiled function's id, code size, source lines and unwind info.
+type FuncDebug = (FuncId, u32, CodeLines, Option<CodeFrame>);
+
+/// How to unwind through a function's code.
+type CodeFrame = cranelift_codegen::isa::unwind::systemv::UnwindInfo;
 
 /// A function's code ranges and their source locations: `(start, end, loc)`.
 type CodeLines = Vec<(u32, u32, common::DebugLoc)>;

@@ -109,19 +109,3 @@ impl Drop for Registration {
         }
     }
 }
-
-/// The objects registered now, newest first: what a debugger would read.
-#[cfg(test)]
-pub(crate) fn registered() -> Vec<Vec<u8>> {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = Vec::new();
-    // SAFETY: under `LOCK`; each entry points at its registration's image.
-    unsafe {
-        let mut e = (*(&raw const __jit_debug_descriptor)).first_entry;
-        while let Some(entry) = e.as_ref() {
-            out.push(std::slice::from_raw_parts(entry.symfile_addr.cast::<u8>(), entry.symfile_size as usize).to_vec());
-            e = entry.next;
-        }
-    }
-    out
-}

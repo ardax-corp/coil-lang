@@ -8,7 +8,7 @@
 use cranelift_object::object::write::{Object, Relocation as ObjReloc, SectionId as ObjSectionId, SymbolId};
 use cranelift_object::object::{BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 use gimli::write::{
-    Address, AttributeValue, DwarfUnit, EndianVec, FileId, LineProgram, LineString, Range, RangeList, RelocateWriter, Relocation, RelocationTarget, Sections,
+    Address, AttributeValue, CommonInformationEntry, DwarfUnit, EndianVec, FileId, FrameTable, LineProgram, LineString, Range, RangeList, RelocateWriter, Relocation, RelocationTarget, Sections,
 };
 use gimli::{Encoding, Format, LineEncoding, RunTimeEndian, SectionId};
 
@@ -19,6 +19,8 @@ pub(crate) struct DebugFunc<At> {
     pub(crate) name: String,
     pub(crate) len: u32,
     pub(crate) lines: Vec<(u32, u32, common::DebugLoc)>,
+    /// How to unwind through its code, for `.debug_frame`.
+    pub(crate) frame: Option<cranelift_codegen::isa::unwind::systemv::UnwindInfo>,
 }
 
 /// A section's bytes and the relocations gimli asked for.
@@ -44,18 +46,30 @@ impl RelocateWriter for Section {
     }
 }
 
-/// The functions of `funcs` with a line: none for a program compiled at
-/// `-g0`, or one whose debug info names no source file.
-fn with_lines<'a, At>(funcs: &'a [DebugFunc<At>], debug: &common::ProgramDebug) -> Vec<&'a DebugFunc<At>> {
-    if debug.source_files.is_empty() {
+/// Whether `f` has a source line.
+fn has_line<At>(f: &DebugFunc<At>, debug: &common::ProgramDebug) -> bool {
+    f.lines.iter().any(|l| line_of(debug, l.2).is_some())
+}
+
+/// The functions of `funcs` to describe: none when none has a line (a
+/// program compiled at `-g0`, or one whose debug info names no source
+/// file), else those with a line or unwind info (an entry stub has only
+/// the latter, which a debugger needs to unwind through it).
+fn described<'a, At>(funcs: &'a [DebugFunc<At>], debug: &common::ProgramDebug) -> Vec<&'a DebugFunc<At>> {
+    if debug.source_files.is_empty() || !funcs.iter().any(|f| has_line(f, debug)) {
         return Vec::new();
     }
-    funcs.iter().filter(|f| f.lines.iter().any(|l| line_of(debug, l.2).is_some())).collect()
+    funcs.iter().filter(|f| f.frame.is_some() || has_line(f, debug)).collect()
 }
 
 /// The DWARF sections for `funcs` (at least one), each function's code at
-/// `at(k, f)`.
-fn build<At>(funcs: &[&DebugFunc<At>], debug: &common::ProgramDebug, at: impl Fn(usize, &DebugFunc<At>) -> Address) -> Result<Sections<Section>, String> {
+/// `at(k, f)`; with the target's `cie`, the functions' unwind info too.
+fn build<At>(
+    funcs: &[&DebugFunc<At>],
+    debug: &common::ProgramDebug,
+    cie: Option<CommonInformationEntry>,
+    at: impl Fn(usize, &DebugFunc<At>) -> Address,
+) -> Result<Sections<Section>, String> {
     let encoding = Encoding { format: Format::Dwarf32, version: 4, address_size: 8 };
     let dir = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     // The unit is named after the program's own first file a function's
@@ -89,8 +103,10 @@ fn build<At>(funcs: &[&DebugFunc<At>], debug: &common::ProgramDebug, at: impl Fn
         let at = at(k, f);
         ranges.push(Range::StartLength { begin: at, length: u64::from(f.len) });
         let lp = &mut dwarf.unit.line_program;
-        lp.begin_sequence(Some(at));
         let mut first = None;
+        if has_line(f, debug) {
+            lp.begin_sequence(Some(at));
+        }
         for &(start, _end, loc) in &f.lines {
             let Some(line) = line_of(debug, loc) else { continue };
             let Some(&file) = files.get(loc.file as usize) else { continue };
@@ -102,7 +118,9 @@ fn build<At>(funcs: &[&DebugFunc<At>], debug: &common::ProgramDebug, at: impl Fn
             row.column = u64::from(line.column) + 1;
             lp.generate_row();
         }
-        lp.end_sequence(u64::from(f.len));
+        if first.is_some() {
+            lp.end_sequence(u64::from(f.len));
+        }
 
         let die = dwarf.unit.add(root, gimli::DW_TAG_subprogram);
         let die = dwarf.unit.get_mut(die);
@@ -127,17 +145,27 @@ fn build<At>(funcs: &[&DebugFunc<At>], debug: &common::ProgramDebug, at: impl Fn
 
     let mut sections = Sections::new(Section { data: EndianVec::new(RunTimeEndian::Little), relocs: Vec::new() });
     dwarf.write(&mut sections).map_err(|e| format!("DWARF: {e}"))?;
+    if let Some(cie) = cie {
+        let mut frames = FrameTable::default();
+        let cie = frames.add_cie(cie);
+        for (k, f) in funcs.iter().enumerate() {
+            if let Some(frame) = &f.frame {
+                frames.add_fde(cie, frame.to_fde(at(k, f)));
+            }
+        }
+        frames.write_debug_frame(&mut sections.debug_frame).map_err(|e| format!("DWARF: {e}"))?;
+    }
     Ok(sections)
 }
 
 /// Add the debug sections for `funcs` to `obj`, each function's code at its
 /// symbol. Nothing when no function has a line.
-pub(crate) fn write(obj: &mut Object, funcs: &[DebugFunc<SymbolId>], debug: &common::ProgramDebug) -> Result<(), String> {
-    let funcs = with_lines(funcs, debug);
+pub(crate) fn write(obj: &mut Object, funcs: &[DebugFunc<SymbolId>], debug: &common::ProgramDebug, cie: Option<CommonInformationEntry>) -> Result<(), String> {
+    let funcs = described(funcs, debug);
     if funcs.is_empty() {
         return Ok(());
     }
-    let sections = build(&funcs, debug, |k, _| Address::Symbol { symbol: k, addend: 0 })?;
+    let sections = build(&funcs, debug, cie, |k, _| Address::Symbol { symbol: k, addend: 0 })?;
 
     // Every section first: a relocation may name a later one.
     let macho = obj.format() == BinaryFormat::MachO;
@@ -194,14 +222,14 @@ pub(crate) fn write(obj: &mut Object, funcs: &[DebugFunc<SymbolId>], debug: &com
 /// GDB reads it as LLVM's JIT registers its objects: a relocatable file
 /// whose sections sit at their load addresses, so the DWARF's addresses are
 /// the code's own and nothing needs relocating.
-pub(crate) fn jit_image(funcs: &[DebugFunc<u64>], debug: &common::ProgramDebug) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn jit_image(funcs: &[DebugFunc<u64>], debug: &common::ProgramDebug, cie: Option<CommonInformationEntry>) -> Result<Option<Vec<u8>>, String> {
     use cranelift_object::object::write::{Symbol, SymbolSection};
     use cranelift_object::object::{SymbolFlags, SymbolKind, SymbolScope};
-    let funcs = with_lines(funcs, debug);
+    let funcs = described(funcs, debug);
     if funcs.is_empty() {
         return Ok(None);
     }
-    let sections = build(&funcs, debug, |_, f| Address::Constant(f.at))?;
+    let sections = build(&funcs, debug, cie, |_, f| Address::Constant(f.at))?;
     let (arch, endian) = host_arch()?;
     let mut obj = Object::new(BinaryFormat::Elf, arch, endian);
     let lo = funcs.iter().map(|f| f.at).min().unwrap_or(0);
@@ -241,7 +269,7 @@ pub(crate) fn jit_image(funcs: &[DebugFunc<u64>], debug: &common::ProgramDebug) 
         Ok(())
     })?;
     let mut bytes = obj.write().map_err(|e| format!("DWARF: {e}"))?;
-    set_section_addr(&mut bytes, b".text", lo)?;
+    place_nobits(&mut bytes, b".text", lo)?;
     Ok(Some(bytes))
 }
 
@@ -263,9 +291,10 @@ fn host_arch() -> Result<(cranelift_object::object::Architecture, cranelift_obje
     Ok((arch, endian))
 }
 
-/// Set the address (`sh_addr`) of the section `name` of the 64-bit ELF
-/// `elf`, which the writer leaves at 0.
-fn set_section_addr(elf: &mut [u8], name: &[u8], addr: u64) -> Result<(), String> {
+/// Place the section `name` of the 64-bit ELF `elf` at `addr` (`sh_addr`,
+/// which the writer leaves at 0) and make it hold no bytes in the file
+/// (`SHT_NOBITS`): the code is in memory, not in the object.
+fn place_nobits(elf: &mut [u8], name: &[u8], addr: u64) -> Result<(), String> {
     let big = elf.get(5) == Some(&2);
     let rd = |b: &[u8], at: usize, n: usize| -> Option<u64> {
         let s = b.get(at..at + n)?;
@@ -289,9 +318,11 @@ fn set_section_addr(elf: &mut [u8], name: &[u8], addr: u64) -> Result<(), String
     for i in 0..shnum {
         let at = strtab + rd(elf, header(i), 4).ok_or_else(bad)? as usize;
         if elf.get(at..at + name.len() + 1).is_some_and(|n| &n[..name.len()] == name && n[name.len()] == 0) {
-            let field = header(i) + 0x10;
+            const SHT_NOBITS: u32 = 8;
+            let kind = if big { SHT_NOBITS.to_be_bytes() } else { SHT_NOBITS.to_le_bytes() };
+            elf.get_mut(header(i) + 4..header(i) + 8).ok_or_else(bad)?.copy_from_slice(&kind);
             let bytes = if big { addr.to_be_bytes() } else { addr.to_le_bytes() };
-            elf.get_mut(field..field + 8).ok_or_else(bad)?.copy_from_slice(&bytes);
+            elf.get_mut(header(i) + 0x10..header(i) + 0x18).ok_or_else(bad)?.copy_from_slice(&bytes);
             return Ok(());
         }
     }
