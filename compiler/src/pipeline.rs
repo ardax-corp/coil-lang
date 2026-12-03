@@ -2178,6 +2178,7 @@ impl Pipeline {
             native_mir: native_mir(&debug),
             startup: self.startup(),
             main: self.main_offset(),
+            exports: self.exports().iter().filter_map(common::ArchivedExport::new).collect(),
         };
         program.set_debug(debug, self.debug_level());
         program
