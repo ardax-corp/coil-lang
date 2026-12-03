@@ -191,6 +191,55 @@ coil_runtime_free(a);                        /* a's handles released, drops run 
   process and lives until exit, so a runtime's shared values outlive
   `coil_runtime_free`.
 
+## Phase 4: loading a `.ccoil` on the JIT, reload in place
+
+```c
+coil_runtime *rt = coil_runtime_load("game.ccoil");     /* coil compile game.coil -o game.ccoil */
+int64_t (*add)(int64_t) = (int64_t (*)(int64_t))coil_runtime_lookup(rt, "add");
+add(1);
+coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: look the entries up again */
+```
+
+- **Library.** `coil-load` is a second runtime library (`libcoil_load.a`):
+  the runtime, Cranelift and the JIT, no compiler. It defines
+  `coil_runtime_load`, `coil_runtime_reload` and a `coil_export_lookup`
+  that searches the attached runtime. The rest of the C API is shared with
+  `coil-rt` through `coil_cli::embed_api!`, which defines the functions in
+  each library's own crate, so they are its exported symbols. A host links
+  one of the two.
+- **Archive.** 8.24 keeps the program's exports (`ArchivedExport`: C name,
+  function key, `ExportSig` word, struct layout ids), which `coil compile`
+  writes from `Pipeline::exports`. A program without `main` compiles as a
+  library does.
+- **Code.** `coil_native::jit_loaded` JITs the archive's native MIR with
+  `jit_with(.., exports, ..)`: as `aot` does for a library, every extern call
+  goes through the callback trampolines (`Plan::ffi_callbacks`) and
+  `define_exports` makes each export's C entry, which calls
+  `coil_native_export` (now a JIT helper symbol). The code is a
+  `NativeCode` of its own with the module as its keep, so it is freed with
+  the last runtime on it, not leaked as `NativeProgram::install` does.
+- **Start.** `coil_cli::start_loaded_archive` reads and checks the archive
+  and starts it with `Embedded::load`, which installs that code for the run
+  (`install_shared_for_next_run`) instead of the process's linked code. Each
+  loaded runtime has its own code, so a process may load different programs,
+  or one program several times. `coil_runtime_lookup(rt, name)` (shared:
+  a linked runtime's entries come from `coil_aot_exports`) returns an
+  export's entry.
+- **Reload.** `coil_runtime_reload(rt, path)` loads the new build first; on
+  failure `rt` runs the old one still and the call returns 0.
+  `Embedded::replace_with` then moves the new runtime into `rt`'s place (the
+  host's pointer and the thread's attachment stay valid) and shuts the old
+  one down as `coil_runtime_free` would: its finalizers run, its handles and
+  entries name nothing, and its code is freed. The heap limit carries over.
+  State does not: the host moves what it keeps through `extern fn`s of its
+  own (save before, restore after), as the plan's handoff.
+- **Not yet.** A loaded program's FFI loads no library (its dload gate denies
+  all) and imports from the host by table are not there; the interpreter
+  fallback for hosts that forbid JIT; a header of its own for a `.ccoil`
+  (the host declares the entries itself, or includes the header `coil
+  package --emit lib` writes for the same program with `COIL_LOAD`
+  defined, which declares the loader's two functions); the code cache.
+
 ## Design
 
 One C API (`coil.h`), two loaders behind it:
@@ -223,7 +272,7 @@ The boundary:
 | 2a | Handles to class instances, string results, up to 16 parameters, lookup by name | done |
 | 2b | Extern structs by pointer; an extern struct's name is its record type | done |
 | 3 | Several runtimes, per-runtime handles, teardown, heap limit (step budget, run-time grants and a per-runtime frozen arena are left: see phase 3) | done |
-| 4 | Loaded modules on the JIT (interpreter fallback), code cache, whole-program hot reload | |
+| 4 | Loaded programs on the JIT, whole-program reload in place (interpreter fallback, host import table and code cache are left: see phase 4) | done |
 | 5 | Host job-system hook, `workers = 0`, bounded cycle collection per frame, allocator hooks, stats | |
 | 6 | spool `kind = "lib"` / `"module"`, debug server for loaded modules, DWARF for AOT objects | |
 
