@@ -2709,6 +2709,9 @@ impl Checker {
                 Ty::Fun(Box::new(Ty::Var(var)), Box::new(string())),
             ),
         );
+        // `show` reads its value: a tuple element or a `readonly` value
+        // shows (#2853), and an impl may not change it (#1640).
+        self.trait_readonly_params.insert(("Show".to_string(), "show".to_string()), 1);
 
         // Length::len : ∀T. Length T => T → int
         {

@@ -664,7 +664,7 @@ trait Ge<T> {
 /// ```
 trait Show<T> {
     /// Returns the display form of `value`.
-    fn show(T value) -> string {}
+    fn show(readonly T value) -> string {}
 }
 
 /// A size query: `x.len()`.
