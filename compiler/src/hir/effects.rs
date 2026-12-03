@@ -1807,6 +1807,12 @@ fn param_roots(body: &HirBody, derived: &HashMap<LocalId, u64>, id: HirId) -> u6
         HirKind::Local(l) => local_roots(body, derived, *l),
         HirKind::Field { base, .. } | HirKind::Index { base, .. } => roots(*base),
         HirKind::Cast { value } | HirKind::Named { value, .. } | HirKind::Spread(value) => roots(*value),
+        // A `readonly` argument never reaches a result with no `readonly`
+        // in its type: the checker refuses that conversion (#3047).
+        HirKind::Call { args, .. } if no_readonly_in(e.ty.as_ref()) => args
+            .iter()
+            .filter(|a| !matches!(body.expr(**a).ty, Some(Ty::Readonly(_))))
+            .fold(0, |m, a| m | roots(*a)),
         HirKind::Call { args, .. } | HirKind::Make { args, .. } | HirKind::Builtin { args, .. } => {
             args.iter().fold(0, |m, a| m | roots(*a))
         }
@@ -1815,6 +1821,12 @@ fn param_roots(body: &HirBody, derived: &HashMap<LocalId, u64>, id: HirId) -> u6
         HirKind::Match { arms, .. } => arms.iter().fold(0, |m, a| m | roots(a.body)),
         _ => 0,
     }
+}
+
+/// A closed type with no `readonly` anywhere in it: a value of it holds
+/// nothing a `readonly` value lent it.
+fn no_readonly_in(ty: Option<&Ty>) -> bool {
+    ty.is_some_and(|t| crate::typechecking::ty::ftv_ty(t).is_empty() && crate::typechecking::ty::strip_readonly_deep(t) == *t)
 }
 
 /// [`param_roots`] of local `l`. A lambda's captures count as parameters
