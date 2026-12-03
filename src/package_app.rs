@@ -257,8 +257,16 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
           * releases the handle (any thread may). 0 is no handle. */\n\
          typedef uint64_t coil_handle;\n\
          int coil_handle_release(coil_handle h);\n\n\
-         /* The extern fn of that name, or NULL: cast it to its type. */\n\
-         const void *coil_export_lookup(const char *name);\n"
+         /* The extern fn of that name (in rt, or in the runtime attached to\n\
+          * this thread), or NULL: cast it to its type. */\n\
+         const void *coil_runtime_lookup(const coil_runtime *rt, const char *name);\n\
+         const void *coil_export_lookup(const char *name);\n\n\
+         /* Defined by libcoil_load (a host that loads the program as a\n\
+          * .ccoil on the JIT) rather than this library. */\n\
+         #ifdef COIL_LOAD\n\
+         coil_runtime *coil_runtime_load(const char *path);\n\
+         int coil_runtime_reload(coil_runtime *rt, const char *path);\n\
+         #endif\n"
     );
     let name = |id: u32| structs.get(id as usize).map_or_else(|| format!("coil_struct_{id}"), |l| l.name.clone());
     if !structs.is_empty() {

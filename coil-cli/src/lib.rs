@@ -12,6 +12,8 @@ use common::{
 };
 use machine::DloadGate;
 
+mod embed_api;
+
 /// Errors loading a `.ccoil` / embedded archive blob.
 #[derive(Debug)]
 pub enum LoadErr {
@@ -34,6 +36,8 @@ pub struct LoadedArchive {
     pub static_word_kinds: Vec<u8>,
     /// The bodies' MIR.
     pub native_mir: Vec<u8>,
+    /// The program's `extern fn`s.
+    pub exports: Vec<common::ArchivedExport>,
 }
 
 /// Deserialize an `ArchivedProgram` blob (from `.ccoil` or an embedded slice).
@@ -63,6 +67,7 @@ fn decode_archive(buffer: &[u8]) -> Result<LoadedArchive, LoadErr> {
         class_word_kinds: program.class_word_kinds,
         static_word_kinds: program.static_word_kinds,
         native_mir: program.native_mir,
+        exports: program.exports,
         startup: program.startup,
         main: program.main,
     })
@@ -244,6 +249,32 @@ pub fn start_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Result<Box
     let (program, start) = package_start(package, &exe, machine::native::aot_host_natives(), ffi, |_| Ok(()))?
         .ok_or_else(|| "the linked Coil package is corrupt".to_string())?;
     machine::Embedded::start(program, start).ok_or_else(|| "the linked native code does not cover the Coil program".to_string())
+}
+
+/// Start the `.ccoil` at `path` for a host application that loads it
+/// (docs/internals/embedding.md, phase 4): `jit` makes its code. Its FFI
+/// loads no library (a deny-all dload gate) for now.
+pub fn start_loaded_archive(path: &Path, jit: impl FnOnce(&[u8], &[common::ExportedFn]) -> Result<machine::embed::LoadedCode, String>) -> Result<Box<machine::Embedded>, String> {
+    let shown = path.display();
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{shown}`: {e}"))?;
+    let loaded = match load_archive_bytes(&bytes) {
+        Ok(ok) => ok,
+        Err(LoadErr::Version(v)) => {
+            return Err(format!(
+                "`{shown}` is archive version {}, which this runtime ({}) does not load: rebuild it",
+                format_archive_version(v),
+                format_archive_version(ARCHIVE_VERSION)
+            ));
+        }
+        Err(_) => return Err(format!("`{shown}` is not a Coil archive, or is from an older coil: rebuild it")),
+    };
+    let mut exports = Vec::with_capacity(loaded.exports.len());
+    for x in &loaded.exports {
+        exports.push(x.exported().ok_or_else(|| format!("`{shown}`: `extern fn {}` has a signature this runtime cannot read", x.symbol))?);
+    }
+    let (code, entries) = jit(&loaded.native_mir, &exports).map_err(|e| format!("`{shown}`: {e}"))?;
+    let (program, start) = program_start(&loaded, Some(path), Vec::new(), Some(DloadGate::deny_all()), machine::standard_host_natives(), Some(FFI_LINK.hook));
+    machine::Embedded::load(program, start, code, entries).ok_or_else(|| format!("`{shown}`: its native code does not cover the program"))
 }
 
 /// The program that ends `data` and how it starts; `Ok(None)` when `data`
