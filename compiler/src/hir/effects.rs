@@ -2258,6 +2258,12 @@ struct Flat {
 
 /// The tuple element `place` is or reaches through fields and elements
 /// (`t[0]`, `t[0].x`, `h.t[1][i]`), when it is a place inside a tuple.
+/// A value of `ty` is its own copy: a scalar or a string.
+fn passed_by_value(ty: &Ty) -> bool {
+    let ty = crate::typechecking::ty::strip_readonly(ty);
+    crate::hir::classify::is_scalar(ty) || matches!(ty, Ty::Con(n) if n == crate::typechecking::ty::STRING)
+}
+
 fn tuple_element(body: &HirBody, mut place: HirId) -> Option<HirId> {
     loop {
         match &body.expr(place).kind {
@@ -2447,7 +2453,9 @@ impl Cx<'_> {
         };
         for Passed { params, arg, ty, name } in passed {
             let hit = params & mutates;
-            if hit == 0 {
+            // A scalar or a string is passed by value: no callee changes
+            // anything of the caller's through it (#3040).
+            if hit == 0 || ty.as_ref().is_some_and(passed_by_value) {
                 continue;
             }
             let bits = self.roots(w, arg);
