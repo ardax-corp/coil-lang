@@ -99,13 +99,15 @@ deleted.
   fold in one body (`feature/locality` step 2): the stores run before the
   fold. A block stores only once its other words ran; a block that traps
   runs again lane by lane, so a panic leaves the scalar loop's stores.
-  The panic is reported at the `VecLoop` op's location, which
-  `vec_loop::trap_loc` takes from the loop body's outermost op that can
-  trap. That is the scalar loop's own site when one op can trap or the
-  others are its operands (`100 / (i - k)`, #2539). When a body has
-  several independent trapping ops, the report names the first of them,
-  whichever lane op trapped. A callee inlined into the loop has no frame
-  of its own, as at `-O1`.
+  Lane by lane, a lane's stores wait until its other words ran and its
+  fold goes back when one traps, so the trapping lane runs nothing. The
+  loop does not panic there: it stops (`VecLoop::stop`, archive 8.35,
+  #2860), returns that lane, and the scalar loop `vec_loops` kept after it
+  starts from it with the fold so far. The scalar body traps at the op
+  that does, in the frame that holds it: an inlined callee's op in the
+  callee's frame, the caller's `acc + f(i)` in the caller's, as at `-O 0`.
+  A `VecLoop` without `stop` (an archive before 8.35) still panics at the
+  op's location, `vec_loop::trap_loc`'s outermost op that can trap.
   Store loops keep the
   scalar order however the arrays alias: every read before the first
   store, one store offset `S`, no read at an offset below `S`. Runtime glue

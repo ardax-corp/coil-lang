@@ -513,7 +513,9 @@ scalar loop does or hands the rest to the runtime's lane code. In a block:
   requires of the runtime's 8-lane blocks. A reduce that stores also checks its fold
   for a trap first, so a block run again one lane at a time reads what the scalar loop
   does; one lane at a time, a trap leaves its lane untouched and the runtime's lane
-  code goes on from there with the fold so far (`vector_lanes_from`).
+  code goes on from there with the fold so far (`vector_lanes_from`). It stops at
+  that lane and returns it (`VecLoop::stop`), the op's `stop` value, where the scalar
+  loop goes on and traps (#2860); a loop that runs every lane leaves `stop` at `to`.
 - `int` `+` / `-` check overflow by the sign bits of the result and operands; `*`, `/`
   and float-to-int casts have no vector form and run per lane inside the vector (a zero
   divisor divides by `1` and flags its lane); a product with a `0` / `1` compare is a
