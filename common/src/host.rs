@@ -488,6 +488,11 @@ host_natives! {
     /// `prelude::ffi::f32_from_bits(b)`: the C `float` of the low 32 bits of
     /// `b`, widened exactly to a `float` (`Float32Buf::get`).
     231 "ffi_f32_from_bits" (1) PURE, NO_CAP, LEAF => FFI_F32_FROM_BITS_ID, FFI_F32_FROM_BITS_NATIVE;
+    /// An `#[owned]` extern's `string` result (archive 8.25): the C string
+    /// at `ptr` copied into a new string (invalid UTF-8 replaced), then
+    /// `ptr` freed with the C function at `free` (`free(ptr)` when `free`
+    /// is `0`). A null `ptr` is returned as is and nothing is freed.
+    232 "ffi_take_c_string" (2) FFI_R, NO_CAP => FFI_TAKE_C_STRING_ID, FFI_TAKE_C_STRING_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -589,7 +594,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 232);
+    assert!(HOST_NATIVES.len() == 233);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

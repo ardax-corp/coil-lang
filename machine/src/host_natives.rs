@@ -247,6 +247,8 @@ host_groups! {
     71 => |o, r| push_wiring(o, r, crate::frozen::FREEZE_WIRING);
     // Append-only after freeze: `Float32Buf`'s float bits (8.24).
     72 => |o, r| push_wiring(o, r, crate::float_bits::FLOAT_BITS_WIRING);
+    // Append-only after the float bits: `#[owned]` extern strings (8.25).
+    73 => |o, r| push_wiring(o, r, crate::c_strings::C_STRINGS_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1355,7 +1357,8 @@ mod tests {
         assert_eq!(names.get(228).map(String::as_str), Some(common::MAP_WORD_MODE_NATIVE));
         assert_eq!(names.get(229).map(String::as_str), Some(common::THREAD_FREEZE_NATIVE));
         assert_eq!(names.get(230).map(String::as_str), Some(common::FFI_F32_BITS_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::FFI_F32_FROM_BITS_NATIVE));
+        assert_eq!(names.get(231).map(String::as_str), Some(common::FFI_F32_FROM_BITS_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::FFI_TAKE_C_STRING_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1804,7 +1807,11 @@ mod tests {
             registrations.get(end + 95).map(|(n, _)| n.as_str()),
             Some(common::FFI_F32_FROM_BITS_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 96);
+        assert_eq!(
+            registrations.get(end + 96).map(|(n, _)| n.as_str()),
+            Some(common::FFI_TAKE_C_STRING_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 97);
     }
 
     #[test]
