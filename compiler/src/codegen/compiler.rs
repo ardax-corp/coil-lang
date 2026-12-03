@@ -7147,7 +7147,19 @@ impl Compiler {
                 self.reserve_program_callable_entries(children);
                 self.note_open_coroutine_callers(children);
                 self.reserve_inst_clone_labels();
-                for child in children {
+                // Classes first, as the checker takes them: a body above a
+                // class may build one (#3004).
+                let is_class = |c: &(SimpleSpan, Box<Expression<'compiler>>)| {
+                    let mut e = c.1.as_ref();
+                    while let Expression::Statement(inner) | Expression::ExprStatement(inner) | Expression::Expr(inner) | Expression::Group(inner) = e {
+                        e = inner.1.as_ref();
+                    }
+                    crate::typechecking::hoisted_decl(e)
+                };
+                for child in children.iter().filter(|c| is_class(c)) {
+                    self.do_compile(child);
+                }
+                for child in children.iter().filter(|c| !is_class(c)) {
                     self.do_compile(child);
                 }
                 self.emit_instance_clones(children);

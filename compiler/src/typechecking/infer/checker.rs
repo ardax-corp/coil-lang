@@ -2918,9 +2918,16 @@ impl Checker {
                 last_ty
             }
             Expression::Program(children) => {
+                // Classes (and the aliases they may name) first: a body
+                // above a class may name it (`new C`, `C::make()`), as it
+                // may call a function declared below (#3004).
+                let hoisted = |c: &Output| crate::typechecking::hoisted_decl(Self::pre_pass_unwrap_stmt(c).1.as_ref());
+                for child in children.iter().filter(|c| hoisted(c)) {
+                    self.infer(child);
+                }
                 let mut last_ty = unit_ty();
                 for child in children {
-                    last_ty = self.infer(child);
+                    last_ty = if hoisted(child) { unit_ty() } else { self.infer(child) };
                 }
                 last_ty
             }
@@ -19088,7 +19095,12 @@ impl Checker {
                     let arg_ty = self.infer_expecting(arg, &hinted(expected_ty));
                     let context = format!("constructor `{}::{}` argument", enum_str, variant_str);
                     self.check_readonly_payload(expected_ty, &arg_ty, &arg.0.into_range(), &context);
-                    self.unify(expected_ty, &arg_ty, &arg.0.into_range(), &context);
+                    // A scalar-backed enum is its backing word here too, as
+                    // it is for a function's argument (#2999).
+                    let want = apply_ty_prune(&self.subst, expected_ty);
+                    if self.coerce_scalar_enum_to_backing(&want, &arg_ty).is_none() {
+                        self.unify(expected_ty, &arg_ty, &arg.0.into_range(), &context);
+                    }
                 }
             }
             EnumConstructPayload::Record(parts) => {
@@ -19129,7 +19141,10 @@ impl Checker {
                     let arg_ty = self.infer_expecting(arg, &hinted(decl_ty));
                     let context = format!("constructor `{}::{}.{}` argument", enum_str, variant_str, decl_name);
                     self.check_readonly_payload(decl_ty, &arg_ty, &arg.0.into_range(), &context);
-                    self.unify(decl_ty, &arg_ty, &arg.0.into_range(), &context);
+                    let want = apply_ty_prune(&self.subst, decl_ty);
+                    if self.coerce_scalar_enum_to_backing(&want, &arg_ty).is_none() {
+                        self.unify(decl_ty, &arg_ty, &arg.0.into_range(), &context);
+                    }
                 }
                 // Check for any unknown field names (extra
                 // fields supplied at the call site).
