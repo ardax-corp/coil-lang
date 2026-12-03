@@ -1086,6 +1086,10 @@ pub struct HirFfi {
     /// An `extern` call on its words ([`MirInst::ExternCall`]): the
     /// operands are its library, function id and arguments.
     pub extern_sig: Option<super::inst::MirExternSig>,
+    /// An `#[owned]` extern: the call returns C's pointer, which
+    /// `ffi_take_c_string` copies into the `string` result and frees with
+    /// the function at this operand's address (`0`: libc `free`).
+    pub owned_free: Option<HirFfiOperand>,
 }
 
 /// How `Lower::pair_eq` compares two two-word values' words.
@@ -8791,6 +8795,23 @@ impl Lower<'_> {
             Some(ty) => Some(self.word_ty(ty).ok_or_else(|| format!("ffi result {}", ty_kind(ty)))?),
             None => return Err("ffi result".into()),
         };
+        if let Some(free) = &site.owned_free {
+            // C's pointer, then the string copied out of it and freed.
+            let raw = HirFfi { owned_free: None, ..site.clone() };
+            let Val::V(ptr) = self.ffi_call(id, &raw, Some(MirTy::I64))? else {
+                return Ok(Val::Never);
+            };
+            let Some(free) = self.ffi_operand(free)? else {
+                return Ok(Val::Never);
+            };
+            let s = self.at_expr(id, |l| l.b.ins_host_invoke_as(common::FFI_TAKE_C_STRING_ID, vec![ptr, free], 0, ret).map_err(mir))?;
+            return Ok(Val::V(s));
+        }
+        self.ffi_call(id, site, ret)
+    }
+
+    /// An FFI call whose result is the word `ret` (none for a void call).
+    fn ffi_call(&mut self, id: HirId, site: &HirFfi, ret: Option<MirTy>) -> Result<Val, Refusal> {
         let mut words = Vec::with_capacity(site.operands.len());
         for op in &site.operands {
             let Some(w) = self.ffi_operand(op)? else {

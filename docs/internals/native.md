@@ -243,7 +243,10 @@ native code reloads its words.
   the runtime's call must make one instead (an interior NUL, an empty buffer, a
   buffer that is also another argument, an array that may hold references or
   a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A
-  returned C string becomes a coil string (`coil_native_ffi_str`). Nothing collects
+  returned C string becomes a coil string (`coil_native_ffi_str`); an `#[owned]`
+  extern's is declared `ptr` instead, and its call site copies and frees it with
+  HostInvoke `ffi_take_c_string` (the free function's `__ext_addr_*` word, or `0`
+  for `free`), the same in every engine. Nothing collects
   during native code, so a lent buffer stays put. An `extern struct` argument or
   result (a record) goes direct too when its fields are numbers and bools: the
   signature carries each struct's C layout (`MirExternSig::structs`, MIR format 20),
