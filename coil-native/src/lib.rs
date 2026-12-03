@@ -6331,9 +6331,63 @@ impl<'a> Lower<'a> {
                 ));
                 let out = self.b.ins().stack_addr(types::I64, out_slot, 0);
                 let helper = if pair.is_some() { self.fn_entry_pair } else { self.fn_entry };
+                let (direct, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                // The body's entry, and the words it reads.
+                self.b.append_block_param(direct, types::I64);
+                self.b.append_block_param(direct, types::I64);
+                // A function value with nothing captured, a code offset or
+                // one that lives as long as the program: a body that takes
+                // exactly the words given is entered on the words as they
+                // are (`NativeCode::fast`), with no runtime call.
+                if pair.is_none() && *dicts == 0 {
+                    use machine::native::{FAST_ARITY_SHIFT, FN_CACHE_SLOTS, NATIVE_CTX_FAST, NATIVE_CTX_FAST_LEN, NATIVE_CTX_FN_CACHE, NATIVE_CTX_GC_EPOCH, NATIVE_CTX_HOST_CALLS};
+                    let t = MemFlagsData::trusted();
+                    let (table, cache, check, go, call_helper) =
+                        (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+                    self.b.append_block_param(check, types::I64);
+                    let len = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_FAST_LEN);
+                    let within = self.b.ins().icmp(IntCC::UnsignedLessThan, c, len);
+                    self.b.ins().brif(within, table, &[], cache, &[]);
+                    self.b.switch_to_block(table);
+                    let base = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_FAST);
+                    let at = self.b.ins().ishl_imm_u(c, 3);
+                    let at = self.b.ins().iadd(base, at);
+                    let word = self.b.ins().load(types::I64, t, at, 0);
+                    self.b.ins().jump(check, &[word.into()]);
+                    // A function value that lives as long as the program
+                    // (a lambda with nothing captured) the runtime has
+                    // entered before (`NativeCtx::fn_cache`).
+                    self.b.switch_to_block(cache);
+                    let slot = self.b.ins().ushr_imm_u(c, 4);
+                    let slot = self.b.ins().band_imm_u(slot, (FN_CACHE_SLOTS - 1) as i64);
+                    let slot = self.b.ins().ishl_imm_u(slot, 4);
+                    let slot = self.b.ins().iadd(self.ctx, slot);
+                    let key = self.b.ins().load(types::I64, t, slot, NATIVE_CTX_FN_CACHE);
+                    let word = self.b.ins().load(types::I64, t, slot, NATIVE_CTX_FN_CACHE + 8);
+                    let hit = self.b.ins().icmp(IntCC::Equal, key, c);
+                    self.b.ins().brif(hit, check, &[word.into()], call_helper, &[]);
+                    self.b.switch_to_block(check);
+                    let word = self.b.block_params(check)[0];
+                    let arity = self.b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
+                    let fits = self.b.ins().icmp_imm_s(IntCC::Equal, arity, values as i64);
+                    let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
+                    let ok = self.b.ins().band(fits, some);
+                    self.b.ins().brif(ok, go, &[], call_helper, &[]);
+                    self.b.switch_to_block(go);
+                    let entry = self.b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
+                    // As the helper does: the caller checks for a collection,
+                    // and rooted words are read again.
+                    for off in [NATIVE_CTX_HOST_CALLS, NATIVE_CTX_GC_EPOCH] {
+                        let v = self.b.ins().load(types::I64, t, self.ctx, off);
+                        let v = self.b.ins().iadd_imm_s(v, 1);
+                        self.b.ins().store(t, v, self.ctx, off);
+                    }
+                    self.b.ins().jump(direct, &[entry.into(), p.into()]);
+                    self.b.set_cold_block(call_helper);
+                    self.b.switch_to_block(call_helper);
+                }
                 let ec = self.b.ins().call(helper, &[self.ctx, c, p, nv, out]);
                 let entry = self.b.inst_results(ec)[0];
-                let (direct, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 self.b.append_block_param(join, types::I64);
                 // A two-word result: the twin's words join `both`; a one-word
                 // result reaches `join` and goes through `unpair`.
@@ -6343,8 +6397,9 @@ impl<'a> Lower<'a> {
                     self.b.append_block_param(both, types::I64);
                     both
                 });
-                self.b.ins().brif(entry, direct, &[], slow, &[]);
+                self.b.ins().brif(entry, direct, &[entry.into(), out.into()], slow, &[]);
                 self.b.switch_to_block(direct);
+                let (entry, out) = (self.b.block_params(direct)[0], self.b.block_params(direct)[1]);
                 if let Some(both) = both {
                     let (twin, canon) = (self.b.create_block(), self.b.create_block());
                     let bit = self.b.ins().stack_load(types::I64, types::I64, out_slot, (machine::native::FN_ENTRY_WORDS * 8) as i32);

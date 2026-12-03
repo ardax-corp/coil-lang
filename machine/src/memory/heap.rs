@@ -1671,6 +1671,14 @@ impl Heap {
         (header.kind.get() == 12).then(|| unsafe { Gc::from_addr(addr) })
     }
 
+    /// Whether the function value `f` lives as long as the program
+    /// ([`Self::immortal_plain_fn`]): its address is never reused.
+    pub fn fn_is_immortal(f: Gc<ObjFn>) -> bool {
+        // SAFETY: every kind shares the `repr(C)` header at the slot start.
+        let header = unsafe { &*(f.as_ptr() as *const GcHeader) };
+        header.count.load(Ordering::Relaxed) == COUNT_IMMORTAL
+    }
+
     /// The string object at `addr`, for a word whose static type is
     /// `string`: a range check and the header kind, as [`Self::fn_at`]
     /// reads a function. `None` for anything else.

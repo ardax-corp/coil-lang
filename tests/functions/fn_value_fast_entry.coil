@@ -1,0 +1,90 @@
+// Native code enters a function value with nothing captured (a named
+// function or a lambda that lives as long as the program) without a
+// runtime call once it has been entered before. Many such values called
+// in turn, beside values that capture, each still runs its own body with
+// the arguments given.
+use tests::assert;
+
+fn add_one(int x) -> int {
+    return x + 1;
+}
+
+fn pick(int a, int b, int c) -> int {
+    return a * 100 + b * 10 + c;
+}
+
+fn table() -> Vec<fn(int) -> int> {
+    let fs: Vec<fn(int) -> int> = Vec::new();
+    fs.push(fn (int c) => c + 0);
+    fs.push(fn (int c) => c + 1);
+    fs.push(fn (int c) => c + 2);
+    fs.push(fn (int c) => c + 3);
+    fs.push(fn (int c) => c + 4);
+    fs.push(fn (int c) => c + 5);
+    fs.push(fn (int c) => c + 6);
+    fs.push(fn (int c) => c + 7);
+    fs.push(fn (int c) => c + 8);
+    fs.push(fn (int c) => c + 9);
+    fs.push(fn (int c) => c + 10);
+    fs.push(fn (int c) => c + 11);
+    fs.push(fn (int c) => c + 12);
+    fs.push(fn (int c) => c + 13);
+    fs.push(fn (int c) => c + 14);
+    fs.push(fn (int c) => c + 15);
+    fs.push(fn (int c) => c + 16);
+    fs.push(fn (int c) => c + 17);
+    fs.push(fn (int c) => c + 18);
+    fs.push(fn (int c) => c + 19);
+    return fs;
+}
+
+test("many lambdas without captures called in turn") {
+    let fs = table();
+    let round = 0;
+    while round < 50 {
+        let j = 0;
+        while j < fs.len() {
+            assert!(fs[j](round) == round + j);
+            j += 1;
+        }
+        round += 1;
+    }
+}
+
+test("lambdas without captures beside lambdas that capture") {
+    let fs: Vec<fn(int) -> int> = Vec::new();
+    let k = 0;
+    while k < 8 {
+        let m = k * 7;
+        fs.push(fn (int c) use (m) => c + m);
+        fs.push(fn (int c) => c * 2);
+        k += 1;
+    }
+    let round = 0;
+    while round < 20 {
+        let j = 0;
+        while j < fs.len() {
+            let want = if j % 2 == 0 {
+                round + (j / 2) * 7
+            } else {
+                round * 2
+            };
+            assert!(fs[j](round) == want);
+            j += 1;
+        }
+        round += 1;
+    }
+}
+
+test("named functions and lambdas of several arities") {
+    let one: fn(int) -> int = add_one;
+    let three: fn(int, int, int) -> int = pick;
+    let two: fn(int, int) -> int = fn (int a, int b) => a - b;
+    let i = 0;
+    while i < 100 {
+        assert!(one(i) == i + 1);
+        assert!(three(1, 2, i % 10) == 120 + i % 10);
+        assert!(two(i, 3) == i - 3);
+        i += 1;
+    }
+}

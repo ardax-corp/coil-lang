@@ -112,13 +112,34 @@ pub struct NativeCtx {
     /// has no homes). [`coil_native_yield`] takes both.
     pub gen_homes: u64,
     pub gen_mask: u64,
+    /// [`NativeCode::fast`] of [`Self::code`] when a function value may
+    /// enter its body from native code with no runtime call (code, heap
+    /// and machine set, no engine entry data), with its length; null and
+    /// `0` otherwise.
+    pub fast: *const u64,
+    pub fast_len: u64,
+    /// Function values that live as long as the program (a lambda with
+    /// nothing captured), by `(addr >> 4) % FN_CACHE_SLOTS`: the address
+    /// and its [`NativeCode::fast`] word, filled by
+    /// [`coil_native_fn_entry`]; native code enters a hit's body as it
+    /// does a code offset's.
+    pub fn_cache: [[u64; 2]; FN_CACHE_SLOTS],
 }
+
+/// Slots of [`NativeCtx::fn_cache`].
+pub const FN_CACHE_SLOTS: usize = 16;
+pub const NATIVE_CTX_FN_CACHE: i32 = std::mem::offset_of!(NativeCtx, fn_cache) as i32;
 
 /// [`NativeCtx::gen_homes`] of a generator frame without homes: it owns
 /// nothing while suspended.
 pub const GEN_FRAME_EMPTY: u64 = 8;
 pub const NATIVE_CTX_GEN_HOMES: i32 = std::mem::offset_of!(NativeCtx, gen_homes) as i32;
 pub const NATIVE_CTX_GEN_MASK: i32 = std::mem::offset_of!(NativeCtx, gen_mask) as i32;
+/// Byte offsets of [`NativeCtx::fast`], [`NativeCtx::fast_len`],
+/// [`NativeCtx::host_calls`] and [`NativeCtx::gc_epoch`].
+pub const NATIVE_CTX_FAST: i32 = std::mem::offset_of!(NativeCtx, fast) as i32;
+pub const NATIVE_CTX_FAST_LEN: i32 = std::mem::offset_of!(NativeCtx, fast_len) as i32;
+pub const NATIVE_CTX_HOST_CALLS: i32 = std::mem::offset_of!(NativeCtx, host_calls) as i32;
 
 /// The host-native groups an AOT executable links ([`install_aot_host_groups`]).
 static AOT_HOST_GROUPS: std::sync::OnceLock<Vec<(crate::host_natives::HostPush, u32, u32)>> = std::sync::OnceLock::new();
@@ -470,6 +491,9 @@ impl NativeCtx {
             code: std::ptr::null(),
             gen_homes: 0,
             gen_mask: 0,
+            fast: std::ptr::null(),
+            fast_len: 0,
+            fn_cache: [[0; 2]; FN_CACHE_SLOTS],
         }
     }
 
@@ -607,6 +631,12 @@ pub struct NativeSite {
 pub struct NativeCode {
     /// `by_pc[pc]` is `index + 1` into `entries`, or `0`.
     by_pc: Vec<u32>,
+    /// By pc: the entry of a body a function value with nothing captured
+    /// enters as [`coil_native_fn_entry`] does, with its arity in the top
+    /// byte (native code takes it when a call passes exactly that many
+    /// words); `0` for a pc that needs the helper (no body, a generator,
+    /// engine data, more than [`FN_ENTRY_WORDS`] words).
+    fast: Vec<u64>,
     entries: Vec<NativeEntry>,
     sites: Vec<NativeSite>,
     /// Every body of the program compiled: the driver can run all of it.
@@ -627,7 +657,14 @@ impl NativeCode {
                 *slot = kept.len() as u32;
             }
         }
-        Self { by_pc, entries: kept, sites, complete: true, keep: None }
+        let mut fast = vec![0u64; code_len];
+        for e in &kept {
+            let word = e.entry as usize as u64;
+            if !e.generator && e.data == 0 && e.reads <= e.arity && usize::from(e.arity) <= FN_ENTRY_WORDS && word >> FAST_ARITY_SHIFT == 0 {
+                fast[e.pc as usize] = word | (u64::from(e.arity) << FAST_ARITY_SHIFT);
+            }
+        }
+        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None }
     }
 
     /// The code, keeping `owner` alive with it: an engine's entries point
@@ -893,6 +930,15 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
         ctx.resume_how = how;
     }
     ctx.entry_data = entry.data as u64;
+    // SAFETY: the driver keeps the code for the whole run.
+    if let Some(code) = unsafe { ctx.code.as_ref() }
+        && !ctx.heap.is_null()
+        && !ctx.machine.is_null()
+        && ctx.entry_data == 0
+    {
+        ctx.fast = code.fast.as_ptr();
+        ctx.fast_len = code.fast.len() as u64;
+    }
     // A speculative job's call can be cancelled: its stack limit is
     // poisoned then (#2442). Listed until the call returns.
     let cancel = crate::thread::CallGuard::enter(&raw mut ctx.stack_limit);
@@ -2624,6 +2670,14 @@ unsafe fn fn_entry(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, o
             return 0;
         }
         let caps = f.captures.len();
+        if !pair
+            && caps == 0
+            && crate::memory::Heap::fn_is_immortal(gc)
+            && let Some(&word) = code.fast.get(f.entry as usize)
+            && word >> FAST_ARITY_SHIFT == n as u64
+        {
+            c.fn_cache[(callee as usize >> 4) % FN_CACHE_SLOTS] = [callee, word];
+        }
         let len = caps + n;
         let Some(w) = words.get_mut(..len) else { return 0 };
         for (w, v) in w.iter_mut().zip(f.captures.iter().map(|v| v.bits()).chain(given.iter().copied())) {
@@ -2663,6 +2717,9 @@ unsafe fn fn_entry(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, o
 
 /// The words [`coil_native_fn_entry`] writes at most.
 pub const FN_ENTRY_WORDS: usize = 16;
+
+/// Where [`NativeCode::fast`] keeps an entry's arity.
+pub const FAST_ARITY_SHIFT: u32 = 56;
 
 /// `ResumeCoro`: resume a generator ([`NativeHost::resume`]).
 ///
