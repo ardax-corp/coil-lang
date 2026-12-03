@@ -940,6 +940,7 @@ impl<'a> Driver<'a> {
                 let (lib, func) = (arg(0).bits(), arg(1).as_int() as usize);
                 let call_args = args.get(2..2 + n).unwrap_or_default();
                 let tags = (operand & (1 << 16) != 0).then(|| args.get(2 + n..).unwrap_or_default().iter().map(|v| crate::runtime_ffi::ffi_type_from_value(v, &d.rt.heap)).collect::<Vec<_>>());
+                crate::foreign::register(d);
                 let out = d.rooted(ctx, |d| {
                     let me = std::ptr::from_mut(d).cast::<c_void>();
                     let mut callback = |offset: u32, aux: u32| crate::ffi::make_callback(me, offset, aux, Driver::ffi_callback);
@@ -961,6 +962,7 @@ impl<'a> Driver<'a> {
             }
             _ => {
                 let call = crate::runtime_ffi::FfiCall::from_words(&d.rt.heap, args);
+                crate::foreign::register(d);
                 d.rooted(ctx, |d| {
                     // A callback the C function makes runs that body natively.
                     let me = std::ptr::from_mut(d).cast::<c_void>();
@@ -1016,7 +1018,11 @@ impl<'a> Driver<'a> {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
         match op {
-            crate::native::CB_ENTER => u64::from(std::mem::replace(&mut d.panicked, false)),
+            crate::native::CB_ENTER => {
+                // C may keep a callback and call it on a thread of its own.
+                crate::foreign::register(d);
+                u64::from(std::mem::replace(&mut d.panicked, false))
+            }
             crate::native::CB_LEAVE => {
                 let panicked = d.panicked;
                 d.panicked |= a != 0;
@@ -1040,10 +1046,14 @@ impl<'a> Driver<'a> {
     /// ([`crate::ffi::ProgramCallFn`]): its C result word. A panic in it
     /// stays on the driver, which reports it when the C call returns.
     unsafe fn ffi_callback(raw: *mut c_void, offset: u32, aux: u32, args: *const u64, len: usize) -> u64 {
-        // SAFETY: the driver made the callback and runs the C call.
-        let d = unsafe { Self::from_raw(raw) };
         // SAFETY: the trampoline passes the callback's argument words.
         let words = unsafe { std::slice::from_raw_parts(args, len) };
+        if !crate::thread::driver_bound_here(raw.cast()) {
+            // C called it on a thread of its own.
+            return crate::foreign::callback(offset, aux, words);
+        }
+        // SAFETY: the driver made the callback and runs the C call, on this thread.
+        let d = unsafe { Self::from_raw(raw) };
         d.callback(offset, aux, words)
     }
 

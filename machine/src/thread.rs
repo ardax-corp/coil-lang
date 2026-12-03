@@ -1041,6 +1041,12 @@ fn host_call_function(entry: u32, args: &[Value]) -> Result<Value, ThreadErrorTa
     Ok(unsafe { (call_fn)(raw, entry, args) })
 }
 
+/// Whether the driver at `raw` is the one bound on this thread
+/// ([`HostStateGuard::enter_driver`]): false on a thread C started.
+pub(crate) fn driver_bound_here(raw: *mut ()) -> bool {
+    HOST_STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.raw == raw))
+}
+
 fn host_spawn_context() -> Result<ThreadSpawnContext, ThreadErrorTag> {
     HOST_STATE.with(|c| {
         c.borrow()
@@ -1743,7 +1749,7 @@ pub struct StdStreamCopy {
 /// cyclic graph), starts zeroed.
 /// `read`: for a compiler-made fork, which only reads them (B2.4): each
 /// static goes by pointer when it can ([`share_root`]), else it is copied.
-fn copy_statics_out(heap: &Heap, words: &[u64], kinds: &[u8], read: bool) -> Vec<Option<SpawnArg>> {
+pub(crate) fn copy_statics_out(heap: &Heap, words: &[u64], kinds: &[u8], read: bool) -> Vec<Option<SpawnArg>> {
     words
         .iter()
         .enumerate()
