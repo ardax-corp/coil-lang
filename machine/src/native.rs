@@ -2992,8 +2992,8 @@ pub const FFI_ARG_SHARED: u64 = 1 << 8;
 
 thread_local! {
     /// The copies the pointer arguments of the direct extern call on this
-    /// thread made, until [`coil_native_ffi_done`]. No coil code runs
-    /// between the two (a program that may call back passes only strings).
+    /// thread made, until [`coil_native_ffi_done`]. A callback that runs
+    /// between the two has copies of its own ([`own_ffi_copies`]).
     static FFI_COPIES: std::cell::RefCell<crate::ffi::DirectCopies> = std::cell::RefCell::new(crate::ffi::DirectCopies::default());
 }
 
@@ -3172,7 +3172,17 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
     if c.machine.is_null() {
         return 0;
     }
-    unsafe { (c.host.callback)(c.machine, ctx, CB_CALL, pc, aux, words, n as usize) }
+    own_ffi_copies(|| unsafe { (c.host.callback)(c.machine, ctx, CB_CALL, pc, aux, words, n as usize) })
+}
+
+/// `run` with [`FFI_COPIES`] of its own: a callback's extern calls make
+/// and write back their copies while the call that C runs it from still
+/// holds its own, which it writes back once C returns.
+fn own_ffi_copies(run: impl FnOnce() -> u64) -> u64 {
+    let outer = FFI_COPIES.take();
+    let r = run();
+    FFI_COPIES.set(outer);
+    r
 }
 
 /// An `extern fn`'s C entry: the host application calls the body at `pc`
@@ -3194,7 +3204,7 @@ pub unsafe extern "C" fn coil_native_export(pc: u64, sig: u64, words: *const u64
         if c.machine.is_null() {
             return 0;
         }
-        return unsafe { (c.host.callback)(c.machine, ctx, CB_EXPORT, pc, sig, words, n as usize) };
+        return own_ffi_copies(|| unsafe { (c.host.callback)(c.machine, ctx, CB_EXPORT, pc, sig, words, n as usize) });
     }
     let e = crate::embed::attached();
     if e.is_null() {

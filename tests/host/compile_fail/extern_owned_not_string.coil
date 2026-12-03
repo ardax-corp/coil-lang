@@ -1,0 +1,7 @@
+// @expected E0403 — `#[owned]` frees a string result, and this one is an int.
+extern "sum" {
+    #[owned]
+    fn sum(int a, int b) -> int;
+}
+
+fn main() {}

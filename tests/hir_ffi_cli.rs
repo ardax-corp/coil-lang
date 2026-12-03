@@ -385,7 +385,7 @@ fn extern_byte_buffer_params() {
     std::fs::write(
         &src,
         r#"
-use ffi::types::{Bytes, ConstBytes};
+use ffi::types::{Bytes, ConstBytes, Float32Buf};
 use string::{format, to_bytes};
 
 extern "sum" {
@@ -395,6 +395,8 @@ extern "sum" {
     fn scale_ints(Vec<int> xs, int n, int k);
     fn sum_array(Vec<int> xs, int n) -> int;
     fn scale_doubles(Vec<float> xs, int n, float k);
+    fn scale_floats(Bytes xs, int n, float32 k);
+    fn sum_floats(ConstBytes xs, int n) -> float;
 }
 
 fn main() {
@@ -441,6 +443,12 @@ fn main() {
     scale_ints(big, 1000, 3);
     if big[999] != 21 || sum_array(big, 1000) != 21 {
         panic "large Vec<int> write failed";
+    }
+    // A Float32Buf is a C `float *` through a byte parameter.
+    let f = Float32Buf::from([1.5, -2.0, 0.25]);
+    scale_floats(f.bytes(), f.len(), 4.0);
+    if f.get(0) != 6.0 || f.get(1) != -8.0 || f.get(2) != 1.0 || sum_floats(f.bytes(), 3) != -1.0 {
+        panic "Float32Buf as float* failed";
     }
     // A function returning an `Option` / `Result` around an extern's int
     // result: the int cannot hold the buffer, so the caller does not share
@@ -529,5 +537,162 @@ fn main() {
         .expect("coil compile");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("E0107"), "readonly Bytes argument compiled: {err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// An `#[owned]` extern's string result is copied, then freed: with the
+/// library's own function (`#[owned(free = "sum_free")]`, which counts
+/// its calls) or with `free`. A null result frees nothing.
+#[test]
+fn extern_owned_string_results() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_extern_owned_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("owned.coil");
+    std::fs::write(
+        &src,
+        r##"
+extern "sum" {
+    #[owned(free = "sum_free")]
+    fn owned_greeting(string name) -> string;
+    #[owned]
+    fn owned_plain(string name) -> string;
+    fn sum_free(ptr p);
+    fn sum_free_count() -> int;
+}
+
+fn main() {
+    let i = 0;
+    while i < 1000 {
+        if owned_greeting("coil") != "hello, coil" {
+            panic "owned string copy failed";
+        }
+        i = i + 1;
+    }
+    if sum_free_count() != 1000 {
+        panic "owned string not freed with sum_free";
+    }
+    if owned_plain("x") != "plain x" || sum_free_count() != 1000 {
+        panic "#[owned] with free failed";
+    }
+}
+"##,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A program whose C code calls back passes buffers and structs too: a
+/// `Bytes` buffer C fills after a callback that makes extern calls with
+/// buffers of its own, a C `double *` array, and a struct too large for
+/// registers as an argument and a result (#3021).
+#[test]
+fn callback_program_buffers_and_structs() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_cb_buffers_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("cb_buffers.coil");
+    std::fs::write(
+        &src,
+        r#"
+use ffi::types::{Bytes, ConstBytes};
+use string::{to_bytes};
+
+extern struct Triple {
+    a: int,
+    b: int,
+    c: int,
+};
+
+extern "sum" {
+    fn fill_after_cb(Bytes buf, int n, int v, fn(int n) -> int cb) -> int;
+    fn fill_bytes(Bytes buf, int n, int v);
+    fn sum_bytes(ConstBytes buf, int n) -> int;
+    fn scale_doubles(Vec<float> xs, int n, float k);
+    fn triple_rot(Triple t) -> Triple;
+    fn triple_sum(int k, Triple t) -> int;
+}
+
+fn inner(int n) -> int {
+    let w: Vec<byte> = to_bytes("..");
+    fill_bytes(w, 2, 65);
+    let t = triple_rot({ a: n, b: 2, c: 3 });
+    return sum_bytes(w, 2) + t.c;
+}
+
+fn main() {
+    let v: Vec<byte> = to_bytes("abc");
+    let r = fill_after_cb(v, 3, 120, inner);
+    if r != 65 + 65 + 3 {
+        panic "callback's own buffers failed";
+    }
+    if v[0] != (120 as byte) || v[2] != (120 as byte) {
+        panic "Bytes write around a callback failed";
+    }
+    let fs = [1.5, 2.5];
+    scale_doubles(fs, 2, 2.0);
+    if fs[0] != 3.0 || fs[1] != 5.0 {
+        panic "Vec<float> in a callback program failed";
+    }
+    let t = triple_rot({ a: 1, b: 2, c: 3 });
+    if t.a != 2 || t.b != 3 || t.c != 1 || triple_sum(2, t) != 12 {
+        panic "large struct in a callback program failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
     let _ = std::fs::remove_dir_all(&tmp);
 }

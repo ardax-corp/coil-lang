@@ -7561,11 +7561,23 @@ impl Compiler {
                         }
                     }
                     let arity = arg_type_tags.len() as u32;
-                    let (ret_tag, ret_aux) = decl
+                    let (mut ret_tag, mut ret_aux) = decl
                         .returns
                         .as_ref()
                         .and_then(|r| ffi_type_tag_from_output(&self.checker, r))
                         .unwrap_or((tag::VOID, 0));
+                    // `#[owned]`: C's pointer comes back as is, and the call
+                    // site copies and frees it (`ffi_take_c_string`).
+                    if let Some(Ok(owned)) = decl.owned_free()
+                        && ret_tag == tag::STRING
+                    {
+                        (ret_tag, ret_aux) = (tag::PTR, 0);
+                        let free = match owned {
+                            parser::ast::OwnedFree::Libc => None,
+                            parser::ast::OwnedFree::Named(name) => Some(name.to_string()),
+                        };
+                        self.extern_owned.insert(fn_id_slot, free);
+                    }
                     // DeclareFFI: bit 16 = C varargs.
                     let mut operand = arity & 0xFFFF;
                     if decl.variadic {

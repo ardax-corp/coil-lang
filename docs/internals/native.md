@@ -243,7 +243,10 @@ native code reloads its words.
   the runtime's call must make one instead (an interior NUL, an empty buffer, a
   buffer that is also another argument, an array that may hold references or
   a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A
-  returned C string becomes a coil string (`coil_native_ffi_str`). Nothing collects
+  returned C string becomes a coil string (`coil_native_ffi_str`); an `#[owned]`
+  extern's is declared `ptr` instead, and its call site copies and frees it with
+  HostInvoke `ffi_take_c_string` (the free function's `__ext_addr_*` word, or `0`
+  for `free`), the same in every engine. Nothing collects
   during native code, so a lent buffer stays put. An `extern struct` argument or
   result (a record) goes direct too when its fields are numbers and bools: the
   signature carries each struct's C layout (`MirExternSig::structs`, MIR format 20),
@@ -300,9 +303,14 @@ native code reloads its words.
   a callback and run it during a later call, `may_call_back`), every direct extern call goes through a trampoline
   per call shape, `coil_cb_call_<k>`: it calls `coil_native_cb_enter` (which makes
   this thread's context the one a callback runs on), calls C, and then
-  `coil_native_cb_leave`, which reports a panic in a callback as the call's. A call
-  with a pointer argument other than a C string (`bytes`, `Vec`, a struct) still goes
-  through the runtime there. A call into `sum` costs about 3.5 ns direct against 270 ns through
+  `coil_native_cb_leave`, which reports a panic in a callback as the call's. The
+  shape carries the special parameters (a struct copied onto the stack,
+  `StructArgument`, and a struct result's hidden pointer, `StructReturn`), which the
+  trampoline forwards as they are. A buffer argument there is a copy
+  (`FFI_ARG_SHARED`), written back after the call, as the runtime's call makes it:
+  coil code may grow or drop the buffer while C holds the pointer. A callback runs
+  with copies of its own (`own_ffi_copies`), so its extern calls leave the outer
+  call's in place (#3021). A call into `sum` costs about 3.5 ns direct against 270 ns through
   `invoke` on a tuple, and about 10 ns against 125 ns through the trampoline in a
   program that may call back; one passing a 12-byte string about 40 ns against
   315 ns; one passing a 16-byte struct about 18 ns against 400 ns through the

@@ -890,7 +890,8 @@ impl Compiler {
                     if arity_ok && 2 + items.len() + tags <= crate::mir::EXTERN_CALL_MAX_WORDS {
                         let mut operands = vec![O::Static(lib), O::Static(func), O::Static(addr)];
                         operands.extend(items);
-                        return Some(crate::mir::HirFfi { op: MirFfiOp::Invoke, operand: 0, operands, unwrap: true, niche: None, extern_sig: Some(sig) });
+                        let owned_free = self.extern_owned_free(func);
+                        return Some(crate::mir::HirFfi { op: MirFfiOp::Invoke, operand: 0, operands, unwrap: true, niche: None, extern_sig: Some(sig), owned_free });
                     }
                     operands.extend([O::Static(lib), O::Static(func), O::Tuple(items)]);
                 } else {
@@ -955,7 +956,24 @@ impl Compiler {
             Rep::Word(ValueLayout::Boxed) => None,
             _ => return None,
         };
-        Some(crate::mir::HirFfi { op, operand, operands, unwrap, niche, extern_sig: None })
+        let owned_free = match builtin {
+            HirBuiltin::Ffi { func, .. } => self.extern_owned_free(func),
+            _ => None,
+        };
+        Some(crate::mir::HirFfi { op, operand, operands, unwrap, niche, extern_sig: None, owned_free })
+    }
+
+    /// An `#[owned]` extern's free function, as the operand of its address:
+    /// the named extern's address slot, or `0` for libc `free`.
+    fn extern_owned_free(&self, func: u32) -> Option<crate::mir::HirFfiOperand> {
+        use crate::mir::HirFfiOperand as O;
+        Some(match self.extern_owned.get(&func)? {
+            None => O::Const(0),
+            Some(name) => {
+                let (_, fn_slot) = self.extern_runtime_functions.get(name)?;
+                O::Static(self.extern_signatures.get(fn_slot)?.1)
+            }
+        })
     }
 
     /// The user `into_iter` / `next` entries `for` loop `id` calls, as

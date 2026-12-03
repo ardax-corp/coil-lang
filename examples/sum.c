@@ -29,6 +29,8 @@
 /// that name `sum` to it.
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int64_t sum(int64_t a, int64_t b) {
@@ -446,4 +448,54 @@ P2 p2_swap(P2 p) {
 /* Scale `n` doubles in place (a Vec<float> lent as double*). */
 void scale_doubles(double *xs, int64_t n, double k) {
     for (int64_t i = 0; i < n; i++) xs[i] *= k;
+}
+
+/* A Float32Buf's elements as float*: scale in place, and sum. */
+void scale_floats(float *xs, int64_t n, float k) {
+    for (int64_t i = 0; i < n; i++) xs[i] *= k;
+}
+
+double sum_floats(const float *xs, int64_t n) {
+    double s = 0;
+    for (int64_t i = 0; i < n; i++) s += xs[i];
+    return s;
+}
+
+/* Strings the caller owns (`#[owned]`): one freed with the library's own
+   `sum_free`, which counts its calls, and one with plain `free`. */
+static int64_t sum_freed = 0;
+
+char *owned_greeting(const char *name) {
+    size_t n = strlen(name) + 8;
+    char *s = malloc(n);
+    snprintf(s, n, "hello, %s", name);
+    return s;
+}
+
+char *owned_plain(const char *name) {
+    size_t n = strlen(name) + 7;
+    char *s = malloc(n);
+    snprintf(s, n, "plain %s", name);
+    return s;
+}
+
+char *owned_none(void) {
+    return NULL;
+}
+
+void sum_free(void *p) {
+    if (p) sum_freed++;
+    free(p);
+}
+
+int64_t sum_free_count(void) {
+    return sum_freed;
+}
+
+/* Run `cb(n)`, then fill `buf` with `v`: `cb` may make extern calls of
+   its own, with buffers of its own, while this call holds `buf`. */
+int64_t fill_after_cb(uint8_t *buf, int64_t n, int64_t v, int64_fn_int64 cb) {
+    int64_t r = cb(n);
+    for (int64_t i = 0; i < n; i++) buf[i] = (uint8_t)v;
+    return r;
 }

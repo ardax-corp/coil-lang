@@ -207,7 +207,7 @@ coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: loo
   `coil-rt` through `coil_cli::embed_api!`, which defines the functions in
   each library's own crate, so they are its exported symbols. A host links
   one of the two.
-- **Archive.** 8.24 keeps the program's exports (`ArchivedExport`: C name,
+- **Archive.** 8.26 keeps the program's exports (`ArchivedExport`: C name,
   function key, `ExportSig` word, struct layout ids), which `coil compile`
   writes from `Pipeline::exports`. A program without `main` compiles as a
   library does.
@@ -239,6 +239,36 @@ coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: loo
   (the host declares the entries itself, or includes the header `coil
   package --emit lib` writes for the same program with `COIL_LOAD`
   defined, which declares the loader's two functions); the code cache.
+
+## Phase 2b: extern structs by pointer
+
+```coil
+extern struct Body {
+    at: Vec2,
+    mass: int32,
+};
+
+extern fn step(Body b, float dt) -> Body { ... }   // void step(const Body *, double, Body *out);
+```
+
+- **Types.** An `extern struct`'s name is the type of its record anywhere
+  (`Checker::parse_type_name_str_with_range`), as an `extern` signature
+  already read it. Top-level extern structs are registered before
+  signatures (`pre_register_extern_structs`), so a function above the
+  declaration may name one.
+- **Signature.** `ExportType::Struct(layout id)`. The word has code 7 for
+  it; the ids do not fit, so the C entry stores them after its argument
+  words (`thunk_body`'s `extra`) and `native::export_words` reads them back
+  (`ExportSig::with_struct_ids`).
+- **In.** A parameter is `const T *`: `Driver::export_struct_in` makes a
+  record of its bytes (`ffi::unpack_struct_from`, the layout the program's
+  start installed), owned for the call. Null fails the call.
+- **Out.** A struct result adds a trailing `T *out` parameter and the C
+  function returns `void`: `export_struct_out` packs the record there
+  (`ffi::pack_struct_into`).
+- **Header.** `--emit` writes a `typedef struct` per extern struct from
+  `Pipeline::archived_struct_layouts`, the layout the runtime uses (C's
+  natural alignment).
 
 ## Design
 

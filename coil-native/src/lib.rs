@@ -2159,49 +2159,53 @@ enum CArg {
     Callback(u32),
 }
 
-/// The C types of a direct extern call's signature as it is made: its
-/// parameters (padding and a variadic call's address included) and
-/// results. A call that a C callback may interrupt goes through one
-/// trampoline per shape ([`define_callbacks`]).
-type CShape = (Vec<Type>, Vec<Type>);
+/// The C signature of a direct extern call as it is made: its parameters
+/// (a struct result's hidden pointer, padding, a struct copied onto the
+/// stack and a variadic call's address included) and results. A call that
+/// a C callback may interrupt goes through one trampoline per shape
+/// ([`define_callbacks`]), which forwards the special parameters as they
+/// are.
+type CShape = (Vec<AbiParam>, Vec<Type>);
 
 /// [`CShape`] of a direct call passing `params` and taking `ret` (`va` for
 /// a variadic one with `nfixed` declared parameters), as
-/// [`Lower::direct_extern_call`] makes it. `None` with a struct passed on
-/// the stack or returned through a hidden pointer, special parameters a
-/// trampoline does not forward.
-fn c_shape(params: &[CArg], ret: CRet, va: Option<CVa>, nfixed: usize) -> Option<CShape> {
+/// [`Lower::direct_extern_call`] makes it.
+fn c_shape(params: &[CArg], ret: CRet, va: Option<CVa>, nfixed: usize) -> CShape {
+    use cranelift_codegen::ir::ArgumentPurpose;
+    let word = AbiParam::new;
     let mut ps = Vec::new();
+    if let CRet::Struct { n: 0, .. } = ret {
+        ps.push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
+    }
     for (i, p) in params.iter().enumerate() {
         if let (Some(CVa::Stack { gpad, fpad }), true) = (va, i == nfixed) {
-            ps.extend(std::iter::repeat_n(types::I64, usize::from(gpad)));
-            ps.extend(std::iter::repeat_n(types::F64, usize::from(fpad)));
+            ps.extend(std::iter::repeat_n(word(types::I64), usize::from(gpad)));
+            ps.extend(std::iter::repeat_n(word(types::F64), usize::from(fpad)));
         }
         ps.push(match *p {
-            CArg::Word(t) => t,
-            CArg::Int(..) | CArg::Ptr(_) | CArg::Callback(_) => types::I64,
+            CArg::Word(t) => word(t),
+            CArg::Int(..) | CArg::Ptr(_) | CArg::Callback(_) => word(types::I64),
             CArg::Struct { how: SPass::Regs(tys, n), .. } => {
-                ps.extend_from_slice(&tys[..usize::from(n)]);
+                ps.extend(tys[..usize::from(n)].iter().map(|&t| word(t)));
                 continue;
             }
-            CArg::Struct { how: SPass::Ref, .. } => types::I64,
-            CArg::Struct { how: SPass::Stack, .. } => return None,
+            CArg::Struct { how: SPass::Ref, .. } => word(types::I64),
+            CArg::Struct { how: SPass::Stack, size, .. } => AbiParam::special(types::I64, ArgumentPurpose::StructArgument(size)),
         });
     }
     match va {
-        Some(CVa::Thunk { pad }) => ps.extend(std::iter::repeat_n(types::I64, usize::from(pad) + 1)),
-        Some(CVa::ThunkF { pad }) => ps.extend(std::iter::repeat_n(types::F64, usize::from(pad) + 1)),
+        Some(CVa::Thunk { pad }) => ps.extend(std::iter::repeat_n(word(types::I64), usize::from(pad) + 1)),
+        Some(CVa::ThunkF { pad }) => ps.extend(std::iter::repeat_n(word(types::F64), usize::from(pad) + 1)),
         _ => {}
     }
     let rs = match ret {
-        CRet::Void => Vec::new(),
+        CRet::Void | CRet::Struct { n: 0, .. } => Vec::new(),
         CRet::Word(t) | CRet::Int(t, _) => vec![t],
         CRet::Bool => vec![types::I8],
         CRet::Str => vec![types::I64],
-        CRet::Struct { n: 0, .. } => return None,
         CRet::Struct { regs, n, .. } => regs[..usize::from(n)].to_vec(),
     };
-    Some((ps, rs))
+    (ps, rs)
 }
 
 /// A callback signature's C parameter and result types (`bool` a byte).
@@ -2812,7 +2816,7 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             let MirInst::ExternCall { sig, args, .. } = inst else { continue };
             let Some((params, ret, va)) = direct_extern(sig, abi) else { continue };
-            shapes.extend(c_shape(&params, ret, va, sig.params.len()));
+            shapes.insert(c_shape(&params, ret, va, sig.params.len()));
             for (k, p) in params.iter().enumerate() {
                 if let (CArg::Callback(aux), Some(&pc)) = (p, args.get(3 + k).and_then(|a| pcs.get(a))) {
                     callbacks.insert((pc, *aux));
@@ -2856,7 +2860,7 @@ fn cb_call_signature(module: &impl Module, (params, rets): &CShape) -> Signature
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(types::I64));
     sig.params.push(AbiParam::new(types::I64));
-    sig.params.extend(params.iter().map(|&t| AbiParam::new(t)));
+    sig.params.extend(params.iter().copied());
     sig.returns.extend(rets.iter().map(|&t| AbiParam::new(t)));
     sig
 }
@@ -3080,7 +3084,7 @@ fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds, mut recorder: Option<
         let call = b.ins().call(enter, &[c]);
         let saved = b.inst_results(call)[0];
         let mut csig = Signature::new(conv);
-        csig.params.extend(shape.0.iter().map(|&t| AbiParam::new(t)));
+        csig.params.extend(shape.0.iter().copied());
         csig.returns.extend(shape.1.iter().map(|&t| AbiParam::new(t)));
         let csig = b.import_signature(csig);
         let call = b.ins().call_indirect(csig, addr, &params[2..]);
@@ -3438,9 +3442,8 @@ impl<'a> Lower<'a> {
             for inst in body.blocks.iter().flat_map(|b| &b.insts) {
                 let MirInst::ExternCall { sig, args, .. } = inst else { continue };
                 let Some((params, ret, va)) = direct_extern(sig, abi) else { continue };
-                if let Some(shape) = c_shape(&params, ret, va, sig.params.len())
-                    && let Some(&id) = cb.calls.get(&shape)
-                {
+                let shape = c_shape(&params, ret, va, sig.params.len());
+                if let Some(&id) = cb.calls.get(&shape) {
                     calls.entry(shape).or_insert_with(|| module.declare_func_in_func(id, func));
                 }
                 for (k, p) in params.iter().enumerate() {
@@ -3584,14 +3587,13 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the direct extern call passing `params` on `args` can run
-    /// where a C callback may interrupt it: a trampoline for its shape, a
-    /// thunk for each callback, and no buffer lent in place (a collection
-    /// may run during it).
+    /// where a C callback may interrupt it: a trampoline for its shape and
+    /// a thunk for each callback. (Its buffers are copies there:
+    /// [`Self::direct_extern_call`].)
     fn cb_call_ok(&self, sig: &compiler::native_mir::MirExternSig, args: &[ValueId], params: &[CArg], ret: CRet, va: Option<CVa>) -> bool {
         let Some(cb) = &self.cb else { return true };
-        c_shape(params, ret, va, sig.params.len()).is_some_and(|s| cb.calls.contains_key(&s))
+        cb.calls.contains_key(&c_shape(params, ret, va, sig.params.len()))
             && params.iter().enumerate().all(|(k, p)| match *p {
-                CArg::Ptr(kind) => kind == machine::native::FFI_ARG_CSTR,
                 CArg::Callback(aux) => args.get(3 + k).and_then(|a| cb.pcs.get(a)).is_some_and(|&pc| cb.thunks.contains_key(&(pc, aux))),
                 _ => true,
             })
@@ -7552,10 +7554,14 @@ impl<'a> Lower<'a> {
                 let CArg::Ptr(kind) = params[i] else { continue };
                 let w = self.get(f, words[i]);
                 let w = self.coerce(w, types::I64);
+                // Where C may call back, coil code runs while C holds the
+                // pointer and may grow or drop the buffer: it is a copy,
+                // written back after the call, as the runtime's call makes.
+                let kind = if self.cb.is_some() && kind != machine::native::FFI_ARG_CSTR { kind | machine::native::FFI_ARG_SHARED } else { kind };
                 let mut kind_v = self.b.ins().iconst(types::I64, kind as i64);
                 // A buffer that is another argument too is copied (as the
                 // runtime's call does), so C sees no aliasing.
-                if kind == machine::native::FFI_ARG_CONST_BYTES || kind == machine::native::FFI_ARG_BYTES {
+                if self.cb.is_none() && (kind == machine::native::FFI_ARG_CONST_BYTES || kind == machine::native::FFI_ARG_BYTES) {
                     for (j, &other) in words.iter().enumerate() {
                         if j != i {
                             let o = self.get(f, other);
@@ -7693,7 +7699,7 @@ impl<'a> Lower<'a> {
         let results: Vec<_> = if let Some(cb) = &self.cb {
             // A callback may run coil code: the trampoline records the
             // context the callback runs in, and a panic in it bails here.
-            let shape = (csig.params.iter().map(|p| p.value_type).collect(), csig.returns.iter().map(|p| p.value_type).collect());
+            let shape = (csig.params.clone(), csig.returns.iter().map(|p| p.value_type).collect());
             let tramp = cb.calls[&shape];
             let mut targs = vec![self.ctx, addr];
             targs.extend(cargs);

@@ -1,4 +1,4 @@
-//! Precise HostInvoke types (math / packed LA / axpy) plus I6 edges.
+//! Precise HostInvoke types (math / packed LA / axpy / C float bits) plus I6 edges.
 //!
 //! LICM hoist uses purity bits ([`super::effects::host_may_hoist`]), not
 //! these id ranges. MIR lowering types these HostInvoke edges by them
@@ -70,6 +70,9 @@ pub fn host_spec(id: u16) -> Option<HostSpec> {
             (HEAP3, I64)
         }
         common::PACKED_MATRIX_NEG_ID => (HEAP2, I64),
+        // `Float32Buf`'s C float bits: a float in, its bits out, and back.
+        common::FFI_F32_BITS_ID => (MATH1, I64),
+        common::FFI_F32_FROM_BITS_ID => (I64_1, F64),
         _ => return None,
     };
     let name = HOST_NATIVES.get(id as usize)?.name;

@@ -1080,6 +1080,9 @@ pub struct RecordFieldDecl<'expr> {
 pub struct ExternFunction<'expr> {
     /// Source span of the whole declaration, `fn` through `;`.
     pub span: SimpleSpan,
+    /// `#[owned]` / `#[owned(free = "lib_free")]` before `fn`: C returns a
+    /// string the caller frees (see `ExternFunction::owned_free`).
+    pub attrs: Vec<Attribute<'expr>>,
     pub name: &'expr str,
     /// Optional C symbol when it differs from the Zero Script name (`#[ffi(name = "sym")]`).
     pub symbol: Option<&'expr str>,
@@ -1087,6 +1090,36 @@ pub struct ExternFunction<'expr> {
     pub returns: Option<Output<'expr>>,
     /// C-style varargs (`fn printf(string fmt, ...)`) — bare `...`, not language `T... xs`.
     pub variadic: bool,
+}
+
+/// The attribute on an extern declaration whose C function returns a
+/// string the caller owns.
+pub const OWNED_ATTR: &str = "owned";
+
+/// How an `#[owned]` extern result is freed, once copied into a Coil string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnedFree<'expr> {
+    /// `#[owned]`: the C library's `free`.
+    Libc,
+    /// `#[owned(free = "name")]`: the extern function `name`, declared in
+    /// the same block, which takes the pointer.
+    Named(&'expr str),
+}
+
+impl<'expr> ExternFunction<'expr> {
+    /// The declaration's `#[owned]` attribute: `None` without one,
+    /// `Some(Err(()))` for one of another shape.
+    pub fn owned_free(&self) -> Option<Result<OwnedFree<'expr>, ()>> {
+        let attr = self.attrs.iter().find(|a| a.name == OWNED_ATTR)?;
+        Some(match &attr.args {
+            AttrArgs::Empty => Ok(OwnedFree::Libc),
+            AttrArgs::KeyValues(kv) => match kv.as_slice() {
+                [("free", AttrLit::String(name))] if !name.is_empty() => Ok(OwnedFree::Named(name)),
+                _ => Err(()),
+            },
+            _ => Err(()),
+        })
+    }
 }
 
 /// C-layout struct for FFI: `extern struct Name { field: type, ... }`.
