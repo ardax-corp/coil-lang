@@ -236,6 +236,52 @@ impl Compiler {
         syms
     }
 
+    /// Each function's named locals for a native debugger: those kept in
+    /// one frame slot (the MIR local their values bind), sorted by function.
+    pub fn fn_debug_locals(&self) -> Vec<common::FnDebugLocals> {
+        use crate::debug_vars::{DebugTy, DebugVarLoc};
+        use common::var_kind;
+        let mut out: Vec<common::FnDebugLocals> = self
+            .fn_debug_vars
+            .iter()
+            .filter(|(name, _)| self.functions.contains_key(*name))
+            .map(|(name, vars)| {
+                let locals = vars
+                    .iter()
+                    // `$`-names are the compiler's own temporaries; `_` binds
+                    // nothing to read.
+                    .filter(|v| !v.name.starts_with('$') && v.name != "_")
+                    .filter_map(|v| {
+                        let DebugVarLoc::Slot(local) = v.loc else { return None };
+                        let kind = match &v.ty {
+                            DebugTy::Unit => return None,
+                            DebugTy::Int => var_kind::INT,
+                            DebugTy::Float => var_kind::FLOAT,
+                            DebugTy::Bool => var_kind::BOOL,
+                            DebugTy::Byte => var_kind::BYTE,
+                            DebugTy::Str | DebugTy::Class(_) | DebugTy::Array(_) | DebugTy::Tuple(_) => var_kind::REF,
+                            DebugTy::Enum(..) | DebugTy::Other(_) => var_kind::WORD,
+                        };
+                        Some(common::DebugLocal {
+                            name: v.name.clone(),
+                            local,
+                            ty: v.ty.name(),
+                            kind,
+                            param: v.is_param,
+                            file: v.file,
+                            start: v.scope.0,
+                            end: v.scope.1,
+                        })
+                    })
+                    .collect();
+                common::FnDebugLocals { function: name.clone(), locals }
+            })
+            .filter(|f| !f.locals.is_empty())
+            .collect();
+        out.sort_by(|a, b| a.function.cmp(&b.function));
+        out
+    }
+
     fn loc_from_span(&mut self, span: SimpleSpan) -> DebugLoc {
         let file = self.intern_source_file();
         if file == DEBUG_FILE_UNKNOWN {

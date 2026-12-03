@@ -989,6 +989,44 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An executable that keeps its debug info describes each function's
+    /// named locals with their types, so a native debugger prints them: an
+    /// `int` as a number, a class instance as a pointer to its class
+    /// (docs/internals/embedding.md, phase 6). With gdb installed, the
+    /// test stops in `show` and reads them. Not on macOS, whose linker
+    /// leaves DWARF in the objects.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn dwarf_describes_locals_and_their_types() {
+        let dir = temp_dir("dwarf_locals");
+        let exe = dir.join("app");
+        let src = "use io::sync::println;\nuse string::format;\n\nclass Point {\n    pub x: int,\n    pub y: int,\n}\n\n\
+                   fn show(Point p, string label) -> int {\n    let total = p.x + p.y;\n    let _ = println(format(\"%s %i\", label, total));\n    return total;\n}\n\n\
+                   fn main() {\n    let p = new Point(3, 4);\n    let _ = show(p, \"pt\");\n}\n";
+        let o = package_to(&dir, &exe, src, &["-O", "g", "--strip-symbols", "none"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let bytes = std::fs::read(&exe).unwrap();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        for name in [&b"total\0"[..], b"label\0", b"Point\0", b"string\0"] {
+            assert!(has(name), "no DWARF entry named {}", String::from_utf8_lossy(name));
+        }
+        let run = run_with_timeout(&exe, 60);
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "pt 7\n", "{}", String::from_utf8_lossy(&run.stderr));
+        let gdb = Command::new("gdb")
+            .args(["-q", "-batch", "-ex", "break app.coil:11", "-ex", "run", "-ex", "info locals", "-ex", "ptype p"])
+            .arg(&exe)
+            .output();
+        match gdb {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(text.contains("show (") && text.contains("total = 7"), "gdb:\n{text}");
+                assert!(text.contains("struct Point"), "gdb:\n{text}");
+            }
+            _ => eprintln!("gdb not available: the DWARF was not read back"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_static_library_links_alone_into_a_program() {
         let dir = temp_dir("emit_lib");

@@ -1071,6 +1071,7 @@ mod tests {
             fn_symbols: Vec::new(),
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         let a = arch.to_str().unwrap();
         assert!(!recorded_sources_newer(a, &debug), "fresh archive");
@@ -1098,6 +1099,7 @@ mod tests {
             fn_symbols: Vec::new(),
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         assert!(
             archive_is_stale(entry.to_str().unwrap(), arch.to_str().unwrap(), &debug),
@@ -1120,6 +1122,7 @@ mod tests {
             fn_symbols: Vec::new(),
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         // Entry not newer than archive → fresh via the empty-list branch.
         assert!(!archive_is_stale(
@@ -1159,6 +1162,7 @@ mod tests {
             fn_symbols: Vec::new(),
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         assert!(archive_is_stale(
             entry.to_str().unwrap(),
@@ -1184,6 +1188,7 @@ mod tests {
             fn_symbols: Vec::new(),
             debug_lines: Vec::new(),
             inline_scopes: Vec::new(),
+            fn_locals: Vec::new(),
         };
         // Running b.coil against an archive built from a.coil must rebuild.
         assert!(archive_is_stale(
