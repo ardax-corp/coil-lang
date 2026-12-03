@@ -3575,6 +3575,12 @@ struct Lower<'a> {
     /// arrays keep the helper, whose one call costs a large body less than
     /// the inline test's blocks.
     byte_read: HashSet<ValueId>,
+    /// New objects the frame increments right after they are made
+    /// ([`born_owned`]): an inline allocation writes them with the frame's
+    /// count already in, and any other way makes them and then counts.
+    born: HashSet<ValueId>,
+    /// The `RcInc` dests [`Self::born`] stands for: they count nothing.
+    born_incs: HashSet<ValueId>,
     /// `GcBarrier` dest -> the object it names ([`barrier_pairs`]).
     barriers: HashMap<ValueId, ValueId>,
     /// The words `coil_native_view` (three) and the lane and string views
@@ -3817,6 +3823,8 @@ impl<'a> Lower<'a> {
             lane_words: HashMap::new(),
             stored: HashSet::new(),
             byte_read: HashSet::new(),
+            born: HashSet::new(),
+            born_incs: HashSet::new(),
             barriers: HashMap::new(),
             view_slot,
             by_label,
@@ -5822,6 +5830,7 @@ impl<'a> Lower<'a> {
                 _ => None,
             })
             .collect();
+        (self.born, self.born_incs) = born_owned(f);
         self.payload_views.clear();
         self.tag_views.clear();
         for s in payload_scrutinees(f) {
@@ -6791,11 +6800,12 @@ impl<'a> Lower<'a> {
                     }
                     _ => None,
                 };
+                let born = self.born.contains(dest);
                 let inline = inline_shape(*kind, words.len(), extra).and_then(machine::native::inline_object);
                 let join = inline.map(|obj| {
                     let join = self.b.create_block();
                     self.b.append_block_param(join, types::I64);
-                    self.inline_alloc(f, &obj, *kind, words, extra, join, reuse, owned);
+                    self.inline_alloc(f, &obj, *kind, words, extra, join, reuse, owned, born);
                     join
                 });
                 // The runtime's allocation takes the slot (or gives it back).
@@ -6811,6 +6821,10 @@ impl<'a> Lower<'a> {
                 let extra = self.b.ins().iconst(types::I64, extra as i64);
                 let call = self.call_checked(self.alloc, &[self.ctx, code, p, n, extra]);
                 let mut w = self.b.inst_results(call)[0];
+                // The runtime made it uncounted: the frame's count goes in.
+                if born {
+                    self.emit_rc(w, false);
+                }
                 // The runtime counted every word: an owned one gives the
                 // frame's owner back (the object holds one, so none frees).
                 for (i, &e) in words.iter().enumerate() {
@@ -7148,8 +7162,12 @@ impl<'a> Lower<'a> {
             MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args } if slice_in_place_fits(*native_id, *layout, args) && self.str_views.contains_key(&args[0]) => {
                 // A short slice of a string whose bytes are in view: made
                 // here (`slice_in_place`), else the host call.
-                let join = self.slice_in_place(f, args);
+                let born = self.born.contains(dest);
+                let join = self.slice_in_place(f, args, born);
                 let w = self.host_call(f, *native_id, *layout, args);
+                if born {
+                    self.emit_rc(w, false);
+                }
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
                 let w = self.b.block_params(join)[0];
@@ -7160,8 +7178,12 @@ impl<'a> Lower<'a> {
                 self.view_of(f, *dest);
             }
             MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args } if string_from_bytes_in_place_fits(*native_id, *layout, args) => {
-                let join = self.string_from_bytes_in_place(f, args[0]);
+                let born = self.born.contains(dest);
+                let join = self.string_from_bytes_in_place(f, args[0], born);
                 let w = self.host_call(f, *native_id, *layout, args);
+                if born {
+                    self.emit_rc(w, false);
+                }
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
                 let w = self.b.block_params(join)[0];
@@ -7177,6 +7199,9 @@ impl<'a> Lower<'a> {
                 let byte_read = *native_id == common::STRING_BYTE_AT_ID && args.len() == 2 && self.str_views.contains_key(&args[0]);
                 let join = if byte_read { Some(self.byte_in_place(f, args[0], args[1])) } else { None };
                 let w = self.host_call(f, *native_id, *layout, args);
+                if self.born.contains(dest) {
+                    self.emit_rc(w, false);
+                }
                 // A two-word result's tag, which the runtime left in the
                 // context (`HOST_ENUM_LAYOUT_PAIR`).
                 if let Some(h) = dest_hi {
@@ -7413,6 +7438,11 @@ impl<'a> Lower<'a> {
             }
             // A word that is an object or null by its type: the count is
             // read and written inline (reference-count plan step 6).
+            // The count a new object was made with ([`Self::born`]).
+            MirInst::RcInc { dest, .. } if self.born_incs.contains(dest) => {
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.set(f, *dest, zero);
+            }
             MirInst::RcInc { dest, src, guard: None } | MirInst::RcDec { dest, src, guard: None } if counted_inline(ty_of(f, *src)) => {
                 let s = self.get(f, *src);
                 let s = self.coerce(s, types::I64);
@@ -7717,7 +7747,7 @@ impl<'a> Lower<'a> {
     /// current block, on return) calls the helper, which refills.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32) {
+    fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32, born: bool) {
         use machine::native::{
             BUMP_BYTES, BUMP_END, BUMP_FREE, BUMP_FREE_LINK, BUMP_NEXT, COUNTS_ALLOC_BYTES, COUNTS_FIN_LEN, COUNTS_FIN_WORDS, COUNTS_INLINE_GATE,
             COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS,
@@ -7803,7 +7833,7 @@ impl<'a> Lower<'a> {
                     let x = self.get(f, v);
                     self.coerce(x, types::I64)
                 }
-                None => self.b.ins().iconst(types::I64, img as i64),
+                None => self.b.ins().iconst(types::I64, born_image(img, i, born) as i64),
             };
             self.b.ins().store(mem, x, at, (i * 8) as i32);
         }
@@ -9135,7 +9165,7 @@ impl<'a> Lower<'a> {
     /// Anything else (out of range or mid-character, which the host clamps
     /// or reports, a longer result, a closed gate, a spent chunk) is left
     /// in the current block for the host call.
-    fn slice_in_place(&mut self, f: &MirFunc, args: &[ValueId]) -> Block {
+    fn slice_in_place(&mut self, f: &MirFunc, args: &[ValueId], born: bool) -> Block {
         let t = MemFlagsData::trusted();
         let sa = machine::native::string_alloc();
         let (p, n) = self.str_bytes(f, args[0]);
@@ -9177,7 +9207,7 @@ impl<'a> Lower<'a> {
         boundary(self, e, end_in, end_test);
         self.b.switch_to_block(end_in);
         let from = self.b.ins().iadd(p, a);
-        self.inline_string(from, len, join, slow);
+        self.inline_string(from, len, join, slow, born);
         self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
         join
@@ -9187,8 +9217,9 @@ impl<'a> Lower<'a> {
     /// [`machine::native::StringAlloc::max`], valid UTF-8: the caller
     /// checked both), made from the string class's bump chunk and handed to
     /// `join`; `slow` when inline allocation is gated off or the chunk is
-    /// spent with no slot free. Ends in no block.
-    fn inline_string(&mut self, from: cranelift_codegen::ir::Value, len: cranelift_codegen::ir::Value, join: Block, slow: Block) {
+    /// spent with no slot free. With `born`, the string is made with the
+    /// frame's count in ([`Self::born`]). Ends in no block.
+    fn inline_string(&mut self, from: cranelift_codegen::ir::Value, len: cranelift_codegen::ir::Value, join: Block, slow: Block, born: bool) {
         use machine::native::{BUMP_BYTES, BUMP_END, BUMP_FREE, BUMP_FREE_LINK, BUMP_NEXT, COUNTS_ALLOC_BYTES, COUNTS_INLINE_GATE, COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS};
         let t = MemFlagsData::trusted();
         let sa = machine::native::string_alloc();
@@ -9221,7 +9252,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(fill);
         let o = self.b.block_params(fill)[0];
         for (i, &img) in sa.image.iter().enumerate() {
-            let x = self.b.ins().iconst(types::I64, img as i64);
+            let x = self.b.ins().iconst(types::I64, born_image(img, i, born) as i64);
             self.b.ins().store(t, x, o, (i * 8) as i32);
         }
         let len8 = self.b.ins().ireduce(types::I8, len);
@@ -9259,7 +9290,7 @@ impl<'a> Lower<'a> {
     /// result's niche. Anything else (word storage, a longer or non-ASCII
     /// buffer, no slot) branches to the host call, after which the caller
     /// jumps to the returned join block with its result.
-    fn string_from_bytes_in_place(&mut self, f: &MirFunc, buf: ValueId) -> Block {
+    fn string_from_bytes_in_place(&mut self, f: &MirFunc, buf: ValueId, born: bool) -> Block {
         let t = MemFlagsData::trusted();
         let l = machine::native::array_slots();
         let sa = machine::native::string_alloc();
@@ -9307,7 +9338,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(more);
         self.b.ins().jump(scan, &[i1.into()]);
         self.b.switch_to_block(ascii);
-        self.inline_string(p, n, join, slow);
+        self.inline_string(p, n, join, slow, born);
         self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
         join
@@ -9977,6 +10008,51 @@ fn slice_in_place_fits(native_id: u16, layout: u8, args: &[ValueId]) -> bool {
 
 fn counted_inline(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
+}
+
+/// Word `i` of an inline object's header image, with the count of one
+/// owner in when `born` (the count is a `u32` in the header's first words).
+fn born_image(img: u64, i: usize, born: bool) -> u64 {
+    let at = machine::HEADER_COUNT_OFFSET as usize;
+    if born && i == at / 8 { img + (1u64 << (8 * (at % 8))) } else { img }
+}
+
+/// The new objects of `f` the frame increments in the same block right
+/// after they are made, before anything else reads them or may unwind: an
+/// allocation, or a short string slice or `from_bytes` the backend may
+/// make in place. Returns them and the `RcInc` dests that count them, which
+/// the making writes in ([`Lower::born`]).
+fn born_owned(f: &MirFunc) -> (HashSet<ValueId>, HashSet<ValueId>) {
+    let (mut born, mut incs) = (HashSet::new(), HashSet::new());
+    for b in &f.blocks {
+        for (j, inst) in b.insts.iter().enumerate() {
+            let d = match inst {
+                MirInst::Alloc { dest, .. } | MirInst::AllocAt { dest, .. } => *dest,
+                MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args }
+                    if slice_in_place_fits(*native_id, *layout, args) || string_from_bytes_in_place_fits(*native_id, *layout, args) =>
+                {
+                    *dest
+                }
+                _ => continue,
+            };
+            // The object's names: its own word and copies of it.
+            let mut names = vec![d];
+            for later in &b.insts[j + 1..] {
+                match later {
+                    MirInst::RcInc { dest, src, guard: None } if names.contains(src) => {
+                        born.insert(d);
+                        incs.insert(*dest);
+                        break;
+                    }
+                    MirInst::Cast { dest, src, kind: MirCastKind::Word, .. } | MirInst::GcBarrier { dest, object: src, .. } if names.contains(src) => names.push(*dest),
+                    MirInst::Const { .. } | MirInst::HomeStore { .. } | MirInst::RcInc { .. } | MirInst::RcDec { .. } | MirInst::Cast { .. }
+                        if !later.operands().iter().any(|o| names.contains(o)) => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+    (born, incs)
 }
 
 #[cfg(test)]
