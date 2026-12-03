@@ -244,3 +244,30 @@ fn operator_chains_are_counted() {
     assert_eq!(crate::OPERATOR_CHAIN_LIMIT, if cfg!(target_family = "wasm") { 700 } else { usize::MAX });
     assert_eq!(parse_code(&format!("let r = {};", vec!["a"; 5000].join(" + "))), None);
 }
+
+/// Postfix chains (`x.m().m()...`, `a.b.c...`, `f()()...`, `a[0][0]...`)
+/// count against the operator limit too (#2712): the AST walks before the
+/// checker nest one level per link, and on wasm they cannot grow their
+/// stack. Ranges, float literals and tuple fields are no link.
+#[test]
+fn postfix_chains_are_counted() {
+    use crate::{NestingKind::Operators, nesting_past};
+    let ops = |src: &str, limit: usize| nesting_past(src, usize::MAX, limit).map(|(_, kind)| kind);
+    let main = |body: String| format!("fn main() {{\n    let a = 1;\n    {body}\n}}\n");
+    // A call or index right after a name is the chain's first link, not a
+    // level above one: `a()` and `a[0]` are counted from the second.
+    for (link, n) in [(".abs()", 50), (".f", 50), ("()", 51), ("[0]", 51)] {
+        let chain = |n: usize| main(format!("let r = a{};", link.repeat(n)));
+        assert_eq!(ops(&chain(n), 50), None, "{link:?} at the limit");
+        assert_eq!(ops(&chain(n + 1), 50), Some(Operators), "{link:?} past the limit");
+    }
+    // One method call per statement or argument is no chain.
+    let calls = main("let b = a.abs().show();\n    ".repeat(200));
+    assert_eq!(ops(&calls, 5), None);
+    let args = main(format!("let r = f({}a);", "a.abs(), ".repeat(200)));
+    assert_eq!(ops(&args, 5), None);
+    let other = main("for i in 0..10 { let x = 1.5; let y = t.0; let z = [1, 2][0]; }\n    ".repeat(200));
+    assert_eq!(ops(&other, 5), None);
+    // Natively there is no limit: a 3,000-call chain parses.
+    assert_eq!(parse_code(&format!("let r = a{};", ".abs()".repeat(3000))), None);
+}
