@@ -554,3 +554,31 @@ fn main() {{
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A method whose body is one index, inlined in place as a host call's
+/// argument: the index node keeps the method's frame (#2887).
+#[test]
+fn a_method_inlined_in_place_keeps_its_frame() {
+    same_trace_everywhere(
+        "in_place",
+        "use io::{stdout, write};
+use string::to_bytes;
+
+class Ring {
+    items: Vec<int>,
+}
+
+impl Ring {
+    pub fn strict(int i) -> int {
+        return self.items[i];
+    }
+}
+
+fn main() {
+    let r = new Ring([1, 2]);
+    let _ = write(stdout(), to_bytes(r.strict(5).show()));
+}
+",
+        &["Ring::strict", "main"],
+    );
+}
