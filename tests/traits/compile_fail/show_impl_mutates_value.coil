@@ -1,0 +1,17 @@
+// @expected E0107 — `Show::show` declares its value `readonly` (#2853): an
+// impl that changes it is refused.
+class C {
+    pub n: int,
+}
+
+impl Show for C {
+    fn show(C c) -> string {
+        c.n = 5;
+        return "c";
+    }
+}
+
+fn main() {
+    let c = new C(1);
+    let _ = c.show();
+}
