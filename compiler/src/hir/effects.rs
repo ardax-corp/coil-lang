@@ -2950,9 +2950,6 @@ impl Cx<'_> {
                 // Not a user-visible effect: bounds checks panic almost
                 // anywhere.
                 Builtin::Panic => self.note_hidden(w, id, EffectFlags::UNKNOWN, || "may panic".into()),
-                Builtin::Declare | Builtin::Invoke | Builtin::Dload => {
-                    self.note(w, id, EffectFlags::FFI | EffectFlags::RESIZE, || "calls foreign code".into())
-                }
                 Builtin::TypeOf | Builtin::Done | Builtin::Default | Builtin::Retype | Builtin::Stringify { .. } | Builtin::Relayout | Builtin::FreeEarly { .. } | Builtin::Cow { .. } | Builtin::CowPin | Builtin::CowUnpin => {}
                 Builtin::Print => self.note(w, id, EffectFlags::WRITE, || "prints".into()),
             },

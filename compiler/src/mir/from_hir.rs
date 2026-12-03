@@ -1070,19 +1070,13 @@ pub enum HirFfiOperand {
     Tuple(Vec<HirFfiOperand>),
 }
 
-/// An `extern` call or `dload` / `declare` / `invoke`, as HIR emission's
-/// `HirBuiltin::Ffi` / `FfiDyn`: the opcode over its operands, then the
-/// boxed `Result` it pushes unwrapped (an `extern`), converted to its
-/// niche word, or kept as its object.
+/// An `extern` call, as HIR emission's `HirBuiltin::Ffi`: the opcode over
+/// its operands, then the boxed `Result` it pushes unwrapped.
 #[derive(Clone, Debug)]
 pub struct HirFfi {
     pub op: super::inst::MirFfiOp,
     pub operand: u32,
     pub operands: Vec<HirFfiOperand>,
-    /// An `extern`: `Ok`'s payload, or a panic with the error's message.
-    pub unwrap: bool,
-    /// The niche word the result converts to.
-    pub niche: Option<MirTy>,
     /// An `extern` call on its words ([`MirInst::ExternCall`]): the
     /// operands are its library, function id and arguments.
     pub extern_sig: Option<super::inst::MirExternSig>,
@@ -8785,12 +8779,9 @@ impl Lower<'_> {
     }
 
     /// An FFI opcode over its operands, then its boxed `Result`: an
-    /// `extern`'s `Ok` payload (an `Err` panics with the error's message),
-    /// the niche word it converts to, or
-    /// the object as it comes back.
+    /// `extern`'s `Ok` payload (an `Err` panics with the error's message).
     fn ffi(&mut self, id: HirId, site: &HirFfi) -> Result<Val, Refusal> {
         let ret = match self.expr_ty(id) {
-            _ if !site.unwrap => None,
             Some(ty) if is_unit(ty) => None,
             Some(ty) => Some(self.word_ty(ty).ok_or_else(|| format!("ffi result {}", ty_kind(ty)))?),
             None => return Err("ffi result".into()),
@@ -8825,12 +8816,6 @@ impl Lower<'_> {
             return Ok(if ret.is_some() { Val::V(w) } else { Val::Unit });
         }
         let obj = self.at_expr(id, |l| l.b.ins_ffi(site.op, site.operand, words).map_err(mir))?;
-        if !site.unwrap {
-            return match site.niche {
-                Some(want) => self.unbox_niche(obj, want),
-                None => Ok(Val::V(obj)),
-            };
-        }
         let (ok, err) = (self.b.create_block(), self.b.create_block());
         // `Ok` always carries one word, a void call's too (the runtime's
         // `Ok(0)`): the match takes it, and the taken edge passes it as a
@@ -8876,11 +8861,6 @@ impl Lower<'_> {
                 self.b.ins_gc_barrier(MirGcKind::Safepoint, t).map_err(mir)?
             }
         }))
-    }
-
-    /// An FFI call whose `Result` is kept as the object it comes back as.
-    fn ffi_boxed(&self, id: HirId) -> bool {
-        self.site(id).ffi.as_ref().is_some_and(|s| !s.unwrap && s.niche.is_none())
     }
 
     /// A boxed enum word to `[payload, tag]`: a `JumpIfMatch` per variant
@@ -9580,7 +9560,7 @@ impl Lower<'_> {
         };
         // A two-word host result is matched on its two words.
         let host_box = self.host_pair(scrutinee) && !self.host_two_words(scrutinee);
-        let boxed_host = host_box || self.boxed_call(scrutinee) || self.host_boxed(scrutinee) || self.ffi_boxed(scrutinee);
+        let boxed_host = host_box || self.boxed_call(scrutinee) || self.host_boxed(scrutinee);
         if boxed_local || boxed_host || self.expr_ty(scrutinee).is_some_and(|t| self.cx.boxed_enum(t, None).is_some()) {
             return self.match_boxed(scrutinee, arms, tail);
         }

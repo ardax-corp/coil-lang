@@ -27,7 +27,7 @@ use crate::typechecking::ty::{
 };
 use crate::typechecking::unify::{UnifyError, unify_with};
 use crate::typechecking::virtual_modules::{
-    BuiltinExport, FfiBuiltin, GcBuiltin, IoBuiltin, PreludeFn, StringBuiltin, ThreadBuiltin,
+    BuiltinExport, GcBuiltin, IoBuiltin, PreludeFn, StringBuiltin, ThreadBuiltin,
     VirtualModules,
 };
 
@@ -268,22 +268,6 @@ impl Checker {
             yield_receives_used: false,
             c_structs: Vec::new(),
             pre_registered_c_structs: Vec::new(),
-            ffi_fn_ret_tys: HashMap::new(),
-            ffi_fn_ret_owner: HashMap::new(),
-            ffi_prescan_fn: None,
-            ffi_fn_variadic: HashMap::new(),
-            ffi_fn_nfixed: HashMap::new(),
-            ffi_fn_arg_tags: HashMap::new(),
-            ffi_fn_ret_by_field: HashMap::new(),
-            ffi_fn_variadic_by_field: HashMap::new(),
-            ffi_fn_nfixed_by_field: HashMap::new(),
-            ffi_fn_arg_tags_by_field: HashMap::new(),
-            ffi_fn_by_static: HashMap::new(),
-            ffi_prescan_statics: HashSet::new(),
-            ffi_prescan_locals: HashSet::new(),
-            ffi_fn_param_invoke_ret: HashMap::new(),
-            ffi_fn_param_invoke_args: HashMap::new(),
-            current_function: None,
             extern_fns: HashSet::new(),
             extern_variadic: HashSet::new(),
             extern_variadic_nfixed: HashMap::new(),
@@ -538,16 +522,6 @@ impl Checker {
             .insert("string::from_bytes".into(), vec!["bytes".into()]);
         self.fn_param_names
             .insert("string::to_bytes".into(), vec!["s".into()]);
-        self.fn_param_names
-            .insert("dload".into(), vec!["path".into()]);
-        self.fn_param_names.insert(
-            "declare".into(),
-            vec!["lib".into(), "name".into(), "sig".into()],
-        );
-        self.fn_param_names.insert(
-            "invoke".into(),
-            vec!["lib".into(), "name".into(), "args".into()],
-        );
     }
 
     /// Reset scope bindings and inject the auto-prelude.
@@ -630,7 +604,7 @@ impl Checker {
                 name: common::BUILTIN_FFI_ERROR_ENUM
             } | BuiltinExport::Enum {
                 name: common::BUILTIN_FFI_ERROR_KIND_ENUM
-            } | BuiltinExport::FfiFn { .. }
+            }
         ) || host_registry == Some(common::FFI_READ_INTS_NATIVE);
         if needs_ffi_error {
             if !self.enums.contains_key(common::BUILTIN_FFI_ERROR_KIND_ENUM) {
@@ -683,14 +657,6 @@ impl Checker {
             self.scope_bindings.get(name),
             Some(BuiltinExport::FfiTag { .. })
         )
-    }
-
-    /// Resolve an in-scope name to a userland FFI builtin, if any.
-    pub fn ffi_fn_in_scope(&self, name: &str) -> Option<FfiBuiltin> {
-        match self.scope_bindings.get(name)? {
-            BuiltinExport::FfiFn { kind } => Some(*kind),
-            _ => None,
-        }
     }
 
     /// Resolve an in-scope name to a prelude/test callable (`assert`), if any.
@@ -1062,7 +1028,6 @@ impl Checker {
             BuiltinExport::ThreadFn { kind } => Some(self.thread_fn_scheme(kind)),
             BuiltinExport::GcFn { kind } => Some(self.gc_fn_scheme(kind)),
             BuiltinExport::HostFn { registry, .. } => Some(self.host_fn_scheme(registry, range)),
-            BuiltinExport::FfiFn { .. } => Some(Scheme::mono(Ty::Var(self.counter.fresh()))),
             _ => None,
         }
     }
@@ -1491,13 +1456,6 @@ impl Checker {
         self.is_thread_safe(send_sync::ThreadProp::Send, ty)
     }
 
-    /// Set the free-function name used when resolving bare param `invoke`
-    /// fn-ids (call-site `declare` flow). Codegen must restore this while
-    /// emitting a function body; returns the previous value.
-    pub fn set_current_function(&mut self, name: Option<String>) -> Option<String> {
-        std::mem::replace(&mut self.current_function, name)
-    }
-
     /// Set the module path used for ownership checks while typechecking.
     pub fn set_current_module(&mut self, module: impl Into<String>) {
         self.current_module = module.into();
@@ -1679,22 +1637,6 @@ impl Checker {
         self.static_method_values_by_span.clear();
         self.bare_patterns_by_span.clear();
         self.c_structs.clear();
-        self.ffi_fn_ret_tys.clear();
-        self.ffi_fn_ret_owner.clear();
-        self.ffi_prescan_fn = None;
-        self.ffi_fn_variadic.clear();
-        self.ffi_fn_nfixed.clear();
-        self.ffi_fn_arg_tags.clear();
-        self.ffi_fn_ret_by_field.clear();
-        self.ffi_fn_variadic_by_field.clear();
-        self.ffi_fn_nfixed_by_field.clear();
-        self.ffi_fn_arg_tags_by_field.clear();
-        self.ffi_fn_by_static.clear();
-        self.ffi_prescan_statics.clear();
-        self.ffi_prescan_locals.clear();
-        self.ffi_fn_param_invoke_ret.clear();
-        self.ffi_fn_param_invoke_args.clear();
-        self.current_function = None;
         self.extern_fns.clear();
         self.extern_variadic.clear();
         self.extern_variadic_nfixed.clear();
@@ -1810,7 +1752,6 @@ impl Checker {
         self.pre_register_inherent_methods(ast);
         self.pre_register_typeclass_impls(ast);
         self.pre_process_top_level_uses(ast);
-        self.pre_pass_ffi_invoke_param_flow(ast);
 
         // Top frame for natives/globals; left on stack after check_program.
         self.push_scope();
@@ -3008,7 +2949,6 @@ impl Checker {
                     return apply_ty_prune(&self.subst, &val_ty);
                 }
                 self.coerce_or_unify(&target_ty, &val_ty, Some(value), &range, "assignment");
-                self.maybe_record_ffi_declare_for_field_assignment(name, value);
                 apply_ty_prune(&self.subst, &val_ty)
             }
 
@@ -3477,9 +3417,6 @@ impl Checker {
                 self.resolve_type_projection(owner, name, &arg_tys, &range)
             }
 
-            //
-            // Legacy AST form (tests / older parsers). Prefer Call + `use ffi::{…}`.
-            Expression::Dload(path) => self.infer_ffi_dload(std::slice::from_ref(path), range),
             // `done(h)`, true when coroutine handle `h` is Done.
             Expression::Done(handle) => {
                 let handle_ty = self.infer(handle);
@@ -3530,9 +3467,6 @@ impl Checker {
                 record_fields.sort_by(|a, b| a.0.cmp(&b.0));
                 crate::typechecking::ty::record(record_fields)
             }
-            // `declare`: args/ret must be `FFIType::X`; returns function id (`int`).
-            Expression::Declare(args) => self.infer_ffi_declare(args, range),
-            Expression::Invoke(args) => self.infer_ffi_invoke(args, range),
 
             Expression::Defer { captures, borrows, body } => {
                 // An assignment must reach a variable that is alive when the
@@ -3934,7 +3868,6 @@ impl Checker {
                 };
                 self.static_decl_frames
                     .insert(fqn.clone(), self.env.depth().saturating_sub(1));
-                self.record_ffi_declare_for_static(fqn.clone(), init);
                 self.register_static_slot(fqn, *is_const, slot_ty.clone(), range.clone());
                 self.env
                     .insert_top(name.to_string(), Scheme::mono(slot_ty.clone()));
@@ -4506,8 +4439,7 @@ impl Checker {
                 .filter(|(_, e)| {
                     matches!(
                         e,
-                        BuiltinExport::FfiFn { .. }
-                            | BuiltinExport::IoFn { .. }
+                        BuiltinExport::IoFn { .. }
                             | BuiltinExport::StringFn { .. }
                             | BuiltinExport::ThreadFn { .. }
                             | BuiltinExport::GcFn { .. }
@@ -6024,8 +5956,7 @@ impl Checker {
         // A builtin callable takes its arguments in parameter order: named
         // ones reordered (and inferred) here, positional ones as written.
         let builtin = self.string_fn_for_call(&ident).is_some()
-            || self.prelude_fn_in_scope(&ident).is_some()
-            || self.ffi_fn_in_scope(&ident).is_some();
+            || self.prelude_fn_in_scope(&ident).is_some();
         let reordered;
         let arg_slice: &[Output] = if builtin && has_named {
             reordered = self.infer_and_reorder_call_args(&ident, raw_args, &range).1;
@@ -6076,14 +6007,6 @@ impl Checker {
                 PreludeFn::Diff => self.infer_matrix_cells_call(arg_slice, id, range, "diff"),
                 PreludeFn::BlackBox => self.infer_black_box(arg_slice, range),
                 PreludeFn::FnKey => self.infer_fn_key(arg_slice, range),
-            };
-        }
-        // `dload` / `declare` / `invoke` after `use ffi::{…}`.
-        if let Some(kind) = self.ffi_fn_in_scope(&ident) {
-            return match kind {
-                FfiBuiltin::Dload => self.infer_ffi_dload(arg_slice, range),
-                FfiBuiltin::Declare => self.infer_ffi_declare(arg_slice, range),
-                FfiBuiltin::Invoke => self.infer_ffi_invoke(arg_slice, range),
             };
         }
         if let Some(ty) = self.unresolved_import_use(&ident, &range) {
@@ -6302,8 +6225,6 @@ impl Checker {
         {
             self.param_reqs.record_use(requirements::Prop::Weakable, requirements::UseKind::Weak, arg.clone(), range.clone());
         }
-
-        self.maybe_record_ffi_param_invoke_flow_for_call(&ident, &flat_args);
 
         let result = self.apply_function(
             Some(&ident),
@@ -6587,8 +6508,7 @@ impl Checker {
             .filter(|(_, e)| {
                 matches!(
                     e,
-                    BuiltinExport::FfiFn { .. }
-                        | BuiltinExport::IoFn { .. }
+                    BuiltinExport::IoFn { .. }
                         | BuiltinExport::StringFn { .. }
                         | BuiltinExport::ThreadFn { .. }
                         | BuiltinExport::GcFn { .. }
@@ -6745,14 +6665,6 @@ impl Checker {
                             let pruned = apply_ty_prune(&self.subst, &var_ty);
                             self.record_codegen_var_type(name.to_string(), pruned.clone());
                             self.maybe_record_polyfn_binding((child.0.start, child.0.end), &pruned);
-                            // `let id = declare(...)` may wrap Declare/Call in
-                            // ExprStatement/Statement/`?`, unwrap before matching.
-                            let init = unwrap_expr_wrappers(next);
-                            let init = match init.1.as_ref() {
-                                Expression::Try(inner) => unwrap_expr_wrappers(inner),
-                                _ => init,
-                            };
-                            self.maybe_record_ffi_declare_for_let_init(name, init);
                             i += 1;
                         }
                     }
@@ -9650,25 +9562,6 @@ impl Checker {
         }
     }
 
-    fn ffi_integer_tag(tag: u32) -> bool {
-        use common::tag;
-        matches!(
-            tag,
-            tag::INT
-                | tag::INT8
-                | tag::INT16
-                | tag::INT32
-                | tag::UINT8
-                | tag::UINT16
-                | tag::UINT32
-                | tag::UINT64
-        )
-    }
-
-    fn ty_is_stream(ty: &Ty) -> bool {
-        matches!(ty, Ty::Con(n) if n == crate::typechecking::ty::STREAM)
-    }
-
     fn ffi_tag_from_ty_static(ty: &Ty) -> (u32, u32) {
         use common::tag;
         match ty {
@@ -9697,14 +9590,7 @@ impl Checker {
         self.extern_variadic.contains(name)
     }
 
-    /// Whether the fn-id expression passed to `invoke` came from a variadic `declare`.
-    pub fn is_ffi_declare_variadic_for_fn_id(&self, expr: &Output) -> bool {
-        self.ffi_invoke_fn_id_metadata(expr)
-            .map(|(_, variadic, _)| variadic)
-            .unwrap_or(false)
-    }
-
-    /// Per-arg FFI tags recorded for a variadic call/invoke at `span`.
+    /// Per-arg FFI tags recorded for a variadic extern call at `span`.
     pub fn variadic_arg_tags_at(&self, span: (usize, usize)) -> Option<&[(u32, u32)]> {
         self.variadic_call_arg_tags.get(&span).map(|v| v.as_slice())
     }
@@ -13821,665 +13707,6 @@ impl Checker {
         self.ffi_type_tag_from_output(expr).is_some()
     }
 
-    fn infer_ffi_dload(&mut self, args: &[Output], range: Range<usize>) -> Ty {
-        if self.ffi_fn_in_scope("dload").is_none() {
-            let _ = self.error_with_help(
-                ErrorCode::UnknownValue,
-                "Cannot find value `dload` in this scope".to_string(),
-                range.clone(),
-                Some("import it with `use ffi::{dload}`".to_string()),
-            );
-        }
-        if let Some(path) = args.first() {
-            let _ = self.infer(path);
-            self.gate_dload_arg(path, path.0.into_range());
-        } else {
-            let _ = self.error_with_help(
-                ErrorCode::DeclareArity,
-                "dload requires 1 argument (path)".to_string(),
-                range,
-                None,
-            );
-        }
-        // dload → Result<int, Error>
-        result_ty(int(), Ty::Con(common::BUILTIN_FFI_ERROR_ENUM.into()))
-    }
-
-    fn infer_ffi_declare(&mut self, args: &[Output], range: Range<usize>) -> Ty {
-        if self.ffi_fn_in_scope("declare").is_none() {
-            let _ = self.error_with_help(
-                ErrorCode::UnknownValue,
-                "Cannot find value `declare` in this scope".to_string(),
-                range.clone(),
-                Some("import it with `use ffi::{declare}`".to_string()),
-            );
-        }
-        if args.len() == 4 || args.len() == 5 {
-            let lib_ty = self.infer(&args[0]);
-            self.check_ffi_lib_handle(&lib_ty, "declare", args[0].0.into_range());
-            self.infer(&args[1]);
-            if let Some(sym) = host_caps::const_string_expr(&args[1]) {
-                self.gate_ffi_exec_symbol(&sym, &sym, args[1].0.into_range());
-            }
-            match args[2].1.as_ref() {
-                Expression::Tuple(_) => {
-                    self.infer_ffi_type_expr(&args[2]);
-                }
-                _ => {
-                    let mut m = Message::error(
-                        ErrorCode::DeclareArity,
-                        "declare(...) third argument must be an arguments tuple (T1, T2, ...)"
-                            .to_string(),
-                        args[2].0.into_range(),
-                    );
-                    m.push(Label::new(
-                        "wrap the arg types in parentheses — (Int, Float) after `use ffi::types::{Int, Float, …}`"
-                            .to_string(),
-                        args[2].0.into_range(),
-                    ));
-                    self.messages.push(m);
-                }
-            }
-            self.infer_ffi_type_expr(&args[3]);
-            if args.len() == 5 {
-                let flag_ty = self.infer(&args[4]);
-                self.unify(
-                    &flag_ty,
-                    &boolean(),
-                    &args[4].0.into_range(),
-                    "declare variadic flag",
-                );
-            }
-        } else {
-            for arg in args {
-                self.infer(arg);
-            }
-            let mut m = Message::error(
-                ErrorCode::DeclareArity,
-                "declare requires 4 or 5 arguments (lib, name, args_tuple, ret_type[, variadic])"
-                    .to_string(),
-                range.clone(),
-            );
-            m.push(Label::new(
-                format!("got {} arguments", args.len()),
-                range.clone(),
-            ));
-            self.messages.push(m);
-        }
-        // declare → Result<int, Error> (fn id or typed FFI error)
-        result_ty(int(), Ty::Con(common::BUILTIN_FFI_ERROR_ENUM.into()))
-    }
-
-    fn qualified_class_field_key(class: &str, field: &str) -> String {
-        format!("{class}::{field}")
-    }
-
-    /// The function a `declare` binding being recorded or read belongs to.
-    fn ffi_binding_fn(&self) -> Option<String> {
-        self.current_function.clone().or_else(|| self.ffi_prescan_fn.clone())
-    }
-
-    /// Whether the `let name = declare(..)` recorded under `name` is the
-    /// binding `name` means here: one recorded in this function (or
-    /// outside any), not another function's same-named local (#1233).
-    fn ffi_local_binding_here(&self, name: &str) -> bool {
-        match (self.ffi_fn_ret_owner.get(name), self.ffi_binding_fn()) {
-            (Some(Some(owner)), Some(here)) => *owner == here,
-            _ => true,
-        }
-    }
-
-    fn ffi_param_invoke_key(fn_name: &str, param: &str) -> String {
-        format!("{fn_name}::{param}")
-    }
-
-    fn declare_args_from_expr<'a>(expr: &'a Output<'a>) -> Option<&'a [Output<'a>]> {
-        let init = unwrap_expr_wrappers(expr);
-        let init = match init.1.as_ref() {
-            Expression::Try(inner) => unwrap_expr_wrappers(inner),
-            Expression::Match { scrutinee, .. } => unwrap_expr_wrappers(scrutinee),
-            _ => init,
-        };
-        let init = match init.1.as_ref() {
-            Expression::Try(inner) => unwrap_expr_wrappers(inner),
-            _ => init,
-        };
-        match init.1.as_ref() {
-            Expression::Declare(dargs) => Some(dargs.as_slice()),
-            Expression::Call { name: callee, args }
-                if matches!(callee.1.as_ref(), Expression::Identifier("declare")) =>
-            {
-                args.as_deref()
-            }
-            _ => None,
-        }
-    }
-
-    fn record_ffi_declare_metadata(&mut self, key: String, dargs: &[Output], store_field: bool) {
-        let Some((ret, variadic, nfixed, arg_tags)) = self.ffi_declare_signature(dargs) else {
-            return;
-        };
-        if store_field {
-            self.ffi_fn_ret_by_field.insert(key.clone(), ret);
-            self.ffi_fn_variadic_by_field.insert(key.clone(), variadic);
-            self.ffi_fn_nfixed_by_field.insert(key.clone(), nfixed);
-            self.ffi_fn_arg_tags_by_field.insert(key, arg_tags);
-        } else {
-            self.ffi_fn_ret_owner.insert(key.clone(), self.ffi_binding_fn());
-            self.ffi_fn_ret_tys.insert(key.clone(), ret);
-            self.ffi_fn_variadic.insert(key.clone(), variadic);
-            self.ffi_fn_nfixed.insert(key.clone(), nfixed);
-            self.ffi_fn_arg_tags.insert(key, arg_tags);
-        }
-    }
-
-    /// `declare(lib, name, params, ret[, variadic])`'s return type, variadic
-    /// flag, fixed arity and parameter tags.
-    fn ffi_declare_signature(&self, dargs: &[Output]) -> Option<(Ty, bool, usize, Vec<u32>)> {
-        if dargs.len() != 4 && dargs.len() != 5 {
-            return None;
-        }
-        let ret = self.ty_from_ffi_type_expr(&dargs[3]);
-        let (nfixed, arg_tags) = match dargs[2].1.as_ref() {
-            Expression::Tuple(items) => (
-                items.len(),
-                items
-                    .iter()
-                    .map(|item| {
-                        self.ffi_type_tag_from_output(item)
-                            .map(|(tag, _)| tag)
-                            .unwrap_or(common::tag::INT)
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-            _ => (0, Vec::new()),
-        };
-        let variadic = if dargs.len() == 5 {
-            matches!(dargs[4].1.as_ref(), Expression::Bool(true))
-        } else {
-            false
-        };
-        Some((ret, variadic, nfixed, arg_tags))
-    }
-
-    /// The FQN of the module `static` that `name` means here, unless a
-    /// parameter or local shadows it (#1667).
-    fn ffi_static_fqn(&self, name: &str) -> Option<String> {
-        let fqn = self.qualify_module_name(name);
-        let decl = *self.static_decl_frames.get(&fqn)?;
-        (self.env.lookup_frame(name) == Some(decl)).then_some(fqn)
-    }
-
-    /// The FQN of the module `static` `name` means during the `invoke`
-    /// pre-pass, which runs before statics are declared.
-    fn ffi_prescan_static_fqn(&self, name: &str) -> Option<String> {
-        (self.ffi_prescan_statics.contains(name) && !self.ffi_prescan_locals.contains(name))
-            .then(|| self.qualify_module_name(name))
-    }
-
-    /// Record the `declare` signature `value` gives the static `fqn`.
-    fn record_ffi_declare_for_static(&mut self, fqn: String, value: &Output) {
-        if let Some(sig) = Self::declare_args_from_expr(value).and_then(|dargs| self.ffi_declare_signature(dargs)) {
-            self.ffi_fn_by_static.insert(fqn, sig);
-        }
-    }
-
-    fn class_name_for_field_receiver(&self, receiver: &Output) -> Option<String> {
-        match receiver.1.as_ref() {
-            Expression::Identifier(name) if *name == "self" => self.impl_owner.clone(),
-            Expression::Identifier(name) => self
-                .codegen_var_type(name)
-                .cloned()
-                .or_else(|| self.env.lookup(name).map(|s| s.ty.clone()))
-                .and_then(|ty| self.class_owner_from_ty(&apply_ty_prune(&self.subst, &ty))),
-            _ => None,
-        }
-    }
-
-    fn ffi_invoke_fn_id_metadata(&self, expr: &Output) -> Option<(Ty, bool, usize)> {
-        match expr.1.as_ref() {
-            Expression::Identifier(name) => {
-                if let Some(fqn) = self.ffi_static_fqn(name) {
-                    let (ty, variadic, nfixed, _) = self.ffi_fn_by_static.get(&fqn)?;
-                    return Some((ty.clone(), *variadic, *nfixed));
-                }
-                if let Some(ty) = self.ffi_fn_ret_tys.get(*name).filter(|_| self.ffi_local_binding_here(name)) {
-                    let variadic = self.ffi_fn_variadic.get(*name).copied().unwrap_or(false);
-                    let nfixed = self.ffi_fn_nfixed.get(*name).copied().unwrap_or(0);
-                    return Some((ty.clone(), variadic, nfixed));
-                }
-                if let Some(fn_name) = &self.current_function {
-                    let key = Self::ffi_param_invoke_key(fn_name, name);
-                    if let Some(&(ref ty, variadic, nfixed)) =
-                        self.ffi_fn_param_invoke_ret.get(&key)
-                    {
-                        return Some((ty.clone(), variadic, nfixed));
-                    }
-                }
-                None
-            }
-            Expression::Access(receiver, field) => {
-                let class = self.class_name_for_field_receiver(receiver)?;
-                let key = Self::qualified_class_field_key(&class, field);
-                let ret = self.ffi_fn_ret_by_field.get(&key)?.clone();
-                let variadic = self
-                    .ffi_fn_variadic_by_field
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(false);
-                let nfixed = self.ffi_fn_nfixed_by_field.get(&key).copied().unwrap_or(0);
-                Some((ret, variadic, nfixed))
-            }
-            _ => None,
-        }
-    }
-
-    fn ffi_invoke_arg_tags(&self, expr: &Output) -> Option<Vec<u32>> {
-        match expr.1.as_ref() {
-            Expression::Identifier(name) => {
-                if let Some(fqn) = self.ffi_static_fqn(name) {
-                    return self.ffi_fn_by_static.get(&fqn).map(|sig| sig.3.clone());
-                }
-                if let Some(tys) = self.ffi_fn_arg_tags.get(*name).filter(|_| self.ffi_local_binding_here(name)) {
-                    return Some(tys.clone());
-                }
-                if let Some(fn_name) = &self.current_function {
-                    let key = Self::ffi_param_invoke_key(fn_name, name);
-                    return self.ffi_fn_param_invoke_args.get(&key).cloned();
-                }
-                None
-            }
-            Expression::Access(receiver, field) => {
-                let class = self.class_name_for_field_receiver(receiver)?;
-                let key = Self::qualified_class_field_key(&class, field);
-                self.ffi_fn_arg_tags_by_field.get(&key).cloned()
-            }
-            _ => None,
-        }
-    }
-
-    fn ffi_invoke_arg_tags_prescan(
-        &self,
-        expr: &Output,
-        local_class_scopes: &[HashMap<String, String>],
-    ) -> Option<Vec<u32>> {
-        match expr.1.as_ref() {
-            Expression::Identifier(name) => match self.ffi_prescan_static_fqn(name) {
-                Some(fqn) => self.ffi_fn_by_static.get(&fqn).map(|sig| sig.3.clone()),
-                None => self.ffi_fn_arg_tags.get(*name).filter(|_| self.ffi_local_binding_here(name)).cloned(),
-            },
-            Expression::Access(receiver, field) => {
-                let class = match receiver.1.as_ref() {
-                    Expression::Identifier("self") => self.impl_owner.clone()?,
-                    Expression::Identifier(name) => local_class_scopes
-                        .iter()
-                        .rev()
-                        .find_map(|scope| scope.get(*name).cloned())?,
-                    _ => return None,
-                };
-                let key = Self::qualified_class_field_key(&class, field);
-                self.ffi_fn_arg_tags_by_field.get(&key).cloned()
-            }
-            _ => None,
-        }
-    }
-
-    fn maybe_record_ffi_declare_for_field_assignment(&mut self, target: &Output, value: &Output) {
-        if let Expression::Identifier(name) = target.1.as_ref()
-            && let Some(fqn) = self.ffi_static_fqn(name)
-        {
-            self.record_ffi_declare_for_static(fqn, value);
-            return;
-        }
-        let Expression::Access(receiver, field) = target.1.as_ref() else {
-            return;
-        };
-        let Some(class) = self.class_name_for_field_receiver(receiver) else {
-            return;
-        };
-        let Some(dargs) = Self::declare_args_from_expr(value) else {
-            return;
-        };
-        let key = Self::qualified_class_field_key(&class, field);
-        self.record_ffi_declare_metadata(key, dargs, true);
-    }
-
-    fn maybe_record_ffi_declare_for_let_init(&mut self, name: &str, init: &Output) {
-        if let Some(dargs) = Self::declare_args_from_expr(init) {
-            self.record_ffi_declare_metadata(name.to_string(), dargs, false);
-            return;
-        }
-        if let Expression::Identifier(src) = init.1.as_ref()
-            && let Some(fqn) = self.ffi_static_fqn(src)
-            && let Some((ret, variadic, nfixed, arg_tags)) = self.ffi_fn_by_static.get(&fqn).cloned()
-        {
-            self.ffi_fn_ret_owner.insert(name.to_string(), self.ffi_binding_fn());
-            self.ffi_fn_ret_tys.insert(name.to_string(), ret);
-            self.ffi_fn_variadic.insert(name.to_string(), variadic);
-            self.ffi_fn_nfixed.insert(name.to_string(), nfixed);
-            self.ffi_fn_arg_tags.insert(name.to_string(), arg_tags);
-            return;
-        }
-        if let Expression::Access(receiver, field) = init.1.as_ref()
-            && let Some(class) = self.class_name_for_field_receiver(receiver) {
-                let key = Self::qualified_class_field_key(&class, field);
-                if let Some(ret) = self.ffi_fn_ret_by_field.get(&key).cloned() {
-                    let variadic = self
-                        .ffi_fn_variadic_by_field
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(false);
-                    let nfixed = self.ffi_fn_nfixed_by_field.get(&key).copied().unwrap_or(0);
-                    let arg_tags = self
-                        .ffi_fn_arg_tags_by_field
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.ffi_fn_ret_owner.insert(name.to_string(), self.ffi_binding_fn());
-                    self.ffi_fn_ret_tys.insert(name.to_string(), ret);
-                    self.ffi_fn_variadic.insert(name.to_string(), variadic);
-                    self.ffi_fn_nfixed.insert(name.to_string(), nfixed);
-                    self.ffi_fn_arg_tags.insert(name.to_string(), arg_tags);
-                }
-            }
-    }
-
-    fn record_ffi_param_invoke_flow(
-        &mut self,
-        fn_name: &str,
-        param_names: &[String],
-        arg_exprs: &[Output],
-    ) {
-        if arg_exprs.len() != param_names.len() {
-            return;
-        }
-        for (param, arg) in param_names.iter().zip(arg_exprs.iter()) {
-            let Some((ret, variadic, nfixed)) = self.ffi_invoke_fn_id_metadata(arg) else {
-                continue;
-            };
-            let arg_tys = self.ffi_invoke_arg_tags(arg).unwrap_or_default();
-            let key = Self::ffi_param_invoke_key(fn_name, param);
-            self.ffi_fn_param_invoke_ret
-                .insert(key.clone(), (ret, variadic, nfixed));
-            self.ffi_fn_param_invoke_args.insert(key, arg_tys);
-        }
-    }
-
-    fn maybe_record_ffi_param_invoke_flow_for_call(&mut self, fn_name: &str, arg_exprs: &[Output]) {
-        let Some(param_names) = self.fn_param_names.get(fn_name).cloned() else {
-            return;
-        };
-        self.record_ffi_param_invoke_flow(fn_name, &param_names, arg_exprs);
-    }
-
-    fn ffi_invoke_fn_id_metadata_prescan(
-        &self,
-        expr: &Output,
-        local_class_scopes: &[HashMap<String, String>],
-    ) -> Option<(Ty, bool, usize)> {
-        match expr.1.as_ref() {
-            Expression::Identifier(name) => {
-                if let Some(fqn) = self.ffi_prescan_static_fqn(name) {
-                    let (ty, variadic, nfixed, _) = self.ffi_fn_by_static.get(&fqn)?;
-                    return Some((ty.clone(), *variadic, *nfixed));
-                }
-                if let Some(ty) = self.ffi_fn_ret_tys.get(*name).filter(|_| self.ffi_local_binding_here(name)) {
-                    let variadic = self.ffi_fn_variadic.get(*name).copied().unwrap_or(false);
-                    let nfixed = self.ffi_fn_nfixed.get(*name).copied().unwrap_or(0);
-                    return Some((ty.clone(), variadic, nfixed));
-                }
-                None
-            }
-            Expression::Access(receiver, field) => {
-                let class = match receiver.1.as_ref() {
-                    Expression::Identifier("self") => self.impl_owner.clone()?,
-                    Expression::Identifier(name) => local_class_scopes
-                        .iter()
-                        .rev()
-                        .find_map(|scope| scope.get(*name).cloned())?,
-                    _ => return None,
-                };
-                let key = Self::qualified_class_field_key(&class, field);
-                let ret = self.ffi_fn_ret_by_field.get(&key)?.clone();
-                let variadic = self
-                    .ffi_fn_variadic_by_field
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(false);
-                let nfixed = self.ffi_fn_nfixed_by_field.get(&key).copied().unwrap_or(0);
-                Some((ret, variadic, nfixed))
-            }
-            _ => None,
-        }
-    }
-
-    fn record_ffi_param_invoke_flow_prescan(
-        &mut self,
-        fn_name: &str,
-        param_names: &[String],
-        arg_exprs: &[&Output],
-        local_class_scopes: &[HashMap<String, String>],
-    ) {
-        if arg_exprs.len() != param_names.len() {
-            return;
-        }
-        for (param, &arg) in param_names.iter().zip(arg_exprs.iter()) {
-            let Some((ret, variadic, nfixed)) =
-                self.ffi_invoke_fn_id_metadata_prescan(arg, local_class_scopes)
-            else {
-                continue;
-            };
-            let arg_tys = self
-                .ffi_invoke_arg_tags_prescan(arg, local_class_scopes)
-                .unwrap_or_default();
-            let key = Self::ffi_param_invoke_key(fn_name, param);
-            self.ffi_fn_param_invoke_ret
-                .insert(key.clone(), (ret, variadic, nfixed));
-            self.ffi_fn_param_invoke_args.insert(key, arg_tys);
-        }
-    }
-
-    fn maybe_pre_record_field_declare(
-        &mut self,
-        target: &Output,
-        value: &Output,
-        local_class_scopes: &[HashMap<String, String>],
-    ) {
-        let Expression::Access(receiver, field) = target.1.as_ref() else {
-            return;
-        };
-        let Some(dargs) = Self::declare_args_from_expr(value) else {
-            return;
-        };
-        let class = match receiver.1.as_ref() {
-            Expression::Identifier("self") => self.impl_owner.clone(),
-            Expression::Identifier(name) => local_class_scopes
-                .iter()
-                .rev()
-                .find_map(|scope| scope.get(*name).cloned()),
-            _ => None,
-        };
-        let Some(class) = class else {
-            return;
-        };
-        let key = Self::qualified_class_field_key(&class, field);
-        self.record_ffi_declare_metadata(key, dargs, true);
-    }
-
-    /// `invoke`'s function id is the `int` handle `declare` returned (#1761):
-    /// never a Coil `fn` (#1666), and never `declare`'s `Result` itself, whose
-    /// boxed address the runtime would read as an out-of-range id.
-    fn check_ffi_invoke_fn_id(&mut self, id_ty: &Ty, range: Range<usize>) {
-        let pruned = apply_ty_prune(&self.subst, id_ty);
-        let id_ty = crate::typechecking::ty::strip_readonly(&pruned).clone();
-        let help = if matches!(id_ty, Ty::Fun(..)) {
-            "`invoke`'s function id is the `int` that `declare(lib, name, params, ret)` returns, not a Coil function"
-        } else if is_result_ty(&id_ty) {
-            "`declare` returns `Result<int, Error>`; unwrap the id with `?` (`declare(...)?`) or `match` before passing it to `invoke`"
-        } else {
-            match unify_with(&self.subst, &id_ty, &int()) {
-                Ok(s) => {
-                    self.absorb(s);
-                    return;
-                }
-                Err(_) => {
-                    "`invoke`'s function id is the `int` that `declare(lib, name, params, ret)` returns"
-                }
-            }
-        };
-        let [found] = <[String; 1]>::try_from(self.diag_tys(&[&id_ty])).expect("one type");
-        let _ = self.error_with_help(
-            ErrorCode::TypeMismatch,
-            format!("Type mismatch: expected `int`, found `{found}`"),
-            range,
-            Some(help.to_string()),
-        );
-    }
-
-    /// The library handle `declare` and `invoke` take is the `int` that
-    /// `dload` returns (#1787), never `dload`'s `Result` itself, as for
-    /// `invoke`'s function id (#1761).
-    fn check_ffi_lib_handle(&mut self, lib_ty: &Ty, builtin: &str, range: Range<usize>) {
-        let pruned = apply_ty_prune(&self.subst, lib_ty);
-        let lib_ty = crate::typechecking::ty::strip_readonly(&pruned).clone();
-        let help = if is_result_ty(&lib_ty) {
-            format!(
-                "`dload` returns `Result<int, Error>`; unwrap the handle with `?` (`dload(...)?`) or `match` before passing it to `{builtin}`"
-            )
-        } else {
-            match unify_with(&self.subst, &lib_ty, &int()) {
-                Ok(s) => {
-                    self.absorb(s);
-                    return;
-                }
-                Err(_) => format!(
-                    "`{builtin}`'s library handle is the `int` that `dload(path)` returns"
-                ),
-            }
-        };
-        let [found] = <[String; 1]>::try_from(self.diag_tys(&[&lib_ty])).expect("one type");
-        let _ = self.error_with_help(
-            ErrorCode::TypeMismatch,
-            format!("Type mismatch: expected `int`, found `{found}`"),
-            range,
-            Some(help),
-        );
-    }
-
-    fn infer_ffi_invoke(&mut self, args: &[Output], range: Range<usize>) -> Ty {
-        if self.ffi_fn_in_scope("invoke").is_none() {
-            let _ = self.error_with_help(
-                ErrorCode::UnknownValue,
-                "Cannot find value `invoke` in this scope".to_string(),
-                range.clone(),
-                Some("import it with `use ffi::{invoke}`".to_string()),
-            );
-        }
-        let mut ret_ty = int();
-        let mut variadic = false;
-        let mut nfixed = 0usize;
-        if args.len() == 3 {
-            let lib_ty = self.infer(&args[0]);
-            self.check_ffi_lib_handle(&lib_ty, "invoke", args[0].0.into_range());
-            let id_ty = self.infer(&args[1]);
-            self.check_ffi_invoke_fn_id(&id_ty, args[1].0.into_range());
-            if let Some((ty, var, fixed)) = self.ffi_invoke_fn_id_metadata(&args[1]) {
-                ret_ty = ty;
-                variadic = var;
-                nfixed = fixed;
-            }
-            match args[2].1.as_ref() {
-                Expression::Tuple(items) => {
-                    let declared = self.ffi_invoke_arg_tags(&args[1]);
-                    let mut tags = Vec::with_capacity(items.len());
-                    for (i, item) in items.iter().enumerate() {
-                        let ty = self.infer(item);
-                        // C may write through any pointer but a
-                        // `const uint8_t *` (#1558).
-                        let expected = declared.as_ref().and_then(|d| d.get(i)).copied();
-                        if matches!(apply_ty_prune(&self.subst, &ty), Ty::Readonly(_))
-                            && expected != Some(common::tag::CONST_BYTES)
-                        {
-                            let _ = self.error_with_help(
-                                ErrorCode::InvalidAssignment,
-                                "Cannot pass a `readonly` value to a foreign function that may write it".to_string(),
-                                item.0.into_range(),
-                                Some("only a `ConstBytes` parameter (`const uint8_t *`) takes a `readonly` value; declare it `ConstBytes`, or pass a value that is not `readonly`".to_string()),
-                            );
-                        }
-                        if let Some(&expected_tag) = declared.as_ref().and_then(|d| d.get(i)) {
-                            let pruned = apply_ty_prune(&self.subst, &ty);
-                            if Self::ffi_integer_tag(expected_tag) && Self::ty_is_stream(&pruned) {
-                                self.error_with_help(
-                                    ErrorCode::TypeMismatch,
-                                    "Type mismatch: expected `int`, found `Stream`".to_string(),
-                                    item.0.into_range(),
-                                    Some(
-                                        "FFI integer types do not accept a Stream (no silent fd coercion)"
-                                            .to_string(),
-                                    ),
-                                );
-                            }
-                        }
-                        tags.push(Self::ffi_tag_from_ty_static(&apply_ty_prune(
-                            &self.subst,
-                            &ty,
-                        )));
-                    }
-                    if variadic {
-                        if items.len() < nfixed {
-                            let mut m = Message::error(
-                                ErrorCode::InvokeArity,
-                                format!(
-                                    "variadic invoke expects at least {} argument(s), got {}",
-                                    nfixed,
-                                    items.len()
-                                ),
-                                args[2].0.into_range(),
-                            );
-                            m.push(Label::new(
-                                "provide the fixed prefix plus any `...` arguments".to_string(),
-                                args[2].0.into_range(),
-                            ));
-                            self.messages.push(m);
-                        }
-                        self.variadic_call_arg_tags
-                            .insert((range.start, range.end), tags);
-                    }
-                }
-                _ => {
-                    let mut m = Message::error(
-                        ErrorCode::InvokeArity,
-                        "invoke(...) third argument must be an arguments tuple (v1, v2, ...)"
-                            .to_string(),
-                        args[2].0.into_range(),
-                    );
-                    m.push(Label::new(
-                        "wrap the arg values in parentheses — (40, 2)".to_string(),
-                        args[2].0.into_range(),
-                    ));
-                    self.messages.push(m);
-                }
-            }
-        } else {
-            for arg in args {
-                self.infer(arg);
-            }
-            let mut m = Message::error(
-                ErrorCode::InvokeArity,
-                "invoke requires 3 arguments (lib, fn_id, args_tuple)".to_string(),
-                range.clone(),
-            );
-            m.push(Label::new(
-                format!("got {} arguments", args.len()),
-                range.clone(),
-            ));
-            self.messages.push(m);
-        }
-        // invoke → Result<T, Error>
-        result_ty(ret_ty, Ty::Con(common::BUILTIN_FFI_ERROR_ENUM.into()))
-    }
-
     /// Resolve an FFI type expression to `(tag, aux)` for codegen.
     pub fn ffi_type_tag_from_output(&self, expr: &Output) -> Option<(u32, u32)> {
         use common::tag;
@@ -14530,7 +13757,7 @@ impl Checker {
         common::tag_from_variant_name(variant_name).map(|tag| (tag, 0))
     }
 
-    /// The tag a bare name stands for in a `declare` signature: a declared
+    /// The tag a bare name stands for in an FFI signature: a declared
     /// extern struct, an in-scope `use ffi::types::{…}` tag (`Int`, `Ptr`,
     /// …), or a bare lowercase primitive (`int`, `void`, …), which stays
     /// available without importing `ffi::types`.
@@ -14546,34 +13773,6 @@ impl Checker {
             return tag_from_type_name(name).map(|t| (t, 0));
         }
         None
-    }
-
-    /// Whether a function-id local named `name` was declared variadic, as
-    /// [`Self::is_ffi_declare_variadic_for_fn_id`] decides for an identifier.
-    /// Whether the fn id stored in `class`'s `field` was declared variadic
-    /// (`None` when no `declare` was stored there).
-    pub fn ffi_field_fn_id_variadic(&self, class: &str, field: &str) -> Option<bool> {
-        let key = Self::qualified_class_field_key(class, field);
-        self.ffi_fn_ret_by_field.contains_key(&key).then(|| self.ffi_fn_variadic_by_field.get(&key).copied().unwrap_or(false))
-    }
-
-    /// Whether the fn id held by the module `static` or `const` `name`
-    /// (bare or qualified) was declared variadic (`None` when no `declare`
-    /// was stored there, #1667).
-    pub fn ffi_static_fn_id_variadic(&self, name: &str) -> Option<bool> {
-        self.ffi_fn_by_static
-            .get(name)
-            .or_else(|| self.ffi_fn_by_static.get(&self.qualify_module_name(name)))
-            .map(|&(_, variadic, _, _)| variadic)
-    }
-
-    pub fn ffi_fn_id_variadic(&self, name: &str) -> Option<bool> {
-        if self.ffi_fn_ret_tys.contains_key(name) {
-            return Some(self.ffi_fn_variadic.get(name).copied().unwrap_or(false));
-        }
-        let fn_name = self.current_function.as_ref()?;
-        let key = Self::ffi_param_invoke_key(fn_name, name);
-        self.ffi_fn_param_invoke_ret.get(&key).map(|&(_, variadic, _)| variadic)
     }
 
     pub fn c_struct_id(&self, name: &str) -> Option<u32> {
@@ -14602,44 +13801,6 @@ impl Checker {
             expr.0.into_range(),
         ));
         self.messages.push(m);
-    }
-
-    /// Infer an FFI type-tag expression (declare arg/ret positions).
-    ///
-    /// Consumes NodeIds in pre-walk order without treating bare names
-    /// like `Point` / `int32` as value lookups. Nested Tuple / Array /
-    /// Construct children are walked the same way (or via normal
-    /// `infer` for `FFIType::X` constructors, which are real enum
-    /// constructs).
-    fn infer_ffi_type_expr(&mut self, expr: &Output) {
-        self.require_ffi_type_expr(expr);
-        match expr.1.as_ref() {
-            Expression::Identifier(_) | Expression::Type(_) => {
-                let id = self.next_walk_id(expr);
-                let ty = self.ty_from_ffi_type_expr(expr);
-                self.cache.insert(id, ty);
-            }
-            Expression::Tuple(items) => {
-                let id = self.next_walk_id(expr);
-                self.cache.insert(id, unit_ty());
-                for item in items {
-                    self.infer_ffi_type_expr(item);
-                }
-            }
-            Expression::Array(items) => {
-                let id = self.next_walk_id(expr);
-                self.cache.insert(id, unit_ty());
-                for item in items {
-                    // Element annotations are `Type` / nested forms.
-                    self.infer_ffi_type_expr(item);
-                }
-            }
-            // `FFIType::Int`, etc., real Construct nodes; use normal infer
-            // so enum constructor typing + child IDs stay aligned.
-            _ => {
-                let _ = self.infer(expr);
-            }
-        }
     }
 
     /// The structural record of `extern struct` `id`: its fields by name, a
@@ -14714,7 +13875,7 @@ impl Checker {
     }
 
     /// Map an FFI type tag expression to the language `Ty` used for
-    /// `invoke` result typing (void → unit, structs → structural record).
+    /// extern result typing (void → unit, structs → structural record).
     fn ty_from_ffi_type_expr(&self, expr: &Output) -> Ty {
         use common::tag;
         match self.ffi_type_tag_from_output(expr) {
@@ -15757,7 +14918,6 @@ impl Checker {
 
         if !has_named && !has_rest {
             let tys = args.iter().map(|arg| self.infer_call_arg(arg)).collect();
-            self.maybe_record_ffi_param_invoke_flow_for_call(fn_name, args);
             // The arguments as written: no copy of their trees (#2657).
             return (tys, flat_args);
         }
@@ -16126,9 +15286,6 @@ impl Checker {
 
         if exprs.len() != tys.len() {
             exprs.clear();
-        }
-        if has_named || has_rest {
-            self.maybe_record_ffi_param_invoke_flow_for_call(fn_name, &exprs);
         }
         (tys, std::borrow::Cow::Owned(exprs))
     }
@@ -17065,8 +16222,8 @@ impl Checker {
         names
     }
 
-    /// Pre-pass: apply top-level `use` imports so FFI type tags resolve during
-    /// the later `declare` metadata scan.
+    /// Pre-pass: apply top-level `use` imports before the main walk, so FFI
+    /// type tags resolve.
     fn pre_process_top_level_uses(&mut self, ast: &Output) {
         let children = match ast.1.as_ref() {
             Expression::Program(c) | Expression::Fragment(c) | Expression::Block(c) => c.as_slice(),
@@ -17134,296 +16291,6 @@ impl Checker {
                     }
                 }
             _ => {}
-        }
-    }
-
-    /// Pre-pass: record `declare` metadata and param call-site flow before main
-    /// inference so helpers defined before their callers still refine `invoke`.
-    fn pre_pass_ffi_invoke_param_flow(&mut self, ast: &Output) {
-        if let Expression::Program(children) = Self::pre_pass_unwrap_stmt(ast).1.as_ref() {
-            for child in children {
-                if let Expression::StaticDecl { name, .. } = Self::pre_pass_unwrap_stmt(child).1.as_ref() {
-                    self.ffi_prescan_statics.insert(name.to_string());
-                }
-            }
-        }
-        let mut local_class_scopes = Vec::new();
-        self.pre_pass_ffi_invoke_param_flow_walk(ast, &mut local_class_scopes);
-    }
-
-    fn pre_pass_ffi_invoke_param_flow_walk(
-        &mut self,
-        node: &Output,
-        local_class_scopes: &mut Vec<HashMap<String, String>>,
-    ) {
-        // Once per level of the tree, before the checker's depth limit.
-        common::deep_stack(|| self.pre_pass_ffi_invoke_param_flow_node(node, local_class_scopes))
-    }
-
-    fn pre_pass_ffi_invoke_param_flow_node(
-        &mut self,
-        node: &Output,
-        local_class_scopes: &mut Vec<HashMap<String, String>>,
-    ) {
-        match node.1.as_ref() {
-            Expression::Statement(inner)
-            | Expression::ExprStatement(inner)
-            | Expression::Expr(inner)
-            | Expression::Group(inner) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(inner, local_class_scopes);
-            }
-            Expression::Program(children)
-            | Expression::Fragment(children)
-            | Expression::Block(children) => {
-                self.pre_pass_ffi_invoke_fragment(children, local_class_scopes);
-            }
-            Expression::Implementation { owner, methods, .. } => {
-                let prev_owner = self.impl_owner.clone();
-                self.impl_owner = Some(owner.to_string());
-                for method in methods {
-                    self.pre_pass_ffi_invoke_param_flow_walk(method, local_class_scopes);
-                }
-                self.impl_owner = prev_owner;
-            }
-            Expression::Function { name, args, body, .. } => {
-                let prev_fn = self.ffi_prescan_fn.replace(name.to_string());
-                let prev_locals = std::mem::take(&mut self.ffi_prescan_locals);
-                let mut scope = HashMap::new();
-                if let Expression::Fragment(children) = args.1.as_ref() {
-                    for child in children {
-                        if let Expression::Argument { name, .. } = child.1.as_ref() {
-                            self.ffi_prescan_locals.insert(name.to_string());
-                        }
-                        if let Expression::Argument {
-                            ty: Some(ty),
-                            name,
-                            is_rest: false,
-                            ..
-                        } = child.1.as_ref()
-                            && let Expression::Identifier(class) = ty.1.as_ref() {
-                                scope.insert(name.to_string(), class.to_string());
-                            }
-                    }
-                }
-                local_class_scopes.push(scope);
-                if let Some(body) = body {
-                    self.pre_pass_ffi_invoke_param_flow_walk(body, local_class_scopes);
-                }
-                local_class_scopes.pop();
-                self.ffi_prescan_fn = prev_fn;
-                self.ffi_prescan_locals = prev_locals;
-            }
-            Expression::Call { name, args } => {
-                if let Expression::Identifier(fn_name) = name.1.as_ref() {
-                    let arg_exprs: Vec<&Output> = args
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|arg| match arg.1.as_ref() {
-                            Expression::NamedArg(_, value) => value,
-                            _ => arg,
-                        })
-                        .collect();
-                    if let Some(param_names) = self.fn_param_names.get(*fn_name).cloned() {
-                        self.record_ffi_param_invoke_flow_prescan(
-                            fn_name,
-                            &param_names,
-                            &arg_exprs,
-                            local_class_scopes,
-                        );
-                    }
-                }
-                self.pre_pass_ffi_invoke_param_flow_walk(name, local_class_scopes);
-                if let Some(args) = args {
-                    for arg in args {
-                        self.pre_pass_ffi_invoke_param_flow_walk(arg, local_class_scopes);
-                    }
-                }
-            }
-            Expression::Assignment(target, value) => {
-                if let Expression::Identifier(name) = target.1.as_ref()
-                    && let Some(fqn) = self.ffi_prescan_static_fqn(name)
-                {
-                    self.record_ffi_declare_for_static(fqn, value);
-                }
-                self.maybe_pre_record_field_declare(target, value, local_class_scopes);
-                self.pre_pass_ffi_invoke_param_flow_walk(target, local_class_scopes);
-                self.pre_pass_ffi_invoke_param_flow_walk(value, local_class_scopes);
-            }
-            Expression::Class { fields, .. } => {
-                for field in fields {
-                    self.pre_pass_ffi_invoke_param_flow_walk(field, local_class_scopes);
-                }
-            }
-            Expression::Lambda { args, body, .. } => {
-                self.pre_pass_ffi_invoke_param_flow_walk(args, local_class_scopes);
-                self.pre_pass_ffi_invoke_param_flow_walk(body, local_class_scopes);
-            }
-            Expression::TestCase { name, body } => {
-                self.pre_pass_ffi_invoke_param_flow_walk(name, local_class_scopes);
-                self.pre_pass_ffi_invoke_param_flow_walk(body, local_class_scopes);
-            }
-            Expression::If(branches) => {
-                for branch in branches {
-                    self.pre_pass_ffi_invoke_param_flow_walk(branch, local_class_scopes);
-                }
-            }
-            Expression::Branch(cond, body) => {
-                if let Some(cond) = cond {
-                    self.pre_pass_ffi_invoke_param_flow_walk(cond, local_class_scopes);
-                }
-                self.pre_pass_ffi_invoke_param_flow_walk(body, local_class_scopes);
-            }
-            Expression::Loop {
-                contracts: _,
-                iterable,
-                body,
-                identifier,
-                pattern: _,
-            } => {
-                self.pre_pass_ffi_invoke_param_flow_walk(iterable, local_class_scopes);
-                if let Some(identifier) = identifier {
-                    self.pre_pass_ffi_invoke_param_flow_walk(identifier, local_class_scopes);
-                }
-                self.pre_pass_ffi_invoke_param_flow_walk(body, local_class_scopes);
-            }
-            Expression::Match { scrutinee, arms } => {
-                self.pre_pass_ffi_invoke_param_flow_walk(scrutinee, local_class_scopes);
-                for arm in arms {
-                    self.pre_pass_ffi_invoke_param_flow_walk(&arm.body, local_class_scopes);
-                }
-            }
-            Expression::IfLet {
-                scrutinee,
-                then_arm,
-                else_arm,
-            } => {
-                self.pre_pass_ffi_invoke_param_flow_walk(scrutinee, local_class_scopes);
-                self.pre_pass_ffi_invoke_param_flow_walk(&then_arm.body, local_class_scopes);
-                self.pre_pass_ffi_invoke_param_flow_walk(&else_arm.body, local_class_scopes);
-            }
-            Expression::WhileLet {
-                scrutinee,
-                then_arm,
-                on_miss,
-            } => {
-                self.pre_pass_ffi_invoke_param_flow_walk(scrutinee, local_class_scopes);
-                self.pre_pass_ffi_invoke_param_flow_walk(&then_arm.body, local_class_scopes);
-                self.pre_pass_ffi_invoke_param_flow_walk(&on_miss.body, local_class_scopes);
-            }
-            Expression::Method(_, body) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(body, local_class_scopes);
-            }
-            Expression::Access(receiver, _) | Expression::OptionalAccess(receiver, _) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(receiver, local_class_scopes);
-            }
-            Expression::Instantiate(class, args) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(class, local_class_scopes);
-                if let Some(args) = args {
-                    for arg in args {
-                        self.pre_pass_ffi_invoke_param_flow_walk(arg, local_class_scopes);
-                    }
-                }
-            }
-            Expression::Return(expr)
-            | Expression::ImplicitReturn(expr)
-            | Expression::Raise(expr)
-            | Expression::Try(expr)
-            | Expression::Readonly(expr)
-            | Expression::Spread(expr) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(expr, local_class_scopes);
-            }
-            Expression::Tuple(items)
-            | Expression::Declare(items)
-            | Expression::Invoke(items) => {
-                for item in items {
-                    self.pre_pass_ffi_invoke_param_flow_walk(item, local_class_scopes);
-                }
-            }
-            Expression::Array(items) => {
-                for item in items {
-                    self.pre_pass_ffi_invoke_param_flow_walk(item, local_class_scopes);
-                }
-            }
-            Expression::Index(target, index) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(target, local_class_scopes);
-                if let Some(index) = index {
-                    self.pre_pass_ffi_invoke_param_flow_walk(index, local_class_scopes);
-                }
-            }
-            Expression::StaticDecl { name, ty, init, .. } => {
-                if let Some(fqn) = self.ffi_prescan_static_fqn(name) {
-                    self.record_ffi_declare_for_static(fqn, init);
-                }
-                if let Some(ty) = ty {
-                    self.pre_pass_ffi_invoke_param_flow_walk(ty, local_class_scopes);
-                }
-                self.pre_pass_ffi_invoke_param_flow_walk(init, local_class_scopes);
-            }
-            Expression::Dload(path) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(path, local_class_scopes);
-            }
-            Expression::Done(handle) => {
-                self.pre_pass_ffi_invoke_param_flow_walk(handle, local_class_scopes);
-            }
-            _ => {}
-        }
-    }
-
-    fn pre_pass_ffi_invoke_fragment(
-        &mut self,
-        children: &[Output],
-        local_class_scopes: &mut Vec<HashMap<String, String>>,
-    ) {
-        let mut i = 0;
-        while i < children.len() {
-            let child = &children[i];
-            let stmt = Self::pre_pass_unwrap_stmt(child);
-            match stmt.1.as_ref() {
-                Expression::Class { .. }
-                | Expression::Function { .. }
-                | Expression::Implementation { .. }
-                | Expression::EnumDecl { .. } => {
-                    self.pre_pass_ffi_invoke_param_flow_walk(stmt, local_class_scopes);
-                    i += 1;
-                }
-                Expression::Variable(var_name, _) => {
-                    if self.ffi_prescan_fn.is_some() {
-                        self.ffi_prescan_locals.insert(var_name.to_string());
-                    }
-                    self.pre_pass_ffi_invoke_param_flow_walk(stmt, local_class_scopes);
-                    if i + 1 < children.len() {
-                        let next = Self::pre_pass_unwrap_stmt(&children[i + 1]);
-                        if !is_declaration_like(next) {
-                            let unwrapped = unwrap_expr_wrappers(next);
-                            let unwrapped = match unwrapped.1.as_ref() {
-                                Expression::Try(inner) => unwrap_expr_wrappers(inner),
-                                _ => unwrapped,
-                            };
-                            if let Some(dargs) = Self::declare_args_from_expr(unwrapped) {
-                                self.record_ffi_declare_metadata(
-                                    var_name.to_string(),
-                                    dargs,
-                                    false,
-                                );
-                            }
-                            if let Expression::Instantiate(class, _) = unwrapped.1.as_ref()
-                                && let Expression::Identifier(class_name) = class.1.as_ref()
-                                    && let Some(scope) = local_class_scopes.last_mut() {
-                                        scope.insert(var_name.to_string(), class_name.to_string());
-                                    }
-                            self.pre_pass_ffi_invoke_param_flow_walk(next, local_class_scopes);
-                            i += 2;
-                            continue;
-                        }
-                    }
-                    i += 1;
-                }
-                _ => {
-                    self.pre_pass_ffi_invoke_param_flow_walk(stmt, local_class_scopes);
-                    i += 1;
-                }
-            }
         }
     }
 
@@ -18380,14 +17247,11 @@ impl Checker {
 
             Expression::Block(cs)
             | Expression::Program(cs)
-            | Expression::Fragment(cs)
-            | Expression::Declare(cs)
-            | Expression::Invoke(cs) => {
+            | Expression::Fragment(cs) => {
                 for c in cs {
                     self.pre_register_enums_walk(c, errors);
                 }
             }
-            Expression::Dload(path) => self.pre_register_enums_walk(path, errors),
             Expression::Done(handle) => self.pre_register_enums_walk(handle, errors),
             Expression::Tuple(items) => {
                 for c in items {
@@ -22960,8 +21824,7 @@ impl Checker {
         let shadowed = self.lookup_fn_scheme(method).is_some()
             || self.is_overloaded(method)
             || self.prelude_fn_in_scope(method).is_some()
-            || self.string_fn_for_call(method).is_some()
-            || self.ffi_fn_in_scope(method).is_some();
+            || self.string_fn_for_call(method).is_some();
         let callee = if shadowed { format!("{class}::{method}") } else { method.to_string() };
         self.qualified_trait_calls_by_span.insert((range.start, range.end), callee);
         let flat_args = self.flatten_spread_call_args(args);

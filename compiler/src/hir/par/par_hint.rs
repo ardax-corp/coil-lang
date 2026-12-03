@@ -257,7 +257,7 @@ impl<'a> Cx<'a> {
                 Some(vec![Ok(cond), Ok(then)])
             }
             HirKind::Make { kind: MakeKind::Class(_), .. } | HirKind::Yield { .. } | HirKind::Resume { .. } | HirKind::Spread(_) => None,
-            HirKind::Builtin { op, .. } if !matches!(op, Builtin::TypeOf | Builtin::Dload | Builtin::Declare | Builtin::Invoke) => None,
+            HirKind::Builtin { op, .. } if !matches!(op, Builtin::TypeOf) => None,
             _ => Some(body.children(id).map(Ok).collect()),
         }
     }
@@ -306,9 +306,6 @@ impl<'a> Cx<'a> {
             }
             HirKind::Match { scrutinee, .. } if matches!(made_match(body, id), Some(Made::Coalesce(..))) => heap(*scrutinee, out),
             HirKind::Call { args, .. } => self.note_call_escape(body, id, args, out, callees),
-            HirKind::Builtin { op: Builtin::Dload, .. } => note_ffi_names(body, "dload", &[], out),
-            HirKind::Builtin { op: Builtin::Declare, args } => note_ffi_names(body, "declare", args, out),
-            HirKind::Builtin { op: Builtin::Invoke, args } => note_ffi_names(body, "invoke", args, out),
             _ => {}
         }
         for part in parts {

@@ -285,14 +285,11 @@ fn visit_children<'n, 's>(node: &'n Output<'s>, visit: &mut dyn FnMut(&'n Output
 
         Expression::Block(cs)
         | Expression::Program(cs)
-        | Expression::Fragment(cs)
-        | Expression::Declare(cs)
-        | Expression::Invoke(cs) => {
+        | Expression::Fragment(cs) => {
             for c in cs {
                 visit(c);
             }
         }
-        Expression::Dload(path) => visit(path),
         Expression::Done(handle) => visit(handle),
         Expression::Tuple(items) => {
             for c in items {

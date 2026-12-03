@@ -161,9 +161,7 @@ fn visit_children(ast: &Output<'_>, f: &mut dyn FnMut(&Output<'_>)) {
         | Expression::Fragment(items)
         | Expression::Array(items)
         | Expression::Tuple(items)
-        | Expression::If(items)
-        | Expression::Declare(items)
-        | Expression::Invoke(items) => {
+        | Expression::If(items) => {
             for item in items {
                 f(item);
             }
@@ -192,7 +190,6 @@ fn visit_children(ast: &Output<'_>, f: &mut dyn FnMut(&Output<'_>)) {
         | Expression::NamedArg(_, inner)
         | Expression::Defer { body: inner, .. }
         | Expression::Spread(inner)
-        | Expression::Dload(inner)
         | Expression::Done(inner)
         | Expression::Noop(inner) => f(inner),
         Expression::Add(a, b)

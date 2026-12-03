@@ -13,8 +13,8 @@ use crate::codegen::is_primitive_cast;
 use crate::typechecking::infer::{Checker, ForInCounted, ForInKind};
 use crate::typechecking::subst::apply_ty_prune;
 use crate::typechecking::ty::{self as coil_ty, Ty, strip_readonly};
-use super::classify::{ValueClass, classify, is_byte_array, is_byte_vec, is_generic_class, is_open_range, is_range_pair, is_scalar, is_unit_local, is_vec, is_word, primitive, tuple_items, user_operand};
-use super::query::{AggregateSrc, aggregate_info, aggregate_packed, aggregate_src, arm_fields, byte_literal, class_boxes, existential_hint, ffi_builtin, ffi_fn_variadic, ffi_tag, ffi_variadic_tags, has_nested_test, index_stages, indirect_callee, is_scalar_match, is_unit_make, is_unit_value, let_pat_shape, linear_algebra, nested_pattern, only_field_base, polyfn_callee, pure_index, range_bounds, read_base, reassigned, returned_value, sroa_class, sroa_local, stack_arrays, structural_len, typeof_text, writes_field_of};
+use super::classify::{ValueClass, classify, is_byte_array, is_byte_vec, is_generic_class, is_open_range, is_range_pair, is_scalar, is_unit_local, is_vec, is_word, primitive, user_operand};
+use super::query::{AggregateSrc, aggregate_info, aggregate_packed, aggregate_src, arm_fields, byte_literal, class_boxes, existential_hint, has_nested_test, index_stages, indirect_callee, is_scalar_match, is_unit_make, is_unit_value, let_pat_shape, linear_algebra, nested_pattern, only_field_base, polyfn_callee, pure_index, range_bounds, read_base, reassigned, returned_value, sroa_class, sroa_local, stack_arrays, structural_len, typeof_text, writes_field_of};
 
 /// A `defer` body the thunk cannot hold: a `return`, or a `break` /
 /// `continue` outside the body's own loops (the checker rejects those,
@@ -519,63 +519,6 @@ impl Walk<'_> {
         }
     }
 
-    /// `dload(path)`, `declare(lib, name, (T, ..), R)` or
-    /// `invoke(lib, f, (a, ..))`: the value operands in order, a signature's tags
-    /// as constants, the argument tuple packed. A variadic `declare` takes
-    /// a `bool` literal fifth; a variadic `invoke` passes its arguments' tags.
-    fn ffi_call(&mut self, id: HirId, kind: crate::typechecking::FfiBuiltin, args: &[HirId]) -> Check {
-        use crate::typechecking::FfiBuiltin;
-        let body = self.body;
-        if self.class(id).is_none() {
-            return Err("call-type");
-        }
-        match kind {
-            FfiBuiltin::Dload => {
-                let [path] = args else { return Err("callee-arity") };
-                self.args(&[*path])
-            }
-            FfiBuiltin::Declare => {
-                let (lib, name, sig, ret) = match args {
-                    [lib, name, sig, ret] => (lib, name, sig, ret),
-                    [lib, name, sig, ret, variadic] if matches!(body.expr(*variadic).kind, HirKind::Lit(Lit::Bool(_))) => {
-                        (lib, name, sig, ret)
-                    }
-                    _ => return Err("callee-arity"),
-                };
-                let items = tuple_items(body, *sig).ok_or("ffi-signature")?;
-                if items.iter().chain([ret]).any(|&t| ffi_tag(body, self.checker, t).is_none()) {
-                    return Err("ffi-signature");
-                }
-                self.args(&[*lib, *name])
-            }
-            FfiBuiltin::Invoke => {
-                let [lib, f, values] = args else { return Err("callee-arity") };
-                let items = tuple_items(body, *values).ok_or("ffi-arguments")?;
-                // The id is a value: any `int` expression (a literal, a call,
-                // an `int` `static` / `const` read (#1639), ..; #1788), or a
-                // local or field, not a named function.
-                let id_int = self.ty(*f).is_some_and(|t| primitive(&apply_ty_prune(self.checker.subst(), t)) == Some(coil_ty::INT));
-                if !id_int && !matches!(body.expr(*f).kind, HirKind::Local(_) | HirKind::Field { .. }) {
-                    return Err("ffi-function");
-                }
-                if ffi_fn_variadic(body, self.checker, *f) && ffi_variadic_tags(body, self.checker, id, items).is_none()
-                {
-                    return Err("callee-variadic");
-                }
-                self.args(&[*lib, *f])?;
-                // A function named as an argument is its code pointer
-                // (codegen checks the name is one).
-                let values: Vec<HirId> = items.iter().copied().filter(|&a| !matches!(body.expr(a).kind, HirKind::Global { .. })).collect();
-                for &a in items {
-                    if values.contains(&a) {
-                        self.args(&[a])?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
     /// Call arguments: plain values (no `name:` or `...`).
     fn args(&mut self, args: &[HirId]) -> Check {
         for &arg in args {
@@ -748,7 +691,6 @@ impl Walk<'_> {
                 callee: Callee::Method { name },
                 args,
             } if name == "len" && args.len() == 1 && structural_len(body, self.checker, args[0]) => self.len(args[0]),
-            HirKind::Call { callee, args } if let Some(kind) = ffi_builtin(self.checker, callee) => self.ffi_call(id, kind, args),
             HirKind::Call {
                 callee: Callee::Named { .. } | Callee::Resolved(_),
                 args,

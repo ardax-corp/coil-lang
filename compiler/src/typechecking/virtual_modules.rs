@@ -79,34 +79,7 @@ pub const PRELUDE_THREAD_MODULE: &str = "prelude::thread";
 /// (`ffi::types::Float32Buf`, in Coil) stores C `float`s with.
 pub const PRELUDE_FFI_MODULE: &str = "prelude::ffi";
 
-/// Which userland FFI builtin a virtual export names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FfiBuiltin {
-    Dload,
-    Declare,
-    Invoke,
-}
-
-impl FfiBuiltin {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Dload => "dload",
-            Self::Declare => "declare",
-            Self::Invoke => "invoke",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "dload" => Some(Self::Dload),
-            "declare" => Some(Self::Declare),
-            "invoke" => Some(Self::Invoke),
-            _ => None,
-        }
-    }
-}
-
-/// Prelude callables exported from virtual modules (parallel to [`FfiBuiltin`]).
+/// Prelude callables exported from virtual modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreludeFn {
     Dot,
@@ -599,8 +572,6 @@ pub enum BuiltinExport {
     TypeClass { name: &'static str },
     /// FFI tag constructor (`Int`, `Ptr`, …) → same tags as historical `FFIType::X`.
     FfiTag { variant: &'static str },
-    /// Userland FFI callable.
-    FfiFn { kind: FfiBuiltin },
     /// Prelude/test callable (`assert`, …).
     Fn { kind: PreludeFn },
     /// Opaque built-in type name (`Stream`).
@@ -626,7 +597,6 @@ impl BuiltinExport {
             Self::Enum { name } => name,
             Self::TypeClass { name } => name,
             Self::FfiTag { variant } => variant,
-            Self::FfiFn { kind } => kind.as_str(),
             Self::Fn { kind } => kind.as_str(),
             Self::OpaqueType { name } => name,
             Self::IoFn { kind } => kind.as_str(),
@@ -1113,11 +1083,6 @@ mod tests {
             assert!(vm.resolve_item(&math, removed).is_none());
             assert!(VirtualModules::removed_item(&math, removed).is_some());
         }
-        assert!(
-            !exports
-                .iter()
-                .any(|e| matches!(e, BuiltinExport::FfiFn { .. }))
-        );
     }
 
     #[test]

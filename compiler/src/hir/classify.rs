@@ -2,7 +2,7 @@
 //! the type queries it rests on: words, enums, ranges, closed and open
 //! types.
 
-use super::{HirBody, HirId, HirKind, LocalId, MakeKind};
+use super::{HirBody, HirId, LocalId};
 use crate::typechecking::infer::Checker;
 use crate::typechecking::subst::apply_ty_prune;
 use crate::typechecking::ty::{self as coil_ty, Ty, strip_readonly};
@@ -674,14 +674,6 @@ pub fn is_byte_array(ty: &Ty) -> bool {
 
 pub fn is_byte(ty: &Ty) -> bool {
     matches!(strip_readonly(ty), Ty::Con(n) if n == coil_ty::BYTE)
-}
-
-/// The items of a `(a, b, ..)` literal argument.
-pub fn tuple_items(body: &HirBody, id: HirId) -> Option<&[HirId]> {
-    match &body.expr(id).kind {
-        HirKind::Make { kind: MakeKind::Tuple, args } => Some(args),
-        _ => None,
-    }
 }
 
 /// The primitive name of a scalar type, as the cast opcodes key it.

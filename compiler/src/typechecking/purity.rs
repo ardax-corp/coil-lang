@@ -622,9 +622,6 @@ fn walk_body_level(ast: &Output<'_>, facts: &mut FnFacts) {
         Expression::Yield(_) | Expression::YieldFrom(_) | Expression::Resume(_, _) => {
             facts.local.insert(EffectFlags::YIELD | EffectFlags::RESIZE);
         }
-        Expression::Declare(_) | Expression::Invoke(_) => {
-            facts.local.insert(EffectFlags::FFI | EffectFlags::RESIZE);
-        }
         // Still walked: calls inside the message / deferred body count.
         Expression::Panic(inner) | Expression::Defer { body: inner, .. } => {
             facts.local.insert(EffectFlags::UNKNOWN);

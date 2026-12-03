@@ -1265,9 +1265,7 @@ where
         | Expression::Block(items)
         | Expression::Fragment(items)
         | Expression::Tuple(items)
-        | Expression::Array(items)
-        | Expression::Declare(items)
-        | Expression::Invoke(items) => {
+        | Expression::Array(items) => {
             for item in items {
                 f(item);
             }
@@ -1291,7 +1289,6 @@ where
         | Expression::Positive(e)
         | Expression::Adjust { target: e, .. }
         | Expression::Member(e)
-        | Expression::Dload(e)
         | Expression::Done(e)
         | Expression::Noop(e)
         | Expression::Method(_, e)

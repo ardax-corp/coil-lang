@@ -31,7 +31,6 @@ pub struct TypedSidecar {
     overloads: HashMap<NodeId, SelectedOverload>,
     dicts: HashMap<NodeId, Vec<InstanceDef>>,
     for_in: HashMap<NodeId, ForInInfo>,
-    ffi_tags: HashMap<DefId, Vec<u32>>,
     /// Index expressions proven `0 <= i < arr.len()` with stable length.
     in_bounds_index: HashSet<NodeId>,
     /// Dividend / index nodes proven `>= 0` (Q4: skip Euclidean rem fixup).
@@ -69,10 +68,6 @@ impl TypedSidecar {
 
     pub fn for_in(&self, id: NodeId) -> Option<&ForInInfo> {
         self.for_in.get(&id)
-    }
-
-    pub fn ffi_tags(&self, id: DefId) -> Option<&[u32]> {
-        self.ffi_tags.get(&id).map(Vec::as_slice)
     }
 
     pub fn tys(&self) -> &HashMap<NodeId, Ty> {
@@ -154,13 +149,6 @@ impl Checker {
             );
         }
 
-        let mut ffi_tags = HashMap::new();
-        for (name, def) in &self.local_defs {
-            if let Some(tags) = self.ffi_fn_arg_tags.get(name) {
-                ffi_tags.insert(*def, tags.clone());
-            }
-        }
-
         let mut tys_by_span = HashMap::with_capacity(self.codegen_types_by_span.len());
         for (&span, ty) in &self.codegen_types_by_span {
             tys_by_span.insert(span, apply_ty_prune(subst, ty));
@@ -173,7 +161,6 @@ impl Checker {
             overloads,
             dicts: self.call_site_dicts.by_id().clone(),
             for_in: self.for_in_infos.by_id().clone(),
-            ffi_tags,
             in_bounds_index: self.in_bounds_index.clone(),
             nonneg_expr: self.nonneg_expr.clone(),
             pin_params: self.pin_params.clone(),

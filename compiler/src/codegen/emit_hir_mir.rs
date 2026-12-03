@@ -12,23 +12,12 @@
 use super::*;
 use super::compiler::DictStep;
 
-/// How many value operands `dload` / `declare` / `invoke` read before
-/// the signature or argument tuple.
-fn kind_arity(kind: crate::typechecking::FfiBuiltin) -> usize {
-    match kind {
-        crate::typechecking::FfiBuiltin::Dload => 1,
-        _ => 2,
-    }
-}
-
 /// Which children of an expression emission evaluates.
 enum Kids {
     All,
     None,
     /// All but the first (a `format` call's literal format string).
     Rest,
-    /// A `declare` / `invoke`'s value operands.
-    These(Vec<HirId>),
 }
 
 impl Compiler {
@@ -50,7 +39,6 @@ impl Compiler {
                 Kids::All => hir.children(id).collect(),
                 Kids::None => Vec::new(),
                 Kids::Rest => hir.children(id).skip(1).collect(),
-                Kids::These(kids) => kids,
             };
             todo.extend(kids.into_iter().rev());
         }
@@ -80,15 +68,6 @@ impl Compiler {
                 }
             }
             HirKind::Call { .. } if matches!(call(), Some(HirCall { builtin: Some(HirBuiltin::LinAlg), .. })) => Kids::All,
-            // What emission evaluates: an `extern`'s arguments, or the
-            // value operands (a signature's tags are constants, a
-            // callback its code pointer).
-            HirKind::Call { args, .. } if let Some(HirCall { builtin: Some(builtin @ HirBuiltin::FfiDyn(_)), .. }) = call() => Kids::These(
-                Self::hir_ffi_operands(hir, *builtin, args)
-                    .into_iter()
-                    .filter(|&a| self.hir_ffi_callback(hir, *builtin, a).is_none())
-                    .collect(),
-            ),
             HirKind::Call { .. } if matches!(call(), Some(HirCall { builtin: Some(HirBuiltin::Ffi { .. } | HirBuiltin::Matrix | HirBuiltin::Identity), .. })) => Kids::All,
             HirKind::Call { .. } if !emit.plan.lens.contains_key(&id.0) && matches!(call(), Some(HirCall { builtin: Some(HirBuiltin::Format), .. })) => Kids::Rest,
             _ => Kids::All,
@@ -681,7 +660,7 @@ impl Compiler {
             }
             HirKind::Call { args, .. }
                 if let Some(HirCall {
-                    builtin: Some(builtin @ (HirBuiltin::Ffi { .. } | HirBuiltin::FfiDyn(_))),
+                    builtin: Some(builtin @ HirBuiltin::Ffi { .. }),
                     params,
                     ..
                 }) = emit.plan.calls.get(&id.0) =>
@@ -852,12 +831,10 @@ impl Compiler {
         }
     }
 
-    /// An FFI call's opcode and operands for `HirBuiltin::Ffi` /
-    /// `FfiDyn`; `None` when an operand is not the
-    /// word emission pushes.
+    /// An `extern` call's opcode and operands (`HirBuiltin::Ffi`); `None`
+    /// when an operand is not the word emission pushes.
     fn hir_mir_ffi(&mut self, hir: &HirBody, emit: &HirEmit, id: HirId, builtin: HirBuiltin, args: &[HirId], params: &[ValueLayout]) -> Option<crate::mir::HirFfi> {
         use crate::mir::{HirFfiOperand as O, MirFfiOp};
-        use crate::typechecking::FfiBuiltin;
         let value = |this: &Self, a: HirId, p: ValueLayout| this.hir_arg_passes(hir, emit, a, p).then_some(O::Value(a.0));
         let tag = |(t, aux): (u32, u32)| O::Const(i64::from(encode_tag_operand(t, aux)));
         let mut operands = Vec::new();
@@ -898,17 +875,17 @@ impl Compiler {
                         let k = if cb > ud { cb - 1 } else { cb };
                         items.insert(ud, value(self, args[k], params[k])?);
                     }
-                    if let Some(def) = variadic {
-                        let tags = self.hir_variadic_tags(def, hir.expr(id).span, args.len())?;
+                    if variadic {
+                        let tags = self.hir_variadic_tags(hir.expr(id).span)?;
                         sig.variadic = Some(tags.into_iter().map(|(t, aux)| encode_tag_operand(t, aux)).collect());
                     }
                     let tags = sig.variadic.as_ref().map_or(0, Vec::len);
-                    let arity_ok = if variadic.is_some() { tags == args.len() } else { sig.variadic.is_none() && sig.params.len() == items.len() };
+                    let arity_ok = if variadic { tags == args.len() } else { sig.variadic.is_none() && sig.params.len() == items.len() };
                     if arity_ok && 2 + items.len() + tags <= crate::mir::EXTERN_CALL_MAX_WORDS {
                         let mut operands = vec![O::Static(lib), O::Static(func), O::Static(addr)];
                         operands.extend(items);
                         let owned_free = self.extern_owned_free(func);
-                        return Some(crate::mir::HirFfi { op: MirFfiOp::Invoke, operand: 0, operands, unwrap: true, niche: None, extern_sig: Some(sig), owned_free });
+                        return Some(crate::mir::HirFfi { op: MirFfiOp::Invoke, operand: 0, operands, extern_sig: Some(sig), owned_free });
                     }
                     operands.extend([O::Static(lib), O::Static(func), O::Tuple(items)]);
                 } else {
@@ -923,68 +900,20 @@ impl Compiler {
                     _ => args.len(),
                 };
                 let mut operand = nargs as u32 & 0xFFFF;
-                if let Some(def) = variadic {
-                    let tags = self.hir_variadic_tags(def, hir.expr(id).span, args.len())?;
+                if variadic {
+                    let tags = self.hir_variadic_tags(hir.expr(id).span)?;
                     operands.push(O::Tuple(tags.into_iter().map(tag).collect()));
                     operand |= 1 << 16;
                 }
                 (MirFfiOp::Invoke, operand)
             }
-            HirBuiltin::FfiDyn(kind) => {
-                let values = Self::hir_ffi_operands(hir, builtin, args);
-                if params.len() < values.len() || values.len() < kind_arity(kind) {
-                    return None;
-                }
-                for (&a, &p) in values.iter().zip(params).take(2) {
-                    operands.push(value(self, a, p)?);
-                }
-                match kind {
-                    FfiBuiltin::Dload => (MirFfiOp::Load, 0),
-                    FfiBuiltin::Declare => {
-                        let items = classify::tuple_items(hir, args[2])?;
-                        let sig = items.iter().map(|&t| query::ffi_tag(hir, &self.checker, t).map(tag)).collect::<Option<Vec<_>>>()?;
-                        operands.push(O::Tuple(sig));
-                        operands.push(tag(query::ffi_tag(hir, &self.checker, args[3])?));
-                        let variadic = args.get(4).is_some_and(|&v| matches!(hir.expr(v).kind, HirKind::Lit(Lit::Bool(true))));
-                        (MirFfiOp::Declare, (items.len() as u32 & 0xFFFF) | (u32::from(variadic) << 16))
-                    }
-                    FfiBuiltin::Invoke => {
-                        let n = values.len() as u32 - 2;
-                        let mut items = Vec::with_capacity(n as usize);
-                        for (&a, &p) in values.iter().zip(params).skip(2) {
-                            items.push(match self.hir_ffi_callback(hir, builtin, a) {
-                                Some(offset) => O::CodePtr(self.bodies.entry_label_for_offset(offset? as usize)?),
-                                None => value(self, a, p)?,
-                            });
-                        }
-                        operands.push(O::Tuple(items));
-                        let mut operand = n & 0xFFFF;
-                        if query::ffi_fn_variadic(hir, &self.checker, args[1]) {
-                            let items = classify::tuple_items(hir, args[2])?;
-                            let tags = query::ffi_variadic_tags(hir, &self.checker, id, items)?;
-                            operands.push(O::Tuple(tags.into_iter().map(tag).collect()));
-                            operand |= 1 << 16;
-                        }
-                        (MirFfiOp::Invoke, operand)
-                    }
-                }
-            }
-            _ => return None,
-        };
-        let unwrap = matches!(builtin, HirBuiltin::Ffi { .. });
-        // The runtime pushes a boxed `Result`; a niche-shaped one converts.
-        let niche = match Self::hir_call_rep(&emit.plan.calls[&id.0]) {
-            _ if unwrap => None,
-            Rep::Word(ValueLayout::NicheUnitResult) => Some(crate::mir::MirTy::NicheOpt),
-            Rep::Word(ValueLayout::NicheResult) => Some(crate::mir::MirTy::NicheRes),
-            Rep::Word(ValueLayout::Boxed) => None,
             _ => return None,
         };
         let owned_free = match builtin {
             HirBuiltin::Ffi { func, .. } => self.extern_owned_free(func),
             _ => None,
         };
-        Some(crate::mir::HirFfi { op, operand, operands, unwrap, niche, extern_sig: None, owned_free })
+        Some(crate::mir::HirFfi { op, operand, operands, extern_sig: None, owned_free })
     }
 
     /// An `#[owned]` extern's free function, as the operand of its address:

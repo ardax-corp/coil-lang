@@ -305,18 +305,13 @@ enum HirBuiltin {
     /// An `extern` function: its library and function-id statics under
     /// the arguments, the arguments packed in a tuple, `FfiInvoke`, then
     /// the `Result` unwrapped or panicked. A C
-    /// variadic (`variadic`, the extern's def for its sidecar tags) adds
-    /// each argument's type tag in a second tuple.
+    /// variadic (`variadic`) adds each argument's type tag in a second
+    /// tuple.
     Ffi {
         lib: u32,
         func: u32,
-        variadic: Option<Option<crate::typechecking::DefId>>,
+        variadic: bool,
     },
-    /// `dload` / `declare` / `invoke` after `use ffi::{…}`: the value
-    /// operands ([`Compiler::hir_ffi_operands`]), a `declare` signature's
-    /// tags as constants, `invoke`'s arguments packed in a tuple, then the
-    /// opcode.
-    FfiDyn(crate::typechecking::FfiBuiltin),
 }
 
 /// How many levels of this module's clone sources a clone's body is
@@ -4514,38 +4509,8 @@ impl Compiler {
             emit.plan.pair_locals.insert(local, kind);
             emit.plan.params.insert(local, (slot, Some(slot + 1)));
         }
-        // A `declare` signature's tag names are constants and an `invoke`
-        // callback is a `CodePtr`, not values.
-        let tags: HashSet<u32> = hir
-            .exprs
-            .iter()
-            .filter_map(|e| match &e.kind {
-                HirKind::Call { callee, args } => match query::ffi_builtin(&self.checker, callee) {
-                    Some(crate::typechecking::FfiBuiltin::Declare) if args.len() >= 4 => {
-                        Some(classify::tuple_items(hir, args[2]).unwrap_or(&[]).iter().chain([&args[3]]).map(|t| t.0).collect::<Vec<_>>())
-                    }
-                    Some(crate::typechecking::FfiBuiltin::Invoke) if args.len() == 3 => Some(
-                        classify::tuple_items(hir, args[2])
-                            .unwrap_or(&[])
-                            .iter()
-                            .filter(|t| match &hir.expr(**t).kind {
-                                HirKind::Global { name, .. } => !self.hir_global_is_value(hir, **t, name),
-                                _ => false,
-                            })
-                            .map(|t| t.0)
-                            .collect(),
-                    ),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .flatten()
-            .collect();
         for (i, expr) in hir.exprs.iter().enumerate() {
             if let HirKind::Global { name, .. } = &expr.kind {
-                if tags.contains(&(i as u32)) {
-                    continue;
-                }
                 if let Some(slot) = self.hir_global_static(hir, HirId(i as u32), name) {
                     emit.plan.statics.insert(i as u32, slot);
                     continue;
@@ -5206,10 +5171,8 @@ impl Compiler {
         }
         // An `extern` function; a C variadic passes per-call type tags.
         if let Some((lib, func)) = self.lookup_extern_runtime(&key) {
-            let variadic = self.checker.is_extern_variadic(&key).then(|| self.def_id_for_name(&key));
-            if let Some(def) = variadic
-                && self.hir_variadic_tags(def, node.span, argc).is_none()
-            {
+            let variadic = self.checker.is_extern_variadic(&key);
+            if variadic && self.hir_variadic_tags(node.span).is_none() {
                 return Err("callee-variadic");
             }
             return self.hir_builtin_abi(hir, call, HirBuiltin::Ffi { lib, func, variadic });
@@ -6620,9 +6583,6 @@ impl Compiler {
                 PreludeFn::FnKey => Err("callee-builtin"),
             });
         }
-        if let Some(kind) = self.checker.ffi_fn_in_scope(name) {
-            return Some(Ok(HirBuiltin::FfiDyn(kind)));
-        }
         if let Some(kind) = self.checker.io_fn_in_scope(name) {
             return Some(host(Some(kind.native_name())));
         }
@@ -7253,27 +7213,12 @@ impl Compiler {
         })
     }
 
-    /// A builtin call's value operands: for `declare` the library and name
-    /// (its signature is constants), for `invoke` the library, function id
-    /// and the argument tuple's items; any other call's arguments as is.
-    fn hir_ffi_operands(hir: &HirBody, builtin: HirBuiltin, args: &[HirId]) -> Vec<HirId> {
-        use crate::typechecking::FfiBuiltin;
-        match builtin {
-            HirBuiltin::FfiDyn(FfiBuiltin::Declare) => args[..2].to_vec(),
-            HirBuiltin::FfiDyn(FfiBuiltin::Invoke) => {
-                let items = classify::tuple_items(hir, args[2]).unwrap_or(&[]);
-                args[..2].iter().chain(items).copied().collect()
-            }
-            _ => args.to_vec(),
-        }
-    }
-
-    /// An `invoke` argument naming a function: `Some(Some(offset))` for its
-    /// `CodePtr`, `Some(None)` when the name is not a compiled function. A
-    /// const or static is a value, not a callback (#868).
+    /// An `extern` call's argument naming a function: `Some(Some(offset))`
+    /// for its `CodePtr`, `Some(None)` when the name is not a compiled
+    /// function. A const or static is a value, not a callback (#868).
     fn hir_ffi_callback(&self, hir: &HirBody, builtin: HirBuiltin, arg: HirId) -> Option<Option<u32>> {
         match (&hir.expr(arg).kind, builtin) {
-            (HirKind::Global { name, .. }, HirBuiltin::FfiDyn(crate::typechecking::FfiBuiltin::Invoke) | HirBuiltin::Ffi { .. })
+            (HirKind::Global { name, .. }, HirBuiltin::Ffi { .. })
                 if !self.hir_global_is_value(hir, arg, name) =>
             {
                 // A shared generic entry takes a `kinds` word no C caller
@@ -7337,10 +7282,6 @@ impl Compiler {
                 }
             }
         }
-        // `declare`'s signature is constants and `invoke`'s tuple is its
-        // items: only the value operands take a layout.
-        let operands = Self::hir_ffi_operands(hir, builtin, args);
-        let args = &operands[..];
         let shows = match (builtin, args.first().map(|&a| &hir.expr(a).kind)) {
             (HirBuiltin::Format, Some(HirKind::Lit(Lit::Str(fmt)))) => Self::format_consuming_specs(fmt),
             _ => Vec::new(),
@@ -10328,15 +10269,9 @@ impl Compiler {
         Some(meta)
     }
 
-    /// A C variadic call's per-argument FFI type tags: the extern's sidecar
-    /// tags when they cover
-    /// every argument, else the checker's tags for the call at `span`.
-    fn hir_variadic_tags(&self, def: Option<crate::typechecking::DefId>, span: (usize, usize), argc: usize) -> Option<Vec<(u32, u32)>> {
-        if let Some(tags) = def.and_then(|d| self.typed_sidecar.ffi_tags(d))
-            && tags.len() == argc
-        {
-            return Some(tags.iter().map(|&tag| (tag, 0)).collect());
-        }
+    /// A C variadic call's per-argument FFI type tags: the checker's tags
+    /// for the call at `span`.
+    fn hir_variadic_tags(&self, span: (usize, usize)) -> Option<Vec<(u32, u32)>> {
         self.checker.variadic_arg_tags_at(span).map(<[_]>::to_vec)
     }
 
@@ -10874,10 +10809,6 @@ impl Compiler {
             }
             HirKind::Call { args, .. } => {
                 let call = emit.plan.calls.get(&id.0).ok_or("callee")?;
-                let args = match call.builtin {
-                    Some(builtin) => Self::hir_ffi_operands(hir, builtin, args),
-                    None => args.clone(),
-                };
                 for (i, &arg) in args.iter().enumerate().take(call.params.len()) {
                     self.hir_check_value(hir, emit, arg, &Self::hir_arg_rep(call, i))?;
                 }
