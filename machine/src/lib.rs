@@ -39,6 +39,7 @@ mod stacks;
 mod start;
 mod worker;
 mod runtime_ffi;
+mod foreign;
 mod format;
 pub mod process;
 pub mod str_bytes;
