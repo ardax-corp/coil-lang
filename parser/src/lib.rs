@@ -4683,7 +4683,9 @@ pub const PARSE_NESTING_LIMIT: usize = if cfg!(target_family = "wasm") { 400 } e
 /// lowering), 1230 of `p && p && ...` or `p || p || ...` (the parser, which
 /// nests them to the right) and about 2300 of `s + s + ...` or
 /// `a as int as int ...` (the AST walks before the checker). 700 leaves a
-/// margin of 1.6 below the first (`docs/internals/limitations.md`).
+/// margin of 1.6 below the first (`docs/internals/limitations.md`). The
+/// links of a postfix chain (`x.m().m()...`) count too (#2712): about 1170
+/// method calls ran out in the macro pass.
 pub const OPERATOR_CHAIN_LIMIT: usize = if cfg!(target_family = "wasm") { 700 } else { usize::MAX };
 
 /// What `nesting_past` counted when it passed the limit.
@@ -4714,9 +4716,9 @@ struct Open {
     fn_seen: bool,
     /// The word before was `else`.
     after_else: bool,
-    /// Binary operators and `as` casts since the level's last `;`, `,` or
-    /// `{`: an upper bound on how deep the operator nodes of its expression
-    /// nest (a prefix `-` or `+` counts too).
+    /// Binary operators, `as` casts and postfix links since the level's
+    /// last `;`, `,` or `{`: an upper bound on how deep the operator nodes
+    /// of its expression nest (a prefix `-` or `+` counts too).
     ops: usize,
 }
 
@@ -4733,8 +4735,8 @@ impl Open {
 /// A binary `-` or `+` before a prefix one counts too, which is
 /// conservative, as is a `=>` that is no lambda's: only one after an `fn`
 /// of the same level counts, so the arms of a `match` do not add up.
-/// Binary operators and `as` casts ([`Open::ops`]) are summed over the open
-/// levels and checked against `ops_limit` on their own.
+/// Binary operators, `as` casts and postfix links ([`Open::ops`]) are summed
+/// over the open levels and checked against `ops_limit` on their own.
 fn nesting_past(input: &str, limit: usize, ops_limit: usize) -> Option<(usize, NestingKind)> {
     let b = input.as_bytes();
     let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -4795,6 +4797,20 @@ fn nesting_past(input: &str, limit: usize, ops_limit: usize) -> Option<(usize, N
                 if b.get(i + 1) != Some(&b'=') && op!(top) {
                     return Some((i, NestingKind::Operators));
                 }
+            }
+            // A call or index of what a call or index gave: one more link of
+            // a postfix chain (#2712).
+            b'(' | b'[' if input[..i].trim_end().ends_with([')', ']']) && op!(top) => {
+                return Some((i, NestingKind::Operators));
+            }
+            // A field read or method call: `.` before a name, not in `..`
+            // (a range, a spread) nor before a digit (a float, a tuple field).
+            b'.' if i > 0
+                && b[i - 1] != b'.'
+                && b.get(i + 1).is_some_and(|&n| n.is_ascii_alphabetic() || n == b'_')
+                && op!(top) =>
+            {
+                return Some((i, NestingKind::Operators));
             }
             b'(' | b'[' | b'{' => {
                 brackets += 1;
