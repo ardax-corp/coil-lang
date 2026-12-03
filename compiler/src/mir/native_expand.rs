@@ -170,7 +170,7 @@ impl Ex<'_> {
 
     fn store(&mut self, b: BlockId, array: ValueId, index: ValueId, value: ValueId) {
         let dest = self.value(self.f.ty(value));
-        self.push(b, MirInst::StoreIndex { dest, array, index, value, unchecked: false, scalar: false });
+        self.push(b, MirInst::StoreIndex { dest, array, index, value, unchecked: false, scalar: false, owned: false });
     }
 
     fn br(&mut self, b: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) {
@@ -253,7 +253,7 @@ fn insert(ex: &mut Ex, b: BlockId, rest: BlockId, dest: ValueId, layout: u8, arg
     ex.end(oob, Terminator::Unreachable);
 
     let grown = ex.value(MirTy::HeapRef);
-    ex.push(grow, MirInst::ArrayPush { dest: grown, array: v, value: x });
+    ex.push(grow, MirInst::ArrayPush { dest: grown, array: v, value: x, owned: false });
     ex.jump(grow, head);
 
     // for j = n; j > i; j -= 1 { v[j] = v[j - 1] }

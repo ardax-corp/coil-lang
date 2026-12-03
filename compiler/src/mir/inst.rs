@@ -548,6 +548,10 @@ pub enum MirInst {
         /// The field's static type is a number (`WORD_SCALAR`): the store
         /// moves no reference count, the old word being a number too.
         scalar: bool,
+        /// The object takes the frame's owner of `value` (its last use):
+        /// the store counts nothing for it, and the frame releases nothing
+        /// after it. Never with `scalar`.
+        owned: bool,
     },
     /// Heap index load (S3). `array` is `HeapRef`; `index` is `i64`.
     /// Reconstructs `Index` / `IndexUnchecked` (pin forms lower to the
@@ -568,6 +572,9 @@ pub enum MirInst {
         /// The element's static type is a number (`WORD_SCALAR`): its old
         /// and new words are numbers, stored with no count change.
         scalar: bool,
+        /// The array takes the frame's owner of `value`, as
+        /// [`Self::HeapFieldStore`]'s `owned`. Never with `scalar`.
+        owned: bool,
     },
     /// Structural `ArrayLen` (S3). Dest is `i64`.
     ArrayLen {
@@ -699,11 +706,14 @@ pub enum MirInst {
         shape: MirLaneShape,
     },
     /// In-place `Vec` / array grow (B6). Dest is the same `HeapRef` identity.
-    /// Always a GC safepoint; pair with [`Self::GcBarrier`].
+    /// Always a GC safepoint; pair with [`Self::GcBarrier`]. With `owned`,
+    /// the array takes the frame's owner of `value` (its last use): the
+    /// push counts nothing, and the frame releases nothing after it.
     ArrayPush {
         dest: ValueId,
         array: ValueId,
         value: ValueId,
+        owned: bool,
     },
     /// Heap allocation (I5). Dest is [`MirTy::HeapRef`]. Always a GC
     /// safepoint; pair with [`Self::GcBarrier`].

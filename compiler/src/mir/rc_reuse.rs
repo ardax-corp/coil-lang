@@ -31,6 +31,7 @@ pub fn insert_reuse(f: &mut MirFunc) -> usize {
     let paired = pair_all(f);
     for bi in 0..f.blocks.len() {
         take_owned(f, bi);
+        take_stored(f, bi);
     }
     if paired > 0 {
         home_slots(f);
@@ -371,6 +372,63 @@ fn take_owned(f: &mut MirFunc, bi: usize) {
         };
     }
     let mut gone: Vec<usize> = gone.into_iter().collect();
+    gone.sort_unstable();
+    for i in gone.into_iter().rev() {
+        block.remove(i);
+    }
+}
+
+/// A store of a word the frame decrements right after it (a push, a field
+/// or an element store), with nothing between that reads the word: the
+/// container takes the frame's owner (the op's `owned`), and the decrement
+/// goes. Only a word counted by its type, which every such store counts (a
+/// number word is counted by the container's element kind).
+fn take_stored(f: &mut MirFunc, bi: usize) {
+    let insts = &f.blocks[bi].insts;
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for (j, inst) in insts.iter().enumerate() {
+        // The stored word, the container, and the dest when it names the
+        // word too (a field or element store's).
+        let (value, container, alias) = match inst {
+            MirInst::ArrayPush { array, value, owned: false, .. } => (*value, *array, None),
+            MirInst::HeapFieldStore { dest, object, value, scalar: false, owned: false, .. } => (*value, *object, Some(*dest)),
+            MirInst::StoreIndex { dest, array, value, scalar: false, owned: false, .. } => (*value, *array, Some(*dest)),
+            _ => continue,
+        };
+        if value == container || !matches!(f.ty(value), MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes) {
+            continue;
+        }
+        // The word under another type (a niche word of the object): the
+        // frame may count it by either name.
+        let under = insts[..j].iter().rev().find_map(|i| match i {
+            MirInst::Cast { dest, src, kind: MirCastKind::Word, .. } if *dest == value => Some(*src),
+            _ => None,
+        });
+        let names = |o: ValueId| o == value || Some(o) == under;
+        let reads = |i: &MirInst| i.operands().iter().any(|&o| names(o) || Some(o) == alias);
+        for (i, later) in insts.iter().enumerate().skip(j + 1) {
+            match later {
+                MirInst::RcDec { src, guard: None, .. } if names(*src) => {
+                    found.push((j, i));
+                    break;
+                }
+                _ if reads(later) => break,
+                MirInst::RcInc { .. } | MirInst::RcDec { .. } | MirInst::HomeStore { .. } | MirInst::Const { .. } | MirInst::Cast { kind: MirCastKind::Word, .. } => {}
+                _ => break,
+            }
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let block = &mut f.blocks[bi].insts;
+    for &(j, _) in &found {
+        match &mut block[j] {
+            MirInst::ArrayPush { owned, .. } | MirInst::HeapFieldStore { owned, .. } | MirInst::StoreIndex { owned, .. } => *owned = true,
+            _ => {}
+        }
+    }
+    let mut gone: Vec<usize> = found.into_iter().map(|(_, i)| i).collect();
     gone.sort_unstable();
     for i in gone.into_iter().rev() {
         block.remove(i);

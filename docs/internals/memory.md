@@ -54,6 +54,14 @@ interpreter, wasm) runs the same counted bodies. Its module doc is the reference
   a leaf's arguments either (`host_writes_words`): a leaf that appends copies (`vec_extend_range`,
   `vec_fill`) counts them itself (`Heap::rc_count_appended`).
 
+Owned stores (`rc_reuse::take_stored`, after the insertion pass): a push, field store or element
+store of a word the frame decrements right after it, with nothing between that reads the word,
+hands the container the frame's owner (`owned` on `ArrayPush`, `HeapFieldStore`, `StoreIndex`).
+The store counts nothing for the word and the decrement goes. Only a word counted by its type
+moves (a heap word or a niche word), which every store counts; the runtime helpers still count
+it, so the backend's slow paths release the frame's owner after them. The word's home is cleared
+after the store as before, so a store that panics leaves the word to the cleanup pad.
+
 Reuse in place (`compiler/src/mir/rc_reuse.rs`, after the insertion pass): a decrement of an enum
 the body matched on, or of an instance whose fields it read, and an enum or object allocation after
 it (in its block, or on every way out of it) become `RcReuse` and `AllocAt`. An enum's and an

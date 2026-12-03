@@ -1063,11 +1063,7 @@ impl MirFunc {
                     return Err(format!("{dest} ClearWord value type"));
                 }
             }
-            MirInst::ArrayPush {
-                dest,
-                array,
-                value,
-            } => {
+            MirInst::ArrayPush { dest, array, value, .. } => {
                 if self.vty(*array) != MirTy::HeapRef || self.vty(*dest) != MirTy::HeapRef {
                     return Err(format!("{dest} ArrayPush array type"));
                 }
@@ -1109,6 +1105,7 @@ impl MirFunc {
                 // byte, and the stack form takes a full word (#1498).
                 index: _,
                 scalar,
+                ..
             } => {
                 if self.vty(*object) != MirTy::HeapRef {
                     return Err(format!("{dest} HeapFieldStore object type"));

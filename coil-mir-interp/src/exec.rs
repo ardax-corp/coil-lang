@@ -826,15 +826,23 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 check!();
                 set_word(f, regs, *dest, w);
             }
-            MirInst::StoreIndex { dest, array, index, value, .. } => {
+            MirInst::StoreIndex { dest, array, index, value, owned, .. } => {
                 let v = get!(*value);
                 rt::coil_native_store_index(ctx, get!(*array), get!(*index) as i64, v);
                 check!();
+                // The array took its own owner of the word: the frame's goes.
+                if *owned {
+                    rt::coil_native_rc(ctx, v, 1);
+                }
                 set!(*dest, v);
             }
-            MirInst::HeapFieldStore { dest, object, value, index, .. } => {
-                let w = rt::coil_native_set_field(ctx, get!(*object), u64::from(*index), get!(*value));
+            MirInst::HeapFieldStore { dest, object, value, index, owned, .. } => {
+                let v = get!(*value);
+                let w = rt::coil_native_set_field(ctx, get!(*object), u64::from(*index), v);
                 check!();
+                if *owned {
+                    rt::coil_native_rc(ctx, v, 1);
+                }
                 set!(*dest, w);
             }
             MirInst::Alloc { dest, kind, elems, kinds } | MirInst::AllocAt { dest, kind, elems, kinds, .. } => {
@@ -862,9 +870,15 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 }
                 set!(*dest, w);
             }
-            MirInst::ArrayPush { dest, array, value } => {
-                let w = rt::coil_native_array_push(ctx, get!(*array), get!(*value));
+            MirInst::ArrayPush { dest, array, value, owned } => {
+                let v = get!(*value);
+                let w = rt::coil_native_array_push(ctx, get!(*array), v);
                 check!();
+                // The array took its own owner of the word: the frame's,
+                // which the push was handed, goes.
+                if *owned {
+                    rt::coil_native_rc(ctx, v, 1);
+                }
                 set!(*dest, w);
             }
             MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } if !dest_more.is_empty() => {
