@@ -1304,6 +1304,19 @@ impl Compiler {
             })
     }
 
+    /// The class each of [`Self::forwarded_dicts_hint`]'s dictionaries
+    /// serves at the call (#2962).
+    pub(super) fn forwarded_classes_hint(&self, node: Option<crate::typechecking::id::NodeId>, start: usize, end: usize) -> Option<Vec<String>> {
+        node.and_then(|id| self.checker.forwarded_classes_at(id))
+            .or_else(|| self.checker.forwarded_classes_for_span(start, end))
+            .map(<[String]>::to_vec)
+    }
+
+    /// The class of this body's dictionary `i` (`__dict{i}`).
+    pub(super) fn frame_dict_class(&self, i: usize) -> Option<String> {
+        self.dict_owner_names().iter().find_map(|name| self.body_dicts_of(name)?.get(i).map(|c| c.class.clone()))
+    }
+
     /// Identifier type for codegen: mono arm overrides, then span cache, then
     /// scoped checker bindings. Preferring span avoids later functions' `let x`
     /// overwriting earlier `x` entries.
@@ -3694,7 +3707,7 @@ impl Compiler {
     /// subclass `sub` in frame slot `slot` (#2476): `(f.., D)`, a forwarder
     /// per method of `class` to the method's slot in `D`, the subclass's
     /// dictionary, which is called with itself.
-    fn plan_super_projection(&mut self, out: &mut Vec<DictStep>, class: &str, sub: &str, slot: u32) -> bool {
+    pub(super) fn plan_super_projection(&mut self, out: &mut Vec<DictStep>, class: &str, sub: &str, slot: u32) -> bool {
         let pairs: Option<Vec<(String, String, u32)>> = {
             let generics = self.checker.generics();
             let (Some(class_def), Some(sub_def)) = (generics.typeclass(class), generics.typeclass(sub)) else {

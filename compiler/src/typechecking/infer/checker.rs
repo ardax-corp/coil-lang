@@ -205,6 +205,7 @@ impl Checker {
             overload_decl_by_span: std::collections::HashMap::new(),
             call_site_dicts: SideTable::default(),
             call_site_forward_dicts: SideTable::default(),
+            call_site_forward_classes: SideTable::default(),
             trait_body_dicts: std::collections::HashMap::new(),
             last_body_dicts: Vec::new(),
             bound_method_calls: SideTable::default(),
@@ -1598,6 +1599,7 @@ impl Checker {
         self.lambda_uncaptured_outer = None;
         self.call_site_dicts.clear();
         self.call_site_forward_dicts.clear();
+        self.call_site_forward_classes.clear();
         self.bound_method_calls.clear();
         self.bound_operator_calls.clear();
         self.aggregate_arith.clear();
@@ -6374,6 +6376,16 @@ impl Checker {
         self.call_site_forward_dicts.at(id).map(Vec::as_slice)
     }
 
+    /// The class each of [`Self::forwarded_dicts_at`]'s dictionaries
+    /// serves at the call, in the same order (#2962).
+    pub fn forwarded_classes_at(&self, id: NodeId) -> Option<&[String]> {
+        self.call_site_forward_classes.at(id).map(Vec::as_slice)
+    }
+
+    pub fn forwarded_classes_for_span(&self, start: usize, end: usize) -> Option<&[String]> {
+        self.call_site_forward_classes.for_span(start, end).map(Vec::as_slice)
+    }
+
     pub fn forwarded_dicts_for_span(&self, start: usize, end: usize) -> Option<&[usize]> {
         self.call_site_forward_dicts.for_span(start, end)
             .map(Vec::as_slice)
@@ -10762,6 +10774,7 @@ impl Checker {
                         && let Some(dict_index) = self.dict_index_for(&needed)
                     {
                         self.call_site_forward_dicts.push(Some(call_id), (range.start, range.end), dict_index);
+                        self.call_site_forward_classes.push(Some(call_id), (range.start, range.end), needed.class.clone());
                     }
                     continue;
                 }
@@ -10773,6 +10786,7 @@ impl Checker {
                 if let Some(dict_index) = self.improve_from_given(&needed) {
                     if let Some(call_id) = call_id {
                         self.call_site_forward_dicts.push(Some(call_id), (range.start, range.end), dict_index);
+                        self.call_site_forward_classes.push(Some(call_id), (range.start, range.end), needed.class.clone());
                     }
                     continue;
                 }

@@ -230,6 +230,10 @@ struct HirGeneric {
     /// The enclosing body's dictionaries (`__dictN`) the call forwards
     /// ahead of its own, as `forwarded_dicts_at` lists them.
     forwarded: Vec<usize>,
+    /// The class each forwarded dictionary serves at the call: a
+    /// superclass of the body's bound is projected out of its dictionary
+    /// (#2962).
+    forwarded_classes: Vec<String>,
     /// A closure result over the callee's type parameters: the adapter it
     /// is wrapped in so it is called at the call's ground type (`None`
     /// when it already is), or why it cannot be (#1532).
@@ -7611,8 +7615,10 @@ impl Compiler {
         let cur = &cur;
         let node = hir.expr(call);
         let mut forwarded = self.forwarded_dicts_hint(node.node, node.span.0, node.span.1).unwrap_or_default();
+        let mut forwarded_classes = self.forwarded_classes_hint(node.node, node.span.0, node.span.1).unwrap_or_default();
         if self.hir_clone_drops_forwarded(&forwarded) {
             forwarded.clear();
+            forwarded_classes.clear();
         }
         if forwarded.iter().any(|&i| !self.hir_frame_dict(i)) {
             return Err("callee-trait");
@@ -7786,6 +7792,7 @@ impl Compiler {
             ret_ty,
             unbox,
             forwarded,
+            forwarded_classes,
             ret_adapt,
             ret_items,
         })
