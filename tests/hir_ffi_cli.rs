@@ -394,6 +394,7 @@ extern "sum" {
     fn fill_bytes(bytes buf, int n, int v);
     fn scale_ints(Vec<int> xs, int n, int k);
     fn sum_array(Vec<int> xs, int n) -> int;
+    fn scale_doubles(Vec<float> xs, int n, float k);
 }
 
 fn main() {
@@ -421,6 +422,25 @@ fn main() {
     scale_ints(xs, 3, 10);
     if xs[0] != 10 || xs[2] != 30 || sum_array(xs, 3) != 60 {
         panic "Vec<int> write-back failed";
+    }
+    // A number array is lent in place: the callee's writes are the array's,
+    // and a copy made before the call keeps its values.
+    let fs = [1.5, 2.5];
+    let before = fs;
+    scale_doubles(fs, 2, 2.0);
+    if fs[0] != 3.0 || fs[1] != 5.0 || before[0] != 1.5 {
+        panic "Vec<float> write failed";
+    }
+    let big = Vec::new();
+    let i = 0;
+    while i < 1000 {
+        big.push(0);
+        i = i + 1;
+    }
+    big[999] = 7;
+    scale_ints(big, 1000, 3);
+    if big[999] != 21 || sum_array(big, 1000) != 21 {
+        panic "large Vec<int> write failed";
     }
     // A function returning an `Option` / `Result` around an extern's int
     // result: the int cannot hold the buffer, so the caller does not share
