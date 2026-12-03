@@ -954,6 +954,14 @@ mod tests {
     use super::*;
     use common::ProgramDebug;
 
+    /// A reactor whose jobs run: the job runner is linked only with the
+    /// natives that start one (#2882), which these tests never load
+    /// (#2897).
+    fn reactor(workers: usize) -> Arc<Reactor> {
+        crate::worker::link_jobs();
+        Reactor::new(workers)
+    }
+
     fn const_return_program(_: i32) -> Arc<ThreadProgram> {
         Arc::new(ThreadProgram {
             startup: Arc::default(),
@@ -1018,7 +1026,7 @@ mod tests {
 
     #[test]
     fn worker_count_zero_stays_lazy() {
-        let r = Reactor::new(0);
+        let r = reactor(0);
         assert_eq!(r.worker_count(), 0);
     }
 
@@ -1054,7 +1062,7 @@ mod tests {
     /// worker and inline alike.
     #[test]
     fn test_jobs_report_on_pool_and_inline() {
-        let reactor = Reactor::new(2);
+        let reactor = reactor(2);
         let case = TestCase {
             entry: 0,
             expect_ok_result: false,
@@ -1089,7 +1097,7 @@ mod tests {
     /// (coil-lang#2053).
     #[test]
     fn job_run_here_keeps_this_threads_static_kinds() {
-        let reactor = Reactor::new(1);
+        let reactor = reactor(1);
         let mine = Arc::new(vec![common::WORD_SCALAR, common::WORD_POINTER]);
         let outer = crate::collect::swap_static_word_kinds(Arc::clone(&mine));
         let other = Arc::new(ThreadProgram {
@@ -1115,7 +1123,7 @@ mod tests {
     fn shutdown_joins_worker_threads() {
         // Start workers, run one job through them, then stop: `shutdown`
         // must return only once every pool thread has actually exited.
-        let reactor = Reactor::new(3);
+        let reactor = reactor(3);
         let state = submit_const_job(&reactor, 5);
         assert_eq!(
             reactor.wait_join(&state).expect("job should complete"),
@@ -1142,7 +1150,7 @@ mod tests {
 
     #[test]
     fn submit_join_returns_immediate_and_clears_inflight() {
-        let reactor = Reactor::new(2);
+        let reactor = reactor(2);
         let state = submit_const_job(&reactor, 42);
         let pv = reactor
             .wait_join(&state)
@@ -1162,7 +1170,7 @@ mod tests {
     #[test]
     fn nested_submit_while_joining_does_not_deadlock() {
         // Root waits on A while help-stealing B (same path auto-par join uses).
-        let reactor = Reactor::new(1);
+        let reactor = reactor(1);
         let a = submit_const_job(&reactor, 1);
         let b = submit_const_job(&reactor, 2);
         let ra = reactor.wait_join(&a).expect("A");
@@ -1173,7 +1181,7 @@ mod tests {
 
     #[test]
     fn idle_workers_park_until_notify_without_timeout() {
-        let reactor = Reactor::new(2);
+        let reactor = reactor(2);
         let first = submit_const_job(&reactor, 1);
         reactor.wait_join(&first).expect("warmup");
         for _ in 0..50 {
@@ -1211,7 +1219,7 @@ mod tests {
 
     #[test]
     fn wait_join_parks_until_result_without_timeout() {
-        let reactor = Reactor::new(1);
+        let reactor = reactor(1);
         let state = Arc::new(JoinState::new());
         let state2 = Arc::clone(&state);
         let r2 = Arc::clone(&reactor);
@@ -1239,8 +1247,8 @@ mod tests {
     /// A TLS local deque owned by reactor A must not swallow submits for B.
     #[test]
     fn submit_rejects_foreign_local_worker_deque() {
-        let owner = Reactor::new(1);
-        let foreign = Reactor::new(1);
+        let owner = reactor(1);
+        let foreign = reactor(1);
         let local = Worker::new_fifo();
         // Install a deque tagged as `owner` on this (non-pool) thread.
         LOCAL_WORKER.with(|slot| {
@@ -1290,7 +1298,7 @@ mod tests {
         let mut handles = Vec::new();
         for i in 0..n {
             handles.push(thread::spawn(move || {
-                let reactor = Reactor::new(2);
+                let reactor = reactor(2);
                 let imm = (i as i32) + 100;
                 let state = submit_const_job(&reactor, imm);
                 let pv = reactor.wait_join(&state).expect("job");
@@ -1305,7 +1313,7 @@ mod tests {
 
     #[test]
     fn help_once_is_noop_when_idle() {
-        let reactor = Reactor::new(1);
+        let reactor = reactor(1);
         // Must not panic or hang when the injector/stealers are empty.
         reactor.help_once();
         reactor.help_once();
