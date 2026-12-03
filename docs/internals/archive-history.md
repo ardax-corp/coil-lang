@@ -302,7 +302,9 @@ Minor 26 (callbacks of up to eight parameters, `float32` ones) adds a second
 form of the `CALLBACK` tag's aux, above 2^16, and stores an aux's bits 16 to 26
 in a tag word's bits 5 to 15 (`common::encode_tag_operand`). Every 8.25 word
 and aux reads the same: an aux below 2^16 is the first form, and no tag is 32
-or more.
+or more. The second form's parameters include `tag::USERDATA` (19, never bare):
+a closure callback's `void *`, where C passes back the closure the extern call
+gave it.
 
 Minor 25 (`#[owned]` extern results) appends HostInvoke native **232**
 `ffi_take_c_string`: the call site of an `#[owned]` extern function copies
