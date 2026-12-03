@@ -9,7 +9,6 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
 use std::process::exit;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 unsafe extern "C" {
     static coil_aot_entries: machine::native::AotEntry;
@@ -97,22 +96,19 @@ pub extern "C" fn coil_rt_main(_argc: i32, _argv: *const *const u8) -> i32 {
 // ---------------------------------------------------------------------------
 // The embedding API (`coil.h`, docs/internals/embedding.md)
 
-/// One runtime per process for now: the linked code installs once.
-static STARTED: AtomicBool = AtomicBool::new(false);
+/// The linked code installs once per process; each runtime then starts
+/// on it.
+static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
 
 /// Start the linked Coil program: its startup runs on this thread, and the
 /// runtime returned is attached to it, so the program's `extern fn`s run
-/// on it. Null when it cannot start (`coil_last_error` says why), or when a
-/// runtime already started in this process.
+/// on it. A process may start several, each with its own statics, heap and
+/// handles. Null when it cannot start (`coil_last_error` says why).
 #[unsafe(no_mangle)]
 pub extern "C" fn coil_runtime_new() -> *mut machine::Embedded {
     machine::embed::clear_last_error();
-    if STARTED.swap(true, Ordering::SeqCst) {
-        machine::embed::set_last_error("a Coil runtime already started in this process");
-        return std::ptr::null_mut();
-    }
-    if let Err(e) = install_linked() {
-        machine::embed::set_last_error(&e);
+    if let Err(e) = INSTALLED.get_or_init(install_linked) {
+        machine::embed::set_last_error(e);
         return std::ptr::null_mut();
     }
     let (package, ffi) = linked_package();
@@ -126,6 +122,19 @@ pub extern "C" fn coil_runtime_new() -> *mut machine::Embedded {
             machine::embed::set_last_error(&msg);
             std::ptr::null_mut()
         }
+    }
+}
+
+/// Limit `rt`'s heap to `bytes` (0: no limit). A call that outgrows it, after
+/// a full collection, panics with "heap limit exceeded".
+///
+/// # Safety
+/// `rt` is a live runtime with no call running on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_runtime_set_heap_limit(rt: *mut machine::Embedded, bytes: u64) {
+    // SAFETY: as the caller promises.
+    if let Some(e) = unsafe { rt.as_mut() } {
+        e.set_heap_limit((bytes != 0).then_some(bytes as usize));
     }
 }
 

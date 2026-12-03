@@ -240,14 +240,16 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
          #ifndef COIL_{guard}_H\n#define COIL_{guard}_H\n\n\
          #include <stdbool.h>\n#include <stdint.h>\n\n\
          #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n\
-         /* The runtime (one per process). coil_runtime_new runs the program's\n\
-          * startup and attaches the runtime to the calling thread; an extern fn\n\
-          * runs on the runtime attached to the thread that calls it. */\n\
+         /* A runtime: the program's statics, heap and handles. A process may\n\
+          * start several. coil_runtime_new runs the program's startup and\n\
+          * attaches the runtime to the calling thread; an extern fn runs on\n\
+          * the runtime attached to the thread that calls it. */\n\
          typedef struct coil_runtime coil_runtime;\n\
          coil_runtime *coil_runtime_new(void);\n\
          void coil_runtime_free(coil_runtime *rt);\n\
          int coil_runtime_panicked(const coil_runtime *rt);\n\
          void coil_runtime_clear_panic(coil_runtime *rt);\n\
+         void coil_runtime_set_heap_limit(coil_runtime *rt, uint64_t bytes);\n\
          void coil_thread_attach(coil_runtime *rt);\n\
          void coil_thread_detach(void);\n\
          const char *coil_last_error(void);\n\n\
