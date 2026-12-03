@@ -399,9 +399,13 @@ fn dissect_cross_module_clones_are_spliced() {
     let out = coil_dissect(&coil_bin(), None, &entry).args(["-A", "--no-build-cache", "--fn", "total"]).output().expect("run coil dissect");
     assert!(out.status.success(), "dissect failed: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("total"), "no `total` in the dump:\n{text}");
-    let calls: Vec<&str> = text.lines().filter(|l| l.contains("CALL") && (l.contains("at_or$inst") || l.contains("has$inst"))).collect();
-    assert!(calls.is_empty(), "`total` still calls the clones: {calls:?}");
+    // Dissect prints a call as `call.<ty> <id>`, and the id names no symbol of this dump, so the test checks
+    // the body itself: `total` makes no call, and the spliced `Bag::at_or` / `Bag::has` read the array.
+    let body: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("func @total(")).take_while(|l| *l != "}").collect();
+    assert!(!body.is_empty(), "no `total` in the dump:\n{text}");
+    let calls: Vec<&&str> = body.iter().filter(|l| l.contains(" call.")).collect();
+    assert!(calls.is_empty(), "`total` still calls the clones: {calls:?}\n{text}");
+    assert!(body.iter().any(|l| l.contains(" arraylen ")), "`total` has no spliced `arraylen`:\n{text}");
 }
 
 /// Cross-module inlining of another module's non-generic methods
