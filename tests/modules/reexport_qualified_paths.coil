@@ -1,10 +1,11 @@
 // Module-qualified paths through `pub use` re-exports (#2899): `m::x` names
 // the item `m` re-exports, as `use m::x` does, in every place a qualified
 // path may stand: calls, values, `new`, types, enum constructors and
-// patterns, static methods, a re-export's alias and a chain of two.
+// patterns, contract clauses, a re-export's alias and a chain of two.
 use tests::assert;
 
 mod reexport_facade;
+
 mod reexport_chain;
 
 class Holder {
@@ -26,11 +27,18 @@ fn kind_value(reexport_facade::Kind k) -> int {
     };
 }
 
+fn under_limit(int x) -> int
+    requires x < reexport_facade::LIMIT
+{
+    return x;
+}
+
 test("a re-exported fn, generic fn, const and static") {
     assert!(reexport_facade::bump(1) == 2);
     assert!(reexport_facade::first([4, 5]) == 4);
     assert!(reexport_facade::LIMIT == 5);
     assert!(reexport_facade::seed == 9);
+    assert!(under_limit(3) == 3);
 }
 
 test("a re-exported class in new, params, returns and fields") {
