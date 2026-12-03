@@ -2179,6 +2179,7 @@ impl Pipeline {
             startup: self.startup(),
             main: self.main_offset(),
             exports: self.exports().iter().filter_map(common::ArchivedExport::new).collect(),
+            fn_locals: Vec::new(),
         };
         program.set_debug(debug, self.debug_level());
         program
@@ -2222,6 +2223,7 @@ impl Pipeline {
             fn_symbols: self.compiler_lazy().fn_debug_symbols(),
             debug_lines: Vec::new(),
             inline_scopes: self.compiler_lazy().inline_scopes(),
+            fn_locals: self.compiler_lazy().fn_debug_locals(),
         };
         // A panic site looks its location up as the MIR has it, so the
         // table stays keyed by that; its lines are the remapped ones.
