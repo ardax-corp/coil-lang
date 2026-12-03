@@ -1,0 +1,36 @@
+// A scalar-backed enum value is its backing word as an enum payload, as it
+// is for a function's argument (#2999). `as` stays refused: the value
+// already is its backing word wherever one is expected (#2803).
+use tests::assert;
+
+enum Key {
+    A = 4,
+    B = 5,
+}
+
+enum Ev {
+    Down(int),
+    Up(int, bool),
+    Move { x: int, y: float },
+}
+
+enum Scale {
+    Half = 0.5,
+}
+
+fn payload(Ev e) -> int {
+    return match e {
+        Ev::Down(n) => n,
+        Ev::Up(n, _) => n + 100,
+        Ev::Move { x, y: _ } => x + 1000,
+    };
+}
+
+test("a scalar-backed enum as a tuple payload") {
+    assert!(payload(Ev::Down(Key::B)) == 5);
+    assert!(payload(Ev::Up(Key::A, true)) == 104);
+}
+
+test("a scalar-backed enum as a record payload") {
+    assert!(payload(Ev::Move { x: Key::B, y: Scale::Half }) == 1005);
+}
