@@ -499,3 +499,14 @@ int64_t fill_after_cb(uint8_t *buf, int64_t n, int64_t v, int64_fn_int64 cb) {
     for (int64_t i = 0; i < n; i++) buf[i] = (uint8_t)v;
     return r;
 }
+
+/* Callbacks of up to eight parameters, and C `float` ones. */
+typedef double (*cb8_t)(int64_t, double, float, int64_t, _Bool, int64_t, int64_t, int64_t);
+double apply_cb8(cb8_t cb) {
+    return cb(1, 2.5, 0.5f, 3, 1, 5, 6, 7);
+}
+
+typedef float (*fcb_t)(float, float);
+float apply_f32_cb(fcb_t cb, float a, float b) {
+    return cb(a, b);
+}
