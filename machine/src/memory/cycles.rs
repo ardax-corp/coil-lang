@@ -31,6 +31,7 @@ impl Heap {
     /// ([`super::rc::rc_trace_off`]): the next one waits until the live bytes
     /// grow by the growth factor.
     pub(crate) fn cycles_ran(&mut self) {
+        self.cycle_runs += 1;
         self.gc_next_threshold = self.counts.alloc_bytes.saturating_mul(self.gc_growth_factor.max(2)).max(GC_NEXT_THRESHOLD).min(self.byte_cap);
     }
 
