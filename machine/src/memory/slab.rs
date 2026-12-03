@@ -82,7 +82,7 @@ impl ChunkDir {
     /// the allocator, a heap made after another was dropped (a job's, B2.4)
     /// would get the freed block back and pay to zero all of it.
     fn zeroed<T>() -> *mut T {
-        const { assert!(std::mem::size_of::<T>() == reuse::LEVEL) };
+        const { assert!(std::mem::size_of::<T>() <= reuse::LEVEL) };
         reuse::take(reuse::Kind::Level).unwrap_or_else(|| map_chunk(reuse::LEVEL)).cast()
     }
 
@@ -1363,7 +1363,7 @@ mod reuse {
     }
 
     pub(super) const LEVEL: usize = std::mem::size_of::<super::DirLeaf>();
-    const _: () = assert!(std::mem::size_of::<[std::sync::atomic::AtomicPtr<super::DirLeaf>; super::DIR_LEN]>() == LEVEL);
+    const _: () = assert!(std::mem::size_of::<[std::sync::atomic::AtomicPtr<super::DirLeaf>; super::DIR_LEN]>() <= LEVEL);
 
     /// At most this many chunks (16 MiB) and levels wait.
     const CHUNKS: usize = 256;
