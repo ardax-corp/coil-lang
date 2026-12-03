@@ -3207,9 +3207,19 @@ pub unsafe extern "C" fn coil_native_export(pc: u64, sig: u64, words: *const u64
         crate::embed::set_last_error("a Coil function was called while the runtime ran another call, from outside a C call that call made");
         return 0;
     }
-    // SAFETY: the thunk passes its `n` argument words.
-    let words = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(words, n as usize) } };
+    // SAFETY: the thunk passes its `n` argument words, then its structs' layout ids.
+    let words = unsafe { export_words(words, n as usize, sig) };
     e.call_export(pc as u32, sig, words)
+}
+
+/// An export's argument words at `words`: its `n` arguments, then a layout
+/// id per struct its signature `sig` names (`common::ExportSig`).
+///
+/// # Safety
+/// The C entry of signature `sig` stored them there.
+pub(crate) unsafe fn export_words<'a>(words: *const u64, n: usize, sig: u64) -> &'a [u64] {
+    let k = common::ExportSig::decode(sig).map_or(0, |s| s.struct_count());
+    if n + k == 0 { &[] } else { unsafe { std::slice::from_raw_parts(words, n + k) } }
 }
 
 /// A direct call to a variadic C function on x86-64 System V goes through

@@ -691,6 +691,9 @@ pub struct Checker {
 
     /// C-layout struct declarations for FFI (`extern struct`).
     c_structs: Vec<CStructDef>,
+    /// Top-level `extern struct`s registered before the main walk, which
+    /// then skips them.
+    pre_registered_c_structs: Vec<String>,
 
     /// Return type recorded for `let id = declare(..., ret)` bindings so
     /// subsequent `invoke(..., id, ...)` can refine its result type.

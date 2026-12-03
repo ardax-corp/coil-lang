@@ -400,7 +400,8 @@ fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &
         ctx.func.signature = sig;
         let callee = module.declare_func_in_func(export_call, &mut ctx.func);
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-        thunk_body(&mut b, callee, pc, word);
+        let ids: Vec<u64> = x.sig.struct_ids().into_iter().map(u64::from).collect();
+        thunk_body(&mut b, callee, pc, word, &ids);
         b.finalize(fcfg);
         module.define_function(id, &mut ctx).map_err(|err| format!("cranelift export `{}`: {err:?}", x.symbol))?;
         module.clear_context(&mut ctx);
@@ -2849,25 +2850,29 @@ fn export_signature(module: &impl Module, sig: &common::ExportSig) -> Signature 
     };
     let mut s = Signature::new(module.isa().default_call_conv());
     s.params.extend(sig.params.iter().map(|&t| AbiParam::new(ty(t))));
-    if sig.ret != E::Void {
-        s.returns.push(AbiParam::new(ty(sig.ret)));
+    match sig.ret {
+        E::Void => {}
+        // Written through a trailing `T *out`.
+        E::Struct(_) => s.params.push(AbiParam::new(types::I64)),
+        t => s.returns.push(AbiParam::new(ty(t))),
     }
     s
 }
 
 /// A C-convention entry's body for the body at `pc` (the function's own
-/// signature): its arguments stored as words, `callee(pc, aux, words, n)`
-/// (`coil_native_callback` with the callback signature, or
+/// signature): its arguments stored as words, then the `extra` words (an
+/// export's struct layout ids), `callee(pc, aux, words, n)` with `n` the
+/// argument count (`coil_native_callback` with the callback signature, or
 /// `coil_native_export` with the [`common::ExportSig`] word), and the
 /// result word returned as C's type.
-fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64) {
+fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, extra: &[u64]) {
     let ret = b.func.signature.returns.first().map(|p| p.value_type);
     let blk = b.create_block();
     b.append_block_params_for_function_params(blk);
     b.switch_to_block(blk);
     let params = b.block_params(blk).to_vec();
     let n = params.len();
-    let slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, (n.max(1) * 8) as u32, 3));
+    let slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, ((n + extra.len()).max(1) * 8) as u32, 3));
     for (k, &p) in params.iter().enumerate() {
         let w = match b.func.dfg.value_type(p) {
             types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), p),
@@ -2878,6 +2883,10 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64) {
             _ => p,
         };
         b.ins().stack_store(types::I64, w, slot, (k * 8) as i32);
+    }
+    for (k, &w) in extra.iter().enumerate() {
+        let w = b.ins().iconst(types::I64, w as i64);
+        b.ins().stack_store(types::I64, w, slot, ((n + k) * 8) as i32);
     }
     let at = b.ins().stack_addr(types::I64, slot, 0);
     let pc = b.ins().iconst(types::I64, i64::from(pc));
@@ -3060,7 +3069,7 @@ fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds, mut recorder: Option<
         ctx.func.signature = sig;
         let callback = module.declare_func_in_func(cb.callback, &mut ctx.func);
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-        thunk_body(&mut b, callback, pc, u64::from(aux));
+        thunk_body(&mut b, callback, pc, u64::from(aux), &[]);
         b.finalize(fcfg);
         finish(module, id, &mut ctx)?;
     }

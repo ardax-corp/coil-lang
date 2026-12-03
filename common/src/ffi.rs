@@ -172,29 +172,38 @@ pub enum ExportType {
     /// A class instance: an opaque `coil_handle` (`uint64_t`) the host
     /// holds until `coil_handle_release`.
     Handle,
+    /// An `extern struct` (its layout id): a parameter is `const T *`,
+    /// copied into a record; a result is written through a trailing `T *out`
+    /// parameter and the C function returns `void`.
+    Struct(u32),
 }
 
 impl ExportType {
-    const ALL: [ExportType; 7] = [Self::Void, Self::Int, Self::Float, Self::Bool, Self::Ptr, Self::String, Self::Handle];
+    const ALL: [ExportType; 8] = [Self::Void, Self::Int, Self::Float, Self::Bool, Self::Ptr, Self::String, Self::Handle, Self::Struct(0)];
 
     fn code(self) -> u64 {
-        Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as u64
+        match self {
+            Self::Struct(_) => 7,
+            t => Self::ALL.iter().position(|&a| a == t).unwrap_or(0) as u64,
+        }
     }
 
     fn from_code(c: u64) -> Option<Self> {
         Self::ALL.get(c as usize).copied()
     }
 
-    /// The C type it is in a header.
-    pub fn c_type(self) -> &'static str {
+    /// The C type it is in a header, `struct_name` naming an extern
+    /// struct's layout; a struct parameter is a pointer to it.
+    pub fn c_type(self, struct_name: impl Fn(u32) -> String) -> String {
         match self {
-            Self::Void => "void",
-            Self::Int => "int64_t",
-            Self::Float => "double",
-            Self::Bool => "bool",
-            Self::Ptr => "void *",
-            Self::String => "const char *",
-            Self::Handle => "coil_handle",
+            Self::Void => "void".into(),
+            Self::Int => "int64_t".into(),
+            Self::Float => "double".into(),
+            Self::Bool => "bool".into(),
+            Self::Ptr => "void *".into(),
+            Self::String => "const char *".into(),
+            Self::Handle => "coil_handle".into(),
+            Self::Struct(id) => format!("const {} *", struct_name(id)),
         }
     }
 }
@@ -202,7 +211,9 @@ impl ExportType {
 /// An `extern fn`'s C signature. It packs into one word
 /// ([`Self::encode`]), which its C entry passes to the runtime: the
 /// result's code in bits 0-2, the parameter count in bits 3-7 and each
-/// parameter's code in 3 bits from bit 8.
+/// parameter's code in 3 bits from bit 8. A struct's layout id is not in
+/// the word: the C entry stores the ids ([`Self::struct_ids`]) after its
+/// argument words, and [`Self::with_struct_ids`] puts them back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportSig {
     pub params: Vec<ExportType>,
@@ -226,7 +237,30 @@ impl ExportSig {
         Some(w)
     }
 
-    /// Inverse of [`Self::encode`].
+    /// The layout ids of its struct parameters, then of a struct result.
+    pub fn struct_ids(&self) -> Vec<u32> {
+        self.params.iter().chain([&self.ret]).filter_map(|t| if let ExportType::Struct(id) = t { Some(*id) } else { None }).collect()
+    }
+
+    /// How many of its parameters and result are structs.
+    pub fn struct_count(&self) -> usize {
+        self.params.iter().chain([&self.ret]).filter(|t| matches!(t, ExportType::Struct(_))).count()
+    }
+
+    /// The signature with its structs' layout ids `ids`, in
+    /// [`Self::struct_ids`]'s order; `None` with too few.
+    pub fn with_struct_ids(mut self, ids: &[u32]) -> Option<Self> {
+        let mut ids = ids.iter();
+        for t in self.params.iter_mut().chain([&mut self.ret]) {
+            if let ExportType::Struct(id) = t {
+                *id = *ids.next()?;
+            }
+        }
+        Some(self)
+    }
+
+    /// Inverse of [`Self::encode`], each struct's id `0` until
+    /// [`Self::with_struct_ids`].
     pub fn decode(w: u64) -> Option<Self> {
         let n = ((w >> 3) & 0x1F) as usize;
         if n > Self::MAX_PARAMS {
@@ -385,9 +419,11 @@ mod callback_sig_tests {
             ExportSig { params: vec![], ret: Void },
             ExportSig { params: vec![Int, Float, Bool, Ptr, String, Handle], ret: Handle },
             ExportSig { params: vec![Handle; ExportSig::MAX_PARAMS], ret: String },
+            ExportSig { params: vec![Struct(3), Int, Struct(1)], ret: Struct(2) },
         ];
         for sig in sigs {
-            assert_eq!(ExportSig::decode(sig.encode().expect("encodes")), Some(sig));
+            let back = ExportSig::decode(sig.encode().expect("encodes")).and_then(|s| s.with_struct_ids(&sig.struct_ids()));
+            assert_eq!(back, Some(sig));
         }
         assert_eq!(ExportSig { params: vec![Int; ExportSig::MAX_PARAMS + 1], ret: Int }.encode(), None);
         assert_eq!(ExportSig { params: vec![Void], ret: Int }.encode(), None);
