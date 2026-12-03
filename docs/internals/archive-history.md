@@ -298,6 +298,12 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 32 (`thread::Atomic`) appends HostInvoke natives **233** to **238**
+(`thread_atomic_new`, `_load`, `_store`, `_add`, `_swap` and `_cas`,
+`prelude::thread::atomic_*`): an `int` cell in a `Mutex<int>` handle's
+shared inner, read and written atomically by every thread holding the
+handle. An 8.31 archive loads unchanged: it never names them.
+
 Minor 31 (owned stores through a share) adds MIR tags 63, 64 and 65 to
 format 30: an owned `ArrayPush`, `StoreIndex` and `HeapFieldStore` (tags 60
 to 62) whose frame counted another name of the stored word, the word a
