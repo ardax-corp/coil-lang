@@ -305,12 +305,12 @@ enum HirBuiltin {
     /// An `extern` function: its library and function-id statics under
     /// the arguments, the arguments packed in a tuple, `FfiInvoke`, then
     /// the `Result` unwrapped or panicked. A C
-    /// variadic (`variadic`, the extern's def for its sidecar tags) adds
-    /// each argument's type tag in a second tuple.
+    /// variadic (`variadic`) adds each argument's type tag in a second
+    /// tuple.
     Ffi {
         lib: u32,
         func: u32,
-        variadic: Option<Option<crate::typechecking::DefId>>,
+        variadic: bool,
     },
 }
 
@@ -5171,10 +5171,8 @@ impl Compiler {
         }
         // An `extern` function; a C variadic passes per-call type tags.
         if let Some((lib, func)) = self.lookup_extern_runtime(&key) {
-            let variadic = self.checker.is_extern_variadic(&key).then(|| self.def_id_for_name(&key));
-            if let Some(def) = variadic
-                && self.hir_variadic_tags(def, node.span, argc).is_none()
-            {
+            let variadic = self.checker.is_extern_variadic(&key);
+            if variadic && self.hir_variadic_tags(node.span).is_none() {
                 return Err("callee-variadic");
             }
             return self.hir_builtin_abi(hir, call, HirBuiltin::Ffi { lib, func, variadic });
@@ -10271,15 +10269,9 @@ impl Compiler {
         Some(meta)
     }
 
-    /// A C variadic call's per-argument FFI type tags: the extern's sidecar
-    /// tags when they cover
-    /// every argument, else the checker's tags for the call at `span`.
-    fn hir_variadic_tags(&self, def: Option<crate::typechecking::DefId>, span: (usize, usize), argc: usize) -> Option<Vec<(u32, u32)>> {
-        if let Some(tags) = def.and_then(|d| self.typed_sidecar.ffi_tags(d))
-            && tags.len() == argc
-        {
-            return Some(tags.iter().map(|&tag| (tag, 0)).collect());
-        }
+    /// A C variadic call's per-argument FFI type tags: the checker's tags
+    /// for the call at `span`.
+    fn hir_variadic_tags(&self, span: (usize, usize)) -> Option<Vec<(u32, u32)>> {
         self.checker.variadic_arg_tags_at(span).map(<[_]>::to_vec)
     }
 

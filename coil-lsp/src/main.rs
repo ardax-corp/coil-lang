@@ -2256,8 +2256,7 @@ fn virtual_completion_kind(export: &BuiltinExport) -> CompletionItemKind {
         BuiltinExport::TypeClass { .. } => CompletionItemKind::INTERFACE,
         BuiltinExport::FfiTag { .. } => CompletionItemKind::ENUM_MEMBER,
         BuiltinExport::OpaqueType { .. } => CompletionItemKind::CLASS,
-        BuiltinExport::FfiFn { .. }
-        | BuiltinExport::Fn { .. }
+        BuiltinExport::Fn { .. }
         | BuiltinExport::IoFn { .. }
         | BuiltinExport::StringFn { .. }
         | BuiltinExport::ThreadFn { .. }
@@ -2277,8 +2276,7 @@ fn insert_virtual_candidate(
         BuiltinExport::TypeClass { .. } => CompletionItemKind::INTERFACE,
         BuiltinExport::FfiTag { .. } => CompletionItemKind::ENUM_MEMBER,
         BuiltinExport::OpaqueType { .. } => CompletionItemKind::CLASS,
-        BuiltinExport::FfiFn { .. }
-        | BuiltinExport::Fn { .. }
+        BuiltinExport::Fn { .. }
         | BuiltinExport::IoFn { .. }
         | BuiltinExport::StringFn { .. }
         | BuiltinExport::ThreadFn { .. }

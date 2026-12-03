@@ -875,12 +875,12 @@ impl Compiler {
                         let k = if cb > ud { cb - 1 } else { cb };
                         items.insert(ud, value(self, args[k], params[k])?);
                     }
-                    if let Some(def) = variadic {
-                        let tags = self.hir_variadic_tags(def, hir.expr(id).span, args.len())?;
+                    if variadic {
+                        let tags = self.hir_variadic_tags(hir.expr(id).span)?;
                         sig.variadic = Some(tags.into_iter().map(|(t, aux)| encode_tag_operand(t, aux)).collect());
                     }
                     let tags = sig.variadic.as_ref().map_or(0, Vec::len);
-                    let arity_ok = if variadic.is_some() { tags == args.len() } else { sig.variadic.is_none() && sig.params.len() == items.len() };
+                    let arity_ok = if variadic { tags == args.len() } else { sig.variadic.is_none() && sig.params.len() == items.len() };
                     if arity_ok && 2 + items.len() + tags <= crate::mir::EXTERN_CALL_MAX_WORDS {
                         let mut operands = vec![O::Static(lib), O::Static(func), O::Static(addr)];
                         operands.extend(items);
@@ -900,8 +900,8 @@ impl Compiler {
                     _ => args.len(),
                 };
                 let mut operand = nargs as u32 & 0xFFFF;
-                if let Some(def) = variadic {
-                    let tags = self.hir_variadic_tags(def, hir.expr(id).span, args.len())?;
+                if variadic {
+                    let tags = self.hir_variadic_tags(hir.expr(id).span)?;
                     operands.push(O::Tuple(tags.into_iter().map(tag).collect()));
                     operand |= 1 << 16;
                 }

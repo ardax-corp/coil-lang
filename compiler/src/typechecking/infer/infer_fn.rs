@@ -701,11 +701,6 @@ impl Checker {
         if method_owner.is_none() {
             self.assign_fn_arg_node_ids(args, &arg_tys);
         }
-        let prev_function = if method_owner.is_none() {
-            self.current_function.replace(name.to_string())
-        } else {
-            None
-        };
         let open_mark = self.open_operands.len();
         let empty_mark = self.open_empty_arrays.len();
         let mixed_mark = self.mixed_literals.len();
@@ -718,9 +713,6 @@ impl Checker {
         self.check_mixed_literals(mixed_mark);
         self.check_open_operands(open_mark);
         self.check_open_empty_arrays(empty_mark);
-        if method_owner.is_none() {
-            self.current_function = prev_function;
-        }
         let body_is_stub = self.current_typeclass.is_some()
             && (matches!(
                 body.1.as_ref(),

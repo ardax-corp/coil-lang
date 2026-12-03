@@ -1258,19 +1258,6 @@ impl Compiler {
             })
     }
 
-    fn def_id_for_name(&self, name: &str) -> Option<crate::typechecking::DefId> {
-        if let Some((module, simple)) = name.rsplit_once("::") {
-            self.checker
-                .interned_def(module, simple)
-                .or_else(|| self.checker.def_id_of(simple))
-        } else {
-            self.checker
-                .def_id_of(name)
-                .or_else(|| self.checker.interned_def(&self.namespace, name))
-                .or_else(|| self.checker.interned_def("", name))
-        }
-    }
-
     /// Identifier type for codegen: mono arm overrides, then span cache, then
     /// scoped checker bindings. Preferring span avoids later functions' `let x`
     /// overwriting earlier `x` entries.
@@ -5819,7 +5806,6 @@ impl Compiler {
             || self.checker.thread_fn_in_scope(name).is_some()
             || self.checker.gc_fn_in_scope(name).is_some()
             || self.string_builtin_for_call(name).is_some()
-            || self.checker.ffi_fn_in_scope(name).is_some()
             || Self::is_stream_host_method(name)
     }
 
@@ -7068,13 +7054,6 @@ impl Compiler {
             // emitted under the enclosing function's state.
             let outer = self.current_body_frame();
             self.with_body_frame(&table_key, frame, |c| {
-                // Sync checker so `is_ffi_declare_variadic_for_fn_id` can see
-                // param call-site `declare` metadata for bare fn-id params.
-                let prev_checker_fn = if !c.compiling_method {
-                    c.checker.set_current_function(Some(name.to_string()))
-                } else {
-                    None
-                };
                 c.push_const_env();
                 let saved_debug_scope = c.debug_scope_enter(body.0.start as u32, body.0.end as u32);
                 c.do_compile(args);
@@ -7113,9 +7092,6 @@ impl Compiler {
                 c.bodies.advance();
                 c.debug_scope_exit(saved_debug_scope);
                 c.pop_const_env();
-                if !c.compiling_method {
-                    c.checker.set_current_function(prev_checker_fn);
-                }
                 c.current_function_qualified = outer.qualified;
                 c.current_function_table_key = outer.table_key;
                 c.compiling_result_mode = outer.result_mode;

@@ -102,7 +102,6 @@ fn export_surface(export: &BuiltinExport) -> &'static str {
         | BuiltinExport::TypeClass { name }
         | BuiltinExport::OpaqueType { name } => name,
         BuiltinExport::FfiTag { variant } => variant,
-        BuiltinExport::FfiFn { kind } => kind.as_str(),
         BuiltinExport::Fn { kind } => kind.as_str(),
         BuiltinExport::IoFn { kind } => kind.as_str(),
         BuiltinExport::StringFn { kind } => kind.as_str(),
@@ -126,9 +125,6 @@ fn export_effects(export: &BuiltinExport) -> Option<EffectFlags> {
         | BuiltinExport::TypeClass { .. }
         | BuiltinExport::OpaqueType { .. }
         | BuiltinExport::FfiTag { .. } => return None,
-        BuiltinExport::FfiFn { .. } => {
-            EffectFlags::from_bits(EffectFlags::FFI | EffectFlags::RESIZE)
-        }
         BuiltinExport::Fn { kind: PreludeFn::BlackBox } => row(common::BLACK_BOX_NATIVE),
         // `fn_key()` is an `int` literal by the time anything runs.
         BuiltinExport::Fn { kind: PreludeFn::FnKey } => EffectFlags::empty(),

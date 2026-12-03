@@ -5,11 +5,9 @@
 
 use std::ops::Range;
 
-use parser::ast::{Expression, Output};
 use reporting::ErrorCode;
 
 use crate::typechecking::Checker;
-use crate::typechecking::infer::unwrap_expr_wrappers;
 
 impl Checker {
     /// Apply CLI / Pipeline grants for this typecheck (deny-all by default).
@@ -60,20 +58,6 @@ impl Checker {
         );
     }
 
-    pub(super) fn gate_dload_arg(&mut self, path: &Output, range: Range<usize>) {
-        match const_string_expr(path) {
-            None => {
-                let _ = self.error_with_help(
-                    ErrorCode::HostDloadNonConst,
-                    "`dload` path must be a string literal".to_string(),
-                    path.0.into_range(),
-                    Some("non-const paths cannot be checked against `--allow-dload`".to_string()),
-                );
-            }
-            Some(raw) => self.gate_dload_stem(&raw, range),
-        }
-    }
-
     pub(super) fn gate_dload_stem(&mut self, raw: &str, range: Range<usize>) {
         let stem = common::dload_request_stem(raw);
         if common::is_libc_alias(raw) || common::is_libc_alias(&stem) {
@@ -103,13 +87,6 @@ impl Checker {
         self.dload_host_stems
             .iter()
             .any(|s| !common::is_libc_alias(s) && common::dload_request_stem(s) == stem)
-    }
-}
-
-pub(super) fn const_string_expr(expr: &Output<'_>) -> Option<String> {
-    match unwrap_expr_wrappers(expr).1.as_ref() {
-        Expression::String(s) => Some((*s).to_string()),
-        _ => None,
     }
 }
 

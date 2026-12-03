@@ -695,58 +695,6 @@ pub struct Checker {
     /// then skips them.
     pre_registered_c_structs: Vec<String>,
 
-    /// Return type recorded for `let id = declare(..., ret)` bindings so
-    /// subsequent `invoke(..., id, ...)` can refine its result type.
-    ffi_fn_ret_tys: HashMap<String, Ty>,
-
-    /// The function whose `let` recorded each [`Self::ffi_fn_ret_tys`]
-    /// binding: another function's same-named parameter or local is a
-    /// different binding (#1233).
-    ffi_fn_ret_owner: HashMap<String, Option<String>>,
-
-    /// The function the `invoke` pre-pass is walking.
-    ffi_prescan_fn: Option<String>,
-
-    /// Whether `let id = declare(..., ret, variadic)` marked the binding as C varargs.
-    ffi_fn_variadic: HashMap<String, bool>,
-
-    /// Fixed-prefix arity (`nfixed`) for variadic `declare` bindings.
-    ffi_fn_nfixed: HashMap<String, usize>,
-
-    /// Declared FFI argument tags for `let id = declare(..., (T, …), …)`.
-    ffi_fn_arg_tags: HashMap<String, Vec<u32>>,
-
-    /// `declare` return metadata keyed by `Class::field` (stored fn ids).
-    ffi_fn_ret_by_field: HashMap<String, Ty>,
-
-    /// Variadic flag for [`Self::ffi_fn_ret_by_field`] entries.
-    ffi_fn_variadic_by_field: HashMap<String, bool>,
-
-    /// Fixed-prefix arity for [`Self::ffi_fn_ret_by_field`] entries.
-    ffi_fn_nfixed_by_field: HashMap<String, usize>,
-
-    /// Declared FFI argument tags keyed by `Class::field`.
-    ffi_fn_arg_tags_by_field: HashMap<String, Vec<u32>>,
-
-    /// The `declare` signature (return type, variadic, fixed arity, argument
-    /// tags) a module `static` holds, keyed by its FQN (#1667).
-    ffi_fn_by_static: HashMap<String, (Ty, bool, usize, Vec<u32>)>,
-
-    /// Module `static` names the `invoke` pre-pass may record a `declare`
-    /// for, and the current function's parameters and `let`s that shadow
-    /// them.
-    ffi_prescan_statics: HashSet<String>,
-    ffi_prescan_locals: HashSet<String>,
-
-    /// `invoke` return metadata keyed by `fn_name::param_name` from call sites.
-    ffi_fn_param_invoke_ret: HashMap<String, (Ty, bool, usize)>,
-
-    /// Declared FFI argument tags keyed by `fn_name::param_name`.
-    ffi_fn_param_invoke_args: HashMap<String, Vec<u32>>,
-
-    /// Enclosing function during body inference (`invoke` param refinement).
-    current_function: Option<String>,
-
     /// Functions declared in `extern` blocks: a `Vec<T>` param there
     /// also takes a fixed `[T; N]`, passed as the same pointer.
     extern_fns: HashSet<String>,
@@ -1075,7 +1023,7 @@ fn is_yield_expression(node: &Output) -> bool {
 }
 
 /// Peel `Expr` / `Group` / `Statement` / `ExprStatement` wrappers so
-/// fragment initializers can match the underlying `Declare` / `Invoke`.
+/// fragment initializers can match the expression underneath.
 fn unwrap_expr_wrappers<'a>(node: &'a Output<'a>) -> &'a Output<'a> {
     match node.1.as_ref() {
         Expression::Expr(e)
