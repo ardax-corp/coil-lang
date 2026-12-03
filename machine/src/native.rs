@@ -3648,6 +3648,7 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
         ("coil_native_cb_enter", coil_native_cb_enter as *const u8),
         ("coil_native_cb_leave", coil_native_cb_leave as *const u8),
         ("coil_native_callback", coil_native_callback as *const u8),
+        ("coil_native_export", coil_native_export as *const u8),
         ("coil_native_va_call", coil_native_va_call as *const u8),
         ("coil_native_va_call_f", coil_native_va_call_f as *const u8),
         ("coil_native_defer", coil_native_defer as *const u8),
@@ -3659,7 +3660,7 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
     &TABLE.0
 }
 
-const HELPERS: usize = 61;
+const HELPERS: usize = 62;
 
 #[cfg(test)]
 mod pin_tests {

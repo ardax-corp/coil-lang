@@ -240,14 +240,16 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
          #ifndef COIL_{guard}_H\n#define COIL_{guard}_H\n\n\
          #include <stdbool.h>\n#include <stdint.h>\n\n\
          #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n\
-         /* The runtime (one per process). coil_runtime_new runs the program's\n\
-          * startup and attaches the runtime to the calling thread; an extern fn\n\
-          * runs on the runtime attached to the thread that calls it. */\n\
+         /* A runtime: the program's statics, heap and handles. A process may\n\
+          * start several. coil_runtime_new runs the program's startup and\n\
+          * attaches the runtime to the calling thread; an extern fn runs on\n\
+          * the runtime attached to the thread that calls it. */\n\
          typedef struct coil_runtime coil_runtime;\n\
          coil_runtime *coil_runtime_new(void);\n\
          void coil_runtime_free(coil_runtime *rt);\n\
          int coil_runtime_panicked(const coil_runtime *rt);\n\
          void coil_runtime_clear_panic(coil_runtime *rt);\n\
+         void coil_runtime_set_heap_limit(coil_runtime *rt, uint64_t bytes);\n\
          void coil_thread_attach(coil_runtime *rt);\n\
          void coil_thread_detach(void);\n\
          const char *coil_last_error(void);\n\n\
@@ -255,8 +257,16 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
           * releases the handle (any thread may). 0 is no handle. */\n\
          typedef uint64_t coil_handle;\n\
          int coil_handle_release(coil_handle h);\n\n\
-         /* The extern fn of that name, or NULL: cast it to its type. */\n\
-         const void *coil_export_lookup(const char *name);\n"
+         /* The extern fn of that name (in rt, or in the runtime attached to\n\
+          * this thread), or NULL: cast it to its type. */\n\
+         const void *coil_runtime_lookup(const coil_runtime *rt, const char *name);\n\
+         const void *coil_export_lookup(const char *name);\n\n\
+         /* Defined by libcoil_load (a host that loads the program as a\n\
+          * .ccoil on the JIT) rather than this library. */\n\
+         #ifdef COIL_LOAD\n\
+         coil_runtime *coil_runtime_load(const char *path);\n\
+         int coil_runtime_reload(coil_runtime *rt, const char *path);\n\
+         #endif\n"
     );
     let name = |id: u32| structs.get(id as usize).map_or_else(|| format!("coil_struct_{id}"), |l| l.name.clone());
     if !structs.is_empty() {

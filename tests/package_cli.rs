@@ -562,6 +562,24 @@ fn build_coil_rt_once(coil_bin: &Path) -> PathBuf {
     lib
 }
 
+/// `libcoil_load.a` built for the profile `coil_bin` was built with: the
+/// runtime library of a host that loads `.ccoil` programs.
+fn build_matching_coil_load(coil_bin: &Path) -> PathBuf {
+    static LOAD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    LOAD.get_or_init(|| {
+        let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/package-cli-embed");
+        let profile_dir = coil_profile_dir(coil_bin);
+        let mut args = coil_embed_build_args(&target_dir, &profile_dir);
+        let at = args.iter().position(|a| a == "coil-embed").expect("package arg");
+        args[at] = "coil-load".into();
+        let status = Command::new("cargo").args(&args).status().expect("spawn cargo build -p coil-load");
+        let lib = target_dir.join(&profile_dir).join("libcoil_load.a");
+        assert!(status.success() && lib.is_file(), "libcoil_load.a missing at {}", lib.display());
+        lib
+    })
+    .clone()
+}
+
 /// `coil package` that fell back to the JIT runner still succeeds, so a test
 /// of an AOT executable has to say it wants one.
 fn assert_linked_native_code(package: &std::process::Output) {
@@ -989,7 +1007,7 @@ mod linked {
                  int64_t b = boom(5);\n    printf(\"boom %lld %d\\n\", (long long)b, coil_runtime_panicked(rt));\n\
                  printf(\"blocked %lld\\n\", (long long)update(0.0, 1));\n\
                  coil_runtime_clear_panic(rt);\n    printf(\"cleared %lld\\n\", (long long)update(0.0, 10));\n\
-                 coil_runtime_free(rt);\n    printf(\"second %d\\n\", coil_runtime_new() == NULL);\n    return 0;\n}\n",
+                 coil_runtime_free(rt);\n    return 0;\n}\n",
         )
         .unwrap();
         let obj = dir.join("host.o");
@@ -999,7 +1017,7 @@ mod linked {
         link(&[&obj, &lib], &exe);
         let run = run_with_timeout(&exe, 60);
         let stdout = c_stdout(&run);
-        assert_eq!(stdout, "total 6\nhello, host\nboom 0 1\nblocked 0\ncleared 16\nsecond 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(stdout, "total 6\nhello, host\nboom 0 1\nblocked 0\ncleared 16\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         assert!(String::from_utf8_lossy(&run.stderr).contains("panic: boom"), "{}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(run.status.code(), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1102,6 +1120,119 @@ mod linked {
         link(&[&obj, &lib], &exe);
         let run = run_with_timeout(&exe, 60);
         assert_eq!(c_stdout(&run), "2.0 4.0 8 0 1.0 4321\nmass 7\nnull 0 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process may start several runtimes of the program: each has its own
+    /// statics and handles, a freed one takes its objects with it, and a
+    /// heap limit stops a call that outgrows it (docs/internals/embedding.md,
+    /// phase 3).
+    #[test]
+    fn several_runtimes_keep_their_own_state() {
+        let dir = temp_dir("embed_runtimes");
+        let lib = dir.join("libgame.a");
+        let src = "use io::sync::println;\nuse string::format;\nstatic let total: int = 0;\n\
+                   class Tag {\n    pub name: string,\n}\n\
+                   impl Tag {\n    fn drop() {\n        let _ = println(format(\"drop %s\", self.name));\n    }\n}\n\
+                   extern fn add(int n) -> int {\n    total = total + n;\n    return total;\n}\n\
+                   extern fn tag(string name) -> Tag {\n    return new Tag(name);\n}\n\
+                   extern fn name(Tag t) -> string {\n    return t.name;\n}\n\
+                   extern fn hog(int n) -> int {\n    let v = Vec::new();\n    let i = 0;\n    while i < n {\n\
+                           v.push(format(\"item %i of many many many\", i));\n        i += 1;\n    }\n    return v.len();\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include \"game.h\"\n\
+             int main(void) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 coil_runtime *a = coil_runtime_new();\n    coil_runtime *b = coil_runtime_new();\n\
+                 coil_thread_attach(a);\n    add(5);\n    coil_handle ta = tag(\"a1\");\n\
+                 coil_thread_attach(b);\n    long long tb = add(1);\n    printf(\"b %lld\\n\", tb);\n\
+                 const char *other = name(ta);\n    printf(\"other %d %d\\n\", other == NULL, coil_last_error() != NULL);\n\
+                 coil_handle tb1 = tag(\"b1\");\n    printf(\"%s\\n\", name(tb1));\n\
+                 coil_thread_attach(a);\n    printf(\"a %lld %s\\n\", (long long)add(0), name(ta));\n\
+                 coil_runtime_free(a);\n\
+                 coil_thread_attach(b);\n    printf(\"b still %lld %s\\n\", (long long)add(0), name(tb1));\n\
+                 coil_runtime_set_heap_limit(b, 1 << 20);\n\
+                 long long h = hog(1000000);\n    printf(\"hog %lld %d\\n\", h, coil_runtime_panicked(b));\n\
+                 coil_runtime_free(b);\n\
+                 coil_runtime *c = coil_runtime_new();\n    printf(\"c %lld\\n\", (long long)add(2));\n    coil_runtime_free(c);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-I").arg(&dir).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, 120);
+        assert_eq!(
+            c_stdout(&run),
+            "b 1\nother 1 1\nb1\na 5 a1\ndrop a1\nb still 1 b1\nhog 0 1\ndrop b1\nc 2\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stderr).contains("heap limit exceeded"), "{}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A host loads a `.ccoil` on the JIT, finds its `extern fn`s by name,
+    /// and reloads a new build in place: the runtime keeps its address and
+    /// the new program its own statics (docs/internals/embedding.md, phase 4).
+    #[test]
+    fn a_host_loads_and_reloads_a_ccoil() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_load");
+        let v1 = "static let total: int = 0;\n\
+                  extern fn add(int n) -> int {\n    total = total + n;\n    return total;\n}\n\
+                  extern fn version() -> int {\n    return 1;\n}\n";
+        let v2 = v1.replace("total + n;", "total + n * 10;").replace("return 1;", "return 2;");
+        for (name, src) in [("v1", v1.to_string()), ("v2", v2)] {
+            let entry = dir.join(format!("{name}.coil"));
+            std::fs::write(&entry, src).unwrap();
+            let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join(format!("{name}.ccoil"))).output().expect("spawn coil compile");
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include <stdint.h>\n\
+             typedef struct coil_runtime coil_runtime;\n\
+             coil_runtime *coil_runtime_load(const char *path);\n\
+             int coil_runtime_reload(coil_runtime *rt, const char *path);\n\
+             const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+             const void *coil_export_lookup(const char *name);\n\
+             void coil_runtime_free(coil_runtime *rt);\n\
+             const char *coil_last_error(void);\n\
+             typedef int64_t (*int_fn)(int64_t);\ntypedef int64_t (*void_fn)(void);\n\
+             int main(int argc, char **argv) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 coil_runtime *rt = coil_runtime_load(argv[1]);\n    if (!rt) { printf(\"load: %s\\n\", coil_last_error()); return 1; }\n\
+                 int_fn add = (int_fn)coil_runtime_lookup(rt, \"add\");\n    void_fn version = (void_fn)coil_export_lookup(\"version\");\n\
+                 long long a = add(1);\n    long long b = add(2);\n    printf(\"v%lld %lld %lld\\n\", (long long)version(), a, b);\n\
+                 printf(\"missing %d\\n\", coil_runtime_lookup(rt, \"nope\") == NULL);\n\
+                 int bad = coil_runtime_reload(rt, \"nowhere.ccoil\");\n    printf(\"bad %d %d\\n\", bad, coil_last_error() != NULL);\n\
+                 printf(\"still %lld\\n\", (long long)add(0));\n\
+                 printf(\"reload %d\\n\", coil_runtime_reload(rt, argv[2]));\n\
+                 add = (int_fn)coil_runtime_lookup(rt, \"add\");\n    version = (void_fn)coil_runtime_lookup(rt, \"version\");\n\
+                 a = add(1);\n    printf(\"v%lld %lld\\n\", (long long)version(), a);\n\
+                 coil_runtime *other = coil_runtime_load(argv[1]);\n\
+                 printf(\"other %lld\\n\", (long long)((int_fn)coil_runtime_lookup(other, \"add\"))(5));\n\
+                 coil_runtime_free(other);\n    coil_runtime_free(rt);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let run = Command::new(&exe).arg(dir.join("v1.ccoil")).arg(dir.join("v2.ccoil")).output().expect("run host");
+        assert_eq!(
+            c_stdout(&run),
+            "v1 1 3\nmissing 1\nbad 0 1\nstill 3\nreload 1\nv2 10\nother 5\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

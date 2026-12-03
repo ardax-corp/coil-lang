@@ -111,7 +111,7 @@ pub fn jit(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<Nat
             None => Err("the code did not fit a code image".to_string()),
         };
     }
-    jit_with(bodies, body_ids, false)
+    jit_with(bodies, body_ids, &[], false).map(|(p, _)| p)
 }
 
 /// Bodies `COIL_NATIVE_REFUSE` (comma-separated names) leaves out, so a
@@ -133,21 +133,39 @@ fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
 /// [`jit`], with [`NativeProgram::image`] for [`load_image`] when every body
 /// compiled and the code fits an image.
 pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, true)
+    jit_with(bodies, body_ids, &[], true).map(|(p, _)| p)
 }
 
-fn jit_with(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, keep_image: bool) -> Result<NativeProgram, String> {
+/// [`jit`] with C entries for `exports`: each one's name and address.
+fn jit_with(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, exports: &[common::ExportedFn], keep_image: bool) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
     // A body `plan` admits may still fail to lower; its callers already
     // name it, so leave it out and build the module again.
     let mut excluded = forced_refusals(bodies);
     loop {
-        match jit_once(bodies, body_ids, &excluded, keep_image)? {
-            Attempt::Done(program) => return Ok(program),
+        match jit_once(bodies, body_ids, &excluded, exports, keep_image)? {
+            Attempt::Done(program, entries) => return Ok((program, entries)),
             Attempt::Without(i, why) => {
                 excluded.insert(i, why);
             }
         }
     }
+}
+
+/// A program a host application loads (`.ccoil`, docs/internals/embedding.md,
+/// phase 4): its code, which every body of the archive's native MIR
+/// `section` compiles to and which lives as long as the last runtime on it,
+/// and the C entry of each of its `exports`, by name.
+pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn]) -> Result<machine::embed::LoadedCode, String> {
+    if section.is_empty() {
+        return Err("the archive carries no native MIR".to_string());
+    }
+    let (bodies, pcs) = section::decode(section)?;
+    let (program, entries) = jit_with(&bodies, &pcs, exports, false)?;
+    if let Some((name, why)) = program.refused.first() {
+        return Err(format!("`{name}` cannot compile to native code: {why}"));
+    }
+    let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(true).with_keep(program.keep);
+    Ok((Arc::new(code), entries))
 }
 
 /// JIT an archive's native MIR section for the coming run, for a host with
@@ -599,7 +617,8 @@ fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(
 }
 
 enum Attempt {
-    Done(NativeProgram),
+    /// The program and its exports' C entries.
+    Done(NativeProgram, Vec<(String, usize)>),
     /// Body `i` does not lower: try again without it.
     Without(usize, String),
 }
@@ -656,12 +675,17 @@ fn jit_once(
     bodies: &[NativeBody],
     body_ids: &HashMap<String, u32>,
     excluded: &HashMap<usize, String>,
+    exports: &[common::ExportedFn],
     keep_image: bool,
 ) -> Result<Attempt, String> {
-    let plan = plan_without(bodies, excluded, body_ids);
+    let mut plan = plan_without(bodies, excluded, body_ids);
+    // As for an AOT library: the host may call an export from inside any C
+    // call Coil makes.
+    plan.ffi_callbacks |= !exports.is_empty();
     let refused = plan.refused.clone();
     if plan.compile.is_empty() {
-        return Ok(Attempt::Done(NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, keep: Arc::new(()) }));
+        let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, keep: Arc::new(()) };
+        return Ok(Attempt::Done(program, Vec::new()));
     }
 
     let reserve = jit_reserve(bodies, &plan);
@@ -673,7 +697,13 @@ fn jit_once(
         Ok(done) => done,
         Err((i, why)) => return Ok(Attempt::Without(i, why)),
     };
+    let mut export_ids = Vec::new();
+    if !exports.is_empty() {
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec() };
+        define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
+    }
     module.finalize_definitions().map_err(|e| e.to_string())?;
+    let export_entries = export_ids.into_iter().map(|(name, id)| (name, module.get_finalized_function(id) as usize)).collect();
 
     let mut entries = Vec::new();
     let mut entry_funcs = Vec::new();
@@ -700,7 +730,7 @@ fn jit_once(
     let image = recorder.filter(|_| refused.is_empty()).and_then(|recorder| {
         image::encode(image::Parts { module: &module, reserve, recorder, entries: &entry_funcs, sites: &sites, compiled: &compiled })
     });
-    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep(module) }))
+    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep(module) }, export_entries))
 }
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
@@ -3665,6 +3695,8 @@ impl<'a> Lower<'a> {
         self.b.ins().call(self.collect, &[self.ctx]);
         // Its `drop`s may resize an array.
         self.drop_views();
+        // A heap still over its cap after a full collection stops the call.
+        self.bail_on_helper();
         self.b.ins().jump(go, &[]);
         self.b.switch_to_block(go);
     }
