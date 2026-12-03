@@ -33,6 +33,11 @@ pub mod tag {
     /// the length ([`super::encode_array_aux`]), so it is not a variant of
     /// `ffi::types` and sits above [`LAST`].
     pub const ARRAY: u32 = 18;
+    /// A C callback's `void *` userdata, in a callback signature's second
+    /// form only (archive 8.26): the parameter where C passes back what
+    /// the extern call gave it, which a closure callback is called through.
+    /// Never bare, so it sits above [`LAST`].
+    pub const USERDATA: u32 = 19;
 }
 
 const _: () = assert!(tag::ARRAY > tag::LAST && tag::ARRAY < (1 << ARRAY_ELEM_BITS));
@@ -142,9 +147,9 @@ pub fn encode_tag_operand(tag: u32, aux: u32) -> u32 {
 const CALLBACK_PARAMS: [u32; 5] = [tag::INT, tag::FLOAT, tag::BOOL, tag::PTR, tag::STRING];
 /// The result tags a C callback can return, by their digit.
 const CALLBACK_RETS: [u32; 5] = [tag::VOID, tag::INT, tag::FLOAT, tag::BOOL, tag::PTR];
-/// The second form's parameter tags (archive 8.26): the first form's and a
-/// C `float`.
-const CALLBACK_PARAMS_WIDE: [u32; 6] = [tag::INT, tag::FLOAT, tag::BOOL, tag::PTR, tag::STRING, tag::FLOAT32];
+/// The second form's parameter tags (archive 8.26): the first form's, a
+/// C `float` and the userdata pointer.
+const CALLBACK_PARAMS_WIDE: [u32; 7] = [tag::INT, tag::FLOAT, tag::BOOL, tag::PTR, tag::STRING, tag::FLOAT32, tag::USERDATA];
 /// The second form's result tags.
 const CALLBACK_RETS_WIDE: [u32; 6] = [tag::VOID, tag::INT, tag::FLOAT, tag::BOOL, tag::PTR, tag::FLOAT32];
 /// Where the second form's auxes start: above every first-form one.
@@ -261,9 +266,10 @@ const CALLBACK_NARROW_PARAMS: usize = 5;
 /// The first form, for up to five parameters of the first types: the
 /// result's digit plus five times the parameters' digits in base 6, plus
 /// one (below 2^16). The second form (archive 8.26), for up to
-/// [`CALLBACK_MAX_PARAMS`] parameters and C `float`s: 2^16, plus one, plus
-/// two times the result's digit plus six times the parameters' digits in
-/// base 7 (odd, so its low 16 bits are never zero; below 2^27). `None`: a
+/// [`CALLBACK_MAX_PARAMS`] parameters, C `float`s and a userdata pointer:
+/// its code `c` is the result's digit plus six times the parameters'
+/// digits in base 8, and the aux is 2^16 + 1 + `c` + `c` / 65535, which
+/// skips every value whose low 16 bits are zero (below 2^27). `None`: a
 /// type a callback cannot take or return, or too many.
 pub fn encode_callback_sig(params: &[u32], ret: u32) -> Option<u32> {
     let narrow = params.len() <= CALLBACK_NARROW_PARAMS
@@ -283,9 +289,10 @@ pub fn encode_callback_sig(params: &[u32], ret: u32) -> Option<u32> {
     let r = CALLBACK_RETS_WIDE.iter().position(|&t| t == ret)? as u32;
     let mut digits = 0u32;
     for &p in params.iter().rev() {
-        digits = digits * 7 + 1 + CALLBACK_PARAMS_WIDE.iter().position(|&t| t == p)? as u32;
+        digits = digits * 8 + 1 + CALLBACK_PARAMS_WIDE.iter().position(|&t| t == p)? as u32;
     }
-    Some(CALLBACK_WIDE_BASE + 1 + 2 * (r + 6 * digits))
+    let c = r + 6 * digits;
+    Some(CALLBACK_WIDE_BASE + 1 + c + c / 0xFFFF)
 }
 
 /// Inverse of [`encode_callback_sig`]: the parameters' and the result's
@@ -297,11 +304,11 @@ pub fn decode_callback_sig(aux: u32) -> Option<(Vec<u32>, u32)> {
     let (n, base, max, ps, rs): (u32, u32, usize, &[u32], &[u32]) = if aux < CALLBACK_WIDE_BASE {
         (aux - 1, 6, CALLBACK_NARROW_PARAMS, &CALLBACK_PARAMS, &CALLBACK_RETS)
     } else {
-        let w = aux - CALLBACK_WIDE_BASE - 1;
-        if !w.is_multiple_of(2) {
+        let k = aux - CALLBACK_WIDE_BASE - 1;
+        if (aux & 0xFFFF) == 0 {
             return None;
         }
-        (w / 2, 7, CALLBACK_MAX_PARAMS, &CALLBACK_PARAMS_WIDE, &CALLBACK_RETS_WIDE)
+        (k - k / 0x10000, 8, CALLBACK_MAX_PARAMS, &CALLBACK_PARAMS_WIDE, &CALLBACK_RETS_WIDE)
     };
     let nrets = rs.len() as u32;
     let ret = rs[(n % nrets) as usize];
@@ -454,6 +461,8 @@ mod callback_sig_tests {
             (&[tag::FLOAT32], tag::VOID),
             (&[tag::FLOAT32; 8], tag::FLOAT32),
             (&[tag::INT, tag::FLOAT, tag::FLOAT32, tag::INT, tag::BOOL, tag::INT, tag::INT, tag::STRING], tag::FLOAT),
+            (&[tag::INT, tag::USERDATA], tag::INT),
+            (&[tag::USERDATA; 8], tag::FLOAT32),
         ];
         for &(params, ret) in wide {
             let aux = encode_callback_sig(params, ret).expect("encodes");
