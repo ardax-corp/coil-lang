@@ -1,0 +1,43 @@
+// An item of a tuple literal gets the coercions its expected item type
+// allows, as it would on its own (#2863): an array literal at a `Vec` slot
+// builds a `Vec`, an int literal at a `byte` slot is a `byte`. That holds at
+// an annotated `let`, a return, a call argument and an `Option` payload.
+use tests::assert;
+
+fn total((int, Vec<int>) p) -> int {
+    return p[0] + p[1].len();
+}
+
+fn pair() -> (int, byte) {
+    return (1, 2);
+}
+
+fn grows() -> (Vec<int>, int) {
+    return ([4], 1);
+}
+
+test("annotated lets") {
+    let x: (int, Vec<int>) = (1, [2, 3]);
+    let v = x[1];
+    v.push(4);
+    assert!(v.len() == 3);
+    let y: (int, byte) = (1, 2);
+    assert!(y[1] as int == 2);
+}
+
+test("returns and call arguments") {
+    assert!(total((1, [2, 3])) == 3);
+    assert!(pair()[1] as int == 2);
+    let g = grows()[0];
+    g.push(5);
+    assert!(g.len() == 2);
+}
+
+test("option payloads") {
+    let o: Option<(int, byte)> = Option::Some((1, 2));
+    let b = match o {
+        Option::Some(t) => t[1] as int,
+        Option::None => 0,
+    };
+    assert!(b == 2);
+}
