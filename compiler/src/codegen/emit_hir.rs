@@ -771,6 +771,16 @@ impl Compiler {
         }
     }
 
+    /// Whether the body compiling now is a non-generic function or method
+    /// of a module other modules import, which they may splice as a kept
+    /// clone ([`Self::hir_resolved_clones`]).
+    fn hir_keeps_plain_body(&self) -> bool {
+        !self.namespace.is_empty()
+            && self.inline_cost.inline_across_modules
+            && !self.debugger_attached
+            && self.current_function_table_key.as_deref().is_some_and(|key| !self.checker.is_generic_fn(key) && self.checker.dict_arity_for(key) == 0)
+    }
+
     /// `body` as another module's inliner can splice it, under its table
     /// key: a plain function over scalars whose expressions plan the same
     /// in any module (no strings, globals, objects or builtins) and whose
@@ -928,6 +938,13 @@ impl Compiler {
                 break;
             }
         }
+        // A clone's type parameters (`T` of a `value: T` parameter or
+        // local) at the clone's type arguments.
+        if let Some((src, req)) = &self.inst_clone_fallback
+            && let Some(vars) = self.inst_clone_vars(&src.head, &req.lookup)
+        {
+            out = self.hir_instance(&out, &vars);
+        }
         // Closed types, with this module's class names qualified so the
         // caller's checker reads the same classes.
         let close = |t: &Option<Ty>| -> Option<Option<Ty>> {
@@ -935,7 +952,18 @@ impl Compiler {
             let t = self.hir_qualified_ty(&apply_ty_prune(self.checker.subst(), t))?;
             (!Ty::has_var(&t)).then_some(Some(t))
         };
+        // A call of a function that only panics (`fn f() { panic .. }`)
+        // has a return type no call closes: nothing reads its result.
+        let diverges = |kind: &HirKind| match kind {
+            HirKind::Call { callee: Callee::Resolved(r), .. } => {
+                matches!(self.checker.fn_return_ty(strip_overload_key(&r.key)), Some(Ty::Var(_)))
+            }
+            _ => false,
+        };
         for o in out.exprs.iter_mut() {
+            if open(&o.ty) && diverges(&o.kind) {
+                o.ty = Some(crate::typechecking::ty::unit());
+            }
             o.ty = close(&o.ty)?;
             o.node = None;
         }
@@ -1589,9 +1617,10 @@ impl Compiler {
                 self.inlined_bodies.push((loc.file, loc.start_byte as usize..loc.end_byte as usize, name));
             }
         }
-        // Any module may splice this clone, as resolved here before its
-        // frees, its calls resolved in this module's context.
-        if self.compiling_mono_clone
+        // Any module may splice this clone, or this module's non-generic
+        // function or method, as resolved here before its frees, its calls
+        // resolved in this module's context.
+        if (self.compiling_mono_clone || self.hir_keeps_plain_body())
             && let Ok((emit, before)) = &plan
             && let Some(key) = self.current_function_table_key.clone()
             && let Some(body) = match kept {
