@@ -53,9 +53,16 @@ impl WorkerCap {
     }
 }
 
+static MAX_WORKERS: OnceLock<usize> = OnceLock::new();
+
+/// Fix the worker count before any runtime reads it (the host's
+/// [`crate::host_threads::set_worker_threads`]). False once it was read or set.
+pub(crate) fn set_max_worker_threads(n: usize) -> bool {
+    MAX_WORKERS.set(n.clamp(1, 512)).is_ok()
+}
+
 fn max_worker_threads() -> usize {
-    static MAX: OnceLock<usize> = OnceLock::new();
-    *MAX.get_or_init(|| {
+    *MAX_WORKERS.get_or_init(|| {
         if let Ok(raw) = std::env::var("COIL_MAX_WORKER_THREADS")
             && let Ok(n) = raw.parse::<usize>() {
                 return n.clamp(1, 512);
@@ -697,7 +704,7 @@ impl JoinState {
     fn wait_result(&self) -> Result<PortableValue, ThreadErrorTag> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         while g.result.is_none() {
-            if crate::reactor::NO_THREADS {
+            if crate::host_threads::no_threads() {
                 // The job is queued, not running: run queued jobs until it is done.
                 drop(g);
                 if !help_run_queued_job() {
@@ -1051,7 +1058,7 @@ fn host_par_room(_heap: &mut Heap, _args: &[Value]) -> Value {
     let room = HOST_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.cpu_reactor.as_ref().map(|r| r.has_room())));
     // A runtime bound to no pool (no driver yet) spawns through the shared
     // one, which has room unless this target has no threads.
-    Value::from(room.unwrap_or(!crate::reactor::NO_THREADS))
+    Value::from(room.unwrap_or(!crate::host_threads::no_threads()))
 }
 
 /// The host wiring of [`host_par_room`].
@@ -1937,7 +1944,7 @@ fn try_host_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag> {
             // The task runs `recv` again after the next send or the close.
             return Err(ThreadErrorTag::WouldBlock);
         }
-        if crate::reactor::NO_THREADS {
+        if crate::host_threads::no_threads() {
             // The senders are queued thread jobs: run one here, then look again.
             drop(q);
             if !help_run_queued_job() {

@@ -25,6 +25,7 @@ pub mod fs;
 pub mod gc_handles;
 pub mod host_enum;
 pub mod host_natives;
+pub mod host_threads;
 pub mod io;
 mod io_handle;
 pub mod io_reactor;

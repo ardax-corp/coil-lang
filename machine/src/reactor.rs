@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+#[cfg(test)]
 use std::thread;
 #[cfg(test)]
 use std::time::Duration;
@@ -20,10 +21,10 @@ use crate::thread::{
     ThreadErrorTag, ThreadProgram, ThreadSpawnContext,
 };
 
-/// No OS threads on this target (wasm without the atomics feature): the pool
-/// starts no workers, and a joiner runs queued jobs itself, so a spawned
-/// thread runs when it is joined (or when a wait helps).
-pub(crate) const NO_THREADS: bool = cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
+// No OS threads (wasm without the atomics feature, or a host that asked for
+// none): the pool starts no workers, and a joiner runs queued jobs itself,
+// so a spawned thread runs when it is joined (or when a wait helps).
+use crate::host_threads::no_threads;
 
 /// `COIL_PAR_STATS=1`: count and print reactor steal/idle/join counters.
 /// Read by this crate's unit tests only; other builds never count.
@@ -162,7 +163,7 @@ pub struct Reactor {
     /// Live spare threads started by [`Self::help_off_stack`].
     spares: AtomicUsize,
     shutdown: AtomicBool,
-    worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    worker_handles: Mutex<Vec<crate::host_threads::Joiner>>,
 }
 
 impl Reactor {
@@ -203,7 +204,7 @@ impl Reactor {
     /// flight than workers (before the pool starts, it has them all).
     /// Never on a build without threads.
     pub fn has_room(&self) -> bool {
-        if NO_THREADS {
+        if no_threads() {
             return false;
         }
         let n = self.n_workers.load(Ordering::Relaxed);
@@ -241,7 +242,7 @@ impl Reactor {
                 n = crate::thread::WorkerCap::new().max().max(1);
                 reactor.n_workers.store(n, Ordering::Relaxed);
             }
-            if NO_THREADS {
+            if no_threads() {
                 return;
             }
             let mut handles = reactor
@@ -251,11 +252,8 @@ impl Reactor {
             for i in 0..n {
                 let r = Arc::clone(&reactor);
                 let name = format!("coil-reactor-{i}");
-                let handle = thread::Builder::new()
-                    .name(name)
-                    // Nested join-help can be deep for recursive auto-par.
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn(move || worker_loop(r))
+                // Nested join-help can be deep for recursive auto-par.
+                let handle = crate::host_threads::spawn(&name, 8 * 1024 * 1024, move || worker_loop(r))
                     .expect("coil reactor worker");
                 handles.push(handle);
             }
@@ -302,7 +300,7 @@ impl Reactor {
                 .unwrap_or_else(|e| e.into_inner()),
         );
         for h in handles {
-            let _ = h.join();
+            h.join();
         }
     }
 
@@ -356,7 +354,7 @@ impl Reactor {
     pub fn help_off_stack(self: &Arc<Self>) {
         // Each spare may itself wait on IO and need another; the cap only
         // bounds a burst of queued jobs, not a chain of waits.
-        if NO_THREADS {
+        if no_threads() {
             if let Some(job) = self.steal_job() {
                 run_help_job(self, job);
             }
@@ -381,10 +379,7 @@ impl Reactor {
             return;
         };
         let reactor = Arc::clone(self);
-        let spawned = thread::Builder::new()
-            .name("coil-reactor-spare".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
+        let spawned = crate::host_threads::spawn("coil-reactor-spare", 8 * 1024 * 1024, move || {
                 let mut job = Some(job);
                 while let Some(j) = job.take().or_else(|| reactor.steal_job()) {
                     run_help_job(&reactor, j);
@@ -665,7 +660,7 @@ const SPIN_PAUSES: u32 = 16;
 /// `look` until it finds something, a bounded number of times, pausing
 /// between tries. `None` when the spin ran out: park.
 fn spin_for<T>(mut look: impl FnMut() -> Option<T>) -> Option<T> {
-    if NO_THREADS {
+    if no_threads() {
         return None;
     }
     for _ in 0..SPIN_ROUNDS {
@@ -729,7 +724,7 @@ fn park_join(
         run_help_job(reactor, job);
         return None;
     }
-    if NO_THREADS {
+    if no_threads() {
         // Nothing else can ever finish the job: it waits on this thread.
         return Some(Err(ThreadErrorTag::JoinFailed));
     }
