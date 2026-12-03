@@ -2,8 +2,7 @@
 // that only re-exports it, under its own name, an alias the re-export gave
 // it, an alias of the importer, and through a chain of two re-exports.
 use tests::assert;
-use reexport_facade::{bump, first, LIMIT, seed, Item, Kind, Score, Pair, next, twice_bumped};
-use reexport_facade::bump as inc;
+use reexport_facade::{bump, first, LIMIT, seed, Item, Kind, Score, Pair, next, twice_bumped, bump as inc};
 use reexport_chain::{step, Item as ChainItem, next as chain_next};
 
 fn kind_value(Kind k) -> int {
