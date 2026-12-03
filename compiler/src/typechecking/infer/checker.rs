@@ -4115,7 +4115,36 @@ impl Checker {
             Some(common::tag::STRUCT) => self.ty_from_ffi_type_expr(t),
             Some(common::tag::FLOAT32) => float(),
             _ if Self::extern_sized_int(t) => crate::typechecking::ty::int(),
-            _ => self.parse_type_name(t),
+            // A callback: a C `float` parameter or result is a `float`.
+            _ => match t.1.as_ref() {
+                Expression::TypeFn { params, ret, .. } => {
+                    let c_float = |this: &mut Self, t: &Output| match this.ffi_type_tag_from_output(t) {
+                        Some((common::tag::FLOAT32, _)) => float(),
+                        _ => this.parse_type_name(t),
+                    };
+                    let mut tys = Vec::new();
+                    if let Expression::Fragment(items) = params.1.as_ref() {
+                        for item in items {
+                            let ty = match item.1.as_ref() {
+                                Expression::Argument { ty: Some(t), is_rest: false, .. } => t,
+                                _ => item,
+                            };
+                            // C passes the userdata back; the closure takes the rest.
+                            if !self.is_userdata_ty(ty) {
+                                tys.push(c_float(self, ty));
+                            }
+                        }
+                    } else {
+                        return self.parse_type_name(t);
+                    }
+                    let ret = c_float(self, ret);
+                    if tys.is_empty() {
+                        return Ty::Fun(Box::new(unit_ty()), Box::new(ret));
+                    }
+                    tys.into_iter().rev().fold(ret, |acc, p| Ty::Fun(Box::new(p), Box::new(acc)))
+                }
+                _ => self.parse_type_name(t),
+            },
         }
     }
 
@@ -4184,12 +4213,14 @@ impl Checker {
         for decl in declarations {
             let sym = decl.symbol.unwrap_or(decl.name);
             self.gate_ffi_exec_symbol(sym, decl.name, decl.args.0.into_range());
+            // A `userdata` parameter is the compiler's to fill (with the
+            // closure a callback parameter takes): coil passes no argument.
             let arg_tys: Vec<Ty> = if let Expression::Fragment(items) = decl.args.1.as_ref() {
                 items
                     .iter()
                     .filter_map(|item| {
                         if let Expression::Argument { ty, .. } = item.1.as_ref() {
-                            ty.as_ref().map(|t| self.extern_param_ty(t))
+                            ty.as_ref().filter(|t| !self.is_userdata_ty(t)).map(|t| self.extern_param_ty(t))
                         } else {
                             None
                         }
@@ -4203,7 +4234,7 @@ impl Checker {
                 let const_bytes: Vec<usize> = items
                     .iter()
                     .filter_map(|item| match item.1.as_ref() {
-                        Expression::Argument { ty: Some(t), .. } => Some(t),
+                        Expression::Argument { ty: Some(t), .. } if !self.is_userdata_ty(t) => Some(t),
                         _ => None,
                     })
                     .enumerate()
@@ -4214,14 +4245,16 @@ impl Checker {
                     let entry = self.extern_const_bytes.entry(decl.name.to_string()).or_default();
                     entry.extend(const_bytes.into_iter().map(|i| (nfixed, decl.variadic, i)));
                 }
+                // A callback with a userdata parameter takes any function
+                // value (a closure too): not one of these.
                 let callbacks: Vec<usize> = items
                     .iter()
                     .filter_map(|item| match item.1.as_ref() {
-                        Expression::Argument { ty: Some(t), .. } => Some(t),
+                        Expression::Argument { ty: Some(t), .. } if !self.is_userdata_ty(t) => Some(t),
                         _ => None,
                     })
                     .enumerate()
-                    .filter(|(_, t)| matches!(t.1.as_ref(), Expression::TypeFn { .. }))
+                    .filter(|(_, t)| matches!(t.1.as_ref(), Expression::TypeFn { .. }) && !self.is_userdata_callback(t))
                     .map(|(i, _)| i)
                     .collect();
                 if !callbacks.is_empty() {
@@ -4240,6 +4273,7 @@ impl Checker {
                 })
                 .unwrap_or_else(unit_ty);
             self.check_extern_attrs(decl, declarations);
+            self.check_extern_callbacks(decl);
             // Register the fixed-prefix function type (extra `...` args
             // are accepted at call sites via `extern_variadic`).
             let fn_ty = Ty::fun(&arg_tys, ret_ty);
@@ -4256,12 +4290,10 @@ impl Checker {
                     if let Expression::Fragment(items) = decl.args.1.as_ref() {
                         items
                             .iter()
-                            .filter_map(|item| {
-                                if let Expression::Argument { name, .. } = item.1.as_ref() {
-                                    Some(name.to_string())
-                                } else {
-                                    None
-                                }
+                            .filter_map(|item| match item.1.as_ref() {
+                                Expression::Argument { ty: Some(t), .. } if self.is_userdata_ty(t) => None,
+                                Expression::Argument { name, .. } => Some(name.to_string()),
+                                _ => None,
                             })
                             .collect()
                     } else {
@@ -4281,6 +4313,79 @@ impl Checker {
             }
         }
         unit_ty()
+    }
+
+    /// Whether an extern parameter type is `userdata`.
+    fn is_userdata_ty(&self, t: &Output) -> bool {
+        self.ffi_type_tag_from_output(t).map(|(t, _)| t) == Some(common::tag::USERDATA)
+    }
+
+    /// Whether a callback parameter type takes a `userdata` parameter.
+    fn is_userdata_callback(&self, t: &Output) -> bool {
+        match self.ffi_type_tag_from_output(t) {
+            Some((common::tag::CALLBACK, aux)) => common::decode_callback_sig(aux).is_some_and(|(ps, _)| ps.contains(&common::tag::USERDATA)),
+            _ => false,
+        }
+    }
+
+    /// An extern declaration's callback parameters: a signature a C
+    /// callback can have (`common::encode_callback_sig`), and `userdata`
+    /// once in the declaration and once in one callback, or nowhere.
+    fn check_extern_callbacks(&mut self, decl: &ExternFunction) {
+        let Expression::Fragment(items) = decl.args.1.as_ref() else { return };
+        let tys: Vec<&Output> = items
+            .iter()
+            .filter_map(|item| match item.1.as_ref() {
+                Expression::Argument { ty: Some(t), .. } => Some(t),
+                _ => None,
+            })
+            .collect();
+        let uds = tys.iter().filter(|t| self.is_userdata_ty(t)).count();
+        let ud_callbacks: Vec<usize> = tys
+            .iter()
+            .filter_map(|t| match self.ffi_type_tag_from_output(t) {
+                Some((common::tag::CALLBACK, aux)) => {
+                    common::decode_callback_sig(aux).map(|(ps, _)| ps.iter().filter(|&&p| p == common::tag::USERDATA).count())
+                }
+                _ => None,
+            })
+            .filter(|&n| n > 0)
+            .collect();
+        let shape_ok = (uds == 0 && ud_callbacks.is_empty()) || (uds == 1 && ud_callbacks == [1] && !decl.variadic);
+        if !shape_ok {
+            let span = decl.args.0.into_range();
+            let mut m = Message::error(ErrorCode::InvalidFfiType, "Expected one `userdata` parameter for one callback's `userdata`".to_string(), span.clone());
+            m.push(Label::new(
+                "a closure callback is `fn(..., userdata ud) -> T cb` with one `userdata ud` parameter of the function itself, where C passes back what it was given; a function with C `...` cannot have one".to_string(),
+                span,
+            ));
+            self.messages.push(m);
+        }
+        for item in items {
+            let Expression::Argument { ty: Some(t), .. } = item.1.as_ref() else { continue };
+            let Expression::TypeFn { params, .. } = t.1.as_ref() else { continue };
+            if self.ffi_type_tag_from_output(t).is_some() {
+                continue;
+            }
+            let n = match params.1.as_ref() {
+                Expression::Fragment(ps) => ps.len(),
+                _ => 1,
+            };
+            let (msg, help) = if n > common::CALLBACK_MAX_PARAMS {
+                (
+                    format!("A C callback takes at most {} parameters, not {n}", common::CALLBACK_MAX_PARAMS),
+                    "pass the rest through a `ptr` to a struct or buffer".to_string(),
+                )
+            } else {
+                (
+                    "Expected a C callback signature".to_string(),
+                    "a callback's parameters are `int`, `float`, `float32`, `bool`, `ptr` or `string`, and its result `int`, `float`, `float32`, `bool`, `ptr` or none".to_string(),
+                )
+            };
+            let mut m = Message::error(ErrorCode::InvalidFfiType, msg, t.0.into_range());
+            m.push(Label::new(help, t.0.into_range()));
+            self.messages.push(m);
+        }
     }
 
     /// An extern declaration's attributes: only `#[owned]` (a `string`

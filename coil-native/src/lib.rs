@@ -2129,7 +2129,7 @@ fn may_call_back(bodies: &[NativeBody]) -> bool {
     let setup = |b: &NativeBody| b.name.ends_with("__module_setup");
     bodies.iter().any(|b| {
         b.mir.blocks.iter().flat_map(|blk| &blk.insts).any(|i| match i {
-            MirInst::ExternCall { sig, .. } => sig.params.iter().any(|&t| t & 0xFFFF == common::tag::CALLBACK),
+            MirInst::ExternCall { sig, .. } => sig.params.iter().any(|&t| common::decode_tag_operand(t).0 == common::tag::CALLBACK),
             MirInst::Ffi { op: compiler::native_mir::MirFfiOp::Invoke, .. } => true,
             MirInst::Ffi { op: compiler::native_mir::MirFfiOp::Declare, .. } => !setup(b),
             _ => false,
@@ -2208,12 +2208,26 @@ fn c_shape(params: &[CArg], ret: CRet, va: Option<CVa>, nfixed: usize) -> CShape
     (ps, rs)
 }
 
+/// The [`CbIds::thunks`] key of a callback argument of signature `aux`
+/// naming the body `pc`: a closure callback's (a `userdata` parameter) is
+/// the signature's alone, [`CLOSURE_THUNK`], since its thunk calls the
+/// closure C passes back.
+fn thunk_key(aux: u32, pc: Option<u32>) -> Option<(u32, u32)> {
+    let closure = common::decode_callback_sig(aux).is_some_and(|(ps, _)| ps.contains(&common::tag::USERDATA));
+    if closure { Some((CLOSURE_THUNK, aux)) } else { pc.map(|pc| (pc, aux)) }
+}
+
+/// The body id of a closure callback's thunk: none, the driver calls the
+/// closure in the userdata word (`Driver::callback`).
+const CLOSURE_THUNK: u32 = u32::MAX;
+
 /// A callback signature's C parameter and result types (`bool` a byte).
 fn callback_c_types(aux: u32) -> Option<(Vec<Type>, Option<Type>)> {
     use common::tag;
     let (params, ret) = common::decode_callback_sig(aux)?;
     let ty = |t: u32| match t {
         tag::FLOAT => types::F64,
+        tag::FLOAT32 => types::F32,
         tag::BOOL => types::I8,
         _ => types::I64,
     };
@@ -2818,8 +2832,10 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
             let Some((params, ret, va)) = direct_extern(sig, abi) else { continue };
             shapes.insert(c_shape(&params, ret, va, sig.params.len()));
             for (k, p) in params.iter().enumerate() {
-                if let (CArg::Callback(aux), Some(&pc)) = (p, args.get(3 + k).and_then(|a| pcs.get(a))) {
-                    callbacks.insert((pc, *aux));
+                if let CArg::Callback(aux) = *p
+                    && let Some(key) = thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied())
+                {
+                    callbacks.insert(key);
                 }
             }
         }
@@ -2910,6 +2926,11 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, e
     for (k, &p) in params.iter().enumerate() {
         let w = match b.func.dfg.value_type(p) {
             types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), p),
+            // A C `float`, widened exactly to the `float` coil takes.
+            types::F32 => {
+                let x = b.ins().fpromote(types::F64, p);
+                b.ins().bitcast(types::I64, MemFlagsData::new(), x)
+            }
             types::I8 => {
                 let nz = b.ins().icmp_imm_u(IntCC::NotEqual, p, 0);
                 b.ins().uextend(types::I64, nz)
@@ -2934,6 +2955,12 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, e
         }
         Some(types::F64) => {
             let x = b.ins().bitcast(types::F64, MemFlagsData::new(), w);
+            b.ins().return_(&[x]);
+        }
+        // The `float` result rounded to a C `float`.
+        Some(types::F32) => {
+            let x = b.ins().bitcast(types::F64, MemFlagsData::new(), w);
+            let x = b.ins().fdemote(types::F32, x);
             b.ins().return_(&[x]);
         }
         Some(types::I8) => {
@@ -3447,10 +3474,11 @@ impl<'a> Lower<'a> {
                     calls.entry(shape).or_insert_with(|| module.declare_func_in_func(id, func));
                 }
                 for (k, p) in params.iter().enumerate() {
-                    if let (CArg::Callback(aux), Some(&pc)) = (p, args.get(3 + k).and_then(|a| pcs.get(a)))
-                        && let Some(&id) = cb.thunks.get(&(pc, *aux))
+                    if let CArg::Callback(aux) = *p
+                        && let Some(key) = thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied())
+                        && let Some(&id) = cb.thunks.get(&key)
                     {
-                        thunks.entry((pc, *aux)).or_insert_with(|| module.declare_func_in_func(id, func));
+                        thunks.entry(key).or_insert_with(|| module.declare_func_in_func(id, func));
                     }
                 }
             }
@@ -3594,7 +3622,7 @@ impl<'a> Lower<'a> {
         let Some(cb) = &self.cb else { return true };
         cb.calls.contains_key(&c_shape(params, ret, va, sig.params.len()))
             && params.iter().enumerate().all(|(k, p)| match *p {
-                CArg::Callback(aux) => args.get(3 + k).and_then(|a| cb.pcs.get(a)).is_some_and(|&pc| cb.thunks.contains_key(&(pc, aux))),
+                CArg::Callback(aux) => thunk_key(aux, args.get(3 + k).and_then(|a| cb.pcs.get(a)).copied()).is_some_and(|key| cb.thunks.contains_key(&key)),
                 _ => true,
             })
     }
@@ -7621,7 +7649,8 @@ impl<'a> Lower<'a> {
                 CArg::Callback(aux) => {
                     csig.params.push(AbiParam::new(types::I64));
                     let cb = self.cb.as_ref().expect("a callback argument runs in a program that calls back");
-                    let thunk = cb.thunks[&(cb.pcs[&a], aux)];
+                    let key = thunk_key(aux, cb.pcs.get(&a).copied()).expect("a callback argument has its thunk");
+                    let thunk = cb.thunks[&key];
                     cargs.push(self.b.ins().func_addr(types::I64, thunk));
                 }
                 CArg::Ptr(_) => {
