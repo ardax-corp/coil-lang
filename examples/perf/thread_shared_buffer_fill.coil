@@ -37,7 +37,10 @@ fn main() {
         let chunk = n / 4;
         let w = 0;
         while w < 4 {
-            ts.push(spawn(fn (int k) use (out, chunk) => fill(out, k * chunk, (k + 1) * chunk), w).ok() ?? panic "spawn");
+            ts.push(
+                spawn(fn (int k) use (out, chunk) => fill(out, k * chunk, (k + 1) * chunk), w).ok() ??
+                panic "spawn",
+            );
             w = w + 1;
         }
         for t in ts {
