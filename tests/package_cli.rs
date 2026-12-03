@@ -1260,6 +1260,69 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A loaded program's DWARF goes to a debugger through the GDB JIT
+    /// interface while its code lives: the host reads the list a debugger
+    /// reads, which holds one object naming the program's source file and
+    /// functions, the new build's after a reload, and none once the runtime
+    /// is freed (docs/internals/embedding.md, phase 6). ELF platforms only.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn a_loaded_program_registers_its_debug_info() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_gdb_jit");
+        let v1 = "fn twice_it(int x) -> int {\n    return x * 2;\n}\n\nextern fn add(int n) -> int {\n    let f = twice_it;\n    return f(n);\n}\n";
+        for name in ["first", "second"] {
+            let entry = dir.join(format!("{name}.coil"));
+            std::fs::write(&entry, v1).unwrap();
+            let o = Command::new(&bin).arg("compile").arg(&entry).arg("-o").arg(dir.join(format!("{name}.ccoil"))).output().expect("spawn coil compile");
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n\
+             typedef struct coil_runtime coil_runtime;\n\
+             coil_runtime *coil_runtime_load(const char *path);\n\
+             int coil_runtime_reload(coil_runtime *rt, const char *path);\n\
+             const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+             void coil_runtime_free(coil_runtime *rt);\n\
+             const char *coil_last_error(void);\n\
+             struct entry { struct entry *next, *prev; const char *addr; uint64_t size; };\n\
+             struct descriptor { uint32_t version, action; struct entry *relevant, *first; };\n\
+             extern struct descriptor __jit_debug_descriptor;\n\
+             static int has(const struct entry *e, const char *s) {\n    size_t n = strlen(s) + 1;\n\
+                 for (uint64_t i = 0; i + n <= e->size; i++) if (memcmp(e->addr + i, s, n) == 0) return 1;\n    return 0;\n}\n\
+             static void show(const char *when) {\n    int n = 0;\n    const struct entry *e = __jit_debug_descriptor.first;\n\
+                 for (const struct entry *x = e; x; x = x->next) n++;\n\
+                 printf(\"%s %d\", when, n);\n\
+                 if (e) printf(\" elf %d first %d second %d twice_it %d add %d\", memcmp(e->addr, \"\\177ELF\", 4) == 0,\n\
+                     has(e, \"first.coil\"), has(e, \"second.coil\"), has(e, \"twice_it\"), has(e, \"add\"));\n\
+                 printf(\"\\n\");\n}\n\
+             typedef int64_t (*int_fn)(int64_t);\n\
+             int main(int argc, char **argv) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 coil_runtime *rt = coil_runtime_load(argv[1]);\n    if (!rt) { printf(\"load: %s\\n\", coil_last_error()); return 1; }\n\
+                 show(\"loaded\");\n\
+                 printf(\"add %lld\\n\", (long long)((int_fn)coil_runtime_lookup(rt, \"add\"))(21));\n\
+                 printf(\"reload %d\\n\", coil_runtime_reload(rt, argv[2]));\n    show(\"reloaded\");\n\
+                 coil_runtime_free(rt);\n    show(\"freed\");\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let run = Command::new(&exe).arg(dir.join("first.ccoil")).arg(dir.join("second.ccoil")).output().expect("run host");
+        assert_eq!(
+            c_stdout(&run),
+            "loaded 1 elf 1 first 1 second 0 twice_it 1 add 1\nadd 42\nreload 1\nreloaded 1 elf 1 first 0 second 1 twice_it 1 add 1\nfreed 0\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Compile a program whose `twice` spawns and joins a Coil thread, and
     /// run a C host that calls `setup` (the thread settings) before it loads
     /// it, then prints `twice()` and how often its thread starter ran.

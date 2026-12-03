@@ -12,6 +12,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod dwarf;
+mod gdb_jit;
 mod image;
 pub mod section;
 
@@ -75,6 +76,8 @@ impl NativeProgram {
 /// dropped from here on, which is why it may cross threads.
 struct Code {
     module: ManuallyDrop<JITModule>,
+    /// The code's debug info, registered with a debugger until the code goes.
+    debug: Option<gdb_jit::Registration>,
 }
 
 // SAFETY: nothing reads the module after it is built; `drop` has it alone.
@@ -84,12 +87,18 @@ unsafe impl Sync for Code {}
 
 impl Code {
     fn keep(module: JITModule) -> Arc<dyn Any + Send + Sync> {
-        Arc::new(Self { module: ManuallyDrop::new(module) })
+        Self::keep_with(module, None)
+    }
+
+    fn keep_with(module: JITModule, debug: Option<gdb_jit::Registration>) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(Self { module: ManuallyDrop::new(module), debug })
     }
 }
 
 impl Drop for Code {
     fn drop(&mut self) {
+        // The debugger lets go of the code before it goes.
+        drop(self.debug.take());
         // SAFETY: this was the last handle, so no runtime can enter the code,
         // and `module` is not used again.
         unsafe { ManuallyDrop::take(&mut self.module).free_memory() };
@@ -112,7 +121,7 @@ pub fn jit(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<Nat
             None => Err("the code did not fit a code image".to_string()),
         };
     }
-    jit_with(bodies, body_ids, &[], false).map(|(p, _)| p)
+    jit_with(bodies, body_ids, &[], false, None).map(|(p, _)| p)
 }
 
 /// Bodies `COIL_NATIVE_REFUSE` (comma-separated names) leaves out, so a
@@ -134,16 +143,23 @@ fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
 /// [`jit`], with [`NativeProgram::image`] for [`load_image`] when every body
 /// compiled and the code fits an image.
 pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, &[], true).map(|(p, _)| p)
+    jit_with(bodies, body_ids, &[], true, None).map(|(p, _)| p)
 }
 
-/// [`jit`] with C entries for `exports`: each one's name and address.
-fn jit_with(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, exports: &[common::ExportedFn], keep_image: bool) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
+/// [`jit`] with C entries for `exports`: each one's name and address. With
+/// `debug`, the code's DWARF goes to a debugger ([`gdb_jit`]).
+fn jit_with(
+    bodies: &[NativeBody],
+    body_ids: &HashMap<String, u32>,
+    exports: &[common::ExportedFn],
+    keep_image: bool,
+    debug: Option<&common::ProgramDebug>,
+) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
     // A body `plan` admits may still fail to lower; its callers already
     // name it, so leave it out and build the module again.
     let mut excluded = forced_refusals(bodies);
     loop {
-        match jit_once(bodies, body_ids, &excluded, exports, keep_image)? {
+        match jit_once(bodies, body_ids, &excluded, exports, keep_image, debug)? {
             Attempt::Done(program, entries) => return Ok((program, entries)),
             Attempt::Without(i, why) => {
                 excluded.insert(i, why);
@@ -155,13 +171,15 @@ fn jit_with(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, exports: &[c
 /// A program a host application loads (`.ccoil`, docs/internals/embedding.md,
 /// phase 4): its code, which every body of the archive's native MIR
 /// `section` compiles to and which lives as long as the last runtime on it,
-/// and the C entry of each of its `exports`, by name.
-pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn]) -> Result<machine::embed::LoadedCode, String> {
+/// and the C entry of each of its `exports`, by name. The code's function
+/// names and source lines (from `debug`) go to a debugger for as long as the
+/// code lives (phase 6).
+pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn], debug: &common::ProgramDebug) -> Result<machine::embed::LoadedCode, String> {
     if section.is_empty() {
         return Err("the archive carries no native MIR".to_string());
     }
     let (bodies, pcs) = section::decode(section)?;
-    let (program, entries) = jit_with(&bodies, &pcs, exports, false)?;
+    let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug))?;
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot compile to native code: {why}"));
     }
@@ -326,18 +344,12 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         define_entry_points(&mut module, entry, body_ids)?;
         let mut product = module.finish();
         if let Some(debug) = &entry.debug {
-            let mut names = HashMap::new();
-            for (&i, &id) in &ids.imp {
-                names.insert(id, bodies[i].name.clone());
-            }
-            for (&i, &id) in &ids.pad {
-                names.insert(id, format!("{} (defer)", bodies[i].name));
-            }
-            let mut funcs: Vec<dwarf::DebugFunc> = ids
+            let names = debug_names(bodies, &ids);
+            let mut funcs: Vec<dwarf::DebugFunc<_>> = ids
                 .lines
                 .take()
                 .into_iter()
-                .filter_map(|(id, len, lines)| Some(dwarf::DebugFunc { symbol: product.function_symbol(id), name: names.get(&id)?.clone(), len, lines }))
+                .filter_map(|(id, len, lines)| Some(dwarf::DebugFunc { at: product.function_symbol(id), name: names.get(&id)?.clone(), len, lines }))
                 .collect();
             funcs.sort_by(|a, b| a.name.cmp(&b.name));
             dwarf::write(&mut product.object, &funcs, debug)?;
@@ -345,6 +357,19 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         let bytes = product.emit().map_err(|e| e.to_string())?;
         return Ok(AotObject { bytes, compiled, refused });
     }
+}
+
+/// The name a debugger shows for each compiled function of `bodies`: a
+/// body's own, and its `defer` cleanup pad's.
+fn debug_names(bodies: &[NativeBody], ids: &Ids) -> HashMap<FuncId, String> {
+    let mut names = HashMap::new();
+    for (&i, &id) in &ids.imp {
+        names.insert(id, bodies[i].name.clone());
+    }
+    for (&i, &id) in &ids.pad {
+        names.insert(id, format!("{} (defer)", bodies[i].name));
+    }
+    names
 }
 
 /// The C symbols an AOT object defines for whoever links it
@@ -699,6 +724,7 @@ fn jit_once(
     excluded: &HashMap<usize, String>,
     exports: &[common::ExportedFn],
     keep_image: bool,
+    debug: Option<&common::ProgramDebug>,
 ) -> Result<Attempt, String> {
     let mut plan = plan_without(bodies, excluded, body_ids);
     // As for an AOT library: the host may call an export from inside any C
@@ -752,7 +778,21 @@ fn jit_once(
     let image = recorder.filter(|_| refused.is_empty()).and_then(|recorder| {
         image::encode(image::Parts { module: &module, reserve, recorder, entries: &entry_funcs, sites: &sites, compiled: &compiled })
     });
-    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep(module) }, export_entries))
+    // The image is ELF, which gdb reads on the platforms whose objects are.
+    let registration = match debug.filter(|_| cfg!(all(unix, not(target_vendor = "apple")))) {
+        Some(debug) => {
+            let names = debug_names(bodies, &ids);
+            let funcs: Vec<dwarf::DebugFunc<u64>> = ids
+                .lines
+                .take()
+                .into_iter()
+                .filter_map(|(id, len, lines)| Some(dwarf::DebugFunc { at: module.get_finalized_function(id) as u64, name: names.get(&id)?.clone(), len, lines }))
+                .collect();
+            dwarf::jit_image(&funcs, debug)?.map(gdb_jit::register)
+        }
+        None => None,
+    };
+    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, keep: Code::keep_with(module, registration) }, export_entries))
 }
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
