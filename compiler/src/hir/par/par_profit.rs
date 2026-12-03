@@ -589,7 +589,7 @@ pub(super) fn made_match(body: &HirBody, id: HirId) -> Option<Made> {
                 Made::Try(*scrutinee)
             }
         }
-        HirKind::Builtin { op: Builtin::Panic, .. } => Made::MainReturn(*scrutinee),
+        HirKind::Builtin { op: Builtin::Panic { .. }, .. } => Made::MainReturn(*scrutinee),
         _ => Made::Other,
     })
 }

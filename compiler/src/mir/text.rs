@@ -407,7 +407,8 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
         MirInst::CodePtr { dest, target } => write!(f, "{dest} = codeptr {}", target.0),
         MirInst::Print { dest, src } => write!(f, "{dest} = print {src}"),
         MirInst::FreeEarly { dest, value, deep } => write!(f, "{dest} = free{} {value}", if *deep { ".deep" } else { "" }),
-        MirInst::Panic { dest, msg } => write!(f, "{dest} = panic {msg}"),
+        MirInst::Panic { dest, msg, explicit: true } => write!(f, "{dest} = panic {msg}"),
+        MirInst::Panic { dest, msg, explicit: false } => write!(f, "{dest} = panic.check {msg}"),
         MirInst::Format { dest, fmt, args } => {
             write!(f, "{dest} = format {fmt}")?;
             for a in args {
@@ -1112,10 +1113,10 @@ impl<'a> Parser<'a> {
             ensure_ty(types, dest, MirTy::Bool);
             return Ok(MirInst::Print { dest, src });
         }
-        if op == "panic" {
+        if op == "panic" || op == "panic.check" {
             let msg = self.value()?;
             ensure_ty(types, dest, MirTy::Bool);
-            return Ok(MirInst::Panic { dest, msg });
+            return Ok(MirInst::Panic { dest, msg, explicit: op == "panic" });
         }
         if op == "format" {
             let fmt = self.value()?;

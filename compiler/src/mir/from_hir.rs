@@ -4005,7 +4005,8 @@ impl Lower<'_> {
             // `panic msg`: the message and `Panic`, all at the panic's own
             // location, as HIR emission. A failed `requires` (a second
             // argument) blames the caller through `contract_fail`.
-            HirKind::Builtin { op: Builtin::Panic, args } => {
+            HirKind::Builtin { op: Builtin::Panic { explicit }, args } => {
+                let explicit = *explicit;
                 let (msg, blame) = match args.as_slice() {
                     [msg] => (*msg, false),
                     [msg, _] => (*msg, true),
@@ -4028,7 +4029,7 @@ impl Lower<'_> {
                     } else {
                         m
                     };
-                    l.b.panic(m).map_err(mir)?;
+                    l.b.panic_as(m, explicit).map_err(mir)?;
                     Ok(Val::Never)
                 })
             }

@@ -2934,7 +2934,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let mut s1v2 = module.make_signature();
     s1v2.params.push(AbiParam::new(types::I64));
     let collect = module.declare_function("coil_native_collect", Linkage::Import, &s1v2).map_err(e)?;
-    let panic = module.declare_function("coil_native_panic", Linkage::Import, &s2).map_err(e)?;
+    let panic = module.declare_function("coil_native_panic", Linkage::Import, &s3).map_err(e)?;
     let ffi_arg = module.declare_function("coil_native_ffi_arg", Linkage::Import, &s4).map_err(e)?;
     let ffi_done = module.declare_function("coil_native_ffi_done", Linkage::Import, &s1v2).map_err(e)?;
     let ffi_str = module.declare_function("coil_native_ffi_str", Linkage::Import, &s2).map_err(e)?;
@@ -7101,10 +7101,11 @@ impl<'a> Lower<'a> {
                     self.view_of(f, *dest);
                 }
             }
-            MirInst::Panic { dest, msg } => {
+            MirInst::Panic { dest, msg, explicit } => {
                 let v = self.get(f, *msg);
                 let v = self.coerce(v, types::I64);
-                self.b.ins().call(self.panic, &[self.ctx, v]);
+                let explicit = self.b.ins().iconst(types::I64, i64::from(*explicit));
+                self.b.ins().call(self.panic, &[self.ctx, v, explicit]);
                 let one = self.b.ins().iconst(types::I64, 1);
                 self.bail_if(one, TRAP_HELPER);
                 if numeric(ty_of(f, *dest)) {

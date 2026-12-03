@@ -218,7 +218,7 @@ pub fn unassigned_reads(module: &super::HirModule, body: &HirBody) -> Vec<HirId>
                     }
                     Some(s)
                 }
-                HirKind::Builtin { op: Builtin::Panic, args } => {
+                HirKind::Builtin { op: Builtin::Panic { .. }, args } => {
                     self.seq(args, s)?;
                     None
                 }
@@ -963,7 +963,7 @@ impl Walk<'_> {
             | HirKind::Continue
             | HirKind::Return(_)
             | HirKind::Builtin {
-                op: Builtin::Panic, ..
+                op: Builtin::Panic { .. }, ..
             } => self.effect(id),
             // `x++` / `--x` on an int or float local: one `INC` / `DEC`,
             // which leaves the old or new value.
@@ -1317,7 +1317,7 @@ impl Walk<'_> {
             }
             // `panic msg`: the message, then `Panic`.
             HirKind::Builtin {
-                op: Builtin::Panic,
+                op: Builtin::Panic { .. },
                 args,
             } => {
                 // A second argument (a literal) marks a failed `requires`.

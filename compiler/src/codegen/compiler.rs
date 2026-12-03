@@ -6985,7 +6985,7 @@ impl Compiler {
         let zero = b.int(0);
         let any = b.bin(BinOp::Ne, count, zero, coil_ty::boolean());
         let msg = b.str("tests failed");
-        let panic = b.builtin(Builtin::Panic, vec![msg], coil_ty::never());
+        let panic = b.builtin(Builtin::Panic { explicit: true }, vec![msg], coil_ty::never());
         let then = b.block(vec![panic], None, coil_ty::never());
         stmts.push(b.if_(any, then, None, coil_ty::unit()));
         let unit = b.unit();

@@ -1144,10 +1144,16 @@ impl MirBuilder {
     /// `Panic` of the string `msg`, then [`Terminator::Unreachable`]: the
     /// current block ends here.
     pub fn panic(&mut self, msg: ValueId) -> Result<(), MirError> {
+        self.panic_as(msg, true)
+    }
+
+    /// [`Self::panic`], explicit or a compiler-made check's (#2859).
+    pub fn panic_as(&mut self, msg: ValueId, explicit: bool) -> Result<(), MirError> {
         let dest = self.alloc(MirTy::Bool);
         self.push(MirInst::Panic {
             dest,
             msg: self.resolve(msg),
+            explicit,
         })?;
         self.set_term(Terminator::Unreachable)
     }

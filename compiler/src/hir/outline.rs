@@ -91,7 +91,7 @@ fn cold_arm(body: &HirBody, arm: HirId, cold_call: &dyn Fn(HirId) -> bool, diver
         nodes += 1;
         returns |= matches!(e.kind, HirKind::Return(_));
         // A failed `requires` blames the caller of the frame it runs in.
-        blames |= matches!(&e.kind, HirKind::Builtin { op: Builtin::Panic, args } if args.len() == 2);
+        blames |= matches!(&e.kind, HirKind::Builtin { op: Builtin::Panic { .. }, args } if args.len() == 2);
         clears |= matches!(e.kind, HirKind::Clear(_));
     });
     let mut stack = vec![arm];

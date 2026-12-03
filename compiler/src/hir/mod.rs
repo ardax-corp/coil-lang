@@ -671,7 +671,11 @@ pub enum MakeKind {
 /// A compile-time builtin form that keeps its own node until a later phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
-    Panic,
+    /// `panic(msg)`. `explicit: false` is a check the compiler made (a
+    /// failed `Vec<byte>` to `[byte; N]` cast), which reports its call
+    /// stack as any runtime error does; an explicit `panic` prints it only
+    /// under `COIL_BACKTRACE` (#2859).
+    Panic { explicit: bool },
     TypeOf,
     Done,
     Default,

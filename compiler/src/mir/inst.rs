@@ -758,10 +758,14 @@ pub enum MirInst {
     },
     /// `Panic` of the string `msg`: the frame never continues, so the
     /// block ends in [`Terminator::Unreachable`]. Dest is a `bool` unit
-    /// token, as [`Self::Print`]. A side effect.
+    /// token, as [`Self::Print`]. A side effect. `explicit`: a `panic` the
+    /// program wrote, whose report prints its call stack only under
+    /// `COIL_BACKTRACE`; otherwise a check the compiler made, reported with
+    /// its stack as any runtime error (#2859).
     Panic {
         dest: ValueId,
         msg: ValueId,
+        explicit: bool,
     },
     /// `FORMAT n` (I4 / Q9 R1). Dest / `fmt` are [`MirTy::HeapRef`].
     /// Reconstructs the shipped opcode — not a second Format lowering.

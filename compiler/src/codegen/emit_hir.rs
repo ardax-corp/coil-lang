@@ -821,7 +821,7 @@ impl Compiler {
                 | HirKind::Return(_)
                 | HirKind::Clear(_)
                 | HirKind::Builtin {
-                    op: crate::hir::Builtin::Panic | crate::hir::Builtin::Cow { .. },
+                    op: crate::hir::Builtin::Panic { .. } | crate::hir::Builtin::Cow { .. },
                     ..
                 } => {}
                 HirKind::Bin { op, .. } if !matches!(op, BinOp::Overloaded(_)) => {}
@@ -10925,7 +10925,7 @@ impl Compiler {
             | HirKind::Continue
             | HirKind::Return(_)
             | HirKind::Builtin {
-                op: Builtin::Panic, ..
+                op: Builtin::Panic { .. }, ..
             } => {
                 return self.hir_check_effect(hir, emit, id);
             }
@@ -11351,7 +11351,7 @@ impl Compiler {
             }
             HirKind::Break | HirKind::Continue => Ok(()),
             HirKind::Builtin {
-                op: Builtin::Panic | Builtin::Print,
+                op: Builtin::Panic { .. } | Builtin::Print,
                 args,
             } => self.hir_check_value(hir, emit, args[0], &BOXED),
             HirKind::Return(value) => match query::returned_value(hir, *value) {

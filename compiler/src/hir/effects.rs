@@ -2946,10 +2946,10 @@ impl Cx<'_> {
                 // function is as pure as its body, as it is with the
                 // checks compiled out. The clause itself is walked like
                 // any other code.
-                Builtin::Panic if body.contract_spans.contains(&body.expr(id).span) => {}
+                Builtin::Panic { .. } if body.contract_spans.contains(&body.expr(id).span) => {}
                 // Not a user-visible effect: bounds checks panic almost
                 // anywhere.
-                Builtin::Panic => self.note_hidden(w, id, EffectFlags::UNKNOWN, || "may panic".into()),
+                Builtin::Panic { .. } => self.note_hidden(w, id, EffectFlags::UNKNOWN, || "may panic".into()),
                 Builtin::TypeOf | Builtin::Done | Builtin::Default | Builtin::Retype | Builtin::Stringify { .. } | Builtin::Relayout | Builtin::FreeEarly { .. } | Builtin::Cow { .. } | Builtin::CowPin | Builtin::CowUnpin => {}
                 Builtin::Print => self.note(w, id, EffectFlags::WRITE, || "prints".into()),
             },

@@ -13,7 +13,7 @@ use super::{Builtin, Callee, HirBody, HirId, HirKind, HirModule};
 pub fn fails(body: &HirBody, id: HirId, diverging: &dyn Fn(&str) -> bool) -> bool {
     let f = |k: HirId| fails(body, k, diverging);
     match &body.expr(id).kind {
-        HirKind::Builtin { op: Builtin::Panic, .. } => true,
+        HirKind::Builtin { op: Builtin::Panic { .. }, .. } => true,
         HirKind::Call { callee, args } => {
             args.iter().any(|&a| f(a)) || matches!(callee, Callee::Named { name, .. } if diverging(name))
         }
