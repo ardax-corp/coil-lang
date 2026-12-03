@@ -76,3 +76,20 @@ fn main() {
     p.compile_src(src).expect("compile debugger-attached");
 }
 
+
+/// A terminator that reads a value nothing defines fails both checks
+/// (#2950): `return v4` in a body of two params.
+#[test]
+fn a_terminator_use_of_an_undefined_value_fails_verification() {
+    let mut f = parse_func("func @chain(v0: i64, v1: f64) -> i64 {\nbb0:\n    v2 = iconst.i64 1\n    return v2\n}\n").expect("parse");
+    f.verify().unwrap();
+    f.verify_dominance().unwrap();
+    // Point the return at a typed value with no definition.
+    let undefined = ValueId(f.types.len() as u32);
+    f.types.push(MirTy::I64);
+    f.blocks[0].term = Some(Terminator::Return { lo: Some(undefined), hi: None, more: Vec::new() });
+    let err = f.verify().expect_err("verify accepts an undefined return");
+    assert!(err.contains("undefined"), "{err}");
+    let err = f.verify_dominance().expect_err("verify_dominance accepts an undefined return");
+    assert!(err.contains(&undefined.to_string()), "{err}");
+}
