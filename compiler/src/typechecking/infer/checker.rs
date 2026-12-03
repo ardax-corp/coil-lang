@@ -2918,9 +2918,16 @@ impl Checker {
                 last_ty
             }
             Expression::Program(children) => {
+                // Classes (and the aliases they may name) first: a body
+                // above a class may name it (`new C`, `C::make()`), as it
+                // may call a function declared below (#3004).
+                let hoisted = |c: &Output| crate::typechecking::hoisted_decl(Self::pre_pass_unwrap_stmt(c).1.as_ref());
+                for child in children.iter().filter(|c| hoisted(c)) {
+                    self.infer(child);
+                }
                 let mut last_ty = unit_ty();
                 for child in children {
-                    last_ty = self.infer(child);
+                    last_ty = if hoisted(child) { unit_ty() } else { self.infer(child) };
                 }
                 last_ty
             }
