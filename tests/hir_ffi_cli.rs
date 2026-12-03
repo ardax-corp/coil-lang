@@ -765,3 +765,82 @@ fn main() {
     check(&bin, &tmp, &src);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A closure is a C callback where the C signature has a `void *`
+/// userdata (`userdata`): the extern call passes the closure there, and C
+/// passes it back on each call, also on a later call when C keeps it.
+#[test]
+fn closure_callbacks_through_userdata() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_cb_userdata_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("cb_userdata.coil");
+    std::fs::write(
+        &src,
+        r#"
+extern "sum" {
+    fn sum_with(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int;
+    fn keep_ud_cb(userdata ud, fn(int x, userdata ud) -> int cb);
+    fn run_kept(int x) -> int;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn main() {
+    let k = 10;
+    let add_k = fn (int x) use (k) => x + k;
+    if sum_with(add_k, 3) != 36 {
+        panic "closure callback failed";
+    }
+    if sum_with(double, 3) != 12 {
+        panic "function callback through userdata failed";
+    }
+    let total = 0;
+    let i = 0;
+    while i < 100 {
+        total = total + sum_with(fn (int x) use (i) => x + i, 2);
+        i = i + 1;
+    }
+    if total != 100 * 3 + 2 * 4950 {
+        panic "closure per call failed";
+    }
+    // C keeps the closure: it stays alive while `times` is still used.
+    let times = fn (int x) use (k) => x * k;
+    keep_ud_cb(times);
+    if run_kept(4) != 40 || run_kept(5) != 50 || times(1) != 10 {
+        panic "kept closure callback failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

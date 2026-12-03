@@ -108,6 +108,7 @@ pub fn tag_from_type_name(name: &str) -> Option<u32> {
         "callback" => Some(tag::CALLBACK),
         "bytes" => Some(tag::BYTES),
         "constbytes" | "const_bytes" => Some(tag::CONST_BYTES),
+        "userdata" => Some(tag::USERDATA),
         _ => None,
     }
 }

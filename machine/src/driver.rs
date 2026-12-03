@@ -1051,8 +1051,15 @@ impl<'a> Driver<'a> {
         let Some((params, ret)) = common::decode_callback_sig(aux) else {
             return 0;
         };
+        // A closure callback: C passes back the closure the extern call
+        // gave it as the userdata, and the other words are its arguments.
+        let closure = params.iter().zip(words).find(|&(&t, _)| t == tag::USERDATA).map(|(_, &w)| Value::from(w));
         let mut args = [Value::default(); common::CALLBACK_MAX_PARAMS + 1];
-        for (i, (&t, &w)) in params.iter().zip(words).enumerate() {
+        let mut i = 0;
+        for (&t, &w) in params.iter().zip(words) {
+            if t == tag::USERDATA {
+                continue;
+            }
             args[i] = if t == tag::STRING {
                 let s = if w == 0 {
                     std::borrow::Cow::Borrowed("")
@@ -1065,10 +1072,15 @@ impl<'a> Driver<'a> {
             } else {
                 Value::from(w as i64)
             };
+            i += 1;
         }
         // `fn() -> T` takes the unit word.
-        let n = params.len().max(1);
-        let Some((lo, _)) = self.call(offset as usize, &args[..n]) else {
+        let n = i.max(1);
+        let out = match closure {
+            Some(f) => self.call_value(f, &args[..n], 0).map(|v| v.bits()),
+            None => self.call(offset as usize, &args[..n]).map(|(lo, _)| lo),
+        };
+        let Some(lo) = out else {
             return 0;
         };
         match ret {

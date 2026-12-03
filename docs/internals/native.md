@@ -303,7 +303,14 @@ native code reloads its words.
   bits 16 to 26 sit in the tag word's bits 5 to 15 (`encode_tag_operand`; every tag
   is below 32). A C `float` parameter is widened to the `float` coil takes, and a
   `float32` result rounded, in the thunk (`thunk_body`) and the runtime's libffi
-  closure alike. In a program that may
+  closure alike. A closure callback is one whose signature has a `userdata`
+  parameter (`tag::USERDATA`): the extern declaration has one `userdata`
+  parameter too, which coil code does not pass. The call passes the closure given
+  for the callback parameter there (as an `int` word) and the signature's thunk
+  for the callback (`thunk_key`: one per signature, `CLOSURE_THUNK`), and
+  `Driver::callback` calls the closure C passes back with `call_value`. The
+  closure lives as long as coil holds it: C that keeps the callback needs the
+  program to keep the closure too. In a program that may
   make a C callback into coil (an extern function that takes one: a library may keep
   a callback and run it during a later call, `may_call_back`), every direct extern call goes through a trampoline
   per call shape, `coil_cb_call_<k>`: it calls `coil_native_cb_enter` (which makes

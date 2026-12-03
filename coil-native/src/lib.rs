@@ -2178,6 +2178,19 @@ fn c_shape(params: &[CArg], ret: CRet, va: Option<CVa>, nfixed: usize) -> CShape
     (ps, rs)
 }
 
+/// The [`CbIds::thunks`] key of a callback argument of signature `aux`
+/// naming the body `pc`: a closure callback's (a `userdata` parameter) is
+/// the signature's alone, [`CLOSURE_THUNK`], since its thunk calls the
+/// closure C passes back.
+fn thunk_key(aux: u32, pc: Option<u32>) -> Option<(u32, u32)> {
+    let closure = common::decode_callback_sig(aux).is_some_and(|(ps, _)| ps.contains(&common::tag::USERDATA));
+    if closure { Some((CLOSURE_THUNK, aux)) } else { pc.map(|pc| (pc, aux)) }
+}
+
+/// The body id of a closure callback's thunk: none, the driver calls the
+/// closure in the userdata word (`Driver::callback`).
+const CLOSURE_THUNK: u32 = u32::MAX;
+
 /// A callback signature's C parameter and result types (`bool` a byte).
 fn callback_c_types(aux: u32) -> Option<(Vec<Type>, Option<Type>)> {
     use common::tag;
@@ -2789,8 +2802,10 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
             let Some((params, ret, va)) = direct_extern(sig, abi) else { continue };
             shapes.insert(c_shape(&params, ret, va, sig.params.len()));
             for (k, p) in params.iter().enumerate() {
-                if let (CArg::Callback(aux), Some(&pc)) = (p, args.get(3 + k).and_then(|a| pcs.get(a))) {
-                    callbacks.insert((pc, *aux));
+                if let CArg::Callback(aux) = *p
+                    && let Some(key) = thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied())
+                {
+                    callbacks.insert(key);
                 }
             }
         }
@@ -3429,10 +3444,11 @@ impl<'a> Lower<'a> {
                     calls.entry(shape).or_insert_with(|| module.declare_func_in_func(id, func));
                 }
                 for (k, p) in params.iter().enumerate() {
-                    if let (CArg::Callback(aux), Some(&pc)) = (p, args.get(3 + k).and_then(|a| pcs.get(a)))
-                        && let Some(&id) = cb.thunks.get(&(pc, *aux))
+                    if let CArg::Callback(aux) = *p
+                        && let Some(key) = thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied())
+                        && let Some(&id) = cb.thunks.get(&key)
                     {
-                        thunks.entry((pc, *aux)).or_insert_with(|| module.declare_func_in_func(id, func));
+                        thunks.entry(key).or_insert_with(|| module.declare_func_in_func(id, func));
                     }
                 }
             }
@@ -3576,7 +3592,7 @@ impl<'a> Lower<'a> {
         let Some(cb) = &self.cb else { return true };
         cb.calls.contains_key(&c_shape(params, ret, va, sig.params.len()))
             && params.iter().enumerate().all(|(k, p)| match *p {
-                CArg::Callback(aux) => args.get(3 + k).and_then(|a| cb.pcs.get(a)).is_some_and(|&pc| cb.thunks.contains_key(&(pc, aux))),
+                CArg::Callback(aux) => thunk_key(aux, args.get(3 + k).and_then(|a| cb.pcs.get(a)).copied()).is_some_and(|key| cb.thunks.contains_key(&key)),
                 _ => true,
             })
     }
@@ -7601,7 +7617,8 @@ impl<'a> Lower<'a> {
                 CArg::Callback(aux) => {
                     csig.params.push(AbiParam::new(types::I64));
                     let cb = self.cb.as_ref().expect("a callback argument runs in a program that calls back");
-                    let thunk = cb.thunks[&(cb.pcs[&a], aux)];
+                    let key = thunk_key(aux, cb.pcs.get(&a).copied()).expect("a callback argument has its thunk");
+                    let thunk = cb.thunks[&key];
                     cargs.push(self.b.ins().func_addr(types::I64, thunk));
                 }
                 CArg::Ptr(_) => {

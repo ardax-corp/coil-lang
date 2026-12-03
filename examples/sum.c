@@ -510,3 +510,25 @@ typedef float (*fcb_t)(float, float);
 float apply_f32_cb(fcb_t cb, float a, float b) {
     return cb(a, b);
 }
+
+/* Callbacks with a `void *` userdata, which C passes back on each call:
+   one run during the call, and one kept for later calls. */
+typedef int64_t (*ud_cb_t)(int64_t x, void *ud);
+
+int64_t sum_with(ud_cb_t cb, void *ud, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 1; i <= n; i++) s += cb(i, ud);
+    return s;
+}
+
+static ud_cb_t kept_cb;
+static void *kept_ud;
+
+void keep_ud_cb(void *ud, ud_cb_t cb) {
+    kept_cb = cb;
+    kept_ud = ud;
+}
+
+int64_t run_kept(int64_t x) {
+    return kept_cb(x, kept_ud);
+}
