@@ -20500,7 +20500,7 @@ impl Checker {
             // hold reads `readonly` through it: `readonly C` is `C`.
             Ty::Con(name) => match self.enum_payload_tys(name) {
                 Some(payloads) => self.enum_payloads_mutable(name, &payloads, seen),
-                None => self.classes.contains_key(name) && !self.readonly_classes.contains(name),
+                None => self.declared_class(name) && !self.readonly_classes.contains(name),
             },
             Ty::App(head, _) => {
                 if vec_element_ty(ty).is_some() {
@@ -20511,11 +20511,26 @@ impl Checker {
                     // A generic enum's own payloads; what its arguments
                     // hold is qualified through them.
                     Some(payloads) => self.enum_payloads_mutable(name, &payloads, seen),
-                    None => self.classes.contains_key(name) && !self.readonly_classes.contains(name),
+                    None => self.declared_class(name) && !self.readonly_classes.contains(name),
                 }
             }
             _ => false,
         }
+    }
+
+    /// Whether `name` is a class: registered, or one of this module's not
+    /// registered yet (a forward `fn` signature names it before the main
+    /// walk reaches it, #3046).
+    fn declared_class(&self, name: &str) -> bool {
+        if self.classes.contains_key(name) {
+            return true;
+        }
+        let short = match name.rsplit_once("::") {
+            Some((module, short)) if module == self.current_module => short,
+            Some(_) => return false,
+            None => name,
+        };
+        self.module_class_names.contains_key(short)
     }
 
     /// Every payload type of enum `name` (an enum with an `impl` is also a
