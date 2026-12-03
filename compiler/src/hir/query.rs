@@ -1255,7 +1255,9 @@ fn indirect_callee_in(body: &HirBody, checker: &Checker, f: HirId, seen: &mut Ve
             // its closure word, as the enclosing body's own call through it
             // would be.
             LocalKind::Param | LocalKind::Pattern | LocalKind::Capture => true,
-            LocalKind::Let => body.exprs.iter().any(|e| match &e.kind {
+            // A temp a pass made holds what its `let` stores, as a `let`
+            // does: a split tuple's element (#3039).
+            LocalKind::Let | LocalKind::Temp => body.exprs.iter().any(|e| match &e.kind {
                 HirKind::Let { local: l, init: Some(init) } if *l == local => closure_word(body, checker, *init, seen),
                 _ => false,
             }),

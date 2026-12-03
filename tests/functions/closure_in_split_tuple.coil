@@ -1,0 +1,16 @@
+// A closure held in a local tuple is called through the element at every
+// optimization level (#3039): splitting the tuple into element locals
+// keeps the call's closure word.
+use tests::assert;
+
+test("called through the element") {
+    let f = fn (int x) => x - 1;
+    let t = (f, 3);
+    assert!(t[0](3) == 2);
+}
+
+test("called through a copy of the element") {
+    let t = (fn (int x) => x * 2, 5);
+    let g = t[0];
+    assert!(g(4) == 8);
+}
