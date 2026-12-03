@@ -785,9 +785,10 @@ pub struct MutexInner {
     value: UnsafeCell<PortableValue>,
     /// Tasks waiting to lock it (woken by every unlock).
     waiters: ThreadWaiters,
-    /// The `int` of a `thread::Atomic`, whose cell is a `Mutex<int>`
-    /// handle ([`crate::atomics`]). It never takes the lock.
-    atomic: std::sync::atomic::AtomicI64,
+    /// The words of a `thread::Atomic` (one) or a `thread::SharedBuffer`,
+    /// whose handle is a `Mutex<int>` ([`crate::atomics`]); empty for a
+    /// lock. They never take the lock.
+    cells: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 unsafe impl Send for MutexInner {}
@@ -799,21 +800,21 @@ impl MutexInner {
             lock: RawMutex::INIT,
             value: UnsafeCell::new(initial),
             waiters: ThreadWaiters::default(),
-            atomic: std::sync::atomic::AtomicI64::new(0),
+            cells: Box::default(),
         }
     }
 
-    /// A `thread::Atomic` cell holding `v`: a lock whose guarded value is
-    /// the unit and is never used.
-    pub(crate) fn new_atomic(v: i64) -> Self {
-        let inner = Self::new(PortableValue::Immediate(0));
-        inner.atomic.store(v, Ordering::SeqCst);
+    /// A lock that carries `words` zeroed words (`thread::Atomic`,
+    /// `thread::SharedBuffer`); its guarded value is never used.
+    pub(crate) fn with_cells(words: usize) -> Self {
+        let mut inner = Self::new(PortableValue::Immediate(0));
+        inner.cells = (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
         inner
     }
 
-    /// The `thread::Atomic` cell.
-    pub(crate) fn atomic(&self) -> &std::sync::atomic::AtomicI64 {
-        &self.atomic
+    /// The words [`Self::with_cells`] made.
+    pub(crate) fn cells(&self) -> &[std::sync::atomic::AtomicU64] {
+        &self.cells
     }
 
     /// Lock it, or (under a task scheduler, when it is held) park the

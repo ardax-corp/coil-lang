@@ -148,9 +148,15 @@ pub fn host_arg_ok(id: u16, expected: MirTy, actual: MirTy) -> bool {
         || (host_spec(id).is_none() && expected == MirTy::I64 && actual == MirTy::Bool)
         // A packed kernel's scalar operand (`10.0 - a`) is its word, as an
         // embedder native's `float` argument or result is.
-        || ((packed_la(id) || embedder_native(id)) && expected == MirTy::I64 && actual == MirTy::F64)
+        || ((packed_la(id) || embedder_native(id) || buffer_element(id)) && expected == MirTy::I64 && actual == MirTy::F64)
         // `black_box` hands back whatever word it is given.
         || (id == common::BLACK_BOX_ID && expected == MirTy::I64 && actual == MirTy::F64)
+}
+
+/// A `thread::SharedBuffer` element native, whose element (an argument or
+/// the result) is an `int`, a `float` or a `byte`, as its word.
+fn buffer_element(id: u16) -> bool {
+    matches!(id, common::THREAD_BUFFER_GET_ID | common::THREAD_BUFFER_SET_ID | common::THREAD_BUFFER_FILL_ID)
 }
 
 /// A packed linear-algebra kernel: its operands are heap arrays or tuples
