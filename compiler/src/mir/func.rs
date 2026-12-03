@@ -1188,7 +1188,7 @@ impl MirFunc {
                     return Err(format!("{dest} Print src type"));
                 }
             }
-            MirInst::Panic { dest, msg } => {
+            MirInst::Panic { dest, msg, .. } => {
                 if self.vty(*dest) != MirTy::Bool {
                     return Err(format!("{dest} Panic dest is not bool"));
                 }

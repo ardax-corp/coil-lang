@@ -1036,7 +1036,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             // A second argument marks the caller-blaming form.
             args.push(self.synth(b, span, HirKind::Lit(Lit::Bool(true)), Some(coil_ty::boolean())));
         }
-        let panic = self.synth(b, span, HirKind::Builtin { op: Builtin::Panic, args }, Some(coil_ty::never()));
+        let panic = self.synth(b, span, HirKind::Builtin { op: Builtin::Panic { explicit: true }, args }, Some(coil_ty::never()));
         self.synth(b, span, HirKind::Block { stmts: vec![panic], tail: None }, Some(coil_ty::unit()))
     }
 
@@ -1652,7 +1652,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             }
             E::Panic(msg) => {
                 let msg = self.expr(b, msg);
-                self.emit_ty(b, node, HirKind::Builtin { op: Builtin::Panic, args: vec![msg] }, Some(coil_ty::never()))
+                self.emit_ty(b, node, HirKind::Builtin { op: Builtin::Panic { explicit: true }, args: vec![msg] }, Some(coil_ty::never()))
             }
             E::Try(inner) => self.try_(b, node, inner),
             E::Coalesce(lhs, rhs) => self.coalesce(b, node, lhs, rhs),
@@ -2713,7 +2713,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         let got = len_of(self, b);
         let callee = Callee::Named { name: "string::format".into(), def: None, overload: None };
         let msg = self.synth(b, span, HirKind::Call { callee, args: vec![fmt, got] }, Some(coil_ty::string()));
-        let panic = self.synth(b, span, HirKind::Builtin { op: Builtin::Panic, args: vec![msg] }, Some(coil_ty::never()));
+        let panic = self.synth(b, span, HirKind::Builtin { op: Builtin::Panic { explicit: false }, args: vec![msg] }, Some(coil_ty::never()));
         let check = self.synth(b, span, HirKind::If { cond: differs, then: panic, els: None }, Some(coil_ty::unit()));
         let operand = read(self, b);
         let cast = self.synth(b, span, HirKind::Cast { value: operand }, Some(to.clone()));
@@ -2817,7 +2817,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         let fmt = self.synth(b, span, HirKind::Lit(Lit::Str("main returned Err(%v)".into())), Some(coil_ty::string()));
         let callee = Callee::Named { name: "string::format".into(), def: None, overload: None };
         let text = self.synth(b, span, HirKind::Call { callee, args: vec![fmt, err] }, Some(coil_ty::string()));
-        let kind = HirKind::Builtin { op: Builtin::Panic, args: vec![text] };
+        let kind = HirKind::Builtin { op: Builtin::Panic { explicit: true }, args: vec![text] };
         match node {
             Some(node) => self.emit_ty(b, node, kind, Some(coil_ty::never())),
             None => self.synth(b, span, kind, Some(coil_ty::never())),

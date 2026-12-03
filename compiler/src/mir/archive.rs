@@ -35,7 +35,7 @@ const MAGIC: &[u8; 5] = common::MIR_SECTION_MAGIC;
 /// takes this format only: older sections' `kinds` words have one bit per
 /// type parameter. The older formats remain for tests of what their
 /// sections hold.
-const FORMAT: u8 = common::MIR_SECTION_NESTED_LANES_FORMAT;
+const FORMAT: u8 = common::MIR_SECTION_PANIC_CHECK_FORMAT;
 /// The format before two-bit `kinds` words (archive 8.4): `ExternCall`
 /// signatures carry struct layouts from it on.
 const FORMAT_STRUCTS: u8 = common::MIR_SECTION_EXTERN_STRUCT_FORMAT;
@@ -223,6 +223,8 @@ const I_RC_REUSE: u8 = 56;
 const I_ALLOC_AT: u8 = 57;
 /// An element made unique in place (format 27, archive 8.17).
 const I_COW_INDEX: u8 = 58;
+/// A compiler-made check's `Panic` (format 30, #2859).
+const I_PANIC_CHECK: u8 = 59;
 
 const FFI_OPS: [MirFfiOp; 4] = [MirFfiOp::Load, MirFfiOp::Declare, MirFfiOp::Invoke, MirFfiOp::Addr];
 /// Deepest lane / vector expression tree a reader takes (a corrupt section
@@ -728,8 +730,8 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.vs(args);
             w.u32(*dicts);
         }
-        MirInst::Panic { dest, msg } => {
-            w.u8(I_PANIC);
+        MirInst::Panic { dest, msg, explicit } => {
+            w.u8(if *explicit { I_PANIC } else { I_PANIC_CHECK });
             w.v(*dest);
             w.v(*msg);
         }
@@ -1245,7 +1247,8 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
         I_LOAD_STATIC => MirInst::LoadStatic { dest: r.v()?, slot: r.u32()? },
         I_STORE_STATIC => MirInst::StoreStatic { dest: r.v()?, slot: r.u32()?, value: r.v()? },
         I_PRINT => MirInst::Print { dest: r.v()?, src: r.v()? },
-        I_PANIC => MirInst::Panic { dest: r.v()?, msg: r.v()? },
+        I_PANIC => MirInst::Panic { dest: r.v()?, msg: r.v()?, explicit: true },
+        I_PANIC_CHECK => MirInst::Panic { dest: r.v()?, msg: r.v()?, explicit: false },
         I_CALL_INDIRECT => MirInst::CallIndirect { dest: r.v()?, callee: r.v()?, args: r.vs()?, dicts: r.u32()?, pair: None },
         I_CALL_INDIRECT_PAIR => {
             let pair = Some((r.v()?, Label(r.u32()?)));

@@ -3483,16 +3483,18 @@ pub unsafe extern "C" fn coil_native_claim(ctx: *mut NativeCtx, pc: u64, word: u
     u64::from(got != 0)
 }
 
-/// `Panic` of the string `msg`: a native panic with that message
-/// ([`TRAP_EXPLICIT`]).
+/// `Panic` of the string `msg`: a native panic with that message,
+/// [`TRAP_EXPLICIT`] for an explicit `panic` (`explicit` not zero), else
+/// [`TRAP_MESSAGE`], a compiler-made check's, which reports its call stack
+/// (#2859).
 ///
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `msg` is a heap word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_panic(ctx: *mut NativeCtx, msg: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_panic(ctx: *mut NativeCtx, msg: u64, explicit: u64) -> u64 {
     let c = unsafe { &mut *ctx };
     if let Some(crate::memory::Object::String(gc)) = object(msg) {
-        c.trap = TRAP_EXPLICIT;
+        c.trap = if explicit != 0 { TRAP_EXPLICIT } else { TRAP_MESSAGE };
         // SAFETY: `call` set `message` for the call.
         unsafe { *c.message = gc.as_ref().data.as_str().to_string() };
     }

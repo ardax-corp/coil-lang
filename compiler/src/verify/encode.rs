@@ -745,7 +745,7 @@ impl<'m> Enc<'m> {
                 self.exact = false;
                 Some((V::Unit, st))
             }
-            HirKind::Builtin { op: Builtin::Panic, args } => {
+            HirKind::Builtin { op: Builtin::Panic { .. }, args } => {
                 self.panic(f, id, args, &st);
                 None
             }
@@ -1579,7 +1579,7 @@ fn strip_in(text: &str, fname: &str) -> String {
 fn is_contract_panic(b: &HirBody, then: HirId) -> Option<(String, bool)> {
     let HirKind::Block { stmts, tail: None } = &b.expr(then).kind else { return None };
     let [panic] = stmts.as_slice() else { return None };
-    let HirKind::Builtin { op: Builtin::Panic, args } = &b.expr(*panic).kind else { return None };
+    let HirKind::Builtin { op: Builtin::Panic { .. }, args } = &b.expr(*panic).kind else { return None };
     let HirKind::Lit(Lit::Str(msg)) = &b.expr(*args.first()?).kind else { return None };
     let text = msg.strip_prefix(VIOLATED)?;
     Some((text.to_string(), args.len() == 2))

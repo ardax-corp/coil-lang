@@ -396,6 +396,11 @@ pub const MIR_SECTION_COW_ELEM_FORMAT: u8 = 28;
 /// `LaneIndex` has none.
 pub const MIR_SECTION_NESTED_LANES_FORMAT: u8 = 29;
 
+/// The first MIR section format with a compiler-made check's `Panic`
+/// (archive 8.29, #2859): tag 59, reported with its call stack as a
+/// runtime error. A reader refuses format 29, which has no such tag.
+pub const MIR_SECTION_PANIC_CHECK_FORMAT: u8 = 30;
+
 /// Append `scopes` as a MIR section stores them: a count, then per scope
 /// the callee's name (length, UTF-8), the call's file, start, end and
 /// scope and an `at_call` byte; little-endian `u32`s.

@@ -934,8 +934,8 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     set!(*h, (*ctx).ret_hi);
                 }
             }
-            MirInst::Panic { dest, msg } => {
-                rt::coil_native_panic(ctx, get!(*msg));
+            MirInst::Panic { dest, msg, explicit } => {
+                rt::coil_native_panic(ctx, get!(*msg), u64::from(*explicit));
                 set!(*dest, 0);
                 return Flow::Trap(TRAP_HELPER);
             }
