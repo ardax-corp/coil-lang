@@ -1,0 +1,65 @@
+// `==` / `!=` of two `string`s compares their bytes, whichever objects
+// hold them: literals, strings built at run time, elements of a `Vec`,
+// and fields. A generic `==` given strings compares them the same way.
+use tests::assert;
+
+class Named {
+    pub name: string,
+}
+
+fn same<T: Eq>(T a, T b) -> bool {
+    return a == b;
+}
+
+fn kind(string s) -> int {
+    if s == "alpha" {
+        return 1;
+    }
+    if s == "beta" {
+        return 2;
+    }
+    return 0;
+}
+
+test("strings built at run time compare by content") {
+    let a = "ab" + "cd";
+    let b = "a" + "bcd";
+    assert!(a == b);
+    assert!(!(a != b));
+    assert!(a == "abcd");
+    assert!(a != "abce");
+    assert!(a != "abc");
+    assert!("" == "" + "");
+}
+
+test("elements and fields of string type") {
+    let keys: Vec<string> = Vec::new();
+    for i in 0..20 {
+        keys.push("k" + i.show());
+    }
+    let want = "k" + 13.show();
+    let found = -1;
+    let i = 0;
+    while i < keys.len() {
+        if keys[i] == want {
+            found = i;
+        }
+        i += 1;
+    }
+    assert!(found == 13);
+    let n = new Named("k13");
+    assert!(n.name == keys[13]);
+    assert!(n.name != keys[12]);
+}
+
+test("a compare against string literals") {
+    assert!(kind("al" + "pha") == 1);
+    assert!(kind("beta") == 2);
+    assert!(kind("gamma") == 0);
+}
+
+test("a generic equality given strings") {
+    assert!(same("x" + "y", "xy"));
+    assert!(!same("x", "y"));
+    assert!(same(1, 1));
+}
