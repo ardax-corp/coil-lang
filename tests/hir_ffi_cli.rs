@@ -934,7 +934,7 @@ fn main() {
 "#,
     )
     .unwrap();
-    for mode in [&[][..], &["-O", "0"][..]] {
+    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
         let out = run(&ok, mode);
         assert!(
             out.status.success(),
