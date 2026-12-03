@@ -1650,7 +1650,12 @@ impl Compiler {
                 Some(Rep::Word(ValueLayout::Boxed)) => {}
                 // (An inlined call's block has no natural rep: its value's
                 // words are taken as MIR lowers them.)
-                Some(Rep::Pair(_) | Rep::Word(_)) | None if bare[i] => {}
+                Some(Rep::Word(_)) if bare[i] => {}
+                // A two-word value, or one with no natural rep (a variant
+                // made in place), goes as its object at a concrete
+                // parameter too, as a plain call passes it to the shared
+                // body (#2955).
+                Some(Rep::Pair(_)) | None => {}
                 _ => return None,
             }
             let ty = apply_ty_prune(self.checker.subst(), Self::hir_ty(hir, arg)?);
