@@ -1,0 +1,33 @@
+// A `readonly` class parameter of a function declared below its caller
+// takes a `readonly` argument, as it does declared above (#3046).
+use tests::assert;
+
+class Opts {
+    pub n: int,
+}
+
+fn outer(readonly Opts o) -> Result<int, string> {
+    let r = inner(o);
+    return r;
+}
+
+fn inner(readonly Opts o) -> Result<int, string> {
+    return o.n;
+}
+
+fn twice(readonly Opts o) -> int {
+    return later(o) + later(o);
+}
+
+fn later(readonly Opts o) -> int {
+    return o.n;
+}
+
+test("a readonly argument to a function declared later") {
+    let x = match outer(new Opts(3)) {
+        Result::Ok(v) => v,
+        Result::Err(_) => 0,
+    };
+    assert!(x == 3);
+    assert!(twice(new Opts(4)) == 8);
+}
