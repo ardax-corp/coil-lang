@@ -1070,8 +1070,7 @@ pub enum HirFfiOperand {
     Tuple(Vec<HirFfiOperand>),
 }
 
-/// An `extern` call or `dload` / `declare` / `invoke`, as HIR emission's
-/// `HirBuiltin::Ffi` / `FfiDyn`: the opcode over its operands, then the
+/// An `extern` call, as HIR emission's `HirBuiltin::Ffi`: the opcode over its operands, then the
 /// boxed `Result` it pushes unwrapped (an `extern`), converted to its
 /// niche word, or kept as its object.
 #[derive(Clone, Debug)]
