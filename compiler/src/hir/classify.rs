@@ -378,10 +378,22 @@ fn params_closed_of(ty: &Ty) -> bool {
 fn aggregate<'t>(checker: &Checker, mut items: impl Iterator<Item = &'t Ty>, unit: bool, seen: &mut Vec<String>) -> Option<ValueClass> {
     items
         .all(|t| {
-            (params_closed(t) || holds_packs(t) || mono_fun(checker, t, seen) || open_fun(checker, t, seen) || fun_holder(checker, t, false, seen))
+            (params_closed(t)
+                || holds_packs(t)
+                || mono_fun(checker, t, seen)
+                || open_fun(checker, t, seen)
+                || fun_holder(checker, t, false, seen)
+                || generic_object(checker, t))
                 && classify_in(checker, t, seen).is_none_or(|class| is_word(class) || unit && class == ValueClass::Unit)
         })
         .then_some(ValueClass::Aggregate)
+}
+
+/// An instance of a generic class (`Box<int -> int>`): one object word
+/// whatever its type arguments, as a local of that type is (#2852).
+fn generic_object(checker: &Checker, ty: &Ty) -> bool {
+    matches!(strip_readonly(ty), Ty::App(head, _) if matches!(head.as_ref(), Ty::Con(name)
+        if is_generic_class(checker, name) && checker.enum_variants(name).is_none() && coil_ty::vec_element_ty(ty).is_none()))
 }
 
 /// A monomorphic function type of plain words: its value is one closure
