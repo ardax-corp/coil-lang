@@ -955,6 +955,12 @@ impl VirtualModules {
                 ("atomic_add", common::THREAD_ATOMIC_ADD_NATIVE),
                 ("atomic_swap", common::THREAD_ATOMIC_SWAP_NATIVE),
                 ("atomic_cas", common::THREAD_ATOMIC_CAS_NATIVE),
+                ("buffer_new", common::THREAD_BUFFER_NEW_NATIVE),
+                ("buffer_get", common::THREAD_BUFFER_GET_NATIVE),
+                ("buffer_set", common::THREAD_BUFFER_SET_NATIVE),
+                ("buffer_fill", common::THREAD_BUFFER_FILL_NATIVE),
+                ("buffer_to_vec", common::THREAD_BUFFER_TO_VEC_NATIVE),
+                ("buffer_copy_from", common::THREAD_BUFFER_COPY_FROM_NATIVE),
             ]),
         );
 

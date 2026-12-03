@@ -1310,6 +1310,25 @@ impl Checker {
             }
             "ffi_f32_bits" => Ty::fun(&[float()], int()),
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
+            "thread_buffer_new" | "thread_buffer_get" | "thread_buffer_set" | "thread_buffer_fill"
+            | "thread_buffer_to_vec" | "thread_buffer_copy_from" => {
+                // `thread::SharedBuffer<T>`'s cells: a `Mutex<int>` handle;
+                // the element kind comes last (`prelude::thread`).
+                use crate::typechecking::ty::mutex_ty;
+                let cell = mutex_ty(int());
+                if registry == "thread_buffer_new" {
+                    return Scheme::mono(Ty::fun(&[int(), int()], cell));
+                }
+                let t = self.counter.fresh();
+                let tv = Ty::Var(t);
+                let ty = match registry {
+                    "thread_buffer_get" => Ty::fun(&[cell, int(), int()], tv),
+                    "thread_buffer_set" | "thread_buffer_fill" => Ty::fun(&[cell, int(), tv, int()], unit_ty()),
+                    "thread_buffer_to_vec" => Ty::fun(&[cell, int(), int()], vec_app_ty(tv)),
+                    _ => Ty::fun(&[cell, vec_app_ty(tv), int(), int()], unit_ty()),
+                };
+                return Scheme::poly(vec![t], vec![], ty);
+            }
             "thread_atomic_new" | "thread_atomic_load" | "thread_atomic_store" | "thread_atomic_add"
             | "thread_atomic_swap" | "thread_atomic_cas" => {
                 // `thread::Atomic`'s cell: a `Mutex<int>` handle whose

@@ -1,0 +1,7 @@
+// @expected E0119 — a `SharedBuffer` holds `int`, `float` or `byte` elements only.
+use thread::SharedBuffer;
+
+fn main() {
+    let b: SharedBuffer<string> = SharedBuffer::new(3);
+    b.set(0, "x");
+}
