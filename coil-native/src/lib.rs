@@ -1484,9 +1484,12 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, set: &mut HashSet<Va
                 set.insert(*dest);
             }
         }
-        MirInst::Index { array, .. } | MirInst::StoreIndex { array, .. } | MirInst::ArrayLen { array, .. } => {
+        MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } => {
             set.remove(array);
         }
+        // A store of a word that is not a byte into a byte array moves its
+        // storage to words ([`Lower::drop_byte_views`]): any byte view.
+        MirInst::StoreIndex { .. } => set.extend(viewed.iter().copied()),
         _ => {}
     }
 }
@@ -3567,6 +3570,11 @@ struct Lower<'a> {
     lane_words: HashMap<ValueId, u8>,
     /// Array values this body stores into.
     stored: HashSet<ValueId>,
+    /// Arrays this body reads `byte` elements of ([`MirFunc::byte_loads`]):
+    /// their load views are taken in place ([`Lower::inline_view`]). Other
+    /// arrays keep the helper, whose one call costs a large body less than
+    /// the inline test's blocks.
+    byte_read: HashSet<ValueId>,
     /// `GcBarrier` dest -> the object it names ([`barrier_pairs`]).
     barriers: HashMap<ValueId, ValueId>,
     /// The words `coil_native_view` (three) and the lane and string views
@@ -3808,6 +3816,7 @@ impl<'a> Lower<'a> {
             lane_views: HashMap::new(),
             lane_words: HashMap::new(),
             stored: HashSet::new(),
+            byte_read: HashSet::new(),
             barriers: HashMap::new(),
             view_slot,
             by_label,
@@ -5047,7 +5056,7 @@ impl<'a> Lower<'a> {
             let has = if store {
                 self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_PLAIN as i64)
             } else {
-                self.b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0)
+                self.view_known(ok)
             };
             let o = self.get(f, off);
             let o = self.coerce(o, types::I64);
@@ -5804,6 +5813,15 @@ impl<'a> Lower<'a> {
         self.barriers = barrier_pairs(f);
         self.root_handles = root_handles(f);
         self.in_range = in_range_steps(f);
+        self.byte_read = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match i {
+                MirInst::Index { dest, array, .. } if f.byte_loads.contains(dest) => Some(*array),
+                _ => None,
+            })
+            .collect();
         self.payload_views.clear();
         self.tag_views.clear();
         for s in payload_scrutinees(f) {
@@ -6447,6 +6465,17 @@ impl<'a> Lower<'a> {
                 let w = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(slow);
+                // A `byte` element of a byte array, in its byte view.
+                if f.byte_loads.contains(dest) {
+                    let (bfast, helper) = self.in_byte_view(*array, i);
+                    self.b.switch_to_block(bfast);
+                    let (_, ptr, _) = self.views[array];
+                    let p = self.b.use_var(ptr);
+                    let at = self.b.ins().iadd(p, i);
+                    let w = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), at, 0);
+                    self.b.ins().jump(join, &[w.into()]);
+                    self.b.switch_to_block(helper);
+                }
                 let call = self.call_checked(self.index, &[self.ctx, a, i]);
                 let w = self.b.inst_results(call)[0];
                 self.b.ins().jump(join, &[w.into()]);
@@ -6459,7 +6488,7 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *array);
                 let (ok_var, _, len) = self.views[array];
                 let ok = self.b.use_var(ok_var);
-                let ok = self.view_known(ok);
+                let ok = self.view_has_len(ok);
                 let mut ok = self.b.ins().uextend(types::I64, ok);
                 let mut n = self.b.use_var(len);
                 // A lane array's element count, from its lane view.
@@ -6493,7 +6522,7 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(refill);
                 self.fill_view(f, *array);
                 let state = self.b.use_var(ok_var);
-                let known = self.view_known(state);
+                let known = self.view_has_len(state);
                 let n = self.b.use_var(len);
                 self.b.ins().brif(known, join, &[n.into()], helper, &[]);
                 }
@@ -6556,7 +6585,36 @@ impl<'a> Lower<'a> {
                     self.b.ins().jump(join, &[]);
                 }
                 self.b.switch_to_block(slow);
+                // A byte into a byte array, in its byte view (a byte holds
+                // no object). Anything else takes the helper, which may
+                // move a byte array's storage to words.
+                let helper = if machine::native::array_slots().inline_view && vt == MirTy::I64 {
+                    let (bin, helper) = self.in_byte_view(*array, i);
+                    self.b.switch_to_block(bin);
+                    let bstore = self.b.create_block();
+                    let small = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, v, 255);
+                    self.b.ins().brif(small, bstore, &[], helper, &[]);
+                    self.b.switch_to_block(bstore);
+                    let (_, ptr, _) = self.views[array];
+                    let p = self.b.use_var(ptr);
+                    let at = self.b.ins().iadd(p, i);
+                    self.b.ins().istore8(MemFlagsData::trusted(), v, at, 0);
+                    self.b.ins().jump(join, &[]);
+                    helper
+                } else {
+                    slow
+                };
+                self.b.switch_to_block(helper);
                 self.call_checked(self.store_index, &[self.ctx, a, i, v]);
+                // Only a word that is not a byte moves byte storage.
+                let wide = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, v, 255);
+                let (moved, kept) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(wide, moved, &[], kept, &[]);
+                self.b.set_cold_block(moved);
+                self.b.switch_to_block(moved);
+                self.drop_byte_views();
+                self.b.ins().jump(kept, &[]);
+                self.b.switch_to_block(kept);
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
                 let v = self.get(f, *value);
@@ -6816,12 +6874,26 @@ impl<'a> Lower<'a> {
                     self.b.ins().istore8(t, v, at, 0);
                     let bn = self.b.ins().iadd_imm_s(blen, 1);
                     self.b.ins().store(t, bn, a, l.bytes_len_at as i32);
-                    self.set(f, *dest, a);
-                    if *dest != *array
-                        && let Some(&(ok, _, _)) = self.views.get(dest)
-                    {
+                    // The storage did not move: another name of it (a byte
+                    // view with the old length) takes its view again; this
+                    // array's is in hand.
+                    let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
+                    for (ok, vp, _) in others {
+                        let p = self.b.use_var(vp);
+                        let st = self.b.use_var(ok);
+                        let same = self.b.ins().icmp(IntCC::Equal, p, bptr);
                         let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
-                        self.b.def_var(ok, unknown);
+                        let st = self.b.ins().select(same, unknown, st);
+                        self.b.def_var(ok, st);
+                    }
+                    self.set(f, *dest, a);
+                    for id in [*array, *dest] {
+                        if let Some(&(ok, vp, vl)) = self.views.get(&id) {
+                            let bytes = self.b.ins().iconst(types::I64, machine::VIEW_BYTES as i64);
+                            self.b.def_var(ok, bytes);
+                            self.b.def_var(vp, bptr);
+                            self.b.def_var(vl, bn);
+                        }
                     }
                     self.b.ins().jump(join, &[]);
                     self.b.switch_to_block(room_b);
@@ -8191,11 +8263,21 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(have);
     }
 
-    /// `v`'s word view, from the runtime ([`machine::native::coil_native_view`]).
+    /// `v`'s word view, from the runtime ([`machine::native::coil_native_view`]),
+    /// or read in place for a load's view ([`Self::inline_view`]).
     fn fill_view(&mut self, f: &MirFunc, v: ValueId) {
         let Some(&(ok, ptr, len)) = self.views.get(&v) else {
             return;
         };
+        if self.byte_read.contains(&v) && !self.stored.contains(&v) && machine::native::array_slots().inline_view {
+            let a = self.get(f, v);
+            let a = self.coerce(a, types::I64);
+            let (st, p, n) = self.inline_view(a);
+            self.b.def_var(ok, st);
+            self.b.def_var(ptr, p);
+            self.b.def_var(len, n);
+            return;
+        }
         let a = self.get(f, v);
         let store = self.b.ins().iconst(types::I64, i64::from(self.stored.contains(&v)));
         let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
@@ -8206,6 +8288,77 @@ impl<'a> Lower<'a> {
         self.b.def_var(ok, r);
         self.b.def_var(ptr, p);
         self.b.def_var(len, n);
+    }
+
+    /// Array `a`'s load view in place, as `coil_native_view` takes it:
+    /// `(state, pointer, length)` of its words ([`machine::VIEW_PLAIN`]) or
+    /// its packed bytes ([`machine::VIEW_BYTES`]), else state `0`.
+    fn inline_view(&mut self, a: cranelift_codegen::ir::Value) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+        let l = machine::native::array_slots();
+        let t = MemFlagsData::trusted();
+        let (kind_b, tag_b, words_b, bytes_test, bytes_b, join) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        for _ in 0..3 {
+            self.b.append_block_param(join, types::I64);
+        }
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let none = [zero.into(), zero.into(), zero.into()];
+        self.b.ins().brif(a, kind_b, &[], join, &none);
+        self.b.switch_to_block(kind_b);
+        let k = self.b.ins().uload8(types::I64, t, a, l.kind_at as i32);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, k, i64::from(l.kind));
+        self.b.ins().brif(is, tag_b, &[], join, &none);
+        self.b.switch_to_block(tag_b);
+        let tag = self.b.ins().uload8(types::I64, t, a, l.data_at as i32);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.words_tag));
+        self.b.ins().brif(is, words_b, &[], bytes_test, &[]);
+        self.b.switch_to_block(words_b);
+        let p = self.b.ins().load(types::I64, t, a, l.ptr_at as i32);
+        let n = self.b.ins().load(types::I64, t, a, l.len_at as i32);
+        let plain = self.b.ins().iconst(types::I64, machine::VIEW_PLAIN as i64);
+        self.b.ins().jump(join, &[plain.into(), p.into(), n.into()]);
+        self.b.switch_to_block(bytes_test);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.bytes_tag));
+        self.b.ins().brif(is, bytes_b, &[], join, &none);
+        self.b.switch_to_block(bytes_b);
+        let p = self.b.ins().load(types::I64, t, a, l.bytes_ptr_at as i32);
+        let n = self.b.ins().load(types::I64, t, a, l.bytes_len_at as i32);
+        let bytes = self.b.ins().iconst(types::I64, machine::VIEW_BYTES as i64);
+        self.b.ins().jump(join, &[bytes.into(), p.into(), n.into()]);
+        self.b.switch_to_block(join);
+        let ps = self.b.block_params(join);
+        (ps[0], ps[1], ps[2])
+    }
+
+    /// After a helper stored into an array: a byte array's storage may have
+    /// moved to words (a word that is not a byte), so each byte view is
+    /// taken again at its next access.
+    fn drop_byte_views(&mut self) {
+        let oks: Vec<_> = self.views.values().map(|v| v.0).collect();
+        if oks.is_empty() {
+            return;
+        }
+        let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
+        for ok in oks {
+            let st = self.b.use_var(ok);
+            let bytes = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_BYTES as i64);
+            let st = self.b.ins().select(bytes, unknown, st);
+            self.b.def_var(ok, st);
+        }
+    }
+
+    /// Branch on whether byte `i` of `array` is in its byte view
+    /// ([`machine::VIEW_BYTES`]): `(in view, otherwise)`.
+    fn in_byte_view(&mut self, array: ValueId, i: cranelift_codegen::ir::Value) -> (Block, Block) {
+        let (ok, _, len) = self.views[&array];
+        let st = self.b.use_var(ok);
+        let n = self.b.use_var(len);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_BYTES as i64);
+        let inb = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
+        let c = self.b.ins().band(is, inb);
+        let (fast, slow) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(c, fast, &[], slow, &[]);
+        (fast, slow)
     }
 
     /// Fill `v`'s lane view right after `v` is defined, when the body
@@ -9208,6 +9361,14 @@ impl<'a> Lower<'a> {
     /// above `0` (none) and [`VIEW_UNKNOWN`].
     fn view_known(&mut self, ok: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
         self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, ok, 0)
+    }
+
+    /// Whether view state `ok` knows its array's length: a word view
+    /// ([`Self::view_known`]) or a byte view ([`machine::VIEW_BYTES`]).
+    fn view_has_len(&mut self, ok: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let words = self.view_known(ok);
+        let bytes = self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_BYTES as i64);
+        self.b.ins().bor(words, bytes)
     }
 
     /// Where slot `index` of `o` is when `o` is a product object that has
