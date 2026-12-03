@@ -183,6 +183,11 @@ pub struct VectorOp {
     /// The op's first operand byte: the body length with the scan's /
     /// loop's flags (`common::simd::SCAN_*` / `LOOP_POS`).
     pub flags: u8,
+    /// The `kind` the runtime's lane entry takes: [`common::simd::VECTOR_SCAN`],
+    /// [`common::simd::VECTOR_LOOP`], or the latter with
+    /// [`common::simd::VECTOR_LOOP_STOP`] for a loop that stops at a lane
+    /// that would trap and returns that lane (`VecLoop::stop`).
+    pub kind: u64,
 }
 
 /// `inst` as a [`VectorOp`]: `None` for another inst or a body the runtime's
@@ -214,9 +219,9 @@ pub fn vector_op(inst: &super::MirInst) -> Option<VectorOp> {
             if *backward {
                 flags |= common::simd::SCAN_BACKWARD;
             }
-            Some(VectorOp { inputs, start: None, body: words(body), flags })
+            Some(VectorOp { inputs, start: None, body: words(body), flags, kind: common::simd::VECTOR_SCAN })
         }
-        super::MirInst::VecLoop { pos, kind, .. } => {
+        super::MirInst::VecLoop { pos, stop, kind, .. } => {
             let p = if pos.is_some() { 1 } else { 0 };
             let body = super::vector_body::vec_loop_body(kind, &regs, 0, p)?;
             let start = match kind {
@@ -224,7 +229,8 @@ pub fn vector_op(inst: &super::MirInst) -> Option<VectorOp> {
                 VecLoopKind::Store { .. } => None,
             };
             let flags = body.len() as u8 | if pos.is_some() { common::simd::LOOP_POS } else { 0 };
-            Some(VectorOp { inputs, start, body: words(body), flags })
+            let kind = common::simd::VECTOR_LOOP | if stop.is_some() { common::simd::VECTOR_LOOP_STOP } else { 0 };
+            Some(VectorOp { inputs, start, body: words(body), flags, kind })
         }
         _ => None,
     }

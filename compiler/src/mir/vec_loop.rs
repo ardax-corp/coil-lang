@@ -553,7 +553,10 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: Plan) -> Vec<BlockId> {
     };
     let dest = b.value(acc.map_or(MirTy::I64, |a| b.func.ty(a)));
     let pos = kind.uses_index().then(|| b.value(MirTy::I64));
-    b.push(fast, MirInst::VecLoop { dest, pos, from: i0, to: end, kind });
+    // A lane that would trap stops the lanes there: the scalar loop runs it
+    // and traps at the op that does, in its own frame (#2860).
+    let stop = b.value(MirTy::I64);
+    b.push(fast, MirInst::VecLoop { dest, pos, stop: Some(stop), from: i0, to: end, kind });
     if let Some(loc) = trap_loc {
         b.func.value_locs.insert(dest, loc);
     }
@@ -561,7 +564,7 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: Plan) -> Vec<BlockId> {
 
     // J: where the scalar loop picks up.
     let iv = b.value(MirTy::I64);
-    b.push(join, MirInst::Phi { dest: iv, ty: MirTy::I64, args: vec![(skip, i0), (fast, end)] });
+    b.push(join, MirInst::Phi { dest: iv, ty: MirTy::I64, args: vec![(skip, i0), (fast, stop)] });
     let acc_in = acc.map(|a| {
         let ty = b.func.ty(a);
         let v = b.value(ty);
@@ -587,7 +590,9 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: Plan) -> Vec<BlockId> {
     run
 }
 
-/// Where a lane that traps reports its panic: the location of the loop
+/// Where the loop reports a runtime error of its own (the lanes' traps
+/// stop it, `MirInst::VecLoop::stop`), and where a `VecLoop` without
+/// `stop` reports a lane that traps: the location of the loop
 /// body's outermost op that can trap, the one whose span holds the most of
 /// the others' (the first such in body order). That is the op the scalar
 /// loop traps at when it is the only one that can, or when the others are

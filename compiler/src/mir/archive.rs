@@ -236,6 +236,9 @@ const I_SET_FIELD_OWNED: u8 = 62;
 const I_ARRAY_PUSH_OWNED_FROM: u8 = 63;
 const I_STORE_INDEX_OWNED_FROM: u8 = 64;
 const I_SET_FIELD_OWNED_FROM: u8 = 65;
+/// A `VecLoop` that stops at a lane that would trap (`stop`, archive 8.35,
+/// #2860): tag 40's layout, then `stop`.
+const I_VEC_LOOP_STOP: u8 = 66;
 
 const FFI_OPS: [MirFfiOp; 4] = [MirFfiOp::Load, MirFfiOp::Declare, MirFfiOp::Invoke, MirFfiOp::Addr];
 /// Deepest lane / vector expression tree a reader takes (a corrupt section
@@ -892,8 +895,8 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.vs(scalars);
             lane_expr(w, expr);
         }
-        MirInst::VecLoop { dest, pos, from, to, kind } => {
-            w.u8(I_VEC_LOOP);
+        MirInst::VecLoop { dest, pos, stop, from, to, kind } => {
+            w.u8(if stop.is_some() { I_VEC_LOOP_STOP } else { I_VEC_LOOP });
             w.v(*dest);
             w.opt_v(*pos);
             w.v(*from);
@@ -917,6 +920,9 @@ fn inst(w: &mut Writer, inst: &MirInst) {
                     w.u8(*ty);
                     vec_expr(w, value);
                 }
+            }
+            if let Some(s) = stop {
+                w.v(*s);
             }
         }
     }
@@ -1385,7 +1391,7 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
             let expr = read_lane_expr(r, 0)?;
             MirInst::ByteScan { dest, from, bound, inclusive: flags & 1 != 0, backward: flags & 2 != 0, streams, scalars, expr }
         }
-        I_VEC_LOOP => {
+        tag @ (I_VEC_LOOP | I_VEC_LOOP_STOP) => {
             let (dest, pos, from, to) = (r.v()?, r.opt_v()?, r.v()?, r.v()?);
             let kind = match r.u8()? {
                 0 => {
@@ -1400,7 +1406,8 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
                 }
                 k => return Err(format!("native MIR: bad vector loop {k}")),
             };
-            MirInst::VecLoop { dest, pos, from, to, kind }
+            let stop = if tag == I_VEC_LOOP_STOP { Some(r.v()?) } else { None };
+            MirInst::VecLoop { dest, pos, stop, from, to, kind }
         }
         t => return Err(format!("native MIR: bad instruction {t}")),
     })

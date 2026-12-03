@@ -3655,7 +3655,8 @@ pub unsafe extern "C" fn coil_native_vector(ctx: *mut NativeCtx, kind: u64, flag
     // scan (`vscan` takes the heap and the frame read-only) changes no count.
     // SAFETY: a `Value` is one word (no copy of the frame per call).
     let before = if scan { Vec::new() } else { heap.rc_before_all(unsafe { std::slice::from_raw_parts(frame.as_ptr().cast::<common::Value>(), frame.len()) }) };
-    let out = crate::lanes::lanes_on_frame(heap, scan, flags as u8, code, frame, from as i64, bound as i64);
+    let stop = kind & common::simd::VECTOR_LOOP_STOP != 0;
+    let out = crate::lanes::lanes_on_frame(heap, scan, stop, flags as u8, code, frame, from as i64, bound as i64);
     heap.rc_after_all(before);
     match out {
         Ok(p) => {

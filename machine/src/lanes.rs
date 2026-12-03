@@ -111,7 +111,11 @@ pub(crate) fn vpush_lanes(arr: &mut ObjArray, src: &[u64; common::simd::LANES]) 
 /// `VScan` (`scan`) / `VLoop` `body` over `slots` (the op's frame, as
 /// native code lays it out), on `heap` alone: native code's lane loops
 /// run here, without a machine.
-pub(crate) fn lanes_on_frame(heap: &mut Heap, scan: bool, flags: u8, body: &[LaneWord], slots: &mut [u64], from: i64, bound: i64) -> Result<i64, &'static str> {
+/// A loop (`scan` false) returns the lane it stopped at: `bound` when every
+/// lane ran, or with `stop` the first lane that would trap
+/// (`common::simd::VECTOR_LOOP_STOP`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lanes_on_frame(heap: &mut Heap, scan: bool, stop: bool, flags: u8, body: &[LaneWord], slots: &mut [u64], from: i64, bound: i64) -> Result<i64, &'static str> {
     thread_local! {
         static VREGS: std::cell::RefCell<[[u64; common::simd::LANES]; common::simd::NREGS]> =
             const { std::cell::RefCell::new([[0; common::simd::LANES]; common::simd::NREGS]) };
@@ -141,7 +145,7 @@ pub(crate) fn lanes_on_frame(heap: &mut Heap, scan: bool, flags: u8, body: &[Lan
     };
     let out = VREGS.with(|r| {
         let pos = flags & common::simd::LOOP_POS != 0;
-        vloop(heap, &mut frame[..], 0, &mut r.borrow_mut(), body, usize::from(pos), from, bound, pos).map(|()| 0)
+        vloop(heap, &mut frame[..], 0, &mut r.borrow_mut(), body, usize::from(pos), from, bound, pos, stop)
     });
     for (w, v) in slots.iter_mut().zip(frame.iter()) {
         *w = v.bits();
@@ -173,6 +177,9 @@ pub(crate) enum VloopOp {
 /// 64 lanes at once ([`VloopWide`]). The arrays are resolved once: nothing in the body allocates,
 /// and the only resize is an append (`STORE_PUSH`) to an array the body
 /// does not read (the compiler guards that). `Err` on a malformed body, a lane out of range or a trap.
+/// With `stop`, a lane that would trap is no error: the loop ends there,
+/// with the lanes before it run and it run not at all, and returns that
+/// lane; else (and with `stop` when every lane ran) it returns `to`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn vloop<S: LaneSlots + ?Sized>(
     heap: &mut Heap,
@@ -184,7 +191,8 @@ pub(crate) fn vloop<S: LaneSlots + ?Sized>(
     from: i64,
     to: i64,
     pos: bool,
-) -> Result<(), &'static str> {
+    stop: bool,
+) -> Result<i64, &'static str> {
     // One scratch per thread: a `VLoop` runs once per call of its
     // function, often over a few dozen lanes, so its buffers (4 KiB of
     // wide registers among them) are not allocated per run.
@@ -192,7 +200,11 @@ pub(crate) fn vloop<S: LaneSlots + ?Sized>(
         static SCRATCH: std::cell::RefCell<Option<Box<VloopScratch>>> = const { std::cell::RefCell::new(None) };
     }
     let mut scratch = SCRATCH.with(|s| s.borrow_mut().take()).unwrap_or_else(|| Box::new(VloopScratch::new()));
-    let ran = vloop_run(heap, stack, sp, regs, body, dest, from, to, pos, &mut scratch);
+    let ran = vloop_run(heap, stack, sp, regs, body, dest, from, to, pos, &mut scratch).and_then(|end| match end {
+        None => Ok(to),
+        Some((lane, _)) if stop => Ok(lane),
+        Some((_, msg)) => Err(msg),
+    });
     // The arrays a body appended to grew: count their storage once.
     for obj in scratch.pushed.drain(..) {
         if let Object::Array(mut gc) = obj {
@@ -222,6 +234,8 @@ impl VloopScratch {
 }
 
 /// [`vloop`]'s loop; `scratch.pushed` gets the arrays the body appends to.
+/// `Ok(Some((lane, trap)))`: lane `lane` would trap with `trap`; the lanes
+/// before it ran, and it ran nothing ([`vloop_lanes`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
     heap: &Heap,
@@ -234,7 +248,7 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
     to: i64,
     pos: bool,
     scratch: &mut VloopScratch,
-) -> Result<(), &'static str> {
+) -> Result<Option<(i64, &'static str)>, &'static str> {
     use common::simd;
     const BAD: &str = "VLoop: malformed body";
     const OOB: &str = "VLoop out of bounds";
@@ -244,7 +258,7 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
         return Err(BAD);
     }
     if from == to {
-        return Ok(());
+        return Ok(None);
     }
     let array = |slot: usize| match heap.find_object_by_addr(stack[sp + slot].bits()) {
         o @ Some(Object::Array(_)) => Ok(o),
@@ -333,7 +347,7 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
             // lane at a time when it traps.
             let m = left as usize;
             if !vloop_short_block(stack, sp, regs, ops, p, m, pending, saved)? {
-                vloop_lanes(stack, sp, regs, ops, p, m)?;
+                return vloop_lanes(stack, sp, regs, ops, p, m, pending, saved);
             }
             break;
         }
@@ -390,7 +404,9 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
             for &(slot, v) in saved.iter() {
                 stack[sp + slot] = v;
             }
-            vloop_lanes(stack, sp, regs, ops, p, simd::LANES)?;
+            if let Some(trap) = vloop_lanes(stack, sp, regs, ops, p, simd::LANES, pending, saved)? {
+                return Ok(Some(trap));
+            }
         } else {
             for (obj, off, lanes) in pending.iter() {
                 let Some(Object::Array(mut gc)) = *obj else {
@@ -408,7 +424,7 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
         }
         p += lanes;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A `VLoop` block of up to [`crate::simd::WIDE`] lanes: the registers,
@@ -683,9 +699,12 @@ pub(crate) fn vbin_block<S: LaneSlots + ?Sized>(
 
 /// The first `count` lanes (at most 8) of the block at `p` of a `VLoop`
 /// body, one lane at a time in scalar order: each register holds lane `j`'s value in every lane, a store
-/// writes element `p + j + off`, a fold takes lane `j` alone. `Err` is the
-/// trap of the first lane that traps, after the lanes before it stored
-/// and folded.
+/// writes element `p + j + off`, a fold takes lane `j` alone. A lane's
+/// stores and appends wait until its other words ran, and its folds go
+/// back when one of them traps, so a lane runs whole or not at all.
+/// `Ok(Some((lane, trap)))` names the first lane that traps, after the
+/// lanes before it stored and folded; `pending` and `saved` are scratch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn vloop_lanes<S: LaneSlots + ?Sized>(
     stack: &mut S,
     sp: usize,
@@ -693,10 +712,15 @@ pub(crate) fn vloop_lanes<S: LaneSlots + ?Sized>(
     ops: &[VloopOp],
     p: i64,
     count: usize,
-) -> Result<(), &'static str> {
+    pending: &mut Vec<(Option<Object>, Option<i64>, [u64; common::simd::LANES])>,
+    saved: &mut Vec<(usize, Value)>,
+) -> Result<Option<(i64, &'static str)>, &'static str> {
     use common::simd;
     const OOB: &str = "VLoop out of bounds";
     for j in 0..count as i64 {
+        pending.clear();
+        saved.clear();
+        let mut trap = None;
         for op in ops {
             match *op {
                 VloopOp::Load { reg, obj, off } => {
@@ -708,35 +732,29 @@ pub(crate) fn vloop_lanes<S: LaneSlots + ?Sized>(
                     };
                     regs[reg] = [bits; simd::LANES];
                 }
-                VloopOp::Push { reg, obj } => {
-                    let Some(Object::Array(mut gc)) = obj else {
-                        return Err(OOB);
-                    };
-                    gc.as_mut().push(Value::from(regs[reg][0]));
-                }
-                VloopOp::Store { reg, obj, off } => {
-                    let Some(Object::Array(mut gc)) = obj else {
-                        return Err(OOB);
-                    };
-                    let arr = gc.as_mut();
-                    let i = usize::try_from(p + j + off).map_err(|_| OOB)?;
-                    if i >= arr.len() {
-                        return Err(OOB);
-                    }
-                    // SAFETY: `i < len` checked above; lanes are numeric.
-                    unsafe { arr.set_numeric_unchecked(i, Value::from(regs[reg][0])) };
-                }
+                VloopOp::Push { reg, obj } => pending.push((obj, None, regs[reg])),
+                VloopOp::Store { reg, obj, off } => pending.push((obj, Some(off), regs[reg])),
                 VloopOp::Bin { kind, dest, a, b } => {
                     regs[dest] = match kind {
                         simd::IOTA_I64 => [j as u64; simd::LANES],
                         simd::IOTA_F64 => [(j as f64).to_bits(); simd::LANES],
-                        _ => vbin_block(stack, sp, regs, kind, a, b).map_err(|t| t.message())?,
+                        _ => match vbin_block(stack, sp, regs, kind, a, b) {
+                            Ok(out) => out,
+                            Err(t) => {
+                                trap = Some(t.message());
+                                break;
+                            }
+                        },
                     };
                 }
                 VloopOp::Sel { dest, a, b } => regs[dest] = crate::simd::eval_select(&regs[dest], &regs[a], &regs[b]),
-                VloopOp::Fma { ty, dest, a, b } => {
-                    regs[dest] = crate::simd::eval_vfma(ty, &regs[a], &regs[b], &regs[dest]).map_err(|t| t.message())?;
-                }
+                VloopOp::Fma { ty, dest, a, b } => match crate::simd::eval_vfma(ty, &regs[a], &regs[b], &regs[dest]) {
+                    Ok(out) => regs[dest] = out,
+                    Err(t) => {
+                        trap = Some(t.message());
+                        break;
+                    }
+                },
                 VloopOp::Reduce { ty, slot, src, fold } => {
                     let x = regs[src][0];
                     let one = if fold >= simd::REDUCE_TAKE {
@@ -746,13 +764,42 @@ pub(crate) fn vloop_lanes<S: LaneSlots + ?Sized>(
                         v[0] = x;
                         v
                     };
-                    stack[sp + slot] =
-                        crate::simd::eval_vreduce(ty, stack[sp + slot], &one, fold).map_err(|t| t.message())?;
+                    saved.push((slot, stack[sp + slot]));
+                    match crate::simd::eval_vreduce(ty, stack[sp + slot], &one, fold) {
+                        Ok(v) => stack[sp + slot] = v,
+                        Err(t) => {
+                            trap = Some(t.message());
+                            break;
+                        }
+                    }
                 }
             }
         }
+        if let Some(t) = trap {
+            for &(slot, v) in saved.iter().rev() {
+                stack[sp + slot] = v;
+            }
+            return Ok(Some((p + j, t)));
+        }
+        for (obj, off, lanes) in pending.iter() {
+            let Some(Object::Array(mut gc)) = *obj else {
+                return Err(OOB);
+            };
+            let arr = gc.as_mut();
+            match off {
+                Some(off) => {
+                    let i = usize::try_from(p + j + off).map_err(|_| OOB)?;
+                    if i >= arr.len() {
+                        return Err(OOB);
+                    }
+                    // SAFETY: `i < len` checked above; lanes are numeric.
+                    unsafe { arr.set_numeric_unchecked(i, Value::from(lanes[0])) };
+                }
+                None => arr.push(Value::from(lanes[0])),
+            }
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A lane that leaves a fold unchanged: `0` for an add (`-0.0` for a float

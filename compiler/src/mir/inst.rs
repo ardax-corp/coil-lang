@@ -935,10 +935,15 @@ pub enum MirInst {
     /// reduce's `dest` is the accumulator; a store loop's is unused.
     /// `pos` (a second dest) holds the block position while the body
     /// runs, when the body reads the index. May trap (int lanes); a store
-    /// loop writes array elements.
+    /// loop writes array elements. With `stop` (a third dest, archive
+    /// 8.35), a lane that would trap ends the loop instead: the lanes
+    /// before it ran whole, it ran none of its stores or its fold, and
+    /// `stop` is that lane (`to` when every lane ran), where the scalar
+    /// loop picks up and traps at the op that does (#2860).
     VecLoop {
         dest: ValueId,
         pos: Option<ValueId>,
+        stop: Option<ValueId>,
         from: ValueId,
         to: ValueId,
         kind: VecLoopKind,
@@ -1436,6 +1441,7 @@ impl MirInst {
         };
         let more: &[ValueId] = match self {
             Self::Call { dest_more, .. } | Self::LaneIndex { dest_more, .. } => dest_more,
+            Self::VecLoop { stop: Some(s), .. } => std::slice::from_ref(s),
             _ => &[],
         };
         std::iter::once(self.dest()).chain(hi).chain(more.iter().copied())

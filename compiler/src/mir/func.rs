@@ -786,8 +786,8 @@ impl MirFunc {
                     }
                 }
             },
-            MirInst::VecLoop { dest, pos, from, to, kind } => {
-                if [*from, *to].iter().chain(pos.iter()).any(|&v| self.vty(v) != MirTy::I64) {
+            MirInst::VecLoop { dest, pos, stop, from, to, kind } => {
+                if [*from, *to].iter().chain(pos.iter()).chain(stop.iter()).any(|&v| self.vty(v) != MirTy::I64) {
                     return Err(format!("{dest} vec loop range is not i64"));
                 }
                 let want = match kind {
