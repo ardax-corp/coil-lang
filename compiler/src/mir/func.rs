@@ -540,6 +540,11 @@ impl MirFunc {
                     }
                 }
             }
+            // A terminator reads only values defined above it, as an
+            // instruction does (#2950).
+            if let Some(o) = term.uses().find(|o| o.index() >= self.types.len() || !defined[o.index()]) {
+                return Err(format!("{} terminator uses undefined {o}", block.id));
+            }
             match term {
                 Terminator::Br { cond, .. } => {
                     if self.vty(*cond) != MirTy::Bool {
@@ -616,7 +621,7 @@ impl MirFunc {
     /// Every use is dominated by its definition: a φ operand by the end of
     /// the block it comes from, any other use by an earlier instruction of
     /// its block or by a dominating block. Params and blocks nothing reaches
-    /// pass. Debug builds run it after each pass (#1869), and any build
+    /// pass; a value with no definition at all does not. Debug builds run it after each pass (#1869), and any build
     /// under `COIL_MIR_VERIFY`.
     pub fn verify_dominance(&self) -> Result<(), String> {
         let dom = super::licm::Dominators::new(self, &self.preds());
@@ -628,8 +633,10 @@ impl MirFunc {
                 }
             }
         }
+        // Only a param has no defining instruction: a match's payloads are
+        // `MatchPayload` dests (#2950).
         let dominated = |v: ValueId, b: BlockId, i: usize| match def.get(v.index()).copied().flatten() {
-            None => true,
+            None => self.params.contains(&v),
             Some((db, di)) if db == b => di < i,
             Some((db, _)) => dom.dominates(db, b),
         };
