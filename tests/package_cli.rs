@@ -965,6 +965,30 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An object for the host's link carries DWARF for its code: the line
+    /// table names the source file, and each function has its Coil name
+    /// (docs/internals/embedding.md, phase 6). It still links and runs.
+    #[test]
+    fn an_object_carries_dwarf_for_its_functions() {
+        let dir = temp_dir("emit_obj_dwarf");
+        let obj = dir.join("app.o");
+        let src = "use io::sync::println;\nuse string::format;\n\nfn twice_it(int x) -> int {\n    return x * 2;\n}\n\nfn main() {\n    let f = twice_it;\n    let _ = println(format(\"%i\", f(21)));\n}\n";
+        let o = package_to(&dir, &obj, src, &["--emit", "obj"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"debug_line") && has(b"debug_info"), "no DWARF sections");
+        assert!(has(b"app.coil"), "the line table does not name app.coil");
+        assert!(has(b"twice_it\0"), "no subprogram for twice_it");
+        let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
+        let rt = build_matching_coil_rt(Path::new(&bin));
+        let exe = dir.join("app");
+        link(&[&obj, &rt], &exe);
+        let run = run_with_timeout(&exe, 60);
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n", "{}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_static_library_links_alone_into_a_program() {
         let dir = temp_dir("emit_lib");
