@@ -1,0 +1,119 @@
+// Native code reads and writes a byte array's packed bytes in place (its
+// byte view) and takes the view again where the storage may have moved or
+// grown: a push, a store of a word that is not a
+// byte (the storage turns to words), a read past the end.
+use tests::assert;
+use string::to_bytes;
+use thread::{join, spawn, ThreadError};
+
+fn sum_bytes(Vec<byte> b) -> int {
+    let total = 0;
+    let i = 0;
+    while i < b.len() {
+        total = total + (b[i] as int);
+        i = i + 1;
+    }
+    return total;
+}
+
+fn grow_and_read(Vec<byte> b, int n) -> int {
+    let i = 0;
+    let total = 0;
+    while i < n {
+        b.push((i % 200) as byte);
+        total = total + (b[b.len() - 1] as int) + b.len();
+        i = i + 1;
+    }
+    return total;
+}
+
+fn bump_all(Vec<byte> b) {
+    let i = 0;
+    while i < b.len() {
+        b[i] = (b[i] as int + 1) as byte;
+        i = i + 1;
+    }
+}
+
+fn widen<T>(Vec<T> xs, int at, T v) {
+    xs[at] = v;
+}
+
+fn read_ints(Vec<int> xs) -> int {
+    let total = 0;
+    let i = 0;
+    while i < xs.len() {
+        total = total * 7 + xs[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+test("reads and lengths of bytes from a string") {
+    let b = to_bytes("hello, world");
+    assert!(b.len() == 12);
+    assert!(sum_bytes(b) == 1160);
+    assert!(b[0] == "h" as byte && b[11] == "d" as byte);
+}
+
+test("a push is seen by the next read and length") {
+    let b: Vec<byte> = to_bytes("ab");
+    assert!(grow_and_read(b, 300) == 24850 + 45750);
+    assert!(b.len() == 302);
+    assert!(b[301] == (299 % 200) as byte);
+}
+
+test("a push through a copy leaves the first name's bytes") {
+    let a: Vec<byte> = to_bytes("xyz");
+    let i = 0;
+    let seen = 0;
+    while i < 100 {
+        let other = a;
+        other.push(i as byte);
+        seen = seen + a.len() + (a[a.len() - 1] as int);
+        i = i + 1;
+    }
+    assert!(a.len() == 3);
+    assert!(seen == 100 * 3 + 100 * ("z" as byte as int));
+}
+
+test("in-place byte stores") {
+    let b = to_bytes("abc");
+    bump_all(b);
+    assert!(b[0] == "b" as byte && b[1] == "c" as byte && b[2] == "d" as byte);
+}
+
+test("a store of a word that is not a byte turns the storage to words") {
+    let xs: Vec<int> = [1, 2, 3, 4];
+    assert!(read_ints(xs) == ((1 * 7 + 2) * 7 + 3) * 7 + 4);
+    widen(xs, 1, 1000);
+    xs[2] = 70000;
+    assert!(xs[1] == 1000 && xs[2] == 70000 && xs[3] == 4);
+    assert!(read_ints(xs) == ((1 * 7 + 1000) * 7 + 70000) * 7 + 4);
+    let i = 0;
+    while i < xs.len() {
+        xs[i] = xs[i] + 300;
+        i = i + 1;
+    }
+    assert!(xs[0] == 301 && xs[3] == 304);
+}
+
+fn past_end() -> int {
+    let b = to_bytes("ab");
+    return sum_bytes(b) + (b[2] as int);
+}
+
+fn panics(() -> int f) -> bool {
+    let t = match spawn(f) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    return match join(t) {
+        Result::Err(ThreadError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+test("a read past the end still panics") {
+    assert!(panics(past_end));
+}

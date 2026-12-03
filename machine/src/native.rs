@@ -1614,9 +1614,10 @@ pub(crate) fn host_writes_words(id: u64) -> bool {
 
 /// An array's element words, for native code to index in place: writes
 /// `[pointer, length]` to `out` and returns [`crate::memory::VIEW_PLAIN`]
-/// for an array that stores words, `0` for anything else (a byte array, a
-/// tuple, not an array), which native code then reads through the helpers
-/// above. With `for_store` set, marks the array as possibly holding references, as
+/// for an array that stores words, [`crate::memory::VIEW_BYTES`] (the
+/// pointer and length of its bytes) for one that stores packed bytes, `0`
+/// for anything else (a lane array, a tuple, not an array), which native
+/// code then reads through the helpers above. With `for_store` set, marks the array as possibly holding references, as
 /// every runtime store does. The pointer stays valid while native code runs:
 /// it never grows or shrinks an array, and storing into a word array never
 /// moves its storage.
@@ -1629,16 +1630,18 @@ pub unsafe extern "C" fn coil_native_view(addr: u64, for_store: u64, out: *mut u
         return 0;
     };
     let view = if for_store != 0 { gc.as_mut().words_view_for_store() } else { gc.as_ref().words_view_for_load() };
-    match view {
-        Some((ptr, len)) => {
-            unsafe {
-                out.write(ptr as u64);
-                out.add(1).write(len as u64);
-            }
-            crate::memory::VIEW_PLAIN
-        }
-        None => 0,
+    let (ptr, len, state) = match view {
+        Some((ptr, len)) => (ptr as u64, len, crate::memory::VIEW_PLAIN),
+        None => match gc.as_ref().bytes_view() {
+            Some((ptr, len)) => (ptr as u64, len, crate::memory::VIEW_BYTES),
+            None => return 0,
+        },
+    };
+    unsafe {
+        out.write(ptr);
+        out.add(1).write(len as u64);
     }
+    state
 }
 
 /// The element words of lane array `addr` in place, for native code's
