@@ -550,8 +550,12 @@ pub enum MirInst {
         scalar: bool,
         /// The object takes the frame's owner of `value` (its last use):
         /// the store counts nothing for it, and the frame releases nothing
-        /// after it. Never with `scalar`.
-        owned: bool,
+        /// after it. Never with `scalar`. The word is the name the frame
+        /// counted (`value` itself, or the word a copy-on-write share of it
+        /// made `value` from): when that share copied a pinned object the
+        /// two differ at run time, and the store counts `value` and
+        /// releases the other.
+        owned: Option<ValueId>,
     },
     /// Heap index load (S3). `array` is `HeapRef`; `index` is `i64`.
     /// Reconstructs `Index` / `IndexUnchecked` (pin forms lower to the
@@ -574,7 +578,7 @@ pub enum MirInst {
         scalar: bool,
         /// The array takes the frame's owner of `value`, as
         /// [`Self::HeapFieldStore`]'s `owned`. Never with `scalar`.
-        owned: bool,
+        owned: Option<ValueId>,
     },
     /// Structural `ArrayLen` (S3). Dest is `i64`.
     ArrayLen {
@@ -708,12 +712,13 @@ pub enum MirInst {
     /// In-place `Vec` / array grow (B6). Dest is the same `HeapRef` identity.
     /// Always a GC safepoint; pair with [`Self::GcBarrier`]. With `owned`,
     /// the array takes the frame's owner of `value` (its last use): the
-    /// push counts nothing, and the frame releases nothing after it.
+    /// push counts nothing, and the frame releases nothing after it (the
+    /// word is the name the frame counted, as [`Self::HeapFieldStore`]'s).
     ArrayPush {
         dest: ValueId,
         array: ValueId,
         value: ValueId,
-        owned: bool,
+        owned: Option<ValueId>,
     },
     /// Heap allocation (I5). Dest is [`MirTy::HeapRef`]. Always a GC
     /// safepoint; pair with [`Self::GcBarrier`].
@@ -1447,14 +1452,15 @@ impl MirInst {
             Self::CallIndirect { callee, args, .. } => args.iter().copied().chain([*callee]).collect(),
             Self::MatchPayload { scrutinee, .. } => vec![*scrutinee],
             Self::ProductLoad { object, .. } => vec![*object],
-            Self::HeapFieldStore { object, value, .. } => vec![*object, *value],
+            Self::HeapFieldStore { object, value, owned, .. } => [*object, *value].into_iter().chain(owned.filter(|o| o != value)).collect(),
             Self::Index { array, index, .. } => vec![*array, *index],
             Self::StoreIndex {
                 array,
                 index,
                 value,
+                owned,
                 ..
-            } => vec![*array, *index, *value],
+            } => [*array, *index, *value].into_iter().chain(owned.filter(|o| o != value)).collect(),
             Self::ArrayLen { array, .. } => vec![*array],
             Self::ResumeCoro { handle, send, .. } => {
                 let mut v = vec![*handle];
@@ -1467,7 +1473,7 @@ impl MirInst {
             Self::DoneCoro { handle, .. } => vec![*handle],
             Self::LoadStatic { .. } | Self::HomeLoad { .. } => Vec::new(),
             Self::StoreStatic { value, .. } | Self::HomeStore { value, .. } | Self::ClearWord { value, .. } | Self::KeepAlive { value, .. } => vec![*value],
-            Self::ArrayPush { array, value, .. } => vec![*array, *value],
+            Self::ArrayPush { array, value, owned, .. } => [*array, *value].into_iter().chain(owned.filter(|o| o != value)).collect(),
             Self::LaneIndex { array, index, .. } => vec![*array, *index],
             Self::LaneStore { array, index, lo, hi, more, .. } => [*array, *index, *lo, *hi].into_iter().chain(more.iter().copied()).collect(),
             Self::LanePush { array, lo, hi, more, .. } => [*array, *lo, *hi].into_iter().chain(more.iter().copied()).collect(),
@@ -1521,9 +1527,12 @@ impl MirInst {
             }
             Self::MatchPayload { scrutinee, .. } => *scrutinee = map(*scrutinee),
             Self::ProductLoad { object, .. } => *object = map(*object),
-            Self::HeapFieldStore { object, value, .. } => {
+            Self::HeapFieldStore { object, value, owned, .. } => {
                 *object = map(*object);
                 *value = map(*value);
+                if let Some(o) = owned {
+                    *o = map(*o);
+                }
             }
             Self::Index { array, index, .. } => {
                 *array = map(*array);
@@ -1533,11 +1542,15 @@ impl MirInst {
                 array,
                 index,
                 value,
+                owned,
                 ..
             } => {
                 *array = map(*array);
                 *index = map(*index);
                 *value = map(*value);
+                if let Some(o) = owned {
+                    *o = map(*o);
+                }
             }
             Self::ArrayLen { array, .. } => *array = map(*array),
             Self::ResumeCoro { handle, send, .. } => {
@@ -1550,9 +1563,12 @@ impl MirInst {
             Self::DoneCoro { handle, .. } => *handle = map(*handle),
             Self::LoadStatic { .. } | Self::HomeLoad { .. } => {}
             Self::StoreStatic { value, .. } | Self::HomeStore { value, .. } | Self::ClearWord { value, .. } | Self::KeepAlive { value, .. } => *value = map(*value),
-            Self::ArrayPush { array, value, .. } => {
+            Self::ArrayPush { array, value, owned, .. } => {
                 *array = map(*array);
                 *value = map(*value);
+                if let Some(o) = owned {
+                    *o = map(*o);
+                }
             }
             Self::LaneIndex { array, index, .. } => {
                 *array = map(*array);

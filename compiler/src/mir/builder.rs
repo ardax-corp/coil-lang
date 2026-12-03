@@ -863,7 +863,7 @@ impl MirBuilder {
             value,
             index,
             scalar,
-            owned: false,
+            owned: None,
         })?;
         Ok(dest)
     }
@@ -1007,7 +1007,7 @@ impl MirBuilder {
             value: self.resolve(value),
             unchecked,
             scalar,
-            owned: false,
+            owned: None,
         })?;
         Ok(dest)
     }
@@ -1233,7 +1233,7 @@ impl MirBuilder {
             dest,
             array: self.resolve(array),
             value: self.resolve(value),
-            owned: false,
+            owned: None,
         })?;
         Ok(dest)
     }

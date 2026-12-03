@@ -1,0 +1,43 @@
+// CPU: a helper that keeps what it is handed, called with a fresh object
+// each time: `add` pushes its parameter, `wrap` stores it in a field. The
+// caller's object dies at the call, so the helper takes its owner over and
+// neither side counts it.
+use io::sync::println;
+use string::format;
+
+class Item {
+    pub id: int,
+    pub name: string,
+}
+
+class Box {
+    pub item: Item,
+}
+
+#[inline(never)]
+fn add(Vec<Item> items, Item x) {
+    items.push(x);
+}
+
+#[inline(never)]
+fn wrap(Item x) -> Box {
+    return new Box(x);
+}
+
+fn main() {
+    let round = 0;
+    let total = 0;
+    while round < 200 {
+        let items: Vec<Item> = Vec::new();
+        let i = 0;
+        while i < 5000 {
+            add(items, new Item(i, "item"));
+            let b = wrap(new Item(i + 1, "box"));
+            total = total + b.item.id;
+            i = i + 1;
+        }
+        total = total + items.len() + items[4999].id;
+        round = round + 1;
+    }
+    let _ = println(format("total=%i", total));
+}

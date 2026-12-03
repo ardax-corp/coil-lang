@@ -80,7 +80,7 @@ pub fn insert_rc_all<'a>(bodies: impl IntoIterator<Item = (Option<Label>, &'a mu
 /// owners handed over.
 ///
 /// A body a direct call targets that takes a parameter apart and builds
-/// objects ([`consumes`]) gets one too: a call whose argument dies there
+/// objects ([`consumes`]), or keeps one ([`keeps_param`]), gets one too: a call whose argument dies there
 /// enters the twin and moves it in ([`Pass::run`]), so the body owns what
 /// it takes apart and may reuse its memory. The body itself keeps borrowed
 /// parameters for every caller that cannot know (the runtime's entries,
@@ -116,7 +116,7 @@ pub fn owning_tail_twins(bodies: &mut Vec<super::native_capture::NativeBody>) ->
     for t in direct {
         let Some(&i) = by_label.get(&t) else { continue };
         let c = &bodies[i];
-        if !targets.contains(&t) && !c.name.ends_with("::drop") && !super::frame_words::is_generator(&c.mir) && may_hold(&c.mir) && consumes(&c.mir) {
+        if !targets.contains(&t) && !c.name.ends_with("::drop") && !super::frame_words::is_generator(&c.mir) && may_hold(&c.mir) && (consumes(&c.mir) || keeps_param(&c.mir)) {
             targets.push(t);
         }
     }
@@ -174,6 +174,28 @@ fn consumes(f: &MirFunc) -> bool {
             matches!(&b.term, Some(Terminator::JumpIfMatch { scrutinee, .. }) if params.contains(scrutinee))
                 || b.insts.iter().any(|i| matches!(i, MirInst::MatchPayload { scrutinee, .. } | MirInst::ProductLoad { object: scrutinee, .. } if params.contains(scrutinee)))
         })
+}
+
+/// Whether `f` keeps a parameter that may hold an object: stores it into a
+/// container (a push, a field or an element store) or returns it. Owning
+/// the parameter, the store or the return takes the caller's owner over
+/// instead of counting one of its own.
+fn keeps_param(f: &MirFunc) -> bool {
+    let params: HashSet<ValueId> = f.params.iter().copied().filter(|&p| matches!(ty_of(f, p), MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)).collect();
+    if params.is_empty() {
+        return false;
+    }
+    // The parameter under its other names (a niche word, a barrier's or a
+    // share's word of it).
+    let defs = super::rc_reuse::word_names(f);
+    let kept = |v: &ValueId| super::rc_reuse::stored_root(&defs, *v).0.last().is_some_and(|r| params.contains(r));
+    f.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| match i {
+            MirInst::ArrayPush { value, .. } => kept(value),
+            MirInst::HeapFieldStore { value, scalar: false, .. } | MirInst::StoreIndex { value, scalar: false, .. } => kept(value),
+            _ => false,
+        }) || matches!(&b.term, Some(Terminator::Return { lo: Some(v), .. }) if kept(v))
+    })
 }
 
 /// What the pass knows of the other bodies.

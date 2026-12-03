@@ -230,6 +230,12 @@ const I_PANIC_CHECK: u8 = 59;
 const I_ARRAY_PUSH_OWNED: u8 = 60;
 const I_STORE_INDEX_OWNED: u8 = 61;
 const I_SET_FIELD_OWNED: u8 = 62;
+/// The same, taking the owner of another name of the value: the word a
+/// copy-on-write share made it from, written after their operands
+/// (archive 8.31).
+const I_ARRAY_PUSH_OWNED_FROM: u8 = 63;
+const I_STORE_INDEX_OWNED_FROM: u8 = 64;
+const I_SET_FIELD_OWNED_FROM: u8 = 65;
 
 const FFI_OPS: [MirFfiOp; 4] = [MirFfiOp::Load, MirFfiOp::Declare, MirFfiOp::Invoke, MirFfiOp::Addr];
 /// Deepest lane / vector expression tree a reader takes (a corrupt section
@@ -556,19 +562,37 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.u32(*slot);
         }
         MirInst::StoreIndex { dest, array, index, value, unchecked, scalar, owned } => {
-            w.u8(if *scalar { I_STORE_INDEX_SCALAR } else if *owned { I_STORE_INDEX_OWNED } else { I_STORE_INDEX });
+            let from = owned.filter(|o| o != value);
+            w.u8(match (*scalar, *owned, from) {
+                (true, ..) => I_STORE_INDEX_SCALAR,
+                (_, Some(_), Some(_)) => I_STORE_INDEX_OWNED_FROM,
+                (_, Some(_), None) => I_STORE_INDEX_OWNED,
+                _ => I_STORE_INDEX,
+            });
             w.v(*dest);
             w.v(*array);
             w.v(*index);
             w.v(*value);
             w.u8(*unchecked as u8);
+            if let Some(o) = from {
+                w.v(o);
+            }
         }
         MirInst::HeapFieldStore { dest, object, value, index, scalar, owned } => {
-            w.u8(if *scalar { I_SET_FIELD_SCALAR } else if *owned { I_SET_FIELD_OWNED } else { I_SET_FIELD });
+            let from = owned.filter(|o| o != value);
+            w.u8(match (*scalar, *owned, from) {
+                (true, ..) => I_SET_FIELD_SCALAR,
+                (_, Some(_), Some(_)) => I_SET_FIELD_OWNED_FROM,
+                (_, Some(_), None) => I_SET_FIELD_OWNED,
+                _ => I_SET_FIELD,
+            });
             w.v(*dest);
             w.v(*object);
             w.v(*value);
             w.u32(*index);
+            if let Some(o) = from {
+                w.v(o);
+            }
         }
         MirInst::Cow { dest, src, unique, field } => {
             w.u8(I_COW);
@@ -669,10 +693,18 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.u32(*kinds);
         }
         MirInst::ArrayPush { dest, array, value, owned } => {
-            w.u8(if *owned { I_ARRAY_PUSH_OWNED } else { I_ARRAY_PUSH });
+            let from = owned.filter(|o| o != value);
+            w.u8(match (*owned, from) {
+                (Some(_), Some(_)) => I_ARRAY_PUSH_OWNED_FROM,
+                (Some(_), None) => I_ARRAY_PUSH_OWNED,
+                _ => I_ARRAY_PUSH,
+            });
             w.v(*dest);
             w.v(*array);
             w.v(*value);
+            if let Some(o) = from {
+                w.v(o);
+            }
         }
         MirInst::String { dest, idx } => {
             w.u8(I_STRING);
@@ -1206,23 +1238,24 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
         I_INDEX => MirInst::Index { dest: r.v()?, array: r.v()?, index: r.v()?, unchecked: r.u8()? != 0 },
         I_LEN => MirInst::ArrayLen { dest: r.v()?, array: r.v()? },
         I_FIELD => MirInst::ProductLoad { dest: r.v()?, object: r.v()?, slot: r.u32()? },
-        tag @ (I_STORE_INDEX | I_STORE_INDEX_SCALAR | I_STORE_INDEX_OWNED) => MirInst::StoreIndex {
-            dest: r.v()?,
-            array: r.v()?,
-            index: r.v()?,
-            value: r.v()?,
-            unchecked: r.u8()? != 0,
-            scalar: tag == I_STORE_INDEX_SCALAR,
-            owned: tag == I_STORE_INDEX_OWNED,
-        },
-        tag @ (I_SET_FIELD | I_SET_FIELD_SCALAR | I_SET_FIELD_OWNED) => MirInst::HeapFieldStore {
-            dest: r.v()?,
-            object: r.v()?,
-            value: r.v()?,
-            index: r.u32()?,
-            scalar: tag == I_SET_FIELD_SCALAR,
-            owned: tag == I_SET_FIELD_OWNED,
-        },
+        tag @ (I_STORE_INDEX | I_STORE_INDEX_SCALAR | I_STORE_INDEX_OWNED | I_STORE_INDEX_OWNED_FROM) => {
+            let (dest, array, index, value, unchecked) = (r.v()?, r.v()?, r.v()?, r.v()?, r.u8()? != 0);
+            let owned = match tag {
+                I_STORE_INDEX_OWNED => Some(value),
+                I_STORE_INDEX_OWNED_FROM => Some(r.v()?),
+                _ => None,
+            };
+            MirInst::StoreIndex { dest, array, index, value, unchecked, scalar: tag == I_STORE_INDEX_SCALAR, owned }
+        }
+        tag @ (I_SET_FIELD | I_SET_FIELD_SCALAR | I_SET_FIELD_OWNED | I_SET_FIELD_OWNED_FROM) => {
+            let (dest, object, value, index) = (r.v()?, r.v()?, r.v()?, r.u32()?);
+            let owned = match tag {
+                I_SET_FIELD_OWNED => Some(value),
+                I_SET_FIELD_OWNED_FROM => Some(r.v()?),
+                _ => None,
+            };
+            MirInst::HeapFieldStore { dest, object, value, index, scalar: tag == I_SET_FIELD_SCALAR, owned }
+        }
         tag @ (I_ALLOC | I_ALLOC_AT) => {
             // `AllocAt`: its owned words, then its slot if it has one.
             let at = if tag == I_ALLOC_AT {
@@ -1287,8 +1320,12 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
             value: r.v()?,
         },
         I_MATCH_PAYLOAD => MirInst::MatchPayload { dest: r.v()?, scrutinee: r.v()?, index: r.u32()? },
-        I_ARRAY_PUSH => MirInst::ArrayPush { dest: r.v()?, array: r.v()?, value: r.v()?, owned: false },
-        I_ARRAY_PUSH_OWNED => MirInst::ArrayPush { dest: r.v()?, array: r.v()?, value: r.v()?, owned: true },
+        I_ARRAY_PUSH => MirInst::ArrayPush { dest: r.v()?, array: r.v()?, value: r.v()?, owned: None },
+        I_ARRAY_PUSH_OWNED => {
+            let (dest, array, value) = (r.v()?, r.v()?, r.v()?);
+            MirInst::ArrayPush { dest, array, value, owned: Some(value) }
+        }
+        I_ARRAY_PUSH_OWNED_FROM => MirInst::ArrayPush { dest: r.v()?, array: r.v()?, value: r.v()?, owned: Some(r.v()?) },
         I_LANE_INDEX => MirInst::LaneIndex { dest: r.v()?, dest_hi: r.v()?, dest_more: r.vs()?, array: r.v()?, index: r.v()?, shape: read_lane_shape(r)? },
         I_LANE_STORE => MirInst::LaneStore { dest: r.v()?, array: r.v()?, index: r.v()?, lo: r.v()?, hi: r.v()?, more: r.vs()?, shape: read_lane_shape(r)? },
         I_LANE_PUSH => MirInst::LanePush { dest: r.v()?, array: r.v()?, lo: r.v()?, hi: r.v()?, more: r.vs()?, shape: read_lane_shape(r)? },
