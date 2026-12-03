@@ -3214,15 +3214,17 @@ impl<'pratt> Pratt<'pratt> {
         // `ExternFunction` directly (not an `Output`). The
         // declaration chain accepts parsers of any output type
         // as long as the final `map_with` produces an `Output`.
-        let extern_function_decl = keyword!("fn")
-            .then(text::ident().padded_by(trivia()))
+        let extern_function_decl = self
+            .attr_list()
+            .then(keyword!("fn").ignore_then(text::ident().padded_by(trivia())))
             .then(self.extern_arg_list())
             .then(op!("->").ignore_then(self.type_annotation()).or_not())
             // The trailing `;` is required (no body).
             .then_ignore(op!(";"))
             .map_with(
-                |(((_, name), (args, variadic)), returns), e| ExternFunction {
+                |(((attrs, name), (args, variadic)), returns), e| ExternFunction {
                     span: e.span(),
+                    attrs,
                     name,
                     symbol: None,
                     args,
