@@ -2377,6 +2377,26 @@ pub unsafe extern "C" fn coil_native_eq(ctx: *mut NativeCtx, a: u64, b: u64) -> 
     u64::from(crate::value_eq::values_eq(heap, a, b))
 }
 
+/// `==` of two words of static type `string` (`StrEq` with `strings`):
+/// two string objects compare by content, read by their header kind with
+/// no slot search ([`crate::memory::Heap::str_at`]); anything else (a boxed
+/// string) as [`coil_native_eq`] does.
+///
+/// # Safety
+/// `ctx` is the call's [`NativeCtx`]; `a` and `b` are string words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_str_eq(ctx: *mut NativeCtx, a: u64, b: u64) -> u64 {
+    if a == b {
+        return 1;
+    }
+    if let Some(heap) = unsafe { heap(ctx) }
+        && let (Some(x), Some(y)) = (heap.str_at(a), heap.str_at(b))
+    {
+        return u64::from(x.as_ref().data == y.as_ref().data);
+    }
+    unsafe { coil_native_eq(ctx, a, b) }
+}
+
 /// `STRINGIFY`: a new string of `word`, as the runtime writes it. `tag` is the
 /// instruction's operand (`common::stringify_operand`, `0`: inspect the
 /// word).
@@ -3696,6 +3716,7 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
         ("coil_native_format", coil_native_format as *const u8),
         ("coil_native_stringify", coil_native_stringify as *const u8),
         ("coil_native_eq", coil_native_eq as *const u8),
+        ("coil_native_str_eq", coil_native_str_eq as *const u8),
         ("coil_native_string", coil_native_string as *const u8),
         ("coil_native_enum_tag", coil_native_enum_tag as *const u8),
         ("coil_native_unwind", coil_native_unwind as *const u8),
@@ -3726,7 +3747,7 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
     &TABLE.0
 }
 
-const HELPERS: usize = 62;
+const HELPERS: usize = 63;
 
 #[cfg(test)]
 mod pin_tests {

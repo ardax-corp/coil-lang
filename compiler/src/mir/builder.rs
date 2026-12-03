@@ -1430,6 +1430,16 @@ impl MirBuilder {
 
     /// String `==` / `!=` by content ([`MirInst::StrEq`]).
     pub fn ins_str_eq(&mut self, lhs: ValueId, rhs: ValueId, ne: bool) -> Result<ValueId, MirError> {
+        self.ins_eq_by_content(lhs, rhs, ne, false)
+    }
+
+    /// `==` / `!=` of two words of static type `string`
+    /// ([`MirInst::StrEq`] with `strings` set).
+    pub fn ins_string_eq(&mut self, lhs: ValueId, rhs: ValueId, ne: bool) -> Result<ValueId, MirError> {
+        self.ins_eq_by_content(lhs, rhs, ne, true)
+    }
+
+    fn ins_eq_by_content(&mut self, lhs: ValueId, rhs: ValueId, ne: bool, strings: bool) -> Result<ValueId, MirError> {
         let (lt, rt) = (self.resolve_ty(lhs), self.resolve_ty(rhs));
         if lt != MirTy::HeapRef || rt != MirTy::HeapRef {
             return Err(MirError::msg(format!("StrEq types {lt} vs {rt}")));
@@ -1440,6 +1450,7 @@ impl MirBuilder {
             lhs: self.resolve(lhs),
             rhs: self.resolve(rhs),
             ne,
+            strings,
         })?;
         Ok(dest)
     }

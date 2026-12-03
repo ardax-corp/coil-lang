@@ -5319,7 +5319,7 @@ impl Lower<'_> {
         let lt = self.b.value_ty(l);
         let strings = [lhs, rhs].iter().all(|&e| self.expr_ty(e).is_some_and(is_string));
         if strings && matches!(op, BinOp::Eq | BinOp::Ne) {
-            return Ok(Val::V(self.b.ins_str_eq(l, r, op == BinOp::Ne).map_err(mir)?));
+            return Ok(Val::V(self.b.ins_string_eq(l, r, op == BinOp::Ne).map_err(mir)?));
         }
         // `<` / `<=` / `>` / `>=` on strings: their byte order's sign
         // (`string_compare`) against `0` (coil-stdlib#48).
@@ -10220,7 +10220,8 @@ impl Lower<'_> {
     fn scalar_eq(&mut self, v: ValueId, lit: ScalarLit) -> Result<ValueId, Refusal> {
         let k = self.scalar_lit(lit)?;
         match (self.b.value_ty(v), self.b.value_ty(k)) {
-            (MirTy::HeapRef, MirTy::HeapRef) => self.b.ins_str_eq(v, k, false).map_err(mir),
+            // A heap literal is a string.
+            (MirTy::HeapRef, MirTy::HeapRef) => self.b.ins_string_eq(v, k, false).map_err(mir),
             (MirTy::Bool, MirTy::Bool) => {
                 let v = self.b.ins_cast(MirCastKind::Word, MirTy::I64, v).map_err(mir)?;
                 let k = self.b.ins_cast(MirCastKind::Word, MirTy::I64, k).map_err(mir)?;
