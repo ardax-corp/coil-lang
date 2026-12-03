@@ -283,8 +283,9 @@ coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects
   inline.
 - **Not yet.** A time bound on one collection (a collection runs to the
   end); buffers outside the slab (string bytes, array elements, the slab's
-  own directory) still come from Rust's global allocator, which a host
-  replaces only by linking its own; `process` output readers still use `std::thread`.
+  own directory) still come from the runtime library's global allocator,
+  which the host cannot replace yet; `process` output readers still use
+  `std::thread`.
 
 ## Design
 
