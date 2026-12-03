@@ -753,7 +753,7 @@ impl Compiler {
         let (name, type_params, is_coro, returns) = (*name, !type_params.is_empty(), *is_coro, returns.as_ref());
         let fail = |why: String| {
             let mut m = Message::error(ErrorCode::GenericTypeError, format!("`extern fn {name}` cannot be called from C: {why}"), span.into_range());
-            m.with_help("an `extern fn` takes up to 5 `int`, `float`, `bool`, `ptr` or `string` parameters and returns an `int`, `float`, `bool`, `ptr` or nothing".to_string());
+            m.with_help("an `extern fn` takes up to 16 `int`, `float`, `bool`, `ptr`, `string` or class parameters and returns one of those or nothing".to_string());
             m
         };
         if !self.namespace.is_empty() {
@@ -779,8 +779,8 @@ impl Compiler {
                     self.messages.push(fail("each parameter needs a type, and none may be a rest parameter".to_string()));
                     return;
                 };
-                match ffi_type_tag_from_output(&self.checker, ty) {
-                    Some((t, _)) if matches!(t, tag::INT | tag::FLOAT | tag::BOOL | tag::PTR | tag::STRING) => params.push(t),
+                match self.export_type(ty) {
+                    Some(t) if t != common::ExportType::Void => params.push(t),
                     _ => {
                         self.messages.push(fail("a parameter's type has no C form an export takes".to_string()));
                         return;
@@ -788,23 +788,50 @@ impl Compiler {
                 }
             }
         }
-        let ret = match returns.map(|r| (r, r.1.as_ref())) {
-            None => tag::VOID,
-            Some((_, Expression::Tuple(items))) if items.is_empty() => tag::VOID,
-            Some((_, Expression::Type(n) | Expression::Identifier(n))) if *n == crate::typechecking::ty::UNIT => tag::VOID,
-            Some((r, _)) => match ffi_type_tag_from_output(&self.checker, r) {
-                Some((t, _)) if matches!(t, tag::INT | tag::FLOAT | tag::BOOL | tag::PTR) => t,
-                _ => {
+        let ret = match returns {
+            None => common::ExportType::Void,
+            Some(r) => match self.export_type(r) {
+                Some(t) => t,
+                None => {
                     self.messages.push(fail("its result type has no C form an export returns".to_string()));
                     return;
                 }
             },
         };
-        let Some(sig) = common::encode_callback_sig(&params, ret) else {
-            self.messages.push(fail(format!("it takes {} parameters", params.len())));
+        let sig = common::ExportSig { params, ret };
+        if sig.encode().is_none() {
+            self.messages.push(fail(format!("it takes {} parameters", sig.params.len())));
             return;
-        };
+        }
         self.exports.push(common::ExportedFn { symbol: name.to_string(), function: table_key.to_string(), sig });
+    }
+
+    /// The C form type `ty` has in an `extern fn`'s signature: a scalar, a
+    /// `ptr`, a `string`, or a class instance as a handle; `Void` for the
+    /// unit type. `None`: it has none (an array, a tuple, an enum, an
+    /// extern struct, a function).
+    fn export_type(&self, ty: &Output) -> Option<common::ExportType> {
+        use common::ExportType as E;
+        let name = match ty.1.as_ref() {
+            Expression::Tuple(items) if items.is_empty() => return Some(E::Void),
+            Expression::Type(n) | Expression::Identifier(n) => *n,
+            Expression::TypeApp { name, .. } => return self.checker.is_class(name).then_some(E::Handle),
+            _ => return None,
+        };
+        if name == crate::typechecking::ty::UNIT {
+            return Some(E::Void);
+        }
+        if self.checker.c_struct_id(name).is_none() && self.checker.is_class(name) {
+            return Some(E::Handle);
+        }
+        Some(match ffi_type_tag_from_output(&self.checker, ty)?.0 {
+            tag::INT => E::Int,
+            tag::FLOAT => E::Float,
+            tag::BOOL => E::Bool,
+            tag::PTR => E::Ptr,
+            tag::STRING => E::String,
+            _ => return None,
+        })
     }
 
     /// Record a user-visible local/param for `coil debug` / dissect.

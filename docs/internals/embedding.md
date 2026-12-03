@@ -54,21 +54,26 @@ int main(void) {
   parser gives the function the attribute `parser::ast::EXPORT_ATTR`, which
   source cannot spell (`#[extern]` is a parse error); `coil fmt` prints it back
   as `extern fn`. In a Coil program it is an ordinary function too.
-- **Signature.** What a C callback takes: up to five `int`, `float`, `bool`,
-  `ptr` or `string` parameters and an `int`, `float`, `bool`, `ptr` or no
-  result, not generic, not a generator (`Compiler::record_export`, E0119).
-  A C string argument becomes a Coil string for the call.
+- **Signature.** Up to 16 parameters of `int`, `float`, `bool`, `ptr`,
+  `string` or a class, and one of those or no result; not generic, not a
+  generator, not in a module (`Compiler::record_export`, E0119). An array, a
+  tuple, an enum, an extern struct or a function has no C form here (phase
+  2b adds extern structs by pointer). The signature is a
+  `common::ExportSig`, packed into one word the C entry passes.
 - **Code.** `coil_native::aot` takes `AotEntryPoints`: `main` (the object
   defines `main`, calling `coil_rt_main`, only when the program has one) and
   the exports. Each export is a C function of its name whose body is the
-  callback thunk's (`thunk_body`) calling `coil_native_export` instead of
-  `coil_native_callback`. A program with exports makes every extern call
+  callback thunk's (`thunk_body`) calling `coil_native_export` with the
+  `ExportSig` word instead of `coil_native_callback`. The object also
+  defines `coil_aot_exports` (count, then a name and an entry per export),
+  which `coil_export_lookup` searches. A program with exports makes every extern call
   through the callback trampolines (`Plan::ffi_callbacks`), so host code Coil
   calls may call an export back.
 - **Calls.** `coil_native_export`: inside a C call Coil made, it is a callback
-  on that call's driver. Otherwise it runs on the runtime attached to the
-  thread (`machine::embed`): a driver made for the call over the runtime's
-  heap and statics, as `Isolate::call` does, through `Driver::callback`. With
+  on that call's driver (op `CB_EXPORT`). Otherwise it runs on the runtime
+  attached to the thread (`machine::embed`): a driver made for the call over
+  the runtime's heap and statics, as `Isolate::call` does. Both go through
+  `Driver::export_call`. With
   no runtime attached, or while that runtime runs another call, it returns 0
   and records why (`coil_last_error`); it never aborts.
 - **Lifecycle** (`coil-rt`): `coil_runtime_new` installs the linked code
@@ -83,6 +88,36 @@ int main(void) {
   until `coil_runtime_clear_panic`; statics and heap are as the panic left
   them. Package-start errors come back from `coil_runtime_new` as null and a
   message rather than `exit`.
+
+## Phase 2a: handles, strings, more parameters, lookup by name
+
+```c
+coil_handle p = spawn("ana", 10);          /* extern fn spawn(string, int) -> Player */
+hit(p, 3);                                 /* extern fn hit(Player, int) -> int */
+printf("%s\n", describe(p));               /* extern fn describe(Player) -> string */
+coil_handle_release(p);                    /* Player's drop runs */
+```
+
+- **Values** (`Driver::export_call`). Parameters are borrowed, as for any
+  call. A `string` argument is copied into a new string, rooted for the call
+  and dropped after it. A `string` result is copied into the thread's result
+  C string (`embed::result_string`), valid until the next export on the
+  thread returns one; the Coil string is dropped.
+- **Handles.** A class instance crosses as `coil_handle` (`uint64_t`). A
+  result's owner (results are owned) moves into the process's handle table
+  (`embed::Handles`): slot index plus one in the low 32 bits, the slot's
+  generation in the high, so a released handle never names a later object.
+  A live slot is one owner, which the cycle collector counts as an owner from
+  outside the heap. A handle argument is the slot's object, borrowed; a dead
+  handle fails the call (0, `coil_last_error`) before any Coil runs.
+- **Release.** `coil_handle_release` may run on any thread: it empties the
+  slot and queues the object. The queue is dropped (and due `drop`s run) on
+  the attached runtime right away when no call is running, else at the start
+  of the next export call. `coil_runtime_free` releases every live handle
+  first.
+- **Lookup.** `coil_export_lookup(name)` returns an export's C entry from
+  `coil_aot_exports`, or null.
+- One handle table per process for now: phase 3 makes it the runtime's.
 
 ## Design
 
@@ -113,7 +148,8 @@ The boundary:
 |-------|---------|--------|
 | 0 | Docs say what works; #2279 closed with this plan | done |
 | 1 | `extern fn` exports, runtime lifecycle, `--emit lib` without `main`, header, panics as status (f32 in FFI: #2997, the FFI plan) | done |
-| 2 | Strings, slices, structs and handles across the boundary; call by name; richer callbacks | |
+| 2a | Handles to class instances, string results, up to 16 parameters, lookup by name | done |
+| 2b | Extern structs by pointer, slices, richer callbacks (the FFI plan) | |
 | 3 | Per-runtime state instead of `OnceLock`s, per-runtime frozen arena, teardown, several runtimes, budgets and run-time grants | |
 | 4 | Loaded modules on the JIT (interpreter fallback), code cache, whole-program hot reload | |
 | 5 | Host job-system hook, `workers = 0`, bounded cycle collection per frame, allocator hooks, stats | |

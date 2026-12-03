@@ -140,17 +140,104 @@ const CALLBACK_PARAMS: [u32; 5] = [tag::INT, tag::FLOAT, tag::BOOL, tag::PTR, ta
 const CALLBACK_RETS: [u32; 5] = [tag::VOID, tag::INT, tag::FLOAT, tag::BOOL, tag::PTR];
 
 /// An `extern fn`: a Coil function a host application calls through the C
-/// ABI by the symbol `symbol` (docs/internals/embedding.md). Its C entry is
-/// the thunk a callback of signature `sig` gets, calling into the runtime
-/// the host started.
+/// ABI by the symbol `symbol` (docs/internals/embedding.md). Its C entry
+/// stores its arguments as words and calls into the runtime the host
+/// started with its body and [`ExportSig`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportedFn {
     /// The C symbol: the function's name.
     pub symbol: String,
     /// The function's table key, as `ProgramDebug::fn_symbols` names its body.
     pub function: String,
-    /// Its signature, as [`encode_callback_sig`] encodes it.
-    pub sig: u32,
+    /// Its C signature.
+    pub sig: ExportSig,
+}
+
+/// The C form of an `extern fn`'s parameter or result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportType {
+    /// No result (`void`); never a parameter.
+    Void,
+    /// `int`: `int64_t`.
+    Int,
+    /// `float`: `double`.
+    Float,
+    /// `bool`: `bool`.
+    Bool,
+    /// `ptr`: `void *`.
+    Ptr,
+    /// `string`: `const char *`. A parameter is copied into a new string;
+    /// a result stays valid until the next call on the thread returns one.
+    String,
+    /// A class instance: an opaque `coil_handle` (`uint64_t`) the host
+    /// holds until `coil_handle_release`.
+    Handle,
+}
+
+impl ExportType {
+    const ALL: [ExportType; 7] = [Self::Void, Self::Int, Self::Float, Self::Bool, Self::Ptr, Self::String, Self::Handle];
+
+    fn code(self) -> u64 {
+        Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as u64
+    }
+
+    fn from_code(c: u64) -> Option<Self> {
+        Self::ALL.get(c as usize).copied()
+    }
+
+    /// The C type it is in a header.
+    pub fn c_type(self) -> &'static str {
+        match self {
+            Self::Void => "void",
+            Self::Int => "int64_t",
+            Self::Float => "double",
+            Self::Bool => "bool",
+            Self::Ptr => "void *",
+            Self::String => "const char *",
+            Self::Handle => "coil_handle",
+        }
+    }
+}
+
+/// An `extern fn`'s C signature. It packs into one word
+/// ([`Self::encode`]), which its C entry passes to the runtime: the
+/// result's code in bits 0-2, the parameter count in bits 3-7 and each
+/// parameter's code in 3 bits from bit 8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportSig {
+    pub params: Vec<ExportType>,
+    pub ret: ExportType,
+}
+
+impl ExportSig {
+    /// The most parameters an `extern fn` takes.
+    pub const MAX_PARAMS: usize = 16;
+
+    /// The signature as one word; `None` with more than [`Self::MAX_PARAMS`]
+    /// parameters or a `void` one.
+    pub fn encode(&self) -> Option<u64> {
+        if self.params.len() > Self::MAX_PARAMS || self.params.contains(&ExportType::Void) {
+            return None;
+        }
+        let mut w = self.ret.code() | (self.params.len() as u64) << 3;
+        for (i, p) in self.params.iter().enumerate() {
+            w |= p.code() << (8 + 3 * i);
+        }
+        Some(w)
+    }
+
+    /// Inverse of [`Self::encode`].
+    pub fn decode(w: u64) -> Option<Self> {
+        let n = ((w >> 3) & 0x1F) as usize;
+        if n > Self::MAX_PARAMS {
+            return None;
+        }
+        let params = (0..n).map(|i| ExportType::from_code((w >> (8 + 3 * i)) & 7)).collect::<Option<Vec<_>>>()?;
+        if params.contains(&ExportType::Void) {
+            return None;
+        }
+        Some(Self { params, ret: ExportType::from_code(w & 7)? })
+    }
 }
 
 /// The most parameters a callback signature (a [`tag::CALLBACK`] aux) holds.
@@ -290,6 +377,21 @@ mod tests {
 #[cfg(test)]
 mod callback_sig_tests {
     use super::*;
+
+    #[test]
+    fn an_export_signature_round_trips_through_its_word() {
+        use ExportType::*;
+        let sigs = [
+            ExportSig { params: vec![], ret: Void },
+            ExportSig { params: vec![Int, Float, Bool, Ptr, String, Handle], ret: Handle },
+            ExportSig { params: vec![Handle; ExportSig::MAX_PARAMS], ret: String },
+        ];
+        for sig in sigs {
+            assert_eq!(ExportSig::decode(sig.encode().expect("encodes")), Some(sig));
+        }
+        assert_eq!(ExportSig { params: vec![Int; ExportSig::MAX_PARAMS + 1], ret: Int }.encode(), None);
+        assert_eq!(ExportSig { params: vec![Void], ret: Int }.encode(), None);
+    }
 
     #[test]
     fn a_callback_signature_round_trips_through_its_aux() {

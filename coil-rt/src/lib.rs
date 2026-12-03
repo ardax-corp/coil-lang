@@ -27,6 +27,9 @@ unsafe extern "C" {
     /// `coil_ffi_link` or `coil_ffi_link_linked` below when the program makes
     /// an FFI call, else null.
     static coil_aot_ffi: *const std::ffi::c_void;
+    /// The program's `extern fn`s: their count, then each one's name and C
+    /// entry.
+    static coil_aot_exports: u64;
 }
 
 /// The FFI this runtime offers. Only `coil_aot_ffi` names it, so an
@@ -187,4 +190,53 @@ pub extern "C" fn coil_thread_detach() {
 #[unsafe(no_mangle)]
 pub extern "C" fn coil_last_error() -> *const std::ffi::c_char {
     machine::embed::last_error()
+}
+
+/// Release handle `h`, which an `extern fn` returned: its object loses the
+/// host's hold, and is freed once nothing else holds it. Any thread may
+/// release one. `0` (no handle) does nothing. Returns 1, or 0 when `h` was
+/// not a live handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_handle_release(h: u64) -> i32 {
+    if h == 0 {
+        return 1;
+    }
+    if !machine::embed::release_handle(h) {
+        machine::embed::set_last_error(&format!("coil_handle {h} is not a live handle"));
+        return 0;
+    }
+    let e = machine::embed::attached();
+    if !e.is_null() {
+        // SAFETY: an attached runtime is live until `coil_runtime_free` detaches it.
+        unsafe { (*e).drop_released() };
+    }
+    1
+}
+
+/// The C entry of the `extern fn` named `name`, or null if the program has
+/// none of that name: for a host that finds its scripts' functions by name.
+///
+/// # Safety
+/// `name` is a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_export_lookup(name: *const std::ffi::c_char) -> *const std::ffi::c_void {
+    if name.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: as the caller promises.
+    let want = unsafe { std::ffi::CStr::from_ptr(name) };
+    // SAFETY: the AOT object lays the table out as its count, then a pair
+    // of addresses per export: a NUL-terminated name and a function.
+    unsafe {
+        let base = &raw const coil_aot_exports;
+        let n = *base as usize;
+        let pairs = base.add(1).cast::<[*const std::ffi::c_void; 2]>();
+        for i in 0..n {
+            let [nm, f] = *pairs.add(i);
+            if std::ffi::CStr::from_ptr(nm.cast()) == want {
+                return f;
+            }
+        }
+    }
+    std::ptr::null()
 }

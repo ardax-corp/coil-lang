@@ -3099,11 +3099,13 @@ pub unsafe extern "C" fn coil_native_ffi_struct_in(ctx: *mut NativeCtx, id: u64,
 
 /// [`NativeHost::callback`]'s ops: a C call begins (the driver's panic
 /// flag is saved and cleared; its operand is nothing), ends (the saved flag
-/// is the operand; the result says whether a callback panicked), or a C
-/// callback runs (the body's id and the callback signature).
+/// is the operand; the result says whether a callback panicked), a C
+/// callback runs (the body's id and the callback signature), or an `extern
+/// fn` (the body's id and its `common::ExportSig` word).
 pub const CB_ENTER: u8 = 0;
 pub const CB_LEAVE: u8 = 1;
 pub const CB_CALL: u8 = 2;
+pub const CB_EXPORT: u8 = 3;
 
 thread_local! {
     /// The context of the extern call a C callback on this thread runs
@@ -3174,9 +3176,9 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
 }
 
 /// An `extern fn`'s C entry: the host application calls the body at `pc`
-/// of callback signature `aux` on its `n` argument words
-/// (docs/internals/embedding.md). Inside a C call Coil made it is a
-/// callback ([`coil_native_callback`]); otherwise it runs on the runtime
+/// of signature `sig` (a `common::ExportSig` word) on its `n` argument
+/// words (docs/internals/embedding.md). Inside a C call Coil made it runs
+/// on that call's driver, as a callback does; otherwise on the runtime
 /// attached to this thread ([`crate::embed`]). With neither, or while that
 /// runtime is in a call this one did not come from, it does nothing and
 /// returns `0`, and `coil_last_error` says why.
@@ -3184,10 +3186,15 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
 /// # Safety
 /// `words` holds `n` argument words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_export(pc: u64, aux: u64, words: *const u64, n: u64) -> u64 {
-    if !CB_CTX.get().is_null() {
-        // SAFETY: as the caller's.
-        return unsafe { coil_native_callback(pc, aux, words, n) };
+pub unsafe extern "C" fn coil_native_export(pc: u64, sig: u64, words: *const u64, n: u64) -> u64 {
+    let ctx = CB_CTX.get();
+    if !ctx.is_null() {
+        // SAFETY: the extern call that set it is running on this thread.
+        let c = unsafe { &mut *ctx };
+        if c.machine.is_null() {
+            return 0;
+        }
+        return unsafe { (c.host.callback)(c.machine, ctx, CB_EXPORT, pc, sig, words, n as usize) };
     }
     let e = crate::embed::attached();
     if e.is_null() {
@@ -3202,7 +3209,7 @@ pub unsafe extern "C" fn coil_native_export(pc: u64, aux: u64, words: *const u64
     }
     // SAFETY: the thunk passes its `n` argument words.
     let words = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(words, n as usize) } };
-    e.call_export(pc as u32, aux as u32, words)
+    e.call_export(pc as u32, sig, words)
 }
 
 /// A direct call to a variadic C function on x86-64 System V goes through
