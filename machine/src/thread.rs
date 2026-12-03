@@ -785,6 +785,9 @@ pub struct MutexInner {
     value: UnsafeCell<PortableValue>,
     /// Tasks waiting to lock it (woken by every unlock).
     waiters: ThreadWaiters,
+    /// The `int` of a `thread::Atomic`, whose cell is a `Mutex<int>`
+    /// handle ([`crate::atomics`]). It never takes the lock.
+    atomic: std::sync::atomic::AtomicI64,
 }
 
 unsafe impl Send for MutexInner {}
@@ -796,7 +799,21 @@ impl MutexInner {
             lock: RawMutex::INIT,
             value: UnsafeCell::new(initial),
             waiters: ThreadWaiters::default(),
+            atomic: std::sync::atomic::AtomicI64::new(0),
         }
+    }
+
+    /// A `thread::Atomic` cell holding `v`: a lock whose guarded value is
+    /// the unit and is never used.
+    pub(crate) fn new_atomic(v: i64) -> Self {
+        let inner = Self::new(PortableValue::Immediate(0));
+        inner.atomic.store(v, Ordering::SeqCst);
+        inner
+    }
+
+    /// The `thread::Atomic` cell.
+    pub(crate) fn atomic(&self) -> &std::sync::atomic::AtomicI64 {
+        &self.atomic
     }
 
     /// Lock it, or (under a task scheduler, when it is held) park the
@@ -2268,7 +2285,7 @@ pub fn host_try_write(heap: &mut Heap, args: &[Value]) -> Value {
 // start after the wake; they never block a thread a scope's tasks share.
 
 /// `Mutex` `m`'s inner cell.
-fn mutex_inner(heap: &Heap, m: Value) -> Option<Arc<MutexInner>> {
+pub(crate) fn mutex_inner(heap: &Heap, m: Value) -> Option<Arc<MutexInner>> {
     match heap.find_object_by_addr(m.bits()) {
         Some(Object::Mutex(gc)) => Some(Arc::clone(&gc.as_ref().inner)),
         _ => None,

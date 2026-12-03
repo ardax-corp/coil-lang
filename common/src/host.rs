@@ -493,6 +493,23 @@ host_natives! {
     /// `ptr` freed with the C function at `free` (`free(ptr)` when `free`
     /// is `0`). A null `ptr` is returned as is and nothing is freed.
     232 "ffi_take_c_string" (2) FFI_R, NO_CAP => FFI_TAKE_C_STRING_ID, FFI_TAKE_C_STRING_NATIVE;
+    /// `thread::Atomic` (archive 8.32): an `int` cell every thread reads
+    /// and writes in place, sequentially consistent. The cell lives in a
+    /// `Mutex<int>` handle's shared inner (`machine/src/atomics.rs`).
+    /// `prelude::thread::atomic_new(v)`: a new cell holding `v`.
+    233 "thread_atomic_new" (1) THREAD_R, NO_CAP => THREAD_ATOMIC_NEW_ID, THREAD_ATOMIC_NEW_NATIVE;
+    /// `atomic_load(c)`: the cell's value.
+    234 "thread_atomic_load" (1) THREAD_R, NO_CAP => THREAD_ATOMIC_LOAD_ID, THREAD_ATOMIC_LOAD_NATIVE;
+    /// `atomic_store(c, v)`: make `v` the cell's value.
+    235 "thread_atomic_store" (2) THREAD_R, NO_CAP => THREAD_ATOMIC_STORE_ID, THREAD_ATOMIC_STORE_NATIVE;
+    /// `atomic_add(c, v)`: add `v` (wrapping), returning the value before.
+    236 "thread_atomic_add" (2) THREAD_R, NO_CAP => THREAD_ATOMIC_ADD_ID, THREAD_ATOMIC_ADD_NATIVE;
+    /// `atomic_swap(c, v)`: make `v` the value, returning the value before.
+    237 "thread_atomic_swap" (2) THREAD_R, NO_CAP => THREAD_ATOMIC_SWAP_ID, THREAD_ATOMIC_SWAP_NATIVE;
+    /// `atomic_cas(c, expected, new)`: store `new` if the value is
+    /// `expected`; returns the value seen, so it succeeded when that is
+    /// `expected`.
+    238 "thread_atomic_cas" (3) THREAD_R, NO_CAP => THREAD_ATOMIC_CAS_ID, THREAD_ATOMIC_CAS_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -594,7 +611,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 233);
+    assert!(HOST_NATIVES.len() == 239);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
