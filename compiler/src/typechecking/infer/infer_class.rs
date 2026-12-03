@@ -1402,6 +1402,11 @@ impl Checker {
                         self.generic_fns.insert(fqn.clone());
                         self.generics.generic_fns.insert((*name).to_string());
                         self.generics.generic_fns.insert(fqn.clone());
+                    } else {
+                        // No dictionaries: recorded under the FQN so that
+                        // a bounded sibling's bare key (`SharedBuffer::new`
+                        // beside `Shared::new`) is not read for this one.
+                        self.fn_dict_arity.insert(fqn.clone(), 0);
                     }
                     // Arity overloads keyed by FQN — user-arg count only
                     // (`self` is packed separately at CALL sites).

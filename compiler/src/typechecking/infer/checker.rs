@@ -22166,6 +22166,11 @@ impl Checker {
     /// Number of *user-defined* trait dict slots expected by a generic
     /// function.  Returns 0 for non-generic functions or functions whose
     /// constraints are all built-in classes (Num / Ord / Eq / Show).
+    /// `fn_name`'s recorded dictionary count, `None` when it has no entry.
+    pub fn dict_arity_entry(&self, fn_name: &str) -> Option<usize> {
+        self.fn_dict_arity.get(fn_name).copied()
+    }
+
     pub fn dict_arity_for(&self, fn_name: &str) -> usize {
         // Exact key only (see [`Self::is_generic_fn`]); re-export copies arity
         // under the local alias when the defining FQN is generic.

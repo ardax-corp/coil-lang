@@ -7119,13 +7119,11 @@ impl Compiler {
 
                 // Reserve `__dictN` slots for CallIndirect (FQN preferred; bare
                 // names are dropped by `fn_dict_arity.retain(|k| k.contains("::"))`).
-                let dict_arity = {
-                    let via_fqn = c.checker.dict_arity_for(&qualified);
-                    if via_fqn > 0 {
-                        via_fqn
-                    } else {
-                        c.checker.dict_arity_for(name)
-                    }
+                // A method recorded under its FQN with no dictionaries keeps
+                // none: the bare key may be a bounded sibling's of one name.
+                let dict_arity = match c.checker.dict_arity_entry(&qualified) {
+                    Some(n) => n,
+                    None => c.checker.dict_arity_for(name),
                 };
                 // Args + self + dicts occupy the shared stack at body entry,
                 // then a shared generic entry's `kinds` word (#2506).
