@@ -884,6 +884,13 @@ impl<'a> Driver<'a> {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
         d.rooted(ctx, crate::collect::safepoint);
+        // Native code charges no fuel, so a heap over its cap stops it here.
+        if d.rt.heap_cap_hit {
+            // SAFETY: the running call's context.
+            let c = unsafe { &mut *ctx };
+            c.trap = crate::native::TRAP_BUDGET;
+            c.bail = 1;
+        }
     }
 
     unsafe fn host_gc(raw: *mut c_void, ctx: *mut NativeCtx, panicked: &mut bool) -> u64 {
@@ -1197,7 +1204,14 @@ impl<'a> Driver<'a> {
                 crate::embed::result_string(&text) as u64
             }
             // The call's owner of the object moves to the handle.
-            E::Handle => crate::embed::new_handle(Value::from(lo)),
+            E::Handle => match crate::embed::new_handle(Value::from(lo)) {
+                0 => {
+                    crate::embed::set_last_error("no handle could hold the result");
+                    self.rt.heap.rc_drop(Value::from(lo));
+                    0
+                }
+                h => h,
+            },
             E::Struct(id) => {
                 if !self.export_struct_out(id, Value::from(lo), out_ptr) {
                     crate::embed::set_last_error("an extern fn's struct result had a null `out`, or was not a struct of its fields");

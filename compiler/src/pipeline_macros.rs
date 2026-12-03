@@ -2345,6 +2345,7 @@ fn encode_program(program: &CompiledProgram) -> Option<Vec<u8>> {
         native_mir: program_mir(e),
         startup: Vec::new(),
         main: None,
+        exports: Vec::new(),
     };
     archive.set_debug(e.program_debug.clone(), common::DebugLevel::Full);
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&archive).ok()?;

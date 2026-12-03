@@ -405,6 +405,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "coil-load"
+version = "0.1.0"
+dependencies = [
+ "coil-cli",
+ "coil-native",
+ "machine",
+]
+
+[[package]]
 name = "coil-lsp"
 version = "0.1.0"
 dependencies = [

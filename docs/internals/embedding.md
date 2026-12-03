@@ -76,7 +76,7 @@ int main(void) {
   no runtime attached, or while that runtime runs another call, it returns 0
   and records why (`coil_last_error`); it never aborts.
 - **Lifecycle** (`coil-rt`): `coil_runtime_new` installs the linked code
-  (once per process: a second call returns null), starts the package without
+  (once per process; later runtimes share it, phase 3), starts the package without
   running a `main` (`coil_cli::start_linked_package`, `Embedded::start`: the
   start body runs only the startup in a library) and attaches the runtime to
   the calling thread. `coil_thread_attach` / `coil_thread_detach` move it;
@@ -116,7 +116,129 @@ coil_handle_release(p);                    /* Player's drop runs */
   first.
 - **Lookup.** `coil_export_lookup(name)` returns an export's C entry from
   `coil_aot_exports`, or null.
-- One handle table per process for now: phase 3 makes it the runtime's.
+- Phase 3 made the table the runtime's and changed the handle's bits.
+
+## Phase 2b: extern structs by pointer
+
+```coil
+extern struct Body {
+    at: Vec2,
+    mass: int32,
+};
+
+extern fn step(Body b, float dt) -> Body { ... }   // void step(const Body *, double, Body *out);
+```
+
+- **Types.** An `extern struct`'s name is the type of its record anywhere
+  (`Checker::parse_type_name_str_with_range`), as an `extern` signature
+  already read it. Top-level extern structs are registered before
+  signatures (`pre_register_extern_structs`), so a function above the
+  declaration may name one.
+- **Signature.** `ExportType::Struct(layout id)`. The word has code 7 for
+  it; the ids do not fit, so the C entry stores them after its argument
+  words (`thunk_body`'s `extra`) and `native::export_words` reads them back
+  (`ExportSig::with_struct_ids`).
+- **In.** A parameter is `const T *`: `Driver::export_struct_in` makes a
+  record of its bytes (`ffi::unpack_struct_from`, the layout the program's
+  start installed), owned for the call. Null fails the call.
+- **Out.** A struct result adds a trailing `T *out` parameter and the C
+  function returns `void`: `export_struct_out` packs the record there
+  (`ffi::pack_struct_into`).
+- **Header.** `--emit` writes a `typedef struct` per extern struct from
+  `Pipeline::archived_struct_layouts`, the layout the runtime uses (C's
+  natural alignment).
+
+## Phase 3: several runtimes, teardown, heap limit
+
+```c
+coil_runtime *a = coil_runtime_new();       /* attached to this thread */
+coil_runtime *b = coil_runtime_new();       /* now b is */
+coil_runtime_set_heap_limit(b, 64 << 20);
+coil_thread_attach(a);  add(5);              /* a's statics */
+coil_thread_attach(b);  add(1);              /* b's own */
+coil_runtime_free(a);                        /* a's handles released, drops run */
+```
+
+- **Several runtimes.** `coil_runtime_new` may run any number of times. The
+  linked code installs once (`INSTALLED` in `coil-rt`); the first runtime
+  keeps the native code (`embed::LINKED_CODE`) and later ones start on the
+  same (`native::install_shared_for_next_run`). Each has its own heap,
+  statics, finalizers and handles. A runtime's calls run on the thread it is
+  attached to; the host keeps one thread in a runtime at a time.
+- **Handles per runtime.** `embed::RUNTIMES` holds each runtime's table by
+  id (ids are never reused). A handle is its slot's index plus one in bits
+  0-23, the slot's generation in bits 24-47 and the runtime's id in bits
+  48-63. A handle passed to another runtime's call, or to a freed runtime's,
+  names nothing: the call fails (0, `coil_last_error`). The running
+  runtime is the thread-local `embed::CURRENT`, set for each call.
+- **Teardown.** `coil_runtime_free` releases the runtime's live handles,
+  drops their objects (their `drop`s run), runs the remaining finalizers,
+  joins its threads and empties its table slot. Limits are lifted first, so
+  the finalizers run after a call that hit one.
+- **Heap limit.** `coil_runtime_set_heap_limit(rt, bytes)` (0: none) sets
+  the runtime's heap cap (`Runtime::set_heap_cap`). At a safepoint with the
+  heap over it, a full collection runs; if the heap is still over, the call
+  panics with "heap limit exceeded". Interpreted code stops at its next step
+  charge; compiled code charges no fuel, so the collection hook
+  (`Driver::host_collect`) sets the call's trap to `TRAP_BUDGET` and the
+  safepoint (loop headers and entries of bodies that may collect) bails
+  right after it. `coil_runtime_clear_panic` re-arms the limit.
+- **Not yet.** A step budget: compiled code has no step polls, and adding
+  them to every loop header costs the hot path; it waits for phase 5's
+  per-frame work. Run-time grants (a runtime's own `--allow-*`): the grants
+  are checked when the program is built. The frozen arena
+  (`machine::frozen`, what `thread::Shared<T>` values live in) is one per
+  process and lives until exit, so a runtime's shared values outlive
+  `coil_runtime_free`.
+
+## Phase 4: loading a `.ccoil` on the JIT, reload in place
+
+```c
+coil_runtime *rt = coil_runtime_load("game.ccoil");     /* coil compile game.coil -o game.ccoil */
+int64_t (*add)(int64_t) = (int64_t (*)(int64_t))coil_runtime_lookup(rt, "add");
+add(1);
+coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: look the entries up again */
+```
+
+- **Library.** `coil-load` is a second runtime library (`libcoil_load.a`):
+  the runtime, Cranelift and the JIT, no compiler. It defines
+  `coil_runtime_load`, `coil_runtime_reload` and a `coil_export_lookup`
+  that searches the attached runtime. The rest of the C API is shared with
+  `coil-rt` through `coil_cli::embed_api!`, which defines the functions in
+  each library's own crate, so they are its exported symbols. A host links
+  one of the two.
+- **Archive.** 8.27 keeps the program's exports (`ArchivedExport`: C name,
+  function key, `ExportSig` word, struct layout ids), which `coil compile`
+  writes from `Pipeline::exports`. A program without `main` compiles as a
+  library does.
+- **Code.** `coil_native::jit_loaded` JITs the archive's native MIR with
+  `jit_with(.., exports, ..)`: as `aot` does for a library, every extern call
+  goes through the callback trampolines (`Plan::ffi_callbacks`) and
+  `define_exports` makes each export's C entry, which calls
+  `coil_native_export` (now a JIT helper symbol). The code is a
+  `NativeCode` of its own with the module as its keep, so it is freed with
+  the last runtime on it, not leaked as `NativeProgram::install` does.
+- **Start.** `coil_cli::start_loaded_archive` reads and checks the archive
+  and starts it with `Embedded::load`, which installs that code for the run
+  (`install_shared_for_next_run`) instead of the process's linked code. Each
+  loaded runtime has its own code, so a process may load different programs,
+  or one program several times. `coil_runtime_lookup(rt, name)` (shared:
+  a linked runtime's entries come from `coil_aot_exports`) returns an
+  export's entry.
+- **Reload.** `coil_runtime_reload(rt, path)` loads the new build first; on
+  failure `rt` runs the old one still and the call returns 0.
+  `Embedded::replace_with` then moves the new runtime into `rt`'s place (the
+  host's pointer and the thread's attachment stay valid) and shuts the old
+  one down as `coil_runtime_free` would: its finalizers run, its handles and
+  entries name nothing, and its code is freed. The heap limit carries over.
+  State does not: the host moves what it keeps through `extern fn`s of its
+  own (save before, restore after), as the plan's handoff.
+- **Not yet.** A loaded program's FFI loads no library (its dload gate denies
+  all) and imports from the host by table are not there; the interpreter
+  fallback for hosts that forbid JIT; a header of its own for a `.ccoil`
+  (the host declares the entries itself, or includes the header `coil
+  package --emit lib` writes for the same program with `COIL_LOAD`
+  defined, which declares the loader's two functions); the code cache.
 
 ## Phase 2b: extern structs by pointer
 
@@ -179,8 +301,8 @@ The boundary:
 | 1 | `extern fn` exports, runtime lifecycle, `--emit lib` without `main`, header, panics as status (f32 in FFI: #2997, the FFI plan) | done |
 | 2a | Handles to class instances, string results, up to 16 parameters, lookup by name | done |
 | 2b | Extern structs by pointer; an extern struct's name is its record type | done |
-| 3 | Per-runtime state instead of `OnceLock`s, per-runtime frozen arena, teardown, several runtimes, budgets and run-time grants | |
-| 4 | Loaded modules on the JIT (interpreter fallback), code cache, whole-program hot reload | |
+| 3 | Several runtimes, per-runtime handles, teardown, heap limit (step budget, run-time grants and a per-runtime frozen arena are left: see phase 3) | done |
+| 4 | Loaded programs on the JIT, whole-program reload in place (interpreter fallback, host import table and code cache are left: see phase 4) | done |
 | 5 | Host job-system hook, `workers = 0`, bounded cycle collection per frame, allocator hooks, stats | |
 | 6 | spool `kind = "lib"` / `"module"`, debug server for loaded modules, DWARF for AOT objects | |
 

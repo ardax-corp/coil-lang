@@ -16,7 +16,7 @@ use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 pub const ARCHIVE_MAJOR: u16 = 8;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 26;
+pub const ARCHIVE_MINOR: u16 = 27;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -472,6 +472,35 @@ pub struct ArchivedProgram {
     /// Every body's typed MIR. The bytes are `compiler::native_mir::archive`'s
     /// format, opaque to this crate.
     pub native_mir: Vec<u8>,
+    /// The program's `extern fn`s, for a host that loads the archive and
+    /// calls them (docs/internals/embedding.md, phase 4).
+    pub exports: Vec<ArchivedExport>,
+}
+
+/// An `extern fn` as an archive keeps it ([`crate::ExportedFn`]).
+#[derive(Clone, Debug, PartialEq, Eq, Archive, Serialize, Deserialize)]
+#[rkyv(compare(PartialEq))]
+pub struct ArchivedExport {
+    /// Its C name.
+    pub symbol: String,
+    /// Its function table key.
+    pub function: String,
+    /// Its [`crate::ExportSig`] word.
+    pub sig: u64,
+    /// Its structs' layout ids ([`crate::ExportSig::struct_ids`]).
+    pub struct_ids: Vec<u32>,
+}
+
+impl ArchivedExport {
+    pub fn new(x: &crate::ExportedFn) -> Option<Self> {
+        Some(Self { symbol: x.symbol.clone(), function: x.function.clone(), sig: x.sig.encode()?, struct_ids: x.sig.struct_ids() })
+    }
+
+    /// The export it keeps; `None` for a signature this build cannot read.
+    pub fn exported(&self) -> Option<crate::ExportedFn> {
+        let sig = crate::ExportSig::decode(self.sig)?.with_struct_ids(&self.struct_ids)?;
+        Some(crate::ExportedFn { symbol: self.symbol.clone(), function: self.function.clone(), sig })
+    }
 }
 
 /// Failed `.ccoil` / embed envelope access.
@@ -604,6 +633,7 @@ mod tests {
             startup: vec![crate::StartupOp::Init { entry: 3, slot: 1 }],
             main: Some(4),
             native_mir: vec![1, 2],
+            exports: Vec::new(),
         };
         rkyv::to_bytes::<rkyv::rancor::Error>(&p).unwrap().to_vec()
     }
