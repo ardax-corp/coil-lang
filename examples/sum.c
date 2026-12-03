@@ -491,3 +491,11 @@ void sum_free(void *p) {
 int64_t sum_free_count(void) {
     return sum_freed;
 }
+
+/* Run `cb(n)`, then fill `buf` with `v`: `cb` may make extern calls of
+   its own, with buffers of its own, while this call holds `buf`. */
+int64_t fill_after_cb(uint8_t *buf, int64_t n, int64_t v, int64_fn_int64 cb) {
+    int64_t r = cb(n);
+    for (int64_t i = 0; i < n; i++) buf[i] = (uint8_t)v;
+    return r;
+}
