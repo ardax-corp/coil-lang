@@ -1,0 +1,68 @@
+// Threads: a job system on an `Atomic` and a `SharedBuffer`.
+//
+// Four workers take the next job number from an `Atomic` until none is
+// left and write each result into its own element of a `SharedBuffer`,
+// so a fast worker simply takes more jobs.
+//
+// @output 10000 jobs, longest: 261 steps from 6171
+
+use io::sync::println;
+use string::format;
+use thread::{spawn, join, Atomic, SharedBuffer, Thread};
+
+// The cost of job `j`: how many steps the Collatz sequence from `j + 1`
+// takes to reach 1.
+fn steps(int j) -> int {
+    let n = j + 1;
+    let count = 0;
+    while n != 1 {
+        n = if n % 2 == 0 {
+            n / 2
+        } else {
+            3 * n + 1
+        };
+        count = count + 1;
+    }
+    return count;
+}
+
+// Take the next job until none is left, and write its result in place.
+fn work(Atomic next, SharedBuffer<int> results) -> int {
+    let done = 0;
+    let j = next.add(1);
+    while j < results.len() {
+        results.set(j, steps(j));
+        done = done + 1;
+        j = next.add(1);
+    }
+    return done;
+}
+
+fn main() {
+    let jobs = 10000;
+    let next = Atomic::new(0);
+    let results: SharedBuffer<int> = SharedBuffer::new(jobs);
+    let workers: Vec<Thread<int>> = [];
+    for w in 0..4 {
+        match spawn(fn (int _) use (next, results) => work(next, results), w) {
+            Ok(t) => workers.push(t),
+            Err(e) => panic "spawn failed: " + e.show(),
+        }
+    }
+    let done = 0;
+    for t in workers {
+        match join(t) {
+            Ok(n) => done = done + n,
+            Err(e) => panic "a worker failed: " + e.show(),
+        }
+    }
+    let longest = 0;
+    let at = 0;
+    for j in 0..jobs {
+        if results.get(j) > longest {
+            longest = results.get(j);
+            at = j + 1;
+        }
+    }
+    println(format("%i jobs, longest: %i steps from %i", done, longest, at))?;
+}
