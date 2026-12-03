@@ -752,16 +752,23 @@ impl Inliner<'_> {
         // parent still reads it. A result packed into the call's trait
         // object stays a node of its own: its pack is keyed on it (#1757).
         let packed = packs(&self.body.expr(call).ty, &self.body.expr(tail).ty);
-        let kind = if stmts.is_empty() && !packed {
-            let kind = self.body.expr(tail).kind.clone();
+        // A bare result keeps its place in the callee's scope, so a trap in
+        // it names the callee's frame (#2887).
+        let (kind, place) = if stmts.is_empty() && !packed {
+            let t = self.body.expr(tail);
+            let (kind, place) = (t.kind.clone(), (t.src.unwrap_or(t.span), t.scope));
             self.tombstone(tail);
-            kind
+            (kind, Some(place))
         } else {
-            HirKind::Block { stmts, tail: Some(tail) }
+            (HirKind::Block { stmts, tail: Some(tail) }, None)
         };
         let e = &mut self.body.exprs[call.0 as usize];
         e.kind = kind;
         e.node = None;
+        // Its span stays the call's: side tables find the node by it.
+        if let Some((src, scope)) = place {
+            (e.src, e.scope) = (Some(src), scope);
+        }
     }
 
     /// Reads only locals and literals, with no effect and no trap.
