@@ -1,0 +1,101 @@
+// `thread::Atomic`: an `int` cell every thread reads and writes in place;
+// the handle crosses `spawn`, captures and channels as one word
+// (`docs/internals/send-sync.md`, "Atomic").
+use tests::assert;
+use thread::{spawn, join, channel, send, recv, Atomic, Thread};
+
+test("load, store, add, swap and compare_exchange") {
+    let a = Atomic::new(5);
+    assert!(a.load() == 5);
+    a.store(7);
+    assert!(a.add(3) == 7);
+    assert!(a.load() == 10);
+    assert!(a.swap(1) == 10);
+    assert!(a.compare_exchange(1, 4) == Ok(1));
+    assert!(a.compare_exchange(1, 9) == Err(4));
+    assert!(a.load() == 4);
+    assert!(a.add(-6) == 4);
+    assert!(a.load() == -2);
+}
+
+test("add wraps on overflow") {
+    let a = Atomic::new(9223372036854775807);
+    let _ = a.add(1);
+    assert!(a.load() == -9223372036854775807 - 1);
+}
+
+test("a copy of the handle names the same cell") {
+    let a = Atomic::new(0);
+    let b = a;
+    let _ = b.add(2);
+    assert!(a.load() == 2);
+}
+
+fn bump(Atomic a, int times) -> int {
+    let i = 0;
+    while i < times {
+        let _ = a.add(1);
+        i += 1;
+    }
+    return times;
+}
+
+test("four threads add to one counter") {
+    let hits = Atomic::new(0);
+    let ts: Vec<Thread<int>> = [];
+    let w = 0;
+    while w < 4 {
+        match spawn(fn (int n) use (hits) => bump(hits, n), 1000) {
+            Result::Ok(t) => ts.push(t),
+            Result::Err(_) => panic "spawn failed",
+        }
+        w += 1;
+    }
+    let done = 0;
+    for t in ts {
+        done += join(t).ok() ?? 0;
+    }
+    assert!(done == 4000);
+    assert!(hits.load() == 4000);
+}
+
+test("as a spawn argument and over a channel") {
+    let a = Atomic::new(1);
+    let t = match spawn(fn (Atomic c) => c.add(10), a) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    assert!((join(t).ok() ?? -1) == 1);
+    assert!(a.load() == 11);
+    let (tx, rx) = channel()?;
+    send(tx, a)?;
+    let got: Atomic = recv(rx)?;
+    got.store(42);
+    assert!(a.load() == 42);
+}
+
+fn double(Atomic v, int n) -> int {
+    while true {
+        let cur = v.load();
+        if v.compare_exchange(cur, cur * 2).is_ok() {
+            return n;
+        }
+    }
+}
+
+test("a compare_exchange loop doubles from several threads") {
+    let v = Atomic::new(1);
+    let ts: Vec<Thread<int>> = [];
+    let w = 0;
+    while w < 3 {
+        match spawn(fn (int n) use (v) => double(v, n), w) {
+            Result::Ok(t) => ts.push(t),
+            Result::Err(_) => panic "spawn failed",
+        }
+        w += 1;
+    }
+    for t in ts {
+        let _ = join(t);
+    }
+    assert!(v.load() == 8);
+}

@@ -1310,6 +1310,20 @@ impl Checker {
             }
             "ffi_f32_bits" => Ty::fun(&[float()], int()),
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
+            "thread_atomic_new" | "thread_atomic_load" | "thread_atomic_store" | "thread_atomic_add"
+            | "thread_atomic_swap" | "thread_atomic_cas" => {
+                // `thread::Atomic`'s cell: a `Mutex<int>` handle whose
+                // atomic `int` the calls read and write (`prelude::thread`).
+                use crate::typechecking::ty::mutex_ty;
+                let cell = mutex_ty(int());
+                return Scheme::mono(match registry {
+                    "thread_atomic_new" => Ty::fun(&[int()], cell),
+                    "thread_atomic_load" => Ty::fun(&[cell], int()),
+                    "thread_atomic_store" => Ty::fun(&[cell, int()], unit_ty()),
+                    "thread_atomic_cas" => Ty::fun(&[cell, int(), int()], int()),
+                    _ => Ty::fun(&[cell, int()], int()),
+                });
+            }
             "thread_freeze" => {
                 // `prelude::thread::freeze`: the value, frozen (`Shared::new`).
                 let t = self.counter.fresh();
