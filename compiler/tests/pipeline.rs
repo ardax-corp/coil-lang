@@ -819,6 +819,46 @@ fn main() {
 }
 
 #[test]
+fn a_store_takes_the_owner_of_a_word_it_last_uses() {
+    let src = r#"
+class Cell {
+    pub n: int,
+    pub next: Option<Cell>,
+}
+fn fill(int n) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(new Cell(i, None));
+        i += 1;
+    }
+    return out;
+}
+fn link(Cell head, int n) -> Cell {
+    head.next = Some(new Cell(n, None));
+    return head;
+}
+fn main() {
+    let v = fill(3);
+    let _ = link(v[0], 4);
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_auto_par(false);
+    let compiled = compile(&mut pipeline, src).expect("stores compile");
+    let pushes: Vec<bool> = compiled.insts("fill").filter_map(|i| match i {
+        MirInst::ArrayPush { owned, .. } => Some(*owned),
+        _ => None,
+    }).collect();
+    assert!(!pushes.is_empty() && pushes.iter().all(|&o| o), "fill's push counts the new cell: {pushes:?}\n{}", compiled.body("fill"));
+    let fields: Vec<bool> = compiled.insts("link").filter_map(|i| match i {
+        MirInst::HeapFieldStore { owned, scalar: false, .. } => Some(*owned),
+        _ => None,
+    }).collect();
+    assert!(!fields.is_empty() && fields.iter().all(|&o| o), "link's store counts the new cell: {fields:?}\n{}", compiled.body("link"));
+}
+
+#[test]
 fn panic_aborts_and_writes_message() {
     let mut pipeline = message_only_pipeline();
     let compiled = compile(
