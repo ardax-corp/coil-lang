@@ -1,0 +1,49 @@
+// Hit bench for slice locals that are only read: cut 500k fixed-width
+// fields out of a decoded text and test each with `len`, `[i]` and `==` a
+// literal. Read in place, a field makes no string object (plan step 3).
+use io::stdout;
+use io::sync::write_all;
+use string::{format, from_bytes, slice_bytes, to_bytes};
+
+fn text(int n) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(
+            (if i % 8 == 7 {
+                32
+            } else {
+                97 + i % 3
+            }) as byte,
+        );
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn cut(string s, int a, int e) -> string {
+    return match slice_bytes(s, a, e) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "",
+    };
+}
+
+fn count(string t) -> int {
+    let hits = 0;
+    let at = 0;
+    while at + 8 <= t.len() {
+        let f = cut(t, at, at + 7);
+        if f.len() == 7 && f[0] == "a" && f == "abcabca" {
+            hits = hits + 1;
+        }
+        at = at + 8;
+    }
+    return hits;
+}
+
+fn main() {
+    let _ = write_all(stdout(), to_bytes(format("%i\n", count(text(4000000)))));
+}
