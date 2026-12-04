@@ -2676,8 +2676,22 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             stmts.push(body);
             body = self.synth(b, span, HirKind::Block { stmts, tail: None }, Some(coil_ty::unit()));
         }
-        if matches!(info.as_ref().map(|i| &i.kind), Some(ForInKind::Bound)) {
-            return self.bound_for_in(b, node, pat, iter, body, item_ty);
+        // An `Iterator` of a non-generic class steps through its `next` as a
+        // call the inliner can splice (string-slices step 4); a generic
+        // one's `next` needs the instance the loop's own lowering plans.
+        let ground_iter = self.ty_at(b, iter).is_some_and(|t| matches!(strip_readonly(&t), Ty::Con(_)));
+        if matches!(info.as_ref().map(|i| &i.kind), Some(ForInKind::Bound))
+            || ground_iter
+                && matches!(
+                    info.as_ref().map(|i| &i.kind),
+                    Some(ForInKind::Custom { into_iter_fqn: None, next_fqn: Some(_), counted: None })
+                )
+        {
+            let next = match info.as_ref().map(|i| &i.kind) {
+                Some(ForInKind::Custom { next_fqn: Some(f), .. }) => Some(f.clone()),
+                _ => None,
+            };
+            return self.bound_for_in(b, node, pat, iter, body, item_ty, next);
         }
         self.emit_ty(
             b,
@@ -2723,9 +2737,22 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
     /// `for pat in it` over a type parameter's `Iterator` bound (#2820):
     /// `loop { match it.next() { Some(pat) => body, _ => break } }`, the
     /// `next` a dictionary call the checker recorded at the iterable's span.
+    /// With `next_fqn` (an `Iterator` of a non-generic class), `next` is a
+    /// call of that impl method's key instead, flagged `FOR_NEXT` for the
+    /// inliner, its item bound by a `let` first.
     /// A local iterable is the iterator the loop advances, as in a `for`
     /// over any iterator; another value is bound to a temporary first.
-    fn bound_for_in(&mut self, b: &mut BodyBuilder, node: &Output<'_>, pat: HirPat, iter: HirId, body: HirId, item_ty: Option<Ty>) -> HirId {
+    #[allow(clippy::too_many_arguments)]
+    fn bound_for_in(
+        &mut self,
+        b: &mut BodyBuilder,
+        node: &Output<'_>,
+        pat: HirPat,
+        iter: HirId,
+        body: HirId,
+        item_ty: Option<Ty>,
+        next_fqn: Option<String>,
+    ) -> HirId {
         let span = b.body.expr(iter).span;
         let it_ty = self.ty_at(b, iter);
         let mut stmts = Vec::new();
@@ -2739,13 +2766,36 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         };
         let recv = self.synth(b, span, HirKind::Local(it), it_ty);
         let opt = item_ty.map(coil_ty::option_ty);
-        let next = self.synth(b, span, HirKind::Call { callee: Callee::Method { name: "next".to_string() }, args: vec![recv] }, opt);
+        let callee = match next_fqn {
+            Some(name) => Callee::Named { name, def: None, overload: None },
+            None => Callee::Method { name: "next".to_string() },
+        };
+        let stepped = matches!(callee, Callee::Named { .. });
+        let next = self.synth(b, span, HirKind::Call { callee, args: vec![recv] }, opt);
+        if stepped {
+            b.body.exprs[next.0 as usize].flags.insert(HirFlags::FOR_NEXT);
+        }
         let stop = self.synth(b, span, HirKind::Break, Some(coil_ty::never()));
         let arms = vec![
             HirArm { pat: self.variant_pat(common::BUILTIN_OPTION_ENUM, "Some", HirPatFields::Tuple(vec![pat])), body },
             HirArm { pat: HirPat::Wild, body: stop },
         ];
-        let step = self.synth(b, span, HirKind::Match { scrutinee: next, arms }, Some(coil_ty::unit()));
+        // A stepped `next` binds its item to a temp first: the inliner
+        // splices a call that is a `let`'s value, not one nested in a
+        // `match` (it does not hoist a nested call with a heap result).
+        let (scrutinee, bind) = if stepped {
+            let opt_ty = b.body.expr(next).ty.clone();
+            let t = b.temp("for$next", opt_ty.clone());
+            let bind = self.synth(b, span, HirKind::Let { local: t, init: Some(next) }, Some(coil_ty::unit()));
+            (self.synth(b, span, HirKind::Local(t), opt_ty), Some(bind))
+        } else {
+            (next, None)
+        };
+        let step = self.synth(b, span, HirKind::Match { scrutinee, arms }, Some(coil_ty::unit()));
+        let step = match bind {
+            Some(bind) => self.synth(b, span, HirKind::Block { stmts: vec![bind, step], tail: None }, Some(coil_ty::unit())),
+            None => step,
+        };
         stmts.push(self.synth(b, span, HirKind::Loop { body: step }, Some(coil_ty::unit())));
         self.emit_ty(b, node, HirKind::Block { stmts, tail: None }, Some(coil_ty::unit()))
     }
