@@ -510,7 +510,7 @@ impl Heap {
     pub(super) fn rc_object_of_kind(&self, v: Value, kind: u8) -> Option<Object> {
         if kind == common::WORD_POINTER {
             let addr = v.heap_addr() & !1;
-            if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
+            if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
                 return None;
             }
             // SAFETY: a pointer word in the slab's range is a live object's
@@ -790,7 +790,7 @@ impl Heap {
             let v = unsafe { *ptr.add(i) };
             let o = if let Some(sf) = &strings {
                 let addr = v.heap_addr() & !1;
-                if addr == 0 || !addr.is_multiple_of(8) {
+                if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) {
                     continue;
                 }
                 if !self.slab.may_contain(addr) {
@@ -995,7 +995,7 @@ impl Heap {
     #[inline(always)]
     fn rc_typed(&self, v: Value) -> Option<Object> {
         let addr = v.heap_addr() & !1;
-        if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
+        if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: the slab's span stays mapped and the word names a slot start.
@@ -1101,7 +1101,7 @@ impl Heap {
             let kind = common::packed_word_kind(kinds, i);
             let o = if kind == common::WORD_POINTER {
                 let addr = v.heap_addr() & !1;
-                if addr == 0 || !addr.is_multiple_of(8) || !((lo..hi).contains(&addr) || crate::memory::published_may_contain(addr)) {
+                if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !((lo..hi).contains(&addr) || crate::memory::published_may_contain(addr)) {
                     continue;
                 }
                 // SAFETY: a pointer word in a heap's span names a live

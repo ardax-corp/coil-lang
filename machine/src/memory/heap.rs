@@ -1661,7 +1661,7 @@ impl Heap {
     /// which a typed word does not need. `None` for anything else.
     #[inline]
     pub fn fn_at(&self, addr: u64) -> Option<Gc<ObjFn>> {
-        if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
+        if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: the slab's range stays mapped and a function value's
@@ -1684,7 +1684,7 @@ impl Heap {
     /// reads a function. `None` for anything else.
     #[inline]
     pub fn str_at(&self, addr: u64) -> Option<RefString> {
-        if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
+        if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: as in `fn_at`: a string value's word is a slot start in
@@ -1700,7 +1700,7 @@ impl Heap {
     /// `None` for anything else.
     #[inline]
     pub fn array_at(&self, addr: u64) -> Option<Gc<ObjArray>> {
-        if addr == 0 || !addr.is_multiple_of(8) || !self.typed_may_contain(addr) {
+        if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
             return None;
         }
         // SAFETY: as in `str_at`: an array value's word is a slot start in
