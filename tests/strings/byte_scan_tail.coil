@@ -1,0 +1,131 @@
+// A scan whose loop stops at a bound inside its string or byte array (a
+// parser's field, `while i < j`) tests the last lanes before the bound one
+// at a time inside the scan (`coil-native` `scan_in_place`). Each loop is
+// checked with a mark at every position around the bound, from every
+// start, with the bound at every distance from the end of the bytes.
+use tests::assert;
+use string::to_bytes;
+
+fn find_to(string s, int from, int to) -> int {
+    let i = from;
+    while i < to {
+        if s[i] == "," {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_to_vec(Vec<byte> s, int from, int to) -> int {
+    let i = from;
+    while i < to {
+        if s[i] == 44 as byte {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Lines and the last newline in `from..to`, as a CSV parser advances.
+fn lines_to(Vec<byte> s, int from, int to) -> (int, int) {
+    let i = from;
+    let lines = 0;
+    let last = -1;
+    while i < to {
+        if s[i] == 10 as byte {
+            lines = lines + 1;
+            last = i;
+        }
+        i = i + 1;
+    }
+    return (lines, last);
+}
+
+/// How many bytes at `a` and `b` agree, up to `max`: two streams.
+fn match_len(string s, int a, int b, int max) -> int {
+    let k = 0;
+    while k < max && s[a + k] == s[b + k] {
+        k = k + 1;
+    }
+    return k;
+}
+
+/// `n` bytes of `x` with `mark` at `at` (none when `at` is out of range).
+fn with_mark(int n, int at, string mark) -> string {
+    let s = "";
+    let i = 0;
+    while i < n {
+        s = s + if i == at {
+            mark
+        } else {
+            "x"
+        };
+        i = i + 1;
+    }
+    return s;
+}
+
+test("a mark before, at and past the bound") {
+    let n = 80;
+    for to in [0, 1, 15, 16, 17, 31, 40, 63, 64, 65, 79, 80] {
+        let at = 0;
+        while at < n {
+            let s = with_mark(n, at, ",");
+            let v = to_bytes(s);
+            for from in [0, 1, to - 17, to - 16, to - 15, to - 3, to - 1, to] {
+                if from >= 0 && from <= n {
+                    let want = if from <= at && at < to {
+                        at
+                    } else {
+                        -1
+                    };
+                    assert!(find_to(s, from, to) == want);
+                    assert!(find_to_vec(v, from, to) == want);
+                }
+            }
+            at = at + 1;
+        }
+    }
+}
+
+test("newlines counted up to the bound") {
+    let s = to_bytes("ab\ncd,ef\n\ngh,ij,kl\nmn,op,qr,st,uv,wx,yz\n0123456789\n");
+    let to = 0;
+    while to <= s.len() {
+        let from = 0;
+        while from <= to {
+            let lines = 0;
+            let last = -1;
+            let k = from;
+            while k < to {
+                if s[k] == 10 as byte {
+                    lines = lines + 1;
+                    last = k;
+                }
+                k = k + 1;
+            }
+            let (got_lines, got_last) = lines_to(s, from, to);
+            assert!(got_lines == lines);
+            assert!(got_last == last);
+            from = from + 1;
+        }
+        to = to + 1;
+    }
+}
+
+test("two streams agree up to the bound") {
+    let a = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let s = a + a;
+    let max = 0;
+    while max <= a.len() {
+        assert!(match_len(s, 0, a.len(), max) == max);
+        assert!(match_len(s, 1, a.len(), max) == 0 || max == 0);
+        max = max + 1;
+    }
+    let t = a + "abcdefghij!" + a;
+    assert!(match_len(t, 0, a.len(), 20) == 10);
+    assert!(match_len(t, 0, a.len(), 10) == 10);
+    assert!(match_len(t, 0, a.len(), 9) == 9);
+}
