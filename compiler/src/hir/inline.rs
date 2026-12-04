@@ -197,7 +197,7 @@ pub fn one_exit(mut body: HirBody) -> Option<HirBody> {
 pub fn single_exit(callee: &HirBody) -> Option<HirBody> {
     let root = callee.root?;
     let returns = callee.exprs.iter().filter(|e| matches!(e.kind, HirKind::Return(_))).count();
-    if returns < 2 {
+    if returns == 0 {
         return None;
     }
     let mut b = callee.clone();
