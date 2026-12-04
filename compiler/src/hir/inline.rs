@@ -331,6 +331,37 @@ fn has_return(b: &HirBody, e: HirId) -> bool {
     found
 }
 
+/// A match arm whose body is a bare expression with a call in it gets a
+/// block around it, so its calls have a statement to hoist into, as an
+/// arm written `{ ... }` does (`Bin(op, l, r) => apply(op, eval(l), eval(r))`).
+fn wrap_arms(b: &mut HirBody) {
+    for i in 0..b.exprs.len() {
+        let HirKind::Match { arms, .. } = &b.exprs[i].kind else {
+            continue;
+        };
+        let bare: Vec<(usize, HirId)> = arms
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !matches!(b.expr(a.body).kind, HirKind::Block { .. }))
+            .filter(|(_, a)| {
+                let mut call = false;
+                b.visit(a.body, &mut |x| call |= matches!(x.kind, HirKind::Call { .. }));
+                call
+            })
+            .map(|(k, a)| (k, a.body))
+            .collect();
+        for (k, body) in bare {
+            let e = b.expr(body);
+            let block = HirExpr { kind: HirKind::Block { stmts: Vec::new(), tail: Some(body) }, node: None, flags: HirFlags::default(), src: None, ..e.clone() };
+            let id = b.push(block);
+            let HirKind::Match { arms, .. } = &mut b.exprs[i].kind else {
+                unreachable!()
+            };
+            arms[k].body = id;
+        }
+    }
+}
+
 fn push_block(b: &mut HirBody, stmts: Vec<HirId>, tail: Option<HirId>, ty: Option<ty::Ty>, span: super::Span) -> HirId {
     b.push_new(HirKind::Block { stmts, tail }, ty, span)
 }
@@ -351,9 +382,12 @@ pub fn inline_calls<'a>(
     if caller.exprs.iter().any(|e| matches!(e.kind, HirKind::Defer { .. })) {
         return None;
     }
+    let mut body = caller.clone();
+    wrap_arms(&mut body);
+    let original = body.exprs.len();
     let mut b = Inliner {
-        body: caller.clone(),
-        original: caller.exprs.len(),
+        body,
+        original,
         sites: 0,
         spliced: Vec::new(),
         clear: Vec::new(),
@@ -369,12 +403,12 @@ pub fn inline_calls<'a>(
     // Nodes in a loop's body: a spliced heap local there is rebound on
     // the next trip, as the loop's own locals are, and is not cleared.
     let mut looped = vec![false; b.original];
-    let mut todo: Vec<(HirId, bool)> = caller.root.into_iter().map(|r| (r, false)).collect();
+    let mut todo: Vec<(HirId, bool)> = b.body.root.into_iter().map(|r| (r, false)).collect();
     while let Some((id, in_loop)) = todo.pop() {
         if !std::mem::replace(&mut live[id.0 as usize], true) {
             looped[id.0 as usize] = in_loop;
-            let inner = in_loop || matches!(caller.expr(id).kind, HirKind::Loop { .. } | HirKind::ForIn { .. });
-            todo.extend(caller.children(id).map(|c| (c, inner)));
+            let inner = in_loop || matches!(b.body.expr(id).kind, HirKind::Loop { .. } | HirKind::ForIn { .. });
+            todo.extend(b.body.children(id).map(|c| (c, inner)));
         }
     }
     for (i, live) in live.into_iter().enumerate() {
