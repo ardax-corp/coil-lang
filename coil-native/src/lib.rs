@@ -3662,7 +3662,7 @@ struct Lower<'a> {
     /// is never written once made; a value the body also reads or writes
     /// as a class's fields is left out.
     payload_views: HashMap<ValueId, (Variable, Variable)>,
-    /// The `tag | payload length << 32` word of each [`Self::payload_views`]
+    /// The tag of each [`Self::payload_views`]
     /// scrutinee, taken at its first tag test after the value is defined
     /// ([`UNKNOWN_TAG`] until then): a match's later arm tests compare it
     /// without reading the object's layout again.
@@ -8559,18 +8559,47 @@ impl<'a> Lower<'a> {
         self.b.block_params(done)[0]
     }
 
-    /// [`Self::enum_tag_word`] of `o`, read once per value: the word `var`
-    /// holds when a tag test of `o` ran before, else read and kept there.
-    fn cached_tag_word(&mut self, o: cranelift_codegen::ir::Value, view: Option<(Variable, Variable)>, var: Variable) -> cranelift_codegen::ir::Value {
+    /// Enum object `o`'s tag, read in place, or from
+    /// `coil_native_enum_tag` for anything else (`0`, another kind), which
+    /// bails when `o` is not an enum.
+    fn enum_tag(&mut self, o: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let o = self.coerce(o, types::I64);
+        let l = machine::native::product_slots();
+        let flags = MemFlagsData::trusted();
+        let (kind, read, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(done, types::I64);
+        self.b.ins().brif(o, kind, &[], slow, &[]);
+        self.b.switch_to_block(kind);
+        let k = self.b.ins().uload8(types::I64, flags, o, l.kind_at as i32);
+        let is_enum = self.b.ins().icmp_imm_s(IntCC::Equal, k, i64::from(l.enum_kind));
+        self.b.ins().brif(is_enum, read, &[], slow, &[]);
+        self.b.switch_to_block(read);
+        let tag = self.b.ins().uload32(flags, o, l.enum_tag_at as i32);
+        self.b.ins().jump(done, &[tag.into()]);
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let call = self.b.ins().call(self.enum_tag, &[o]);
+        let tl = self.b.inst_results(call)[0];
+        let not_enum = self.b.ins().icmp_imm_s(IntCC::Equal, tl, -1);
+        self.bail_if(not_enum, TRAP_HELPER);
+        let tag = self.b.ins().band_imm_u(tl, 0xffff_ffff);
+        self.b.ins().jump(done, &[tag.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+
+    /// [`Self::enum_tag`] of `o`, read once per value: the tag `var` holds
+    /// when a tag test of `o` ran before, else read and kept there.
+    fn cached_enum_tag(&mut self, o: cranelift_codegen::ir::Value, var: Variable) -> cranelift_codegen::ir::Value {
         let (read, done) = (self.b.create_block(), self.b.create_block());
         self.b.append_block_param(done, types::I64);
         let known = self.b.use_var(var);
         let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, known, UNKNOWN_TAG);
         self.b.ins().brif(unknown, read, &[], done, &[known.into()]);
         self.b.switch_to_block(read);
-        let tl = self.enum_tag_word(o, view);
-        self.b.def_var(var, tl);
-        self.b.ins().jump(done, &[tl.into()]);
+        let t = self.enum_tag(o);
+        self.b.def_var(var, t);
+        self.b.ins().jump(done, &[t.into()]);
         self.b.switch_to_block(done);
         self.b.block_params(done)[0]
     }
@@ -10306,22 +10335,37 @@ impl<'a> Lower<'a> {
                         self.b.ins().brif(err, t, &[], n, &[]);
                     }
                     _ => {
-                        // A boxed enum: `tag | payload length << 32`. A tag
-                        // match with another payload width than the arm
-                        // binds is left to the runtime.
+                        // A boxed enum: its tag first. On a hit, an arm of
+                        // at most `ENUM_INLINE_ARITY` words knows where they
+                        // are (the runtime keeps those inline, and the
+                        // length is the arm's); a wider one, or a runtime
+                        // that checks its objects, reads the length and
+                        // leaves another width than the arm binds to the
+                        // runtime.
                         let view = self.payload_views.get(scrutinee).copied();
-                        let tl = match self.tag_views.get(scrutinee).copied() {
-                            Some(var) => self.cached_tag_word(s, view, var),
-                            None => self.enum_tag_word(s, view),
+                        let t = match self.tag_views.get(scrutinee).copied() {
+                            Some(var) => self.cached_enum_tag(s, var),
+                            None => self.enum_tag(s),
                         };
-                        let low = self.b.ins().band_imm_u(tl, 0xffff_ffff);
-                        let hit = self.b.ins().icmp_imm_s(IntCC::Equal, low, i64::from(*tag));
+                        let hit = self.b.ins().icmp_imm_s(IntCC::Equal, t, i64::from(*tag));
                         let check = self.b.create_block();
                         self.b.ins().brif(hit, check, &[], en, &[]);
                         self.b.switch_to_block(check);
-                        let n = self.b.ins().ushr_imm_u(tl, 32);
-                        let other = self.b.ins().icmp_imm_s(IntCC::NotEqual, n, payloads.len() as i64);
-                        self.bail_if(other, TRAP_HELPER);
+                        let l = machine::native::product_slots();
+                        if l.inline_stores && payloads.len() <= machine::ENUM_INLINE_ARITY {
+                            if let Some((vp, vn)) = view {
+                                let o = self.coerce(s, types::I64);
+                                let ptr = self.b.ins().iadd_imm_s(o, i64::from(l.inline_slots_at));
+                                let n = self.b.ins().iconst(types::I64, payloads.len() as i64);
+                                self.b.def_var(vp, ptr);
+                                self.b.def_var(vn, n);
+                            }
+                        } else {
+                            let tl = self.enum_tag_word(s, view);
+                            let n = self.b.ins().ushr_imm_u(tl, 32);
+                            let other = self.b.ins().icmp_imm_s(IntCC::NotEqual, n, payloads.len() as i64);
+                            self.bail_if(other, TRAP_HELPER);
+                        }
                         self.b.ins().jump(et, &[]);
                     }
                 }
@@ -10345,7 +10389,7 @@ impl<'a> Lower<'a> {
 }
 
 /// A [`Lower::tag_views`] word no tag test has taken yet: no enum's tag
-/// word (that is `-1` for a non-enum, else a tag and length below 2^48).
+/// (a `u32`).
 const UNKNOWN_TAG: i64 = i64::MIN;
 
 /// The objects `f` reaches fields of (a field read, a field store, a
