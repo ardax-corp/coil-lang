@@ -257,6 +257,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         flags.set("is_pic", "true").map_err(|e| e.to_string())?;
         flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
         stack_probes(&mut flags)?;
+        wide_returns(&mut flags)?;
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?
             .finish(settings::Flags::new(flags))
@@ -694,6 +695,7 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     // Profilers and debuggers walk native frames by their frame pointers.
     flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
+    wide_returns(&mut flags)?;
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
     isa_builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
 }
@@ -704,6 +706,14 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
 fn stack_probes(flags: &mut settings::Builder) -> Result<(), String> {
     flags.set("enable_probestack", "true").map_err(|e| e.to_string())?;
     flags.set("probestack_strategy", "inline").map_err(|e| e.to_string())
+}
+
+/// Return the words of a wide direct call past the return registers in a
+/// return area the caller gives (`wide_past_registers.coil`). On aarch64
+/// such signatures run out of return registers, and Cranelift refuses them
+/// without this.
+fn wide_returns(flags: &mut settings::Builder) -> Result<(), String> {
+    flags.set("enable_multi_ret_implicit_sret", "true").map_err(|e| e.to_string())
 }
 
 /// Cranelift's verifier: debug builds, which CI runs over every corpus. It
