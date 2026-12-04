@@ -2029,8 +2029,9 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     // A pad is an extra: a body without one stays pinned to HIR emission.
     if let (Some(pad), Some(native)) = (pad, cx.unwind_native())
         && !pad.caps.keys().any(|l| boxed.contains(l))
-        && let Ok(cleanup) = lower_pad(hir, cx, frame, sites, PadParts { defers: &defers, defer_locals, defer_tags, next_temp, homes: &pad, home_tys: &func.homes, native })
+        && let Ok(mut cleanup) = lower_pad(hir, cx, frame, sites, PadParts { defers: &defers, defer_locals, defer_tags, next_temp, homes: &pad, home_tys: &func.homes, native })
     {
+        super::string_keep::insert(&mut cleanup);
         func.cleanup = Some(Box::new(cleanup));
     }
     func.debug_keep = cx.debugger();
