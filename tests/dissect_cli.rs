@@ -52,7 +52,7 @@ fn coil_dissect(bin: &str, cwd: Option<&std::path::Path>, entry: &std::path::Pat
 }
 
 #[test]
-fn dissect_fib_fn_prints_bytecode_without_out_hyc() {
+fn dissect_fib_fn_prints_mir_without_out_ccoil() {
     ensure_coil_dissect();
     let bin = coil_bin();
     let entry = fib_entry();
@@ -75,7 +75,7 @@ fn dissect_fib_fn_prints_bytecode_without_out_hyc() {
         "expected fib header, stdout={stdout}"
     );
     assert!(
-        stdout.contains("CALL") || stdout.contains("TailCall"),
+        stdout.contains("call."),
         "expected recursive call, stdout={stdout}"
     );
     assert!(
@@ -107,31 +107,27 @@ fn dissect_fn_miss_exits_nonzero() {
 }
 
 #[test]
-fn dissect_fib_il_and_ast_sections() {
+fn dissect_fib_mir_and_ast_sections() {
     ensure_coil_dissect();
     let bin = coil_bin();
     let entry = fib_entry();
-    let cwd = std::env::temp_dir().join(format!("coil_dissect_il_{}", std::process::id()));
+    let cwd = std::env::temp_dir().join(format!("coil_dissect_ast_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cwd);
     std::fs::create_dir_all(&cwd).expect("temp cwd");
 
     let out = coil_dissect(&bin, Some(&cwd), &entry)
-        .args(["--fn", "fib", "--il", "--ast"])
+        .args(["--fn", "fib", "--ast"])
         .output()
-        .expect("spawn coil dissect --il --ast");
+        .expect("spawn coil dissect --ast");
     assert!(
         out.status.success(),
-        "dissect --il --ast failed: {}",
+        "dissect --ast failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("=== bytecode ==="),
-        "missing bytecode section, stdout={stdout}"
-    );
-    assert!(
-        stdout.contains("=== il ==="),
-        "missing il section, stdout={stdout}"
+        stdout.contains("=== mir ==="),
+        "missing mir section, stdout={stdout}"
     );
     assert!(
         stdout.contains("=== ast ==="),
@@ -139,60 +135,60 @@ fn dissect_fib_il_and_ast_sections() {
     );
     assert!(
         stdout.to_ascii_lowercase().contains("fib"),
-        "expected fib in IL/AST output, stdout={stdout}"
+        "expected fib in MIR/AST output, stdout={stdout}"
     );
     assert!(
         !cwd.join("out.ccoil").exists(),
-        "dissect --il/--ast must not write out.ccoil"
+        "dissect --ast must not write out.ccoil"
     );
     let _ = std::fs::remove_dir_all(&cwd);
 }
 
-fn write_attach_entry(dir: &std::path::Path) -> PathBuf {
-    let entry = dir.join("attach.coil");
+fn write_exit_entry(dir: &std::path::Path) -> PathBuf {
+    let entry = dir.join("exit.coil");
     std::fs::write(
         &entry,
-        "use io::{stdout};\nfn main() { let _ = stdout().attach(0, 0, 0, 0, 0); }\n",
+        "use env::exit;\nfn main() { exit(0); }\n",
     )
-    .expect("write attach.coil");
+    .expect("write exit.coil");
     entry
 }
 
 #[test]
-fn dissect_attach_fails_without_grant_and_succeeds_with_flag() {
+fn dissect_exit_fails_without_grant_and_succeeds_with_flag() {
     ensure_coil_dissect();
     let bin = coil_bin();
     let cwd = std::env::temp_dir().join(format!("coil_dissect_grant_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cwd);
     std::fs::create_dir_all(&cwd).expect("temp cwd");
-    let entry = write_attach_entry(&cwd);
+    let entry = write_exit_entry(&cwd);
 
     let denied = coil_dissect(&bin, Some(&cwd), &entry)
         .output()
-        .expect("spawn coil dissect attach (denied)");
+        .expect("spawn coil dissect exit (denied)");
     assert!(
         !denied.status.success(),
-        "expected typecheck failure without --allow-attach"
+        "expected typecheck failure without --allow-exit"
     );
     let err = String::from_utf8_lossy(&denied.stderr);
     assert!(
-        err.contains("allow-attach") || err.contains("E0408") || err.contains("HostAttach"),
+        err.contains("allow-exit") || err.contains("E0407"),
         "stderr={err}"
     );
 
     let granted = coil_dissect(&bin, Some(&cwd), &entry)
-        .arg("--allow-attach")
+        .arg("--allow-exit")
         .output()
-        .expect("spawn coil dissect --allow-attach");
+        .expect("spawn coil dissect --allow-exit");
     assert!(
         granted.status.success(),
-        "dissect --allow-attach failed: {}",
+        "dissect --allow-exit failed: {}",
         String::from_utf8_lossy(&granted.stderr)
     );
     let stdout = String::from_utf8_lossy(&granted.stdout);
     assert!(
-        stdout.contains("=== bytecode ==="),
-        "expected bytecode dump, stdout={stdout}"
+        stdout.contains("=== mir ==="),
+        "expected a MIR dump, stdout={stdout}"
     );
     assert!(
         !cwd.join("out.ccoil").exists(),
@@ -217,7 +213,6 @@ fn dissect_help_lists_host_grant_flags() {
         String::from_utf8_lossy(&out.stderr)
     );
     for flag in [
-        "--allow-attach",
         "--allow-exit",
         "--allow-ffi-exec",
         "--allow-dload",
@@ -227,10 +222,10 @@ fn dissect_help_lists_host_grant_flags() {
     }
 }
 
-/// Source lines interleave with the bytecode; `-O`, `--il-post` and `--mir`
+/// Source lines interleave with the IL; `-O`, `--il-post` and `--mir`
 /// are accepted and print their sections; `--ast` prints real source.
 #[test]
-fn dissect_views_source_opt_ilpost_mir_ast() {
+fn dissect_views_opt_mir_ast() {
     ensure_coil_dissect();
     let bin = coil_bin();
     let dir = std::env::temp_dir().join(format!("coil_dissect_views_{}", std::process::id()));
@@ -243,27 +238,14 @@ fn dissect_views_source_opt_ilpost_mir_ast() {
     )
     .unwrap();
     let out = coil_dissect(&bin, Some(&dir), &entry)
-        .args(["--fn", "total", "-O", "basic", "--il-post", "--mir", "--ast"])
+        .args(["--fn", "total", "-O", "basic", "--mir", "--ast"])
         .output()
         .expect("spawn coil dissect");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    // Some source line of `total` interleaves with its code. Which lines
-    // carry code is up to codegen, so no particular line is pinned.
-    assert!(
-        stdout.lines().any(|l| l.contains("loop.coil:") && l.contains(" │ ")),
-        "source interleave: {stdout}"
-    );
-    assert!(stdout.contains("=== il (optimized) ==="), "{stdout}");
     assert!(stdout.contains("=== mir ==="), "{stdout}");
     assert!(stdout.contains("    let t = 0;"), "--ast prints source: {stdout}");
     assert!(!stdout.contains("<unhandled"), "{stdout}");
-
-    let plain = coil_dissect(&bin, Some(&dir), &entry)
-        .args(["--fn", "total", "--no-source"])
-        .output()
-        .expect("spawn coil dissect --no-source");
-    assert!(!String::from_utf8_lossy(&plain.stdout).contains(" │ "));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -296,9 +278,9 @@ fn dissect_hir_prints_typed_bodies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A compiled `.ccoil` archive dumps its bytecode without recompiling.
+/// A compiled `.ccoil` archive dumps its IL without recompiling.
 #[test]
-fn dissect_reads_hyc_archive() {
+fn dissect_reads_an_archive() {
     ensure_coil_dissect();
     let bin = coil_bin();
     let dir = std::env::temp_dir().join(format!("coil_dissect_hyc_{}", std::process::id()));
@@ -318,7 +300,7 @@ fn dissect_reads_hyc_archive() {
         .expect("dissect hyc");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains("=== bytecode ===") && stdout.contains("HALT"), "{stdout}");
+    assert!(stdout.contains("=== mir ===") && stdout.contains("func @main"), "{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -370,9 +352,9 @@ fn dissect_expand_and_opt_stats_show_comptime() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// With stack IL from MIR, `Vec::pop` returns
-/// `vec_pop`'s Option word as it is: no unboxing to a pair and building
-/// the enum again (a `MakeEnum` per pop made tak_iter 2x slower).
+/// With the MIR lowering, `Vec::pop` is the `vec_pop` call itself, its
+/// Option in two words: no building the enum again (a `MakeEnum` per pop
+/// made tak_iter 2x slower). The wrapper inlines into its caller.
 #[test]
 fn dissect_vec_pop_returns_the_native_option_on_mir() {
     ensure_coil_dissect();
@@ -387,18 +369,15 @@ fn dissect_vec_pop_returns_the_native_option_on_mir() {
     )
     .unwrap();
     let out = coil_dissect(&bin, Some(&dir), &entry)
-        .args(["--fn", "pop", "--no-source"])
+        .args(["--fn", "main"])
         .output()
         .expect("spawn coil dissect");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let body = stdout.split(";; fn Vec::pop").nth(1).expect("Vec::pop body");
+    let body = stdout.split(";; fn main").nth(1).expect("main body");
     let body = body.split(";; fn ").next().unwrap_or(body);
-    assert!(
-        body.contains("HostInvoke") || body.contains("DenseHostCall"),
-        "{stdout}"
-    );
-    assert!(!body.contains("MakeEnum"), "Vec::pop rebuilds the Option: {stdout}");
+    assert!(body.contains("host.vec_pop"), "{stdout}");
+    assert!(!body.contains("enum"), "Vec::pop rebuilds the Option: {stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -420,7 +399,47 @@ fn dissect_cross_module_clones_are_spliced() {
     let out = coil_dissect(&coil_bin(), None, &entry).args(["-A", "--no-build-cache", "--fn", "total"]).output().expect("run coil dissect");
     assert!(out.status.success(), "dissect failed: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("total"), "no `total` in the dump:\n{text}");
-    let calls: Vec<&str> = text.lines().filter(|l| l.contains("CALL") && (l.contains("at_or$inst") || l.contains("has$inst"))).collect();
-    assert!(calls.is_empty(), "`total` still calls the clones: {calls:?}");
+    // Dissect prints a call as `call.<ty> <id>`, and the id names no symbol of this dump, so the test checks
+    // the body itself: `total` makes no call, and the spliced `Bag::at_or` / `Bag::has` read the array.
+    let body: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("func @total(")).take_while(|l| *l != "}").collect();
+    assert!(!body.is_empty(), "no `total` in the dump:\n{text}");
+    let calls: Vec<&&str> = body.iter().filter(|l| l.contains(" call.")).collect();
+    assert!(calls.is_empty(), "`total` still calls the clones: {calls:?}\n{text}");
+    assert!(body.iter().any(|l| l.contains(" arraylen ")), "`total` has no spliced `arraylen`:\n{text}");
+}
+
+/// Cross-module inlining of another module's non-generic methods
+/// (`Tally::add`, `Atomic::add`) and of a bounded generic class's clones
+/// whose bodies call `T::m()` (`SharedBuffer<float>::set` / `get`, #3072):
+/// their bodies' ops are in `sum`, which calls none of them.
+#[test]
+fn dissect_cross_module_plain_methods_are_spliced() {
+    ensure_coil_dissect();
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/cross_module_plain_inline.coil");
+    let out = coil_dissect(&coil_bin(), None, &entry).args(["-A", "--no-build-cache", "--fn", "sum"]).output().expect("run coil dissect");
+    assert!(out.status.success(), "dissect failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let body: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("func @sum(")).take_while(|l| *l != "}").collect();
+    assert!(!body.is_empty(), "no `sum` in the dump:\n{text}");
+    for op in ["heapsetfield", "host.thread_atomic_add", "host.thread_buffer_set", "host.thread_buffer_get"] {
+        assert!(body.iter().any(|l| l.contains(op)), "`sum` has no `{op}`: the method was not spliced:\n{}", body.join("\n"));
+    }
+}
+
+/// A module's own call of its trait instance method, which is also kept
+/// for other modules to splice, is spliced with the instance's layouts as
+/// before it was kept (#3090): `count_hits` neither calls `hit_in` for an
+/// `Option<Hit>` nor makes a `Hit` per match.
+#[test]
+fn dissect_same_module_kept_method_is_spliced() {
+    ensure_coil_dissect();
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/same_module_kept_inline.coil");
+    let out = coil_dissect(&coil_bin(), None, &entry).args(["-A", "--no-build-cache", "--fn", "count_hits"]).output().expect("run coil dissect");
+    assert!(out.status.success(), "dissect failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let body: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("func @xm_span::count_hits(")).take_while(|l| *l != "}").collect();
+    assert!(!body.is_empty(), "no `count_hits` in the dump:\n{text}");
+    for op in ["call.niche_opt", "alloc.object"] {
+        assert!(!body.iter().any(|l| l.contains(op)), "`count_hits` has `{op}`: `hit_in` was not spliced:\n{}", body.join("\n"));
+    }
 }

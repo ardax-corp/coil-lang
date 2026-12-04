@@ -1,0 +1,24 @@
+// A scalar or string read from a tuple element is passed by value: no
+// callee can change the tuple through it, also one called through a
+// function value (#3040).
+use tests::assert;
+
+fn bump(int x) -> int {
+    x += 1;
+    return x;
+}
+
+test("through a function value") {
+    let f = fn (int x) => x - 1;
+    let t = (f, 3, "ab");
+    let g = t[0];
+    assert!(g(t[1]) == 2);
+    let h = fn (string s) => s.len();
+    assert!(h(t[2]) == 2);
+}
+
+test("to a function that rebinds its parameter") {
+    let t = (4, 5);
+    assert!(bump(t[0]) == 5);
+    assert!(t[0] == 4);
+}

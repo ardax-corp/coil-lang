@@ -1,0 +1,27 @@
+// An `extern struct`'s name is the type of its record, in any signature.
+use tests::assert;
+
+extern struct Vec2 {
+    x: float,
+    y: float,
+};
+
+extern struct Body {
+    at: Vec2,
+    mass: int32,
+};
+
+fn heavier(Body b, int by) -> Body {
+    return { at: b.at, mass: b.mass + by };
+}
+
+fn origin() -> Vec2 {
+    return { x: 0.0, y: 0.0 };
+}
+
+test("an extern struct names its record type") {
+    let b: Body = { at: origin(), mass: 3 };
+    let h = heavier(b, 4);
+    assert!(h.mass == 7);
+    assert!(h.at.x == 0.0);
+}

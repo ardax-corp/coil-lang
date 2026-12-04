@@ -1,0 +1,31 @@
+// Auto-par: a counted loop whose body reads a `Sync` array built before
+// it. The chunks read the one array through its pointer
+// (`docs/internals/send-sync.md`); before, an element read kept the loop
+// sequential.
+use io::sync::print;
+use string::format;
+
+fn main() {
+    let v: Vec<int> = Vec::new();
+    let k = 0;
+    while k < (1 << 20) {
+        v.push(k % 1013);
+        k = k + 1;
+    }
+    let n = v.len();
+    let total = 0;
+    let round = 0;
+    while round < 64 {
+        let acc = 0;
+        let i = 0;
+        while i < n {
+            let x = v[i];
+            acc = acc +
+                  ((x * x + round) % 977 + (x * x + 3 * round) % 1009 + (x * x + 7 * round) % 31);
+            i = i + 1;
+        }
+        total = total + acc;
+        round = round + 1;
+    }
+    let _ = print(format("%i", total));
+}

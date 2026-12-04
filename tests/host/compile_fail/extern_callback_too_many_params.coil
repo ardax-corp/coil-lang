@@ -1,0 +1,6 @@
+// @expected E0403 — a C callback takes at most 8 parameters.
+extern "sum" {
+    fn apply_cb9(fn(int a, int b, int c, int d, int e, int f, int g, int h, int i) -> int cb) -> int;
+}
+
+fn main() {}

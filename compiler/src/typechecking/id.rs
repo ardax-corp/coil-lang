@@ -113,6 +113,11 @@ pub fn pre_walk(node: &Output, table: &mut IdTable) {
 
 /// Call `visit` on each direct child expression of `node`, in pre-order.
 pub fn walk_children<'n, 's>(node: &'n Output<'s>, visit: &mut dyn FnMut(&'n Output<'s>)) {
+    // Walks recurse through here once per level of the tree.
+    common::deep_stack(|| visit_children(node, visit));
+}
+
+fn visit_children<'n, 's>(node: &'n Output<'s>, visit: &mut dyn FnMut(&'n Output<'s>)) {
     use parser::ast::Expression;
     match node.1.as_ref() {
         Expression::Noop(_)
@@ -280,14 +285,11 @@ pub fn walk_children<'n, 's>(node: &'n Output<'s>, visit: &mut dyn FnMut(&'n Out
 
         Expression::Block(cs)
         | Expression::Program(cs)
-        | Expression::Fragment(cs)
-        | Expression::Declare(cs)
-        | Expression::Invoke(cs) => {
+        | Expression::Fragment(cs) => {
             for c in cs {
                 visit(c);
             }
         }
-        Expression::Dload(path) => visit(path),
         Expression::Done(handle) => visit(handle),
         Expression::Tuple(items) => {
             for c in items {
@@ -356,7 +358,7 @@ pub fn walk_children<'n, 's>(node: &'n Output<'s>, visit: &mut dyn FnMut(&'n Out
             visit(body);
         }
         // Expanded before this runs; its body is the expansion program's.
-        Expression::ComptimeBlock(_) | Expression::RegionMark => {}
+        Expression::ComptimeBlock(_) => {}
 
         Expression::Branch(cond, body) => {
             if let Some(c) = cond {
@@ -457,7 +459,7 @@ pub fn walk_children<'n, 's>(node: &'n Output<'s>, visit: &mut dyn FnMut(&'n Out
             }
         },
         Expression::Construct { fields, .. } => match fields {
-            EnumConstructPayload::Unit => {}
+            EnumConstructPayload::Unit | EnumConstructPayload::Empty => {}
             EnumConstructPayload::Tuple(args) => {
                 for arg in args {
                     visit(arg);

@@ -1,0 +1,11 @@
+// @expected E0119 — an `extern fn` takes only what a C caller can pass:
+// a scalar, a `ptr`, a `string` or a class instance (a handle). An enum
+// has no C form.
+extern fn get(Option<int> v) -> int {
+    return match v {
+        Some(x) => x,
+        None => 0,
+    };
+}
+
+fn main() {}

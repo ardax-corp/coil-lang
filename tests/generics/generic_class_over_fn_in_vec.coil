@@ -1,0 +1,50 @@
+// A `Vec`, array or tuple of a generic class instantiated at a function
+// type holds one object word per instance, as a local of that type does
+// (#2852).
+use tests::assert;
+use task::{scope, Scope, Task};
+
+class Box<R> {
+    pub v: R,
+}
+
+test("a Vec literal of boxed closures") {
+    let b = new Box(fn (int x) => x * 2);
+    let bs = [b];
+    assert!((bs[0].v)(10) == 20);
+}
+
+test("a Vec built by push") {
+    let bs: Vec<Box<int -> int>> = Vec::new();
+    bs.push(new Box(fn (int x) => x * 2));
+    bs.push(new Box(fn (int x) => x + 1));
+    let total = 0;
+    for b in bs {
+        total += (b.v)(10);
+    }
+    assert!(total == 31);
+}
+
+test("a tuple holding one") {
+    let t = (new Box(fn (int x) => x - 1), 3);
+    let f = t[0].v;
+    assert!(f(3) == 2);
+    assert!(t[1] == 3);
+}
+
+test("a Vec of tasks that return closures") {
+    let r = scope(fn (Scope s) {
+        let ts: Vec<Task<int -> int>> = Vec::new();
+        ts.push(s.spawn(fn () => fn (int x) => x * 2));
+        let total = 0;
+        for t in ts {
+            let f = match t.join() {
+                Result::Ok(f) => f,
+                Result::Err(_) => fn (int x) => 0,
+            };
+            total += f(10);
+        }
+        total
+    });
+    assert!(r == Result::Ok(20));
+}

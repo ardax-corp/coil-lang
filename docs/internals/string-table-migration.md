@@ -5,17 +5,17 @@
 1. Archive a dedicated **string table**; `STRING` is an index (no inline `DATA` runs).
 2. Virtual **`string`** module: `format`, `from_bytes`, `to_bytes` (text helpers also remain as `io` aliases).
 3. Remove **`print`** / **`format`** keywords; write via `io::write` / `write_all` on `stdout()`.
-4. Keep `FORMAT` opcode for compile-time-checked formatting (`%v` / `Show`).
+4. Keep `FORMAT` (MIR `Format`) for compile-time-checked formatting (`%v` / `Show`).
 
-## Archive (version **35**)
+## Archive
 
-`ArchivedProgram` gains `strings: Vec<String>`.  
-`STRING` operand = index into that table. `DATA` stays as a tombstone discriminant (never emitted).
+`ArchivedProgram` has `strings: Vec<String>`.  
+MIR `String { idx }` is an index into that table.
 
 ## Runtime
 
-- Machine holds `program_strings` next to `program_constants`.
-- `STRING` → `heap.intern(program_strings[idx])`.
+- `Runtime` holds `program_strings`.
+- MIR `String { idx }` interns `program_strings[idx]` (`coil_native_string`, cached per index).
 - Runtime-built strings (`DynAdd` concat, `FORMAT`, `STRINGIFY`, `from_bytes`,
   thread-decoded strings) are **not** interned: `Heap::alloc_string` allocates
   them with a lazily computed, cached hash (`ObjString::hash_code`). String
@@ -30,13 +30,25 @@
   a new buffer with doubled capacity. `s = s + x` loops, `text::join` and
   `fmt::Buf` are amortized linear. Typed `+` lowers to `FORMAT "%s%s"`, so
   `FORMAT` with a leading `%s` takes the same path.
-- `slice_bytes` of 64 bytes or more is a view `[start, start + len)` into a
-  `Shared` buffer instead of a copy, so `rest = slice(rest, i, rest.len())`
-  loops are linear. A view may pin at most 8x its own length; a shorter or
-  far smaller slice is copied (into an exact-size shared buffer, so slices
-  of it are views). Views are charged no buffer bytes: the strings that grew
-  the buffer were.
-- Stdout/stderr `write`/`write_all` honor `Machine::with_output` via a thread-local redirect (tests keep capturing).
+- `slice_bytes` of more than `INLINE_MAX` (30) bytes of a `Shared` string is
+  a view `[start, start + len)` into its buffer instead of a copy, so
+  `rest = slice(rest, i, rest.len())` loops are linear and a line or field of
+  a file read costs no copy. A longer slice of any other string is copied into
+  an exact-size shared buffer (so slices of it are views); a shorter one is an
+  inline copy. Views are charged no buffer bytes: the strings that grew the
+  buffer were. A view pins its whole buffer while it lives. A place that keeps
+  a `string` past its body (a push, an index, field or static store, a new
+  object's elements) stores `string_keep(s)` (host native 245, MIR pass
+  `mir::string_keep`): a view that pins a buffer more than
+  `KEEP_RETAIN_MAX` (8) times its length is compacted into a buffer of its
+  own (in place when the frame owns it alone, else as a copy), so a field
+  of a file read does not keep the file alive. The call takes the frame's
+  owner of `s` and returns one of the result; native code tests the tag and
+  `accounted` inline and calls only for a view. Not covered yet: a shared
+  generic body's `T` stores and the map natives' key stores. `from_bytes` / `from_bytes_take` of at least `SLICEABLE_MIN` (4096)
+  bytes make a `Shared` string (`StrData::sliceable`, one copy for the take
+  form), since such strings (file reads) are the ones programs slice.
+- Stdout/stderr `write`/`write_all` honor `Runtime::with_output` via a thread-local redirect (tests keep capturing).
 
 ## Language surface
 
@@ -63,7 +75,3 @@ let s = format("%s-%i", name, n);
   | `find_from(hay, needle, start) -> int` | First offset `>= start`, or `-1` |
   | `rfind(hay, needle) -> int` | Last offset, or `-1` |
   | `match_at(s, needle, at) -> bool` | `needle` occurs at `at` |
-
-## Opcode policy
-
-No middle inserts. Redefine `STRING` under the version bump; leave `DATA` / `PRINT` discriminants unused by the compiler.

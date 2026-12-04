@@ -1,0 +1,7 @@
+// @expected E0119 — an `extern fn` has one C signature, so it cannot be
+// generic.
+extern fn same<T>(T x) -> T {
+    return x;
+}
+
+fn main() {}

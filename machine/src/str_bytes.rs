@@ -7,8 +7,7 @@
 
 use common::Value;
 
-use crate::io::peel_one_boxed;
-use crate::memory::{EnumPayload, Heap, Object};
+use crate::memory::{EnumPayload, Heap};
 
 /// Tag indices for [`StringError`](common::BUILTIN_STRING_ERROR_ENUM).
 #[repr(u32)]
@@ -35,9 +34,9 @@ pub fn as_string_result_value(heap: &mut Heap, r: Result<Value, StringErrorTag>)
 /// Run `f` on the UTF-8 content of string `v`; non-strings read as `""`
 /// (the typechecker rejects them).
 fn with_str<R>(heap: &Heap, v: Value, f: impl FnOnce(&str) -> R) -> R {
-    match heap.find_object_by_addr(peel_one_boxed(heap, v).bits()) {
-        Some(Object::String(gc)) => f(gc.as_ref().data.as_str()),
-        _ => f(""),
+    match heap.str_at(v.bits()) {
+        Some(gc) => f(gc.as_ref().data.as_str()),
+        None => f(""),
     }
 }
 
@@ -69,8 +68,7 @@ pub(crate) fn byte_at(s: &[u8], i: i64) -> i64 {
     usize::try_from(i).ok().and_then(|i| s.get(i)).map_or(-1, |&b| b as i64)
 }
 
-/// [`string_byte_at`] on a word that is not a string object itself (a
-/// boxed one): what dense `DenseIndex` with `HEAP_STR_BYTE` falls back to.
+/// [`string_byte_at`] on a string word.
 pub(crate) fn byte_at_value(heap: &Heap, s: Value, i: i64) -> i64 {
     with_str(heap, s, |s| byte_at(s.as_bytes(), i))
 }
@@ -85,14 +83,14 @@ pub fn string_byte_at(heap: &mut Heap, args: &[Value]) -> Value {
 /// offset falls inside a UTF-8 sequence.
 pub fn string_slice_bytes(heap: &mut Heap, args: &[Value]) -> Value {
     let (start, end) = (args[1].as_int(), args[2].as_int());
-    let part = match heap.find_object_by_addr(peel_one_boxed(heap, args[0]).bits()) {
-        Some(Object::String(gc)) => {
+    let part = match heap.str_at(args[0].bits()) {
+        Some(gc) => {
             let n = gc.as_ref().data.len() as i64;
             let start = start.clamp(0, n) as usize;
             let end = end.clamp(start as i64, n) as usize;
             heap.alloc_slice(gc, start, end)
         }
-        _ => Some(heap.alloc_string(String::new())),
+        None => Some(heap.alloc_string(String::new())),
     };
     let r = match part {
         Some(gc) => Ok(Value::from(gc.as_ptr() as *mut u8 as u64)),
@@ -100,6 +98,43 @@ pub fn string_slice_bytes(heap: &mut Heap, args: &[Value]) -> Value {
     };
     as_string_result_value(heap, r)
 }
+
+/// `string_keep(s) -> string`: `s` as a place that keeps it past its body
+/// stores it. A view that pins a buffer much larger than itself
+/// ([`crate::memory::StrData::pins`]) is compacted, so it does not keep a
+/// file read alive; anything else is `s` itself. It takes the caller's
+/// owner of `s` and returns one of its result (the compiler counts it so).
+/// A view the caller owns alone is compacted in place: no other word names
+/// the object, and its bytes stay the same. A shared one is copied: the
+/// copy is made with that owner, and `s` loses the one it gave.
+pub fn string_keep(heap: &mut Heap, args: &[Value]) -> Value {
+    use crate::memory::{ObjString, Object, StrData};
+    let v = args[0];
+    let Some(gc) = heap.str_at(v.bits()) else {
+        return v;
+    };
+    if !gc.as_ref().data.pins() {
+        return v;
+    }
+    let s = gc.as_ref().data.as_str();
+    let data = StrData::shared_copy(s).unwrap_or_else(|| StrData::copy_of(s));
+    let obj = Object::String(gc);
+    if heap.rc_counting() && !obj.is_xheap() && obj.rc_count() == 1 {
+        let (old, new) = (gc.as_ref().data.accounted_bytes(), data.accounted_bytes());
+        gc.payload_mut().data = data;
+        heap.account_resize(old, new);
+        return v;
+    }
+    let (copy, _) = heap.alloc(ObjString::from_data(data), Object::String);
+    if heap.rc_counting() {
+        heap.rc_inc_obj(copy);
+        heap.rc_drop(v);
+    }
+    Value::from(copy.addr())
+}
+
+/// [`string_keep`], wired after the thread buffers (archive 8.36).
+pub const STRING_KEEP_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::STRING_KEEP_NATIVE, 1, string_keep)];
 
 /// `find_from(hay, needle, start) -> int`: first offset `>= start` of
 /// `needle`, or `-1`. An empty needle matches at the clamped `start`.
@@ -138,6 +173,7 @@ pub fn string_match_at(heap: &mut Heap, args: &[Value]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Object;
 
     #[test]
     fn find_from_matches_bytes_find_from() {
@@ -165,6 +201,51 @@ mod tests {
     fn str_val(heap: &mut Heap, s: &str) -> Value {
         let gc = heap.alloc_string(s.to_string());
         Value::from(gc.as_ptr() as *mut u8 as u64)
+    }
+
+    fn ok_str(heap: &Heap, r: Value) -> Value {
+        match heap.find_object_by_addr(r.bits()) {
+            Some(Object::Enum(gc)) => {
+                assert_eq!(gc.as_ref().tag, 0, "expected Ok");
+                gc.as_ref().payload[0]
+            }
+            _ => panic!("expected Result"),
+        }
+    }
+
+    #[test]
+    fn keep_compacts_a_view_that_pins_a_larger_buffer() {
+        let mut heap = Heap::default();
+        let text: String = (0..10_000).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let data = crate::memory::StrData::sliceable(text.clone());
+        let (src, _) = heap.alloc(crate::memory::ObjString::from_data(data), Object::String);
+        let src = Value::from(src.addr());
+        let small = string_slice_bytes(&mut heap, &[src, Value::from(100_i64), Value::from(140_i64)]);
+        let small = ok_str(&heap, small);
+        let big = string_slice_bytes(&mut heap, &[src, Value::from(0_i64), Value::from(5_000_i64)]);
+        let big = ok_str(&heap, big);
+        let pins = |heap: &Heap, v: Value| heap.str_at(v.bits()).expect("a string").as_ref().data.pins();
+        assert!(pins(&heap, small), "a 40-byte view of 10000 bytes pins");
+        assert!(!pins(&heap, big), "a view of half the buffer does not");
+
+        let read = |heap: &Heap, v: Value| heap.str_at(v.bits()).expect("a string").as_ref().data.as_str().to_string();
+        let kept = string_keep(&mut heap, &[small]);
+        if heap.rc_counting() {
+            assert_eq!(kept.bits(), small.bits(), "a view the caller owns alone is compacted in place");
+        }
+        assert!(!pins(&heap, kept));
+        assert_eq!(read(&heap, kept), &text[100..140]);
+
+        // A view with another owner is copied.
+        let other = string_slice_bytes(&mut heap, &[src, Value::from(200_i64), Value::from(240_i64)]);
+        let other = ok_str(&heap, other);
+        heap.rc_inc_obj(Object::String(heap.str_at(other.bits()).expect("a string")));
+        let copy = string_keep(&mut heap, &[other]);
+        assert_ne!(copy.bits(), other.bits(), "a shared pinning view is copied");
+        assert!(!pins(&heap, copy) && pins(&heap, other));
+        assert_eq!(read(&heap, copy), &text[200..240]);
+        assert_eq!(string_keep(&mut heap, &[big]).bits(), big.bits(), "a large view is kept as is");
+        assert_eq!(string_keep(&mut heap, &[src]).bits(), src.bits(), "the buffer's owner is kept as is");
     }
 
     #[test]

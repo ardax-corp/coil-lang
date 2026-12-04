@@ -1,0 +1,8 @@
+// @expected E0107 — `Shared::get` gives the value as `readonly`.
+use thread::Shared;
+
+fn main() {
+    let v: Vec<int> = [1, 2];
+    let s = Shared::new(v);
+    s.get().push(3);
+}

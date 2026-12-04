@@ -1,0 +1,11 @@
+// @expected E0119 — a mutable `shared class` instance may be written in
+// place, so it is not `Sync` and `Shared::new` refuses it.
+use thread::Shared;
+
+shared class Counter {
+    pub n: int,
+}
+
+fn main() {
+    let s = Shared::new(new Counter(1));
+}

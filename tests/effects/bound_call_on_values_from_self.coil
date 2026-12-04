@@ -1,0 +1,93 @@
+// A method of a generic class that passes values of its type parameter,
+// read out of `self`, to a trait method through its bound writes the
+// receiver only when the impl the type argument picks writes them
+// (#2921): `Blend` for a `readonly` class or a `float` writes nothing,
+// `Bump` for a plain class writes its argument, and the caller's copy
+// keeps that write off the value it shares with.
+use tests::assert;
+
+trait Blend<T> {
+    fn blend(T a, T b, float t) -> T {}
+}
+
+readonly class P {
+    pub x: float,
+}
+
+impl Blend for P {
+    pub fn blend(P a, P b, float t) -> P {
+        return new P(a.x + (b.x - a.x) * t);
+    }
+}
+
+impl Blend for float {
+    pub fn blend(float a, float b, float t) -> float {
+        return a + (b - a) * t;
+    }
+}
+
+trait Bump<T> {
+    fn bump(T a) -> int {}
+}
+
+class C {
+    pub n: int,
+}
+
+impl Bump for C {
+    pub fn bump(C a) -> int {
+        a.n = a.n + 1;
+        return a.n;
+    }
+}
+
+class Track<T> {
+    pub values: Vec<T>,
+}
+
+impl Track<T: Blend> {
+    pub fn sample(float t) -> T {
+        return Blend::blend(self.values[0], self.values[1], t);
+    }
+}
+
+impl Track<T: Bump> {
+    pub fn touch() -> int {
+        return Bump::bump(self.values[0]);
+    }
+}
+
+fn mid<T: Blend>(Track<T> tr) -> T {
+    return tr.sample(0.5);
+}
+
+class Holder {
+    pub points: Option<Track<P>>,
+    pub floats: Track<float>,
+    pub counters: Track<C>,
+}
+
+test("a bound call on values read from self samples through a shared receiver") {
+    let h = new Holder(
+        Option::Some(new Track([new P(0.0), new P(10.0)])),
+        new Track([1.0, 3.0]),
+        new Track([new C(0)]),
+    );
+    let out = new P(0.0);
+    if let Option::Some(t) = h.points {
+        out = t.sample(0.5);
+    }
+    assert!(out.x == 5.0);
+    let tr = h.floats;
+    assert!(tr.sample(0.5) == 2.0);
+    assert!(mid(tr) == 2.0);
+    assert!(mid(h.floats) == 2.0);
+}
+
+test("a bound call whose impl writes still copies a shared receiver") {
+    let h = new Holder(Option::None, new Track([1.0, 3.0]), new Track([new C(0)]));
+    let counters = h.counters;
+    assert!(counters.touch() == 1);
+    assert!(counters.touch() == 2);
+    assert!(h.counters.values[0].n == 0);
+}

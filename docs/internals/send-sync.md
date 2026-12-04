@@ -1,0 +1,264 @@
+# Send and Sync
+
+Two marker traits say which values may cross threads. The compiler works
+both out from a type's parts; nobody implements them.
+
+- `Send`: a value of the type may be handed to another thread. `spawn`'s
+  argument, the value the spawned function returns, a spawned closure's
+  `use` captures, a value `send` / `try_send` puts on a channel and a value
+  `mutex` / `rwlock` puts in a lock must be `Send`.
+- `Sync`: several threads may read one value of the type through a shared
+  pointer at the same time, none writing it.
+
+The rules live in `compiler/src/typechecking/infer/send_sync.rs`
+(`Checker::thread_safety`):
+
+| Type | `Send` / `Sync` |
+|------|-----------------|
+| numbers, `bool`, `byte`, `string`, `()`, scalar enums, FFI integers | both |
+| tuple, record, array, `Vec`, `HashMap`, `Option`, `Result`, enum, value class | what all its parts are (a recursive enum is what its other parts are) |
+| `Mutex<T>`, `RwLock<T>`, `Sender<T>`, `Receiver<T>` | both when `T` is `Send` |
+| `shared`, `view` or `drop` class | both only when every field is `readonly` (or the class is `shared readonly class`) and `Sync`, or is a lock or a channel end |
+| `Stream`, coroutine, `Thread`, library, `gc::Weak`, `gc::Root`, FFI pointer | neither |
+| function value | neither: `spawn` checks a lambda's captures at the call |
+
+A mutable `shared` / `view` / `drop` instance is one identity: two threads
+holding it would race on its fields. It used to be deep-copied into the
+thread, which silently lost its identity; it is now a compile error. Hold
+the state in a `Mutex` instead, or make every field `readonly`.
+
+## Bounds
+
+`T: Send` and `T: Sync` may bound a function's, an impl's or a class's type
+parameter:
+
+```coil
+fn on_thread<T: Send>(T x) -> Result<T, ThreadError> {
+    let t = spawn(fn (T v) => v, x)?;
+    return join(t);
+}
+```
+
+They are not dictionary traits: a marker bound adds no constraint to the
+scheme, no dictionary parameter and no instance lookup
+(`Checker::marker_bound`, filtered wherever binder bounds become
+`Constraint`s). It becomes a requirement on its type variable instead
+(below), so each instantiation with a type that is not `Send` is an error at
+the call, and inside the body the parameter counts as `Send` (spawning it
+adds nothing new). `Send` is also the prelude's method-less trait that
+`#[derive(Send)]` implements; that impl adds nothing, since the property is
+structural. A module's own `trait Send` keeps the name for itself. `Sync`
+is not registered as a trait: only a bound names it.
+
+A bound is optional: a generic that spawns its `T` without declaring
+`T: Send` gets the requirement inferred.
+
+## The requirement engine
+
+`compiler/src/typechecking/infer/requirements.rs` (`ParamRequirements`)
+serves every property an operand must have when the checker cannot tell at
+the operation, because the operand's type is a type parameter: `Send` /
+`Sync` here, and `Prop::Weakable` for `gc::weak` (`weak_check.rs`, #1670).
+
+- Each operation records a *use*: its operand's type, the property, the
+  enclosing function and the call's range.
+- Each scheme instantiation records its bound-variable → fresh-variable
+  mapping; a generic trait instance selected for a goal records its head's.
+- A forward stub's parameters are aliased to the body's.
+- A declared bound is a requirement on its parameter from the start.
+
+Once substitution is closed (`run_pending_requirement_checks`, at the end
+of each module), each use is checked: a type that fails is reported at the
+operation; the type variables it leaves (a `T` itself, the `T` of a
+`Vec<T>`, the `T` of a `Mutex<T>` as `Send` whatever the lock needs) become
+requirements on those variables. Then, to a fixed point, every
+instantiation that maps a required variable checks what it maps it to: a
+type that fails is reported at the instantiating call (E0119, naming the
+part of the type that is not `Send` and why, with a label at the operation
+or bound the requirement comes from when it is in the same module); type
+variables it leaves carry the requirement on to the caller's own
+parameters. Requirements stay across modules, since a later module
+instantiates an earlier one's generics.
+
+A requirement on a parameter of an enclosing scope (an `impl`'s `T`, met
+in one method) is tied to that method's scheme, so other methods of the
+impl do not carry it; a declared bound holds for every scheme that
+quantifies the parameter.
+
+The runtime still refuses a value it cannot copy to another thread
+(`NotSendable` in `machine/src/thread.rs`); the checks above make that
+unreachable for checked programs.
+
+## Auto-par forks
+
+What a fork hands its jobs must be `Sync`. Loop forks admit an `int` word
+and a `Vec`, an array or a string the loop body only reads
+(`Scan::shared_readable`); the chunks read it through the one pointer.
+Since B2.4 each job runs on a heap of its own, as a user thread does (see
+below): `thread_spawn_shared` is `thread_spawn` with the job marked
+speculative. The steal epoch, in which the jobs shared the spawner's heap,
+is gone (B3.1).
+
+## Shared
+
+`thread::Shared<T: Sync>` lets user threads read one value without each
+copying it. It is a `readonly class` of one private field in the embedded
+`thread_locks` module (`compiler/src/prelude/thread_locks.coil`, reached by
+`use thread::Shared` through `macros::forward_thread_uses`), so its own
+`Send` and `Sync` follow from `T` by the structural rules above, and the
+`T: Sync` bound on the class and its `impl` is checked where `Shared::new`
+is called. `get` returns `readonly T`.
+
+`Shared::new` calls `prelude::thread::freeze` (host native **229**
+`thread_freeze`, archive 8.21; `machine/src/frozen.rs`). It copies the
+value's graph once, with the walk a `spawn` argument takes
+(`value_to_portable` and `portable_to_value`), into the frozen arena: one
+`Heap` for the whole process, leaked, and written only under its lock. Every
+object there is old, immortal and marked shared, so no thread ever changes
+a count in it, and a write through any name would copy out first. The field
+of the handle holds the arena word.
+
+- **Reads.** The arena heap is published in the process-wide chunk
+  directory (below). `Heap::find_object_by_addr` falls back to that
+  directory when the address is not a slot of the heap's own slab, and
+  `fn_at`, `str_at`, `array_at` and `may_be_ref` take the published span
+  too, so equality, hashing, printing and indexing read an arena object
+  like one of the heap's own. Native code reads fields through the pointer
+  as always.
+- **Counts.** Native count ops and the runtime's typed count paths test the
+  heap's own span; an arena object may lie inside it (chunks are mapped one
+  by one), and then its header says immortal, which every count op checks
+  first. The cycle collector and `rc_check` skip immortal objects.
+- **Crossing threads.** `encode_value` passes an arena word through as an
+  immediate, so a `Shared` crosses `spawn` and channels as its one field.
+- **Lifetime.** The arena is never freed: a thread heap may hold an
+  uncounted word into it at any time. A program that freezes in a loop
+  grows it; `Shared` is for values made once and read many times.
+
+The copy keeps the `spawn` walk's limits: a value whose graph closes a cycle
+is refused (`NotSendable`, a panic in `Shared::new`); one that reaches an
+object twice (a DAG) gets a copy per name.
+
+## Atomic
+
+`thread::Atomic` is an `int` that every thread holding it reads and writes
+in place, for counters, flags and a shared work index. It is a
+`readonly class` of one private field in `thread_locks`, next to `Shared`,
+so `use thread::Atomic` reaches it the same way. Its field is a
+`Mutex<int>` handle, which is `Send` and `Sync` whatever it holds, so
+`Atomic` is both by the structural rules, and it crosses `spawn`, `use`
+captures and channels as the handle does: by the `Arc` under it, never by
+a copy of the cell.
+
+The cell is not the lock's guarded value: `MutexInner` carries words
+beside it (`MutexInner::cells`, empty for a lock), which the lock never
+takes; an `Atomic` has one.
+`Atomic::new` calls `prelude::thread::atomic_new` (host native **233**,
+archive 8.32; `machine/src/atomics.rs`), which makes a fresh lock with the
+cell set. `load`, `store`, `add`, `swap` and `compare_exchange` are natives
+234 to 238. Every operation is sequentially consistent; `add` wraps on
+overflow and returns the value before, and `compare_exchange` returns
+`Ok(expected)` when it stored, else `Err` with the value it found.
+
+The natives carry `THREAD` effects, so no pass moves, merges or drops a
+call. A later step lowers them to inline atomics in native code (#3006).
+
+## SharedBuffer
+
+`thread::SharedBuffer<T>` is a fixed number of `int`, `float` or `byte`
+elements that every thread holding it reads and writes in place, so
+workers can fill disjoint parts of one buffer and the spawner reads the
+results after `join`, with no copy. It sits in `thread_locks` beside
+`Atomic`: a `readonly class` of a `Mutex<int>` handle and the length, so
+it is `Send` and `Sync` and crosses threads as the handle does.
+
+The elements are the handle's cells (`MutexInner::with_cells`): one word
+per `int` or `float` (a `float` by its bits), and bytes packed eight to a
+word, read through an `AtomicU8` view. `T` is bounded by the prelude trait
+`BufferElement`, which `int`, `float` and `byte` implement; its static
+`element_kind()` (`0`, `1`, `2`) is the last argument of every native
+(**239** to **244**, archive 8.33; `machine/src/atomics.rs`), and any other
+`T` is an E0119 "No instance" error where the buffer is made or used. The
+bound is on the `impl`, not the class: a class bound naming a prelude trait
+is resolved in the using module, where `BufferElement` is not in scope.
+
+Every element read and write is a relaxed atomic load or store: a plain
+load or store on x86-64 and arm64, yet two threads racing on one element
+leave one of the two values and a reader never sees a torn one. Races are
+the program's to avoid; `join` and `Atomic` order threads. The methods
+check every index and range and panic outside it; the natives trust them.
+`get`, `set` and `fill` pass the element as its word, so their HostInvoke
+edges take an `f64` where `T` is `float` (`host_allow::buffer_element`).
+
+## Thread heaps that share objects (B2)
+
+The plan (option B, step B2) keeps a heap per thread and lets threads name
+each other's objects instead of copying them. In place so far:
+
+- **Process-wide chunk directory** (B2.1, `machine/src/memory/slab.rs`,
+  `mod global`). `Heap::publish` gives a heap an id (1 to 254) and puts each
+  of its chunks, then and later, in one radix keyed by `addr >> 16`, each
+  bucket two words `(id << 56) | chunk entry`, written by compare-and-swap.
+  `published_owner(addr)` says which published heap has an object slot
+  there; `published_may_contain` is its cheap reject (a span that only
+  grows, and a flag no program that never publishes sets). A slab's drop
+  takes its chunks out and frees its id. A published heap must outlive
+  every thread that may still hold a word into it.
+- **Atomic counts for shared objects** (B2.2). `FLAG_XHEAP` in the header
+  flags marks an object another thread's heap may name. Every thread, its
+  owner's too, counts such an object atomically (`Heap::rc_inc_obj`,
+  `rc_dec_obj`). A thread that takes the last owner of another heap's
+  object hands it to that heap (`remote_free`, a list per heap id); the
+  owner frees it at its next safepoint (`Heap::drain_remote_frees`), so a
+  `drop` it owes runs on its own thread. Its words are released there, and
+  what they name is counted the same way. The cycle collector treats such
+  an object as live. Native code tests the flag only in a program that
+  calls `thread_spawn` (`Plan::shares` in `coil-native`): there an inline
+  count op sends a flagged object to the runtime, and the object test
+  takes words in the published span too. Other programs pay nothing.
+- **Values by pointer** (B2.3, `share_root` in `machine/src/thread.rs`).
+  A heap that spawns a thread, and every thread's own heap, is published
+  with `Heap::publish_for_threads`. From then on a spawn argument or
+  capture, a channel send, a lock's value and a join result cross as
+  `PortableValue::Shared`: the walk marks every object the value reaches
+  `FLAG_SHARED` and `FLAG_XHEAP`, stopping at objects marked before, and
+  the word carries one owner (`SharedWord`: a clone counts another, a drop
+  gives it up). The receiving heap takes that owner over at its next
+  runtime `RcDec` (`Heap::rc_owe`), by when its code has counted the word.
+  A value is copied as before when it reaches an object that cannot be
+  shared: an identity class (one with a `drop`), a pinned object, a
+  function or stream. Constants cross in place (B3.2): a heap that shares
+  objects takes its program strings and unit variants from the frozen
+  arena (`frozen::program_string`, `frozen::unit_enum`), and the main
+  heap's own constants from before its first spawn are named in place,
+  unmarked, as it outlives every thread it joins
+  (`Heap::constant_for_threads`). Statics stay each thread's own copy, so
+  `PortableValue` remains the path of statics and identity classes.
+- **Writes.** A marked object is never written in place, whatever its
+  count (`cow_is_shared`), so nothing unmarked ever hangs under one and
+  the walk may stop at it. A callee writes its parameters in place, since
+  its callers make them unique first; the runtime does the same for the
+  calls it makes with a crossed value (a thread's entry and captures, a
+  lock's callback) by copying its top (`portable_to_arg`). An interned
+  table never takes a marked string (`intern_ref` copies it), and a
+  `gc::weak` handle to a marked object holds an owner instead of being
+  cleared.
+- **Auto-par on thread heaps** (B2.4). A fork's arguments and the
+  spawner's statics cross as marked words and are taken as they came
+  (`SpawnArg::Read`), with no copy of their top: the fork's body only
+  reads them. A tree a fork builds comes back by pointer. Native code of
+  a program that forks makes the shared-object tests (`Plan::shares`)
+  and no longer the epoch's (`Plan::forks`, removed in B3.1). A marked object of the
+  spawner's own heap whose one owner is the spawner again loses
+  `FLAG_XHEAP` on its next write and is written in place
+  (`Heap::cow_reclaim`): every word that crossed carried an owner, so no
+  other thread names it. A job's heap lives as long as the job, so a
+  dropped heap gives its chunks and its directory levels back to a
+  bounded stock the next heap takes from (`slab.rs`, `mod reuse`),
+  instead of an unmap and a fresh map per job.
+- **Heaps that outlive their thread** (`machine/src/memory/orphans.rs`).
+  Each heap id counts its marked objects that are alive. A job whose heap
+  still has some when it ends leaves it as an orphan; what other threads
+  hand it is freed at any thread's next safepoint (`reap_orphans`), and the
+  orphan goes once none is left. A `drop` an orphan's object owes never
+  runs, so such an object keeps its orphan.

@@ -1,0 +1,6 @@
+// @expected E0403 — a C array field has at least one element.
+extern struct Empty {
+    xs: [int32; 0],
+};
+
+fn main() {}

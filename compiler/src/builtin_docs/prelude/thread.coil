@@ -1,0 +1,297 @@
+// Doc stubs for the builtin `prelude::thread` module (hover docs; never compiled).
+//
+// These are the lock primitives `thread::with_lock`, `with_read`,
+// `with_write`, `try_read` and `try_write` are written with (the embedded
+// `thread_locks` module). User code should not call them: a hold taken here
+// lasts until its release, so a missed release leaves the lock held, and a
+// release does not check its caller holds the lock. Use the `thread` lock
+// calls instead.
+
+/// Locks `m`, parking the running task while another holds it. Low-level: use `thread::with_lock`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{mutex, with_lock};
+///
+/// let m = mutex(1)?;
+/// let n = with_lock(m, fn (int x) => (x + 1, x))?;
+/// ```
+fn lock_acquire<T>(Mutex<T> m) {}
+
+/// Unlocks `m`; a no-op when it is not locked. It does not check who holds `m`: called from a task without the hold, it frees another task's hold. Low-level: use `thread::with_lock`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{mutex, with_lock};
+///
+/// let m = mutex(1)?;
+/// // `with_lock` releases the lock when its callback returns or panics.
+/// let _ = with_lock(m, fn (int x) => (x, 0))?;
+/// ```
+fn lock_release<T>(Mutex<T> m) {}
+
+/// A copy of the value `m` guards, read while the caller holds `m`. Low-level: use `thread::with_lock`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{mutex, with_lock};
+///
+/// let m = mutex("a")?;
+/// let s = with_lock(m, fn (string x) => (x, x))?;
+/// ```
+fn lock_load<T>(Mutex<T> m) -> Result<T, LockError> {}
+
+/// Makes `value` the value `m` guards, while the caller holds `m`. Low-level: use `thread::with_lock`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{mutex, with_lock};
+///
+/// let m = mutex(1)?;
+/// let _ = with_lock(m, fn (int x) => (x * 10, 0))?;
+/// ```
+fn lock_store<T>(Mutex<T> m, T value) -> Result<unit, LockError> {}
+
+/// A shared hold on `lock`, parking the task while a writer holds it. Low-level: use `thread::with_read`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{rwlock, with_read};
+///
+/// let rw = rwlock(3)?;
+/// let n = with_read(rw, fn (int x) => x)?;
+/// ```
+fn rw_acquire_read<T>(RwLock<T> lock) {}
+
+/// The exclusive hold on `lock`, parking the task while any holds it. Low-level: use `thread::with_write`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{rwlock, with_write};
+///
+/// let rw = rwlock(3)?;
+/// let _ = with_write(rw, fn (int x) => (x + 1, 0))?;
+/// ```
+fn rw_acquire_write<T>(RwLock<T> lock) {}
+
+/// A shared hold on `lock` if one is free now, without waiting. Low-level: use `thread::try_read`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{rwlock, try_read};
+///
+/// let rw = rwlock(3)?;
+/// let n = try_read(rw, fn (int x) => x)?;
+/// ```
+fn rw_try_read<T>(RwLock<T> lock) -> bool {}
+
+/// The exclusive hold on `lock` if it is free now, without waiting. Low-level: use `thread::try_write`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{rwlock, try_write};
+///
+/// let rw = rwlock(3)?;
+/// let _ = try_write(rw, fn (int x) => (x + 1, 0))?;
+/// ```
+fn rw_try_write<T>(RwLock<T> lock) -> bool {}
+
+/// Ends a shared hold on `lock`. It does not check who holds `lock`: called without a hold, it ends another task's. Low-level: use `thread::with_read`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{rwlock, with_read};
+///
+/// let rw = rwlock(3)?;
+/// let n = with_read(rw, fn (int x) => x)?;
+/// ```
+fn rw_release_read<T>(RwLock<T> lock) {}
+
+/// Ends the exclusive hold on `lock`. It does not check who holds `lock`: called without the hold, it frees another task's. Low-level: use `thread::with_write`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{rwlock, with_write};
+///
+/// let rw = rwlock(3)?;
+/// let _ = with_write(rw, fn (int x) => (x, 0))?;
+/// ```
+fn rw_release_write<T>(RwLock<T> lock) {}
+
+/// A copy of `lock`'s value, read while the caller holds `lock`. Low-level: use `thread::with_read`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{rwlock, with_read};
+///
+/// let rw = rwlock("a")?;
+/// let s = with_read(rw, fn (string x) => x)?;
+/// ```
+fn rw_load<T>(RwLock<T> lock) -> Result<T, LockError> {}
+
+/// Makes `value` `lock`'s value, while the caller holds it exclusive. Low-level: use `thread::with_write`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::{rwlock, with_write};
+///
+/// let rw = rwlock(1)?;
+/// let _ = with_write(rw, fn (int x) => (x * 10, 0))?;
+/// ```
+fn rw_store<T>(RwLock<T> lock, T value) -> Result<unit, LockError> {}
+
+/// `value`, moved to the process-wide frozen arena so every thread can read it without a copy. Low-level: use `thread::Shared::new`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Shared;
+///
+/// let s = Shared::new("config");
+/// ```
+fn freeze<T>(T value) -> T {}
+
+/// A new atomic cell holding `value`. Low-level: use `thread::Atomic::new`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let a = Atomic::new(0);
+/// ```
+fn atomic_new(int value) -> Mutex<int> {}
+
+/// The value of the atomic `cell`. Low-level: use `thread::Atomic::load`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let n = Atomic::new(3).load();
+/// ```
+fn atomic_load(Mutex<int> cell) -> int {}
+
+/// Makes `value` the value of the atomic `cell`. Low-level: use `thread::Atomic::store`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// Atomic::new(0).store(5);
+/// ```
+fn atomic_store(Mutex<int> cell, int value) {}
+
+/// Adds `delta` to the atomic `cell` and returns the value before. Low-level: use `thread::Atomic::add`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let before = Atomic::new(1).add(2);
+/// ```
+fn atomic_add(Mutex<int> cell, int delta) -> int {}
+
+/// Makes `value` the value of the atomic `cell` and returns the value before. Low-level: use `thread::Atomic::swap`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let before = Atomic::new(1).swap(2);
+/// ```
+fn atomic_swap(Mutex<int> cell, int value) -> int {}
+
+/// Stores `new` in the atomic `cell` if it holds `expected`; returns the value it held. Low-level: use `thread::Atomic::compare_and_swap`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let a = Atomic::new(1);
+/// ```
+fn atomic_cas(Mutex<int> cell, int expected, int new) -> int {}
+
+/// New cells for `n` zero elements of element kind `kind`. Low-level: use `thread::SharedBuffer::new`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// let b: SharedBuffer<int> = SharedBuffer::new(4);
+/// ```
+fn buffer_new(int n, int kind) -> Mutex<int> {}
+
+/// Element `i` of the buffer `cells`. Low-level: use `thread::SharedBuffer::get`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// let x = SharedBuffer::from([1, 2]).get(1);
+/// ```
+fn buffer_get<T>(Mutex<int> cells, int i, int kind) -> T {}
+
+/// Stores `value` at element `i` of the buffer `cells`. Low-level: use `thread::SharedBuffer::set`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// SharedBuffer::from([1, 2]).set(0, 5);
+/// ```
+fn buffer_set<T>(Mutex<int> cells, int i, T value, int kind) {}
+
+/// Stores `value` in the first `n` elements of the buffer `cells`. Low-level: use `thread::SharedBuffer::fill`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// SharedBuffer::from([1, 2]).fill(0);
+/// ```
+fn buffer_fill<T>(Mutex<int> cells, int n, T value, int kind) {}
+
+/// A new `Vec` of the first `n` elements of the buffer `cells`. Low-level: use `thread::SharedBuffer::to_vec`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// let v = SharedBuffer::from([1, 2]).to_vec();
+/// ```
+fn buffer_to_vec<T>(Mutex<int> cells, int n, int kind) -> Vec<T> {}
+
+/// Stores `src`'s elements in the buffer `cells` from element `offset` on. Low-level: use `thread::SharedBuffer::copy_from`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// let b: SharedBuffer<int> = SharedBuffer::new(4);
+/// b.copy_from([1, 2], 2);
+/// ```
+fn buffer_copy_from<T>(Mutex<int> cells, Vec<T> src, int offset, int kind) {}

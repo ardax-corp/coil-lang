@@ -5,11 +5,9 @@
 
 use std::ops::Range;
 
-use parser::ast::{Expression, Output};
 use reporting::ErrorCode;
 
 use crate::typechecking::Checker;
-use crate::typechecking::infer::unwrap_expr_wrappers;
 
 impl Checker {
     /// Apply CLI / Pipeline grants for this typecheck (deny-all by default).
@@ -25,19 +23,6 @@ impl Checker {
     /// This typecheck's grants.
     pub(crate) fn host_grants(&self) -> &crate::HostGrants {
         &self.host_grants
-    }
-
-    /// `stream.attach(…)` (the method form) without `--allow-attach`.
-    pub(super) fn gate_stream_attach(&mut self, range: Range<usize>) {
-        if self.host_grants.allow_attach {
-            return;
-        }
-        let _ = self.error_with_help(
-            ErrorCode::HostAttachDenied,
-            "`Stream.attach` requires `--allow-attach`".to_string(),
-            range,
-            Some("pass `--allow-attach` (or `Pipeline::grant_attach`)".to_string()),
-        );
     }
 
     pub(super) fn gate_ffi_exec_symbol(
@@ -73,20 +58,6 @@ impl Checker {
         );
     }
 
-    pub(super) fn gate_dload_arg(&mut self, path: &Output, range: Range<usize>) {
-        match const_string_expr(path) {
-            None => {
-                let _ = self.error_with_help(
-                    ErrorCode::HostDloadNonConst,
-                    "`dload` path must be a string literal".to_string(),
-                    path.0.into_range(),
-                    Some("non-const paths cannot be checked against `--allow-dload`".to_string()),
-                );
-            }
-            Some(raw) => self.gate_dload_stem(&raw, range),
-        }
-    }
-
     pub(super) fn gate_dload_stem(&mut self, raw: &str, range: Range<usize>) {
         let stem = common::dload_request_stem(raw);
         if common::is_libc_alias(raw) || common::is_libc_alias(&stem) {
@@ -119,13 +90,6 @@ impl Checker {
     }
 }
 
-pub(super) fn const_string_expr(expr: &Output<'_>) -> Option<String> {
-    match unwrap_expr_wrappers(expr).1.as_ref() {
-        Expression::String(s) => Some((*s).to_string()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::typechecking::Checker;
@@ -144,33 +108,38 @@ mod tests {
     }
 
     #[test]
-    fn dload_ungranted_const_is_error() {
+    fn extern_ungranted_stem_is_error() {
         let src = r#"
-use ffi::{dload};
-fn main() { let _ = dload("notalist"); }
+extern "notalist" {
+    fn f() -> int;
+}
+fn main() { let _ = f(); }
 "#;
         let codes = check_codes(src, crate::HostGrants::deny_all(), &[]);
         assert!(codes.contains(&ErrorCode::HostDloadDenied), "{codes:?}");
     }
 
     #[test]
-    fn dload_granted_const_typechecks() {
+    fn extern_granted_stem_typechecks() {
         let src = r#"
-use ffi::{dload};
-fn main() { let _ = dload("plugin"); }
+extern "plugin" {
+    fn f() -> int;
+}
+fn main() { let _ = f(); }
 "#;
         let mut g = crate::HostGrants::deny_all();
         g.grant_dload_allow("plugin");
         let codes = check_codes(src, g, &[]);
         assert!(!codes.contains(&ErrorCode::HostDloadDenied), "{codes:?}");
-        assert!(!codes.contains(&ErrorCode::HostDloadNonConst), "{codes:?}");
     }
 
     #[test]
-    fn dload_libc_denied_even_when_flagged() {
+    fn extern_libc_denied_even_when_flagged() {
         let src = r#"
-use ffi::{dload};
-fn main() { let _ = dload("c"); }
+extern "c" {
+    fn abs(int x) -> int;
+}
+fn main() { let _ = abs(1); }
 "#;
         let mut g = crate::HostGrants::deny_all();
         g.grant_dload_allow("c");
@@ -179,47 +148,29 @@ fn main() { let _ = dload("c"); }
     }
 
     #[test]
-    fn dload_nonconst_is_error() {
+    fn extern_execve_call_without_ffi_exec_is_error() {
         let src = r#"
-use ffi::{dload};
-fn main() { let name = "plugin"; let _ = dload(name); }
+extern "plugin" {
+    fn execve(ptr path, ptr argv, ptr envp) -> int;
+}
+fn main() { let _ = execve(0 as ptr, 0 as ptr, 0 as ptr); }
 "#;
         let mut g = crate::HostGrants::deny_all();
         g.grant_dload_allow("plugin");
         let codes = check_codes(src, g, &[]);
-        assert!(codes.contains(&ErrorCode::HostDloadNonConst), "{codes:?}");
-    }
-
-    #[test]
-    fn declare_system_without_ffi_exec_is_error() {
-        let src = r#"
-use ffi::{declare};
-use ffi::types::{Int, Ptr};
-fn main() { let _ = declare(0, "system", (Ptr,), Int); }
-"#;
-        let codes = check_codes(src, crate::HostGrants::deny_all(), &[]);
         assert!(codes.contains(&ErrorCode::HostFfiExecDenied), "{codes:?}");
     }
 
     #[test]
-    fn declare_execve_without_ffi_exec_is_error() {
+    fn extern_system_call_with_ffi_exec_typechecks() {
         let src = r#"
-use ffi::{declare};
-use ffi::types::{Int, Ptr};
-fn main() { let _ = declare(0, "execve", (Ptr, Ptr, Ptr), Int); }
-"#;
-        let codes = check_codes(src, crate::HostGrants::deny_all(), &[]);
-        assert!(codes.contains(&ErrorCode::HostFfiExecDenied), "{codes:?}");
-    }
-
-    #[test]
-    fn declare_system_with_ffi_exec_typechecks() {
-        let src = r#"
-use ffi::{declare};
-use ffi::types::{Int, Ptr};
-fn main() { let _ = declare(0, "system", (Ptr,), Int); }
+extern "plugin" {
+    fn system() -> int;
+}
+fn main() { let _ = system(); }
 "#;
         let mut g = crate::HostGrants::deny_all();
+        g.grant_dload_allow("plugin");
         g.allow_ffi_exec = true;
         let codes = check_codes(src, g, &[]);
         assert!(!codes.contains(&ErrorCode::HostFfiExecDenied), "{codes:?}");
@@ -241,10 +192,12 @@ fn main() { let _ = system(); }
     }
 
     #[test]
-    fn extra_host_stem_allows_const_dload() {
+    fn extra_host_stem_allows_extern_block() {
         let src = r#"
-use ffi::{dload};
-fn main() { let _ = dload("plugin"); }
+extern "plugin" {
+    fn f() -> int;
+}
+fn main() { let _ = f(); }
 "#;
         let codes = check_codes(src, crate::HostGrants::deny_all(), &["plugin"]);
         assert!(!codes.contains(&ErrorCode::HostDloadDenied), "{codes:?}");

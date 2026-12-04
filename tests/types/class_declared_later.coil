@@ -1,0 +1,35 @@
+// A function above a class may name it: construct it, call its static
+// methods and read its fields, as it may call a function declared below
+// (#3004).
+use tests::assert;
+
+fn make_later() -> int {
+    return Later::make(3).get();
+}
+
+fn build_later() -> int {
+    let x = new Later(4);
+    return x.n;
+}
+
+test("a static method of a class declared below") {
+    assert!(make_later() == 3);
+}
+
+test("new of a class declared below") {
+    assert!(build_later() == 4);
+}
+
+class Later {
+    pub n: int,
+}
+
+impl Later {
+    pub static fn make(int n) -> Later {
+        return new Later(n);
+    }
+
+    pub fn get() -> int {
+        return self.n;
+    }
+}

@@ -244,9 +244,7 @@ impl SymbolIndex {
                 | Expression::Fragment(items)
                 | Expression::Array(items)
                 | Expression::Tuple(items)
-                | Expression::If(items)
-                | Expression::Declare(items)
-                | Expression::Invoke(items) => visit_outputs(index, file, source, items),
+                | Expression::If(items) => visit_outputs(index, file, source, items),
                 Expression::Noop(inner)
                 | Expression::Module(_, inner)
                 | Expression::Spread(inner)
@@ -269,7 +267,6 @@ impl SymbolIndex {
                 | Expression::ExprStatement(inner)
                 | Expression::Statement(inner)
                 | Expression::Readonly(inner)
-                | Expression::Dload(inner)
                 | Expression::Done(inner)
                 | Expression::Member(inner)
                 | Expression::Access(inner, _)
@@ -454,7 +451,7 @@ impl SymbolIndex {
                     visit_output(index, file, source, body);
                 }
                 // Expanded before this runs; its body is the expansion program's.
-                Expression::ComptimeBlock(_) | Expression::RegionMark => {}
+                Expression::ComptimeBlock(_) => {}
                 Expression::EnumDecl { variants, .. } => visit_outputs(index, file, source, variants),
                 Expression::EnumVariant { payload, .. } => match payload {
                     EnumVariantPayload::Unit => {}
@@ -475,7 +472,7 @@ impl SymbolIndex {
                 } => {
                     visit_path(index, file, source, enum_name, variant_name, &span);
                     match fields {
-                        EnumConstructPayload::Unit => {}
+                        EnumConstructPayload::Unit | EnumConstructPayload::Empty => {}
                         EnumConstructPayload::Tuple(parts) => visit_outputs(index, file, source, parts),
                         EnumConstructPayload::Record(fields) => {
                             for field in fields {

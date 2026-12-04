@@ -1,0 +1,39 @@
+// A copy-on-write unique of a word the frame drops right after hands the
+// word's owner to the result: no count moves when the object is not
+// shared. A shared one is copied, and the copy, not the shared object,
+// belongs to the frame, so the other name keeps its value and nothing is
+// left behind.
+use tests::assert;
+use gc::heap_bytes;
+
+fn grow(Vec<int> xs, int n) -> Vec<int> {
+    let out = xs;
+    let i = 0;
+    while i < n {
+        out.push(i);
+        i += 1;
+    }
+    return out;
+}
+
+test("a vector grown through a dying name is not copied") {
+    let before = heap_bytes();
+    let round = 0;
+    while round < 200 {
+        let v = grow(Vec::new(), 1000);
+        assert!(v.len() == 1000 && v[999] == 999);
+        round += 1;
+    }
+    assert!(heap_bytes() - before < 1000000);
+}
+
+test("a shared vector is copied and the first name keeps its value") {
+    let a: Vec<int> = [1, 2, 3];
+    let i = 0;
+    while i < 100 {
+        let b = grow(a, 5);
+        assert!(b.len() == 8 && b[7] == 4);
+        i += 1;
+    }
+    assert!(a.len() == 3 && a[2] == 3);
+}

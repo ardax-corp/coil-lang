@@ -1,0 +1,6 @@
+// @expected E0403 — a C array field holds numbers or bools: `[string; 4]` is not one.
+extern struct Names {
+    names: [string; 4],
+};
+
+fn main() {}

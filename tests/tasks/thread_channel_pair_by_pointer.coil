@@ -1,0 +1,40 @@
+// @needs threads
+// Values cross threads by pointer (B2.3 of `docs/internals/send-sync.md`):
+// a value sent to a thread and sent back with a write is a copy, so the
+// sender's stays as it was. The two threads take turns on a channel pair,
+// which needs threads that run at the same time (not wasm, where a spawned
+// thread runs only when something waits for it).
+use tests::assert;
+use thread::{Sender, Receiver, spawn, join, channel, send, recv, close, ChannelError};
+
+fn echo((Receiver, Sender) ends) -> Result<int, ChannelError> {
+    let n = 0;
+    while true {
+        let v: Vec<string> = recv(ends[0])?;
+        if v.len() == 0 {
+            break;
+        }
+        v.push("seen");
+        send(ends[1], v)?;
+        n += 1;
+    }
+    close(ends[1])?;
+    return n;
+}
+
+test("values go round a channel pair and stay apart") {
+    let jobs = channel()?;
+    let replies = channel()?;
+    let t = spawn(echo, (jobs[1], replies[0]))?;
+    let i = 0;
+    while i < 50 {
+        let sent: Vec<string> = ["a", "b", i.show()];
+        send(jobs[0], sent)?;
+        let got: Vec<string> = recv(replies[1])?;
+        assert!(got.len() == 4 && got[3] == "seen" && got[2] == i.show());
+        assert!(sent.len() == 3);
+        i += 1;
+    }
+    send(jobs[0], Vec::new())?;
+    assert!(join(t)? == Result::Ok(50));
+}

@@ -1,0 +1,23 @@
+// @expected E0119 — an instance of a mutable `shared class` is one identity,
+// so it is not `Send`: a generic that spawns its `T` refuses it.
+use thread::{spawn, join};
+
+fn must<T, E>(Result<T, E> r) -> T {
+    return match r {
+        Ok(v) => v,
+        Err(_) => panic "unexpected error",
+    };
+}
+
+shared class Counter {
+    pub n: int,
+}
+
+fn on_thread<T>(T x) -> T {
+    let t = must(spawn(fn (T v) => v, x));
+    return must(join(t));
+}
+
+fn main() {
+    let c = on_thread(new Counter(0));
+}

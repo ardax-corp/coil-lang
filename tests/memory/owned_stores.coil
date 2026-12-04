@@ -1,0 +1,171 @@
+// A word whose last use is a push into a vector hands its owner to the
+// vector: the push counts nothing and the frame releases nothing after it.
+// The vector still frees what it holds, a word pushed twice or read after
+// its push stays counted (a write after it copies), and a push that panics still frees the word.
+// A call that keeps a parameter takes the owner of a dying argument, a
+// pinned one through the copy its share makes.
+use tests::assert;
+use gc::heap_bytes;
+use string::format;
+use thread::{join, spawn, ThreadError};
+
+class Cell {
+    pub n: int,
+}
+
+fn pieces(int n) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(format("%i-piece", i));
+        i += 1;
+    }
+    return out;
+}
+
+fn cells(int n) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec::new();
+    let i = 0;
+    while i < n {
+        let c = new Cell(i);
+        out.push(c);
+        i += 1;
+    }
+    return out;
+}
+
+fn twice(int n) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec::new();
+    let i = 0;
+    while i < n {
+        let c = new Cell(i);
+        out.push(c);
+        out.push(c);
+        c.n = c.n + 1;
+        i += 1;
+    }
+    return out;
+}
+
+fn sum(Vec<Cell> xs) -> int {
+    let total = 0;
+    for c in xs {
+        total += c.n;
+    }
+    return total;
+}
+
+test("pushed strings belong to the vector and go with it") {
+    let before = heap_bytes();
+    let round = 0;
+    while round < 50 {
+        let v = pieces(2000);
+        assert!(v.len() == 2000 && v[1999] == "1999-piece");
+        round += 1;
+    }
+    assert!(heap_bytes() - before < 1000000);
+}
+
+test("pushed objects belong to the vector and go with it") {
+    let before = heap_bytes();
+    let round = 0;
+    while round < 50 {
+        let v = cells(5000);
+        assert!(sum(v) == 4999 * 5000 / 2);
+        round += 1;
+    }
+    assert!(heap_bytes() - before < 1000000);
+}
+
+test("a word pushed twice and written after stays counted") {
+    let v = twice(100);
+    assert!(v.len() == 200);
+    assert!(v[0].n == 0 && v[1].n == 0 && v[199].n == 99);
+    assert!(sum(v) == 2 * (99 * 100 / 2));
+}
+
+test("a push through a copy leaves the first vector alone") {
+    let a = cells(3);
+    let b = a;
+    b.push(new Cell(9));
+    assert!(a.len() == 3 && b.len() == 4 && b[3].n == 9);
+}
+
+fn push_into_full() -> int {
+    let v: Vec<string> = pieces(10);
+    let i = 0;
+    while i < 100 {
+        v.push(format("%ix", i));
+        if i == 50 {
+            panic "stop";
+        }
+        i += 1;
+    }
+    return v.len();
+}
+
+test("a frame that panics after a push frees what it pushed") {
+    let before = heap_bytes();
+    let round = 0;
+    while round < 200 {
+        let t = match spawn(push_into_full) {
+            Result::Ok(t) => t,
+            Result::Err(_) => panic "spawn failed",
+        };
+        let failed = match join(t) {
+            Result::Err(ThreadError::Panicked(_)) => true,
+            default => false,
+        };
+        assert!(failed);
+        round += 1;
+    }
+    assert!(heap_bytes() - before < 1000000);
+}
+
+class Holder {
+    pub c: Cell,
+}
+
+fn keep(Holder h, Cell c) -> int {
+    h.c = c;
+    return 0;
+}
+
+fn add(Vec<Cell> xs, Cell c) -> Vec<Cell> {
+    xs.push(c);
+    return xs;
+}
+
+fn pinned_kept(Holder h) -> int {
+    let p = new Cell(1);
+    let k = keep;
+    let _ = k(h, p);
+    p.n += 10;
+    return keep(h, p);
+}
+
+fn pinned_pushed(Vec<Cell> xs, Holder h) -> Vec<Cell> {
+    let p = new Cell(1);
+    let k = keep;
+    let _ = k(h, p);
+    p.n += 10;
+    return add(xs, p);
+}
+
+// A body that hands a word to code not known here and writes it after pins
+// it, and a call that then keeps it gets a copy: the store counts the copy
+// and releases the word it was made from.
+test("a pinned word kept by a call that owns it") {
+    let before = heap_bytes();
+    let round = 0;
+    while round < 2000 {
+        let h = new Holder(new Cell(0));
+        let _ = pinned_kept(h);
+        assert!(h.c.n == 11);
+        let v: Vec<Cell> = Vec::new();
+        v = pinned_pushed(v, h);
+        assert!(v.len() == 1 && v[0].n == 11 && h.c.n == 1);
+        round += 1;
+    }
+    assert!(heap_bytes() - before < 1000000);
+}

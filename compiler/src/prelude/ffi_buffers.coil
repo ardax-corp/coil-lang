@@ -1,0 +1,96 @@
+// `ffi::types::Float32Buf`, in Coil. Embedded in the compiler as module
+// `ffi_buffers`; a `use ffi::types::Float32Buf` imports from here
+// (`macros::forward_thread_uses`). Its elements are C `float`s, four bytes
+// each, little-endian (the byte order of every target coil builds for),
+// stored with the `prelude::ffi` float-bit natives
+// (`machine/src/float_bits.rs`).
+use prelude::ffi::{f32_bits, f32_from_bits};
+
+/// A buffer of 32-bit C `float`s that C reads and writes as a `float *`.
+///
+/// Each element is a `float` in Coil, rounded to 32 bits when it is
+/// stored. Pass the buffer to C through a `Bytes` parameter (or
+/// `ConstBytes` for one C only reads) as `buf.bytes()` in the call itself:
+/// C gets a pointer to the elements, no copy, and its writes land in the
+/// buffer.
+///
+/// # Examples
+///
+/// ```text
+/// use ffi::types::{Bytes, Float32Buf};
+///
+/// extern "audio" {
+///     fn mix(Bytes samples, int n); // void mix(float *samples, int64_t n)
+/// }
+///
+/// let buf = Float32Buf::new(256);
+/// buf.set(0, 0.5);
+/// mix(buf.bytes(), buf.len());
+/// let first = buf.get(0);
+/// ```
+class Float32Buf {
+    data: Vec<byte>,
+}
+
+impl Float32Buf {
+    /// A buffer of `n` elements, each `0.0`.
+    pub static fn new(int n) -> Float32Buf {
+        if n < 0 {
+            panic "Float32Buf::new: negative length";
+        }
+        let data: Vec<byte> = Vec::new();
+        for _ in 0..(n * 4) {
+            data.push(0 as byte);
+        }
+        return new Float32Buf(data);
+    }
+
+    /// A buffer of `values`, each rounded to a C `float`.
+    pub static fn from(Vec<float> values) -> Float32Buf {
+        let buf = Float32Buf::new(values.len());
+        for i in 0..values.len() {
+            buf.set(i, values[i]);
+        }
+        return buf;
+    }
+
+    /// The number of elements.
+    pub fn len() -> int {
+        return self.data.len() / 4;
+    }
+
+    /// Element `i`, widened to a `float`; panics past the end.
+    pub fn get(int i) -> float {
+        let at = i * 4;
+        let b0 = self.data[at] as int;
+        let b1 = self.data[at + 1] as int;
+        let b2 = self.data[at + 2] as int;
+        let b3 = self.data[at + 3] as int;
+        return f32_from_bits(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+
+    /// Store `v`, rounded to a C `float`, at element `i`; panics past the end.
+    pub fn set(int i, float v) {
+        let at = i * 4;
+        let bits = f32_bits(v);
+        self.data[at] = (bits & 255) as byte;
+        self.data[at + 1] = ((bits >> 8) & 255) as byte;
+        self.data[at + 2] = ((bits >> 16) & 255) as byte;
+        self.data[at + 3] = ((bits >> 24) & 255) as byte;
+    }
+
+    /// The elements, each widened to a `float`.
+    pub fn to_vec() -> Vec<float> {
+        let out: Vec<float> = Vec::new();
+        for i in 0..self.len() {
+            out.push(self.get(i));
+        }
+        return out;
+    }
+
+    /// The elements' bytes, for a `Bytes` or `ConstBytes` parameter: the
+    /// buffer itself, so C's writes land in it.
+    pub fn bytes() -> Vec<byte> {
+        return self.data;
+    }
+}

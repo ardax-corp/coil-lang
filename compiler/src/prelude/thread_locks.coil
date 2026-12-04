@@ -1,0 +1,252 @@
+// `thread::with_lock`, `with_read`, `with_write`, `try_read` and
+// `try_write`, in Coil. Embedded in the compiler as module `thread_locks`;
+// a `use thread::with_lock` (and so on) imports from here
+// (`macros::forward_thread_uses`). The lock primitives are in
+// `prelude::thread` (`machine/src/thread.rs`): an acquire parks the
+// running task while the lock is held, and a hold lasts until its release,
+// which each function `defer`s right after the acquire, so a panic or a
+// cancel in the callback releases the lock too.
+//
+// `thread::Shared` is here too: a handle to a value frozen once in the
+// process-wide arena (`prelude::thread::freeze`, `machine/src/frozen.rs`),
+// which every thread reads in place.
+//
+// `thread::Atomic` is here too: an `int` cell every thread reads and
+// writes in place (`prelude::thread::atomic_*`, `machine/src/atomics.rs`),
+// and `thread::SharedBuffer`, numbers every thread reads and writes in
+// place (`prelude::thread::buffer_*`). The natives trust their indices:
+// the methods here check them first.
+use prelude::thread::{lock_acquire, lock_release, lock_load, lock_store, rw_acquire_read, rw_acquire_write, rw_try_read, rw_try_write, rw_release_read, rw_release_write, rw_load, rw_store, freeze, atomic_new, atomic_load, atomic_store, atomic_add, atomic_swap, atomic_cas, buffer_new, buffer_get, buffer_set, buffer_fill, buffer_to_vec, buffer_copy_from};
+use thread::{LockError, Mutex, RwLock};
+use string::format;
+
+/// One value that any number of threads read at once, in place.
+///
+/// `Shared::new` copies the value once into memory every thread can read,
+/// and the handle crosses `spawn` and channels as one word: no thread
+/// copies the value again. `T` must be `Sync`. The value is read-only from
+/// then on; `get` gives it as `readonly T`, and a copy you change is your
+/// own. A shared value lives until the program ends.
+readonly class Shared<T: Sync> {
+    value: T,
+}
+
+impl Shared<T: Sync> {
+    /// Freeze `value` for every thread to read.
+    pub static fn new(T value) -> Shared<T> {
+        return new Shared(freeze(value));
+    }
+
+    /// The shared value.
+    pub fn get() -> readonly T {
+        return self.value;
+    }
+}
+
+/// An `int` that any number of threads read and write in place, with
+/// sequentially consistent ordering.
+///
+/// The handle crosses `spawn` (as an argument or a `use` capture) and
+/// channels as one word, and every thread sees the same cell. Use it for
+/// counters, flags and a work index that several threads share.
+readonly class Atomic {
+    cell: Mutex<int>,
+}
+
+impl Atomic {
+    /// A new cell holding `value`.
+    pub static fn new(int value) -> Atomic {
+        return new Atomic(atomic_new(value));
+    }
+
+    /// The current value.
+    pub fn load() -> int {
+        return atomic_load(self.cell);
+    }
+
+    /// Make `value` the current value.
+    pub fn store(int value) {
+        atomic_store(self.cell, value);
+    }
+
+    /// Add `delta` (wrapping on overflow) and return the value before.
+    pub fn add(int delta) -> int {
+        return atomic_add(self.cell, delta);
+    }
+
+    /// Make `value` the current value and return the value before.
+    pub fn swap(int value) -> int {
+        return atomic_swap(self.cell, value);
+    }
+
+    /// Store `new` if the current value is `expected`: `Ok(expected)` when
+    /// it did, else `Err` with the value it found.
+    pub fn compare_exchange(int expected, int new) -> Result<int, int> {
+        let seen = atomic_cas(self.cell, expected, new);
+        if seen == expected {
+            return Ok(seen);
+        }
+        return Err(seen);
+    }
+}
+
+/// An element type of a `SharedBuffer`: `int`, `float` or `byte`.
+trait BufferElement<T> {
+    /// How the runtime stores it: `0` an `int` word, `1` a `float` word,
+    /// `2` a byte.
+    static fn element_kind() -> int {}
+}
+
+impl BufferElement for int {
+    pub static fn element_kind() -> int {
+        return 0;
+    }
+}
+
+impl BufferElement for float {
+    pub static fn element_kind() -> int {
+        return 1;
+    }
+}
+
+impl BufferElement for byte {
+    pub static fn element_kind() -> int {
+        return 2;
+    }
+}
+
+/// The panic of a `SharedBuffer` index out of range, out of line.
+#[cold]
+fn out_of_range(string op, int i, int n) {
+    panic format("SharedBuffer::%s: index %i out of range for length %i", op, i, n);
+}
+
+/// A fixed number of `int`, `float` or `byte` elements that any number of
+/// threads read and write in place.
+///
+/// The handle crosses `spawn` (as an argument or a `use` capture) and
+/// channels as one word, and every thread sees the same elements, so
+/// workers can each fill their own part of one buffer and the spawner reads
+/// the results after `join`, with no copy. Each read and write of an
+/// element is atomic but unordered: two threads writing one element at
+/// once leave one of the two values, and a reader sees an old or a new
+/// value, never a mix. Use `join` or an `Atomic` to order the threads.
+/// An index out of range panics.
+readonly class SharedBuffer<T> {
+    cells: Mutex<int>,
+    size: int,
+}
+
+impl SharedBuffer<T: BufferElement> {
+    /// A buffer of `n` elements, each zero.
+    pub static fn new(int n) -> SharedBuffer<T> {
+        if n < 0 {
+            panic "SharedBuffer::new: negative length";
+        }
+        return new SharedBuffer(buffer_new(n, T::element_kind()), n);
+    }
+
+    /// A buffer of `values`' elements.
+    pub static fn from(Vec<T> values) -> SharedBuffer<T> {
+        let n = values.len();
+        let b: SharedBuffer<T> = new SharedBuffer(buffer_new(n, T::element_kind()), n);
+        buffer_copy_from(b.cells, values, 0, T::element_kind());
+        return b;
+    }
+
+    /// The number of elements.
+    pub fn len() -> int {
+        return self.size;
+    }
+
+    /// Element `i`; panics past the end.
+    pub fn get(int i) -> T {
+        if i < 0 || i >= self.size {
+            out_of_range("get", i, self.size);
+        }
+        return buffer_get(self.cells, i, T::element_kind());
+    }
+
+    /// Store `value` at element `i`; panics past the end.
+    pub fn set(int i, T value) {
+        if i < 0 || i >= self.size {
+            out_of_range("set", i, self.size);
+        }
+        buffer_set(self.cells, i, value, T::element_kind());
+    }
+
+    /// Store `value` in every element.
+    pub fn fill(T value) {
+        buffer_fill(self.cells, self.size, value, T::element_kind());
+    }
+
+    /// A new `Vec` of the elements as they are now.
+    pub fn to_vec() -> Vec<T> {
+        return buffer_to_vec(self.cells, self.size, T::element_kind());
+    }
+
+    /// Store `src`'s elements from element `offset` on; panics when they
+    /// do not fit.
+    pub fn copy_from(Vec<T> src, int offset) {
+        if offset < 0 || offset > self.size - src.len() {
+            panic "SharedBuffer::copy_from: range out of bounds";
+        }
+        buffer_copy_from(self.cells, src, offset, T::element_kind());
+    }
+}
+
+/// Lock `m`, call `f` with its value, keep the first value `f` returns and
+/// return the second.
+fn with_lock<T, R>(Mutex<T> m, T -> (T, R) f) -> Result<R, LockError> {
+    lock_acquire(m);
+    defer use (m) {
+        lock_release(m);
+    }
+    let (next, out) = f(lock_load(m)?);
+    lock_store(m, next)?;
+    return Ok(out);
+}
+
+/// Call `f` with a copy of `lock`'s value, read under a shared hold that
+/// ends before `f` runs.
+fn with_read<T, R>(RwLock<T> lock, T -> R f) -> Result<R, LockError> {
+    rw_acquire_read(lock);
+    let value = rw_load(lock);
+    rw_release_read(lock);
+    return Ok(f(value?));
+}
+
+/// `with_read`, or `Err(LockError::WouldBlock)` when a writer holds `lock`.
+fn try_read<T, R>(RwLock<T> lock, T -> R f) -> Result<R, LockError> {
+    if !rw_try_read(lock) {
+        raise LockError::WouldBlock;
+    }
+    let value = rw_load(lock);
+    rw_release_read(lock);
+    return Ok(f(value?));
+}
+
+/// Hold `lock` exclusive, call `f` with its value, keep the first value
+/// `f` returns and return the second.
+fn with_write<T, R>(RwLock<T> lock, T -> (T, R) f) -> Result<R, LockError> {
+    rw_acquire_write(lock);
+    defer use (lock) {
+        rw_release_write(lock);
+    }
+    let (next, out) = f(rw_load(lock)?);
+    rw_store(lock, next)?;
+    return Ok(out);
+}
+
+/// `with_write`, or `Err(LockError::WouldBlock)` when any holds `lock`.
+fn try_write<T, R>(RwLock<T> lock, T -> (T, R) f) -> Result<R, LockError> {
+    if !rw_try_write(lock) {
+        raise LockError::WouldBlock;
+    }
+    defer use (lock) {
+        rw_release_write(lock);
+    }
+    let (next, out) = f(rw_load(lock)?);
+    rw_store(lock, next)?;
+    return Ok(out);
+}

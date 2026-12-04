@@ -1,5 +1,5 @@
-//! `extern` calls and `dload` / `declare` / `invoke`: the HIR lowering
-//! emits them and they run at every opt level.
+//! `extern` calls: the HIR lowering
+//! emits them and they run at every opt level and on the MIR interpreter.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ fn check(bin: &str, tmp: &Path, src: &Path) {
         .collect();
     assert!(refused.is_empty(), "FFI bodies refused direct MIR: {refused:#?}");
 
-    for mode in [&[][..], &["-O", "0"][..]] {
+    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
         let run = Command::new(bin)
             .args(mode)
             .args(["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"])
@@ -118,51 +118,38 @@ fn main() {
     .unwrap();
     check(&bin, &tmp, &src);
 
-    // Dynamic FFI: a signature's tags are constants, a function named in
-    // the argument tuple is its code pointer.
-    let dynamic = tmp.join("dynamic.coil");
+    // A spawned thread calls through the library its parent loaded (#2902).
+    let threads = tmp.join("threads.coil");
     std::fs::write(
-        &dynamic,
+        &threads,
         r#"
-use ffi::{declare, dload, invoke};
-use ffi::types::{Callback, Int};
+use thread::{join, spawn};
 
-fn doubler(int x) -> int {
-    return x * 2;
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
+
+fn work() -> int {
+    return sum(40, 2);
 }
 
 fn main() {
-    let lib = match dload("sum") {
-        Result::Ok(h) => h,
-        Result::Err(e) => panic e.message,
+    let t = match spawn(fn () => work()) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
     };
-    let sum_id = match declare(lib, "sum", (Int, Int), Int) {
-        Result::Ok(id) => id,
-        Result::Err(e) => panic e.message,
-    };
-    let n = match invoke(lib, sum_id, (40, 2)) {
+    let r = match join(t) {
         Result::Ok(v) => v,
-        Result::Err(e) => panic e.message,
+        Result::Err(_) => panic "the thread's extern call failed",
     };
-    if n != 42 {
-        panic "invoke failed";
-    }
-    let cb_id = match declare(lib, "apply_cb", (Callback, Int), Int) {
-        Result::Ok(id) => id,
-        Result::Err(e) => panic e.message,
-    };
-    let m = match invoke(lib, cb_id, (doubler, 21)) {
-        Result::Ok(v) => v,
-        Result::Err(e) => panic e.message,
-    };
-    if 1 + m != 43 {
-        panic "callback failed";
+    if r + sum(0, 0) != 42 {
+        panic "wrong sum";
     }
 }
 "#,
     )
     .unwrap();
-    check(&bin, &tmp, &dynamic);
+    check(&bin, &tmp, &threads);
 
     // A `Vec<T>` extern param is a pointer to the elements; a fixed
     // `[T; N]` passes the same way, as `[T]` params took it (#890).
@@ -194,15 +181,19 @@ fn main() {
 
     // `ConstBytes` lends a string's bytes in place and copies a `Vec<byte>`
     // without writing it back. The argument string is a temporary, so only
-    // the VM's in-flight argument roots keep it alive while the callback
+    // the runtime's in-flight argument roots keep it alive while the callback
     // allocates enough to collect.
     let const_bytes = tmp.join("const_bytes.coil");
     std::fs::write(
         &const_bytes,
         r#"
-use ffi::{declare, dload, invoke};
-use ffi::types::{Callback, ConstBytes, Int};
+use ffi::types::{ConstBytes};
 use string::{format, to_bytes};
+
+extern "sum" {
+    fn sum_bytes(ConstBytes data, int n) -> int;
+    fn sum_bytes_after_cb(ConstBytes data, int n, fn(int n) -> int cb) -> int;
+}
 
 fn churn(int n) -> int {
     let i = 0;
@@ -215,38 +206,16 @@ fn churn(int n) -> int {
 }
 
 fn main() {
-    let lib = match dload("sum") {
-        Result::Ok(h) => h,
-        Result::Err(e) => panic e.message,
-    };
-    let id = match declare(lib, "sum_bytes", (ConstBytes, Int), Int) {
-        Result::Ok(id) => id,
-        Result::Err(e) => panic e.message,
-    };
     let s = format("%s%s", "AB", "C");
-    let n = match invoke(lib, id, (s, 3)) {
-        Result::Ok(v) => v,
-        Result::Err(e) => panic e.message,
-    };
-    if n != 65 + 66 + 67 {
+    if sum_bytes(s, 3) != 65 + 66 + 67 {
         panic "string view failed";
     }
     let v: Vec<byte> = to_bytes("ab");
-    let m = match invoke(lib, id, (v, 2)) {
-        Result::Ok(x) => x,
-        Result::Err(e) => panic e.message,
-    };
+    let m = sum_bytes(v, 2);
     if m != 97 + 98 || v[0] != (97 as byte) {
         panic "Vec<byte> view failed";
     }
-    let cb_id = match declare(lib, "sum_bytes_after_cb", (ConstBytes, Int, Callback), Int) {
-        Result::Ok(id) => id,
-        Result::Err(e) => panic e.message,
-    };
-    let k = match invoke(lib, cb_id, (format("%s%s", "xy", "z"), 3, churn)) {
-        Result::Ok(x) => x,
-        Result::Err(e) => panic e.message,
-    };
+    let k = sum_bytes_after_cb(format("%s%s", "xy", "z"), 3, churn);
     if k != 120 + 121 + 122 {
         panic "view did not survive the callback";
     }
@@ -256,14 +225,15 @@ fn main() {
     .unwrap();
     check(&bin, &tmp, &const_bytes);
 
-    // A module `const` set at startup or a `static let` in an `invoke` tuple
-    // is a value, not a callback (#868).
+    // A module `const` set at startup or a `static let` as an `extern`
+    // argument is a value, not a callback (#868).
     let globals = tmp.join("globals.coil");
     std::fs::write(
         &globals,
         r#"
-use ffi::{declare, dload, invoke};
-use ffi::types::Int;
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
 
 fn forty() -> int {
     return 40;
@@ -273,19 +243,7 @@ const FORTY = forty();
 static let two: int = 2;
 
 fn main() {
-    let lib = match dload("sum") {
-        Result::Ok(h) => h,
-        Result::Err(e) => panic e.message,
-    };
-    let sum_id = match declare(lib, "sum", (Int, Int), Int) {
-        Result::Ok(id) => id,
-        Result::Err(e) => panic e.message,
-    };
-    let n = match invoke(lib, sum_id, (FORTY, two)) {
-        Result::Ok(v) => v,
-        Result::Err(e) => panic e.message,
-    };
-    if n != 42 {
+    if sum(FORTY, two) != 42 {
         panic "global arguments failed";
     }
 }
@@ -390,8 +348,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// An `extern` takes `Bytes` / `ConstBytes` parameters as `declare` /
-/// `invoke` do (#1665): `ConstBytes` reads a `string` or a `Vec<byte>`,
+/// An `extern` takes `Bytes` / `ConstBytes` parameters (#1665): `ConstBytes` reads a `string` or a `Vec<byte>`,
 /// `Bytes` writes into a `Vec<byte>` (also when the same array is passed
 /// twice), and a `readonly` buffer goes only to `ConstBytes`.
 #[test]
@@ -428,13 +385,18 @@ fn extern_byte_buffer_params() {
     std::fs::write(
         &src,
         r#"
-use ffi::types::{Bytes, ConstBytes};
+use ffi::types::{Bytes, ConstBytes, Float32Buf};
 use string::{format, to_bytes};
 
 extern "sum" {
     fn sum_bytes(ConstBytes buf, int n) -> int;
     fn copy_bytes(Bytes dst, ConstBytes src, int n);
     fn fill_bytes(bytes buf, int n, int v);
+    fn scale_ints(Vec<int> xs, int n, int k);
+    fn sum_array(Vec<int> xs, int n) -> int;
+    fn scale_doubles(Vec<float> xs, int n, float k);
+    fn scale_floats(Bytes xs, int n, float32 k);
+    fn sum_floats(ConstBytes xs, int n) -> float;
 }
 
 fn main() {
@@ -458,11 +420,94 @@ fn main() {
     if d[0] != (121 as byte) || d[1] != (122 as byte) {
         panic "same-array copy failed";
     }
+    let xs = [1, 2, 3];
+    scale_ints(xs, 3, 10);
+    if xs[0] != 10 || xs[2] != 30 || sum_array(xs, 3) != 60 {
+        panic "Vec<int> write-back failed";
+    }
+    // A number array is lent in place: the callee's writes are the array's,
+    // and a copy made before the call keeps its values.
+    let fs = [1.5, 2.5];
+    let before = fs;
+    scale_doubles(fs, 2, 2.0);
+    if fs[0] != 3.0 || fs[1] != 5.0 || before[0] != 1.5 {
+        panic "Vec<float> write failed";
+    }
+    let big = Vec::new();
+    let i = 0;
+    while i < 1000 {
+        big.push(0);
+        i = i + 1;
+    }
+    big[999] = 7;
+    scale_ints(big, 1000, 3);
+    if big[999] != 21 || sum_array(big, 1000) != 21 {
+        panic "large Vec<int> write failed";
+    }
+    // A Float32Buf is a C `float *` through a byte parameter.
+    let f = Float32Buf::from([1.5, -2.0, 0.25]);
+    scale_floats(f.bytes(), f.len(), 4.0);
+    if f.get(0) != 6.0 || f.get(1) != -8.0 || f.get(2) != 1.0 || sum_floats(f.bytes(), 3) != -1.0 {
+        panic "Float32Buf as float* failed";
+    }
+    // A function returning an `Option` / `Result` around an extern's int
+    // result: the int cannot hold the buffer, so the caller does not share
+    // it and the `Bytes` write reaches it.
+    let w: Vec<byte> = to_bytes("..");
+    if fill_and_sum(w) != Some(2 * 119) || w[0] != (119 as byte) {
+        panic "Bytes write behind an Option result failed";
+    }
+    if fill_checked(w) != Ok(2 * 118) || w[1] != (118 as byte) {
+        panic "Bytes write behind a Result result failed";
+    }
+}
+
+fn fill_and_sum(Vec<byte> buf) -> Option<int> {
+    fill_bytes(buf, 2, 119);
+    return Some(sum_bytes(buf, 2));
+}
+
+fn fill_checked(Vec<byte> buf) -> Result<int, string> {
+    fill_bytes(buf, 2, 118);
+    let n = sum_bytes(buf, 2);
+    if n < 0 {
+        return Err("negative");
+    }
+    return Ok(n);
 }
 "#,
     )
     .unwrap();
     check(&bin, &tmp, &src);
+
+    // A string with a NUL byte cannot be a C string: the call panics, with
+    // the same message in every mode.
+    let nul = tmp.join("nul.coil");
+    std::fs::write(
+        &nul,
+        r#"
+extern "sum" {
+    fn str_len(string s) -> int;
+}
+
+fn main() {
+    let s = "a" + "\0" + "b";
+    let _ = str_len(s);
+}
+"#,
+    )
+    .unwrap();
+    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
+        let run = Command::new(&bin)
+            .args(mode)
+            .args(["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"])
+            .arg(&tmp)
+            .arg(&nul)
+            .output()
+            .expect("coil run");
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && err.contains("NUL"), "{mode:?}: a string with a NUL byte passed: {err}");
+    }
 
     let ro = tmp.join("readonly.coil");
     std::fs::write(
@@ -495,16 +540,15 @@ fn main() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// A variadic `declare` cached in a `static let` keeps its signature:
-/// `invoke` through the static passes the extra arguments as C varargs with
-/// their tags and returns the declared type, whether the static is read in
-/// a function written before or after the one that stores it (#1667).
+/// An `#[owned]` extern's string result is copied, then freed: with the
+/// library's own function (`#[owned(free = "sum_free")]`, which counts
+/// its calls) or with `free`. A null result frees nothing.
 #[test]
-fn invoke_through_static_fn_id() {
+fn extern_owned_string_results() {
     let bin = std::env::var("CARGO_BIN_EXE_coil")
         .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let tmp = std::env::temp_dir().join(format!("coil_static_fn_id_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("coil_extern_owned_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
@@ -529,56 +573,403 @@ fn invoke_through_static_fn_id() {
         .expect("cc");
     assert!(status.success(), "failed to build {}", so.display());
 
-    let src = tmp.join("static_id.coil");
+    let src = tmp.join("owned.coil");
     std::fs::write(
         &src,
-        r#"
-use ffi::{declare, dload, invoke, Error};
-use ffi::types::Int;
-
-static let lib = 0;
-static let sum_n_id = 0;
-static let sum_id = 0;
-
-fn total() -> Result<int, Error> {
-    let n: int = invoke(lib, sum_n_id, (3, 10, 20, 12))?;
-    return n;
-}
-
-fn load() -> Result<(), Error> {
-    lib = dload("sum")?;
-    sum_n_id = declare(lib, "sum_n", (Int,), Int, true)?;
-    sum_id = declare(lib, "sum", (Int, Int), Int)?;
-}
-
-fn pair() -> Result<int, Error> {
-    let n: int = invoke(lib, sum_id, (40, 2))?;
-    return n;
+        r##"
+extern "sum" {
+    #[owned(free = "sum_free")]
+    fn owned_greeting(string name) -> string;
+    #[owned]
+    fn owned_plain(string name) -> string;
+    fn sum_free(ptr p);
+    fn sum_free_count() -> int;
 }
 
 fn main() {
-    match load() {
-        Result::Ok(_) => {},
-        Result::Err(e) => panic e.message,
+    let i = 0;
+    while i < 1000 {
+        if owned_greeting("coil") != "hello, coil" {
+            panic "owned string copy failed";
+        }
+        i = i + 1;
     }
-    let n = match total() {
-        Result::Ok(v) => v,
-        Result::Err(e) => panic e.message,
-    };
-    if n != 42 {
-        panic "variadic invoke through a static failed";
+    if sum_free_count() != 1000 {
+        panic "owned string not freed with sum_free";
     }
-    let m = match pair() {
-        Result::Ok(v) => v,
-        Result::Err(e) => panic e.message,
-    };
-    if m + 1 != 43 {
-        panic "invoke through a static failed";
+    if owned_plain("x") != "plain x" || sum_free_count() != 1000 {
+        panic "#[owned] with free failed";
+    }
+}
+"##,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A program whose C code calls back passes buffers and structs too: a
+/// `Bytes` buffer C fills after a callback that makes extern calls with
+/// buffers of its own, a C `double *` array, and a struct too large for
+/// registers as an argument and a result (#3021).
+#[test]
+fn callback_program_buffers_and_structs() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_cb_buffers_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("cb_buffers.coil");
+    std::fs::write(
+        &src,
+        r#"
+use ffi::types::{Bytes, ConstBytes};
+use string::{to_bytes};
+
+extern struct Triple {
+    a: int,
+    b: int,
+    c: int,
+};
+
+extern "sum" {
+    fn fill_after_cb(Bytes buf, int n, int v, fn(int n) -> int cb) -> int;
+    fn fill_bytes(Bytes buf, int n, int v);
+    fn sum_bytes(ConstBytes buf, int n) -> int;
+    fn scale_doubles(Vec<float> xs, int n, float k);
+    fn triple_rot(Triple t) -> Triple;
+    fn triple_sum(int k, Triple t) -> int;
+}
+
+fn inner(int n) -> int {
+    let w: Vec<byte> = to_bytes("..");
+    fill_bytes(w, 2, 65);
+    let t = triple_rot({ a: n, b: 2, c: 3 });
+    return sum_bytes(w, 2) + t.c;
+}
+
+fn main() {
+    let v: Vec<byte> = to_bytes("abc");
+    let r = fill_after_cb(v, 3, 120, inner);
+    if r != 65 + 65 + 3 {
+        panic "callback's own buffers failed";
+    }
+    if v[0] != (120 as byte) || v[2] != (120 as byte) {
+        panic "Bytes write around a callback failed";
+    }
+    let fs = [1.5, 2.5];
+    scale_doubles(fs, 2, 2.0);
+    if fs[0] != 3.0 || fs[1] != 5.0 {
+        panic "Vec<float> in a callback program failed";
+    }
+    let t = triple_rot({ a: 1, b: 2, c: 3 });
+    if t.a != 2 || t.b != 3 || t.c != 1 || triple_sum(2, t) != 12 {
+        panic "large struct in a callback program failed";
     }
 }
 "#,
     )
     .unwrap();
     check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A C callback takes up to eight parameters, and C `float`s (#3024)
+/// (`float32`) as parameters and its result.
+#[test]
+fn callback_eight_params_and_float32() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_cb_eight_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("cb_eight.coil");
+    std::fs::write(
+        &src,
+        r#"
+extern "sum" {
+    fn apply_cb8(fn(int a, float b, float32 c, int d, bool e, int f, int g, int h) -> float cb) -> float;
+    fn apply_f32_cb(fn(float32 a, float32 b) -> float32 cb, float32 a, float32 b) -> float32;
+}
+
+fn eight(int a, float b, float c, int d, bool e, int f, int g, int h) -> float {
+    let k = if e {
+        100
+    } else {
+        0
+    };
+    return (a + d + f + g + h + k) as float + b + c;
+}
+
+fn mul(float a, float b) -> float {
+    return a * b;
+}
+
+fn main() {
+    if apply_cb8(eight) != 125.0 {
+        panic "eight-parameter callback failed";
+    }
+    if apply_f32_cb(mul, 1.5, 0.25) != 0.375 {
+        panic "float32 callback failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A closure is a C callback where the C signature has a `void *`
+/// userdata (`userdata`): the extern call passes the closure there, and C
+/// passes it back on each call, also on a later call when C keeps it.
+#[test]
+fn closure_callbacks_through_userdata() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_cb_userdata_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("cb_userdata.coil");
+    std::fs::write(
+        &src,
+        r#"
+extern "sum" {
+    fn sum_with(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int;
+    fn keep_ud_cb(userdata ud, fn(int x, userdata ud) -> int cb);
+    fn run_kept(int x) -> int;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn main() {
+    let k = 10;
+    let add_k = fn (int x) use (k) => x + k;
+    if sum_with(add_k, 3) != 36 {
+        panic "closure callback failed";
+    }
+    if sum_with(double, 3) != 12 {
+        panic "function callback through userdata failed";
+    }
+    let total = 0;
+    let i = 0;
+    while i < 100 {
+        total = total + sum_with(fn (int x) use (i) => x + i, 2);
+        i = i + 1;
+    }
+    if total != 100 * 3 + 2 * 4950 {
+        panic "closure per call failed";
+    }
+    // C keeps the closure: it stays alive while `times` is still used.
+    let times = fn (int x) use (k) => x * k;
+    keep_ud_cb(times);
+    if run_kept(4) != 40 || run_kept(5) != 50 || times(1) != 10 {
+        panic "kept closure callback failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// C calls Coil callbacks on threads it started itself: each such thread
+/// runs them on a runtime of its own, which reads the program's statics as
+/// they were when the first C call that can call back began. A panic in
+/// one ends the program.
+#[cfg(unix)]
+#[test]
+fn foreign_thread_callbacks() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_cb_foreign_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("fthread"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args(["-O2", "-o", so.to_str().unwrap()])
+        .arg(manifest_dir.join("examples/foreign_thread.c"))
+        .arg("-lpthread")
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let run = |src: &Path, mode: &[&str]| {
+        Command::new(&bin)
+            .args(mode)
+            .args(["--allow-dload", "fthread", "--dload-trusted", "fthread", "--ffi-search-path"])
+            .arg(&tmp)
+            .arg(src)
+            .output()
+            .expect("coil run")
+    };
+
+    let ok = tmp.join("foreign_ok.coil");
+    std::fs::write(
+        &ok,
+        r#"
+extern "fthread" {
+    fn call_on_thread(fn(int x) -> int cb, int x) -> int;
+    fn sum_on_threads(fn(int x) -> int cb, int threads, int per) -> int;
+}
+
+const BASE = 1000;
+const NAMES = readonly ["zero", "one", "two"];
+
+fn plus_base(int x) -> int {
+    return x + BASE;
+}
+
+fn name_len(int x) -> int {
+    let s = NAMES[0];
+    let i = 1;
+    while i <= x % 3 {
+        s = s + "," + NAMES[i];
+        i = i + 1;
+    }
+    return s.len();
+}
+
+fn main() {
+    if call_on_thread(plus_base, 5) != 1005 {
+        panic "callback on a foreign thread failed";
+    }
+    if call_on_thread(name_len, 2) != 12 {
+        panic "allocating callback on a foreign thread failed";
+    }
+    // 4 threads at once, 500 calls each.
+    let want = 0;
+    let x = 0;
+    while x < 2000 {
+        want = want + name_len(x);
+        x = x + 1;
+    }
+    if sum_on_threads(name_len, 4, 500) != want {
+        panic "concurrent foreign-thread callbacks failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
+        let out = run(&ok, mode);
+        assert!(
+            out.status.success(),
+            "{mode:?} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let bad = tmp.join("foreign_panic.coil");
+    std::fs::write(
+        &bad,
+        r#"
+extern "fthread" {
+    fn call_on_thread(fn(int x) -> int cb, int x) -> int;
+}
+
+fn boom(int x) -> int {
+    if x > 2 {
+        panic "boom on a foreign thread";
+    }
+    return x;
+}
+
+fn main() {
+    call_on_thread(boom, 3);
+    panic "not reached";
+}
+"#,
+    )
+    .unwrap();
+    let out = run(&bad, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a panic on a foreign thread must end the program");
+    assert!(stderr.contains("boom on a foreign thread"), "panic message missing: {stderr}");
+    assert!(!stderr.contains("not reached"), "the program went on after the panic: {stderr}");
     let _ = std::fs::remove_dir_all(&tmp);
 }

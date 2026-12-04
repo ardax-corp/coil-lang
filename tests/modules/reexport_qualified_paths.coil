@@ -1,0 +1,83 @@
+// Module-qualified paths through `pub use` re-exports (#2899): `m::x` names
+// the item `m` re-exports, as `use m::x` does, in every place a qualified
+// path may stand: calls, values, `new`, types, enum constructors and
+// patterns, contract clauses, a re-export's alias and a chain of two.
+use tests::assert;
+
+mod reexport_facade;
+
+mod reexport_chain;
+
+class Holder {
+    pub item: reexport_facade::Item,
+}
+
+fn item_n(reexport_facade::Item i) -> int {
+    return i.n;
+}
+
+fn make_item(int n) -> reexport_facade::Item {
+    return new reexport_facade::Item(n);
+}
+
+fn kind_value(reexport_facade::Kind k) -> int {
+    return match k {
+        reexport_facade::Kind::One(n) => n,
+        reexport_facade::Kind::Two => 0,
+    };
+}
+
+fn under_limit(int x) -> int
+    requires x < reexport_facade::LIMIT
+{
+    return x;
+}
+
+test("a re-exported fn, generic fn, const and static") {
+    assert!(reexport_facade::bump(1) == 2);
+    assert!(reexport_facade::first([4, 5]) == 4);
+    assert!(reexport_facade::LIMIT == 5);
+    assert!(reexport_facade::seed == 9);
+    assert!(under_limit(3) == 3);
+}
+
+test("a re-exported class in new, params, returns and fields") {
+    let i = new reexport_facade::Item(3);
+    assert!(item_n(i) == 3);
+    let j: reexport_facade::Item = make_item(4);
+    assert!(j.n == 4);
+    let h = new Holder(j);
+    assert!(h.item.n == 4);
+    assert!(j.score() == 400);
+    let o: Option<reexport_facade::Item> = Option::Some(make_item(2));
+    let n = match o {
+        Option::Some(x) => x.n,
+        Option::None => -1,
+    };
+    assert!(n == 2);
+}
+
+test("a re-exported enum's constructors and patterns") {
+    assert!(kind_value(reexport_facade::Kind::One(4)) == 4);
+    assert!(kind_value(reexport_facade::Kind::Two) == 0);
+    let k: reexport_facade::Kind = reexport_facade::Kind::One(7);
+    assert!(kind_value(k) == 7);
+}
+
+test("a re-exported trait and type alias") {
+    assert!(reexport_facade::Score::score(new reexport_facade::Item(1)) == 100);
+    let p: reexport_facade::Pair = (1, 2);
+    let (a, b) = p;
+    assert!(a + b == 3);
+}
+
+test("an alias a re-export gave") {
+    assert!(reexport_facade::next(1) == 2);
+}
+
+test("a chain of re-exports") {
+    assert!(reexport_chain::step(10) == 11);
+    assert!(reexport_chain::next(20) == 21);
+    let a: reexport_chain::Item = new reexport_chain::Item(6);
+    assert!(a.score() == 600);
+}

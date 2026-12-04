@@ -1,0 +1,22 @@
+// @expected E0119 — a method that calls `weak()` on its impl's type
+// parameter refuses a readonly class, also when it is called before its
+// impl is checked (#1670).
+use gc::{weak, Weak};
+
+readonly class P {
+    pub x: int,
+}
+
+fn main() {
+    let w = Box::mk(new P(1));
+}
+
+class Box<T> {
+    pub v: T,
+}
+
+impl Box<T> {
+    pub static fn mk(T v) -> Weak<T> {
+        return weak(v);
+    }
+}

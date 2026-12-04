@@ -1,0 +1,34 @@
+// A call's result whose type holds no `readonly` is not the `readonly`
+// argument passed to it: writing its fields does not mutate the argument
+// (#3047).
+use tests::assert;
+
+class Opts {
+    pub n: int,
+}
+
+class Report {
+    pub total: int,
+    pub millis: int,
+}
+
+fn make(readonly Opts o) -> Report {
+    return new Report(o.n, 0);
+}
+
+fn run(readonly Opts o) -> Report {
+    let r = make(o);
+    r.millis = 5;
+    return r;
+}
+
+fn summary(readonly Opts o) -> int {
+    let r = run(o);
+    return r.total + r.millis;
+}
+
+test("a field write on a call's result") {
+    let o = readonly new Opts(3);
+    assert!(summary(o) == 8);
+    assert!(o.n == 3);
+}

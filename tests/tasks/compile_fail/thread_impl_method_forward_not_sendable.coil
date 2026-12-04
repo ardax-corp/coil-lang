@@ -1,0 +1,25 @@
+// @expected E0119 — a method that spawns its impl's `T` requires `T: Send`,
+// also when it is called before its impl is checked.
+use io::stdout;
+use thread::{spawn, join};
+
+fn main() {
+    let s = Box::put(stdout());
+}
+
+class Box<T> {
+    pub v: T,
+}
+
+impl Box<T> {
+    pub static fn put(T v) -> T {
+        let t = match spawn(fn (T x) => x, v) {
+            Ok(t) => t,
+            Err(_) => panic "spawn",
+        };
+        return match join(t) {
+            Ok(r) => r,
+            Err(_) => panic "join",
+        };
+    }
+}

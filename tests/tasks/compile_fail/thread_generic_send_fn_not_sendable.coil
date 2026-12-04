@@ -1,0 +1,17 @@
+// @expected E0119 — a generic that sends its `T` on a channel requires
+// `T: Send`, so setting `T` to a function value is refused at the call (it
+// used to pass the check and panic in `send` at run time).
+use thread::{channel, send};
+
+fn forward<T>(T value) -> bool {
+    let (tx, rx) = match channel() {
+        Ok(pair) => pair,
+        Err(_) => panic "channel failed",
+    };
+    let _ = send(tx, value);
+    return true;
+}
+
+fn main() {
+    let ok = forward(fn (int n) => n + 1);
+}

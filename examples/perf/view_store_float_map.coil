@@ -1,0 +1,36 @@
+// CPU: a read, a store and a read again of two `Vec<float>`s per element, as
+// a map that sums what it writes (#3087). A float store cannot move a byte
+// array's storage, so the arrays' views stay taken across the loop and
+// every access stays in place with no view test per element.
+use io::sync::println;
+use string::format;
+
+fn map_sum(Vec<float> a, Vec<float> b) -> float {
+    let s = 0.0;
+    let i = 0;
+    while i < a.len() {
+        b[i] = a[i] * 3.0 + 1.0;
+        s = s + b[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() {
+    let n = 1048576;
+    let a: Vec<float> = Vec::with_capacity(n);
+    let b: Vec<float> = Vec::with_capacity(n);
+    let k = 0;
+    while k < n {
+        a.push((k % 7) as float);
+        b.push(0.0);
+        k = k + 1;
+    }
+    let s = 0.0;
+    let r = 0;
+    while r < 8 {
+        s = s + map_sum(a, b);
+        r = r + 1;
+    }
+    let _ = println(format("%i", s as int));
+}

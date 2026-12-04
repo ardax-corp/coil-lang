@@ -1,0 +1,20 @@
+// @expected E0119 — what a spawned function returns comes back to the
+// joining thread, so it must be `Send`; a `Stream` is not.
+use io::{stdout, Stream};
+use thread::{spawn, join};
+
+fn must<T, E>(Result<T, E> r) -> T {
+    return match r {
+        Ok(v) => v,
+        Err(_) => panic "unexpected error",
+    };
+}
+
+fn open() -> Stream {
+    return stdout();
+}
+
+fn main() {
+    let t = must(spawn(open));
+    let s = must(join(t));
+}
