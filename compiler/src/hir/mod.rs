@@ -37,6 +37,7 @@ pub mod unroll;
 pub mod sink_return;
 pub mod tuple_sroa;
 pub mod readonly_sroa;
+pub mod slice_sroa;
 pub mod tables;
 pub(crate) mod stream_lint;
 pub(crate) mod view_lint;

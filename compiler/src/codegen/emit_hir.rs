@@ -2285,7 +2285,11 @@ impl Compiler {
             let tuples = crate::hir::tuple_sroa::scalarize(enums.as_ref().unwrap_or(at), |t| !Ty::has_var(t));
             let split = tuples.or(enums);
             let classes = crate::hir::readonly_sroa::scalarize(split.as_ref().unwrap_or(at), |name| self.hir_readonly_split_fields(name));
-            if let Some(next) = classes.or(split) {
+            let split = classes.or(split);
+            // String slices that are only read: their source, offset and
+            // length.
+            let slices = crate::hir::slice_sroa::scalarize(split.as_ref().unwrap_or(at));
+            if let Some(next) = slices.or(split) {
                 body = Some(next);
                 resolved = None;
             }
