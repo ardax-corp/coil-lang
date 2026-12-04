@@ -5,8 +5,11 @@
 //! package on the native driver. `coil package` links one only when native
 //! code covers every body.
 
-// The libtest build leaves out `main`, so its imports and tables go unused.
-#![cfg_attr(test, allow(dead_code, unused_imports))]
+// No tests of its own, and a test binary cannot link: the exported entries
+// read the `coil_aot_*` tables only a packaged program's object defines
+// (Windows keeps every export, so it links them all). The libtest build is
+// empty.
+#![cfg(not(test))]
 
 use std::process::exit;
 

@@ -721,6 +721,7 @@ fn ffi_soft_skip(reason: &str) {
     eprintln!("skipping: {reason}");
 }
 
+#[cfg(unix)]
 fn run_src_with_grants(
     src: &str,
     entry: Option<&std::path::Path>,
