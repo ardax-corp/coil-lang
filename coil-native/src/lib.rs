@@ -8886,24 +8886,39 @@ impl<'a> Lower<'a> {
         let below = self.b.ins().icmp(cc, last, bound);
         let fits = self.b.ins().bxor_imm_u(past, 1);
         let inb = self.b.ins().band(below, fits);
-        self.b.ins().brif(inb, test, &[], done, &[p.into()]);
+        let tail = self.b.create_block();
+        self.b.append_block_param(tail, types::I64);
+        let to_tail = if *inclusive { done } else { tail };
+        self.b.ins().brif(inb, test, &[], to_tail, &[p.into()]);
         self.b.switch_to_block(test);
-        let mut lanes = Vec::with_capacity(bytes.len());
+        let bits = self.lanes_at(expr, &bytes, &scal, p, done);
+        self.b.ins().brif(bits, found, &[p.into(), bits.into()], step, &[p.into()]);
+        // tail(q): fewer than 16 lanes left to the bound. Test them one at a
+        // time here, so a short scan (a field's few bytes) ends at its hit
+        // or at the bound rather than taking one lane per trip through the
+        // loop and coming back here. A stream that ends first stops it.
+        self.b.switch_to_block(tail);
+        let q = self.b.block_params(tail)[0];
+        let inside = self.b.ins().icmp(IntCC::SignedLessThan, q, bound);
+        let lane = self.b.create_block();
+        self.b.ins().brif(inside, lane, &[], done, &[q.into()]);
+        self.b.switch_to_block(lane);
+        let mut one = Vec::with_capacity(bytes.len());
         for &(ptr, n, o) in &bytes {
-            let at = self.b.ins().iadd(p, o);
-            let end = self.b.ins().iadd_imm_s(at, WIDE);
-            let lo = self.b.ins().icmp(IntCC::UnsignedLessThan, at, n);
-            let hi = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, n);
-            let ok = self.b.ins().band(lo, hi);
+            let at = self.b.ins().iadd(q, o);
+            let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, at, n);
             let read = self.b.create_block();
-            self.b.ins().brif(ok, read, &[], done, &[p.into()]);
+            self.b.ins().brif(ok, read, &[], done, &[q.into()]);
             self.b.switch_to_block(read);
             let a = self.b.ins().iadd(ptr, at);
-            lanes.push(self.b.ins().load(types::I8X16, MemFlagsData::new().with_notrap(), a, 0));
+            let x = self.b.ins().load(types::I8, MemFlagsData::new().with_notrap(), a, 0);
+            one.push(self.b.ins().splat(types::I8X16, x));
         }
-        let mask = self.lane_test(expr, &lanes, &scal);
+        let mask = self.lane_test(expr, &one, &scal);
         let bits = self.b.ins().vhigh_bits(types::I32, mask);
-        self.b.ins().brif(bits, found, &[p.into(), bits.into()], step, &[p.into()]);
+        let hit = self.b.ins().band_imm_u(bits, 1);
+        let next = self.b.ins().iadd_imm_s(q, 1);
+        self.b.ins().brif(hit, done, &[q.into()], tail, &[next.into()]);
         self.b.switch_to_block(found);
         let (p, bits) = (self.b.block_params(found)[0], self.b.block_params(found)[1]);
         let k = self.b.ins().ctz(bits);
@@ -8922,6 +8937,35 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(done, &[w.into()]);
         self.b.switch_to_block(done);
         Some(self.b.block_params(done)[0])
+    }
+
+    /// The lane mask (`vhigh_bits`) of scan predicate `expr` on the 16
+    /// lanes from `p`, each stream's bytes loaded in place; a stream that
+    /// does not hold them goes to `done` with `p`.
+    fn lanes_at(
+        &mut self,
+        expr: &compiler::native_mir::LaneExpr,
+        bytes: &[(cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)],
+        scal: &[cranelift_codegen::ir::Value],
+        p: cranelift_codegen::ir::Value,
+        done: Block,
+    ) -> cranelift_codegen::ir::Value {
+        const WIDE: i64 = 16;
+        let mut lanes = Vec::with_capacity(bytes.len());
+        for &(ptr, n, o) in bytes {
+            let at = self.b.ins().iadd(p, o);
+            let end = self.b.ins().iadd_imm_s(at, WIDE);
+            let lo = self.b.ins().icmp(IntCC::UnsignedLessThan, at, n);
+            let hi = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, n);
+            let ok = self.b.ins().band(lo, hi);
+            let read = self.b.create_block();
+            self.b.ins().brif(ok, read, &[], done, &[p.into()]);
+            self.b.switch_to_block(read);
+            let a = self.b.ins().iadd(ptr, at);
+            lanes.push(self.b.ins().load(types::I8X16, MemFlagsData::new().with_notrap(), a, 0));
+        }
+        let mask = self.lane_test(expr, &lanes, scal);
+        self.b.ins().vhigh_bits(types::I32, mask)
     }
 
     /// `(pointer, length)` of the bytes of scan stream `s`: a string's from
