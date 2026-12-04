@@ -1979,6 +1979,22 @@ mod tests {
         assert!(all_rc_ops(&g) > 0, "{g}");
     }
 
+    /// A field of a borrowed object that a loop only reads (a parser's
+    /// bytes, scanned from its position) is borrowed across the loop's
+    /// blocks; a call in the loop, which may overwrite the field, gives the
+    /// load a count of its own.
+    #[test]
+    fn a_borrowed_field_read_by_a_loop_counts_nothing() {
+        let src = "func @s(v0: heapref, v1: i64) -> i64 {\nbb0:\n    v2 = productload v0, 0\n    jump bb1\nbb1:\n    v3 = phi.i64 [bb0: v1, bb2: v7]\n    v4 = arraylen v2\n    v5 = icmp.slt v3, v4\n    brif v5, bb2, bb3\nbb2:\n    v6 = index v2, v3\n    v8 = iconst.i64 1\n    v7 = iadd v3, v8\n    jump bb1\nbb3:\n    return v3\n}\n";
+        let mut f = crate::mir::parse_func(src).expect(src);
+        insert_rc_all([(None, &mut f)], &HashMap::new());
+        assert_eq!(all_rc_ops(&f), 0, "{f}");
+        let called = src.replace("v8 = iconst.i64 1", "v8 = call.i64 7 v0");
+        let mut g = crate::mir::parse_func(&called).expect(&called);
+        insert_rc_all([(None, &mut g)], &HashMap::new());
+        assert!(all_rc_ops(&g) > 0, "{g}");
+    }
+
     #[test]
     fn a_new_objects_pair_stays_its_release() {
         let src = "func @f(v0: i64) -> i64 {\nbb0:\n    v1 = alloc.enum[1] 0, v0\n    v2 = rc.inc v1\n    v3 = matchpayload v1, 0\n    v4 = rc.dec v1\n    return v3\n}\n";
