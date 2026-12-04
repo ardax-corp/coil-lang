@@ -7377,6 +7377,44 @@ impl<'a> Lower<'a> {
                 let op = map_op(f, *native_id, args).expect("guarded");
                 self.lower_map_op(f, op, *dest, *native_id, *layout, args);
             }
+            MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args } if *native_id == common::STRING_KEEP_ID && args.len() == 1 => {
+                // `string_keep`: only a view charged nothing (a slice of a
+                // shared buffer) may pin a larger buffer, so only it takes
+                // the call; any other word is kept as it is.
+                let t = MemFlagsData::trusted();
+                let sf = machine::native::string_free();
+                let s = self.get(f, args[0]);
+                let s = self.coerce(s, types::I64);
+                let (check, tagged, view, call, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.append_block_param(join, types::I64);
+                let o = self.b.ins().band_imm_u(s, !1i64);
+                self.b.ins().brif(o, check, &[], join, &[s.into()]);
+                self.b.switch_to_block(check);
+                let k = self.b.ins().uload8(types::I64, t, o, machine::HEADER_KIND_OFFSET);
+                let string = self.b.ins().icmp_imm_s(IntCC::Equal, k, i64::from(machine::KIND_STRING));
+                self.b.ins().brif(string, tagged, &[], join, &[s.into()]);
+                self.b.switch_to_block(tagged);
+                let tag = self.b.ins().uload8(types::I64, t, o, sf.tag_at as i32);
+                let shared = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sf.shared_tag));
+                self.b.ins().brif(shared, view, &[], join, &[s.into()]);
+                self.b.switch_to_block(view);
+                let accounted = self.b.ins().uload32(t, o, sf.accounted_at as i32);
+                self.b.ins().brif(accounted, join, &[s.into()], call, &[]);
+                self.b.set_cold_block(call);
+                self.b.switch_to_block(call);
+                let w = self.host_call(f, *native_id, *layout, args);
+                self.b.ins().jump(join, &[w.into()]);
+                self.b.switch_to_block(join);
+                let w = self.b.block_params(join)[0];
+                if self.born.contains(dest) {
+                    self.emit_rc(w, false);
+                }
+                if !keeps_views(*native_id) {
+                    self.drop_views();
+                }
+                self.set(f, *dest, w);
+                self.view_of(f, *dest);
+            }
             MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args } if slice_in_place_fits(*native_id, *layout, args) && self.str_views.contains_key(&args[0]) => {
                 // A short slice of a string whose bytes are in view: made
                 // here (`slice_in_place`), else the host call.

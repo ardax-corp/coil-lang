@@ -118,6 +118,11 @@ pub struct MirFunc {
     /// lowered and read once, by the count insertion, which clears it: it
     /// is not in the archive.
     pub scalar_words: HashSet<ValueId>,
+    /// Words whose source type is `string`: a store that keeps one past the
+    /// body goes through `string_keep` ([`super::string_keep`]), which copies a
+    /// view that pins a much larger buffer. Filled as HIR is lowered and read
+    /// once, right after; not in the archive.
+    pub string_words: HashSet<ValueId>,
     /// This body returns a two-word result as its one word (its box), a
     /// function value's entry; `pair_twin` is the same function taking
     /// the same words and returning the two words. A
@@ -349,6 +354,7 @@ impl MirFunc {
             bound_words: HashSet::new(),
             local_binds: Vec::new(),
             scalar_words: HashSet::new(),
+            string_words: HashSet::new(),
             pair_twin: None,
         }
     }

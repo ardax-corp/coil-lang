@@ -527,6 +527,11 @@ host_natives! {
     243 "thread_buffer_to_vec" (3) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_TO_VEC_ID, THREAD_BUFFER_TO_VEC_NATIVE;
     /// `buffer_copy_from(b, src, at, kind)`: `src`'s elements from `at` on.
     244 "thread_buffer_copy_from" (4) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_COPY_FROM_ID, THREAD_BUFFER_COPY_FROM_NATIVE;
+    /// `string_keep(s)` (archive 8.36): `s` as a place that keeps it stores
+    /// it, a copy when `s` is a view pinning a much larger buffer. Never
+    /// named in source: the compiler wraps a `string` it stores in a field,
+    /// an element, a capture or a static.
+    245 "string_keep" (1) TEXT, NO_CAP, LEAF => STRING_KEEP_ID, STRING_KEEP_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -628,7 +633,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 245);
+    assert!(HOST_NATIVES.len() == 246);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
@@ -658,6 +663,7 @@ pub const DIRECT_HOST_NATIVES: &[&str] = &[
     "string_find_from",
     "string_rfind",
     "string_match_at",
+    STRING_KEEP_NATIVE,
     "vec_with_capacity",
     "vec_capacity",
     "vec_reserve",

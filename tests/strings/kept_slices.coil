@@ -1,0 +1,78 @@
+// A short slice of a long decoded string is a view of its buffer. A place
+// that keeps it past its body (a vector, a field, a map, a static, a new
+// object) holds its own copy instead, so it does not keep the whole buffer
+// alive; it reads the same bytes either way.
+use tests::assert;
+use string::{from_bytes, slice_bytes};
+use collections::map::HashMap;
+
+class Holder {
+    pub s: string,
+}
+
+fn cut(string s, int a, int e) -> string {
+    return match slice_bytes(s, a, e) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "<err>",
+    };
+}
+
+// `n` bytes of the alphabet, starting at `shift`.
+fn decoded(int n, int shift) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push((97 + (i + shift) % 26) as byte);
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn piece(int shift) -> string {
+    return cut(decoded(10000, shift), 100, 140);
+}
+
+fn expected(int shift) -> string {
+    return cut(decoded(40, shift + 100), 0, 40);
+}
+
+test("slices kept in a vector read their bytes after the source is gone") {
+    let v: Vec<string> = Vec::new();
+    let i = 0;
+    while i < 20 {
+        v.push(piece(i));
+        i = i + 1;
+    }
+    let k = 0;
+    while k < 20 {
+        assert!(v[k] == expected(k) && v[k].len() == 40);
+        k = k + 1;
+    }
+}
+
+test("slices kept in fields, index stores and maps") {
+    let h = new Holder(piece(3));
+    assert!(h.s == expected(3));
+    h.s = piece(5);
+    assert!(h.s == expected(5));
+
+    let v = ["", ""];
+    v[1] = piece(7);
+    assert!(v[1] == expected(7) && v[0] == "");
+
+    let m: HashMap<string, string> = HashMap::new();
+    m.insert(piece(1), piece(2));
+    assert!(m.get(expected(1)) == Option::Some(expected(2)));
+}
+
+test("a long slice and the whole string are kept as they are") {
+    let text = decoded(10000, 0);
+    let half = cut(text, 0, 5000);
+    let v: Vec<string> = Vec::new();
+    v.push(half);
+    v.push(text);
+    assert!(v[0].len() == 5000 && v[1].len() == 10000 && v[0] == cut(v[1], 0, 5000));
+}

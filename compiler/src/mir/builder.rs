@@ -126,6 +126,11 @@ impl MirBuilder {
         self.func.scalar_words.insert(v);
     }
 
+    /// `v` is a word of type `string` ([`MirFunc::string_words`]).
+    pub fn mark_string_word(&mut self, v: ValueId) {
+        self.func.string_words.insert(v);
+    }
+
     /// `dest` is an `Index` read of a `byte` element
     /// ([`MirFunc::byte_loads`]).
     pub fn mark_byte_load(&mut self, dest: ValueId) {
