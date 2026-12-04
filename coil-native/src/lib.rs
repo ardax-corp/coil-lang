@@ -4078,7 +4078,7 @@ impl<'a> Lower<'a> {
     fn native_reduce(&mut self, f: &MirFunc, inst: &MirInst) -> Result<bool, String> {
         use common::{dense, simd};
         use compiler::native_mir::VecLoopKind;
-        let MirInst::VecLoop { dest, pos, from, to, kind: VecLoopKind::Reduce { init, ty, fold, term, stores } } = inst else {
+        let MirInst::VecLoop { dest, pos, stop: stop_at, from, to, kind: VecLoopKind::Reduce { init, ty, fold, term, stores } } = inst else {
             return Ok(false);
         };
         let float = match *ty {
@@ -4128,8 +4128,11 @@ impl<'a> Lower<'a> {
         let acc0 = self.get(f, *init);
         let acc0 = self.coerce(acc0, lane_ty);
         let slow = self.b.create_block();
+        // exit(acc, stop): `stop` is the lane the runtime's lane code
+        // stopped at (`VecLoop::stop`), or `hi`.
         let exit = self.b.create_block();
         self.b.append_block_param(exit, lane_ty);
+        self.b.append_block_param(exit, types::I64);
         // lp(p, acc, stop): one lane at a time up to `stop`; after(p, acc):
         // back to the blocks, or out at `hi`.
         let lp = self.b.create_block();
@@ -4383,26 +4386,29 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(resume);
         let (at, acc_at) = (self.b.block_params(resume)[0], self.b.block_params(resume)[1]);
         let acc_w = self.coerce(acc_at, types::I64);
-        let (_, frame) = self.vector_lanes_from(f, inst, Some(at), Some(acc_w));
+        let (ran, frame) = self.vector_lanes_from(f, inst, Some(at), Some(acc_w));
         let w = self.b.ins().stack_load(types::I64, lane_ty, frame, 0);
         if !stores.is_empty() {
             self.drop_views();
         }
-        self.b.ins().jump(exit, &[w.into()]);
+        self.b.ins().jump(exit, &[w.into(), ran.into()]);
         self.b.switch_to_block(after);
         let (p, acc) = (self.b.block_params(after)[0], self.b.block_params(after)[1]);
         let end = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, p, hi);
-        self.b.ins().brif(end, exit, &[acc.into()], venter, &[p.into(), acc.into()]);
+        self.b.ins().brif(end, exit, &[acc.into(), hi.into()], venter, &[p.into(), acc.into()]);
         self.b.switch_to_block(slow);
         // An access the guard could not show in place: the whole op on the
         // runtime. The loop's result is its `dest` slot, as `VLoop` leaves it.
         self.b.ins().jump(resume, &[lo.into(), acc0.into()]);
         self.b.switch_to_block(exit);
-        let r = self.b.block_params(exit)[0];
+        let (r, ran) = (self.b.block_params(exit)[0], self.b.block_params(exit)[1]);
         self.set(f, *dest, r);
         if let Some(p) = pos {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.set(f, *p, zero);
+        }
+        if let Some(s) = stop_at {
+            self.set(f, *s, ran);
         }
         Ok(true)
     }
@@ -4466,7 +4472,7 @@ impl<'a> Lower<'a> {
     fn native_store(&mut self, f: &MirFunc, inst: &MirInst) -> Result<bool, String> {
         use common::dense;
         use compiler::native_mir::VecLoopKind;
-        let MirInst::VecLoop { dest, pos, from, to, kind: VecLoopKind::Store { stores } } = inst else {
+        let MirInst::VecLoop { dest, pos, stop, from, to, kind: VecLoopKind::Store { stores } } = inst else {
             return Ok(false);
         };
         // Lanes are numbers: a store of one over another changes no count.
@@ -4524,16 +4530,25 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(rt, &[lo.into()]);
         // The runtime's lane code from lane `at` on: one call for every
         // way out of the native loop, as a copy of the op is long.
+        // done(stop): where the lanes stopped (`VecLoop::stop`).
+        let done = self.b.create_block();
+        self.b.append_block_param(done, types::I64);
         self.b.switch_to_block(rt);
         let at = self.b.block_params(rt)[0];
-        self.vector_lanes_at(f, inst, Some(at));
+        let (ran, _) = self.vector_lanes_at(f, inst, Some(at));
         self.drop_views();
-        self.b.ins().jump(exit, &[]);
+        self.b.ins().jump(done, &[ran.into()]);
         self.b.switch_to_block(exit);
+        self.b.ins().jump(done, &[hi.into()]);
+        self.b.switch_to_block(done);
+        let ran = self.b.block_params(done)[0];
         let zero = self.b.ins().iconst(types::I64, 0);
         self.set(f, *dest, zero);
         if let Some(p) = pos {
             self.set(f, *p, zero);
+        }
+        if let Some(s) = stop {
+            self.set(f, *s, ran);
         }
         Ok(true)
     }
@@ -4741,7 +4756,7 @@ impl<'a> Lower<'a> {
     fn native_push(&mut self, f: &MirFunc, inst: &MirInst) -> Result<bool, String> {
         use common::dense;
         use compiler::native_mir::VecLoopKind;
-        let MirInst::VecLoop { dest, pos, from, to, kind: VecLoopKind::Push { out, ty, value } } = inst else {
+        let MirInst::VecLoop { dest, pos, stop, from, to, kind: VecLoopKind::Push { out, ty, value } } = inst else {
             return Ok(false);
         };
         if !matches!(*ty, dense::TY_I64 | dense::TY_F64) || pos.is_some_and(|p| value_used(f, p)) {
@@ -4809,17 +4824,26 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(rt, &[lo.into()]);
         // The runtime's lane code from lane `at` on: one call for every
         // way out of the native loop, as a copy of the op is long.
+        // done(stop): where the lanes stopped (`VecLoop::stop`).
+        let done = self.b.create_block();
+        self.b.append_block_param(done, types::I64);
         self.b.switch_to_block(rt);
         let at = self.b.block_params(rt)[0];
-        self.vector_lanes_at(f, inst, Some(at));
-        self.b.ins().jump(exit, &[]);
+        let (ran, _) = self.vector_lanes_at(f, inst, Some(at));
+        self.b.ins().jump(done, &[ran.into()]);
         self.b.switch_to_block(exit);
+        self.b.ins().jump(done, &[hi.into()]);
+        self.b.switch_to_block(done);
+        let ran = self.b.block_params(done)[0];
         // A push keeps the array's identity; its storage may have moved.
         self.drop_views();
         self.set(f, *dest, a);
         if let Some(p) = pos {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.set(f, *p, zero);
+        }
+        if let Some(s) = stop {
+            self.set(f, *s, ran);
         }
         Ok(true)
     }
@@ -5781,9 +5805,9 @@ impl<'a> Lower<'a> {
             let x = self.b.ins().iconst(types::I64, *w as i64);
             self.b.ins().stack_store(types::I64, x, code, (i * 8) as i32);
         }
-        let (kind, lo, hi) = match inst {
-            MirInst::ByteScan { from, bound, .. } => (0, *from, *bound),
-            MirInst::VecLoop { from, to, .. } => (1, *from, *to),
+        let (lo, hi) = match inst {
+            MirInst::ByteScan { from, bound, .. } => (*from, *bound),
+            MirInst::VecLoop { from, to, .. } => (*from, *to),
             _ => unreachable!(),
         };
         let lo = match at {
@@ -5795,7 +5819,7 @@ impl<'a> Lower<'a> {
         };
         let hi = self.get(f, hi);
         let hi = self.coerce(hi, types::I64);
-        let kind = self.b.ins().iconst(types::I64, kind);
+        let kind = self.b.ins().iconst(types::I64, op.kind as i64);
         let flags = self.b.ins().iconst(types::I64, i64::from(op.flags));
         let body = self.b.ins().stack_addr(types::I64, code, 0);
         let nbody = self.b.ins().iconst(types::I64, op.body.len() as i64);
@@ -6502,7 +6526,7 @@ impl<'a> Lower<'a> {
                 let (w, frame) = self.vector_lanes(f, inst);
                 match inst {
                     MirInst::ByteScan { dest, .. } => self.set(f, *dest, w),
-                    MirInst::VecLoop { dest, pos, .. } => {
+                    MirInst::VecLoop { dest, pos, stop, .. } => {
                         // A push may have moved the array's storage.
                         self.drop_views();
                         let d = self.b.ins().stack_load(types::I64, types::I64, frame, 0);
@@ -6510,6 +6534,9 @@ impl<'a> Lower<'a> {
                         if let Some(p) = pos {
                             let x = self.b.ins().stack_load(types::I64, types::I64, frame, 8);
                             self.set(f, *p, x);
+                        }
+                        if let Some(s) = stop {
+                            self.set(f, *s, w);
                         }
                     }
                     _ => unreachable!(),

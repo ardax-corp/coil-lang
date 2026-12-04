@@ -780,19 +780,22 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 for (i, v) in op.inputs.iter().enumerate() {
                     frame[i + 2] = get!(*v);
                 }
-                let (kind, lo, hi) = match inst {
-                    MirInst::ByteScan { from, bound, .. } => (0, *from, *bound),
-                    MirInst::VecLoop { from, to, .. } => (1, *from, *to),
+                let (lo, hi) = match inst {
+                    MirInst::ByteScan { from, bound, .. } => (*from, *bound),
+                    MirInst::VecLoop { from, to, .. } => (*from, *to),
                     _ => unreachable!(),
                 };
-                let w = rt::coil_native_vector(ctx, kind, u64::from(op.flags), op.body.as_ptr(), op.body.len() as u64, frame.as_mut_ptr(), frame.len() as u64, get!(lo), get!(hi));
+                let w = rt::coil_native_vector(ctx, op.kind, u64::from(op.flags), op.body.as_ptr(), op.body.len() as u64, frame.as_mut_ptr(), frame.len() as u64, get!(lo), get!(hi));
                 check!();
                 match inst {
                     MirInst::ByteScan { dest, .. } => set!(*dest, w),
-                    MirInst::VecLoop { dest, pos, .. } => {
+                    MirInst::VecLoop { dest, pos, stop, .. } => {
                         set!(*dest, frame[0]);
                         if let Some(p) = pos {
                             set!(*p, frame[1]);
+                        }
+                        if let Some(s) = stop {
+                            set!(*s, w);
                         }
                     }
                     _ => unreachable!(),

@@ -156,6 +156,14 @@ pub mod simd {
     pub const LOOP_POS: u8 = 0x80;
     /// `VLoop` length-field bits that hold the body length.
     pub const LOOP_LEN: u8 = 0x7F;
+    /// The runtime's lane entry (`coil_native_vector`) `kind`: a `VScan`.
+    pub const VECTOR_SCAN: u64 = 0;
+    /// A `VLoop`; its lanes' traps panic at the op's location.
+    pub const VECTOR_LOOP: u64 = 1;
+    /// With [`VECTOR_LOOP`]: a lane that would trap ends the loop, the
+    /// lanes before it ran whole and it ran nothing, and the entry returns
+    /// that lane (the loop's `to` when every lane ran), #2860.
+    pub const VECTOR_LOOP_STOP: u64 = 2;
     /// `VStore` type flag (archive 6.11, `VLoop` bodies): append the 8
     /// lanes to the array in lane order instead of storing them at an
     /// index (the index slot is unused).

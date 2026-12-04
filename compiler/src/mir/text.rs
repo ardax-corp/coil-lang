@@ -142,10 +142,13 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             }
             write!(f, "]")
         }
-        MirInst::VecLoop { dest, pos, from, to, kind } => {
+        MirInst::VecLoop { dest, pos, stop, from, to, kind } => {
             write!(f, "{dest} = vecloop {from}..{to} {kind:?}")?;
-            match pos {
-                Some(p) => write!(f, " pos {p}"),
+            if let Some(p) = pos {
+                write!(f, " pos {p}")?;
+            }
+            match stop {
+                Some(s) => write!(f, " stop {s}"),
                 None => Ok(()),
             }
         }
