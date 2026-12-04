@@ -4,7 +4,7 @@
 // left and write each result into its own element of a `SharedBuffer`,
 // so a fast worker simply takes more jobs.
 //
-// @output 10000 jobs, longest: 261 steps from 6171
+// @output 10000 jobs, longest: 261 steps from 6171\n
 
 use io::sync::println;
 use string::format;
