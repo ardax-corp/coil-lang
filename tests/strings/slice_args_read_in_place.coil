@@ -1,0 +1,80 @@
+// A slice passed to a function that only reads that parameter (`len`,
+// `[i]`, `==` a short literal) reads the same bytes as the string
+// `slice_bytes` makes, the `Err` arm's literal included, and an index past
+// its end still traps.
+use tests::assert;
+use string::slice_bytes;
+use task::{scope, Scope, TaskError};
+
+fn cut(string s, int a, int e) -> string {
+    return match slice_bytes(s, a, e) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "9",
+    };
+}
+
+// The decimal value of the digits of `s`.
+fn digits(string s) -> int {
+    let v = 0;
+    let i = 0;
+    while i < s.len() {
+        v = v * 10 + (s[i] as int - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn is_comment(string s) -> bool {
+    return s.len() > 0 && s[0] == "#";
+}
+
+fn total(string text, int width) -> int {
+    let sum = 0;
+    let at = 0;
+    while at + width <= text.len() {
+        let f = cut(text, at, at + width - 1);
+        if !is_comment(f) {
+            sum = sum + digits(f);
+        }
+        at = at + width;
+    }
+    return sum;
+}
+
+test("a function that only reads a slice argument sees its bytes") {
+    assert!(total("0000012 0000030 #000001 0000100 ", 8) == 142);
+    assert!(total("12 07 #9 ", 3) == 19);
+    assert!(digits(cut("x4567", 1, 3)) == 45);
+}
+
+test("a slice argument clamps and falls back as slice_bytes does") {
+    assert!(digits(cut("123", -5, 2)) == 12);
+    assert!(digits(cut("123", 1, 99)) == 23);
+    assert!(digits(cut("123", 3, 1)) == 0);
+    // An offset inside "é" takes the Err arm, "9".
+    assert!(digits(cut("1é2", 2, 3)) == 9);
+}
+
+fn second(string s) -> int {
+    return s[1] as int;
+}
+
+fn past_end() -> int {
+    return second(cut("abc", 2, 3));
+}
+
+fn traps(fn() -> int f) -> bool {
+    let r = scope(fn (Scope s) use (f) {
+        s.spawn(f);
+        0
+    });
+    return match r {
+        Result::Err(TaskError::Panicked(m)) => m == "index out of bounds",
+        default => false,
+    };
+}
+
+test("an index past the end of a slice argument traps") {
+    assert!(traps(past_end));
+    assert!(second(cut("abc", 1, 3)) == 99);
+}
