@@ -5922,10 +5922,16 @@ impl<'a> Lower<'a> {
         self.bail_if(flag, TRAP_HELPER);
     }
 
+    /// The code and site go in a cold block of their own: passed on the
+    /// branch, register allocation sets them up before the test on the hot
+    /// path.
     fn bail_if(&mut self, cond: cranelift_codegen::ir::Value, code: u64) {
-        let next = self.b.create_block();
+        let (next, cold) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(cond, cold, &[], next, &[]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
         let args = self.bail_args(code);
-        self.b.ins().brif(cond, self.bail, &args, next, &[]);
+        self.b.ins().jump(self.bail, &args);
         self.b.switch_to_block(next);
     }
 
