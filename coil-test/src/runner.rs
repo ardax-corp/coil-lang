@@ -319,6 +319,9 @@ pub fn missing_platform_feature(src: &str) -> Result<(), String> {
             // no dynamic libraries and no child processes. `unix` is for
             // behaviour only Unix has (signals, Unix paths).
             "sockets" | "symlinks" | "ffi" | "processes" => !cfg!(target_family = "wasm"),
+            // wasm has no OS threads: a spawned thread runs only when
+            // something waits for it, so two threads cannot take turns.
+            "threads" => !cfg!(target_family = "wasm"),
             "unix" => cfg!(unix),
             // A file about the wasm build's own limits (its fixed stack).
             "wasm" => cfg!(target_family = "wasm"),

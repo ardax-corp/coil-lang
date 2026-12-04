@@ -15,6 +15,11 @@ pub(crate) use strbuf::shared_layout;
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+/// The alignment of every heap object's address: a word's. A pointer word
+/// at an address off it names no object. 8 on 64-bit targets, 4 on wasm32,
+/// where an object's slot may start at any multiple of 4.
+pub(crate) const OBJECT_ALIGN: u64 = std::mem::align_of::<usize>() as u64;
+
 /// What a run does at a compiled early free (`--early-free`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EarlyFreeMode {
