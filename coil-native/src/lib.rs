@@ -257,6 +257,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         flags.set("is_pic", "true").map_err(|e| e.to_string())?;
         flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
         stack_probes(&mut flags)?;
+        wide_returns(&mut flags)?;
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?
             .finish(settings::Flags::new(flags))
@@ -694,6 +695,7 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     // Profilers and debuggers walk native frames by their frame pointers.
     flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
+    wide_returns(&mut flags)?;
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
     isa_builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
 }
@@ -704,6 +706,14 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
 fn stack_probes(flags: &mut settings::Builder) -> Result<(), String> {
     flags.set("enable_probestack", "true").map_err(|e| e.to_string())?;
     flags.set("probestack_strategy", "inline").map_err(|e| e.to_string())
+}
+
+/// Return the words of a wide direct call past the return registers in a
+/// return area the caller gives (`wide_past_registers.coil`). On aarch64
+/// such signatures run out of return registers, and Cranelift refuses them
+/// without this.
+fn wide_returns(flags: &mut settings::Builder) -> Result<(), String> {
+    flags.set("enable_multi_ret_implicit_sret", "true").map_err(|e| e.to_string())
 }
 
 /// Cranelift's verifier: debug builds, which CI runs over every corpus. It
@@ -8771,6 +8781,26 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(fetch);
         let sw = self.get(f, s);
         let sw = self.coerce(sw, types::I64);
+        // An array (a scan's byte array) is no string: known, no bytes,
+        // without the call.
+        let l = machine::native::array_slots();
+        let (kind_b, call_b) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(kind_b);
+        self.b.set_cold_block(call_b);
+        self.b.ins().brif(sw, kind_b, &[], call_b, &[]);
+        self.b.switch_to_block(kind_b);
+        let kd = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), sw, l.kind_at as i32);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, kd, i64::from(l.kind));
+        let not_str = self.b.create_block();
+        self.b.set_cold_block(not_str);
+        self.b.ins().brif(is, not_str, &[], call_b, &[]);
+        self.b.switch_to_block(not_str);
+        let (one, zero) = (self.b.ins().iconst(types::I64, 1), self.b.ins().iconst(types::I64, 0));
+        self.b.def_var(known, one);
+        self.b.def_var(ptr, zero);
+        self.b.def_var(len, zero);
+        self.b.ins().jump(have, &[]);
+        self.b.switch_to_block(call_b);
         let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
         let call = self.b.ins().call(self.str_view, &[sw, out]);
         let r = self.b.inst_results(call)[0];

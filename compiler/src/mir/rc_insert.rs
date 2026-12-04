@@ -513,7 +513,8 @@ fn may_write_words(inst: &MirInst, pure: &HashSet<ValueId>) -> bool {
         | MirInst::HomeStore { .. }
         | MirInst::ClearWord { .. }
         | MirInst::KeepAlive { .. }
-        | MirInst::GcBarrier { .. } => false,
+        | MirInst::GcBarrier { .. }
+        | MirInst::ByteScan { .. } => false,
         // A number stored, a word appended, a field or an element made
         // unique: none drops an owner's last count (a copy is made only of
         // a shared object, whose other owner keeps it).
@@ -532,6 +533,34 @@ fn may_write_words(inst: &MirInst, pure: &HashSet<ValueId>) -> bool {
     }
 }
 
+/// Blocks on a path from the end of block `from` to the start of a block
+/// in `to` (each of `to` too, and `from` when a path comes back to it).
+fn between(func: &MirFunc, from: usize, to: &[usize]) -> HashSet<usize> {
+    let n = func.blocks.len();
+    let succs: Vec<Vec<usize>> = func.blocks.iter().map(|b| b.term.as_ref().map_or_else(Vec::new, |t| t.succs().iter().map(|s| s.index()).collect())).collect();
+    let mut fwd = vec![false; n];
+    let mut work: Vec<usize> = succs[from].clone();
+    while let Some(b) = work.pop() {
+        if !std::mem::replace(&mut fwd[b], true) {
+            work.extend(&succs[b]);
+        }
+    }
+    let mut preds = vec![Vec::new(); n];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(b);
+        }
+    }
+    let mut bwd = vec![false; n];
+    let mut work: Vec<usize> = to.to_vec();
+    while let Some(b) = work.pop() {
+        if !std::mem::replace(&mut bwd[b], true) {
+            work.extend(&preds[b]);
+        }
+    }
+    (0..n).filter(|&b| fwd[b] && bwd[b]).collect()
+}
+
 /// Whether instruction `inst` only reads through `v` or computes with it:
 /// a use that keeps no copy of the word.
 fn reads_only(inst: &MirInst, v: ValueId, pure: &HashSet<ValueId>) -> bool {
@@ -540,6 +569,10 @@ fn reads_only(inst: &MirInst, v: ValueId, pure: &HashSet<ValueId>) -> bool {
         MirInst::Index { array, index, .. } | MirInst::LaneIndex { array, index, .. } => *array == v && *index != v,
         MirInst::ArrayLen { .. } | MirInst::Cmp { .. } | MirInst::KeepAlive { .. } | MirInst::ClearWord { .. } | MirInst::GcBarrier { .. } => true,
         MirInst::MatchPayload { scrutinee, .. } => *scrutinee == v,
+        // Reads a stream's bytes.
+        MirInst::ByteScan { from, bound, streams, scalars, .. } => {
+            *from != v && *bound != v && !scalars.contains(&v) && streams.iter().all(|&(_, off)| off != v) && streams.iter().any(|&(s, _)| s == v)
+        }
         MirInst::HostInvoke { .. } => !may_write_words(inst, pure),
         // Writes into it that keep no copy of it.
         MirInst::HeapFieldStore { scalar: true, object, value, .. } => *object == v && *value != v,
@@ -1076,15 +1109,24 @@ impl Pass {
                     if base.iter().any(|(k, r)| *r == dest && *k != dest && used.contains(k)) {
                         continue;
                     }
-                    let elsewhere = func.blocks.iter().enumerate().any(|(bj, b)| {
-                        b.term.as_ref().is_some_and(|t| t.uses().any(|u| u == dest)) || (bj != bi && b.insts.iter().any(|i| i.operands().contains(&dest)))
-                    });
-                    if elsewhere {
+                    if func.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.uses().any(|u| u == dest))) {
                         continue;
                     }
-                    let rest = &block.insts[ii + 1..];
-                    let last = rest.iter().rposition(|i| i.operands().contains(&dest)).map_or(0, |j| j + 1);
-                    let ok = rest[..last].iter().all(|i| if i.operands().contains(&dest) { reads_only(i, dest, &quiet) } else { !may_write_words(i, &quiet) });
+                    let check = |i: &MirInst| if i.operands().contains(&dest) { reads_only(i, dest, &quiet) } else { !may_write_words(i, &quiet) };
+                    let use_blocks: Vec<usize> =
+                        func.blocks.iter().enumerate().filter(|(bj, b)| *bj != bi && b.insts.iter().any(|i| i.operands().contains(&dest))).map(|(bj, _)| bj).collect();
+                    let ok = if use_blocks.is_empty() {
+                        let rest = &block.insts[ii + 1..];
+                        let last = rest.iter().rposition(|i| i.operands().contains(&dest)).map_or(0, |j| j + 1);
+                        rest[..last].iter().all(check)
+                    } else {
+                        // Used in other blocks (a loop that reads a field's
+                        // array): every block on a path from the load to a
+                        // use, whole, only reads it and writes no word.
+                        let region = between(func, bi, &use_blocks);
+                        let from_def = if region.contains(&bi) { &block.insts[..] } else { &block.insts[ii + 1..] };
+                        from_def.iter().all(check) && region.iter().filter(|&&bj| bj != bi).all(|&bj| func.blocks[bj].insts.iter().all(check))
+                    };
                     if ok {
                         borrowed.insert(dest);
                         changed = true;
@@ -2004,6 +2046,22 @@ mod tests {
         assert_eq!(all_rc_ops(&f), 0, "{f}");
         let popped = src.replace("host.vec_reserve v0, v1", "host.vec_pop v0");
         let mut g = crate::mir::parse_func(&popped).expect(&popped);
+        insert_rc_all([(None, &mut g)], &HashMap::new());
+        assert!(all_rc_ops(&g) > 0, "{g}");
+    }
+
+    /// A field of a borrowed object that a loop only reads (a parser's
+    /// bytes, scanned from its position) is borrowed across the loop's
+    /// blocks; a call in the loop, which may overwrite the field, gives the
+    /// load a count of its own.
+    #[test]
+    fn a_borrowed_field_read_by_a_loop_counts_nothing() {
+        let src = "func @s(v0: heapref, v1: i64) -> i64 {\nbb0:\n    v2 = productload v0, 0\n    jump bb1\nbb1:\n    v3 = phi.i64 [bb0: v1, bb2: v7]\n    v4 = arraylen v2\n    v5 = icmp.slt v3, v4\n    brif v5, bb2, bb3\nbb2:\n    v6 = index v2, v3\n    v8 = iconst.i64 1\n    v7 = iadd v3, v8\n    jump bb1\nbb3:\n    return v3\n}\n";
+        let mut f = crate::mir::parse_func(src).expect(src);
+        insert_rc_all([(None, &mut f)], &HashMap::new());
+        assert_eq!(all_rc_ops(&f), 0, "{f}");
+        let called = src.replace("v8 = iconst.i64 1", "v8 = call.i64 7 v0");
+        let mut g = crate::mir::parse_func(&called).expect(&called);
         insert_rc_all([(None, &mut g)], &HashMap::new());
         assert!(all_rc_ops(&g) > 0, "{g}");
     }

@@ -862,7 +862,8 @@ impl Slab {
     }
 
     /// Give a young slot (already poisoned) back to its class's nursery.
-    #[cfg(test)]
+    /// Only the Unix chunk tests use it.
+    #[cfg(all(test, unix))]
     pub fn free_young(&mut self, ptr: NonNull<u8>) {
         let Some((_, meta)) = self.chunk_for(ptr.as_ptr() as u64) else {
             debug_assert!(false, "slab free of unmapped pointer");
