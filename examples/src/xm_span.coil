@@ -1,0 +1,50 @@
+// A module whose own functions call its non-generic function and trait
+// instance method that return an `Option` of a small class
+// (`tests/modules/same_module_kept_inline.coil`, #3090).
+
+/// A match: byte offsets `start..end`.
+class Hit {
+    pub start: int,
+    pub end: int,
+}
+
+/// A thing to look for.
+trait Needle<P> {
+    fn hit_in(P pat, string hay, int from) -> Option<Hit> {}
+}
+
+impl Needle for string {
+    pub fn hit_in(string pat, string hay, int from) -> Option<Hit> {
+        let at = first_at(hay, pat, from);
+        if at < 0 {
+            return Option::None;
+        }
+        return Option::Some(new Hit(at, at + pat.len()));
+    }
+}
+
+fn first_at(string hay, string pat, int from) -> int {
+    let i = from;
+    while i + pat.len() <= hay.len() {
+        if hay[i] == pat[0] {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// How many times `pat` (one byte long) occurs in `hay`.
+fn count_hits<P: Needle>(string hay, P pat) -> int {
+    let n = 0;
+    let from = 0;
+    while from <= hay.len() {
+        let hit = pat.hit_in(hay, from) ?? new Hit(-1, -1);
+        if hit.start < 0 {
+            break;
+        }
+        n = n + 1;
+        from = hit.end;
+    }
+    return n;
+}

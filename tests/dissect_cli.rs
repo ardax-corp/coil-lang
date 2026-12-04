@@ -425,3 +425,21 @@ fn dissect_cross_module_plain_methods_are_spliced() {
         assert!(body.iter().any(|l| l.contains(op)), "`sum` has no `{op}`: the method was not spliced:\n{}", body.join("\n"));
     }
 }
+
+/// A module's own call of its trait instance method, which is also kept
+/// for other modules to splice, is spliced with the instance's layouts as
+/// before it was kept (#3090): `count_hits` neither calls `hit_in` for an
+/// `Option<Hit>` nor makes a `Hit` per match.
+#[test]
+fn dissect_same_module_kept_method_is_spliced() {
+    ensure_coil_dissect();
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/same_module_kept_inline.coil");
+    let out = coil_dissect(&coil_bin(), None, &entry).args(["-A", "--no-build-cache", "--fn", "count_hits"]).output().expect("run coil dissect");
+    assert!(out.status.success(), "dissect failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let body: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("func @xm_span::count_hits(")).take_while(|l| *l != "}").collect();
+    assert!(!body.is_empty(), "no `count_hits` in the dump:\n{text}");
+    for op in ["call.niche_opt", "alloc.object"] {
+        assert!(!body.iter().any(|l| l.contains(op)), "`count_hits` has `{op}`: `hit_in` was not spliced:\n{}", body.join("\n"));
+    }
+}
