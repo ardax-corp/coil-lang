@@ -582,12 +582,20 @@ impl Inliner<'_> {
             }
             _ => s,
         };
-        let mut found = None;
-        let mut spills = Vec::new();
-        let _ = self.search(root, callee_of, &mut found, &mut spills);
-        found
-            .filter(|(call, _, shape)| *call == root || !shape.heap_result)
-            .map(|(call, callee, shape)| (call, callee, shape, spills))
+        // A nested call with a heap result stays a call (its value would
+        // need a temp past the statement); a call around it still may
+        // splice, its arguments bound ahead of it as they run.
+        let mut kept = Vec::new();
+        loop {
+            let callee_of = |id: HirId| if kept.contains(&id) { None } else { callee_of(id) };
+            let mut found = None;
+            let mut spills = Vec::new();
+            let _ = self.search(root, &callee_of, &mut found, &mut spills);
+            match found {
+                Some((call, _, shape)) if call != root && shape.heap_result => kept.push(call),
+                found => return found.map(|(call, callee, shape)| (call, callee, shape, spills)),
+            }
+        }
     }
 
     /// Walk `e` in evaluation order. `Err` stops at an operand that is not
