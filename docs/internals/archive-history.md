@@ -14,8 +14,8 @@ Major 8 minor 0 drops what no engine reads or makes any more. It is the one
 format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
-only add something to the format raise the minor (minor 35, below, is the
-current version, 8.35 with MIR section `FORMAT` 30). A runtime refuses a major
+only add something to the format raise the minor (minor 36, below, is the
+current version, 8.36 with MIR section `FORMAT` 30). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -297,6 +297,13 @@ element tag in its low 5 bits and the length above them
 (`common::encode_array_aux`, at most 2047 elements), so `tag::LAST` stays
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
+
+Minor 36 (kept slices, zero-copy plan step 2) appends HostInvoke native
+**245** (`string_keep`): the compiler calls it on a string word before a
+place keeps it (a push, an index, field or static store, a new object's
+elements). It copies a view that would pin a buffer more than 8 times its
+own length (`StrData::pins`) and returns anything else as it is. An 8.35
+archive loads unchanged: it never names it.
 
 Minor 35 (a vector loop stops at a lane that would trap, #2860) adds MIR
 tag 66 to format 30: a `VecLoop` with a third dest, `stop`, laid out as tag

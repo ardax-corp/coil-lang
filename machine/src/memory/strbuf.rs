@@ -35,6 +35,11 @@ pub const INLINE_MAX: usize = 30;
 /// Smallest capacity of a buffer created by concat.
 const MIN_SHARED_CAP: usize = 32;
 
+/// A view kept past its body may pin a buffer at most this many times its
+/// own length; [`StrData::pins`] tells the keep sites (`string_keep`) to
+/// copy one that pins more.
+pub const KEEP_RETAIN_MAX: usize = 8;
+
 /// A decoded string at least this long is [`StrData::Shared`], so its slices
 /// are views ([`StrData::sliceable`]); a shorter one is an exact `String`,
 /// whose slices are copies.
@@ -274,6 +279,18 @@ impl StrData {
         u32::try_from(s.len()).ok()?;
         let buf = SharedBuf::with_parts(s.len(), &[s.as_bytes()]);
         Self::shared(buf, 0, s.len(), s.len())
+    }
+
+    /// Whether this is a view that keeps a buffer more than
+    /// [`KEEP_RETAIN_MAX`] times its own length alive: a slice charged no
+    /// bytes of a larger buffer. A place that keeps the string past its body
+    /// copies it instead (`string_keep`).
+    #[inline]
+    pub fn pins(&self) -> bool {
+        match self {
+            Self::Shared { buf, len, accounted, .. } => *accounted == 0 && (*len as usize).saturating_mul(KEEP_RETAIN_MAX) < buf.header().cap,
+            _ => false,
+        }
     }
 
     /// Bytes `[from, to)`, or `None` when an offset is out of range or not on

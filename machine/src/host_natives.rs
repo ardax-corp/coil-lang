@@ -253,6 +253,8 @@ host_groups! {
     74 => |o, r| push_wiring(o, r, crate::atomics::ATOMICS_WIRING);
     // Append-only after the atomic cell: `thread::SharedBuffer` (8.33).
     75 => |o, r| push_wiring(o, r, crate::atomics::BUFFER_WIRING);
+    // Append-only after the thread buffers: `string_keep` (8.36).
+    76 => |o, r| push_wiring(o, r, crate::str_bytes::STRING_KEEP_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1365,7 +1367,8 @@ mod tests {
         assert_eq!(names.get(232).map(String::as_str), Some(common::FFI_TAKE_C_STRING_NATIVE));
         assert_eq!(names.get(233).map(String::as_str), Some(common::THREAD_ATOMIC_NEW_NATIVE));
         assert_eq!(names.get(238).map(String::as_str), Some(common::THREAD_ATOMIC_CAS_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::THREAD_BUFFER_COPY_FROM_NATIVE));
+        assert_eq!(names.get(244).map(String::as_str), Some(common::THREAD_BUFFER_COPY_FROM_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::STRING_KEEP_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1826,7 +1829,11 @@ mod tests {
             registrations.get(end + 108).map(|(n, _)| n.as_str()),
             Some(common::THREAD_BUFFER_COPY_FROM_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 109);
+        assert_eq!(
+            registrations.get(end + 109).map(|(n, _)| n.as_str()),
+            Some(common::STRING_KEEP_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 110);
     }
 
     #[test]
