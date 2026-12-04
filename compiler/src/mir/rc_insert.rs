@@ -994,6 +994,11 @@ impl Pass {
                         MirInst::Phi { .. } => {
                             owned_at_def.insert(dest);
                         }
+                        // `string_keep` takes an owner of its word and
+                        // returns one of its result.
+                        MirInst::HostInvoke { native_id, .. } if *native_id == common::STRING_KEEP_ID => {
+                            owned_at_def.insert(dest);
+                        }
                         // A coroutine hands its resumer the word it yields
                         // or returns with an owner.
                         MirInst::ResumeCoro { .. } => {
@@ -1441,6 +1446,30 @@ impl Pass {
                                 before[bi].entry(ii).or_default().push(MirInst::RcInc { dest: tok(&mut new_types), src: a, guard: None });
                                 inserted += 1;
                             }
+                        }
+                    }
+                }
+                // `string_keep` takes an owner of its word (it releases the
+                // word when it returns a copy): a root that dies here moves,
+                // anything else gains one.
+                if let MirInst::HostInvoke { native_id, args, .. } = inst
+                    && *native_id == common::STRING_KEEP_ID
+                    && let [a] = args[..]
+                {
+                    match self.owned(a) {
+                        Some(r) if !live_after[ii].contains(&r) && moved_here.insert(r) => {
+                            if let Some(&h) = homes.get(&r) {
+                                let zero = tok(&mut new_types);
+                                *new_types.last_mut().expect("the word's type") = MirTy::I64;
+                                let at = before[bi].entry(ii).or_default();
+                                at.push(MirInst::Const { dest: zero, c: super::inst::MirConst::I64(0) });
+                                at.push(MirInst::HomeStore { dest: tok(&mut new_types), home: h, value: zero });
+                                inserted += 2;
+                            }
+                        }
+                        _ => {
+                            before[bi].entry(ii).or_default().push(MirInst::RcInc { dest: tok(&mut new_types), src: a, guard: None });
+                            inserted += 1;
                         }
                     }
                 }

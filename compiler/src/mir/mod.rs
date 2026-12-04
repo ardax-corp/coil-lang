@@ -35,6 +35,7 @@ mod specialize;
 pub(crate) use specialize::verify_asked;
 mod sccp;
 mod sroa;
+mod string_keep;
 mod vectorize;
 mod bool_thread;
 mod phi_sroa;

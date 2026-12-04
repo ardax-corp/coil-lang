@@ -2009,6 +2009,7 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     let unpacked = packs.programs.keys().any(|k| !lower.packed.contains(k));
     let kinds_load = lower.kinds_load;
     let mut func = lower.b.finish().map_err(mir)?;
+    super::string_keep::insert(&mut func);
     func.lengths_steady = cx.alloc_steady();
     // A dictionary `kinds` word the body never reads costs no load.
     if let Some(load) = kinds_load
@@ -3805,6 +3806,13 @@ impl Lower<'_> {
             && self.number_ty(self.expr_ty(id))
         {
             self.b.mark_scalar_word(v);
+        }
+        // A `string` word: a store that keeps it may copy it (`string_keep`).
+        if let Val::V(v) = val
+            && self.b.value_ty(v) == MirTy::HeapRef
+            && self.expr_ty(id).is_some_and(is_string)
+        {
+            self.b.mark_string_word(v);
         }
         // A `-> ()` function stored where a shared body reads its result
         // as a type parameter: wrapped to return the empty tuple object.
