@@ -1620,7 +1620,8 @@ impl Compiler {
         // Any module may splice this clone, or this module's non-generic
         // function or method, as resolved here before its frees, its calls
         // resolved in this module's context.
-        if (self.compiling_mono_clone || self.hir_keeps_plain_body())
+        let plain = !self.compiling_mono_clone && self.hir_keeps_plain_body();
+        if (self.compiling_mono_clone || plain)
             && let Ok((emit, before)) = &plan
             && let Some(key) = self.current_function_table_key.clone()
             && let Some(body) = match kept {
@@ -1629,6 +1630,11 @@ impl Compiler {
             }
         {
             self.note_splice_file(&key);
+            if plain {
+                self.hir_kept_plain.insert(key.clone(), self.namespace.clone());
+            } else {
+                self.hir_kept_plain.remove(&key);
+            }
             self.hir_resolved_clones.insert(key, body);
         }
         // Another module may splice this body, as inlined here.
@@ -2653,8 +2659,12 @@ impl Compiler {
             // ([`Self::hir_resolved_clone_body`]), from any module: its
             // nodes take the call's span, under the cross-module budget.
             // A body kept for splicing splices none ([`Self::hir_kept_splice_off`]).
+            // This module's own non-generic function or method takes the
+            // path below, as before it was kept ([`Self::hir_kept_plain`]).
+            let own_plain = self.hir_kept_plain.get(&call.key).is_some_and(|ns| *ns == self.namespace);
             if self.inline_cost.inline_across_modules
                 && !self.hir_kept_splice_off.get()
+                && !own_plain
                 && let Some(callee) = self.hir_resolved_clones.get(&call.key)
             {
                 let HirKind::Call { args, .. } = &hir.expr(id).kind else {
