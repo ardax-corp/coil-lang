@@ -864,10 +864,19 @@ mod tests {
         assert!(!host_is_leaf(u64::from(GC_ROOT_ID)));
         assert!(!host_is_leaf(u64::from(VEC_STAMP_ID)));
         assert!(!host_is_leaf(HOST_NATIVES.len() as u64));
+        // `thread::Atomic` and `SharedBuffer` cells are leaves with the
+        // `THREAD` effect: another thread writes them, so no call is pure,
+        // but each is one atomic load or store that spawns, joins and
+        // parks nothing.
+        let cells = THREAD_ATOMIC_NEW_ID..=THREAD_BUFFER_COPY_FROM_ID;
         for n in HOST_NATIVES.iter().filter(|n| n.reach == HostReach::Leaf) {
             use crate::EffectFlags as E;
             let e = n.effects;
-            assert!(![E::GC, E::THREAD, E::SUSPEND, E::ATTACH_PARK, E::YIELD, E::FFI, E::UNKNOWN, E::EXEC].iter().any(|&b| e.contains(b)), "{} is a leaf", n.name);
+            assert!(![E::GC, E::SUSPEND, E::ATTACH_PARK, E::YIELD, E::FFI, E::UNKNOWN, E::EXEC].iter().any(|&b| e.contains(b)), "{} is a leaf", n.name);
+            assert!(!e.contains(E::THREAD) || cells.contains(&n.id), "{} is a leaf", n.name);
+        }
+        for name in ["thread_spawn", "thread_join"] {
+            assert!(!host_is_leaf(host_native_id(name).expect("a thread native") as u64), "{name} is a leaf");
         }
     }
 
