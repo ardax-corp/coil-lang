@@ -1,0 +1,12 @@
+// A module's own call of its trait instance method returning
+// `Option<Hit>` is spliced there with the instance's layouts, as before
+// the method was kept for other modules to splice (#3090): `count_hits`
+// makes no `Hit` per match.
+// @output 3\n
+use io::sync::println;
+use string::format;
+use xm_span::count_hits;
+
+fn main() {
+    let _ = println(format("%i", count_hits("a-b-c-d", "-")));
+}

@@ -1620,7 +1620,8 @@ impl Compiler {
         // Any module may splice this clone, or this module's non-generic
         // function or method, as resolved here before its frees, its calls
         // resolved in this module's context.
-        if (self.compiling_mono_clone || self.hir_keeps_plain_body())
+        let plain = !self.compiling_mono_clone && self.hir_keeps_plain_body();
+        if (self.compiling_mono_clone || plain)
             && let Ok((emit, before)) = &plan
             && let Some(key) = self.current_function_table_key.clone()
             && let Some(body) = match kept {
@@ -1629,6 +1630,11 @@ impl Compiler {
             }
         {
             self.note_splice_file(&key);
+            if plain {
+                self.hir_kept_plain.insert(key.clone());
+            } else {
+                self.hir_kept_plain.remove(&key);
+            }
             self.hir_resolved_clones.insert(key, body);
         }
         // Another module may splice this body, as inlined here.
@@ -2653,6 +2659,10 @@ impl Compiler {
             // ([`Self::hir_resolved_clone_body`]), from any module: its
             // nodes take the call's span, under the cross-module budget.
             // A body kept for splicing splices none ([`Self::hir_kept_splice_off`]).
+            // A non-generic function or method kept so ([`Self::hir_kept_plain`])
+            // that this path refuses takes the path below, as before it was
+            // kept: in its own module that splices it with the instance's
+            // layouts and this module's budget (#3090).
             if self.inline_cost.inline_across_modules
                 && !self.hir_kept_splice_off.get()
                 && let Some(callee) = self.hir_resolved_clones.get(&call.key)
@@ -2674,7 +2684,7 @@ impl Compiler {
                 let same_abi = call.pair.is_none()
                     && natural(&callee.ret) == Some(call.ret)
                     && callee.params.iter().zip(&call.params).all(|(&p, &l)| natural(&callee.local(p).ty) == Some(l));
-                if callee.params.len() != args.len()
+                let kept = if callee.params.len() != args.len()
                     || call.params.len() != args.len()
                     || recursive
                     || boxes
@@ -2684,12 +2694,19 @@ impl Compiler {
                     || !call.own_dicts.is_empty()
                     || self.is_coro_key(&call.key)
                 {
-                    return Err(format!("resolved `{}`", call.key));
+                    Err(format!("resolved `{}`", call.key))
+                } else {
+                    fit(id, callee, true, true)
+                };
+                match kept {
+                    Ok((callee, shape)) => {
+                        let shape = shape.with_foreign(true).with_file(self.hir_splice_files.get(&call.key).copied()).with_frame(&call.key);
+                        self.hir_kept_offered.set(true);
+                        return Ok((callee, shape));
+                    }
+                    Err(e) if !self.hir_kept_plain.contains(&call.key) => return Err(e),
+                    Err(_) => {}
                 }
-                let (callee, shape) = fit(id, callee, true, true)?;
-                let shape = shape.with_foreign(true).with_file(self.hir_splice_files.get(&call.key).copied()).with_frame(&call.key);
-                self.hir_kept_offered.set(true);
-                return Ok((callee, shape));
             }
             let core = core_insts.get(&id.0);
             let kind = [

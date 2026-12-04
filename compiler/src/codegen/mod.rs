@@ -741,6 +741,11 @@ pub struct Compiler {
     /// form and every type closed and qualified: callees any module's
     /// typed inlining may splice ([`Compiler::hir_resolved_clone_body`]).
     hir_resolved_clones: HashMap<String, crate::hir::HirBody>,
+    /// The keys of [`Self::hir_resolved_clones`] that are non-generic
+    /// functions or methods (not method or mono clones). A call the kept
+    /// path refuses splices one as it did before it was kept: its own
+    /// module's inliner takes it with the instance's layouts (#3090).
+    hir_kept_plain: HashSet<String>,
     /// Set while a clone's body is rewritten for [`Self::hir_resolved_clones`]:
     /// no kept body is spliced into it, so a caller weighs and splices each
     /// clone of a chain on its own (#2219, #2248).
@@ -945,6 +950,7 @@ impl Default for Compiler {
             outlined_planned: HashSet::new(),
             hir_portable: HashMap::new(),
             hir_resolved_clones: HashMap::new(),
+            hir_kept_plain: HashSet::new(),
             hir_kept_splice_off: std::cell::Cell::new(false),
             hir_kept_offered: std::cell::Cell::new(false),
             hir_splice_files: HashMap::new(),
