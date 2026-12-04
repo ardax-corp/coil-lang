@@ -8497,8 +8497,8 @@ impl<'a> Lower<'a> {
 
     /// Enum object `o`'s `tag | payload length << 32`, read in place, or
     /// from `coil_native_enum_tag` for anything the inline read does not
-    /// know (`0`, another kind, another payload storage).
-    /// With `view`, it takes the payload's `(pointer, length)` too on the
+    /// know (`0`, another kind, another payload storage), which bails when
+    /// `o` is not an enum. With `view`, it takes the payload's `(pointer, length)` too on the
     /// in-place paths ([`Self::payload_views`]).
     fn enum_tag_word(&mut self, o: cranelift_codegen::ir::Value, view: Option<(Variable, Variable)>) -> cranelift_codegen::ir::Value {
         let o = self.coerce(o, types::I64);
@@ -8547,9 +8547,13 @@ impl<'a> Lower<'a> {
         let hi = self.b.ins().ishl_imm_u(len, 32);
         let tl = self.b.ins().bor(tag, hi);
         self.b.ins().jump(done, &[tl.into()]);
+        self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
         let call = self.b.ins().call(self.enum_tag, &[o]);
         let tl = self.b.inst_results(call)[0];
+        // Only the helper says `-1` (not an enum): the in-place reads found one.
+        let not_enum = self.b.ins().icmp_imm_s(IntCC::Equal, tl, -1);
+        self.bail_if(not_enum, TRAP_HELPER);
         self.b.ins().jump(done, &[tl.into()]);
         self.b.switch_to_block(done);
         self.b.block_params(done)[0]
@@ -10310,8 +10314,6 @@ impl<'a> Lower<'a> {
                             Some(var) => self.cached_tag_word(s, view, var),
                             None => self.enum_tag_word(s, view),
                         };
-                        let not_enum = self.b.ins().icmp_imm_s(IntCC::Equal, tl, -1);
-                        self.bail_if(not_enum, TRAP_HELPER);
                         let low = self.b.ins().band_imm_u(tl, 0xffff_ffff);
                         let hit = self.b.ins().icmp_imm_s(IntCC::Equal, low, i64::from(*tag));
                         let check = self.b.create_block();
