@@ -1,0 +1,85 @@
+// Lines and fields of a long decoded string (as a file read makes) are
+// views of its buffer: every slice, every slice of a slice, and the pieces
+// `+` builds on them read the right bytes, also after the source is gone.
+use tests::assert;
+use string::{format, from_bytes, slice_bytes, to_bytes};
+
+fn cut(string s, int a, int e) -> string {
+    return match slice_bytes(s, a, e) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "<err>",
+    };
+}
+
+// `n` lines of `width` bytes each: line `i` is `i` then dots.
+fn decoded_text(int n, int width) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        let head = to_bytes(format("%i", i));
+        let k = 0;
+        while k < width {
+            if k < head.len() {
+                out.push(head[k]);
+            } else {
+                out.push("." as byte);
+            }
+            k = k + 1;
+        }
+        out.push("\n" as byte);
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn line_ok(string line, int i, int width) -> bool {
+    let head = format("%i", i);
+    if line.len() != width || cut(line, 0, head.len()) != head {
+        return false;
+    }
+    let k = head.len();
+    while k < width {
+        if line[k] != "." {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn lines_of(string text, int width) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let at = 0;
+    while at < text.len() {
+        out.push(cut(text, at, at + width));
+        at = at + width + 1;
+    }
+    return out;
+}
+
+fn main() {
+    // Widths around the inline limit and the old 64-byte view floor.
+    for width in [30, 31, 40, 63, 64, 100] {
+        let text = decoded_text(200, width);
+        assert!(text.len() == 200 * (width + 1));
+        let lines = lines_of(text, width);
+        assert!(lines.len() == 200);
+        let i = 0;
+        while i < lines.len() {
+            assert!(line_ok(lines[i], i, width));
+            // A slice of a slice, and a concat on a view.
+            let tail = cut(lines[i], 1, width);
+            assert!(tail.len() == width - 1 && tail[0] == lines[i][1]);
+            let joined = lines[i] + "!";
+            assert!(
+                joined.len() == width + 1 &&
+                joined[width] == "!" &&
+                cut(joined, 0, width) == lines[i],
+            );
+            i = i + 1;
+        }
+    }
+}

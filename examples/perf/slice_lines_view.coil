@@ -1,0 +1,51 @@
+// Hit bench for slices as views: cut a 4 MB decoded text (a file read's
+// shape) into 31-100 byte lines and read them. With views, a line costs an
+// object and no byte copy; before, every line past 63 bytes, and every line
+// of a string that was not built by concatenation, was copied.
+use io::stdout;
+use io::sync::write_all;
+use string::{format, from_bytes, slice_bytes, to_bytes};
+
+fn text(int lines) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < lines {
+        // Widths 31..=100 bytes, then a newline.
+        let w = 31 + (i * 37) % 70;
+        let k = 0;
+        while k < w {
+            out.push((97 + (i + k) % 26) as byte);
+            k = k + 1;
+        }
+        out.push(10 as byte);
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn main() {
+    let t = text(60000);
+    let n = t.len();
+    let total = 0;
+    let round = 0;
+    while round < 20 {
+        let start = 0;
+        let at = 0;
+        while at < n {
+            if t[at] == 10 as byte {
+                let line = match slice_bytes(t, start, at) {
+                    Result::Ok(x) => x,
+                    Result::Err(_) => "",
+                };
+                total = total + line.len() + (line[line.len() - 1] as int);
+                start = at + 1;
+            }
+            at = at + 1;
+        }
+        round = round + 1;
+    }
+    let _ = write_all(stdout(), to_bytes(format("%i\n", total)));
+}
