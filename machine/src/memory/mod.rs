@@ -10,7 +10,7 @@ pub use addr_hash::*;
 pub use heap::*;
 pub use orphans::{adopt_orphan, reap_orphans};
 pub use slab::{Bump, ChunkAllocator, set_chunk_allocator, FREE_LINK, published_may_contain, published_owner, orphans_due, published_span, remote_free};
-pub use strbuf::StrData;
+pub use strbuf::{SLICEABLE_MIN, StrData};
 pub(crate) use strbuf::shared_layout;
 
 use std::sync::atomic::{AtomicU8, Ordering};
