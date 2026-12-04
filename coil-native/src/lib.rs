@@ -1502,9 +1502,59 @@ fn may_drop_views(inst: &MirInst) -> bool {
     )
 }
 
+/// Whether a store of `value` into an array may move a byte array's
+/// storage to words ([`Lower::drop_byte_views`]): a word that may not be a
+/// byte. A float, a bool or an object is never stored into a byte array
+/// (only `byte` / `bool` arrays and bytes the runtime made are packed, and
+/// a bool is `0` or `1`).
+fn store_may_widen(f: &MirFunc, value: ValueId) -> bool {
+    matches!(ty_of(f, value), MirTy::I64 | MirTy::MaybeObj | MirTy::Value)
+}
+
+/// The viewed arrays whose byte view ([`machine::VIEW_BYTES`]) the body
+/// reads or writes through its pointer: those it reads bytes of
+/// ([`MirFunc::byte_loads`]) and those it stores a word that may be a
+/// byte into, and the sources of a φ among them (the φ takes its source's
+/// view along the edge). A store that widens a byte array drops only these
+/// views: of any other array a byte view's length stays right, and its
+/// element accesses need a word view.
+fn byte_views(f: &MirFunc, viewed: &HashSet<ValueId>, byte_read: &HashSet<ValueId>) -> HashSet<ValueId> {
+    let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+    let mut set: HashSet<ValueId> = insts()
+        .filter_map(|i| match i {
+            MirInst::StoreIndex { array, value, .. } if store_may_widen(f, *value) => Some(*array),
+            _ => None,
+        })
+        .chain(byte_read.iter().copied())
+        .filter(|v| viewed.contains(v))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in insts() {
+            if let MirInst::Phi { dest, args, .. } = i
+                && set.contains(dest)
+            {
+                for (_, v) in args {
+                    changed |= viewed.contains(v) && set.insert(*v);
+                }
+            }
+        }
+    }
+    set
+}
+
 /// [`views_dropped_in`]'s step over `inst`: after an op that may drop
 /// views, every viewed array; a phi takes its view at once; an element
-/// access leaves its array's view taken.
+/// access or a store leaves its array's view taken.
+///
+/// A store that widens a byte array ([`Lower::drop_byte_views`]) is not an
+/// op that may drop views here: it is rare (a byte array holds `byte` or
+/// `bool` words), and marking views maybe dropped at every store that may
+/// widen puts a refill test and its runtime call on every later access in
+/// the loop, which costs a word loop far more than the store (#3087). The
+/// views it drops go through the helpers until the next op that drops
+/// views takes them again.
 fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, set: &mut HashSet<ValueId>) {
     if may_drop_views(inst) {
         set.extend(viewed.iter().copied());
@@ -1517,12 +1567,9 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, set: &mut HashSet<Va
                 set.insert(*dest);
             }
         }
-        MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } => {
+        MirInst::Index { array, .. } | MirInst::StoreIndex { array, .. } | MirInst::ArrayLen { array, .. } => {
             set.remove(array);
         }
-        // A store of a word that is not a byte into a byte array moves its
-        // storage to words ([`Lower::drop_byte_views`]): any byte view.
-        MirInst::StoreIndex { .. } => set.extend(viewed.iter().copied()),
         _ => {}
     }
 }
@@ -3642,6 +3689,8 @@ struct Lower<'a> {
     /// arrays keep the helper, whose one call costs a large body less than
     /// the inline test's blocks.
     byte_read: HashSet<ValueId>,
+    /// Views a widening store drops ([`byte_views`]).
+    byte_views: HashSet<ValueId>,
     /// New objects the frame increments right after they are made
     /// ([`born_owned`]): an inline allocation writes them with the frame's
     /// count already in, and any other way makes them and then counts.
@@ -3898,6 +3947,7 @@ impl<'a> Lower<'a> {
             lane_words: HashMap::new(),
             stored: HashSet::new(),
             byte_read: HashSet::new(),
+            byte_views: HashSet::new(),
             born: HashSet::new(),
             born_incs: HashSet::new(),
             cow_moved: HashSet::new(),
@@ -6120,6 +6170,7 @@ impl<'a> Lower<'a> {
         let first = self.blocks[&f.entry];
         self.b.ins().jump(first, &[]);
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
+        self.byte_views = byte_views(f, &viewed, &self.byte_read);
         let dropped_in = views_dropped_in(f, &viewed);
 
         for blk in &f.blocks {
@@ -6789,14 +6840,16 @@ impl<'a> Lower<'a> {
                     self.owned_released(f, *owned);
                 }
                 // Only a word that is not a byte moves byte storage.
-                let wide = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, v, 255);
-                let (moved, kept) = (self.b.create_block(), self.b.create_block());
-                self.b.ins().brif(wide, moved, &[], kept, &[]);
-                self.b.set_cold_block(moved);
-                self.b.switch_to_block(moved);
-                self.drop_byte_views();
-                self.b.ins().jump(kept, &[]);
-                self.b.switch_to_block(kept);
+                if store_may_widen(f, *value) {
+                    let wide = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, v, 255);
+                    let (moved, kept) = (self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(wide, moved, &[], kept, &[]);
+                    self.b.set_cold_block(moved);
+                    self.b.switch_to_block(moved);
+                    self.drop_byte_views();
+                    self.b.ins().jump(kept, &[]);
+                    self.b.switch_to_block(kept);
+                }
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
                 let v = self.get(f, *value);
@@ -8568,7 +8621,7 @@ impl<'a> Lower<'a> {
     /// moved to words (a word that is not a byte), so each byte view is
     /// taken again at its next access.
     fn drop_byte_views(&mut self) {
-        let oks: Vec<_> = self.views.values().map(|v| v.0).collect();
+        let oks: Vec<_> = self.views.iter().filter(|(id, _)| self.byte_views.contains(id)).map(|(_, v)| v.0).collect();
         if oks.is_empty() {
             return;
         }
