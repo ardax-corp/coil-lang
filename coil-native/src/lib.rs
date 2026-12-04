@@ -1555,9 +1555,14 @@ fn byte_views(f: &MirFunc, viewed: &HashSet<ValueId>, byte_read: &HashSet<ValueI
 /// the loop, which costs a word loop far more than the store (#3087). The
 /// views it drops go through the helpers until the next op that drops
 /// views takes them again.
-fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, set: &mut HashSet<ValueId>) {
+fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>, set: &mut HashSet<ValueId>) {
     if may_drop_views(inst) {
         set.extend(viewed.iter().copied());
+    }
+    // A lazy view is taken at the array's first access, not where it is
+    // defined ([`Lower::view_of`]).
+    if !matches!(inst, MirInst::Phi { .. }) && lazy.contains(&inst.dest()) {
+        set.insert(inst.dest());
     }
     match inst {
         // A φ's word view comes from its sources, which may have dropped
@@ -1578,18 +1583,20 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, set: &mut HashSet<Va
 /// dropped since it was taken (a forward union to a fixed point). An access
 /// to any other array reads through its view as it is, or through the
 /// helpers when it is not one.
-fn views_dropped_in(f: &MirFunc, viewed: &HashSet<ValueId>) -> HashMap<BlockId, HashSet<ValueId>> {
+fn views_dropped_in(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> HashMap<BlockId, HashSet<ValueId>> {
     let mut ins: HashMap<BlockId, HashSet<ValueId>> = HashMap::new();
     if viewed.is_empty() {
         return ins;
     }
+    // Lazy parameters' views are taken at their first access too.
+    ins.insert(f.entry, f.params.iter().copied().filter(|p| lazy.contains(p)).collect());
     let mut changed = true;
     while changed {
         changed = false;
         for blk in &f.blocks {
             let mut set = ins.get(&blk.id).cloned().unwrap_or_default();
             for inst in &blk.insts {
-                drop_transfer(inst, viewed, &mut set);
+                drop_transfer(inst, viewed, lazy, &mut set);
             }
             for s in blk.term.as_ref().map(|t| t.succs()).unwrap_or_default() {
                 let into = ins.entry(s).or_default();
@@ -3689,6 +3696,10 @@ struct Lower<'a> {
     /// arrays keep the helper, whose one call costs a large body less than
     /// the inline test's blocks.
     byte_read: HashSet<ValueId>,
+    /// Viewed arrays whose word view is taken at their first access rather
+    /// than where they are defined (all but the byte arrays read in place):
+    /// a path that never indexes one makes no runtime call for it.
+    lazy_views: HashSet<ValueId>,
     /// Views a widening store drops ([`byte_views`]).
     byte_views: HashSet<ValueId>,
     /// New objects the frame increments right after they are made
@@ -3947,6 +3958,7 @@ impl<'a> Lower<'a> {
             lane_words: HashMap::new(),
             stored: HashSet::new(),
             byte_read: HashSet::new(),
+            lazy_views: HashSet::new(),
             byte_views: HashSet::new(),
             born: HashSet::new(),
             born_incs: HashSet::new(),
@@ -6093,6 +6105,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let in_place = machine::native::array_slots().inline_view;
+        self.lazy_views = self.views.keys().copied().filter(|v| !(in_place && self.byte_read.contains(v) && !self.stored.contains(v))).collect();
         let entry = self.b.current_block().expect("entry block");
         let params: Vec<_> = self.b.block_params(entry)[1..].to_vec();
         if self.is_pad {
@@ -6171,7 +6185,7 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(first, &[]);
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
-        let dropped_in = views_dropped_in(f, &viewed);
+        let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views);
 
         for blk in &f.blocks {
             let cl = self.blocks[&blk.id];
@@ -6214,7 +6228,7 @@ impl<'a> Lower<'a> {
                 }
                 self.at(Some(f.op_loc(inst.dest())));
                 self.inst(f, inst)?;
-                drop_transfer(inst, &viewed, &mut self.maybe_dropped);
+                drop_transfer(inst, &viewed, &self.lazy_views, &mut self.maybe_dropped);
             }
             self.at(None);
             // A terminator has no site of its own, but its code is its line.
@@ -8568,6 +8582,15 @@ impl<'a> Lower<'a> {
     /// Fill `v`'s view right after `v` is defined, when the body indexes it.
     fn view_of(&mut self, f: &MirFunc, v: ValueId) {
         self.lane_view_of(f, v);
+        if let Some(&(ok, ptr, len)) = self.views.get(&v)
+            && self.lazy_views.contains(&v)
+        {
+            let (unknown, zero) = (self.b.ins().iconst(types::I64, VIEW_UNKNOWN), self.b.ins().iconst(types::I64, 0));
+            self.b.def_var(ok, unknown);
+            self.b.def_var(ptr, zero);
+            self.b.def_var(len, zero);
+            return;
+        }
         self.fill_view(f, v);
     }
 
@@ -8593,7 +8616,7 @@ impl<'a> Lower<'a> {
         let Some(&(ok, ptr, len)) = self.views.get(&v) else {
             return;
         };
-        if self.byte_read.contains(&v) && !self.stored.contains(&v) && machine::native::array_slots().inline_view {
+        if !self.stored.contains(&v) && machine::native::array_slots().inline_view {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);
             let (st, p, n) = self.inline_view(a);
