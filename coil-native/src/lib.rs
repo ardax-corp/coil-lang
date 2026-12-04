@@ -8771,6 +8771,26 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(fetch);
         let sw = self.get(f, s);
         let sw = self.coerce(sw, types::I64);
+        // An array (a scan's byte array) is no string: known, no bytes,
+        // without the call.
+        let l = machine::native::array_slots();
+        let (kind_b, call_b) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(kind_b);
+        self.b.set_cold_block(call_b);
+        self.b.ins().brif(sw, kind_b, &[], call_b, &[]);
+        self.b.switch_to_block(kind_b);
+        let kd = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), sw, l.kind_at as i32);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, kd, i64::from(l.kind));
+        let not_str = self.b.create_block();
+        self.b.set_cold_block(not_str);
+        self.b.ins().brif(is, not_str, &[], call_b, &[]);
+        self.b.switch_to_block(not_str);
+        let (one, zero) = (self.b.ins().iconst(types::I64, 1), self.b.ins().iconst(types::I64, 0));
+        self.b.def_var(known, one);
+        self.b.def_var(ptr, zero);
+        self.b.def_var(len, zero);
+        self.b.ins().jump(have, &[]);
+        self.b.switch_to_block(call_b);
         let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
         let call = self.b.ins().call(self.str_view, &[sw, out]);
         let r = self.b.inst_results(call)[0];
