@@ -278,8 +278,15 @@ pub(crate) fn jit_image(funcs: &[DebugFunc<u64>], debug: &common::ProgramDebug, 
     let mut obj = Object::new(BinaryFormat::Elf, arch, endian);
     let lo = funcs.iter().map(|f| f.at).min().unwrap_or(0);
     let hi = funcs.iter().map(|f| f.at + u64::from(f.len)).max().unwrap_or(0);
-    let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
-    obj.section_mut(text).append_bss(hi - lo, 16);
+    // No bytes: a `NOBITS` section with `.text`'s flags (`append_bss` is
+    // only for uninitialized sections).
+    let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::UninitializedData);
+    let section = obj.section_mut(text);
+    section.append_bss(hi - lo, 16);
+    {
+        use cranelift_object::object::elf::{SHF_ALLOC, SHF_EXECINSTR, SHT_NOBITS};
+        section.flags = cranelift_object::object::SectionFlags::Elf { sh_type: SHT_NOBITS, sh_flags: SHF_ALLOC | SHF_EXECINSTR };
+    }
     for f in &funcs {
         obj.add_symbol(Symbol {
             name: f.name.clone().into_bytes(),

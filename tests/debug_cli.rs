@@ -375,14 +375,15 @@ fn debug_restarts_after_a_panic() {
     assert_eq!(stdout.lines().filter(|l| l.starts_with('#')).count(), 3, "{stdout}");
 }
 
-/// A body with hundreds of locals debugs like any other.
+/// A body with hundreds of locals debugs like any other. The last line
+/// reads `a299` so early freeing keeps it alive at the breakpoint.
 #[test]
 fn debug_reads_a_body_with_hundreds_of_locals() {
     let lets: String = (0..300).map(|i| format!("    let a{i} = make({i});\n")).collect();
     // Statements: a chain of 300 `+` overflows a debug build's checker.
     let sum: Vec<String> = (0..300).map(|i| format!("total = total + a{i}.n;")).collect();
     let src = format!(
-        "class Box {{\n    pub n: int,\n}}\n\n#[inline(never)]\nfn make(int n) -> Box {{\n    return new Box(n);\n}}\n\nfn main() {{\n{lets}    let total = 0;\n    {}\n    let done = total + 1;\n}}\n",
+        "class Box {{\n    pub n: int,\n}}\n\n#[inline(never)]\nfn make(int n) -> Box {{\n    return new Box(n);\n}}\n\nfn main() {{\n{lets}    let total = 0;\n    {}\n    let done = total + a299.n;\n}}\n",
         sum.join(" ")
     );
     let (out, stdout) = debug_program(&src, "break 313\nrun\nprint a299.n\nprint total\ncontinue\nquit\n", "large");

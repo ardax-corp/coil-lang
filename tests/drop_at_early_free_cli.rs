@@ -1,4 +1,4 @@
-//! A `drop` that keeps nothing of `self` runs where the compiler frees its
+//! A `drop` runs where the compiler frees its
 //! object early (`tests/drop_at_early_free.coil.in`). The corpus runs at
 //! levels with early freeing off, so this runs it with `--early-free on`.
 

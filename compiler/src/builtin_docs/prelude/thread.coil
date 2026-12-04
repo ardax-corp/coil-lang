@@ -151,3 +151,147 @@ fn rw_load<T>(RwLock<T> lock) -> Result<T, LockError> {}
 /// let _ = with_write(rw, fn (int x) => (x * 10, 0))?;
 /// ```
 fn rw_store<T>(RwLock<T> lock, T value) -> Result<unit, LockError> {}
+
+/// `value`, moved to the process-wide frozen arena so every thread can read it without a copy. Low-level: use `thread::Shared::new`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Shared;
+///
+/// let s = Shared::new("config");
+/// ```
+fn freeze<T>(T value) -> T {}
+
+/// A new atomic cell holding `value`. Low-level: use `thread::Atomic::new`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let a = Atomic::new(0);
+/// ```
+fn atomic_new(int value) -> Mutex<int> {}
+
+/// The value of the atomic `cell`. Low-level: use `thread::Atomic::load`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let n = Atomic::new(3).load();
+/// ```
+fn atomic_load(Mutex<int> cell) -> int {}
+
+/// Makes `value` the value of the atomic `cell`. Low-level: use `thread::Atomic::store`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// Atomic::new(0).store(5);
+/// ```
+fn atomic_store(Mutex<int> cell, int value) {}
+
+/// Adds `delta` to the atomic `cell` and returns the value before. Low-level: use `thread::Atomic::add`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let before = Atomic::new(1).add(2);
+/// ```
+fn atomic_add(Mutex<int> cell, int delta) -> int {}
+
+/// Makes `value` the value of the atomic `cell` and returns the value before. Low-level: use `thread::Atomic::swap`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let before = Atomic::new(1).swap(2);
+/// ```
+fn atomic_swap(Mutex<int> cell, int value) -> int {}
+
+/// Stores `new` in the atomic `cell` if it holds `expected`; returns the value it held. Low-level: use `thread::Atomic::compare_and_swap`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::Atomic;
+///
+/// let a = Atomic::new(1);
+/// ```
+fn atomic_cas(Mutex<int> cell, int expected, int new) -> int {}
+
+/// New cells for `n` zero elements of element kind `kind`. Low-level: use `thread::SharedBuffer::new`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// let b: SharedBuffer<int> = SharedBuffer::new(4);
+/// ```
+fn buffer_new(int n, int kind) -> Mutex<int> {}
+
+/// Element `i` of the buffer `cells`. Low-level: use `thread::SharedBuffer::get`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// let x = SharedBuffer::from([1, 2]).get(1);
+/// ```
+fn buffer_get<T>(Mutex<int> cells, int i, int kind) -> T {}
+
+/// Stores `value` at element `i` of the buffer `cells`. Low-level: use `thread::SharedBuffer::set`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// SharedBuffer::from([1, 2]).set(0, 5);
+/// ```
+fn buffer_set<T>(Mutex<int> cells, int i, T value, int kind) {}
+
+/// Stores `value` in the first `n` elements of the buffer `cells`. Low-level: use `thread::SharedBuffer::fill`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// SharedBuffer::from([1, 2]).fill(0);
+/// ```
+fn buffer_fill<T>(Mutex<int> cells, int n, T value, int kind) {}
+
+/// A new `Vec` of the first `n` elements of the buffer `cells`. Low-level: use `thread::SharedBuffer::to_vec`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// let v = SharedBuffer::from([1, 2]).to_vec();
+/// ```
+fn buffer_to_vec<T>(Mutex<int> cells, int n, int kind) -> Vec<T> {}
+
+/// Stores `src`'s elements in the buffer `cells` from element `offset` on. Low-level: use `thread::SharedBuffer::copy_from`.
+///
+/// # Examples
+///
+/// ```text
+/// use thread::SharedBuffer;
+///
+/// let b: SharedBuffer<int> = SharedBuffer::new(4);
+/// b.copy_from([1, 2], 2);
+/// ```
+fn buffer_copy_from<T>(Mutex<int> cells, Vec<T> src, int offset, int kind) {}

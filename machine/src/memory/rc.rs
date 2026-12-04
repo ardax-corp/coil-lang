@@ -39,7 +39,7 @@ impl GcHeader {
     /// [`Self::inc`] by threads that share the object ([`FLAG_XHEAP`]).
     #[inline]
     fn inc_shared(&self) {
-        let _ = self.count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+        let _ = self.count.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
             (c < COUNT_IMMORTAL - 1).then(|| c + 1)
         });
     }

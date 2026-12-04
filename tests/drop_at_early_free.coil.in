@@ -1,10 +1,11 @@
-// A `drop` that keeps nothing of `self` runs where the compiler frees its
-// object early: at the end of the block that holds it, before the code
-// after the block. A block-end free gives back the object itself, so what
-// it holds is dropped by the collector. A `drop` that keeps `self` is left
-// to the collector. A panic in a `drop` run at a free unwinds from there
-// like any call. A `defer` elsewhere in the function does not stop a free;
-// a local the `defer` captures is left to the collector.
+// A `drop` runs where the compiler frees its object early: at the end of
+// the block that holds it, before the code after the block. The free
+// releases what the object holds, so a held object's `drop` runs there
+// too, after its parent's. A `drop` that stores `self` runs there as well
+// and keeps the object alive (allow-once). A panic in a `drop` run at a
+// free unwinds from there like any call. A `defer` elsewhere in the
+// function does not stop a free; a local the `defer` captures stays alive
+// until the `defer` has run.
 use tests::assert;
 use gc::collect;
 use task::{scope, Scope, TaskError};
@@ -71,12 +72,12 @@ fn nested() {
     say("|");
 }
 
-test("the free runs the parent's drop, the collector the held object's") {
+test("the free runs the parent's drop, then the held object's") {
     LOG = "";
     nested();
-    assert!(LOG == "2<p>|", LOG);
+    assert!(LOG == "2<p>[r]|", LOG);
     collect();
-    assert!(LOG == "2<p>|[r]", LOG);
+    assert!(LOG == "2<p>[r]|", LOG);
 }
 
 fn keeps() {
@@ -87,12 +88,12 @@ fn keeps() {
     say("|");
 }
 
-test("a drop that keeps self is left to the collector") {
+test("a drop that keeps self runs at the free, once") {
     LOG = "";
     keeps();
-    assert!(LOG == "1|", LOG);
+    assert!(LOG == "1(keep)|", LOG);
     collect();
-    assert!(LOG == "1|(keep)", LOG);
+    assert!(LOG == "1(keep)|", LOG);
 }
 
 class Loud {

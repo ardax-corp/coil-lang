@@ -3697,7 +3697,8 @@ impl Lower<'_> {
         }
         let (start, end) = self.hir.inline_scopes[k as usize - 1].ret;
         let file = self.scope_file(file, k);
-        if (start, end) != crate::hir::synth::SPAN {
+        // A generated `return` (a fresh span) names no place (#2290).
+        if (start, end) != crate::hir::synth::SPAN && !crate::attrs::is_fresh_span(start) {
             let (start, end) = crate::variadic::written_span(start, end);
             self.b.pending_loc = DebugLoc { file, start_byte: start as u32, end_byte: end.max(start + 1) as u32, scope };
         }
@@ -5728,8 +5729,15 @@ impl Lower<'_> {
         let parent = self.program_scope(file, call_scope);
         // The call is in the code of the scope it was in.
         let file = self.scope_file(file, call_scope);
-        let (start, end) = crate::variadic::written_span(start, end);
-        let call = DebugLoc { file, start_byte: start as u32, end_byte: end.max(start + 1) as u32, scope: parent };
+        // A generated call (a fresh span: its number is the order spans were
+        // minted in, which a cached macro expansion changes) names no place
+        // (#2290).
+        let call = if crate::attrs::is_fresh_span(start) {
+            DebugLoc { scope: parent, ..DebugLoc::unknown() }
+        } else {
+            let (start, end) = crate::variadic::written_span(start, end);
+            DebugLoc { file, start_byte: start as u32, end_byte: end.max(start + 1) as u32, scope: parent }
+        };
         let id = self.cx.inline_scope(common::InlineScope { callee, call, at_call });
         self.scopes[i] = Some(id);
         id

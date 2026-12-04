@@ -1,0 +1,23 @@
+// Doc stubs for the builtin `prelude::ffi` module (hover docs; never compiled).
+
+/// The IEEE 754 single-precision bits of `value` (rounded to `f32`), in the low 32 bits of an `int`. Low-level: used by `ffi` buffers that hold `f32` elements.
+///
+/// # Examples
+///
+/// ```text
+/// use prelude::ffi::f32_bits;
+///
+/// let bits = f32_bits(1.0); // 0x3f800000
+/// ```
+fn f32_bits(float value) -> int {}
+
+/// The `float` whose IEEE 754 single-precision bits are the low 32 bits of `bits`. Low-level: used by `ffi` buffers that hold `f32` elements.
+///
+/// # Examples
+///
+/// ```text
+/// use prelude::ffi::f32_from_bits;
+///
+/// let x = f32_from_bits(0x3f800000); // 1.0
+/// ```
+fn f32_from_bits(int bits) -> float {}
