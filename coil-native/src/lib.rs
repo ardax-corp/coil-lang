@@ -256,6 +256,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         // Executables are position independent on most hosts.
         flags.set("is_pic", "true").map_err(|e| e.to_string())?;
         flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
+        flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
         stack_probes(&mut flags)?;
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?
@@ -693,6 +694,7 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     flags.set("enable_verifier", VERIFY_CLIF).map_err(|e| e.to_string())?;
     // Profilers and debuggers walk native frames by their frame pointers.
     flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
+    flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
     isa_builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
@@ -948,8 +950,8 @@ fn define_all<M: Module>(
                 let lowered = {
                     // Its sites are its body's: a panic in a `defer` names it.
                     let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, &ids, plan, &mut sites, pad);
-                    lower.body_id = common::site_body_id(body_ids, &body.name);
                     lower.is_pad = true;
+                    lower.body_id = common::site_body_id(body_ids, &body.name);
                     lower.pins = plan.pins.contains(&i);
                     let r = lower.body(pad);
                     if r.is_ok() {
@@ -2941,7 +2943,8 @@ fn impl_signature(module: &impl Module, f: &MirFunc, tail: bool) -> Signature {
     if tail {
         sig.call_conv = CallConv::Tail;
     }
-    sig.params.push(AbiParam::new(types::I64));
+    // No context word: a coil body reads the context from the pinned
+    // register, which its caller (another body, an entry or a pad) set.
     for &p in &f.params {
         sig.params.push(AbiParam::new(cl_ty(ty_of(f, p))));
     }
@@ -3471,6 +3474,9 @@ fn build_entry(
     b.switch_to_block(blk);
     let ctx = b.block_params(blk)[0];
     let argp = b.block_params(blk)[1];
+    // The body sets the pinned register to its context; the runtime's
+    // register is put back before this returns.
+    let saved_pin = b.ins().get_pinned_reg(types::I64);
     // A body that returns more than two words is entered only by a direct
     // call: the runtime's entry has no place for its words 3.., so it
     // panics here rather than give the caller part of the result.
@@ -3485,7 +3491,8 @@ fn build_entry(
         b.finalize(module.isa().frontend_config());
         return;
     }
-    let mut args = vec![ctx];
+    b.ins().set_pinned_reg(ctx);
+    let mut args = Vec::with_capacity(f.params.len());
     for (i, &p) in f.params.iter().enumerate() {
         let w = b.ins().load(types::I64, MemFlagsData::trusted(), argp, (i * 8) as i32);
         let v = match ty_of(f, p) {
@@ -3502,6 +3509,7 @@ fn build_entry(
     }
     let call = b.ins().call(callee, &args);
     let results = b.inst_results(call).to_vec();
+    b.ins().set_pinned_reg(saved_pin);
     let word = |b: &mut FunctionBuilder, x: cranelift_codegen::ir::Value| {
         if b.func.dfg.value_type(x) == types::F64 { b.ins().bitcast(types::I64, MemFlagsData::new(), x) } else { x }
     };
@@ -3726,7 +3734,14 @@ struct Lower<'a> {
     /// ([`value_labels`]).
     labels: HashMap<ValueId, u32>,
     blocks: HashMap<BlockId, Block>,
+    /// The context parameter. Once the body set the pinned register from
+    /// it ([`Self::cx`]), uses read the register instead.
     ctx: cranelift_codegen::ir::Value,
+    /// The pinned register holds `ctx`.
+    pinned: bool,
+    /// A pad's caller's pinned register, put back before it returns (a
+    /// body's callers are coil code, which keeps the register itself).
+    saved_pin: Option<cranelift_codegen::ir::Value>,
     bail: Block,
     ret: Type,
     /// The second result's type of a two-word return.
@@ -3858,8 +3873,10 @@ impl<'a> Lower<'a> {
         b.append_block_param(bail, types::I64);
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
-        let ctx = b.block_params(entry)[0];
         b.switch_to_block(entry);
+        // A body's caller left the context in the pinned register; a pad
+        // takes it as its first param instead (see `body`).
+        let ctx = b.ins().get_pinned_reg(types::I64);
         Self {
             b,
             module_refs,
@@ -3972,6 +3989,8 @@ impl<'a> Lower<'a> {
             labels: HashMap::new(),
             blocks: HashMap::new(),
             ctx,
+            pinned: false,
+            saved_pin: None,
             bail,
             ret,
             ret_hi,
@@ -4064,7 +4083,8 @@ impl<'a> Lower<'a> {
     /// Before a call in which a collection (and so a `drop`) or other code
     /// may run: the context's epoch, for [`Self::epoch_check`].
     fn epoch_mark(&mut self) -> Option<Epoch> {
-        Some(Epoch(self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, NATIVE_CTX_GC_EPOCH)))
+        let cx = self.cx();
+        Some(Epoch(self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_GC_EPOCH)))
     }
 
     /// After [`Self::epoch_mark`]'s call: when code ran meanwhile (the
@@ -4073,7 +4093,8 @@ impl<'a> Lower<'a> {
         let Some(Epoch(epoch)) = epoch else {
             return;
         };
-        let now = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, NATIVE_CTX_GC_EPOCH);
+        let cx = self.cx();
+        let now = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_GC_EPOCH);
         let moved = self.b.ins().icmp(IntCC::NotEqual, now, epoch);
         let cold = self.b.create_block();
         let go = self.b.create_block();
@@ -4087,13 +4108,15 @@ impl<'a> Lower<'a> {
 
     /// A safepoint: when a collection is due, collect.
     fn safepoint(&mut self) {
-        let due = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, NATIVE_CTX_GC_DUE);
+        let cx = self.cx();
+        let due = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_GC_DUE);
         let cold = self.b.create_block();
         let go = self.b.create_block();
         self.b.ins().brif(due, cold, &[], go, &[]);
         self.b.set_cold_block(cold);
         self.b.switch_to_block(cold);
-        self.b.ins().call(self.collect, &[self.ctx]);
+        let cx = self.cx();
+        self.b.ins().call(self.collect, &[cx]);
         // Its `drop`s may resize an array.
         self.drop_views();
         // A heap still over its cap after a full collection stops the call.
@@ -4986,7 +5009,8 @@ impl<'a> Lower<'a> {
             let floor = self.b.ins().iconst(types::I64, 64);
             let want_n = self.b.ins().smax(len, floor);
             let want_n = self.b.ins().smin(want_n, rest);
-            self.call_checked(self.array_reserve, &[self.ctx, a, want_n]);
+            let cx = self.cx();
+            self.call_checked(self.array_reserve, &[cx, a, want_n]);
             self.b.ins().jump(enter, &[p.into()]);
             // A run while there is room: blocks start below `end - 7`.
             self.b.switch_to_block(room_b);
@@ -5037,7 +5061,8 @@ impl<'a> Lower<'a> {
         let x = self.lane(f, value, p, slow);
         self.lanes_checked = false;
         let x = self.coerce(x, types::I64);
-        self.call_checked(self.array_push, &[self.ctx, a, x]);
+        let cx = self.cx();
+        self.call_checked(self.array_push, &[cx, a, x]);
         let p1 = self.b.ins().iadd_imm_s(p, 1);
         self.b.ins().jump(lp, &[p1.into(), stop.into()]);
         self.b.switch_to_block(after);
@@ -5887,7 +5912,8 @@ impl<'a> Lower<'a> {
         let nbody = self.b.ins().iconst(types::I64, op.body.len() as i64);
         let slots = self.b.ins().stack_addr(types::I64, frame, 0);
         let nslots = self.b.ins().iconst(types::I64, n as i64);
-        let call = self.call_checked(self.vector, &[self.ctx, kind, flags, body, nbody, slots, nslots, lo, hi]);
+        let cx = self.cx();
+        let call = self.call_checked(self.vector, &[cx, kind, flags, body, nbody, slots, nslots, lo, hi]);
         let w = self.b.inst_results(call)[0];
         (w, frame)
     }
@@ -5911,14 +5937,29 @@ impl<'a> Lower<'a> {
             None => return,
         };
         let mask = self.b.ins().iconst(types::I64, mask as i64);
-        self.b.ins().store(MemFlagsData::trusted(), homes, self.ctx, NATIVE_CTX_GEN_HOMES);
-        self.b.ins().store(MemFlagsData::trusted(), mask, self.ctx, NATIVE_CTX_GEN_MASK);
+        let cx = self.cx();
+        self.b.ins().store(MemFlagsData::trusted(), homes, cx, NATIVE_CTX_GEN_HOMES);
+        let cx = self.cx();
+        self.b.ins().store(MemFlagsData::trusted(), mask, cx, NATIVE_CTX_GEN_MASK);
+    }
+
+    /// The runtime context: the pinned register once the body set it.
+    fn cx(&mut self) -> cranelift_codegen::ir::Value {
+        if self.pinned { self.b.ins().get_pinned_reg(types::I64) } else { self.ctx }
+    }
+
+    /// Put a pad's caller's pinned register back before a return.
+    fn restore_pin(&mut self) {
+        if let Some(old) = self.saved_pin {
+            self.b.ins().set_pinned_reg(old);
+        }
     }
 
     /// Leave through the bail block when the last helper set the
     /// context's bail flag.
     fn bail_on_helper(&mut self) {
-        let flag = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, NATIVE_CTX_BAIL);
+        let cx = self.cx();
+        let flag = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_BAIL);
         self.bail_if(flag, TRAP_HELPER);
     }
 
@@ -6114,7 +6155,15 @@ impl<'a> Lower<'a> {
         let in_place = machine::native::array_slots().inline_view;
         self.lazy_views = self.views.keys().copied().filter(|v| !(in_place && self.byte_read.contains(v) && !self.stored.contains(v))).collect();
         let entry = self.b.current_block().expect("entry block");
-        let params: Vec<_> = self.b.block_params(entry)[1..].to_vec();
+        let params: Vec<_> = self.b.block_params(entry)[usize::from(self.is_pad)..].to_vec();
+        // The context lives in the pinned register for the whole body, so it
+        // is never spilled and reloaded around calls.
+        if self.is_pad {
+            self.ctx = self.b.block_params(entry)[0];
+            self.saved_pin = Some(self.b.ins().get_pinned_reg(types::I64));
+            self.b.ins().set_pinned_reg(self.ctx);
+        }
+        self.pinned = true;
         if self.is_pad {
             self.homes_ptr = params.first().copied();
         } else {
@@ -6145,7 +6194,8 @@ impl<'a> Lower<'a> {
         // Trap before the stack runs out. No site of its own: the caller's
         // call names the frame.
         let sp = self.b.ins().get_stack_pointer(types::I64);
-        let limit = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, NATIVE_CTX_STACK_LIMIT);
+        let cx = self.cx();
+        let limit = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_STACK_LIMIT);
         let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
         self.at(None);
         self.bail_if(low, TRAP_STACK);
@@ -6203,7 +6253,8 @@ impl<'a> Lower<'a> {
                 // An atomic load: another thread writes the limit, and a
                 // plain one with no store in the loop is the entry's
                 // load again to Cranelift's alias analysis.
-                let at = self.b.ins().iadd_imm_s(self.ctx, i64::from(NATIVE_CTX_STACK_LIMIT));
+                let cx = self.cx();
+                let at = self.b.ins().iadd_imm_s(cx, i64::from(NATIVE_CTX_STACK_LIMIT));
                 let limit = self.b.ins().atomic_load(types::I64, MemFlagsData::trusted(), at);
                 let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
                 self.at(None);
@@ -6247,19 +6298,22 @@ impl<'a> Lower<'a> {
         // Bail or panic (`coil_native_unwind` decides), return a dummy word.
         self.b.switch_to_block(self.bail);
         let p = self.b.block_params(self.bail).to_vec();
-        self.b.ins().call(self.unwind, &[self.ctx, p[0], p[1]]);
+        let cx = self.cx();
+        self.b.ins().call(self.unwind, &[cx, p[0], p[1]]);
         // After a panic, this frame's armed `defer`s run once the
         // runtime reported it: hand it the pad and the homes.
         if let (Some(pad), Some(slot)) = (self.pad_fn, self.homes_slot) {
             let fp = self.b.ins().func_addr(types::I64, pad);
             let at = self.b.ins().stack_addr(types::I64, slot, 0);
             let n = self.b.ins().iconst(types::I64, f.homes.len() as i64);
-            self.b.ins().call(self.defer, &[self.ctx, fp, at, n]);
+            let cx = self.cx();
+            self.b.ins().call(self.defer, &[cx, fp, at, n]);
         }
         let mut zeros = Vec::new();
         for t in std::iter::once(self.ret).chain(self.ret_hi).chain(self.ret_more.clone()) {
             zeros.push(if t == types::F64 { self.b.ins().f64const(0.0) } else { self.b.ins().iconst(types::I64, 0) });
         }
+        self.restore_pin();
         self.b.ins().return_(&zeros);
         self.b.seal_all_blocks();
         Ok(())
@@ -6377,7 +6431,8 @@ impl<'a> Lower<'a> {
             }
             MirInst::Probe { dest, id } => {
                 let id = self.b.ins().iconst(types::I64, i64::from(*id));
-                self.b.ins().call(self.probe, &[self.ctx, id]);
+                let cx = self.cx();
+                self.b.ins().call(self.probe, &[cx, id]);
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.set(f, *dest, zero);
             }
@@ -6394,7 +6449,8 @@ impl<'a> Lower<'a> {
                 let pcv = self.b.ins().iconst(types::I64, i64::from(pc));
                 let w = self.get(f, args[0]);
                 let w = self.coerce(w, types::I64);
-                let c = self.b.ins().call(self.claim, &[self.ctx, pcv, w]);
+                let cx = self.cx();
+                let c = self.b.ins().call(self.claim, &[cx, pcv, w]);
                 let run = self.b.inst_results(c)[0];
                 let (go, skip, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 self.b.ins().brif(run, go, &[], skip, &[]);
@@ -6447,11 +6503,13 @@ impl<'a> Lower<'a> {
                     let (table, cache, check, go, call_helper) =
                         (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
                     self.b.append_block_param(check, types::I64);
-                    let len = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_FAST_LEN);
+                    let cx = self.cx();
+                    let len = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST_LEN);
                     let within = self.b.ins().icmp(IntCC::UnsignedLessThan, c, len);
                     self.b.ins().brif(within, table, &[], cache, &[]);
                     self.b.switch_to_block(table);
-                    let base = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_FAST);
+                    let cx = self.cx();
+                    let base = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST);
                     let at = self.b.ins().ishl_imm_u(c, 3);
                     let at = self.b.ins().iadd(base, at);
                     let word = self.b.ins().load(types::I64, t, at, 0);
@@ -6463,7 +6521,8 @@ impl<'a> Lower<'a> {
                     let slot = self.b.ins().ushr_imm_u(c, 4);
                     let slot = self.b.ins().band_imm_u(slot, (FN_CACHE_SLOTS - 1) as i64);
                     let slot = self.b.ins().ishl_imm_u(slot, 4);
-                    let slot = self.b.ins().iadd(self.ctx, slot);
+                    let cx = self.cx();
+                    let slot = self.b.ins().iadd(cx, slot);
                     let key = self.b.ins().load(types::I64, t, slot, NATIVE_CTX_FN_CACHE);
                     let word = self.b.ins().load(types::I64, t, slot, NATIVE_CTX_FN_CACHE + 8);
                     let hit = self.b.ins().icmp(IntCC::Equal, key, c);
@@ -6480,15 +6539,18 @@ impl<'a> Lower<'a> {
                     // As the helper does: the caller checks for a collection,
                     // and rooted words are read again.
                     for off in [NATIVE_CTX_HOST_CALLS, NATIVE_CTX_GC_EPOCH] {
-                        let v = self.b.ins().load(types::I64, t, self.ctx, off);
+                        let cx = self.cx();
+                        let v = self.b.ins().load(types::I64, t, cx, off);
                         let v = self.b.ins().iadd_imm_s(v, 1);
-                        self.b.ins().store(t, v, self.ctx, off);
+                        let cx = self.cx();
+                        self.b.ins().store(t, v, cx, off);
                     }
                     self.b.ins().jump(direct, &[entry.into(), p.into()]);
                     self.b.set_cold_block(call_helper);
                     self.b.switch_to_block(call_helper);
                 }
-                let ec = self.b.ins().call(helper, &[self.ctx, c, p, nv, out]);
+                let cx = self.cx();
+                let ec = self.b.ins().call(helper, &[cx, c, p, nv, out]);
                 let entry = self.b.inst_results(ec)[0];
                 self.b.append_block_param(join, types::I64);
                 // A two-word result: the twin's words join `both`; a one-word
@@ -6507,18 +6569,22 @@ impl<'a> Lower<'a> {
                     let bit = self.b.ins().stack_load(types::I64, types::I64, out_slot, (machine::native::FN_ENTRY_WORDS * 8) as i32);
                     self.b.ins().brif(bit, twin, &[], canon, &[]);
                     self.b.switch_to_block(twin);
-                    let call = self.b.ins().call_indirect(self.entry_sig, entry, &[self.ctx, out]);
+                    let cx = self.cx();
+                    let call = self.b.ins().call_indirect(self.entry_sig, entry, &[cx, out]);
                     let lo = self.b.inst_results(call)[0];
-                    let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, machine::native::NATIVE_CTX_RET_HI);
+                    let cx = self.cx();
+                    let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, machine::native::NATIVE_CTX_RET_HI);
                     self.b.ins().jump(both, &[lo.into(), hi.into()]);
                     self.b.switch_to_block(canon);
                 }
-                let call = self.b.ins().call_indirect(self.entry_sig, entry, &[self.ctx, out]);
+                let cx = self.cx();
+                let call = self.b.ins().call_indirect(self.entry_sig, entry, &[cx, out]);
                 let w = self.b.inst_results(call)[0];
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.set_cold_block(slow);
                 self.b.switch_to_block(slow);
-                let call = self.b.ins().call(self.call_value, &[self.ctx, c, p, n, d]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.call_value, &[cx, c, p, n, d]);
                 let w = self.b.inst_results(call)[0];
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
@@ -6531,8 +6597,8 @@ impl<'a> Lower<'a> {
                         let fref = *self.module_refs.get(&callee).ok_or("unpair body not compiled")?;
                         let sig = self.b.func.dfg.ext_funcs[fref].signature;
                         let params: Vec<Type> = self.b.func.dfg.signatures[sig].params.iter().map(|p| p.value_type).collect();
-                        let mut vals = vec![self.ctx];
-                        for (i, &want) in params[1..].iter().enumerate() {
+                        let mut vals = Vec::with_capacity(params.len());
+                        for (i, &want) in params.iter().enumerate() {
                             let x = if i == 0 { w } else { self.b.ins().iconst(types::I64, 0) };
                             vals.push(self.coerce(x, want));
                         }
@@ -6575,7 +6641,8 @@ impl<'a> Lower<'a> {
                 let has = self.b.ins().iconst(types::I64, has);
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
-                let call = self.b.ins().call(self.resume, &[self.ctx, h, sv, has]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.resume, &[cx, h, sv, has]);
                 self.pop_call(prev);
                 let w = self.b.inst_results(call)[0];
                 self.epoch_check(roots);
@@ -6620,7 +6687,8 @@ impl<'a> Lower<'a> {
                 let n = self.b.ins().iconst(types::I64, args.len() as i64);
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
-                let call = self.b.ins().call(self.ffi, &[self.ctx, o, x, p, n]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.ffi, &[cx, o, x, p, n]);
                 let w = self.b.inst_results(call)[0];
                 self.pop_call(prev);
                 self.epoch_check(roots);
@@ -6652,7 +6720,8 @@ impl<'a> Lower<'a> {
                 let has = self.b.ins().iconst(types::I64, 1);
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
-                let call = self.b.ins().call(self.resume, &[self.ctx, h, send, has]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.resume, &[cx, h, send, has]);
                 self.pop_call(prev);
                 let w = self.b.inst_results(call)[0];
                 self.epoch_check(roots);
@@ -6660,14 +6729,16 @@ impl<'a> Lower<'a> {
                 self.drop_views();
                 let h = self.get(f, *value);
                 let h = self.coerce(h, types::I64);
-                let call = self.b.ins().call(self.coro_done, &[self.ctx, h]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.coro_done, &[cx, h]);
                 let done = self.b.inst_results(call)[0];
                 self.b.ins().brif(done, exit, &[], more, &[]);
                 self.b.switch_to_block(more);
                 self.note_gen_frame(f);
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
-                let call = self.b.ins().call(self.gen_yield, &[self.ctx, w]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.gen_yield, &[cx, w]);
                 self.pop_call(prev);
                 let sent = self.b.inst_results(call)[0];
                 self.epoch_check(roots);
@@ -6687,7 +6758,8 @@ impl<'a> Lower<'a> {
                 self.note_gen_frame(f);
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
-                let call = self.b.ins().call(self.gen_yield, &[self.ctx, v]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.gen_yield, &[cx, v]);
                 self.pop_call(prev);
                 let w = self.b.inst_results(call)[0];
                 self.epoch_check(roots);
@@ -6700,7 +6772,8 @@ impl<'a> Lower<'a> {
             MirInst::DoneCoro { dest, handle } => {
                 let h = self.get(f, *handle);
                 let h = self.coerce(h, types::I64);
-                let call = self.b.ins().call(self.coro_done, &[self.ctx, h]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.coro_done, &[cx, h]);
                 let w = self.b.inst_results(call)[0];
                 self.set_word(f, *dest, w);
             }
@@ -6724,7 +6797,8 @@ impl<'a> Lower<'a> {
                     self.b.ins().jump(join, &[w.into()]);
                     self.b.switch_to_block(helper);
                 }
-                let call = self.call_checked(self.index, &[self.ctx, a, i]);
+                let cx = self.cx();
+                let call = self.call_checked(self.index, &[cx, a, i]);
                 let w = self.b.inst_results(call)[0];
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
@@ -6854,7 +6928,8 @@ impl<'a> Lower<'a> {
                     slow
                 };
                 self.b.switch_to_block(helper);
-                self.call_checked(self.store_index, &[self.ctx, a, i, v]);
+                let cx = self.cx();
+                self.call_checked(self.store_index, &[cx, a, i, v]);
                 // The helper counted the word: the frame's owner goes.
                 if counted_inline(vt) {
                     self.owned_released(f, *owned);
@@ -6905,7 +6980,8 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(slow);
                 }
                 let i = self.b.ins().iconst(types::I64, i64::from(*index));
-                self.call_checked(self.set_field, &[self.ctx, o, i, v]);
+                let cx = self.cx();
+                self.call_checked(self.set_field, &[cx, o, i, v]);
                 // The helper counted the word: the frame's owner goes.
                 if counted_inline(vt) {
                     self.owned_released(f, *owned);
@@ -6947,7 +7023,8 @@ impl<'a> Lower<'a> {
                 // object of this heap.
                 self.b.switch_to_block(last);
                 let m = self.b.ins().iconst(types::I64, i64::from(*moved));
-                let call = self.b.ins().call(self.rc_take, &[self.ctx, s, m]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.rc_take, &[cx, s, m]);
                 let slot = self.b.inst_results(call)[0];
                 self.b.ins().jump(done, &[slot.into()]);
                 self.b.switch_to_block(shared);
@@ -6969,7 +7046,8 @@ impl<'a> Lower<'a> {
                         let (call, join) = self.maybe_object(w);
                         self.b.switch_to_block(call);
                         let zero = self.b.ins().iconst(types::I64, 0);
-                        self.b.ins().call(self.rc, &[self.ctx, w, zero]);
+                        let cx = self.cx();
+                        self.b.ins().call(self.rc, &[cx, w, zero]);
                         self.b.ins().jump(join, &[]);
                         self.b.switch_to_block(join);
                     }
@@ -6978,7 +7056,8 @@ impl<'a> Lower<'a> {
                 self.b.ins().jump(done, &[zero.into()]);
                 self.b.switch_to_block(helper);
                 let moved = self.b.ins().iconst(types::I64, i64::from(*moved));
-                let call = self.b.ins().call(self.rc_reuse, &[self.ctx, s, moved]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.rc_reuse, &[cx, s, moved]);
                 let slot = self.b.inst_results(call)[0];
                 self.b.ins().jump(done, &[slot.into()]);
                 self.b.switch_to_block(done);
@@ -7023,7 +7102,8 @@ impl<'a> Lower<'a> {
                         let t = MemFlagsData::trusted();
                         let (have_heap, hit, slow, uj) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
                         self.b.append_block_param(uj, types::I64);
-                        let heap = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HEAP);
+                        let cx = self.cx();
+                        let heap = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
                         self.b.ins().brif(heap, have_heap, &[], slow, &[]);
                         self.b.switch_to_block(have_heap);
                         let at = machine::HEAP_UNIT_ENUMS_OFFSET + 8 * (*tag as i32);
@@ -7047,7 +7127,8 @@ impl<'a> Lower<'a> {
                 });
                 // The runtime's allocation takes the slot (or gives it back).
                 if let Some(slot) = reuse {
-                    self.b.ins().call(self.offer_slot, &[self.ctx, slot]);
+                    let cx = self.cx();
+                    self.b.ins().call(self.offer_slot, &[cx, slot]);
                 }
                 let p = match last {
                     Some(w) => self.words_slot_with(f, words, Some(w as i64)),
@@ -7056,7 +7137,8 @@ impl<'a> Lower<'a> {
                 let code = self.b.ins().iconst(types::I64, code as i64);
                 let n = self.b.ins().iconst(types::I64, n as i64);
                 let extra = self.b.ins().iconst(types::I64, extra as i64);
-                let call = self.call_checked(self.alloc, &[self.ctx, code, p, n, extra]);
+                let cx = self.cx();
+                let call = self.call_checked(self.alloc, &[cx, code, p, n, extra]);
                 let mut w = self.b.inst_results(call)[0];
                 // The runtime made it uncounted: the frame's count goes in.
                 if born {
@@ -7072,7 +7154,8 @@ impl<'a> Lower<'a> {
                             self.emit_rc(x, true);
                         } else {
                             let one = self.b.ins().iconst(types::I64, 1);
-                            self.b.ins().call(self.rc, &[self.ctx, x, one]);
+                            let cx = self.cx();
+                            self.b.ins().call(self.rc, &[cx, x, one]);
                         }
                     }
                 }
@@ -7098,7 +7181,8 @@ impl<'a> Lower<'a> {
                 // word: the helper counts it, so the frame's goes after it.
                 let moved = owned.filter(|_| counted_inline(ty_of(f, *value)));
                 if !l.inline_push {
-                    let call = self.call_checked(self.array_push, &[self.ctx, a, v]);
+                    let cx = self.cx();
+                    let call = self.call_checked(self.array_push, &[cx, a, v]);
                     let w = self.b.inst_results(call)[0];
                     self.owned_released(f, moved);
                     self.drop_views();
@@ -7191,7 +7275,8 @@ impl<'a> Lower<'a> {
                         let (call, done) = self.maybe_object(v);
                         self.b.switch_to_block(call);
                         let zero = self.b.ins().iconst(types::I64, 0);
-                        self.b.ins().call(self.rc, &[self.ctx, v, zero]);
+                        let cx = self.cx();
+                        self.b.ins().call(self.rc, &[cx, v, zero]);
                         self.b.ins().jump(done, &[]);
                         self.b.switch_to_block(done);
                     }
@@ -7221,7 +7306,8 @@ impl<'a> Lower<'a> {
                     self.b.ins().jump(join, &[]);
                     self.b.set_cold_block(slow);
                     self.b.switch_to_block(slow);
-                    let call = self.call_checked(self.array_push, &[self.ctx, a, v]);
+                    let cx = self.cx();
+                    let call = self.call_checked(self.array_push, &[cx, a, v]);
                     let w = self.b.inst_results(call)[0];
                     self.owned_released(f, moved);
                     self.drop_views();
@@ -7251,7 +7337,8 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(slow);
                 let kk = self.wide_shape_k(k, shape, 0);
                 let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
-                self.call_checked(self.lane_index_wide, &[self.ctx, a, i, kk, out]);
+                let cx = self.cx();
+                self.call_checked(self.lane_index_wide, &[cx, a, i, kk, out]);
                 let words: Vec<cranelift_codegen::ir::BlockArg> = (0..k).map(|n| self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8 * n as i32).into()).collect();
                 self.b.ins().jump(join, &words);
                 self.b.switch_to_block(join);
@@ -7276,9 +7363,11 @@ impl<'a> Lower<'a> {
                 let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 8);
                 self.b.ins().jump(join, &[lo.into(), hi.into()]);
                 self.b.switch_to_block(slow);
-                let call = self.call_checked(self.lane_index, &[self.ctx, a, i]);
+                let cx = self.cx();
+                let call = self.call_checked(self.lane_index, &[cx, a, i]);
                 let lo = self.b.inst_results(call)[0];
-                let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, machine::native::NATIVE_CTX_RET_HI);
+                let cx = self.cx();
+                let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, machine::native::NATIVE_CTX_RET_HI);
                 self.b.ins().jump(join, &[lo.into(), hi.into()]);
                 self.b.switch_to_block(join);
                 let (lo, hi) = (self.b.block_params(join)[0], self.b.block_params(join)[1]);
@@ -7312,7 +7401,8 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(slow);
                 let buf = self.lane_buffer(&words);
                 let k = self.wide_shape_k(words.len(), shape, words.len());
-                self.call_checked(self.lane_store_wide, &[self.ctx, a, i, buf, k]);
+                let cx = self.cx();
+                self.call_checked(self.lane_store_wide, &[cx, a, i, buf, k]);
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
                 let one = self.b.ins().iconst(types::I64, 1);
@@ -7333,7 +7423,8 @@ impl<'a> Lower<'a> {
                 self.b.ins().jump(slow, &[]);
                 self.b.switch_to_block(slow);
                 let [t, p, u] = self.lane_shape(shape);
-                self.call_checked(self.lane_store, &[self.ctx, a, i, lo, hi, t, p, u]);
+                let cx = self.cx();
+                self.call_checked(self.lane_store, &[cx, a, i, lo, hi, t, p, u]);
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
                 let one = self.b.ins().iconst(types::I64, 1);
@@ -7348,7 +7439,8 @@ impl<'a> Lower<'a> {
                 }
                 let buf = self.lane_buffer(&words);
                 let k = self.wide_shape_k(words.len(), shape, words.len());
-                let call = self.call_checked(self.lane_push_wide, &[self.ctx, a, buf, k]);
+                let cx = self.cx();
+                let call = self.call_checked(self.lane_push_wide, &[cx, a, buf, k]);
                 let w = self.b.inst_results(call)[0];
                 self.drop_views();
                 self.set(f, *dest, w);
@@ -7361,7 +7453,8 @@ impl<'a> Lower<'a> {
                 let hi = self.get(f, *hi);
                 let hi = self.coerce(hi, types::I64);
                 let [t, p, u] = self.lane_shape(shape);
-                let call = self.call_checked(self.lane_push, &[self.ctx, a, lo, hi, t, p, u]);
+                let cx = self.cx();
+                let call = self.call_checked(self.lane_push, &[cx, a, lo, hi, t, p, u]);
                 let w = self.b.inst_results(call)[0];
                 self.drop_views();
                 self.set(f, *dest, w);
@@ -7370,7 +7463,8 @@ impl<'a> Lower<'a> {
             MirInst::LanesToWords { dest, array, shape } => {
                 let a = self.get(f, *array);
                 let [t, p, u] = self.lane_shape(shape);
-                let call = self.call_checked(self.lanes_to_words, &[self.ctx, a, t, p, u]);
+                let cx = self.cx();
+                let call = self.call_checked(self.lanes_to_words, &[cx, a, t, p, u]);
                 let w = self.b.inst_results(call)[0];
                 self.drop_views();
                 self.set(f, *dest, w);
@@ -7378,7 +7472,8 @@ impl<'a> Lower<'a> {
             }
             MirInst::String { dest, idx } => {
                 let i = self.b.ins().iconst(types::I64, i64::from(*idx));
-                let call = self.call_checked(self.string, &[self.ctx, i]);
+                let cx = self.cx();
+                let call = self.call_checked(self.string, &[cx, i]);
                 let w = self.b.inst_results(call)[0];
                 self.set(f, *dest, w);
             }
@@ -7481,7 +7576,8 @@ impl<'a> Lower<'a> {
                 // A two-word result's tag, which the runtime left in the
                 // context (`HOST_ENUM_LAYOUT_PAIR`).
                 if let Some(h) = dest_hi {
-                    let tag = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, NATIVE_CTX_RET_HI);
+                    let cx = self.cx();
+                    let tag = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
                     self.set(f, *h, tag);
                 }
                 if let Some(join) = join {
@@ -7503,7 +7599,8 @@ impl<'a> Lower<'a> {
                 let v = self.get(f, *msg);
                 let v = self.coerce(v, types::I64);
                 let explicit = self.b.ins().iconst(types::I64, i64::from(*explicit));
-                self.b.ins().call(self.panic, &[self.ctx, v, explicit]);
+                let cx = self.cx();
+                self.b.ins().call(self.panic, &[cx, v, explicit]);
                 let one = self.b.ins().iconst(types::I64, 1);
                 self.bail_if(one, TRAP_HELPER);
                 if numeric(ty_of(f, *dest)) {
@@ -7514,7 +7611,8 @@ impl<'a> Lower<'a> {
             MirInst::Print { dest, src } => {
                 let v = self.get(f, *src);
                 let v = self.coerce(v, types::I64);
-                let call = self.call_checked(self.print, &[self.ctx, v]);
+                let cx = self.cx();
+                let call = self.call_checked(self.print, &[cx, v]);
                 let w = self.b.inst_results(call)[0];
                 self.set(f, *dest, w);
             }
@@ -7522,7 +7620,8 @@ impl<'a> Lower<'a> {
                 // With finalizers in the program the free may run `drop`s
                 // on the runtime (and collect): root this frame's words then.
                 let t = MemFlagsData::trusted();
-                let fin = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HAS_FINALIZERS);
+                let cx = self.cx();
+                let fin = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HAS_FINALIZERS);
                 let (slow, fast, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 self.b.ins().brif(fin, slow, &[], fast, &[]);
                 self.b.set_cold_block(slow);
@@ -7532,7 +7631,8 @@ impl<'a> Lower<'a> {
                 let d = self.b.ins().iconst(types::I64, i64::from(*deep));
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
-                self.b.ins().call(self.free_early, &[self.ctx, v, d]);
+                let cx = self.cx();
+                self.b.ins().call(self.free_early, &[cx, v, d]);
                 self.pop_call(prev);
                 self.epoch_check(roots);
                 self.drop_views();
@@ -7541,7 +7641,8 @@ impl<'a> Lower<'a> {
                 let v = self.get(f, *value);
                 let v = self.coerce(v, types::I64);
                 let d = self.b.ins().iconst(types::I64, i64::from(*deep));
-                self.b.ins().call(self.free_early, &[self.ctx, v, d]);
+                let cx = self.cx();
+                self.b.ins().call(self.free_early, &[cx, v, d]);
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
                 self.bail_on_helper();
@@ -7554,7 +7655,8 @@ impl<'a> Lower<'a> {
                 let p = self.words_slot(f, args);
                 let fw = self.get(f, *fmt);
                 let n = self.b.ins().iconst(types::I64, args.len() as i64);
-                let call = self.call_checked(self.format, &[self.ctx, fw, p, n]);
+                let cx = self.cx();
+                let call = self.call_checked(self.format, &[cx, fw, p, n]);
                 let w = self.b.inst_results(call)[0];
                 self.set(f, *dest, w);
             }
@@ -7566,7 +7668,8 @@ impl<'a> Lower<'a> {
                     .and_then(|t| common::ValueTag::from_u16(u16::try_from(t).ok()?))
                     .map_or(0, common::stringify_operand);
                 let op = self.b.ins().iconst(types::I64, i64::from(op));
-                let call = self.call_checked(self.stringify, &[self.ctx, v, op]);
+                let cx = self.cx();
+                let call = self.call_checked(self.stringify, &[cx, v, op]);
                 let w = self.b.inst_results(call)[0];
                 self.set(f, *dest, w);
             }
@@ -7576,7 +7679,8 @@ impl<'a> Lower<'a> {
                 let c = self.get(f, *rhs);
                 let c = self.coerce(c, types::I64);
                 let helper = if *strings { self.str_eq } else { self.eq };
-                let call = self.call_checked(helper, &[self.ctx, a, c]);
+                let cx = self.cx();
+                let call = self.call_checked(helper, &[cx, a, c]);
                 let w = self.b.inst_results(call)[0];
                 let w = if *ne { self.b.ins().bxor_imm_u(w, 1) } else { w };
                 self.set(f, *dest, w);
@@ -7651,7 +7755,8 @@ impl<'a> Lower<'a> {
                     self.b.set_cold_block(copy);
                     self.b.switch_to_block(copy);
                     let share = self.b.ins().iconst(types::I64, 0);
-                    let call = self.b.ins().call(self.cow, &[self.ctx, s, share]);
+                    let cx = self.cx();
+                    let call = self.b.ins().call(self.cow, &[cx, s, share]);
                     let w = self.b.inst_results(call)[0];
                     self.bail_on_helper();
                     self.b.ins().jump(join, &[w.into()]);
@@ -7740,14 +7845,16 @@ impl<'a> Lower<'a> {
                         let (call, join) = (self.b.create_block(), self.b.create_block());
                         self.b.ins().brif(g, call, &[], join, &[]);
                         self.b.switch_to_block(call);
-                        self.b.ins().call(self.rc, &[self.ctx, s, dec]);
+                        let cx = self.cx();
+                        self.b.ins().call(self.rc, &[cx, s, dec]);
                         self.b.ins().jump(join, &[]);
                         self.b.switch_to_block(join);
                     }
                     None => {
                         let (call, join) = self.maybe_object(s);
                         self.b.switch_to_block(call);
-                        self.b.ins().call(self.rc, &[self.ctx, s, dec]);
+                        let cx = self.cx();
+                        self.b.ins().call(self.rc, &[cx, s, dec]);
                         self.b.ins().jump(join, &[]);
                         self.b.switch_to_block(join);
                     }
@@ -7812,11 +7919,13 @@ impl<'a> Lower<'a> {
                 let call = match field {
                     Some(i) => {
                         let i = self.b.ins().iconst(types::I64, i64::from(*i));
-                        self.b.ins().call(self.cow_field, &[self.ctx, s, i])
+                        let cx = self.cx();
+                        self.b.ins().call(self.cow_field, &[cx, s, i])
                     }
                     None => {
                         let u = self.b.ins().iconst(types::I64, 1);
-                        self.b.ins().call(self.cow, &[self.ctx, s, u])
+                        let cx = self.cx();
+                        self.b.ins().call(self.cow, &[cx, s, u])
                     }
                 };
                 let w = self.b.inst_results(call)[0];
@@ -7853,7 +7962,8 @@ impl<'a> Lower<'a> {
                 let w = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(slow);
-                let call = self.call_checked(self.index, &[self.ctx, a, i]);
+                let cx = self.cx();
+                let call = self.call_checked(self.index, &[cx, a, i]);
                 let w = self.b.inst_results(call)[0];
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
@@ -7878,7 +7988,8 @@ impl<'a> Lower<'a> {
                 self.b.set_cold_block(call_b);
                 self.b.switch_to_block(call_b);
                 let i = self.coerce(i, types::I64);
-                let call = self.b.ins().call(self.cow_index, &[self.ctx, a, i]);
+                let cx = self.cx();
+                let call = self.b.ins().call(self.cow_index, &[cx, a, i]);
                 let w = self.b.inst_results(call)[0];
                 self.bail_on_helper();
                 self.b.ins().jump(done, &[w.into()]);
@@ -7893,11 +8004,13 @@ impl<'a> Lower<'a> {
                 let call = match field {
                     Some(i) => {
                         let i = self.b.ins().iconst(types::I64, i64::from(*i));
-                        self.b.ins().call(self.cow_field, &[self.ctx, s, i])
+                        let cx = self.cx();
+                        self.b.ins().call(self.cow_field, &[cx, s, i])
                     }
                     None => {
                         let u = self.b.ins().iconst(types::I64, i64::from(*unique));
-                        self.b.ins().call(self.cow, &[self.ctx, s, u])
+                        let cx = self.cx();
+                        self.b.ins().call(self.cow, &[cx, s, u])
                     }
                 };
                 let w = self.b.inst_results(call)[0];
@@ -7913,10 +8026,12 @@ impl<'a> Lower<'a> {
     /// statics (the runtime reads `0` there and drops the store; never seen).
     fn static_at(&mut self, slot: u32) -> cranelift_codegen::ir::Value {
         let t = MemFlagsData::trusted();
-        let len = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_STATICS_LEN);
+        let cx = self.cx();
+        let len = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_STATICS_LEN);
         let out = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, i64::from(slot));
         self.bail_if(out, TRAP_HELPER);
-        let base = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_STATICS);
+        let cx = self.cx();
+        let base = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_STATICS);
         self.b.ins().iadd_imm_u(base, i64::from(slot) * 8)
     }
 
@@ -7926,12 +8041,12 @@ impl<'a> Lower<'a> {
         let fref = *self.module_refs.get(&callee).ok_or("callee not compiled")?;
         let sig = self.b.func.dfg.ext_funcs[fref].signature;
         let params: Vec<Type> = self.b.func.dfg.signatures[sig].params.iter().map(|p| p.value_type).collect();
-        let used = self.plan.used_params.get(&callee).copied().unwrap_or(params.len() - 1);
+        let used = self.plan.used_params.get(&callee).copied().unwrap_or(params.len());
         if args.len() < used {
             return Err(format!("call of {} words to a body that reads {used}", args.len()));
         }
-        let mut vals = vec![self.ctx];
-        for (i, &want) in params[1..].iter().enumerate() {
+        let mut vals = Vec::with_capacity(params.len());
+        for (i, &want) in params.iter().enumerate() {
             let x = match args.get(i) {
                 Some(a) => self.get(f, *a),
                 None => self.b.ins().iconst(types::I64, 0),
@@ -7948,6 +8063,7 @@ impl<'a> Lower<'a> {
             return Err("tail site without a call".to_string());
         };
         let (_, fref, vals) = self.call_words(f, *target, args)?;
+        self.restore_pin();
         self.b.ins().return_call(fref, &vals);
         Ok(())
     }
@@ -8002,19 +8118,22 @@ impl<'a> Lower<'a> {
             }
         };
         let t = MemFlagsData::trusted();
-        let prev = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_CALLS);
+        let cx = self.cx();
+        let prev = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_CALLS);
         self.b.ins().stack_store(types::I64, prev, slot, 0);
         let site = self.site();
         let site = self.b.ins().iconst(types::I64, site);
         self.b.ins().stack_store(types::I64, site, slot, 8);
         let at = self.b.ins().stack_addr(types::I64, slot, 0);
-        self.b.ins().store(t, at, self.ctx, NATIVE_CTX_CALLS);
+        let cx = self.cx();
+        self.b.ins().store(t, at, cx, NATIVE_CTX_CALLS);
         prev
     }
 
     /// Unlink [`Self::push_call`]'s record.
     fn pop_call(&mut self, prev: cranelift_codegen::ir::Value) {
-        self.b.ins().store(MemFlagsData::trusted(), prev, self.ctx, NATIVE_CTX_CALLS);
+        let cx = self.cx();
+        self.b.ins().store(MemFlagsData::trusted(), prev, cx, NATIVE_CTX_CALLS);
     }
 
     /// Base address and offset of home `h`.
@@ -8044,7 +8163,8 @@ impl<'a> Lower<'a> {
         let slow = self.b.create_block();
         let bump = self.b.create_block();
         let fast = self.b.create_block();
-        let counts = self.b.ins().load(types::I64, mem, self.ctx, NATIVE_CTX_ALLOC_COUNTS);
+        let cx = self.cx();
+        let counts = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_COUNTS);
         let gate = self.b.ins().load(types::I64, mem, counts, COUNTS_INLINE_GATE);
         self.b.append_block_param(fast, types::I64);
         // A type with a `drop` stays out of the nursery: the helper
@@ -8089,7 +8209,8 @@ impl<'a> Lower<'a> {
         }
         young_ok(self, bump, &[]);
         self.b.switch_to_block(bump);
-        let bumps = self.b.ins().load(types::I64, mem, self.ctx, NATIVE_CTX_ALLOC_BUMPS);
+        let cx = self.cx();
+        let bumps = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_BUMPS);
         let cursor = self.b.ins().iadd_imm_s(bumps, i64::from(obj.class) * i64::from(BUMP_BYTES));
         // The bump pointer first; when its chunk is spent, a slot freed
         // early since the last minor (#2881), else the helper. Programs that
@@ -8147,7 +8268,8 @@ impl<'a> Lower<'a> {
                     let (call, done) = self.maybe_object(x);
                     self.b.switch_to_block(call);
                     let zero = self.b.ins().iconst(types::I64, 0);
-                    self.b.ins().call(self.rc, &[self.ctx, x, zero]);
+                    let cx = self.cx();
+                    self.b.ins().call(self.rc, &[cx, x, zero]);
                     self.b.ins().jump(done, &[]);
                     self.b.switch_to_block(done);
                 }
@@ -8202,7 +8324,8 @@ impl<'a> Lower<'a> {
         let n = self.b.ins().iconst(types::I64, (words.len() + tags.len()) as i64);
         let roots = self.epoch_mark();
         let prev = self.push_call();
-        let call = self.b.ins().call(self.ffi, &[self.ctx, o, x, p, n]);
+        let cx = self.cx();
+        let call = self.b.ins().call(self.ffi, &[cx, o, x, p, n]);
         let w = self.b.inst_results(call)[0];
         self.pop_call(prev);
         self.epoch_check(roots);
@@ -8260,7 +8383,8 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let out = self.b.ins().stack_addr(types::I64, slot, (k * 8) as i32);
-                self.b.ins().call(self.ffi_arg, &[self.ctx, kind_v, w, out]);
+                let cx = self.cx();
+                self.b.ins().call(self.ffi_arg, &[cx, kind_v, w, out]);
                 made.insert(i, (slot, k));
             }
         }
@@ -8273,7 +8397,8 @@ impl<'a> Lower<'a> {
             let w = self.coerce(w, types::I64);
             let id_v = self.b.ins().iconst(types::I64, i64::from(id));
             let at = self.b.ins().stack_addr(types::I64, slot, 0);
-            self.b.ins().call(self.ffi_struct_in, &[self.ctx, id_v, w, at]);
+            let cx = self.cx();
+            self.b.ins().call(self.ffi_struct_in, &[cx, id_v, w, at]);
             packed.insert(i, slot);
         }
         // An argument that cannot be passed has set its panic.
@@ -8388,7 +8513,8 @@ impl<'a> Lower<'a> {
             // context the callback runs in, and a panic in it bails here.
             let shape = (csig.params.clone(), csig.returns.iter().map(|p| p.value_type).collect());
             let tramp = cb.calls[&shape];
-            let mut targs = vec![self.ctx, addr];
+            let cx = self.cx();
+            let mut targs = vec![cx, addr];
             targs.extend(cargs);
             let roots = self.epoch_mark();
             let prev = self.push_call();
@@ -8410,7 +8536,8 @@ impl<'a> Lower<'a> {
                 self.b.ins().uextend(types::I64, b)
             }
             (CRet::Str, Some(r)) => {
-                let call = self.call_checked(self.ffi_str, &[self.ctx, r]);
+                let cx = self.cx();
+                let call = self.call_checked(self.ffi_str, &[cx, r]);
                 self.b.inst_results(call)[0]
             }
             // A C `float` result widened exactly to a `float`.
@@ -8425,14 +8552,16 @@ impl<'a> Lower<'a> {
                 }
                 let id_v = self.b.ins().iconst(types::I64, i64::from(id));
                 let at = self.b.ins().stack_addr(types::I64, slot, 0);
-                let call = self.call_checked(self.ffi_struct_out, &[self.ctx, id_v, at]);
+                let cx = self.cx();
+                let call = self.call_checked(self.ffi_struct_out, &[cx, id_v, at]);
                 self.b.inst_results(call)[0]
             }
             _ => self.b.ins().iconst(types::I64, 0),
         };
         // A returned string may be an argument's copy: it is read first.
         if !ptrs.is_empty() {
-            self.b.ins().call(self.ffi_done, &[self.ctx]);
+            let cx = self.cx();
+            self.b.ins().call(self.ffi_done, &[cx]);
         }
         self.coerce(out, want)
     }
@@ -9139,7 +9268,8 @@ impl<'a> Lower<'a> {
         let collect = machine::native::direct_host_natives().get(usize::from(native_id)).is_some_and(|h| h.collect || h.on_machine);
         let roots = if collect { self.epoch_mark() } else { None };
         let prev = if collect { Some(self.push_call()) } else { None };
-        let call = self.b.ins().call(self.host, &[self.ctx, fp, lay, p, n]);
+        let cx = self.cx();
+        let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
         let w = self.b.inst_results(call)[0];
         if let Some(prev) = prev {
             self.pop_call(prev);
@@ -9671,11 +9801,13 @@ impl<'a> Lower<'a> {
         let blocks: Vec<Block> = (0..5).map(|_| self.b.create_block()).collect();
         let [gated, bump, spent, popped, fill] = blocks[..] else { unreachable!() };
         self.b.append_block_param(fill, types::I64);
-        let counts = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_ALLOC_COUNTS);
+        let cx = self.cx();
+        let counts = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_ALLOC_COUNTS);
         let gate = self.b.ins().load(types::I64, t, counts, COUNTS_INLINE_GATE);
         self.b.ins().brif(gate, gated, &[], slow, &[]);
         self.b.switch_to_block(gated);
-        let bumps = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_ALLOC_BUMPS);
+        let cx = self.cx();
+        let bumps = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_ALLOC_BUMPS);
         let cursor = self.b.ins().iadd_imm_s(bumps, i64::from(sa.class) * i64::from(BUMP_BYTES));
         let at = self.b.ins().load(types::I64, t, cursor, BUMP_NEXT);
         let end = self.b.ins().load(types::I64, t, cursor, BUMP_END);
@@ -9889,7 +10021,8 @@ impl<'a> Lower<'a> {
         let odd = self.b.ins().band_imm_u(s, 6);
         self.b.ins().brif(odd, join, &[], aligned, &[]);
         self.b.switch_to_block(aligned);
-        let heap = self.b.ins().load(types::I64, t, self.ctx, NATIVE_CTX_HEAP);
+        let cx = self.cx();
+        let heap = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
         self.b.ins().brif(heap, has_heap, &[], join, &[]);
         self.b.switch_to_block(has_heap);
         let o = self.b.ins().band_imm_u(s, !1i64);
@@ -9987,7 +10120,8 @@ impl<'a> Lower<'a> {
             self.b.set_cold_block(xheap);
             self.b.switch_to_block(xheap);
             let flag = self.b.ins().iconst(types::I64, i64::from(dec));
-            self.b.ins().call(self.rc, &[self.ctx, s, flag]);
+            let cx = self.cx();
+            self.b.ins().call(self.rc, &[cx, s, flag]);
             self.b.ins().jump(join, &[]);
             self.b.switch_to_block(local);
         }
@@ -10009,7 +10143,8 @@ impl<'a> Lower<'a> {
             // here, out of line, as the runtime call it stands for was.
             self.b.set_cold_block(slow);
             self.b.switch_to_block(slow);
-            self.b.ins().call(self.rc_last, &[self.ctx, s]);
+            let cx = self.cx();
+            self.b.ins().call(self.rc_last, &[cx, s]);
             self.b.ins().jump(join, &[]);
         } else {
             self.b.ins().brif(immortal, join, &[], change, &[]);
@@ -10298,6 +10433,7 @@ impl<'a> Lower<'a> {
                 }
                 match (hi, self.ret_hi) {
                     (None, None) => {
+                        self.restore_pin();
                         self.b.ins().return_(&[x]);
                     }
                     (Some(h), Some(t)) => {
@@ -10308,6 +10444,7 @@ impl<'a> Lower<'a> {
                             let z = self.get(f, *w);
                             words.push(self.coerce(z, t));
                         }
+                        self.restore_pin();
                         self.b.ins().return_(&words);
                     }
                     _ => return Err("return width differs from the signature".into()),
