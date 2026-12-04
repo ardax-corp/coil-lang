@@ -12,7 +12,7 @@ use common::{BUILTIN_IO_ERROR_VARIANTS, BUILTIN_OPTION_VARIANTS, BUILTIN_RESULT_
 
 use crate::io_handle::{NativeHandle, WaitHandle};
 use crate::io_reactor::Interest;
-use crate::memory::{EnumPayload, Heap, ObjArray, ObjEnum, ObjStream, Object, StreamKind};
+use crate::memory::{EnumPayload, Heap, ObjArray, ObjEnum, ObjStream, ObjString, Object, StrData, StreamKind};
 
 type OutputRedirect = *mut (dyn Write + Send);
 
@@ -1500,18 +1500,33 @@ pub fn value_as_bytes(heap: &Heap, v: Value) -> Result<Vec<u8>, IoErrorTag> {
 
 /// Decode `Vec<byte>` as UTF-8 into a heap string.
 ///
-/// Invalid UTF-8 → `Err(StringError::InvalidUtf8)`.
+/// Invalid UTF-8 → `Err(StringError::InvalidUtf8)`. A packed buffer is
+/// checked in place and copied once; a long result is shared
+/// ([`StrData::sliceable`]), so its slices are views.
 pub fn from_bytes(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_bytes::StringErrorTag> {
     use crate::str_bytes::StringErrorTag;
-    let bytes = value_as_bytes(heap, buf).map_err(|_| StringErrorTag::InvalidUtf8)?;
-    let s = String::from_utf8(bytes).map_err(|_| StringErrorTag::InvalidUtf8)?;
-    let gc = heap.alloc_string(s);
-    Ok(Value::from(gc.as_ptr() as *mut u8 as u64))
+    let packed = heap.array_at(buf.bits()).and_then(|arr| {
+        let b = arr.as_ref().bytes()?;
+        Some(std::str::from_utf8(b).map(|s| (s.len() >= crate::memory::SLICEABLE_MIN).then(|| StrData::shared_copy(s)).flatten().unwrap_or_else(|| StrData::copy_of(s))))
+    });
+    let data = match packed {
+        Some(Ok(data)) => data,
+        Some(Err(_)) => return Err(StringErrorTag::InvalidUtf8),
+        None => {
+            let bytes = value_as_bytes(heap, buf).map_err(|_| StringErrorTag::InvalidUtf8)?;
+            StrData::sliceable(String::from_utf8(bytes).map_err(|_| StringErrorTag::InvalidUtf8)?)
+        }
+    };
+    let (gc, _) = heap.alloc(ObjString::from_data(data), Object::String);
+    Ok(Value::from(gc.addr()))
 }
 
 /// [`from_bytes`] of a buffer the compiler proved dead after the call: the
 /// string takes the buffer's bytes instead of copying them, and the buffer
-/// is left empty. Invalid UTF-8 puts the bytes back.
+/// is left empty. Invalid UTF-8 puts the bytes back. A result of at least
+/// [`crate::memory::SLICEABLE_MIN`] bytes is copied once into a shared buffer
+/// instead ([`StrData::sliceable`]): such a string (a file read) is the kind
+/// that gets sliced, and slices of a shared one are views.
 pub fn from_bytes_take(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_bytes::StringErrorTag> {
     use crate::str_bytes::StringErrorTag;
     let Some(mut arr_gc) = heap.array_at(buf.bits()) else {
@@ -1528,8 +1543,8 @@ pub fn from_bytes_take(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_
             return Err(StringErrorTag::InvalidUtf8);
         }
     };
-    let gc = heap.alloc_string(s);
-    Ok(Value::from(gc.as_ptr() as *mut u8 as u64))
+    let (gc, _) = heap.alloc(ObjString::from_data(StrData::sliceable(s)), Object::String);
+    Ok(Value::from(gc.addr()))
 }
 
 /// Encode a heap string as a fresh `Vec<byte>` (UTF-8).

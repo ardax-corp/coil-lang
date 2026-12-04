@@ -9,10 +9,12 @@
 //! appended past `a`, or the buffer is full) it copies `a + b` into a fresh
 //! buffer with doubled capacity.
 //!
-//! A slice (`slice_bytes`) of a `Shared` string is a view `[start, start +
-//! len)` into the same buffer instead of a copy, so `rest = slice(rest, i,
-//! rest.len())` loops are linear. A view only pins a buffer at most
-//! [`VIEW_RETAIN_MAX`] times its own length; smaller slices are copied.
+//! A slice (`slice_bytes`) of a `Shared` string longer than [`INLINE_MAX`]
+//! is a view `[start, start + len)` into the same buffer instead of a copy,
+//! so `rest = slice(rest, i, rest.len())` loops are linear and a line or a
+//! field of a file read is not copied. A large decoded string
+//! ([`StrData::sliceable`], `from_bytes` of a file) is `Shared` for that
+//! reason. A view pins its whole buffer for as long as it lives.
 //!
 //! Soundness: bytes below `used` are never written again, and every string
 //! that shares a buffer has `start + len <= used`, so a reader's `&str` never
@@ -33,12 +35,10 @@ pub const INLINE_MAX: usize = 30;
 /// Smallest capacity of a buffer created by concat.
 const MIN_SHARED_CAP: usize = 32;
 
-/// Slices shorter than this are copied: the copy is as cheap as a view.
-const VIEW_MIN_LEN: usize = 64;
-
-/// A view may pin a buffer at most this many times its own length; a smaller
-/// slice is copied so it does not keep a large buffer alive.
-const VIEW_RETAIN_MAX: usize = 8;
+/// A decoded string at least this long is [`StrData::Shared`], so its slices
+/// are views ([`StrData::sliceable`]); a shorter one is an exact `String`,
+/// whose slices are copies.
+pub const SLICEABLE_MIN: usize = 4096;
 
 #[repr(C)]
 struct Header {
@@ -256,25 +256,43 @@ impl StrData {
         Self::shared(buf, 0, total, cap).unwrap_or_else(|| Self::Owned([head, tail].concat()))
     }
 
+    /// `s` decoded from a buffer: inline when it fits, a shared buffer when
+    /// it is at least [`SLICEABLE_MIN`] bytes (so slices of it are views, at
+    /// the cost of copying `s` once), else `Owned`.
+    pub fn sliceable(s: String) -> Self {
+        if s.len() >= SLICEABLE_MIN
+            && let Some(shared) = Self::shared_copy(&s)
+        {
+            return shared;
+        }
+        s.into()
+    }
+
+    /// `s` copied into an exact-size shared buffer, or `None` when its
+    /// length needs more than 32 bits.
+    pub fn shared_copy(s: &str) -> Option<Self> {
+        u32::try_from(s.len()).ok()?;
+        let buf = SharedBuf::with_parts(s.len(), &[s.as_bytes()]);
+        Self::shared(buf, 0, s.len(), s.len())
+    }
+
     /// Bytes `[from, to)`, or `None` when an offset is out of range or not on
-    /// a char boundary. A long enough slice of a `Shared` string is a view
-    /// into the same buffer; anything else is copied. A copy of
-    /// [`VIEW_MIN_LEN`] bytes or more goes into an exact-size shared buffer,
-    /// so slices of the slice are views.
+    /// a char boundary. Up to [`INLINE_MAX`] bytes are an inline copy; a
+    /// longer slice of a `Shared` string is a view into the same buffer
+    /// (charged nothing: the buffer is charged to the strings that grew it);
+    /// a longer slice of anything else is copied into an exact-size shared
+    /// buffer, so slices of it are views in turn.
     pub fn slice(&self, from: usize, to: usize) -> Option<Self> {
         let part = self.as_str().get(from..to)?;
-        if part.len() < VIEW_MIN_LEN {
+        if part.len() <= INLINE_MAX {
             return Some(Self::copy_of(part));
         }
         if let Self::Shared { buf, start, .. } = self
-            && part.len().saturating_mul(VIEW_RETAIN_MAX) >= buf.header().cap
-            // The buffer is charged to the strings that grew it.
             && let Some(view) = Self::shared(buf.clone(), start + from, part.len(), 0)
         {
             return Some(view);
         }
-        let buf = SharedBuf::with_parts(part.len(), &[part.as_bytes()]);
-        Some(Self::shared(buf, 0, part.len(), part.len()).unwrap_or_else(|| Self::Owned(part.to_owned())))
+        Some(Self::shared_copy(part).unwrap_or_else(|| Self::Owned(part.to_owned())))
     }
 }
 
@@ -484,14 +502,16 @@ mod tests {
     }
 
     #[test]
-    fn short_or_small_share_slices_copy() {
+    fn short_slices_copy_longer_ones_are_views() {
         let a = shared(&"z".repeat(1000));
         assert!(matches!(a.slice(0, 10).unwrap(), StrData::Inline { .. }));
-        assert!(matches!(a.slice(0, 40).unwrap(), StrData::Owned(_)));
-        // 100 bytes of a 2000-byte buffer would pin 20x its size: copy it.
-        let b = a.slice(0, 100).unwrap();
-        assert_ne!(buf_of(&a), buf_of(&b));
-        assert_eq!(b.as_str(), &"z".repeat(100));
+        // One past inline, and a small part of a large buffer: still views
+        // (a kept one is compacted where it is stored, not here).
+        for (from, to) in [(0, INLINE_MAX + 1), (0, 40), (0, 100)] {
+            let b = a.slice(from, to).unwrap();
+            assert_eq!(buf_of(&a), buf_of(&b), "{from}..{to} is a view");
+            assert_eq!(b.as_str(), &"z".repeat(to - from));
+        }
         // A long slice of an owned string copies into a shared buffer, so
         // slicing it again is a view.
         let o = StrData::Owned("w".repeat(300));
@@ -499,6 +519,18 @@ mod tests {
         let q = p.slice(10, 200).unwrap();
         assert_eq!(buf_of(&p), buf_of(&q));
         assert_eq!(q.as_str(), &"w".repeat(190));
+    }
+
+    #[test]
+    fn long_decoded_strings_are_sliceable() {
+        let short = StrData::sliceable("v".repeat(SLICEABLE_MIN - 1));
+        assert!(matches!(short, StrData::Owned(_)));
+        let long = StrData::sliceable("v".repeat(SLICEABLE_MIN));
+        assert!(matches!(long, StrData::Shared { .. }));
+        assert_eq!(long.accounted_bytes(), SLICEABLE_MIN);
+        let line = long.slice(100, 190).unwrap();
+        assert_eq!(buf_of(&long), buf_of(&line));
+        assert_eq!(line.accounted_bytes(), 0);
     }
 
     #[test]

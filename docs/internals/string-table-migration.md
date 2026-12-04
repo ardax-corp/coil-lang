@@ -30,12 +30,17 @@ MIR `String { idx }` is an index into that table.
   a new buffer with doubled capacity. `s = s + x` loops, `text::join` and
   `fmt::Buf` are amortized linear. Typed `+` lowers to `FORMAT "%s%s"`, so
   `FORMAT` with a leading `%s` takes the same path.
-- `slice_bytes` of 64 bytes or more is a view `[start, start + len)` into a
-  `Shared` buffer instead of a copy, so `rest = slice(rest, i, rest.len())`
-  loops are linear. A view may pin at most 8x its own length; a shorter or
-  far smaller slice is copied (into an exact-size shared buffer, so slices
-  of it are views). Views are charged no buffer bytes: the strings that grew
-  the buffer were.
+- `slice_bytes` of more than `INLINE_MAX` (30) bytes of a `Shared` string is
+  a view `[start, start + len)` into its buffer instead of a copy, so
+  `rest = slice(rest, i, rest.len())` loops are linear and a line or field of
+  a file read costs no copy. A longer slice of any other string is copied into
+  an exact-size shared buffer (so slices of it are views); a shorter one is an
+  inline copy. Views are charged no buffer bytes: the strings that grew the
+  buffer were. A view pins its whole buffer while it lives; a view kept past
+  its body is compacted where it is stored (slice plan step 2; until then it
+  pins). `from_bytes` / `from_bytes_take` of at least `SLICEABLE_MIN` (4096)
+  bytes make a `Shared` string (`StrData::sliceable`, one copy for the take
+  form), since such strings (file reads) are the ones programs slice.
 - Stdout/stderr `write`/`write_all` honor `Runtime::with_output` via a thread-local redirect (tests keep capturing).
 
 ## Language surface
