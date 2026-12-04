@@ -135,7 +135,7 @@ pub fn owning_tail_twins(bodies: &mut Vec<super::native_capture::NativeBody>) ->
         let body = &bodies[by_label[t]];
         let twin = Label(next);
         twin_of.insert(*t, twin);
-        bodies.push(super::native_capture::NativeBody { name: format!("{}$own", body.name), entry: Some(twin), mir: body.mir.clone() });
+        bodies.push(super::native_capture::NativeBody { name: format!("{}{}", body.name, common::OWN_TWIN_SUFFIX), entry: Some(twin), mir: body.mir.clone() });
     }
     // A call may pass fewer words than its callee takes (the ones it never
     // reads): the twin, which releases its parameters, takes every one.

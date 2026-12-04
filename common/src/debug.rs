@@ -307,11 +307,22 @@ pub fn cold_helper_of(name: &str) -> Option<&str> {
 /// called: `{function}$words` (`mir::wide_ret`).
 pub const WORDS_TWIN_SUFFIX: &str = "$words";
 
+/// What the twin of a body that owns its parameters is called:
+/// `{function}$own` (`mir::rc_insert::owning_tail_twins`).
+pub const OWN_TWIN_SUFFIX: &str = "$own";
+
 /// The body id the code of body `name` reports its sites under: a
-/// `$words` twin has no entry of its own and is its function's code, so a
-/// panic in it names its line in that function.
+/// `$words` or `$own` twin (or a `$words$own` one) has no entry of its own
+/// and is its function's code, so a panic in it names its line in that
+/// function.
 pub fn site_body_id(body_ids: &std::collections::HashMap<String, u32>, name: &str) -> Option<u32> {
-    body_ids.get(name).or_else(|| body_ids.get(name.strip_suffix(WORDS_TWIN_SUFFIX)?)).copied()
+    let mut name = name;
+    loop {
+        if let Some(&id) = body_ids.get(name) {
+            return Some(id);
+        }
+        name = name.strip_suffix(OWN_TWIN_SUFFIX).or_else(|| name.strip_suffix(WORDS_TWIN_SUFFIX))?;
+    }
 }
 
 /// The magic a native MIR section (`ArchivedProgram::native_mir`) starts
