@@ -196,3 +196,34 @@ fn a_malformed_table_finds_nothing_and_adds_nothing() {
         assert_eq!(ints(&heap, ix), bad.to_vec());
     }
 }
+
+/// The longest run of occupied cells: how far the worst probe walks.
+fn longest_run(words: &[i64], cap: usize) -> usize {
+    let (mut best, mut run) = (0, 0);
+    for i in 0..2 * cap {
+        if words[HEADER + 2 * (i % cap) + 1] != 0 {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
+}
+
+/// Keys whose hashes the old fold sent to one cell (multiples of
+/// 2^22 + 64, #3119) and small coordinate hashes (`(x * 31) ^ y`) spread
+/// over the table: no long runs of occupied cells.
+#[test]
+fn clustered_hashes_spread_over_the_cells() {
+    let mut heap = Heap::default();
+    for keys in [(1..=4000).map(|i| i * 4_194_368).collect::<Vec<i64>>(), (0..60).flat_map(|x| (0..60).map(move |y| (x * 31) ^ y)).collect()] {
+        let mut t = Ix::new(&mut heap, 0);
+        for &k in &keys {
+            t.upsert(&mut heap, k);
+        }
+        let cap = t.cap(&heap);
+        let run = longest_run(&ints(&heap, t.ix), cap);
+        assert!(run < 64, "longest run {run} of {cap} cells");
+    }
+}
