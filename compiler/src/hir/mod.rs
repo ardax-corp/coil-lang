@@ -492,6 +492,10 @@ impl HirFlags {
     /// A `from_bytes` call whose buffer nothing reads again: the string
     /// takes the buffer's bytes (`from_bytes_take`) instead of a copy.
     pub const TAKE: Self = Self(128);
+    /// The `next` call a `for` over an iterator steps with: the inliner
+    /// weighs its callee as `#[inline]` and lets it splice its loop, so the
+    /// iterator's state and its items can be split (string-slices step 4).
+    pub const FOR_NEXT: Self = Self(256);
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

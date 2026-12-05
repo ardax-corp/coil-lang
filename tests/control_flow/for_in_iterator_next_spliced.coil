@@ -1,0 +1,98 @@
+// A `for` over an `Iterator` of a non-generic class steps through its
+// `next` as a call the inliner may splice: guard returns, `break`,
+// `continue` and `return` in the body, and the iterator's state after the
+// loop behave as a loop that calls `next` does.
+use tests::assert;
+use string::slice_bytes;
+
+class Words {
+    pub s: string,
+    pub at: int,
+}
+
+impl Iterator for Words {
+    type Item = string;
+    pub fn next(Words it) -> Option<string> {
+        let s = it.s;
+        let n = s.len();
+        let start = it.at;
+        if start > n {
+            return Option::None;
+        }
+        let end = start;
+        while end < n && s[end] != " " {
+            end = end + 1;
+        }
+        it.at = end + 1;
+        return match slice_bytes(s, start, end) {
+            Result::Ok(x) => Option::Some(x),
+            Result::Err(_) => Option::Some("?"),
+        };
+    }
+}
+
+fn joined(string text) -> string {
+    let out = "";
+    for w in new Words(text, 0) {
+        out = out + "[" + w + "]";
+    }
+    return out;
+}
+
+fn first_long(string text) -> string {
+    for w in new Words(text, 0) {
+        if w.len() > 3 {
+            return w;
+        }
+    }
+    return "";
+}
+
+test("each word, empty ones included, in order") {
+    assert!(joined("ab c  def") == "[ab][c][][def]");
+    assert!(joined("") == "[]");
+}
+
+test("break, continue and return in the body") {
+    let n = 0;
+    let longs = 0;
+    for w in new Words("a bb ccc dddd stop eeeee", 0) {
+        if w == "stop" {
+            break;
+        }
+        n = n + 1;
+        if w.len() < 3 {
+            continue;
+        }
+        longs = longs + 1;
+    }
+    assert!(n == 4 && longs == 2);
+    assert!(first_long("a bb wxyz q") == "wxyz" && first_long("a b") == "");
+}
+
+test("the iterator keeps its state after the loop") {
+    let it = new Words("one two three", 0);
+    for w in it {
+        if w == "two" {
+            break;
+        }
+    }
+    assert!(it.at == 8);
+    let rest = "";
+    for w in it {
+        rest = rest + w;
+    }
+    assert!(rest == "three" && it.at == 14);
+}
+
+test("nested loops each step their own iterator") {
+    let pairs = 0;
+    for a in new Words("x y z", 0) {
+        for b in new Words("p q", 0) {
+            if a != b {
+                pairs = pairs + 1;
+            }
+        }
+    }
+    assert!(pairs == 6);
+}
