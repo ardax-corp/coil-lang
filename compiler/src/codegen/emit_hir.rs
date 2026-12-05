@@ -812,6 +812,12 @@ impl Compiler {
         {
             return None;
         }
+        // A value packed into a trait object is found by its node and
+        // span, which a kept body's nodes lose (they take the call's): the
+        // spliced value would go unpacked.
+        if (0..body.exprs.len()).any(|i| self.hir_existential_pack(body, HirId(i as u32)).is_some()) {
+            return None;
+        }
         let mut out = body.clone();
         for (i, e) in body.exprs.iter().enumerate() {
             match &e.kind {
