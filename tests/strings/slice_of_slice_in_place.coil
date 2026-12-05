@@ -1,0 +1,89 @@
+// A slice cut out of a slice that is only read is read in place too: it
+// reads the same bytes as the strings `slice_bytes` makes, its offsets
+// clamped to the outer piece, a character boundary inside it taking the
+// `Err` literal, and an index past its end still traps.
+use tests::assert;
+use string::slice_bytes;
+use task::{scope, Scope, TaskError};
+
+fn cut(string s, int a, int e) -> string {
+    return match slice_bytes(s, a, e) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "?",
+    };
+}
+
+// Bytes of `s[a..e][b..f]` as ints, joined by weights, and its length.
+fn inner(string s, int a, int e, int b, int f) -> int {
+    let k = cut(s, a, e);
+    let w = cut(k, b, f);
+    let v = w.len() * 1000000;
+    let i = 0;
+    while i < w.len() {
+        v = v + (w[i] as int) * (i + 1);
+        i = i + 1;
+    }
+    return v;
+}
+
+// The same, through strings that are kept (a store reads them all).
+fn kept(string s, int a, int e, int b, int f) -> int {
+    let k = cut(s, a, e);
+    let w = cut(k, b, f);
+    let box: Vec<string> = Vec::new();
+    box.push(w);
+    let x = box[0];
+    let v = x.len() * 1000000;
+    let i = 0;
+    while i < x.len() {
+        v = v + (x[i] as int) * (i + 1);
+        i = i + 1;
+    }
+    return v;
+}
+
+test("a slice of a slice reads the same bytes") {
+    let s = "0123456789abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJ";
+    let cases = [
+        [3, 40, 2, 9],
+        [0, 47, 0, 47],
+        [5, 20, -4, 3],
+        [5, 20, 10, 99],
+        [5, 20, 9, 2],
+        [40, 10, 0, 5],
+        [-3, 8, 1, 4],
+    ];
+    for c in cases {
+        assert!(inner(s, c[0], c[1], c[2], c[3]) == kept(s, c[0], c[1], c[2], c[3]));
+    }
+    assert!(inner(s, 3, 40, 2, 4) == 2000000 + 53 + 54 * 2);
+}
+
+test("a cut inside a character takes the Err literal") {
+    let s = "ab\u{e9}cd\u{e9}ef and some more text";
+    // `s[1..9]` is "b\u{e9}cd\u{e9}": its byte 2 is inside the first `\u{e9}`.
+    assert!(inner(s, 1, 9, 2, 4) == kept(s, 1, 9, 2, 4));
+    assert!(inner(s, 1, 9, 2, 4) == 1000000 + 63);
+    assert!(inner(s, 1, 9, 1, 3) == kept(s, 1, 9, 1, 3));
+}
+
+fn past_end() -> int {
+    let k = cut("abcdefghijklmnop", 2, 12);
+    let w = cut(k, 1, 4);
+    return w[w.len() + 1] as int;
+}
+
+fn traps(fn() -> int f) -> bool {
+    let r = scope(fn (Scope s) use (f) {
+        s.spawn(f);
+        0
+    });
+    return match r {
+        Result::Err(TaskError::Panicked(m)) => m == "index out of bounds",
+        default => false,
+    };
+}
+
+test("an index past the inner piece traps") {
+    assert!(traps(past_end));
+}

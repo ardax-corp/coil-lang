@@ -5170,6 +5170,10 @@ impl Compiler {
         Some(crate::hir::ResolvedCall {
             key: call.key.clone(),
             plan: (plans.len() - 1) as u32,
+            host: match call.builtin {
+                Some(HirBuiltin::Host(n)) => Some(n),
+                _ => None,
+            },
         })
     }
 

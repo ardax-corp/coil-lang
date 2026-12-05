@@ -57,24 +57,30 @@ struct Slice {
     err: String,
 }
 
+/// The arguments of `id` when it is a call of the `string` builtin
+/// `slice_bytes`: by name, or resolved in another module's context (a
+/// spliced callee's call of it, [`super::ResolvedCall::host`]).
+fn slice_bytes_args(body: &HirBody, id: HirId) -> Option<&[HirId]> {
+    let HirKind::Call { callee, args } = &body.expr(id).kind else {
+        return None;
+    };
+    let named = match callee {
+        Callee::Named { name, .. } => name == "slice_bytes",
+        Callee::Resolved(r) => r.host.is_some() && r.host == common::host_native_id("string_slice_bytes"),
+        _ => false,
+    };
+    // The builtin's result (a user function of the same name returns
+    // something else).
+    let ret = body.expr(id).ty.as_ref()?;
+    (named && args.len() == 3 && format!("{ret}").starts_with("Result<string, StringError>")).then_some(args.as_slice())
+}
+
 /// `v` as `match slice_bytes(s, a, e) { Ok(x) => x, Err(_) => "lit" }`.
 fn slice_init(body: &HirBody, v: HirId) -> Option<([HirId; 3], LocalId, String)> {
     let HirKind::Match { scrutinee, arms } = &body.expr(v).kind else {
         return None;
     };
-    let HirKind::Call {
-        callee: Callee::Named { name, .. },
-        args,
-    } = &body.expr(*scrutinee).kind
-    else {
-        return None;
-    };
-    // The `string` builtin (a user function of the same name returns
-    // something else).
-    let ret = body.expr(*scrutinee).ty.as_ref()?;
-    if name != "slice_bytes" || args.len() != 3 || !format!("{ret}").starts_with("Result<string, StringError>") {
-        return None;
-    }
+    let args = slice_bytes_args(body, *scrutinee)?;
     let [ok, err] = arms.as_slice() else { return None };
     let variant = |p: &HirPat, want: &str| match p {
         HirPat::Variant {
@@ -123,7 +129,7 @@ fn candidate(body: &HirBody, parent: &[Option<HirId>], local: LocalId) -> Option
                             return None;
                         }
                         group.push(copy);
-                    } else if read(body, p, id) {
+                    } else if read(body, p, id) || sub_slice(body, parent, p, id, local) {
                         reads += 1;
                     } else {
                         return None;
@@ -152,6 +158,29 @@ fn copy_of(body: &HirBody, p: HirId, id: HirId) -> Option<LocalId> {
     };
     let l = body.local(c);
     (v == id && !l.captured && matches!(l.kind, LocalKind::Let | LocalKind::Temp) && l.ty.as_ref().is_some_and(is_string)).then_some(c)
+}
+
+/// Whether `p` is `slice_bytes(f, a, e)` of the mention `id` with plain
+/// offsets (locals or integer literals), the call a later slice `let`
+/// (of a local after `local`) cuts: a slice of a split slice slices its
+/// source, at the slice's offset, its offsets clamped to its length.
+fn sub_slice(body: &HirBody, parent: &[Option<HirId>], p: HirId, id: HirId, local: LocalId) -> bool {
+    let Some(args) = slice_bytes_args(body, p) else {
+        return false;
+    };
+    let plain = |a: HirId| match &body.expr(a).kind {
+        HirKind::Lit(Lit::Int(_)) => true,
+        HirKind::Local(l) => *l != local && body.local(*l).ty.as_ref().is_some_and(|t| *t == ty::int()),
+        _ => false,
+    };
+    if args[0] != id || !plain(args[1]) || !plain(args[2]) {
+        return false;
+    }
+    // The match on it, as a slice `let` of a later local.
+    let Some(m) = parent[p.0 as usize] else { return false };
+    let Some(l) = parent[m.0 as usize] else { return false };
+    let scrutinee = matches!(body.expr(m).kind, HirKind::Match { scrutinee, .. } if scrutinee == p);
+    scrutinee && matches!(body.expr(l).kind, HirKind::Let { local: g, init: Some(v) } if v == m && g.0 > local.0 && slice_init(body, m).is_some())
 }
 
 /// Whether `p`, the parent of a mention `id` of the local, only reads it.
@@ -217,6 +246,28 @@ fn rewrite(body: &mut HirBody, group: &[LocalId], slice: &Slice) {
                 match body.expr(p).kind.clone() {
                     // `let c = f`: `c` is the same three locals.
                     HirKind::Let { .. } => set_block(body, p, Vec::new()),
+                    // `slice_bytes(f, a, e)`: `slice_bytes(src, at + a', at + e')`
+                    // with `a'` and `e'` clamped as `slice_bytes` clamps them
+                    // to `f`, the nodes kept for the later slice that cuts it.
+                    HirKind::Call { args, .. } if slice_bytes_args(body, p).is_some_and(|a| a[0] == id) => {
+                        let span = body.expr(p).span;
+                        let a = body.expr(args[1]).kind.clone();
+                        let e = body.expr(args[2]).kind.clone();
+                        let a1 = body.push_new(a.clone(), Some(ty::int()), span);
+                        let a2 = clamp_expr(body, a1, None, parts.len, span);
+                        let e1 = body.push_new(e, Some(ty::int()), span);
+                        let a_again = body.push_new(a, Some(ty::int()), span);
+                        let a3 = clamp_expr(body, a_again, None, parts.len, span);
+                        let e2 = clamp_expr(body, e1, Some(a3), parts.len, span);
+                        let at1 = local_ref(body, parts.at, ty::int(), span);
+                        let at2 = local_ref(body, parts.at, ty::int(), span);
+                        let start = bin(body, BinOp::IntAdd, at1, a2, ty::int(), span);
+                        let end = bin(body, BinOp::IntAdd, at2, e2, ty::int(), span);
+                        replace_with(body, args[1], start);
+                        replace_with(body, args[2], end);
+                        replace(body, id, HirKind::Local(parts.src));
+                        continue;
+                    }
                     HirKind::Call { .. } => {
                         // `f.len()`.
                         replace(body, p, HirKind::Local(parts.len));
@@ -397,6 +448,48 @@ fn build(body: &mut HirBody, slice: &Slice, parts: &Parts) -> Vec<HirId> {
 enum Bound {
     Zero,
     Local(LocalId),
+}
+
+/// `clamp` of a pure expression `v` (a local or a literal, copied for
+/// each use) to `[lo, n]`, `lo` an expression of the same kind or 0.
+fn clamp_expr(body: &mut HirBody, v: HirId, lo: Option<HirId>, n: LocalId, span: Span) -> HirId {
+    let copy = |body: &mut HirBody, x: HirId| {
+        let k = body.expr(x).kind.clone();
+        body.push_new(k, Some(ty::int()), span)
+    };
+    let lo_ref = |body: &mut HirBody| match lo {
+        None => int_lit(body, 0, span),
+        Some(l) => copy_tree(body, l),
+    };
+    let v1 = copy(body, v);
+    let lo1 = lo_ref(body);
+    let below = bin(body, BinOp::Lt, v1, lo1, ty::boolean(), span);
+    let v2 = copy(body, v);
+    let n1 = local_ref(body, n, ty::int(), span);
+    let above = bin(body, BinOp::Gt, v2, n1, ty::boolean(), span);
+    let n2 = local_ref(body, n, ty::int(), span);
+    let inner = if_int(body, above, n2, v, span);
+    let lo2 = lo_ref(body);
+    if_int(body, below, lo2, inner, span)
+}
+
+/// A fresh copy of the pure int expression tree at `x`.
+fn copy_tree(body: &mut HirBody, x: HirId) -> HirId {
+    let e = body.expr(x).clone();
+    let kind = match e.kind {
+        HirKind::If { cond, then, els } => HirKind::If {
+            cond: copy_tree(body, cond),
+            then: copy_tree(body, then),
+            els: els.map(|x| copy_tree(body, x)),
+        },
+        HirKind::Bin { op, lhs, rhs } => HirKind::Bin {
+            op,
+            lhs: copy_tree(body, lhs),
+            rhs: copy_tree(body, rhs),
+        },
+        k => k,
+    };
+    body.push_new(kind, e.ty, e.span)
 }
 
 /// `if v < lo { lo } else { if v > n { n } else { v } }`.
