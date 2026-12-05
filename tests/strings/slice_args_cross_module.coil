@@ -1,0 +1,62 @@
+// A slice passed to another module's function that only reads it, and that
+// raises (`conv::parse_int`, a `Result` in two words), parses the same bytes
+// as the string `slice_bytes` makes: values, signs, `INT_MIN` and each error.
+use tests::assert;
+use string::slice_bytes;
+use conv::parse_int;
+
+fn cut(string s, int a, int e) -> string {
+    return match slice_bytes(s, a, e) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "bad",
+    };
+}
+
+// `parse_int` of `s[a..e]`, or `fallback` when it fails.
+fn field(string s, int a, int e, int fallback) -> int {
+    let f = cut(s, a, e);
+    return match parse_int(f) {
+        Result::Ok(v) => v,
+        Result::Err(_) => fallback,
+    };
+}
+
+fn error(string s, int a, int e) -> string {
+    let f = cut(s, a, e);
+    return match parse_int(f) {
+        Result::Ok(_) => "",
+        Result::Err(m) => m,
+    };
+}
+
+test("fields parse where they lie") {
+    let row = "id=0012345 n=-42 m=+7 x=12x4 big=9223372036854775808 min=-9223372036854775808";
+    assert!(field(row, 3, 10, -1) == 12345);
+    assert!(field(row, 13, 16, 0) == -42);
+    assert!(field(row, 19, 21, 0) == 7);
+    assert!(field(row, 24, 28, -1) == -1);
+    assert!(error(row, 24, 28) == "invalid integer");
+    assert!(error(row, 33, 52) == "overflow");
+    assert!(field(row, 57, 77, 0) == -9223372036854775807 - 1);
+    assert!(error(row, 13, 14) == "invalid integer");
+}
+
+test("in a loop, every field") {
+    let text = "0000001 0000002 0000003 000000x 0000005 ";
+    let total = 0;
+    let bad = 0;
+    let at = 0;
+    while at + 8 <= text.len() {
+        let f = cut(text, at, at + 7);
+        match parse_int(f) {
+            Result::Ok(v) => {
+                total = total + v;
+            },
+            Result::Err(_) => {
+                bad = bad + 1;
+            },
+        }
+        at = at + 8;
+    }
+    assert!(total == 11 && bad == 1);
+}

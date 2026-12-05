@@ -120,6 +120,14 @@ and may splice its loop (`hir_inline_round`, step 3b). A slice passed
 straight from a call, `g(cut(s, a, e))`, does not split: the inliner does
 not hoist a nested call with a heap result, so `cut` stays a call there;
 bind it with `let` first.
+Another module's callee splices the same way when its body is kept for
+splicing (`hir_resolved_clone_body`): one that raises is kept, its two-word
+`Result` return is no bar, and a scalar `const` it reads (`INT_MIN`) is
+kept as its value. A body with a `return` or `raise` inside a loop is not
+(`inline::one_exit`): `conv::parse_int_radix` breaks out of its digit loop
+for that reason. A copy chain (`let b = s`, or a parameter bound to a local
+bound to a slice) counts as the slice. `conv::parse_float` is a call: it
+passes `s` on to `to_bytes` for long mantissas and is over the budget.
 
 **Readonly class locals** (`hir::readonly_sroa`, after HIR inlining,
 #1562): a `let p = new P(..)` of a non-generic `readonly class` with 1 to

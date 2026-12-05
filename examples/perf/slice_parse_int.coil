@@ -1,0 +1,53 @@
+// Hit bench for a slice passed to another module's function that only
+// reads it: cut 500k fixed-width number fields out of a decoded text and
+// sum them with `conv::parse_int`. Spliced across modules, `parse_int`
+// reads each field in place and no string object is made for it.
+use io::stdout;
+use io::sync::write_all;
+use string::{format, from_bytes, slice_bytes, to_bytes};
+use conv::parse_int;
+
+fn text(int n) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(
+            (if i % 8 == 7 {
+                32
+            } else {
+                48 + (i * 7) % 10
+            }) as byte,
+        );
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn cut(string s, int a, int e) -> string {
+    return match slice_bytes(s, a, e) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "",
+    };
+}
+
+fn sum(string t) -> int {
+    let total = 0;
+    let at = 0;
+    while at + 8 <= t.len() {
+        let f = cut(t, at, at + 7);
+        let v = match parse_int(f) {
+            Result::Ok(x) => x,
+            Result::Err(_) => 0,
+        };
+        total = total + v % 1000;
+        at = at + 8;
+    }
+    return total;
+}
+
+fn main() {
+    let _ = write_all(stdout(), to_bytes(format("%i\n", sum(text(4000000)))));
+}
