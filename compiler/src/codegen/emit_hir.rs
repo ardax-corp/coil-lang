@@ -2632,19 +2632,49 @@ impl Compiler {
         fn same<'b, F: Fn(HirId, &'b HirBody, bool, bool) -> Result<(&'b HirBody, inline::Shape), String>>(f: F) -> F {
             f
         }
+        // Calls passing a slice (`match slice_bytes(..)`, or a local bound to one) and
+        // the argument positions it takes: a callee that only reads that
+        // parameter is weighed as `#[inline]`, since once spliced the slice
+        // stays three words instead of a string (string-slices step 3).
+        let slice_args: HashMap<u32, Vec<usize>> = hir
+            .exprs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let HirKind::Call { args, .. } = &e.kind else {
+                    return None;
+                };
+                let at: Vec<usize> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &a)| crate::hir::slice_sroa::is_slice_arg(hir, a))
+                    .map(|(k, _)| k)
+                    .collect();
+                (!at.is_empty()).then_some((i as u32, at))
+            })
+            .collect();
+        let reads_slice = |id: HirId, b: &HirBody| {
+            slice_args.get(&id.0).is_some_and(|at| {
+                at.iter().any(|&k| b.params.get(k).is_some_and(|&p| crate::hir::slice_sroa::reads_only(b, p)))
+            })
+        };
         let fit = same(|id: HirId, callee, foreign: bool, cross: bool| {
             // Another module's callee, past the cross-module limit, is
             // weighed by that limit: the level's own is for this module's
             // callees (`-Os`'s 40 refused a 55-node `KeyIndex::find`, #2248).
-            let weigh = |b: &HirBody| if cross { budget_of(b).max(cross_budget) } else { budget_of(b) };
-            if !(cross && over_cross(callee, cross_size(callee))) {
+            let weigh = |b: &HirBody| {
+                let own = if reads_slice(id, b) { budget_of(b).max(base * factors.inline) } else { budget_of(b) };
+                if cross { own.max(cross_budget) } else { own }
+            };
+            let over = |b: &HirBody| cross && over_cross(b, cross_size(b)) && !(reads_slice(id, b) && cross_size(b) <= cross_base * factors.inline);
+            if !over(callee) {
                 match inline::inlinable(callee, weigh(callee)) {
                     Err("cost" | "construct") if callee.exprs.len() >= crate::hir::outline::MIN_NODES => {}
                     found => return Ok((callee, found?)),
                 }
             }
             let cut = partial(id, callee, foreign).ok_or("cost")?;
-            if cross && over_cross(cut, cross_size(cut)) {
+            if over(cut) {
                 return Err("cost".to_string());
             }
             Ok((cut, inline::inlinable(cut, weigh(cut))?))
@@ -2902,7 +2932,9 @@ impl Compiler {
                             Some(HirKind::Lit(crate::hir::Lit::Int(k))) if *k <= inline::SHORT_TRIPS)
                     })
                 });
-                if !short && !callee.hints.always {
+                // Unless it only reads a slice the call passes: spliced,
+                // the slice is never built (string-slices step 3).
+                if !short && !callee.hints.always && !reads_slice(id, callee) {
                     return Err("long loop".to_string());
                 }
             }

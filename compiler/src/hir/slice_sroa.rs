@@ -35,11 +35,11 @@ pub fn scalarize(body: &HirBody) -> Option<HirBody> {
         if l.captured || !matches!(l.kind, LocalKind::Let | LocalKind::Temp) || !l.ty.as_ref().is_some_and(is_string) {
             continue;
         }
-        let Some(slice) = candidate(body, &parent, local) else {
+        let Some((slice, group)) = candidate(body, &parent, local) else {
             continue;
         };
         let target = out.get_or_insert_with(|| body.clone());
-        rewrite(target, local, &slice);
+        rewrite(target, &group, &slice);
     }
     out
 }
@@ -94,35 +94,64 @@ fn slice_init(body: &HirBody, v: HirId) -> Option<([HirId; 3], LocalId, String)>
     Some(([args[0], args[1], args[2]], x, lit.clone()))
 }
 
-/// The slice `local` is, when it is made by one slice `let` and every
-/// other mention reads it.
-fn candidate(body: &HirBody, parent: &[Option<HirId>], local: LocalId) -> Option<Slice> {
+/// The slice `local` is and the locals that copy it, when it is made by
+/// one slice `let` and every other mention reads it or starts a copy
+/// (`let p = f`, as an inlined callee binds its parameter) that is itself
+/// only read.
+fn candidate(body: &HirBody, parent: &[Option<HirId>], local: LocalId) -> Option<(Slice, Vec<LocalId>)> {
     let mut slice: Option<Slice> = None;
+    let mut group = vec![local];
     let mut reads = 0;
-    for (i, e) in body.exprs.iter().enumerate() {
-        let id = HirId(i as u32);
-        match &e.kind {
-            HirKind::Let { local: l, init } if *l == local => {
-                let (args, binder, err) = slice_init(body, (*init)?)?;
-                if slice.is_some() {
-                    return None;
+    let mut k = 0;
+    while k < group.len() {
+        let me = group[k];
+        let mut lets = 0;
+        for (i, e) in body.exprs.iter().enumerate() {
+            let id = HirId(i as u32);
+            match &e.kind {
+                HirKind::Let { local: l, init } if *l == me => {
+                    lets += 1;
+                    if k == 0 {
+                        let (args, binder, err) = slice_init(body, (*init)?)?;
+                        slice = Some(Slice { at: id, args, binder, err });
+                    }
                 }
-                slice = Some(Slice { at: id, args, binder, err });
-            }
-            HirKind::Local(l) if *l == local => {
-                if !read(body, parent[i]?, id) {
-                    return None;
+                HirKind::Local(l) if *l == me => {
+                    let p = parent[i]?;
+                    if let Some(copy) = copy_of(body, p, id) {
+                        if group.contains(&copy) {
+                            return None;
+                        }
+                        group.push(copy);
+                    } else if read(body, p, id) {
+                        reads += 1;
+                    } else {
+                        return None;
+                    }
                 }
-                reads += 1;
+                HirKind::Defer { captures, .. } if captures.contains(&Some(me)) => return None,
+                HirKind::LetPat { pat, .. } | HirKind::ForIn { pat, .. } if pat.binds(me) => return None,
+                HirKind::Match { arms, .. } if arms.iter().any(|a| a.pat.binds(me)) => return None,
+                _ => {}
             }
-            HirKind::Defer { captures, .. } if captures.contains(&Some(local)) => return None,
-            HirKind::LetPat { pat, .. } | HirKind::ForIn { pat, .. } if pat.binds(local) => return None,
-            HirKind::Match { arms, .. } if arms.iter().any(|a| a.pat.binds(local)) => return None,
-            _ => {}
         }
+        if lets != 1 {
+            return None;
+        }
+        k += 1;
     }
     (reads > 0).then_some(())?;
-    slice
+    Some((slice?, group))
+}
+
+/// The local a mention `id` of the slice starts a copy into, when its
+/// parent `p` is `let c = f` of a plain string local `c`.
+fn copy_of(body: &HirBody, p: HirId, id: HirId) -> Option<LocalId> {
+    let HirKind::Let { local: c, init: Some(v) } = body.expr(p).kind else {
+        return None;
+    };
+    let l = body.local(c);
+    (v == id && !l.captured && matches!(l.kind, LocalKind::Let | LocalKind::Temp) && l.ty.as_ref().is_some_and(is_string)).then_some(c)
 }
 
 /// Whether `p`, the parent of a mention `id` of the local, only reads it.
@@ -157,7 +186,9 @@ struct Parts {
     len: LocalId,
 }
 
-fn rewrite(body: &mut HirBody, local: LocalId, slice: &Slice) {
+/// Rewrite the slice `group[0]` and its copies `group[1..]` as `parts`.
+fn rewrite(body: &mut HirBody, group: &[LocalId], slice: &Slice) {
+    let local = group[0];
     let name = body.local(local).name.clone();
     let parts = Parts {
         src: fresh(body, &format!("__{name}_src"), ty::string()),
@@ -181,9 +212,11 @@ fn rewrite(body: &mut HirBody, local: LocalId, slice: &Slice) {
                 }
                 retire(body, v);
             }
-            HirKind::Local(l) if l == local => {
+            HirKind::Local(l) if group.contains(&l) => {
                 let Some(p) = up else { continue };
                 match body.expr(p).kind.clone() {
+                    // `let c = f`: `c` is the same three locals.
+                    HirKind::Let { .. } => set_block(body, p, Vec::new()),
                     HirKind::Call { .. } => {
                         // `f.len()`.
                         replace(body, p, HirKind::Local(parts.len));
@@ -215,13 +248,12 @@ fn rewrite(body: &mut HirBody, local: LocalId, slice: &Slice) {
                 }
                 retire(body, id);
             }
-            // A clear of the slice clears its source; its `Ok` binder is
-            // never bound now.
-            HirKind::Clear(xs) if xs.contains(&local) || xs.contains(&slice.binder) => {
-                let mut out: Vec<LocalId> = xs.iter().copied().filter(|&x| x != local && x != slice.binder).collect();
-                if xs.contains(&local) && !out.contains(&parts.src) {
-                    out.push(parts.src);
-                }
+            // A clear of the slice or a copy clears nothing: a copy's
+            // clear (an inlined callee's parameter) may come before the
+            // slice's last read, and the source local is released as any
+            // local is. The `Ok` binder is never bound now.
+            HirKind::Clear(xs) if xs.iter().any(|x| group.contains(x) || *x == slice.binder) => {
+                let out: Vec<LocalId> = xs.iter().copied().filter(|x| !group.contains(x) && *x != slice.binder).collect();
                 body.exprs[i].kind = HirKind::Clear(out);
             }
             _ => {}
@@ -407,4 +439,46 @@ fn boundary(body: &mut HirBody, src: LocalId, i: LocalId, n: LocalId, span: Span
     let cont = and(body, ge, lt, span);
     let ok = body.push_new(HirKind::Un { op: UnOp::Not, operand: cont }, Some(ty::boolean()), span);
     body.push_new(HirKind::Logic { and: false, lhs: at_end, rhs: ok }, Some(ty::boolean()), span)
+}
+
+/// Whether the argument `a` is a slice: the slice `match` itself, or a
+/// local bound once to one. A call passing it is worth inlining when the
+/// callee only reads that parameter, since the parameter's spliced `let`
+/// then splits with it.
+pub fn is_slice_arg(body: &HirBody, a: HirId) -> bool {
+    match body.expr(a).kind {
+        HirKind::Local(l) => is_slice_local(body, l),
+        _ => slice_init(body, a).is_some(),
+    }
+}
+
+fn is_slice_local(body: &HirBody, local: LocalId) -> bool {
+    let mut lets = body.exprs.iter().filter_map(|e| match &e.kind {
+        HirKind::Let { local: l, init } if *l == local => Some(*init),
+        _ => None,
+    });
+    matches!((lets.next(), lets.next()), (Some(Some(init)), None) if slice_init(body, init).is_some())
+}
+
+/// Whether every mention of the parameter `local` in `body` only reads it
+/// (`.len()`, `[i]`, `== "lit"`), so a slice passed for it can stay split
+/// once the body is spliced in.
+pub fn reads_only(body: &HirBody, local: LocalId) -> bool {
+    let parent = body.parents();
+    let mut any = false;
+    for (i, e) in body.exprs.iter().enumerate() {
+        match &e.kind {
+            HirKind::Local(l) if *l == local => {
+                let Some(p) = parent[i] else { return false };
+                if !read(body, p, HirId(i as u32)) {
+                    return false;
+                }
+                any = true;
+            }
+            HirKind::Let { local: l, .. } if *l == local => return false,
+            HirKind::Defer { captures, .. } if captures.contains(&Some(local)) => return false,
+            _ => {}
+        }
+    }
+    any && !body.local(local).captured
 }
