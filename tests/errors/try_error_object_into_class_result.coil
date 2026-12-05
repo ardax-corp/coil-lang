@@ -1,0 +1,65 @@
+// An error object `?` forwards out of a Result<int, E> whose Ok value a
+// class stores stays owned on its way out: the low word that holds the
+// Ok number on one path and the error object on the other is counted,
+// though the Ok path stores it as a number.
+use tests::assert;
+
+#[derive(Show, Eq)]
+enum Kind {
+    Other,
+    InvalidInput,
+}
+
+#[derive(Show, Eq)]
+enum Wrapped {
+    Certificate,
+    Handshake,
+    Io(Kind),
+}
+
+fn from_name(string tag) -> Wrapped {
+    if tag == "Certificate" {
+        return Wrapped::Certificate;
+    }
+    if tag == "InvalidInput" {
+        return Wrapped::Io(Kind::InvalidInput);
+    }
+    return Wrapped::Io(Kind::Other);
+}
+
+class Session {
+    pub ptr: int,
+}
+
+fn raise_or(int ptr, string name) -> Result<int, Wrapped> {
+    if ptr == 0 {
+        if name == "" {
+            raise Wrapped::Io(Kind::Other);
+        }
+        raise from_name(name);
+    }
+    return ptr;
+}
+
+fn wrap(int ptr, string name) -> Result<Session, Wrapped> {
+    let p = raise_or(ptr, name)?;
+    return new Session(p);
+}
+
+fn is_err(Result<Session, Wrapped> r, Wrapped want) -> bool {
+    return match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == want,
+    };
+}
+
+fn main() {
+    assert!(is_err(wrap(0, "InvalidInput"), Wrapped::Io(Kind::InvalidInput)));
+    assert!(is_err(wrap(0, "Certificate"), Wrapped::Certificate));
+    assert!(is_err(wrap(0, ""), Wrapped::Io(Kind::Other)));
+    let ok = match wrap(7, "") {
+        Result::Ok(s) => s.ptr,
+        Result::Err(_) => 0,
+    };
+    assert!(ok == 7);
+}
