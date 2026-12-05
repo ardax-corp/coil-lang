@@ -1007,6 +1007,15 @@ fn define_all<M: Module>(
     Ok(Ok((ids, defined, sites)))
 }
 
+/// Arrays this body reads, writes or measures inside a loop (the blocks of
+/// a natural loop of an edge back in block order). Their views are taken
+/// where they are defined, not lazily at their first access: a lazy view
+/// is tested for "not taken yet" at every access, and in a loop that test
+/// and its view variables run every iteration (#3115).
+fn indexed_in_loop(_f: &MirFunc) -> HashSet<ValueId> {
+    HashSet::new()
+}
+
 /// Whether the natural loop of the back edge `src` -> `header` (the
 /// blocks that reach `src` without passing `header`) has an op that may
 /// allocate, or a call (its callee may).
@@ -10845,6 +10854,31 @@ mod tests {
     /// `f(v0)`: pin `v0`, share it, pin it again and unpin twice, the
     /// inner unpin with the outer pin's word; returns the share's word, or
     /// with `second`, what the second pin said.
+    /// An array indexed in a loop, against one indexed on a path with no
+    /// loop: only the first has its view taken eagerly (#3115).
+    #[test]
+    fn an_array_indexed_in_a_loop_takes_its_view_eagerly() {
+        let mut f = MirFunc::new("f");
+        f.blocks.clear();
+        f.types = vec![MirTy::HeapRef, MirTy::HeapRef, MirTy::Bool, MirTy::I64, MirTy::I64, MirTy::I64];
+        f.params = vec![ValueId(0), ValueId(1), ValueId(2)];
+        f.ret_ty = Some(MirTy::I64);
+        let (v, b) = (ValueId, BlockId);
+        let mut b0 = MirBlock::new(b(0));
+        b0.insts.push(MirInst::Const { dest: v(5), c: compiler::native_mir::MirConst::I64(0) });
+        b0.term = Some(Terminator::Br { cond: v(2), taken: b(1), not_taken: b(2) });
+        let mut b1 = MirBlock::new(b(1));
+        b1.insts.push(MirInst::Index { dest: v(3), array: v(0), index: v(5), unchecked: true });
+        b1.term = Some(Terminator::Br { cond: v(2), taken: b(1), not_taken: b(3) });
+        let mut b2 = MirBlock::new(b(2));
+        b2.insts.push(MirInst::Index { dest: v(4), array: v(1), index: v(5), unchecked: false });
+        b2.term = Some(Terminator::Jump { dest: b(3) });
+        let mut b3 = MirBlock::new(b(3));
+        b3.term = Some(Terminator::Return { lo: Some(v(5)), hi: None, more: Vec::new() });
+        f.blocks = vec![b0, b1, b2, b3];
+        assert_eq!(indexed_in_loop(&f), HashSet::from([v(0)]));
+    }
+
     fn pin_pair(second: bool) -> MirFunc {
         let mut f = MirFunc::new("f");
         f.blocks.clear();
