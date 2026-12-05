@@ -104,6 +104,18 @@ compile time. Fields are scalars or `string`; whole-value uses (calls,
 returns, `==`, `??`), record variants and `fn drop()` enums keep the heap
 enum.
 
+**String slice locals** (`hir::slice_sroa`, after the readonly split;
+string-slices plan step 3): a `let f = match slice_bytes(s, a, e) { Ok(x)
+=> x, Err(_) => "lit" }` (what a `cut`-style helper inlines to) whose every
+later use reads it (`f.len()`, `f[i]`, `f == "lit"` / `!=` with a literal
+of up to 16 bytes) becomes three locals: the source string, the offset and
+the length. The rewritten `let` clamps and checks character boundaries as
+`slice_bytes` does (an offset inside a character takes the `Err` literal),
+and `f[i]` outside the piece traps as it did. Any other use (a call, a
+store, a return, a comparison with a non-literal) keeps `f` a string: a
+callee that only reads its string argument does not take the three words
+yet (step 3b).
+
 **Readonly class locals** (`hir::readonly_sroa`, after HIR inlining,
 #1562): a `let p = new P(..)` of a non-generic `readonly class` with 1 to
 32 closed fields, reassigned only to `new P(..)`, whose whole value is
