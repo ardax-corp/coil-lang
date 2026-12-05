@@ -1,0 +1,66 @@
+// Hit bench for a `for` over a user `Iterator`: count the long words of a
+// decoded text through a lazy word iterator. Its `next` splices into the
+// loop, so the iterator's fields become locals and no call is made per
+// word (plan step 4).
+use io::stdout;
+use io::sync::write_all;
+use string::{format, from_bytes, slice_bytes, to_bytes};
+
+class Words {
+    s: string,
+    at: int,
+}
+
+impl Iterator for Words {
+    type Item = string;
+    pub fn next(Words it) -> Option<string> {
+        let s = it.s;
+        let n = s.len();
+        let start = it.at;
+        if start > n {
+            return Option::None;
+        }
+        let end = start;
+        while end < n && s[end] != " " {
+            end = end + 1;
+        }
+        it.at = end + 1;
+        return match slice_bytes(s, start, end) {
+            Result::Ok(x) => Option::Some(x),
+            Result::Err(_) => Option::Some(""),
+        };
+    }
+}
+
+fn text(int n) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(
+            (if i % 7 == 6 || i % 11 == 10 {
+                32
+            } else {
+                97 + i % 26
+            }) as byte,
+        );
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn long_words(string t) -> int {
+    let c = 0;
+    for w in new Words(t, 0) {
+        if w.len() > 4 {
+            c = c + 1;
+        }
+    }
+    return c;
+}
+
+fn main() {
+    let _ = write_all(stdout(), to_bytes(format("%i\n", long_words(text(4000000)))));
+}

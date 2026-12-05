@@ -103,3 +103,20 @@ Ranked as **B5** in [opt-generalization.md](opt-generalization.md) B0
   is array / tuple / numeric Range. **C2b rung 3** (dict for-in) is gone with record
   iteration. **C2b rung 4** maps `MakeCoro` / `ResumeCoro` / `DoneCoro` so
   coro for-in may dense or LIR.
+
+## `next` spliced into the loop (string-slices step 4)
+
+A `for` over an `Iterator` of a non-generic class that is not
+`IntoIterator` (`ForInKind::Custom` with no `into_iter`) is desugared in
+HIR build as a `for` over a bound does (`bound_for_in`): `let for$it =
+<iterable>; loop { let for$next = next(for$it); match for$next { Some(x)
+=> body, _ => break } }`. The `next` call is a `Callee::Named` of the impl
+method's key, flagged `HirFlags::FOR_NEXT`; its item is bound by a `let`
+because the inliner does not hoist a nested call with a heap result. The
+inliner (`hir_inline_round`) finds the body in `module.instance_fns`,
+weighs it as `#[inline]`, folds its guard returns and lets it splice its
+loop, so a `new Iter(..)` iterable's fields become locals and the loop
+makes no call per item. A generic iterator class keeps the loop's own
+lowering, whose call plans the instance. Tests:
+`tests/control_flow/for_in_iterator_next_spliced.coil`; hit bench
+`examples/perf/for_in_next.coil`.

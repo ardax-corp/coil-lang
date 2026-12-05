@@ -812,6 +812,12 @@ impl Compiler {
         {
             return None;
         }
+        // A value packed into a trait object is found by its node and
+        // span, which a kept body's nodes lose (they take the call's): the
+        // spliced value would go unpacked.
+        if (0..body.exprs.len()).any(|i| self.hir_existential_pack(body, HirId(i as u32)).is_some()) {
+            return None;
+        }
         let mut out = body.clone();
         for (i, e) in body.exprs.iter().enumerate() {
             match &e.kind {
@@ -2506,9 +2512,15 @@ impl Compiler {
             .values()
             .filter_map(|call| match call.instance {
                 Some(_) => module.instance_fns.get(&call.key).copied(),
-                None => self.hir_fn_body(&call.key),
+                // A `for` loop's `next` names its impl method's key.
+                None => self.hir_fn_body(&call.key).or_else(|| module.instance_fns.get(&call.key).copied()),
             })
-            .filter(|&index| inline::inlinable(&module.bodies[index], budget_of(&module.bodies[index])).err() == Some("return"))
+            // Weighed at the most a call site may raise it to (a slice
+            // argument or a `for` loop's `next`), so those fold too.
+            .filter(|&index| {
+                let b = &module.bodies[index];
+                inline::inlinable(b, budget_of(b).max(base * factors.inline)).err() == Some("return")
+            })
             .filter_map(|index| Some((index, inline::single_exit(&module.bodies[index])?)))
             .collect();
         // Mono clone callees, as their generic body at the call's types.
@@ -2653,10 +2665,13 @@ impl Compiler {
                 (!at.is_empty()).then_some((i as u32, at))
             })
             .collect();
+        // A `for` loop's `next` call is weighed so too: spliced, the
+        // iterator's state and its items split (string-slices step 4).
         let reads_slice = |id: HirId, b: &HirBody| {
-            slice_args.get(&id.0).is_some_and(|at| {
-                at.iter().any(|&k| b.params.get(k).is_some_and(|&p| crate::hir::slice_sroa::reads_only(b, p)))
-            })
+            hir.expr(id).flags.contains(crate::hir::HirFlags::FOR_NEXT)
+                || slice_args.get(&id.0).is_some_and(|at| {
+                    at.iter().any(|&k| b.params.get(k).is_some_and(|&p| crate::hir::slice_sroa::reads_only(b, p)))
+                })
         };
         let fit = same(|id: HirId, callee, foreign: bool, cross: bool| {
             // Another module's callee, past the cross-module limit, is
@@ -2765,7 +2780,10 @@ impl Compiler {
             let clone = method_clones.get(&id.0);
             let callee = match core.or(clone).or_else(|| instances.get(&id.0)).or_else(|| specialized.get(&id.0)) {
                 Some(inst) => inst,
-                None if call.instance.is_some() => {
+                // A `for` loop's `next` (FOR_NEXT) names its impl method's key.
+                None if call.instance.is_some()
+                    || (hir.expr(id).flags.contains(crate::hir::HirFlags::FOR_NEXT) && module.instance_fns.contains_key(&call.key)) =>
+                {
                     let index = *module.instance_fns.get(&call.key).ok_or_else(|| format!("no instance body `{}`", call.key))?;
                     folded.get(&index).unwrap_or(&module.bodies[index])
                 }
@@ -2811,7 +2829,11 @@ impl Compiler {
                 b.locals.iter().any(|l| l.ty.as_ref().is_none_or(|t| Ty::has_var(&apply_ty_prune(self.checker.subst(), t))))
             };
             if callee.name == hir.name
-                || if call.instance.is_some() { shared(callee) } else { callee.name.contains(" for ") }
+                || if call.instance.is_some() || hir.expr(id).flags.contains(crate::hir::HirFlags::FOR_NEXT) {
+                    shared(callee)
+                } else {
+                    callee.name.contains(" for ")
+                }
                 || core.is_none() && home(callee) != here
                 || !matches!(callee.ret_layout, crate::layout::Layout::Word)
                     && !callee.ret_layout.is_niche()
