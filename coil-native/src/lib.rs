@@ -6896,7 +6896,7 @@ impl<'a> Lower<'a> {
                 self.b.ins().brif(unknown, refill, &[], helper, &[]);
                 self.b.set_cold_block(refill);
                 self.b.switch_to_block(refill);
-                self.fill_view(f, *array);
+                self.fill_view(f, *array, false);
                 let state = self.b.use_var(ok_var);
                 let known = self.view_has_len(state);
                 let n = self.b.use_var(len);
@@ -8813,7 +8813,7 @@ impl<'a> Lower<'a> {
             self.b.def_var(len, zero);
             return;
         }
-        self.fill_view(f, v);
+        self.fill_view(f, v, true);
     }
 
     /// Take `array`'s word view again when it was dropped (an op that may
@@ -8827,18 +8827,22 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(unknown, fill, &[], have, &[]);
         self.b.set_cold_block(fill);
         self.b.switch_to_block(fill);
-        self.fill_view(f, array);
+        self.fill_view(f, array, false);
         self.b.ins().jump(have, &[]);
         self.b.switch_to_block(have);
     }
 
     /// `v`'s word view, from the runtime ([`machine::native::coil_native_view`]),
     /// or read in place for a load's view ([`Self::inline_view`]).
-    fn fill_view(&mut self, f: &MirFunc, v: ValueId) {
+    /// At `v`'s definition (`at_def`) an eager word view of an array a
+    /// loop indexes comes from the runtime call: its in-place blocks before
+    /// the loop cost the loop registers (#3115). A view taken again after
+    /// it was dropped, or a lazy or byte read's, is read in place.
+    fn fill_view(&mut self, f: &MirFunc, v: ValueId, at_def: bool) {
         let Some(&(ok, ptr, len)) = self.views.get(&v) else {
             return;
         };
-        if !self.stored.contains(&v) && machine::native::array_slots().inline_view {
+        if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && machine::native::array_slots().inline_view {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);
             let (st, p, n) = self.inline_view(a);
@@ -10024,7 +10028,7 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(unknown, refill, &[], slow, &[]);
         self.b.set_cold_block(refill);
         self.b.switch_to_block(refill);
-        self.fill_view(f, array);
+        self.fill_view(f, array, false);
         let c = self.view_has(array, i, store);
         self.b.ins().brif(c, fast, &[], slow, &[]);
         (fast, slow, join)
