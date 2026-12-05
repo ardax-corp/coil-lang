@@ -409,6 +409,9 @@ a heap home owns a count of its word. The normal exits run the defers
 inline, as in MIR. After a panic, each unwound frame's exit path hands its pad and a
 copy of its homes to `coil_native_defer`, and `Driver::run_pads` runs them once the
 panic is reported, innermost first: panic and backtrace, then the defers inside out.
+A panic inside a `defer` body stops that frame's other defers, on a normal exit as
+well as while a panic unwinds: the exit reads and clears every armed flag before the
+first body runs, so the pad finds none armed (#2855).
 
 ## Tasks
 
