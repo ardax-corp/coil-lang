@@ -1,0 +1,49 @@
+// Hit bench for another module's trait-impl method on a heap receiver
+// (`impl Text for string`): step over the lines of 200k short records with
+// `r.lines()`. Spliced, `lines` builds its `Lines` where the loop can keep
+// it in locals; called, each record allocates one.
+use io::stdout;
+use io::sync::write_all;
+use string::{format, from_bytes, slice_bytes, to_bytes};
+use text::Text;
+
+fn text(int n) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(
+            (if i % 20 == 19 {
+                59
+            } else if i % 5 == 4 {
+                10
+            } else {
+                97 + (i * 7) % 26
+            }) as byte,
+        );
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn count(string t) -> int {
+    let total = 0;
+    let at = 0;
+    while at + 20 <= t.len() {
+        let r = match slice_bytes(t, at, at + 19) {
+            Result::Ok(x) => x,
+            Result::Err(_) => "",
+        };
+        for line in r.lines() {
+            total = total + line.len();
+        }
+        at = at + 20;
+    }
+    return total;
+}
+
+fn main() {
+    let _ = write_all(stdout(), to_bytes(format("%i\n", count(text(4000000)))));
+}

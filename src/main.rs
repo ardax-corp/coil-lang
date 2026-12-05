@@ -468,7 +468,11 @@ fn interprets() -> bool {
 fn install_native(bodies: Vec<compiler::native_mir::NativeBody>, debug: &common::ProgramDebug) {
     let pcs = body_ids(debug);
     #[cfg(not(target_family = "wasm"))]
-    let key = code_cache_on().then(|| code_cache::key(&compiler::native_mir::archive::encode(&bodies, &pcs, &[]))).flatten();
+    // The same bytes as the archive's section (`archive_bytes`), inline
+    // scopes too, so that a later run from the build cache finds this code.
+    let key = code_cache_on()
+        .then(|| code_cache::key(&compiler::native_mir::archive::encode(&bodies, &pcs, &debug.inline_scopes)))
+        .flatten();
     #[cfg(target_family = "wasm")]
     let key: Option<String> = None;
     if !install_cached_code(key.as_deref()) {

@@ -2737,9 +2737,14 @@ impl Compiler {
                 // The call passes and takes each word in the layout the body
                 // binds and returns it in: no boxed receiver or argument, no
                 // dictionaries, no conversion of the result.
-                let boxes = call.instance.as_deref().is_some_and(|i| {
-                    i.recv_box.is_some() || i.ground.as_ref().is_some_and(|g| g.boxed.iter().any(Option::is_some))
-                });
+                // A receiver or argument already in the boxed layout (a
+                // string, an object) is passed as the word it is: boxing it
+                // converts nothing.
+                let converts = |t: &Option<Ty>| t.as_ref().is_some_and(|t| self.value_layout(&apply_ty_prune(self.checker.subst(), t)) != ValueLayout::Boxed);
+                let boxes = call
+                    .instance
+                    .as_deref()
+                    .is_some_and(|i| converts(&i.recv_box) || i.ground.as_ref().is_some_and(|g| g.boxed.iter().any(converts)));
                 let natural = |t: &Option<Ty>| t.as_ref().map(|t| self.value_layout(t));
                 // A two-word result (`call.pair`) is the call's ABI only:
                 // spliced, the body's value takes the call's place, so its
