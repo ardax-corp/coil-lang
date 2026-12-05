@@ -1007,27 +1007,48 @@ fn define_all<M: Module>(
     Ok(Ok((ids, defined, sites)))
 }
 
-/// Arrays this body reads, writes or measures inside a loop (the blocks of
-/// a natural loop of an edge back in block order). Their views are taken
+/// Arrays made before a loop (the blocks of a natural loop of an edge back
+/// in block order) that the loop reads, writes or measures. Their views are taken
 /// where they are defined, not lazily at their first access: a lazy view
 /// is tested for "not taken yet" at every access, and in a loop that test
 /// and its view variables run every iteration (#3115).
-fn indexed_in_loop(_f: &MirFunc) -> HashSet<ValueId> {
-    HashSet::new()
+fn indexed_in_loop(f: &MirFunc) -> HashSet<ValueId> {
+    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut out = HashSet::new();
+    for (i, blk) in f.blocks.iter().enumerate() {
+        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
+            let body = loop_body(f, t, blk.id);
+            let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
+            // An array made in the loop takes its view where it is made,
+            // in the loop, either way: it stays lazy.
+            let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
+            out.extend(insts().filter_map(|inst| match inst {
+                MirInst::Index { array, .. }
+                | MirInst::ArrayLen { array, .. }
+                | MirInst::CowIndex { array, .. }
+                | MirInst::StoreIndex { array, .. } => Some(*array).filter(|a| !made.contains(a)),
+                _ => None,
+            }));
+        }
+    }
+    out
 }
 
-/// Whether the natural loop of the back edge `src` -> `header` (the
-/// blocks that reach `src` without passing `header`) has an op that may
-/// allocate, or a call (its callee may).
-fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
+/// The blocks `blk` may jump to.
+fn block_targets(blk: &compiler::native_mir::MirBlock) -> Vec<BlockId> {
+    match &blk.term {
+        Some(Terminator::Jump { dest }) => vec![*dest],
+        Some(Terminator::Br { taken, not_taken, .. }) | Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
+        _ => Vec::new(),
+    }
+}
+
+/// The natural loop of the back edge `src` -> `header`: the blocks that
+/// reach `src` without passing `header`, and `header`.
+fn loop_body(f: &MirFunc, header: BlockId, src: BlockId) -> HashSet<BlockId> {
     let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
     for blk in &f.blocks {
-        let targets: Vec<BlockId> = match &blk.term {
-            Some(Terminator::Jump { dest }) => vec![*dest],
-            Some(Terminator::Br { taken, not_taken, .. }) | Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
-            _ => Vec::new(),
-        };
-        for t in targets {
+        for t in block_targets(blk) {
             preds.entry(t).or_default().push(blk.id);
         }
     }
@@ -1038,6 +1059,14 @@ fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
             work.extend(preds.get(&b).into_iter().flatten().copied());
         }
     }
+    body
+}
+
+/// Whether the natural loop of the back edge `src` -> `header` (the
+/// blocks that reach `src` without passing `header`) has an op that may
+/// allocate, or a call (its callee may).
+fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
+    let body = loop_body(f, header, src);
     f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts).any(|inst| match inst {
         // A byte read in place.
         MirInst::HostInvoke { native_id, .. } if *native_id == common::STRING_BYTE_AT_ID => false,
@@ -6172,7 +6201,13 @@ impl<'a> Lower<'a> {
             }
         }
         let in_place = machine::native::array_slots().inline_view;
-        self.lazy_views = self.views.keys().copied().filter(|v| !(in_place && self.byte_read.contains(v) && !self.stored.contains(v))).collect();
+        let in_loop = indexed_in_loop(f);
+        self.lazy_views = self
+            .views
+            .keys()
+            .copied()
+            .filter(|v| !in_loop.contains(v) && !(in_place && self.byte_read.contains(v) && !self.stored.contains(v)))
+            .collect();
         let entry = self.b.current_block().expect("entry block");
         let params: Vec<_> = self.b.block_params(entry)[usize::from(self.is_pad)..].to_vec();
         // The context lives in the pinned register for the whole body, so it
