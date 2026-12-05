@@ -1,0 +1,75 @@
+// A slice another module's spliced method makes (`Text::trim` and its kin
+// in coil-stdlib cut with `slice_bytes`) and that the caller only reads
+// reads the same bytes as the string it would make: lengths, bytes,
+// comparisons with literals, all-space and untouched strings, and text
+// that is not ASCII.
+use tests::assert;
+use text::Text;
+
+// Length, weighted bytes and whether it is `want`, of a trimmed `s`, read
+// in place.
+fn read_trim(string s, string want) -> int {
+    let t = s.trim();
+    let v = t.len() * 1000000;
+    let i = 0;
+    while i < t.len() {
+        v = v + (t[i] as int) * (i + 1);
+        i = i + 1;
+    }
+    if t == want {
+        v = v + 7;
+    }
+    return v;
+}
+
+// The same, from the string kept in a vector.
+fn kept_trim(string s, string want) -> int {
+    let kept: Vec<string> = Vec::new();
+    kept.push(s.trim());
+    let t = kept[0];
+    let v = t.len() * 1000000;
+    let i = 0;
+    while i < t.len() {
+        v = v + (t[i] as int) * (i + 1);
+        i = i + 1;
+    }
+    if t == want {
+        v = v + 7;
+    }
+    return v;
+}
+
+fn ends(string s) -> int {
+    let a = s.trim_start();
+    let b = s.trim_end();
+    return a.len() * 1000 + b.len();
+}
+
+test("a trimmed string read in place reads its bytes") {
+    let cases = ["  abc  ", "abc", "\t\r\n x y \n", "", "    ", " héllo ", "a", " a"];
+    let wants = ["abc", "abc", "x y", "", "", "héllo", "a", "a"];
+    let i = 0;
+    while i < cases.len() {
+        assert!(read_trim(cases[i], wants[i]) == kept_trim(cases[i], wants[i]));
+        assert!(read_trim(cases[i], wants[i]) % 1000000 >= 7 || wants[i] == "");
+        i = i + 1;
+    }
+    assert!(read_trim("  abc  ", "abc") == 3000000 + 97 + 98 * 2 + 99 * 3 + 7);
+    assert!(read_trim("    ", "") == 7);
+}
+
+test("trim_start and trim_end keep the other end") {
+    assert!(ends("  ab  ") == 4004);
+    assert!(ends("ab") == 2002);
+    assert!(ends("   ") == 0);
+}
+
+test("a trimmed string in a loop") {
+    let lines = ["  1 ", "22", " 333  ", "\t4444\t"];
+    let total = 0;
+    for l in lines {
+        let t = l.trim();
+        total = total + t.len() + (t[0] as int);
+    }
+    assert!(total == 10 + 49 + 50 + 51 + 52);
+}
