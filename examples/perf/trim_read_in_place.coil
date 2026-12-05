@@ -1,0 +1,36 @@
+// Hit bench for a slice another module's spliced method makes: `x.trim()`
+// over 400k strings, half with spaces around them, read in place. Kept
+// as a string, each trimmed piece is a view or a short copy; read only,
+// it is its source, offset and length.
+use io::sync::println;
+use string::format;
+use text::Text;
+
+#[inline(never)]
+fn work(Vec<string> xs) -> int {
+    let total = 0;
+    for x in xs {
+        let t = x.trim();
+        if t.len() > 0 {
+            total = total + t.len() + (t[0] as int);
+        }
+    }
+    return total;
+}
+
+fn main() {
+    let xs: Vec<string> = Vec::new();
+    let i = 0;
+    while i < 200000 {
+        xs.push(format("  item number %i with a longer tail  ", i));
+        xs.push(format("tight%i", i));
+        i = i + 1;
+    }
+    let r = 0;
+    let k = 0;
+    while k < 10 {
+        r = r + work(xs);
+        k = k + 1;
+    }
+    let _ = println(format("%i", r));
+}
