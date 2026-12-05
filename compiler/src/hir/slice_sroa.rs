@@ -453,29 +453,52 @@ pub fn is_slice_arg(body: &HirBody, a: HirId) -> bool {
 }
 
 fn is_slice_local(body: &HirBody, local: LocalId) -> bool {
+    slice_local_at(body, local, 4)
+}
+
+// `local` is bound once, to a slice or (up to `depth` links) to another
+// such local: `let p = f`, as a spliced callee binds its parameter.
+fn slice_local_at(body: &HirBody, local: LocalId, depth: u32) -> bool {
     let mut lets = body.exprs.iter().filter_map(|e| match &e.kind {
         HirKind::Let { local: l, init } if *l == local => Some(*init),
         _ => None,
     });
-    matches!((lets.next(), lets.next()), (Some(Some(init)), None) if slice_init(body, init).is_some())
+    let (Some(Some(init)), None) = (lets.next(), lets.next()) else { return false };
+    slice_init(body, init).is_some()
+        || (depth > 0 && matches!(body.expr(init).kind, HirKind::Local(q) if q != local && slice_local_at(body, q, depth - 1)))
 }
 
 /// Whether every mention of the parameter `local` in `body` only reads it
 /// (`.len()`, `[i]`, `== "lit"`), so a slice passed for it can stay split
 /// once the body is spliced in.
 pub fn reads_only(body: &HirBody, local: LocalId) -> bool {
+    reads_only_at(body, local, 4, 0)
+}
+
+// As [`reads_only`], for a local bound by `lets` `let`s of its own (one
+// for a copy, none for a parameter).
+fn reads_only_at(body: &HirBody, local: LocalId, depth: u32, lets: usize) -> bool {
     let parent = body.parents();
     let mut any = false;
+    let mut bound = 0;
     for (i, e) in body.exprs.iter().enumerate() {
         match &e.kind {
             HirKind::Local(l) if *l == local => {
                 let Some(p) = parent[i] else { return false };
-                if !read(body, p, HirId(i as u32)) {
+                // `let b = s` with `b` read the same way: a copy, which
+                // splits with the slice.
+                let copy = matches!(body.expr(p).kind, HirKind::Let { local: b, init: Some(v) } if v.0 as usize == i && b != local && depth > 0 && reads_only_at(body, b, depth - 1, 1));
+                if !copy && !read(body, p, HirId(i as u32)) {
                     return false;
                 }
                 any = true;
             }
-            HirKind::Let { local: l, .. } if *l == local => return false,
+            HirKind::Let { local: l, .. } if *l == local => {
+                bound += 1;
+                if bound > lets {
+                    return false;
+                }
+            }
             HirKind::Defer { captures, .. } if captures.contains(&Some(local)) => return false,
             _ => {}
         }
