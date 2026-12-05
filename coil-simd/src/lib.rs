@@ -1,7 +1,7 @@
 //! Stable-Rust SIMD helpers built on [`std::arch`].
 //!
 //! Coil stays on stable (no `portable_simd`). This crate provides a small,
-//! runtime-dispatched surface for dense `f64` / `i64` kernels used by the VM's
+//! runtime-dispatched surface for dense `f64` / `i64` kernels used by the runtime's
 //! packed linear-algebra HostInvoke paths.
 //!
 //! # Feature selection

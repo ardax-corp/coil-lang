@@ -167,7 +167,7 @@ fn run_through_archive(compiled: Compiled, pipeline: &Pipeline) -> Run {
     run_with_code(Arc::new(program), code, start)
 }
 
-/// Run `case` as `coil test` runs one: alone, on a VM of its own, on this
+/// Run `case` as `coil test` runs one: alone, on a runtime of its own, on this
 /// thread, a panic's message in `print`.
 fn run_case(
     pipeline: &Pipeline,
@@ -230,7 +230,7 @@ fn run_each_case<'a>(compiled: Compiled, pipeline: &Pipeline, cases: &'a [(Strin
 const EXAMPLE_STACK: usize = 8 * 1024 * 1024;
 
 /// Cap concurrent 8 MiB example-runner threads. Cargo's test threads plus
-/// per-VM reactor workers used to explode OS-thread churn (`make_handler`
+/// per-runtime reactor workers used to explode OS-thread churn (`make_handler`
 /// SIGSEGV / hang, COI-88). Reuse a tiny pool instead of spawn/join per test.
 const EXAMPLE_POOL_SIZE: usize = 2;
 
