@@ -1,0 +1,110 @@
+// `float32`: an IEEE single next to `float`. A float literal types as
+// `float32` where one is expected and rounds to the nearest single;
+// arithmetic rounds each result, so it gives the bits C `float` does.
+use tests::assert;
+
+class Vertex {
+    pub x: float32,
+    pub y: float32,
+}
+
+fn half(float32 x) -> float32 {
+    return x * 0.5;
+}
+
+fn scale(Vertex v, float32 k) -> Vertex {
+    return new Vertex(v.x * k, v.y * k);
+}
+
+fn total<T: Num + Default>(Vec<T> xs) -> T {
+    let sum = T::default();
+    for x in xs {
+        sum = sum + x;
+    }
+    return sum;
+}
+
+test("a literal at float32 rounds to the nearest single") {
+    let a: float32 = 0.1;
+    assert!((a as float) == 0.10000000149011612);
+    assert!(a.show() == "0.1");
+    let b: float32 = -2.5;
+    assert!(b.show() == "-2.5");
+}
+
+test("arithmetic rounds each result to a single") {
+    let a: float32 = 0.1;
+    let b: float32 = 0.2;
+    let c = a + b;
+    assert!(c.show() == "0.3");
+    assert!((c as float) == 0.30000001192092896);
+    let third: float32 = 1.0 / 3.0;
+    assert!(third.show() == "0.33333334");
+    assert!((third * 3.0).show() == "1.0");
+    assert!((-third).show() == "-0.33333334");
+    assert!((7.5 % (2.0 as float32)).show() == "1.5");
+}
+
+test("an accumulation drifts as a C float does") {
+    let acc: float32 = 0.0;
+    let i = 0;
+    while i < 1000000 {
+        acc += 0.1;
+        i += 1;
+    }
+    assert!(acc.show() == "100958.34");
+}
+
+test("casts between int, float and float32") {
+    let n = 16777217;
+    assert!((n as float32) as int == 16777216);
+    assert!(((1.0 / 3.0) as float32).show() == "0.33333334");
+    let x: float32 = 2.75;
+    assert!((x as int) == 2);
+    assert!((x as float) == 2.75);
+    assert!((3 as float32).show() == "3.0");
+}
+
+test("literals next to a float32 operand are float32") {
+    let x: float32 = 1.5;
+    assert!(x < 2.0);
+    assert!(x == 1.5);
+    assert!(x + 0.1 == (1.6 as float32));
+    let y = x;
+    y++;
+    assert!(y == 2.5);
+    y -= 0.25;
+    assert!(y.show() == "2.25");
+}
+
+test("float32 in parameters, returns and fields") {
+    assert!(half(3.0) == 1.5);
+    let v = scale(new Vertex(1.0, 0.1), 3.0);
+    assert!(v.x == 3.0);
+    assert!(v.y.show() == "0.3");
+    v.x += 0.5;
+    assert!(v.x == 3.5);
+}
+
+test("float32 in collections and generics") {
+    let xs: Vec<float32> = [0.1, 0.2, 0.3];
+    xs.push(0.4);
+    assert!(xs.len() == 4);
+    assert!(xs[1].show() == "0.2");
+    assert!(total(xs).show() == "1.0");
+    let best: Option<float32> = Option::Some(0.5);
+    assert!((best ?? 0.0) == 0.5);
+    let pair: (float32, int) = (0.25, 3);
+    let (q, n) = pair;
+    assert!(q * 4.0 == 1.0 && n == 3);
+    assert!(Default::default() == (0.0 as float32));
+}
+
+test("float32 compares and hashes") {
+    let a: float32 = 0.5;
+    let b: float32 = 0.25;
+    assert!(a > b);
+    assert!(b <= a);
+    assert!(a != b);
+    assert!(a.hash() == a.hash());
+}
