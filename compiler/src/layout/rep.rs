@@ -367,9 +367,9 @@ pub fn wide_shape_of(checker: &Checker, ty: &Ty) -> Option<WideShape> {
     (out.leaves.len() >= 3).then_some(out)
 }
 
-/// `int`, `float`, `bool` or `byte`.
+/// `int`, `float`, `float32`, `bool` or `byte`.
 pub(crate) fn is_immediate(ty: &Ty) -> bool {
-    matches!(strip_readonly(ty), Ty::Con(n) if n == INT || n == FLOAT || n == BOOL || n == BYTE)
+    matches!(strip_readonly(ty), Ty::Con(n) if n == INT || n == FLOAT || n == crate::typechecking::ty::FLOAT32 || n == BOOL || n == BYTE)
 }
 
 /// `()`: the `unit` constructor or the empty tuple.

@@ -564,7 +564,7 @@ pub fn zero_value(checker: &Checker, exprs: &mut Vec<HirExpr>, ty: &Ty) -> Optio
 fn zero_tree(checker: &Checker, exprs: &mut Vec<HirExpr>, ty: &Ty) -> HirId {
     let kind = match coil_ty::strip_readonly(ty) {
         t if layout::is_unit(t) => HirKind::Lit(Lit::Unit),
-        Ty::Con(n) if n == coil_ty::FLOAT => HirKind::Lit(Lit::Float(0.0)),
+        Ty::Con(n) if coil_ty::is_float_name(n) => HirKind::Lit(Lit::Float(0.0)),
         Ty::Con(n) if n == coil_ty::BOOL => HirKind::Lit(Lit::Bool(false)),
         Ty::Con(n) if n == coil_ty::STRING => HirKind::Lit(Lit::Str(String::new())),
         Ty::Con(_) => HirKind::Lit(Lit::Int(0)),

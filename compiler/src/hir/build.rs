@@ -1305,7 +1305,13 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         use Expression as E;
         match node.1.as_ref() {
             E::Integer(n) => self.emit_ty(b, node, HirKind::Lit(Lit::Int(*n)), self.ty_of(node).or(Some(coil_ty::int()))),
-            E::Float(f) => self.emit_ty(b, node, HirKind::Lit(Lit::Float(*f)), Some(coil_ty::float())),
+            E::Float(f) => {
+                // A literal the checker typed `float32` is its nearest single.
+                if is_float32(self.ty_of(node).as_ref()) {
+                    return self.emit_ty(b, node, HirKind::Lit(Lit::Float(f64::from(*f as f32))), Some(coil_ty::float32()));
+                }
+                self.emit_ty(b, node, HirKind::Lit(Lit::Float(*f)), Some(coil_ty::float()))
+            }
             E::Bool(v) => self.emit_ty(b, node, HirKind::Lit(Lit::Bool(*v)), Some(coil_ty::boolean())),
             E::String(s) => {
                 let ty = self.ty_of(node).or(Some(coil_ty::string()));
@@ -1973,6 +1979,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             return self.byte_pow(b, span_of(node), lhs, rhs);
         }
         let id = self.emit_ty(b, node, HirKind::Bin { op, lhs, rhs }, ty);
+        let id = self.round_float32(b, id);
         self.wrap_byte(b, id)
     }
 
@@ -2011,6 +2018,23 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         let (span, ty) = (e.span, e.ty.clone());
         let mask = self.synth(b, span, HirKind::Lit(Lit::Int(255)), ty.clone());
         self.synth(b, span, HirKind::Bin { op: BinOp::BitAnd, lhs: id, rhs: mask }, ty)
+    }
+
+    /// `float32` `+ - * / % **`: the `float` op on the `f64`s that hold the
+    /// operands, then the result rounded to a single (a cast to `float32`,
+    /// `docs/internals/float32.md`). Anything else is returned as is.
+    fn round_float32(&self, b: &mut BodyBuilder, id: HirId) -> HirId {
+        let e = &b.body.exprs[id.0 as usize];
+        let rounds = matches!(
+            &e.kind,
+            HirKind::Bin { op: BinOp::FloatAdd | BinOp::FloatSub | BinOp::FloatMul | BinOp::FloatDiv | BinOp::FloatRem | BinOp::FloatPow, .. }
+        );
+        if !rounds || !is_float32(e.ty.as_ref()) {
+            return id;
+        }
+        let (span, ty) = (e.span, e.ty.clone());
+        b.body.exprs[id.0 as usize].ty = Some(coil_ty::float());
+        self.synth(b, span, HirKind::Cast { value: id }, ty)
     }
 
     /// `byte` `base ** exp` modulo 256 without an int overflow: square and
@@ -2092,6 +2116,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             self.byte_pow(b, span_of(node), read, rhs)
         } else {
             let bin = self.synth(b, span_of(node), HirKind::Bin { op: bin_op, lhs: read, rhs }, lhs_ty);
+            let bin = self.round_float32(b, bin);
             self.wrap_byte(b, bin)
         };
         let place = self.expr(b, target);
@@ -2112,9 +2137,10 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             b.body.exprs[read.0 as usize].ty = ty.clone();
             self.stamp(b, read);
         }
-        let is_float = matches!(ty.as_ref().map(strip_readonly), Some(Ty::Con(n)) if n == coil_ty::FLOAT);
+        let is_float = matches!(ty.as_ref().map(strip_readonly), Some(Ty::Con(n)) if coil_ty::is_float_name(n));
         let one = if is_float {
-            self.synth(b, span_of(node), HirKind::Lit(Lit::Float(1.0)), Some(coil_ty::float()))
+            let float = ty.clone().map(|t| strip_readonly(&t).clone());
+            self.synth(b, span_of(node), HirKind::Lit(Lit::Float(1.0)), float)
         } else {
             self.synth(b, span_of(node), HirKind::Lit(Lit::Int(1)), Some(coil_ty::int()))
         };
@@ -2124,6 +2150,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         };
         let bin_op = resolve_bin(sym, ty.as_ref(), ty.as_ref());
         let bin = self.synth(b, span_of(node), HirKind::Bin { op: bin_op, lhs: read, rhs: one }, ty.clone());
+        let bin = self.round_float32(b, bin);
         let place = self.expr(b, target);
         self.fill_ty(b, place, bin);
         let id = self.emit_ty(b, node, HirKind::Assign { place, value: bin }, ty);
@@ -3549,7 +3576,7 @@ pub(crate) fn resolve_bin(op: &'static str, l: Option<&Ty>, r: Option<&Ty>) -> B
     }
     let lane = |ty: Option<&Ty>| match ty.map(strip_readonly) {
         Some(Ty::Con(n)) if n == coil_ty::INT || n == coil_ty::BYTE => Lane::Int,
-        Some(Ty::Con(n)) if n == coil_ty::FLOAT => Lane::Float,
+        Some(Ty::Con(n)) if coil_ty::is_float_name(n) => Lane::Float,
         Some(Ty::Con(n)) if n == coil_ty::STRING => Lane::Str,
         Some(Ty::Con(n)) if n == coil_ty::BOOL => Lane::Bool,
         _ => Lane::Other,
@@ -3610,9 +3637,13 @@ pub(crate) fn resolve_bin(op: &'static str, l: Option<&Ty>, r: Option<&Ty>) -> B
     BinOp::Overloaded(op)
 }
 
-/// `int`, `float`, `bool`, `byte` or `string`.
+/// `int`, `float`, `float32`, `bool`, `byte` or `string`.
 fn is_builtin_scalar(ty: &Ty) -> bool {
-    matches!(strip_readonly(ty), Ty::Con(n) if [coil_ty::INT, coil_ty::FLOAT, coil_ty::BOOL, coil_ty::BYTE, coil_ty::STRING].contains(&n.as_str()))
+    matches!(strip_readonly(ty), Ty::Con(n) if [coil_ty::INT, coil_ty::FLOAT, coil_ty::FLOAT32, coil_ty::BOOL, coil_ty::BYTE, coil_ty::STRING].contains(&n.as_str()))
+}
+
+fn is_float32(ty: Option<&Ty>) -> bool {
+    matches!(ty.map(strip_readonly), Some(Ty::Con(n)) if n == coil_ty::FLOAT32)
 }
 
 fn is_byte(ty: Option<&Ty>) -> bool {

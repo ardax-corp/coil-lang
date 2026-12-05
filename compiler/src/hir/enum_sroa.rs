@@ -434,7 +434,7 @@ fn build(body: &mut HirBody, v: HirId, stage: bool, split: &Split, define: bool)
             for f in others {
                 let ty = body.local(f).ty.clone();
                 let zero = match ty.as_ref().and_then(super::classify::primitive) {
-                    Some("float") => Lit::Float(0.0),
+                    Some("float" | "float32") => Lit::Float(0.0),
                     Some("bool") => Lit::Bool(false),
                     Some(_) => Lit::Int(0),
                     None => Lit::Str(String::new()),

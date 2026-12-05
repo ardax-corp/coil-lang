@@ -122,7 +122,19 @@ pub enum StringLiteralByteError {
 
 /// Whether `from` casts to `to` as a primitive.
 pub(crate) fn is_primitive_cast(from: &str, to: &str) -> bool {
-    matches!((from, to), ("int", "float") | ("float", "int") | ("int", "byte") | ("byte", "int") | ("int", "bool") | ("bool", "int"))
+    matches!(
+        (from, to),
+        ("int", "float")
+            | ("float", "int")
+            | ("int", "float32")
+            | ("float32", "int")
+            | ("float", "float32")
+            | ("float32", "float")
+            | ("int", "byte")
+            | ("byte", "int")
+            | ("int", "bool")
+            | ("bool", "int")
+    )
 }
 
 fn into_primitive_fqn(from: &str, to: &str) -> String {

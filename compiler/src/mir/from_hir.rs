@@ -1542,7 +1542,8 @@ pub fn scalar(ty: &Ty) -> Option<MirTy> {
     match classify::primitive(ty)? {
         // A byte is its value as an int word (casts mask it).
         "int" | "byte" => Some(MirTy::I64),
-        "float" => Some(MirTy::F64),
+        // A `float32` is the `f64` that holds it exactly.
+        "float" | "float32" => Some(MirTy::F64),
         "bool" => Some(MirTy::Bool),
         _ => None,
     }
@@ -4203,6 +4204,17 @@ impl Lower<'_> {
                         }
                     }
                     _ if names.0 == Some("byte") || names.1 == Some("byte") => return Err("cast".into()),
+                    // To a `float32`: the value rounded to a single (an
+                    // `int` converted first; exact below 2^53). From one:
+                    // its `f64` is already its exact value.
+                    _ if names.1 == Some("float32") && names.0 != Some("float32") => {
+                        let f = match from {
+                            Some(MirTy::I64) => self.b.ins_cast(MirCastKind::IntToFloat, MirTy::F64, v).map_err(mir)?,
+                            Some(MirTy::F64) => v,
+                            _ => return Err("cast".into()),
+                        };
+                        self.b.ins_cast(MirCastKind::RoundF32, MirTy::F64, f).map_err(mir)?
+                    }
                     (Some(a), Some(b)) if a == b => v,
                     (Some(MirTy::I64), Some(MirTy::F64)) => {
                         self.b.ins_cast(MirCastKind::IntToFloat, MirTy::F64, v).map_err(mir)?

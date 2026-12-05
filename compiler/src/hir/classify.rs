@@ -681,6 +681,7 @@ pub fn primitive(ty: &Ty) -> Option<&'static str> {
     match strip_readonly(ty) {
         Ty::Con(n) if n == coil_ty::INT => Some(coil_ty::INT),
         Ty::Con(n) if n == coil_ty::FLOAT => Some(coil_ty::FLOAT),
+        Ty::Con(n) if n == coil_ty::FLOAT32 => Some(coil_ty::FLOAT32),
         Ty::Con(n) if n == coil_ty::BOOL => Some(coil_ty::BOOL),
         Ty::Con(n) if n == coil_ty::BYTE => Some(coil_ty::BYTE),
         _ => None,
