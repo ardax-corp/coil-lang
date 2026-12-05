@@ -2861,6 +2861,9 @@ impl From<&str> for ObjString {
 /// space optimisation and never depends on the static element type.
 /// `repr(u8)`: the discriminant is the first byte, so native code tells
 /// word storage apart in place ([`array_slots`]).
+/// The element capacity a word array's first growth by a push takes.
+const SMALL_ARRAY_GROWTH: usize = 8;
+
 #[repr(u8)]
 enum ArrayData {
     /// One word per element.
@@ -3622,6 +3625,12 @@ impl ObjArray {
         if let ArrayData::Words(w) = &mut self.data {
             if !self.may_hold_refs {
                 self.may_hold_refs = true;
+            }
+            // A first growth to 8 words rather than `Vec`'s 4: most arrays
+            // built by pushing pass 4 elements, and each growth is a
+            // `realloc` and a copy.
+            if w.len() == w.capacity() && w.capacity() < SMALL_ARRAY_GROWTH {
+                w.reserve_exact(SMALL_ARRAY_GROWTH - w.len());
             }
             w.push(v);
         } else {

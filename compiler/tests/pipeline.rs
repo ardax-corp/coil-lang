@@ -5272,3 +5272,40 @@ fn main() {
         "the twin builds no box"
     );
 }
+
+/// Core's `Option` methods splice into another module's calls at the call's
+/// types: no call to them is left, and no boxed `Option` is built for one.
+#[test]
+fn core_option_methods_splice_into_callers() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+class V {
+    pub n: int,
+}
+fn find(Vec<V> xs, int k) -> Option<V> {
+    if k < xs.len() {
+        return Some(xs[k]);
+    }
+    return None;
+}
+fn main() {
+    let xs: Vec<V> = [new V(1), new V(2), new V(3)];
+    let t = 0;
+    let i = 0;
+    while i < 10 {
+        t = t + find(xs, i % 5).map_or(0, fn (V v) => v.n);
+        t = t + find(xs, i % 4).unwrap_or(new V(7)).n;
+        i = i + 1;
+    }
+    write(stdout(), to_bytes(format("%i", t)));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let ids = body_ids(&pipeline);
+    let core: Vec<u32> = ids.iter().filter(|(n, _)| n.contains("map_or") || n.contains("unwrap_or")).map(|(_, &id)| id).collect();
+    let left: Vec<&MirInst> = compiled.insts("main").filter(|i| matches!(i, MirInst::Call { target, .. } if core.contains(&target.0))).collect();
+    assert!(left.is_empty(), "main still calls core Option methods: {left:?}");
+    assert_eq!(run_example_src(src), "41");
+}

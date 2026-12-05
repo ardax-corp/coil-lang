@@ -104,6 +104,13 @@ its low byte is `1`; a `float` word is its bits), calls the body and packs the
 result. A body that returns two words returns two Cranelift values, and the entry
 leaves the second in `NativeCtx::ret_hi` (`NativeEntry::ret_words`).
 
+Bodies take no context parameter. The `NativeCtx` pointer lives in Cranelift's
+pinned register (`r15` on x86-64, `x21` on aarch64), which no body allocates and
+the platform ABI keeps across calls into the runtime. An entry saves the caller's
+pinned register, sets it to its `ctx` argument for the call of the body and puts
+it back after; a cleanup pad (whose signature is an entry's) does the same around
+its own body.
+
 `machine::native` holds the table of entries. `NativeCtx` is the state native code
 and the runtime share, read at fixed offsets.
 

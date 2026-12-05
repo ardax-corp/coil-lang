@@ -1188,6 +1188,9 @@ impl Compiler {
             match &e.kind {
                 HirKind::Call { callee: Callee::Value(v), .. }
                     if matches!(body.expr(*v).kind, HirKind::Local(l) if body.params.contains(&l)) => {}
+                // The copy-on-write ops the module's rewrite gave it travel
+                // with it, as any spliced callee's do.
+                HirKind::Builtin { op: Builtin::Cow { .. } | Builtin::CowPin | Builtin::CowUnpin, .. } => {}
                 HirKind::Call { .. } | HirKind::Builtin { .. } | HirKind::Lambda { .. } | HirKind::Unsupported(_) => return None,
                 _ => {}
             }
@@ -2873,25 +2876,6 @@ impl Compiler {
             }
             if Self::observes_liveness(callee) {
                 return Err("weak".to_string());
-            }
-            // A `match` keeps its operand (and an arm its bindings) in the
-            // caller's frame past the call, where an object in it would
-            // stay rooted until the frame slot is reused (#1625): keep the
-            // frame of a callee whose `match` holds one.
-            let holds = |t: &Option<Ty>| t.as_ref().is_none_or(|t| self.holds_object(t, 4));
-            let match_holds = callee.exprs.iter().any(|e| match &e.kind {
-                HirKind::Match { scrutinee, arms } => {
-                    holds(&callee.expr(*scrutinee).ty)
-                        || arms.iter().any(|a| {
-                            let mut hit = false;
-                            a.pat.for_each_bind(&mut |l| hit |= holds(&callee.local(l).ty));
-                            hit
-                        })
-                }
-                _ => false,
-            });
-            if match_holds {
-                return Err("match-holds-object".to_string());
             }
             // Spliced locals live on in the caller's frame, where a heap
             // value would stay reachable: those are cleared after the

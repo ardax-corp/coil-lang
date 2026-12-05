@@ -69,3 +69,30 @@ fn mix(int n) -> int {
 test("guards in a loop and a unit callee") {
     assert!(mix(20) == 260, "sum");
 }
+
+class Cursor {
+    bytes: Vec<byte>,
+    pub i: int,
+}
+
+impl Cursor {
+    pub fn bump() {
+        if self.i >= self.bytes.len() {
+            return;
+        }
+        self.i = self.i + 1;
+    }
+}
+
+test("one guard return and no other exit") {
+    let c = new Cursor([1 as byte, 2 as byte, 3 as byte], 0);
+    let k = 0;
+    while k < 5 {
+        c.bump();
+        k = k + 1;
+    }
+    assert!(c.i == 3, "stops at the end");
+    let e = new Cursor([], 0);
+    e.bump();
+    assert!(e.i == 0, "empty");
+}
