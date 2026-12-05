@@ -654,6 +654,9 @@ pub struct ResolvedCall {
     /// ABI, receiver boxing and instance dictionaries, all of it fixed
     /// by types, none of it read from a frame or sidecar.
     pub plan: u32,
+    /// The host native it calls, when it is one (`common::host_native_id`),
+    /// so that a pass that knows a native by name still knows the call.
+    pub host: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

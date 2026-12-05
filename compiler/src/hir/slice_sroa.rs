@@ -57,24 +57,30 @@ struct Slice {
     err: String,
 }
 
+/// The arguments of `id` when it is a call of the `string` builtin
+/// `slice_bytes`: by name, or resolved in another module's context (a
+/// spliced callee's call of it, [`super::ResolvedCall::host`]).
+fn slice_bytes_args(body: &HirBody, id: HirId) -> Option<&[HirId]> {
+    let HirKind::Call { callee, args } = &body.expr(id).kind else {
+        return None;
+    };
+    let named = match callee {
+        Callee::Named { name, .. } => name == "slice_bytes",
+        Callee::Resolved(r) => r.host.is_some() && r.host == common::host_native_id("string_slice_bytes"),
+        _ => false,
+    };
+    // The builtin's result (a user function of the same name returns
+    // something else).
+    let ret = body.expr(id).ty.as_ref()?;
+    (named && args.len() == 3 && format!("{ret}").starts_with("Result<string, StringError>")).then_some(args.as_slice())
+}
+
 /// `v` as `match slice_bytes(s, a, e) { Ok(x) => x, Err(_) => "lit" }`.
 fn slice_init(body: &HirBody, v: HirId) -> Option<([HirId; 3], LocalId, String)> {
     let HirKind::Match { scrutinee, arms } = &body.expr(v).kind else {
         return None;
     };
-    let HirKind::Call {
-        callee: Callee::Named { name, .. },
-        args,
-    } = &body.expr(*scrutinee).kind
-    else {
-        return None;
-    };
-    // The `string` builtin (a user function of the same name returns
-    // something else).
-    let ret = body.expr(*scrutinee).ty.as_ref()?;
-    if name != "slice_bytes" || args.len() != 3 || !format!("{ret}").starts_with("Result<string, StringError>") {
-        return None;
-    }
+    let args = slice_bytes_args(body, *scrutinee)?;
     let [ok, err] = arms.as_slice() else { return None };
     let variant = |p: &HirPat, want: &str| match p {
         HirPat::Variant {
@@ -159,11 +165,7 @@ fn copy_of(body: &HirBody, p: HirId, id: HirId) -> Option<LocalId> {
 /// (of a local after `local`) cuts: a slice of a split slice slices its
 /// source, at the slice's offset, its offsets clamped to its length.
 fn sub_slice(body: &HirBody, parent: &[Option<HirId>], p: HirId, id: HirId, local: LocalId) -> bool {
-    let HirKind::Call {
-        callee: Callee::Named { name, .. },
-        args,
-    } = &body.expr(p).kind
-    else {
+    let Some(args) = slice_bytes_args(body, p) else {
         return false;
     };
     let plain = |a: HirId| match &body.expr(a).kind {
@@ -171,11 +173,10 @@ fn sub_slice(body: &HirBody, parent: &[Option<HirId>], p: HirId, id: HirId, loca
         HirKind::Local(l) => *l != local && body.local(*l).ty.as_ref().is_some_and(|t| *t == ty::int()),
         _ => false,
     };
-    if name != "slice_bytes" || args.len() != 3 || args[0] != id || !plain(args[1]) || !plain(args[2]) {
+    if args[0] != id || !plain(args[1]) || !plain(args[2]) {
         return false;
     }
-    // The match on it, as a slice `let` of a later local (`slice_init`
-    // checks that this is the `string` builtin).
+    // The match on it, as a slice `let` of a later local.
     let Some(m) = parent[p.0 as usize] else { return false };
     let Some(l) = parent[m.0 as usize] else { return false };
     let scrutinee = matches!(body.expr(m).kind, HirKind::Match { scrutinee, .. } if scrutinee == p);
@@ -248,10 +249,7 @@ fn rewrite(body: &mut HirBody, group: &[LocalId], slice: &Slice) {
                     // `slice_bytes(f, a, e)`: `slice_bytes(src, at + a', at + e')`
                     // with `a'` and `e'` clamped as `slice_bytes` clamps them
                     // to `f`, the nodes kept for the later slice that cuts it.
-                    HirKind::Call {
-                        callee: Callee::Named { name, .. },
-                        args,
-                    } if name == "slice_bytes" && args.len() == 3 && args[0] == id => {
+                    HirKind::Call { args, .. } if slice_bytes_args(body, p).is_some_and(|a| a[0] == id) => {
                         let span = body.expr(p).span;
                         let a = body.expr(args[1]).kind.clone();
                         let e = body.expr(args[2]).kind.clone();
