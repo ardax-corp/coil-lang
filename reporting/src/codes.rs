@@ -187,7 +187,7 @@ pub enum ErrorCode {
 
     UnknownExpression,
     CodegenError,
-    /// Retired: recursion depth no longer needs a proof (the VM grows its stack).
+    /// Retired: recursion depth no longer needs a proof (stack need is checked at run time).
     UnboundedRecursion,
     /// Retired: stack need is checked at run time, not estimated at compile time.
     StackDepthExceeded,
@@ -422,7 +422,7 @@ impl ErrorCode {
             Self::UnknownExpression => "unknown expression in codegen",
             Self::CodegenError => "codegen error",
             Self::UnboundedRecursion => "unbounded recursion depth",
-            Self::StackDepthExceeded => "stack depth exceeds VM limit",
+            Self::StackDepthExceeded => "stack depth exceeds the limit",
             Self::MonomorphizeCap => "generic call uses the shared body (polymorphic recursion or clone budget)",
             Self::ParLockHint => "parallelization hint: lock a shared escape",
             Self::ConflictingOptHints => "`#[cold]` cannot be combined with `#[inline]` or `#[hot]`",
