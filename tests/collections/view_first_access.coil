@@ -1,0 +1,65 @@
+// Native code takes an array's view at its first access, not where the
+// array is defined: a path that never indexes it makes no runtime call.
+// The view must still see what ran in between (a push through another
+// name, a call that grows it, a store of a word into a byte array).
+use tests::assert;
+
+class Box {
+    pub items: Vec<int>,
+    pub bytes: Vec<byte>,
+}
+
+fn grow(Box b, int n) {
+    let i = 0;
+    while i < n {
+        b.items.push(i);
+        i = i + 1;
+    }
+}
+
+fn pick(Box b, bool deep, int at) -> int {
+    let xs = b.items;
+    if deep {
+        grow(b, 40);
+        return b.items[at] + b.items.len();
+    }
+    if at < xs.len() {
+        return xs[at];
+    }
+    return -1;
+}
+
+fn byte_or_word(Vec<int> v, int at) -> int {
+    let n = v.len();
+    v[0] = 1000;
+    return v[at % n] + n;
+}
+
+test("a view taken at its first access sees the pushes before it") {
+    let b = new Box([7, 8, 9], [1 as byte, 2 as byte]);
+    assert!(pick(b, false, 1) == 8, "shallow");
+    assert!(pick(b, false, 5) == -1, "past the end");
+    assert!(pick(b, true, 30) == 27 + 43, "after growing");
+    assert!(b.items.len() == 43, "grown");
+}
+
+test("a store of a word into a small array, then a read") {
+    let v: Vec<int> = [1, 2, 3, 4];
+    assert!(byte_or_word(v, 4) == 1004, "the stored word");
+    assert!(byte_or_word(v, 2) == 7, "an old element");
+}
+
+test("byte arrays read on one branch only") {
+    let total = 0;
+    let k = 0;
+    while k < 50 {
+        let b = new Box([k], [k as byte, (k + 1) as byte]);
+        if k % 3 == 0 {
+            total = total + b.bytes[1] as int;
+        } else {
+            total = total + b.items[0];
+        }
+        k = k + 1;
+    }
+    assert!(total == 1242, "sum");
+}
