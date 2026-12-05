@@ -16,7 +16,10 @@ comptime {
 
 comptime {
     let text = read_text("tests/comptime/data/names.txt").ok() ?? "";
-    let names: Vec<string> = text.lines();
+    let names: Vec<string> = Vec::new();
+    for line in text.lines() {
+        names.push(line);
+    }
     return records(names);
 }
 
