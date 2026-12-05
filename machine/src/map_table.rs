@@ -12,7 +12,7 @@
 //! | `ix[0]` | `mask`: `cap - 1`, `cap` a power of two, at least [`MIN_CAP`] |
 //! | `ix[1]` | cells in use: live entries and tombstones |
 //! | `ix[2]` | live entries |
-//! | `ix[3]` | `0`, reserved |
+//! | `ix[3]` | the hash seed the cells were placed with ([`SEED`]) |
 //! | `ix[4..4 + 2cap]` | cells `{hash, ref}`: `ref` is `slot + 1`, `0` empty, `-1` a tombstone |
 //! | `ix[4 + 2cap..]` | one word per slot, in insertion order: its cell, or `-1` once removed |
 //!
@@ -25,17 +25,25 @@ use crate::memory::{Gc, Heap, ObjArray, Object};
 
 /// Header words before the cells.
 pub const HEADER: usize = 4;
+/// The header word holding the table's hash seed (`crate::hash_seed`):
+/// the process's seed when the table was made. A table probes with its
+/// own seed, so it reads back what it was filled with.
+pub const SEED: usize = 3;
 const MIN_CAP: usize = 8;
 const EMPTY: i64 = 0;
 const TOMB: i64 = -1;
 
-/// The probe start for hash `h`: the `key_index` fold (`home`), so float
-/// bit patterns, whose low bits are zero, spread too.
+/// The probe start for hash `h` in a table seeded with `seed`: the low
+/// bits of [`crate::hash_seed::mix`], so hashes that differ only in high
+/// bits (float bit patterns) or by small strides (tuples) still spread.
 #[inline(always)]
-pub fn home(h: i64, mask: usize) -> usize {
-    let h = h ^ (h >> 32);
-    let h = h ^ (h >> 16);
-    (h as u64 as usize) & mask
+pub fn home(h: i64, seed: u64, mask: usize) -> usize {
+    (crate::hash_seed::mix(h, seed) as usize) & mask
+}
+
+/// The seed table `ix` was made with.
+fn seed_of(ix: &[Value]) -> u64 {
+    ix[SEED].as_int() as u64
 }
 
 /// The smallest cell count (a power of two, at least [`MIN_CAP`]) that
@@ -74,9 +82,9 @@ fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut Vec<Value>, usize)> {
 }
 
 /// A fresh table with `cap` cells and room for `room` slots before its
-/// storage grows. Its words come zeroed from the allocator (large ones
-/// as fresh pages), so the empty cells cost no stores.
-fn fresh(cap: usize, room: usize) -> Vec<Value> {
+/// storage grows, seeded with `seed`. Its words come zeroed from the
+/// allocator (large ones as fresh pages), so the empty cells cost no stores.
+fn fresh(cap: usize, room: usize, seed: u64) -> Vec<Value> {
     let len = HEADER + 2 * cap;
     let mut words = vec![0u64; len + room];
     words.truncate(len);
@@ -85,6 +93,7 @@ fn fresh(cap: usize, room: usize) -> Vec<Value> {
     // the number `0`: same size, alignment and allocation.
     let mut ix = unsafe { Vec::from_raw_parts(words.as_mut_ptr().cast::<Value>(), words.len(), words.capacity()) };
     ix[0] = Value::from((cap - 1) as i64);
+    ix[SEED] = Value::from(seed as i64);
     ix
 }
 
@@ -93,7 +102,7 @@ fn fresh(cap: usize, room: usize) -> Vec<Value> {
 pub fn host_map_table(heap: &mut Heap, args: &[Value]) -> Value {
     // As `key_index::table`: no presize past 2^28 entries (wasm32).
     let n = arg(args, 0).as_int().clamp(0, 1 << 28) as usize;
-    let words = fresh(cap_for(n), n);
+    let words = fresh(cap_for(n), n, crate::hash_seed::seed());
     let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
     Value::from(obj.addr())
 }
@@ -118,7 +127,7 @@ fn string_eq(heap: &Heap, a: Value, b: Value) -> bool {
 /// The slot of the key equal to `k` (hash `h`) in `keys`, or `-1`.
 fn find(heap: &Heap, ix: &[Value], cap: usize, keys: &[Value], h: i64, k: Value, mode: i64) -> i64 {
     let mask = cap - 1;
-    let mut i = home(h, mask);
+    let mut i = home(h, seed_of(ix), mask);
     for _ in 0..cap {
         let r = ix[HEADER + 2 * i + 1].as_int();
         if r == EMPTY {
@@ -160,7 +169,8 @@ fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
     let slots = ix.len() - tail;
     // Room for the slots the new cells take before they grow again.
     let room = (cap / 2).max(slots + 1);
-    let mut out = fresh(cap, room);
+    let seed = seed_of(ix);
+    let mut out = fresh(cap, room, seed);
     let mask = cap - 1;
     let (head, slot_words) = ix.split_at(tail);
     let old_cells = &head[HEADER..];
@@ -176,7 +186,7 @@ fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
                 continue;
             };
             let h = old_cells[2 * c];
-            let mut i = home(h.as_int(), mask);
+            let mut i = home(h.as_int(), seed, mask);
             while cells[2 * i + 1].bits() != 0 {
                 i = (i + 1) & mask;
             }
@@ -206,7 +216,7 @@ fn add(ix: &mut Vec<Value>, cap: usize, h: i64) -> i64 {
         cap
     };
     let mask = cap - 1;
-    let mut i = home(h, mask);
+    let mut i = home(h, seed_of(ix), mask);
     loop {
         let r = ix[HEADER + 2 * i + 1].as_int();
         if r == EMPTY || r == TOMB {
@@ -285,7 +295,7 @@ pub fn host_map_probe(heap: &mut Heap, args: &[Value]) -> Value {
     };
     let (h, after) = (arg(args, 1).as_int(), arg(args, 2).as_int());
     let mask = cap - 1;
-    let mut i = home(h, mask);
+    let mut i = home(h, seed_of(ix), mask);
     let mut past = after < 0;
     for _ in 0..cap {
         let r = ix[HEADER + 2 * i + 1].as_int();

@@ -16,7 +16,7 @@ The index owns no keys. It maps keys to dense slot numbers `0, 1, 2, …` in ins
 
 All three are ordinary `Vec<int>`s: copy-on-write, counts and thread sends treat them like any other array. There is no `Object::KeyIndex`. A host native that writes the heap makes its `Vec` arguments unique first (the copy-on-write call summary marks every argument mutated).
 
-Probing is linear from `home(h)` (the hash's high bits folded into the low ones, so float bit patterns spread). The table grows when it would pass half full. Slots never move on their own: only `compact` renumbers them, after the owner has compacted its own `Vec`s with `retain` in the same order.
+Probing is linear from `home(h)`, the low bits of the hash mixed under the process's seed (see [Seeds](#seeds)). The table grows when it would pass half full. Slots never move on their own: only `compact` renumbers them, after the owner has compacted its own `Vec`s with `retain` in the same order.
 
 ## Natives
 
@@ -79,14 +79,14 @@ Source: `machine/src/map_table.rs`; native code's in-place ops are in
 | `ix[0]` | `mask`: `cap - 1`, `cap` a power of two, at least 8 |
 | `ix[1]` | cells in use: live entries and tombstones |
 | `ix[2]` | live entries |
-| `ix[3]` | `0`, reserved |
+| `ix[3]` | the seed its cells were placed with (`map_table::SEED`) |
 | `ix[4 .. 4 + 2cap]` | cells `{hash, ref}`: `ref` is `slot + 1`, `0` empty, `-1` a tombstone |
 | `ix[4 + 2cap ..]` | one word per slot, in insertion order: its cell, or `-1` once removed |
 
 The hash sits beside the slot in the cell, so a probe compares hashes on the
 cell's own cache line and reads a key only when the hash matches. The slot
 words give liveness and remove-by-slot without a probe. Probing is linear
-from the same `home(h)` as above. An insert that would take the cells past
+from `home(h)` as above, under the seed in `ix[3]`. An insert that would take the cells past
 half full, counting tombstones, rebuilds them at the size that keeps the
 live entries under half full (never smaller), keeping every slot's number.
 An insert reuses the first tombstone its probe passed. Only `map_compact`,
@@ -154,6 +154,25 @@ due and both `Vec`s have room. Growth (the table's rebuild and the two
 `Vec`s' reallocation) stays in the runtime: it is amortized, about 38
 instructions per new key at a million keys, and would be the same work in
 generated code.
+
+## Seeds
+
+A table never places a key at the low bits of its hash: `home(h)` is the
+low bits of `machine::hash_seed::mix(h, seed)`, the folded 128-bit product
+of `h ^ seed` and an odd constant (`MIX_K`). Hashes that differ only in high
+bits (float bit patterns), by a power-of-two stride, or by small amounts
+(tuple and derived hashes of small fields) still spread, and nobody who does
+not know the seed can choose keys that share one run of cells (#3119:
+before, `h ^ h>>32 ^ h>>16` sent every multiple of 2^22 + 64 to cell 0).
+
+The seed is drawn once per process (`hash_seed::seed`, from the standard
+library's OS-seeded `RandomState`), or read from `COIL_HASH_SEED` (decimal
+or `0x` hex) to repeat a run. A map table stores the seed it was made with
+in `ix[3]` and probes with that one, also after it grows, so a table always
+reads back what it was filled with. A `key_index` table uses the process's
+seed: no `const` can hold one, so it never outlives the process. Native
+code mixes in place (`coil-native` `map_home`: `imul` and `umulhi` of the
+key's hash xored with `ix[3]`).
 
 ## Measured (callgrind, 2026-11-02)
 

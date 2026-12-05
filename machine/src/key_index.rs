@@ -29,13 +29,15 @@ const EMPTY: i64 = 0;
 const REMOVED: i64 = -1;
 const MIN_CAP: usize = 8;
 
-/// The probe start for hash `h`: its high bits folded into the low ones
-/// the mask keeps (float hashes are bit patterns with zero low bits).
+/// The probe start for hash `h`: the low bits of
+/// [`crate::hash_seed::mix`] under the process's seed, so hashes that
+/// differ only in high bits (float bit patterns) or by small strides still
+/// spread, and nobody can pick keys that share a cell chain. An index lives
+/// in one process (a `const` cannot hold one), so the process's seed is
+/// the one every probe of it uses.
 #[inline(always)]
 fn home(h: i64, mask: usize) -> usize {
-    let h = h ^ (h >> 32);
-    let h = h ^ (h >> 16);
-    (h as u64 as usize) & mask
+    (crate::hash_seed::mix(h, crate::hash_seed::seed()) as usize) & mask
 }
 
 /// The smallest table size (a power of two, at least [`MIN_CAP`]) that
