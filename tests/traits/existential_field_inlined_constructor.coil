@@ -1,0 +1,43 @@
+// A static constructor that packs a value into a trait-typed field keeps
+// the pack when it is spliced into its caller: the field holds the trait
+// object, so a method called on it later dispatches.
+use tests::assert;
+
+trait Sum<A> {
+    fn total(A self) -> int {}
+}
+
+class P {
+    pub a: int,
+    pub b: int,
+}
+
+impl Sum for P {
+    fn total(P self) -> int {
+        return self.a + self.b;
+    }
+}
+
+fn mk(int n) -> P {
+    return new P(n, 7);
+}
+
+class Holder {
+    n: int,
+    sum: Sum,
+}
+
+impl Holder {
+    pub static fn new(int n) -> Holder {
+        return new Holder(n, mk(n));
+    }
+
+    pub fn total() -> int {
+        return self.n + self.sum.total();
+    }
+}
+
+fn main() {
+    let h = Holder::new(2);
+    assert!(h.total() == 11);
+}
