@@ -112,9 +112,14 @@ of up to 16 bytes) becomes three locals: the source string, the offset and
 the length. The rewritten `let` clamps and checks character boundaries as
 `slice_bytes` does (an offset inside a character takes the `Err` literal),
 and `f[i]` outside the piece traps as it did. Any other use (a call, a
-store, a return, a comparison with a non-literal) keeps `f` a string: a
-callee that only reads its string argument does not take the three words
-yet (step 3b).
+store, a return, a comparison with a non-literal) keeps `f` a string. A
+copy `let p = f` that is itself only read splits with it, which is what a
+spliced callee's parameter is: a call passing a slice (or a local bound to
+one) to a callee that only reads that parameter is weighed as `#[inline]`
+and may splice its loop (`hir_inline_round`, step 3b). A slice passed
+straight from a call, `g(cut(s, a, e))`, does not split: the inliner does
+not hoist a nested call with a heap result, so `cut` stays a call there;
+bind it with `let` first.
 
 **Readonly class locals** (`hir::readonly_sroa`, after HIR inlining,
 #1562): a `let p = new P(..)` of a non-generic `readonly class` with 1 to
