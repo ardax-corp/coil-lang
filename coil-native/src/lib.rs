@@ -1007,18 +1007,48 @@ fn define_all<M: Module>(
     Ok(Ok((ids, defined, sites)))
 }
 
-/// Whether the natural loop of the back edge `src` -> `header` (the
-/// blocks that reach `src` without passing `header`) has an op that may
-/// allocate, or a call (its callee may).
-fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
+/// Arrays made before a loop (the blocks of a natural loop of an edge back
+/// in block order) that the loop reads, writes or measures. Their views are taken
+/// where they are defined, not lazily at their first access: a lazy view
+/// is tested for "not taken yet" at every access, and in a loop that test
+/// and its view variables run every iteration (#3115).
+fn indexed_in_loop(f: &MirFunc) -> HashSet<ValueId> {
+    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut out = HashSet::new();
+    for (i, blk) in f.blocks.iter().enumerate() {
+        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
+            let body = loop_body(f, t, blk.id);
+            let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
+            // An array made in the loop takes its view where it is made,
+            // in the loop, either way: it stays lazy.
+            let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
+            out.extend(insts().filter_map(|inst| match inst {
+                MirInst::Index { array, .. }
+                | MirInst::ArrayLen { array, .. }
+                | MirInst::CowIndex { array, .. }
+                | MirInst::StoreIndex { array, .. } => Some(*array).filter(|a| !made.contains(a)),
+                _ => None,
+            }));
+        }
+    }
+    out
+}
+
+/// The blocks `blk` may jump to.
+fn block_targets(blk: &compiler::native_mir::MirBlock) -> Vec<BlockId> {
+    match &blk.term {
+        Some(Terminator::Jump { dest }) => vec![*dest],
+        Some(Terminator::Br { taken, not_taken, .. }) | Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
+        _ => Vec::new(),
+    }
+}
+
+/// The natural loop of the back edge `src` -> `header`: the blocks that
+/// reach `src` without passing `header`, and `header`.
+fn loop_body(f: &MirFunc, header: BlockId, src: BlockId) -> HashSet<BlockId> {
     let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
     for blk in &f.blocks {
-        let targets: Vec<BlockId> = match &blk.term {
-            Some(Terminator::Jump { dest }) => vec![*dest],
-            Some(Terminator::Br { taken, not_taken, .. }) | Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
-            _ => Vec::new(),
-        };
-        for t in targets {
+        for t in block_targets(blk) {
             preds.entry(t).or_default().push(blk.id);
         }
     }
@@ -1029,6 +1059,14 @@ fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
             work.extend(preds.get(&b).into_iter().flatten().copied());
         }
     }
+    body
+}
+
+/// Whether the natural loop of the back edge `src` -> `header` (the
+/// blocks that reach `src` without passing `header`) has an op that may
+/// allocate, or a call (its callee may).
+fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
+    let body = loop_body(f, header, src);
     f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts).any(|inst| match inst {
         // A byte read in place.
         MirInst::HostInvoke { native_id, .. } if *native_id == common::STRING_BYTE_AT_ID => false,
@@ -6163,7 +6201,13 @@ impl<'a> Lower<'a> {
             }
         }
         let in_place = machine::native::array_slots().inline_view;
-        self.lazy_views = self.views.keys().copied().filter(|v| !(in_place && self.byte_read.contains(v) && !self.stored.contains(v))).collect();
+        let in_loop = indexed_in_loop(f);
+        self.lazy_views = self
+            .views
+            .keys()
+            .copied()
+            .filter(|v| !in_loop.contains(v) && !(in_place && self.byte_read.contains(v) && !self.stored.contains(v)))
+            .collect();
         let entry = self.b.current_block().expect("entry block");
         let params: Vec<_> = self.b.block_params(entry)[usize::from(self.is_pad)..].to_vec();
         // The context lives in the pinned register for the whole body, so it
@@ -6852,7 +6896,7 @@ impl<'a> Lower<'a> {
                 self.b.ins().brif(unknown, refill, &[], helper, &[]);
                 self.b.set_cold_block(refill);
                 self.b.switch_to_block(refill);
-                self.fill_view(f, *array);
+                self.fill_view(f, *array, false);
                 let state = self.b.use_var(ok_var);
                 let known = self.view_has_len(state);
                 let n = self.b.use_var(len);
@@ -8769,7 +8813,7 @@ impl<'a> Lower<'a> {
             self.b.def_var(len, zero);
             return;
         }
-        self.fill_view(f, v);
+        self.fill_view(f, v, true);
     }
 
     /// Take `array`'s word view again when it was dropped (an op that may
@@ -8783,18 +8827,22 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(unknown, fill, &[], have, &[]);
         self.b.set_cold_block(fill);
         self.b.switch_to_block(fill);
-        self.fill_view(f, array);
+        self.fill_view(f, array, false);
         self.b.ins().jump(have, &[]);
         self.b.switch_to_block(have);
     }
 
     /// `v`'s word view, from the runtime ([`machine::native::coil_native_view`]),
     /// or read in place for a load's view ([`Self::inline_view`]).
-    fn fill_view(&mut self, f: &MirFunc, v: ValueId) {
+    /// At `v`'s definition (`at_def`) an eager word view of an array a
+    /// loop indexes comes from the runtime call: its in-place blocks before
+    /// the loop cost the loop registers (#3115). A view taken again after
+    /// it was dropped, or a lazy or byte read's, is read in place.
+    fn fill_view(&mut self, f: &MirFunc, v: ValueId, at_def: bool) {
         let Some(&(ok, ptr, len)) = self.views.get(&v) else {
             return;
         };
-        if !self.stored.contains(&v) && machine::native::array_slots().inline_view {
+        if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && machine::native::array_slots().inline_view {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);
             let (st, p, n) = self.inline_view(a);
@@ -9980,7 +10028,7 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(unknown, refill, &[], slow, &[]);
         self.b.set_cold_block(refill);
         self.b.switch_to_block(refill);
-        self.fill_view(f, array);
+        self.fill_view(f, array, false);
         let c = self.view_has(array, i, store);
         self.b.ins().brif(c, fast, &[], slow, &[]);
         (fast, slow, join)
@@ -10845,6 +10893,31 @@ mod tests {
     /// `f(v0)`: pin `v0`, share it, pin it again and unpin twice, the
     /// inner unpin with the outer pin's word; returns the share's word, or
     /// with `second`, what the second pin said.
+    /// An array indexed in a loop, against one indexed on a path with no
+    /// loop: only the first has its view taken eagerly (#3115).
+    #[test]
+    fn an_array_indexed_in_a_loop_takes_its_view_eagerly() {
+        let mut f = MirFunc::new("f");
+        f.blocks.clear();
+        f.types = vec![MirTy::HeapRef, MirTy::HeapRef, MirTy::Bool, MirTy::I64, MirTy::I64, MirTy::I64];
+        f.params = vec![ValueId(0), ValueId(1), ValueId(2)];
+        f.ret_ty = Some(MirTy::I64);
+        let (v, b) = (ValueId, BlockId);
+        let mut b0 = MirBlock::new(b(0));
+        b0.insts.push(MirInst::Const { dest: v(5), c: compiler::native_mir::MirConst::I64(0) });
+        b0.term = Some(Terminator::Br { cond: v(2), taken: b(1), not_taken: b(2) });
+        let mut b1 = MirBlock::new(b(1));
+        b1.insts.push(MirInst::Index { dest: v(3), array: v(0), index: v(5), unchecked: true });
+        b1.term = Some(Terminator::Br { cond: v(2), taken: b(1), not_taken: b(3) });
+        let mut b2 = MirBlock::new(b(2));
+        b2.insts.push(MirInst::Index { dest: v(4), array: v(1), index: v(5), unchecked: false });
+        b2.term = Some(Terminator::Jump { dest: b(3) });
+        let mut b3 = MirBlock::new(b(3));
+        b3.term = Some(Terminator::Return { lo: Some(v(5)), hi: None, more: Vec::new() });
+        f.blocks = vec![b0, b1, b2, b3];
+        assert_eq!(indexed_in_loop(&f), HashSet::from([v(0)]));
+    }
+
     fn pin_pair(second: bool) -> MirFunc {
         let mut f = MirFunc::new("f");
         f.blocks.clear();
