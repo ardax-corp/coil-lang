@@ -912,6 +912,17 @@ impl Pass {
             .collect();
         counted.extend(opaque_words(func).into_iter().filter(|v| !number_calls.contains(v) && !number_hosts.contains(v)));
         counted.extend(maybe_obj_words(func));
+        // A φ that merges an object word: on that way in it holds the
+        // object, whatever a number store does with it on another way.
+        let merges_object: HashSet<ValueId> = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match i {
+                MirInst::Phi { dest, args, .. } if args.iter().any(|(_, a)| pointers.contains(a) || heap_word(ty_of(func, *a))) => Some(*dest),
+                _ => None,
+            })
+            .collect();
         counted.extend(pointers);
         // An `int` word read from an object or handed back by a call may
         // be a pointer the types do not say (a pair's low word, a payload
@@ -960,7 +971,9 @@ impl Pass {
         let nums = used_as_numbers(func, returns_number);
         counted.retain(|v| !nums.contains(v));
         // A word a number store writes is a number by its static type,
-        // wherever else the frame uses it.
+        // wherever else the frame uses it, unless it merges an object word
+        // (a pair's low word: the Ok number one way, the error object
+        // another).
         let stored: HashSet<ValueId> = func
             .blocks
             .iter()
@@ -970,7 +983,7 @@ impl Pass {
                 _ => None,
             })
             .collect();
-        counted.retain(|v| !stored.contains(v));
+        counted.retain(|v| !stored.contains(v) || merges_object.contains(v));
         // A barrier's dest is the object the op before it made, from the
         // safepoint on; a barrier with none names no object.
         let barriers = barrier_pairs(func);
