@@ -799,14 +799,12 @@ impl Compiler {
         let plan = &emit.plan;
         if body.is_coro
             || !body.captures.is_empty()
-            || body.result_mode
             || !plan.ops.is_empty()
             || !plan.fn_refs.is_empty()
             || !plan.polyfns.is_empty()
             || !plan.coro_values.is_empty()
             || body.exprs.iter().any(|e| matches!(e.kind, HirKind::Lambda { .. }))
             || !plan.statics.is_empty()
-            || !plan.consts.is_empty()
             || !plan.par_loops.is_empty()
             || !emit.par_tail.is_empty()
         {
@@ -842,6 +840,16 @@ impl Compiler {
                 } => {}
                 HirKind::Bin { op, .. } if !matches!(op, BinOp::Overloaded(_)) => {}
                 HirKind::Un { .. } => {}
+                // A scalar `const` (`INT_MIN`): its value, which reads the
+                // same in any module. A string const stays a refusal.
+                HirKind::Global { .. } => {
+                    out.exprs[i].kind = HirKind::Lit(match plan.consts.get(&(i as u32))? {
+                        crate::const_fold::ConstValue::Int(v) => Lit::Int(*v),
+                        crate::const_fold::ConstValue::Float(v) => Lit::Float(*v),
+                        crate::const_fold::ConstValue::Bool(v) => Lit::Bool(*v),
+                        crate::const_fold::ConstValue::Str(_) => return None,
+                    });
+                }
                 HirKind::Make { kind, .. } => {
                     let kind = match kind {
                         MakeKind::Class(name) => MakeKind::Class(self.checker.resolve_class_key(name)?),
@@ -2733,8 +2741,17 @@ impl Compiler {
                     i.recv_box.is_some() || i.ground.as_ref().is_some_and(|g| g.boxed.iter().any(Option::is_some))
                 });
                 let natural = |t: &Option<Ty>| t.as_ref().map(|t| self.value_layout(t));
-                let same_abi = call.pair.is_none()
-                    && natural(&callee.ret) == Some(call.ret)
+                // A two-word result (`call.pair`) is the call's ABI only:
+                // spliced, the body's value takes the call's place, so its
+                // type is what must agree.
+                let ret_agrees = match call.pair {
+                    None => natural(&callee.ret) == Some(call.ret),
+                    Some(_) => {
+                        let close = |t: &Option<Ty>| t.as_ref().map(|t| apply_ty_prune(self.checker.subst(), t));
+                        close(&callee.ret).is_some() && close(&callee.ret) == close(&hir.expr(id).ty)
+                    }
+                };
+                let same_abi = ret_agrees
                     && callee.params.iter().zip(&call.params).all(|(&p, &l)| natural(&callee.local(p).ty) == Some(l));
                 let kept = if callee.params.len() != args.len()
                     || call.params.len() != args.len()
