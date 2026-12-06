@@ -134,6 +134,7 @@ impl Checker {
             current_module: String::new(),
             virtual_modules: VirtualModules::new(),
             scope_bindings: HashMap::new(),
+            used_bindings: HashSet::new(),
             disk_imports: HashSet::new(),
             unresolved_imports: HashMap::new(),
             module_item_names: HashMap::new(),
@@ -528,6 +529,7 @@ impl Checker {
     /// Reset scope bindings and inject the auto-prelude.
     pub fn inject_prelude_scope(&mut self) {
         self.scope_bindings.clear();
+        self.used_bindings.clear();
         for export in self.virtual_modules.prelude_exports() {
             let name = export.short_name().to_string();
             self.scope_bindings.insert(name, export);
@@ -618,15 +620,18 @@ impl Checker {
 
         let canonical = export.short_name().to_string();
         if local != canonical {
-            // `use prelude::ops::Eq as PreludeEq` frees the short name.
-            if self
-                .scope_bindings
-                .get(&canonical)
-                .is_some_and(|e| e == &export)
+            // `use prelude::ops::Eq as PreludeEq` frees the short name,
+            // unless a `use` bound it too (`use m::f; use m::f as g;`).
+            if !self.used_bindings.contains(&canonical)
+                && self
+                    .scope_bindings
+                    .get(&canonical)
+                    .is_some_and(|e| e == &export)
             {
                 self.scope_bindings.remove(&canonical);
             }
         }
+        self.used_bindings.insert(local.clone());
         self.scope_bindings.insert(local, export);
     }
 

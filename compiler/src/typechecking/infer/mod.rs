@@ -221,6 +221,9 @@ pub struct Checker {
     /// Short names currently in scope from the prelude and explicit
     /// `use` of virtual exports. Reset + re-injected each `check_program`.
     scope_bindings: HashMap<String, BuiltinExport>,
+    /// Names of [`Self::scope_bindings`] a `use` bound (not the
+    /// auto-prelude): an alias of the same export leaves them bound.
+    used_bindings: HashSet<String>,
 
     /// `use m::x` whose `x` was no value of `m` when the `use` ran: the
     /// local, its FQN and the placeholder variable it is bound to. A value
