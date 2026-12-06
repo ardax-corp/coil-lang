@@ -1,0 +1,33 @@
+// CPU: vector loops that read and store Vec<float32> (f32 storage) and
+// Vec<float> (words) together: one native loop per mix of layouts.
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+
+fn main() {
+    let n = 1000000;
+    let v: Vec<float32> = Vec::with_capacity(n);
+    let u: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        v.push((i % 1000) as float32 * 0.25);
+        u.push((i % 7) as float * 0.5);
+        i += 1;
+    }
+    let total = 0.0;
+    let r = 0;
+    while r < 50 {
+        let k = 0;
+        while k < n {
+            u[k] = u[k] * 0.5 + v[k] as float;
+            k += 1;
+        }
+        let k = 0;
+        while k < n {
+            total += v[k] as float * u[k];
+            k += 1;
+        }
+        r += 1;
+    }
+    let _ = write_all(stdout(), to_bytes(total.show()));
+}

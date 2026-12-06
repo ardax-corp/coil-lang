@@ -205,3 +205,42 @@ test("a float32 running sum and product round every step") {
     assert!((p as float) == 2.4475035667419434);
     assert!((s as float) != wide);
 }
+
+// One loop over `Vec<float32>` and `Vec<float>` storage reads each array
+// in its own layout, and stores into either.
+test("a vector loop mixes float32 and float storage") {
+    let n = 203;
+    let v: Vec<float32> = Vec::with_capacity(n);
+    let u: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        v.push((i % 11) as float32 * 0.1);
+        u.push(i as float * 0.5);
+        i += 1;
+    }
+    let total = 0.0;
+    let k = 0;
+    while k < n {
+        total += v[k] as float + u[k];
+        k += 1;
+    }
+    let expect = 0.0;
+    let j = 0;
+    for x in v {
+        expect = expect + ((x as float) + u[j]);
+        j += 1;
+    }
+    assert!(total == expect);
+    let k = 0;
+    while k < n {
+        u[k] = v[k] as float * 2.0;
+        k += 1;
+    }
+    assert!(u[3] == ((0.3 as float32) as float) * 2.0);
+    let k = 0;
+    while k < n {
+        v[k] = (u[k] + 1.0) as float32;
+        k += 1;
+    }
+    assert!(v[3] == ((((0.3 as float32) as float) * 2.0 + 1.0) as float32));
+}
