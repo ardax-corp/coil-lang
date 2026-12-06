@@ -1,0 +1,50 @@
+// A callee with an early `return;` that is spliced into its caller, which
+// forwards to a method: the arms meeting after the splice are a unit and a
+// call's word, which used to be an internal error "arm value" (#3117).
+use tests::assert;
+readonly class Box {
+    pub w: float,
+}
+
+class Painter {
+    pub numbers: Vec<float>,
+}
+
+fn fmax(float a, float b) -> float {
+    return if a > b {
+        a
+    } else {
+        b
+    };
+}
+
+impl Painter {
+    pub fn quad(float x0, float x1, int mode) {
+        self.quad_weighted(x0, x1, mode, 0.0);
+    }
+
+    pub fn quad_weighted(float x0, float x1, int mode, float weight) {
+        self.numbers.push(x0);
+        self.numbers.push(x1);
+        self.numbers.push(mode as float);
+        self.numbers.push(weight);
+    }
+
+    pub fn fill(Box b) {
+        if b.w <= 0.0 {
+            return;
+        }
+        self.quad(0.0, b.w, 2);
+    }
+
+    pub fn bar(float off, float room) {
+        let t = fmax(1.0, off / room);
+        self.fill(new Box(t));
+    }
+}
+
+test("an inlined early return and a forwarded call meet") {
+    let p = new Painter([]);
+    p.bar(1.0, 2.0);
+    assert!(p.numbers.len() == 4);
+}
