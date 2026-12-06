@@ -915,16 +915,14 @@ all`. Two changes take it to 675 KB (-39%) with the same instruction counts:
   windows-gnu drops none of this by `--gc-sections`: rustc puts no function of that
   target in its own section, and GNU ld keeps every `.pdata` entry, which names every
   function, so every archive member the runtime object references stays (#2907). There
-  a `coil package` executable that takes no `coil_ffi_link` gets trap stubs for the
-  libffi functions and `ffi_type`s the runtime names
-  (`coil_native::LIBFFI_STUB_FUNCTIONS` / `LIBFFI_STUB_TYPES`, through
-  `AotEntryPoints::libffi_stubs`), so the link resolves those references in the AOT
-  object and pulls no libffi member (the release runtime cross-linked with no FFI: 1,554 KB
-  -> 1,532 KB stripped). Not
-  for `--emit` objects and libraries, whose host may bring libffi, nor when a
-  `--link-static` library names an `ffi_` symbol or a `--link-arg` names `ffi`. A
-  runtime that imports one more libffi symbol pulls that member, which defines the
-  stubbed ones too: a duplicate-symbol link error, not a silent trap.
+  a `coil package` executable that takes no `coil_ffi_link` defines the libffi symbols
+  the runtime library imports (`coil_native::libffi_imports`: the `ffi_` symbols its
+  members that are not libffi's leave undefined; `AotEntryPoints::libffi_stubs`):
+  functions as traps, `ffi_type_*` zeroed. The link resolves the runtime's references
+  there and pulls no libffi member (the release runtime cross-linked with no FFI:
+  1,554 KB -> 1,532 KB stripped). Not for `--emit` objects and libraries, whose host
+  may bring libffi, nor when a `--link-static` library names an `ffi_` symbol or a
+  `--link-arg` names `ffi`.
 - **Size-trimmed std** (-300 KB): `scripts/build_runtime.sh` builds the release
   `libcoil_rt.a` on Linux with std rebuilt (`-Zbuild-std`, `RUSTC_BOOTSTRAP=1`
   on stable, needs `rust-src`): without std's backtrace symbolizer (`gimli`,

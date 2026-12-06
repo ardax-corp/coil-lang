@@ -342,8 +342,8 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         words("coil_aot_layout", machine::native::layout_fingerprint().to_le_bytes().to_vec())?;
         static_symbol_table(&mut module, statics)?;
         host_group_table(&mut module, bodies)?;
-        if !ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())? && entry.libffi_stubs {
-            libffi_stubs(&mut module)?;
+        if !ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())? {
+            libffi_stubs(&mut module, &entry.libffi_stubs)?;
         }
         define_entry_points(&mut module, entry, body_ids)?;
         let cie = module.isa().create_systemv_cie();
@@ -404,50 +404,58 @@ pub struct AotEntryPoints {
     /// The program's debug info: write DWARF for the code (function names,
     /// source lines) into the object. `None`: none.
     pub debug: Option<common::ProgramDebug>,
-    /// Define [`LIBFFI_STUB_FUNCTIONS`] and [`LIBFFI_STUB_TYPES`] when the
-    /// program needs no libffi (it makes no FFI call, or takes
-    /// `coil_ffi_link_linked`), so the link pulls none of libffi's archive
-    /// members in for the runtime's references to them. For an executable
-    /// whose linker cannot drop the unused runtime code that holds those
-    /// references: windows-gnu, where GNU ld keeps every `.pdata` entry
-    /// and so every function (#2907). Never for an object a host links,
-    /// which may bring its own libffi, nor when a library linked in uses
-    /// libffi.
-    pub libffi_stubs: bool,
+    /// The libffi symbols to define in the object when the program needs no
+    /// libffi (it makes no FFI call, or takes `coil_ffi_link_linked`): the
+    /// runtime library's imports ([`libffi_imports`]). Functions trap,
+    /// `ffi_type_*` are zeroed. The link then resolves the runtime's
+    /// references to them here and pulls none of libffi's archive members:
+    /// for an executable whose linker cannot drop the unused runtime code
+    /// that holds them, windows-gnu, where GNU ld keeps every `.pdata`
+    /// entry and so every function (#2907). Empty for an object a host
+    /// links, which may bring its own libffi, and when a library linked in
+    /// uses libffi.
+    pub libffi_stubs: Vec<String>,
 }
 
-/// The libffi functions the runtime library calls (`ffi::call`,
-/// `ffi::closure`): what [`AotEntryPoints::libffi_stubs`] defines, each as a
-/// trap. A runtime that imports one more makes the link pull its libffi
-/// member, which defines these too: a duplicate-symbol link error, not a
-/// silent trap.
-pub const LIBFFI_STUB_FUNCTIONS: &[&str] = &["ffi_call", "ffi_closure_alloc", "ffi_closure_free", "ffi_prep_cif", "ffi_prep_cif_var", "ffi_prep_closure_loc"];
+/// The `ffi_` symbols the runtime library `archive` imports from libffi:
+/// those a member that defines no `ffi_` symbol (one not of libffi)
+/// leaves undefined. Sorted, once each.
+pub fn libffi_imports(archive: &[u8]) -> Result<Vec<String>, String> {
+    use object::read::archive::ArchiveFile;
+    use object::{Object, ObjectSymbol};
+    let ar = ArchiveFile::parse(archive).map_err(|e| format!("cannot read the runtime library: {e}"))?;
+    let mut names = std::collections::BTreeSet::new();
+    for member in ar.members() {
+        let member = member.map_err(|e| format!("cannot read the runtime library: {e}"))?;
+        // Import-library members and the like are no objects to read.
+        let Ok(data) = member.data(archive) else { continue };
+        let Ok(file) = object::File::parse(data) else { continue };
+        let ffi = |s: &object::Symbol| s.name().ok().filter(|n| n.starts_with("ffi_")).map(str::to_string);
+        if file.symbols().any(|s| !s.is_undefined() && ffi(&s).is_some()) {
+            continue;
+        }
+        names.extend(file.symbols().filter(|s| s.is_undefined()).filter_map(|s| ffi(&s)));
+    }
+    Ok(names.into_iter().collect())
+}
 
-/// The libffi `ffi_type`s the runtime library names: what
-/// [`AotEntryPoints::libffi_stubs`] defines, zeroed.
-pub const LIBFFI_STUB_TYPES: &[&str] = &[
-    "ffi_type_void",
-    "ffi_type_uint8",
-    "ffi_type_sint8",
-    "ffi_type_uint16",
-    "ffi_type_sint16",
-    "ffi_type_uint32",
-    "ffi_type_sint32",
-    "ffi_type_uint64",
-    "ffi_type_sint64",
-    "ffi_type_float",
-    "ffi_type_double",
-    "ffi_type_pointer",
-];
-
-/// Define every [`LIBFFI_STUB_FUNCTIONS`] as a trap and every
-/// [`LIBFFI_STUB_TYPES`] as a zeroed `ffi_type` in `module`.
-fn libffi_stubs<M: Module>(module: &mut M) -> Result<(), String> {
+/// Define every name of `names` in `module`: an `ffi_type_*` as a zeroed
+/// `ffi_type`, any other as a function that traps.
+fn libffi_stubs<M: Module>(module: &mut M, names: &[String]) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    for name in LIBFFI_STUB_FUNCTIONS {
+    for name in names {
+        if name.starts_with("ffi_type_") {
+            // size_t size; unsigned short alignment, type; ffi_type **elements.
+            let mut d = cranelift_module::DataDescription::new();
+            d.define_zeroinit(24);
+            d.set_align(8);
+            let id = module.declare_data(name, Linkage::Export, false, false).map_err(e)?;
+            module.define_data(id, &d).map_err(e)?;
+            continue;
+        }
         let sig = module.make_signature();
         let id = module.declare_function(name, Linkage::Export, &sig).map_err(e)?;
         ctx.func.signature = sig;
@@ -459,14 +467,6 @@ fn libffi_stubs<M: Module>(module: &mut M) -> Result<(), String> {
         b.finalize(fcfg);
         module.define_function(id, &mut ctx).map_err(|err| format!("cranelift `{name}` stub: {err:?}"))?;
         module.clear_context(&mut ctx);
-    }
-    for name in LIBFFI_STUB_TYPES {
-        // size_t size; unsigned short alignment, type; ffi_type **elements.
-        let mut d = cranelift_module::DataDescription::new();
-        d.define_zeroinit(24);
-        d.set_align(8);
-        let id = module.declare_data(name, Linkage::Export, false, false).map_err(e)?;
-        module.define_data(id, &d).map_err(e)?;
     }
     Ok(())
 }
@@ -845,7 +845,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: false };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;

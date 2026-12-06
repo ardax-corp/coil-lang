@@ -69,7 +69,8 @@ fn refused_exit(refused: &[(String, String)]) -> ! {
 /// The object for the program: native code, its tables and `package`.
 /// `Err` when the backend fails; a body it refuses ends the run.
 #[cfg(not(target_family = "wasm"))]
-fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8]) -> Result<coil_native::AotObject, String> {
+/// `libffi_stubs`: `coil_native::AotEntryPoints::libffi_stubs`.
+fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], libffi_stubs: Vec<String>) -> Result<coil_native::AotObject, String> {
     let debug = pipeline.program_debug_full();
     let mut pcs: std::collections::HashMap<String, u32> = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     if bodies.iter().any(|b| b.name == coil_native::START_NAME) {
@@ -96,7 +97,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         main: pipeline.main_offset().is_some(),
         exports: pipeline.exports(),
         debug: dwarf.then(|| debug.clone()),
-        libffi_stubs: cfg!(windows) && link.emit == Emit::Exe && !links_libffi(link),
+        libffi_stubs,
     };
     let object = coil_native::aot(bodies, &pcs, &linked, linked.len() == declared, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
     if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
@@ -110,10 +111,23 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
     Ok(object)
 }
 
+/// What an executable linked with the runtime library `rt` stubs of
+/// libffi when its program needs none
+/// (`coil_native::AotEntryPoints::libffi_stubs`): on Windows, every libffi
+/// symbol `rt` imports, unless a library or argument `link` adds may use
+/// libffi itself. Elsewhere the linker drops libffi unaided.
+#[cfg(not(target_family = "wasm"))]
+fn libffi_stubs(rt: &Path, link: &LinkInputs) -> Result<Vec<String>, String> {
+    if !cfg!(windows) || links_libffi(link) {
+        return Ok(Vec::new());
+    }
+    let lib = fs::read(rt).map_err(|e| format!("cannot read `{}`: {e}", rt.display()))?;
+    coil_native::libffi_imports(&lib)
+}
+
 /// Whether a library or argument `link` adds to the executable may use
 /// libffi: a static library that names an `ffi_` symbol, or a linker
-/// argument that names `ffi`. Such a link keeps libffi's real definitions
-/// (`coil_native::AotEntryPoints::libffi_stubs`).
+/// argument that names `ffi`. Such a link keeps libffi's real definitions.
 #[cfg(not(target_family = "wasm"))]
 fn links_libffi(link: &LinkInputs) -> bool {
     link.args.iter().any(|a| a.contains("ffi")) || link.statics.iter().any(|s| fs::read(&s.path).map_or(true, |lib| lib.windows(4).any(|w| w == b"ffi_")))
@@ -167,12 +181,12 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         }
         exit(1);
     };
-    let object = match aot_object(pipeline, bodies, link, package) {
-        Ok(o) => o,
-        Err(e) => return fallback(e),
-    };
     let rt = match runtime_library() {
         Ok(p) => p,
+        Err(e) => return fallback(e),
+    };
+    let object = match libffi_stubs(&rt, link).and_then(|stubs| aot_object(pipeline, bodies, link, package, stubs)) {
+        Ok(o) => o,
         Err(e) => return fallback(e),
     };
     if runtime_is_debug_build(&rt) {
@@ -196,7 +210,8 @@ fn link_aot_executable(_: &Pipeline, _: &[compiler::native_mir::NativeBody], _: 
 /// and say how to link it.
 #[cfg(not(target_family = "wasm"))]
 fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], output: &str) {
-    let object = match aot_object(pipeline, bodies, link, package) {
+    // A host links the object, and may bring its own libffi: no stubs.
+    let object = match aot_object(pipeline, bodies, link, package, Vec::new()) {
         Ok(o) => o,
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
