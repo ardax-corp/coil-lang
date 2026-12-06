@@ -22,6 +22,11 @@ pub(crate) fn vload_lanes(arr: &ObjArray, reg: &mut [u64; common::simd::LANES], 
         for (i, lane) in reg.iter_mut().enumerate() {
             *lane = u64::from(unsafe { *bytes.get_unchecked(base + i) });
         }
+    } else if let Some(singles) = arr.singles() {
+        // A packed `Vec<float32>`: each single widened to its double.
+        for (lane, &x) in reg.iter_mut().zip(&singles[base..base + n]) {
+            *lane = f64::from(x).to_bits();
+        }
     } else {
         for (i, v) in arr.iter().skip(base).take(n).enumerate() {
             reg[i] = v.bits();
@@ -477,6 +482,8 @@ impl VloopWide {
                                 out.iter_mut().zip(&src[base..base + n]).for_each(|(o, &b)| *o = u64::from(b));
                             } else if let Some(src) = arr.words() {
                                 out.iter_mut().zip(&src[base..base + n]).for_each(|(o, w)| *o = w.bits());
+                            } else if let Some(src) = arr.singles() {
+                                out.iter_mut().zip(&src[base..base + n]).for_each(|(o, &x)| *o = f64::from(x).to_bits());
                             } else {
                                 out.iter_mut().zip(arr.iter().skip(base)).for_each(|(o, w)| *o = w.bits());
                             }
