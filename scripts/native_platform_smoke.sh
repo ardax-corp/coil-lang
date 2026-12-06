@@ -113,7 +113,7 @@ aot() {
     fi
 }
 
-aot "$work/aot$ext" "COIL_RT_LIB=$bin/libcoil_rt.a"
+aot "$work/aot$ext" "COIL_RT_LIB=$bin/libcoil.a"
 check "AOT executable" "$work/aot$ext"
 
 # What ships must run where no toolchain is installed: every test above has
@@ -143,10 +143,25 @@ if [[ -n "$ext" ]]; then
     check "AOT executable with only Windows on PATH" env PATH="$(cygpath -u "$WINDIR")/System32" "$work/aot$ext"
 fi
 
-# As a release does it: the runtime inside `coil`, with none beside it.
+# As a release archive ships it: `libcoil.a` beside `coil`, no COIL_RT_LIB.
+mkdir "$work/shipped"
+cp "$coil" "$work/shipped/coil$ext"
+cp "$bin/libcoil.a" "$work/shipped/libcoil.a"
+release_coil="$coil"
+coil="$work/shipped/coil$ext"
+said="$(env -u COIL_RT_LIB "$coil" package --root "$stdlib" "$work/app.coil" -o "$work/shipped-aot$ext" 2>&1)"
+echo "$said"
+if [[ "$said" != *shipped*libcoil.a* ]]; then
+    echo "::error::coil package did not link the libcoil.a beside it"
+    exit 1
+fi
+check "AOT executable from the runtime beside coil" "$work/shipped-aot$ext"
+coil="$release_coil"
+
+# A `coil` copied on its own: the runtime inside it, with none beside it.
 mkdir "$work/release"
 cp "$coil" "$work/release/coil$ext"
-"$(command -v python3 || command -v python)" scripts/embed_runtime.py "$work/release/coil$ext" "$bin/libcoil_rt.a"
+"$(command -v python3 || command -v python)" scripts/embed_runtime.py "$work/release/coil$ext" "$bin/libcoil.a"
 coil="$work/release/coil$ext"
 aot "$work/embedded$ext" "XDG_CACHE_HOME=$work/cache"
 check "AOT executable from the embedded runtime" "$work/embedded$ext"

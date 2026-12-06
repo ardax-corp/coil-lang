@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the release `libcoil_rt.a` that `coil package` links AOT executables
+# Build the release `libcoil.a` that `coil package` links AOT executables
 # with, and copy it to target/release/ (or $CARGO_TARGET_DIR/release/).
 #
 # On Linux std is rebuilt for it (`-Zbuild-std`, through
@@ -38,8 +38,8 @@ if [ "$small" = 0 ]; then
         RUSTC_BOOTSTRAP=1 RUSTFLAGS="${RUSTFLAGS:-} -Zfunction-sections=yes" \
           cargo build --release -p coil-rt --target-dir "$target_dir/rt-sections"
         mkdir -p "$target_dir/release"
-        cp "$target_dir/rt-sections/release/libcoil_rt.a" "$target_dir/release/libcoil_rt.a"
-        echo "built $target_dir/release/libcoil_rt.a (a section per function)"
+        cp "$target_dir/rt-sections/release/libcoil.a" "$target_dir/release/libcoil.a"
+        echo "built $target_dir/release/libcoil.a (a section per function)"
         exit 0
       fi
       ;;
@@ -60,5 +60,5 @@ RUSTC_BOOTSTRAP=1 RUSTFLAGS="$flags" cargo build --release -p coil-rt \
   --target "$host" --target-dir "$target_dir/rt-small"
 
 mkdir -p "$target_dir/release"
-cp "$target_dir/rt-small/$host/release/libcoil_rt.a" "$target_dir/release/libcoil_rt.a"
-echo "built $target_dir/release/libcoil_rt.a (std rebuilt for size)"
+cp "$target_dir/rt-small/$host/release/libcoil.a" "$target_dir/release/libcoil.a"
+echo "built $target_dir/release/libcoil.a (std rebuilt for size)"

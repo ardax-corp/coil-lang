@@ -779,11 +779,15 @@ the [JIT runner](#jit-runner) instead):
    `coil_aot_refused_count` (bodies left out), `coil_aot_package` /
    `coil_aot_package_len` (the program's data, below), and imports the runtime helpers
    by name (`machine::native::helper_symbols()`, all `#[unsafe(no_mangle)]`).
-2. `cc` links `program.o` with `libcoil_rt.a` (the `coil-rt` staticlib): `COIL_RT_LIB`,
-   else the copy embedded at the end of `coil` (`scripts/embed_runtime.py`, which the
-   release workflow runs: the library, its length, `COILRT\0\1`), written once to
-   `<cache>/runtime/<sha256 prefix>/` (`package_app::embedded_runtime`), else the file
-   beside `coil` (a cargo build). `--strip-symbols` (`debug` by default, `none`, `all`)
+2. `cc` links `program.o` with `libcoil.a` (the `coil-rt` staticlib, `[lib] name =
+   "coil"`; `package_app::find_runtime`): `COIL_RT_LIB`, else `libcoil.a` beside `coil`
+   (what a release archive ships, and a cargo build's `target/<profile>/`), else the copy
+   embedded at the end of `coil` (`scripts/embed_runtime.py`, which the release workflow
+   also runs, so a `coil` copied on its own still links: the library, its length,
+   `COILRT\0\1`), written once to `<cache>/runtime/<sha256 prefix>/`
+   (`package_app::embedded_runtime`), else a `libcoil_rt.a` beside `coil`, the name
+   before the rename, which comes after the embedded copy so a stale one does not shadow
+   it. `--strip-symbols` (`debug` by default, `none`, `all`)
    sets what the linker strips: the DWARF (the runtime's, and the program's, which
    `none` keeps for a native debugger: embedding.md, phase 6), then the symbol table.
    Coil's backtraces read the program's own line table (`-g`), so stripping keeps them. The object
@@ -808,7 +812,7 @@ its `startup` is empty and its `main` is `__start`, so the driver calls one body
 nothing. A panic's backtrace leaves `__start`'s frame out (`Locator::native_site_line`).
 The JIT runner and `coil FILE` keep the startup list.
 
-`--emit` stops before the link. `--emit obj` writes the object: `cc app.o libcoil_rt.a`
+`--emit` stops before the link. `--emit obj` writes the object: `cc app.o libcoil.a`
 makes the program, with your own objects beside it. `--emit lib` adds the object to a copy
 of the runtime library with `ar` (`AR`), one input for the link. A program with a `main`
 makes a Coil program, as before. One without is a library for a host application whose own
@@ -822,10 +826,10 @@ symbols for that link. `coil package` prints the link line.
 A body native code refuses is an error naming it and why, at package time on both kinds
 of executable. No source program reaches one today: parameters, captures, generator
 arguments and live words have no limit in native code, and the corpus reports no
-refusal. If the object or the link fails (no `cc`, no `libcoil_rt.a`) the package fails
+refusal. If the object or the link fails (no `cc`, no `libcoil.a`) the package fails
 and says so: the runner is several times larger, so it is packaged only with `--no-aot`.
 On Windows `cc` is a mingw toolchain's. A runtime library built in debug carries
-`coil-rt profile: debug;` (`coil_rt::PROFILE_MARK`), and `coil package` warns when it
+`coil-rt profile: debug;` (`PROFILE_MARK` in `coil-rt`), and `coil package` warns when it
 links one. On Linux and Windows the link uses lld when `cc -fuse-ld=lld` works, else
 the default linker; a `--link-arg` naming `-fuse-ld` picks it instead. On Linux lld is
 about 40 KB smaller. On windows-gnu it is what drops unreached code at all: GNU ld's PE
@@ -930,7 +934,7 @@ all`. Two changes take it to 675 KB (-39%) with the same instruction counts:
   may bring libffi, nor when a `--link-static` library names an `ffi_` symbol or a
   `--link-arg` names `ffi`.
 - **Size-trimmed std** (-300 KB): `scripts/build_runtime.sh` builds the release
-  `libcoil_rt.a` on Linux with std rebuilt (`-Zbuild-std`, `RUSTC_BOOTSTRAP=1`
+  `libcoil.a` on Linux with std rebuilt (`-Zbuild-std`, `RUSTC_BOOTSTRAP=1`
   on stable, needs `rust-src`): without std's backtrace symbolizer (`gimli`,
   `addr2line`, demangling; Coil backtraces come from the program's line table), std
   optimized for size, and `-C force-unwind-tables=no` (the runtime is
@@ -988,7 +992,7 @@ archive is the build tool's job (spool); the compiler takes paths only.
   linked and hands them to `coil_native::aot`.
 - The object imports each symbol and defines `coil_static_syms` (one
   `machine::StaticSymbol` per function: stem, symbol, address) and
-  `coil_static_sym_count`; `cc` links `program.o`, the archives, `libcoil_rt.a`, then
+  `coil_static_sym_count`; `cc` links `program.o`, the archives, `libcoil.a`, then
   the link arguments.
 - `coil-rt`'s start installs the table (`machine::install_static_symbols`).
   `resolve_library` answers a linked stem with the executable itself, before the dload

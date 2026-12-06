@@ -165,8 +165,8 @@ fn with_native_start(_: &mut Pipeline, bodies: &[compiler::native_mir::NativeBod
     (bodies.to_vec(), program.clone())
 }
 
-/// [`aot_object`], then `cc` with the runtime library (`libcoil_rt.a`
-/// beside `coil`, or `COIL_RT_LIB`). Returns the image, how many functions
+/// [`aot_object`], then `cc` with the runtime library ([`find_runtime`],
+/// or `COIL_RT_LIB`). Returns the image, how many functions
 /// compiled and the runtime used. A host that cannot link one fails the
 /// package: the JIT runner is several times larger, so it is packaged only
 /// when asked for (`--no-aot`).
@@ -452,34 +452,58 @@ impl StripSymbols {
     }
 }
 
-/// What `rustc` names `coil-rt`'s static library for this target: Windows
-/// has two, and the GNU one, which releases build, is named as on Unix.
+/// What `rustc` names `coil-rt`'s static library (`[lib] name = "coil"`)
+/// for this target: Windows has two, and the GNU one, which releases build,
+/// is named as on Unix.
 #[cfg(not(target_family = "wasm"))]
-const RUNTIME_LIB: &str = if cfg!(target_env = "msvc") { "coil_rt.lib" } else { "libcoil_rt.a" };
+pub const RUNTIME_LIB: &str = if cfg!(target_env = "msvc") { "coil.lib" } else { "libcoil.a" };
 
-/// [`RUNTIME_LIB`]: `COIL_RT_LIB`, else the copy embedded in this binary
-/// (written to the cache on first use), else the file beside it.
+/// The runtime library's name before it was renamed to [`RUNTIME_LIB`]: a
+/// copy beside an older install is still used, after the embedded one.
+#[cfg(not(target_family = "wasm"))]
+const LEGACY_RUNTIME_LIB: &str = if cfg!(target_env = "msvc") { "coil_rt.lib" } else { "libcoil_rt.a" };
+
+/// The runtime `coil package` links with: `COIL_RT_LIB`, else
+/// [`find_runtime`] for this binary.
 #[cfg(not(target_family = "wasm"))]
 fn runtime_library() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("COIL_RT_LIB") {
         return Ok(PathBuf::from(p));
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot resolve current executable: {e}"))?;
-    if let Some(cache) = compiler::comptime_cache::user_cache_root()
-        && let Some(lib) = embedded_runtime(&exe, &cache.join("runtime"))?
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let cache = compiler::comptime_cache::user_cache_root().map(|c| c.join("runtime"));
+    find_runtime(&exe, cache.as_deref())
+}
+
+/// The runtime for the `coil` at `exe`: [`RUNTIME_LIB`] beside it (what a
+/// release archive ships), else the copy embedded in it (written to `cache`
+/// on first use), else [`LEGACY_RUNTIME_LIB`] beside it. The legacy name
+/// comes after the embedded copy, so a stale file a newer `coil` was
+/// installed over does not shadow the runtime it carries.
+#[cfg(not(target_family = "wasm"))]
+pub fn find_runtime(exe: &Path, cache: Option<&Path>) -> Result<PathBuf, String> {
+    let beside = exe.with_file_name(RUNTIME_LIB);
+    if beside.is_file() {
+        return Ok(beside);
+    }
+    if let Some(cache) = cache
+        && let Some(lib) = embedded_runtime(exe, cache)?
     {
         return Ok(lib);
     }
-    let lib = exe.with_file_name(RUNTIME_LIB);
-    if lib.is_file() {
-        Ok(lib)
-    } else {
-        Err(format!("the native runtime `{}` is not installed", lib.display()))
+    let legacy = exe.with_file_name(LEGACY_RUNTIME_LIB);
+    if legacy.is_file() {
+        return Ok(legacy);
     }
+    Err(format!(
+        "the native runtime `{}` is not installed (a coil release ships it beside `coil`; set COIL_RT_LIB to use another)",
+        beside.display()
+    ))
 }
 
 /// Whether the runtime library at `rt` is a debug build: it carries
-/// `coil_rt::PROFILE_MARK` with `debug`.
+/// `PROFILE_MARK` (in `coil-rt`) with `debug`.
 #[cfg(not(target_family = "wasm"))]
 fn runtime_is_debug_build(rt: &Path) -> bool {
     const MARK: &[u8] = b"coil-rt profile: debug;";
@@ -1234,6 +1258,36 @@ mod tests {
         cut.extend_from_slice(&image[image.len() - 16..]);
         fs::write(&exe, &cut).unwrap();
         assert!(embedded_runtime(&exe, &cache).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The runtime beside `coil` under its current name wins, then the copy
+    /// embedded in `coil`, then a file under the old `libcoil_rt` name; with
+    /// none of them the error names the file a release ships.
+    #[test]
+    fn runtime_lookup_prefers_the_shipped_file() {
+        let dir = std::env::temp_dir().join(format!("coil_find_rt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (exe, cache) = (dir.join("coil"), dir.join("cache"));
+        fs::write(&exe, b"\x7fELF the compiler").unwrap();
+        let err = find_runtime(&exe, Some(&cache)).unwrap_err();
+        assert!(err.contains(RUNTIME_LIB), "{err}");
+
+        fs::write(dir.join(LEGACY_RUNTIME_LIB), b"!<arch>\nold").unwrap();
+        assert_eq!(find_runtime(&exe, Some(&cache)).unwrap(), dir.join(LEGACY_RUNTIME_LIB));
+
+        let lib = b"!<arch>\nembedded".to_vec();
+        let mut image = b"\x7fELF the compiler".to_vec();
+        image.extend_from_slice(&lib);
+        image.extend_from_slice(&(lib.len() as u64).to_le_bytes());
+        image.extend_from_slice(RUNTIME_MAGIC);
+        fs::write(&exe, &image).unwrap();
+        let embedded = find_runtime(&exe, Some(&cache)).unwrap();
+        assert!(embedded.starts_with(&cache) && embedded.ends_with(RUNTIME_LIB), "{}", embedded.display());
+
+        fs::write(dir.join(RUNTIME_LIB), b"!<arch>\nshipped").unwrap();
+        assert_eq!(find_runtime(&exe, Some(&cache)).unwrap(), dir.join(RUNTIME_LIB));
         let _ = fs::remove_dir_all(&dir);
     }
 
