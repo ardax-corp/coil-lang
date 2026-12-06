@@ -116,6 +116,11 @@ pub struct Summary {
     /// something else also reaches. `false`: a caller that drops the
     /// result may free all of it.
     pub shared_ret: bool,
+    /// As [`Self::shared_ret`], leaving out the objects the parameters
+    /// reach: a call given only values with nothing mutable in them
+    /// returns an object no other code can write while this is `false`
+    /// (#3110).
+    pub shared_beyond_args: bool,
 }
 
 #[path = "escape.rs"]
@@ -338,6 +343,7 @@ impl Summary {
             opaque_args: self.opaque_args | other.opaque_args,
             returns: self.returns | other.returns,
             shared_ret: self.shared_ret || other.shared_ret,
+            shared_beyond_args: self.shared_beyond_args || other.shared_beyond_args,
         }
     }
 
@@ -363,6 +369,7 @@ impl Summary {
             opaque_args: if flags.contains(EffectFlags::UNKNOWN) { u64::MAX } else { 0 },
             returns: u64::MAX,
             shared_ret: true,
+            shared_beyond_args: true,
         }
     }
 }
@@ -1588,6 +1595,10 @@ struct BodyFacts {
     /// Private objects that may also be passed to calls ([`owned_locals`]):
     /// a call that mutates only these costs no `mutate`.
     owned: HashSet<LocalId>,
+    /// Those of `private` and `owned` bound to a call given only inert
+    /// values (`s.lines()`): private only while the call's result is fresh
+    /// ([`Summary::shared_beyond_args`]), which the walk checks (#3110).
+    fresh_calls: HashMap<LocalId, HirId>,
     /// Locals assigned after their binding: a parameter among them no
     /// longer holds what the caller passed.
     assigned: HashSet<LocalId>,
@@ -1596,11 +1607,15 @@ struct BodyFacts {
 impl BodyFacts {
     fn new(module: &HirModule, body: &HirBody) -> Self {
         let mut fresh = HashSet::new();
+        let mut fresh_calls = HashMap::new();
         let mut fn_values = HashMap::new();
         let mut assigned = HashSet::new();
         for e in &body.exprs {
             match &e.kind {
-                HirKind::Let { local, init: Some(init) } if body.local(*local).kind == LocalKind::Let => {
+                // A desugaring's temp too: a `for` binds a new iterator so (#3110).
+                HirKind::Let { local, init: Some(init) }
+                    if matches!(body.local(*local).kind, LocalKind::Let | LocalKind::Temp) =>
+                {
                     match &body.expr(*init).kind {
                         HirKind::Make {
                             kind: MakeKind::Array | MakeKind::Tuple | MakeKind::Class(_) | MakeKind::Record(_),
@@ -1610,6 +1625,13 @@ impl BodyFacts {
                         }
                         HirKind::Call { callee: Callee::Named { name, .. }, .. } if is_vec_ctor(name) => {
                             fresh.insert(*local);
+                        }
+                        HirKind::Call {
+                            callee: Callee::Named { .. } | Callee::Method { .. },
+                            args,
+                        } if args.iter().all(|a| inert(body, *a)) => {
+                            fresh.insert(*local);
+                            fresh_calls.insert(*local, *init);
                         }
                         HirKind::Lambda { .. } | HirKind::Global { .. } => {
                             fn_values.insert(*local, *init);
@@ -1664,13 +1686,15 @@ impl BodyFacts {
             }
         }
         fresh.retain(|l| !escaped.contains(l));
-        owned_locals(body, &mut owned);
+        owned_locals(body, &mut owned, &fresh_calls);
+        fresh_calls.retain(|l, _| fresh.contains(l) || owned.contains(l));
         let derived = derived_locals(body);
         Self {
             private: fresh,
             fn_values,
             derived,
             owned,
+            fresh_calls,
             assigned,
         }
     }
@@ -1708,7 +1732,7 @@ fn inert(body: &HirBody, id: HirId) -> bool {
 /// - an argument of a call whose other arguments are inert or owned and
 ///   whose result holds nothing mutable or is `readonly`, so the callee
 ///   can neither hand back an alias nor store a shared value in it.
-fn owned_locals(body: &HirBody, owned: &mut HashSet<LocalId>) {
+fn owned_locals(body: &HirBody, owned: &mut HashSet<LocalId>, fresh_calls: &HashMap<LocalId, HirId>) {
     if owned.is_empty() {
         return;
     }
@@ -1730,7 +1754,9 @@ fn owned_locals(body: &HirBody, owned: &mut HashSet<LocalId>) {
     }
     for e in &body.exprs {
         match &e.kind {
-            HirKind::Let { local, init: Some(init) } if owned.contains(local) && !inert(body, *init) => {
+            HirKind::Let { local, init: Some(init) }
+                if owned.contains(local) && !inert(body, *init) && !fresh_calls.contains_key(local) =>
+            {
                 owned.remove(local);
             }
             HirKind::Assign { place, value } | HirKind::Append { base: place, value } => {
@@ -1789,6 +1815,9 @@ fn may_hold_mutable(ty: Option<&Ty>) -> bool {
         Some(Ty::Readonly(inner)) => may_hold_mutable(Some(inner)),
         Some(Ty::Con(n)) => !crate::typechecking::ty::is_builtin_scalar(n),
         Some(Ty::Fun(..)) => false,
+        // An `Option` / `Result` holds only its payload (#3110).
+        Some(t) if let Some(inner) = t.as_option() => may_hold_mutable(Some(inner)),
+        Some(t) if let Some((ok, err)) = t.as_result() => may_hold_mutable(Some(ok)) || may_hold_mutable(Some(err)),
         _ => true,
     }
 }
@@ -2130,6 +2159,7 @@ fn trait_call_summary(mutates: u64) -> Summary {
         opaque_args: u64::MAX,
         returns: u64::MAX,
         shared_ret: true,
+        shared_beyond_args: true,
     }
 }
 
@@ -2344,7 +2374,7 @@ pub struct Called {
 impl Cx<'_> {
     fn body(&self, index: usize, summaries: &[Summary]) -> Summary {
         let w = self.walk(index, summaries, false);
-        let (escapes, returns, shared_ret) = escape::summarize(self, &w);
+        let (escapes, returns, shared_ret, shared_beyond_args) = escape::summarize(self, &w);
         let (keeps, returns_arg, opaque_args, returns_inner) = {
             let body = &self.module.bodies[index];
             let lookup = |callee: &Callee, args: &[HirId]| match callee {
@@ -2367,6 +2397,7 @@ impl Cx<'_> {
             opaque_args,
             returns,
             shared_ret,
+            shared_beyond_args,
             ..w.out
         }
     }
@@ -2797,7 +2828,35 @@ impl Cx<'_> {
 
     fn is_owned(&self, w: &Walk<'_>, id: HirId) -> bool {
         let body = &self.module.bodies[w.index];
-        matches!(body.expr(id).kind, HirKind::Local(l) if self.facts[w.index].owned.contains(&l))
+        match &body.expr(id).kind {
+            HirKind::Local(l) => self.facts[w.index].owned.contains(l) && self.made_here(w, *l),
+            // A new object passed on as it is made (`s.lines().to_vec()`):
+            // nothing else reaches it (#3110).
+            HirKind::Call { args, .. } => args.iter().all(|a| inert(body, *a)) && self.fresh_call(w, id),
+            _ => false,
+        }
+    }
+
+    /// Whether local `l` holds an object this body made: bound to `new`
+    /// or a literal, or to a call whose result is fresh (#3110).
+    fn made_here(&self, w: &Walk<'_>, l: LocalId) -> bool {
+        self.facts[w.index].fresh_calls.get(&l).is_none_or(|&call| self.fresh_call(w, call))
+    }
+
+    /// Whether the call `call` returns an object only it made, or one that
+    /// reaches nothing but its arguments.
+    fn fresh_call(&self, w: &Walk<'_>, call: HirId) -> bool {
+        let body = &self.module.bodies[w.index];
+        let HirKind::Call { callee, args } = &body.expr(call).kind else { return false };
+        let s = match callee {
+            Callee::Named { name, def, overload } => match self.overload(name, *overload) {
+                Some(i) => Some(w.summaries[i]),
+                None => self.known_named(w, name, *def),
+            },
+            Callee::Method { name } => args.first().and_then(|&recv| self.method(w, Some(call), recv, name)).map(|(s, _)| s),
+            _ => None,
+        };
+        s.is_some_and(|s| !s.shared_beyond_args && !s.flags.contains(EffectFlags::UNKNOWN))
     }
 
     /// As [`Self::note`], for an access to a mutable static.
@@ -3026,7 +3085,7 @@ impl Cx<'_> {
     fn is_private(&self, w: &Walk<'_>, base: HirId) -> bool {
         let body = &self.module.bodies[w.index];
         let facts = &self.facts[w.index];
-        matches!(body.expr(base).kind, HirKind::Local(l) if facts.private.contains(&l) || facts.owned.contains(&l))
+        matches!(body.expr(base).kind, HirKind::Local(l) if (facts.private.contains(&l) || facts.owned.contains(&l)) && self.made_here(w, l))
     }
 
     fn call(&self, w: &mut Walk<'_>, at: HirId, callee: &Callee, args: &[HirId]) {
@@ -3067,7 +3126,20 @@ impl Cx<'_> {
                     .and_then(|&recv| self.dispatch_param(w, recv));
                 match dispatch {
                     Some(i) => w.out.dispatch = w.out.dispatch.with(i, method),
-                    None => self.apply(w, at, name, s, callee, args),
+                    None => {
+                        // `Trait::m(x)` on a concrete receiver costs what the
+                        // impl the checker picked does, as `x.m()` (#3110).
+                        let picked = args
+                            .first()
+                            .filter(|_| trait_decl && bound.is_none())
+                            .and_then(|&recv| class_of(body.expr(recv).ty.as_ref()))
+                            .and_then(|class| self.call_impl(body, at, name, class));
+                        match picked {
+                            Some(ImplBody::Local(i)) => self.apply(w, at, name, w.summaries[i], Some(i), args),
+                            Some(ImplBody::Program(_, cost)) => self.apply(w, at, name, cost, None, args),
+                            None => self.apply(w, at, name, s, callee, args),
+                        }
+                    }
                 }
                 // `Trait::m(p)` on a concrete receiver runs its impl, whose
                 // body says what it mutates, as `p.m()` (#1647).
@@ -3502,6 +3574,11 @@ impl Cx<'_> {
         if let Some(i) = def.and_then(|d| self.by_def.get(&d)) {
             return Some(*i);
         }
+        // An impl method called by its key (a `for` stepping a class's
+        // `Iterator::next`, #3110).
+        if let Some(&i) = self.module.instance_fns.get(name) {
+            return Some(i);
+        }
         self.by_name.get(name).copied().flatten()
     }
 
@@ -3558,6 +3635,7 @@ impl Cx<'_> {
             opaque_args: u64::MAX,
             returns: u64::MAX,
             shared_ret: true,
+            shared_beyond_args: true,
         })
     }
 
@@ -3852,6 +3930,16 @@ impl Cx<'_> {
         }
         if let Some(Some(i)) = self.by_name.get(name) {
             return Some(w.summaries[*i]);
+        }
+        // An impl method called by its key (a `for` stepping a class's
+        // `Iterator::next`): its body, here or in an earlier module (#3110).
+        if let Some(&i) = self.module.instance_fns.get(name) {
+            return Some(w.summaries[i]);
+        }
+        if let Some(inst) = self.checker.generics().instance_of_method(name)
+            && let Some((_, s)) = self.program.instance_body(&inst.defined_module, name)
+        {
+            return Some(s);
         }
         if let Some(s) = self.any_overload(w, name) {
             return Some(s);

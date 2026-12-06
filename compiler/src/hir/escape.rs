@@ -79,8 +79,9 @@ pub(super) fn no_heap(ty: Option<&Ty>) -> bool {
 }
 
 /// The escape facts of body `w.index`, given the summaries of this
-/// iteration of the fixed point: `(escapes, returns, shared_ret)`.
-pub(super) fn summarize(cx: &Cx<'_>, w: &Walk<'_>) -> (u64, u64, bool) {
+/// iteration of the fixed point: `(escapes, returns, shared_ret,
+/// shared_beyond_args)`.
+pub(super) fn summarize(cx: &Cx<'_>, w: &Walk<'_>) -> (u64, u64, bool, bool) {
     let body = &cx.module.bodies[w.index];
     let lookup = |callee: &Callee, args: &[HirId]| match callee {
         Callee::Named { name, def, .. } => Some(cx.named(w, name, *def)),
@@ -106,8 +107,9 @@ pub(super) fn summarize(cx: &Cx<'_>, w: &Walk<'_>) -> (u64, u64, bool) {
     }
     let escaped = e.close(escaped);
     let returned = e.close(returned);
-    let shared_ret = returned.other || returned.params != 0 || returned.sites & escaped.sites != 0;
-    (escaped.params, returned.params & !escaped.params, shared_ret)
+    let beyond_args = returned.other || returned.sites & escaped.sites != 0;
+    let shared_ret = beyond_args || returned.params != 0;
+    (escaped.params, returned.params & !escaped.params, shared_ret, beyond_args)
 }
 
 /// The expressions whose values a body's root hands back without
@@ -589,6 +591,7 @@ pub(super) fn host_summary(name: &str, mut s: Summary) -> Summary {
         s.returns_arg = 0;
         s.returns_inner = 0;
         s.shared_ret = false;
+        s.shared_beyond_args = false;
     } else if NON_RETAINING_HOSTS.contains(&short)
         || (!s.flags.contains(common::EffectFlags::UNKNOWN) && !s.flags.contains(common::EffectFlags::HEAP_MUT) && !s.flags.contains(common::EffectFlags::HOST))
     {
@@ -608,6 +611,7 @@ pub(super) fn host_summary(name: &str, mut s: Summary) -> Summary {
         s.returns_arg = 0;
         s.returns_inner = 0;
         s.shared_ret = false;
+        s.shared_beyond_args = false;
     }
     s
 }

@@ -1,5 +1,6 @@
 // A `comptime` block may run a user `Iterator`'s `next` on an object the
 // block made: the writes stay in that object, not program state (#3110).
+use text::Text;
 use tests::assert;
 
 class Count {
@@ -45,6 +46,24 @@ test("a block calls Iterator::next on a custom iterator it made") {
         let a = Iterator::next(c) ?? 0;
         let b = Iterator::next(c) ?? 0;
         return a + b;
+    };
+    assert!(n == 3);
+}
+
+test("a block loops over a lazy iterator a call made") {
+    let n = comptime {
+        let k = 0;
+        for line in "ab\nc\n".lines() {
+            k += line.len();
+        }
+        return k;
+    };
+    assert!(n == 3);
+}
+
+test("a block collects a lazy iterator a call made") {
+    let n = comptime {
+        return "a\nb\nc".lines().to_vec().len();
     };
     assert!(n == 3);
 }
