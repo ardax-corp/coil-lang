@@ -152,6 +152,11 @@ demotes the block's values and stores them once every lane widens back
 to its own bits, else the block runs one lane at a time and a value no
 single holds goes to the runtime at its lane. The runtime's lane code
 reads `f32` storage directly too (`vload_lanes`, `VloopOp::Load`).
+A loop that mixes `Vec<float32>` and `Vec<float>` arrays gets one singles
+loop per mix (`singles_layouts`: every nonempty subset of the candidate
+arrays, largest first, up to three arrays, else all of them), each behind
+its own guard, so it runs natively whichever arrays hold singles
+(`examples/perf/float32_vec_mixed.coil`: 0.9 s to 0.1–0.2 s).
 `examples/perf/float32_vec_lanes.coil` is the hit bench (1M elements, 50
 passes): the store loop goes from 0.34 s to 0.12 s, and the whole bench,
 whose `float` sum took the runtime's per-element fallback, from 248 s to
