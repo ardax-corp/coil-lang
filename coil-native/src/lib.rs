@@ -7648,7 +7648,55 @@ impl<'a> Lower<'a> {
                     let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.bytes_tag));
                     let small = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, v, 255);
                     let ok = self.b.ins().band(is, small);
-                    self.b.ins().brif(ok, byte_fits, &[], slow, &[]);
+                    // Singles: a `float` that a single holds exactly goes in
+                    // place when there is room, as a byte does.
+                    let single_b = if ty_of(f, *value) == MirTy::F64 { Some(self.b.create_block()) } else { None };
+                    self.b.ins().brif(ok, byte_fits, &[], single_b.unwrap_or(slow), &[]);
+                    if let Some(single_b) = single_b {
+                        self.b.switch_to_block(single_b);
+                        let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.singles_tag));
+                        let x = self.coerce(v, types::F64);
+                        let d = self.b.ins().fdemote(types::F32, x);
+                        let back = self.b.ins().fpromote(types::F64, d);
+                        let back = self.coerce(back, types::I64);
+                        let exact = self.b.ins().icmp(IntCC::Equal, back, v);
+                        let slen = self.b.ins().load(types::I64, t, a, l.singles_len_at as i32);
+                        let scap = self.b.ins().load(types::I64, t, a, l.singles_cap_at as i32);
+                        let room = self.b.ins().icmp(IntCC::UnsignedLessThan, slen, scap);
+                        let ok = self.b.ins().band(is, exact);
+                        let ok = self.b.ins().band(ok, room);
+                        let single_fast = self.b.create_block();
+                        self.b.ins().brif(ok, single_fast, &[], slow, &[]);
+                        self.b.switch_to_block(single_fast);
+                        let sptr = self.b.ins().load(types::I64, t, a, l.singles_ptr_at as i32);
+                        let off = self.b.ins().ishl_imm_u(slen, 2);
+                        let at = self.b.ins().iadd(sptr, off);
+                        self.b.ins().store(t, d, at, 0);
+                        let sn = self.b.ins().iadd_imm_s(slen, 1);
+                        self.b.ins().store(t, sn, a, l.singles_len_at as i32);
+                        // The storage did not move: another name of it (a
+                        // singles view with the old length) takes its view
+                        // again; this array's is in hand.
+                        let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
+                        for (ok, vp, _) in others {
+                            let p = self.b.use_var(vp);
+                            let st = self.b.use_var(ok);
+                            let same = self.b.ins().icmp(IntCC::Equal, p, sptr);
+                            let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
+                            let st = self.b.ins().select(same, unknown, st);
+                            self.b.def_var(ok, st);
+                        }
+                        self.set(f, *dest, a);
+                        for id in [*array, *dest] {
+                            if let Some(&(ok, vp, vl)) = self.views.get(&id) {
+                                let singles = self.b.ins().iconst(types::I64, machine::VIEW_SINGLES as i64);
+                                self.b.def_var(ok, singles);
+                                self.b.def_var(vp, sptr);
+                                self.b.def_var(vl, sn);
+                            }
+                        }
+                        self.b.ins().jump(join, &[]);
+                    }
                     self.b.switch_to_block(byte_fits);
                     let blen = self.b.ins().load(types::I64, t, a, l.bytes_len_at as i32);
                     let bcap = self.b.ins().load(types::I64, t, a, l.bytes_cap_at as i32);
