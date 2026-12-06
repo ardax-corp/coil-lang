@@ -816,8 +816,8 @@ pub(crate) fn fold_identity(ty: u8, fold: u8) -> u64 {
     use common::{dense, simd};
     let float = ty == dense::TY_F64;
     match fold {
-        simd::REDUCE_ADD if float => (-0.0f64).to_bits(),
-        simd::REDUCE_MUL if float => 1.0f64.to_bits(),
+        simd::REDUCE_ADD | simd::REDUCE_ADD32 if float => (-0.0f64).to_bits(),
+        simd::REDUCE_MUL | simd::REDUCE_MUL32 if float => 1.0f64.to_bits(),
         simd::REDUCE_MUL => 1,
         simd::REDUCE_AND => u64::MAX,
         _ => 0,
