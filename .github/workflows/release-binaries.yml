@@ -223,12 +223,20 @@ jobs:
             cp "$src" "staging/coil-${triple}/${b}${ext}"
           done
 
-          # The runtime `coil package` links AOT executables against,
-          # embedded in `coil` (written to its cache on first use).
-          src="target/release/libcoil_rt.a"
+          # The runtime `coil package` links native executables with:
+          # shipped beside `coil` (what `coil package`, spool and an
+          # embedding host find first), and embedded in `coil` too, so a
+          # `coil` copied on its own still links (written to its cache on
+          # first use).
+          src="target/release/libcoil.a"
           if [[ "${{ matrix.libc }}" == "musl" ]]; then
-            src="target-musl/release/libcoil_rt.a"
+            src="target-musl/release/libcoil.a"
           fi
+          if ! grep -qa 'coil-rt profile: release;' "$src"; then
+            echo "::error::$src is missing or not a release build of the runtime"
+            exit 1
+          fi
+          cp "$src" "staging/coil-${triple}/libcoil.a"
           python="$(command -v python3 || command -v python)"
           "$python" scripts/embed_runtime.py "staging/coil-${triple}/coil${ext}" "$src"
 
