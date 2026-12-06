@@ -7542,6 +7542,9 @@ impl<'a> Lower<'a> {
                 let op = cells_op(f, *native_id, args).expect("guarded");
                 self.lower_cells_op(f, op, *dest, args);
             }
+            MirInst::HostInvoke { dest, dest_hi: None, native_id: common::HASH_COMBINE_ID, args, .. } if args.len() == 2 => {
+                self.lower_hash_combine(f, *dest, args);
+            }
             MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args } if map_op(f, *native_id, args).is_some() => {
                 let op = map_op(f, *native_id, args).expect("guarded");
                 self.lower_map_op(f, op, *dest, *native_id, *layout, args);
@@ -9417,6 +9420,29 @@ impl<'a> Lower<'a> {
         let hi = self.b.ins().umulhi(x, k);
         let m = self.b.ins().bxor(lo, hi);
         self.b.ins().band(m, mask)
+    }
+
+    /// `hash_combine(acc, h)` in place, as `machine::hash_seed::combine`
+    /// under the seed in the context: no runtime call.
+    fn lower_hash_combine(&mut self, f: &MirFunc, dest: ValueId, args: &[ValueId]) {
+        use machine::hash_seed::{COMBINE_K, COMBINE_SHIFT, MIX_K};
+        let t = MemFlagsData::trusted();
+        let acc = self.get(f, args[0]);
+        let acc = self.coerce(acc, types::I64);
+        let h = self.get(f, args[1]);
+        let h = self.coerce(h, types::I64);
+        let cx = self.cx();
+        let seed = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_HASH_SEED);
+        let a = self.b.ins().bxor(acc, seed);
+        let a = self.b.ins().bxor_imm_s(a, MIX_K as i64);
+        let key = self.b.ins().rotl_imm_u(seed, 32);
+        let key = self.b.ins().bxor_imm_s(key, COMBINE_K as i64);
+        let b = self.b.ins().bxor(h, key);
+        let lo = self.b.ins().imul(a, b);
+        let hi = self.b.ins().umulhi(a, b);
+        let m = self.b.ins().bxor(lo, hi);
+        let out = self.b.ins().ushr_imm_u(m, i64::from(COMBINE_SHIFT));
+        self.set(f, dest, out);
     }
 
     /// A map table op, a string hash, in place, with the host call as its

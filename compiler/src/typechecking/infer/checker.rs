@@ -1309,6 +1309,7 @@ impl Checker {
                 return Scheme::poly(vec![t], vec![], ty);
             }
             "ffi_f32_bits" => Ty::fun(&[float()], int()),
+            "hash_combine" => Ty::fun(&[int(), int()], int()),
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
             "thread_buffer_new" | "thread_buffer_get" | "thread_buffer_set" | "thread_buffer_fill"
             | "thread_buffer_to_vec" | "thread_buffer_copy_from" => {

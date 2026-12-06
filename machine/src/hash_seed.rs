@@ -34,6 +34,42 @@ pub fn mix(h: i64, seed: u64) -> u64 {
     fold_mul(h as u64 ^ seed, MIX_K)
 }
 
+/// The second multiplier word's constant in [`combine`]: 2^64 / π, odd.
+pub const COMBINE_K: u64 = 0x517C_C1B7_2722_0A95;
+
+/// The bits [`combine`] keeps: its result is in `0..2^53`, so code that
+/// does arithmetic on a hash (`h * 31 + x`) does not overflow.
+pub const COMBINE_SHIFT: u32 = 11;
+
+/// The second word [`combine`] multiplies by: `h` under the seed turned
+/// half way round, so neither factor is one anybody without the seed can
+/// pick (a zero factor would make every `acc` collide).
+#[inline(always)]
+#[must_use]
+pub fn combine_key(seed: u64) -> u64 {
+    seed.rotate_left(32) ^ COMBINE_K
+}
+
+/// The running hash `acc` of a tuple, record or derived `Hash` with the
+/// next part's hash `h` mixed in: the folded product of `acc ^ seed ^
+/// MIX_K` and `h ^ combine_key(seed)`, its top 53 bits (the constants keep
+/// a factor from being `0` for an `acc` of `0` under seed `0`). Every bit of both reaches the
+/// result, so part lists that share bits (small ints, `(0, 31)` and
+/// `(1, 0)`) still differ; which ones collide depends on the seed.
+#[inline(always)]
+#[must_use]
+pub fn combine(acc: i64, h: i64, seed: u64) -> i64 {
+    (fold_mul(acc as u64 ^ seed ^ MIX_K, h as u64 ^ combine_key(seed)) >> COMBINE_SHIFT) as i64
+}
+
+/// `hash_combine(acc, h)` under the process's seed.
+pub fn host_hash_combine(_heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
+    common::Value::from(combine(args[0].as_int(), args[1].as_int(), seed()))
+}
+
+/// [`host_hash_combine`], wired after `string_keep` (archive 8.37).
+pub const HASH_COMBINE_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::HASH_COMBINE_NATIVE, 2, host_hash_combine)];
+
 /// The process's hash seed.
 #[must_use]
 pub fn seed() -> u64 {
@@ -69,6 +105,27 @@ mod tests {
     #[test]
     fn the_seed_is_fixed_for_the_process() {
         assert_eq!(seed(), seed());
+    }
+
+    /// Pairs of small ints, which the old `((a & M) * 31) ^ b` folded onto
+    /// one another (`(0, 31)` and `(1, 0)`), get distinct hashes.
+    #[test]
+    fn combine_separates_small_pairs() {
+        for seed in [0, 1, 0xDEAD_BEEF] {
+            let pairs: std::collections::HashSet<i64> =
+                (0..200i64).flat_map(|a| (0..200i64).map(move |b| combine(combine(0, a, seed), b, seed))).collect();
+            assert_eq!(pairs.len(), 200 * 200);
+        }
+        assert_ne!(combine(combine(0, 0, 7), 31, 7), combine(combine(0, 1, 7), 0, 7));
+    }
+
+    /// A combined hash is never negative and stays below 2^53.
+    #[test]
+    fn combine_stays_in_53_bits() {
+        for (a, b) in [(0, 0), (-1, -1), (i64::MAX, i64::MIN), (12345, -9)] {
+            let h = combine(a, b, 0xFEED);
+            assert!((0..1i64 << 53).contains(&h), "{h}");
+        }
     }
 
     /// Keys whose hashes differ only in high bits, or only in a few low

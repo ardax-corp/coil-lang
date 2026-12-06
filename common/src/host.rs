@@ -532,6 +532,11 @@ host_natives! {
     /// named in source: the compiler wraps a `string` it stores in a field,
     /// an element, a capture or a static.
     245 "string_keep" (1) TEXT, NO_CAP, LEAF => STRING_KEEP_ID, STRING_KEEP_NATIVE;
+    /// `hash_combine(acc, h)` (archive 8.37): the running hash `acc` of a
+    /// tuple, record or derived `Hash` with the next part's hash `h` mixed
+    /// in, under the process's hash seed (`machine/src/hash_seed.rs`), in
+    /// `0..2^53`. Never folded at compile time: it differs from run to run.
+    246 "hash_combine" (2) HOST, NO_CAP, LEAF => HASH_COMBINE_ID, HASH_COMBINE_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -633,7 +638,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 246);
+    assert!(HOST_NATIVES.len() == 247);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
@@ -664,6 +669,7 @@ pub const DIRECT_HOST_NATIVES: &[&str] = &[
     "string_rfind",
     "string_match_at",
     STRING_KEEP_NATIVE,
+    HASH_COMBINE_NATIVE,
     "vec_with_capacity",
     "vec_capacity",
     "vec_reserve",
@@ -708,7 +714,7 @@ pub const DIRECT_HOST_NATIVES: &[&str] = &[
 /// Host natives whose result is always a number (a hash, a slot index):
 /// it never names an object, so a frame does not count it.
 pub fn host_returns_number(id: u64) -> bool {
-    [HASH_STRING_ID, KEY_INDEX_EQ_MODE_ID, KEY_INDEX_FIND_ID, MAP_FIND_ID, MAP_UPSERT_ID, MAP_PROBE_ID, MAP_ADD_ID, MAP_LEN_ID, MAP_PUT_ID, MAP_WORD_MODE_ID]
+    [HASH_STRING_ID, HASH_COMBINE_ID, KEY_INDEX_EQ_MODE_ID, KEY_INDEX_FIND_ID, MAP_FIND_ID, MAP_UPSERT_ID, MAP_PROBE_ID, MAP_ADD_ID, MAP_LEN_ID, MAP_PUT_ID, MAP_WORD_MODE_ID]
         .iter()
         .any(|&k| u64::from(k) == id)
 }

@@ -1,0 +1,14 @@
+// Doc stubs for the builtin `prelude::hash` module (hover docs; never compiled).
+
+/// The running hash `acc` with the next part's hash `h` mixed in, under the process's hash seed: how tuples, records, arrays, derived `Hash` impls and `Option` / `Result` combine their parts' hashes. A hand-written `Hash` impl can use it the same way, starting from its first part's hash.
+///
+/// The result is in `0..2^53`. The seed is drawn once per run (set `COIL_HASH_SEED` to a decimal or `0x` hex number to repeat one), so the value differs from run to run and is never computed at compile time.
+///
+/// # Examples
+///
+/// ```text
+/// use prelude::hash::combine;
+///
+/// let h = combine(combine(name.hash(), x.hash()), y.hash());
+/// ```
+fn combine(int acc, int h) -> int {}
