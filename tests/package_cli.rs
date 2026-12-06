@@ -830,6 +830,37 @@ fn a_package_runs_a_body_of_many_parameters() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An AOT executable's `env::args()` is its own argv, program name first
+/// (#3145: on musl std never saw it, as the runtime's `main` is C's).
+#[test]
+fn aot_package_sees_its_arguments() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let rt = build_matching_coil_rt(Path::new(&bin));
+    let dir = std::env::temp_dir().join(format!("coil_aot_argv_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("app.coil");
+    std::fs::write(
+        &entry,
+        "use env::args;\nuse io::sync::println;\nfn main() {\n    let argv = match args() {\n        Result::Ok(a) => a,\n        Result::Err(_) => Vec::new(),\n    };\n    let i = 1;\n    while i < argv.len() {\n        let _ = println(argv[i]);\n        i = i + 1;\n    }\n}\n",
+    )
+    .unwrap();
+    let out = dir.join("app");
+    let mut cmd = Command::new(&bin);
+    cmd.arg("package");
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.arg(&entry).arg("-o").arg(&out).env("COIL_RT_LIB", &rt);
+    let o = cmd.output().expect("spawn coil package");
+    assert_linked_native_code(&o);
+    let mut run = Command::new(&out);
+    run.args(["--version", "two words"]);
+    let run = run_command_with_timeout(run, 30);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "--version\ntwo words\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--strip-symbols` sets what the AOT executable keeps: `none` is the
 /// largest, the default (`debug`) drops debug info, `all` also the symbol
 /// table. Each runs the same.
