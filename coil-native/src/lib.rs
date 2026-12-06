@@ -9396,12 +9396,11 @@ impl<'a> Lower<'a> {
         let mask = self.b.ins().load(types::I64, t, ptr, 0);
         // `mask + 1` a power of two (and small enough that the cells'
         // size cannot wrap), the words long enough for the cells.
-        let small = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, mask, 1 << 40);
+        let small = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, mask, machine::map_table::MAX_CAP as i64);
         let cells = self.b.ins().iadd_imm_s(mask, 1);
         let pow = self.b.ins().band(mask, cells);
         let pow = self.b.ins().icmp_imm_s(IntCC::Equal, pow, 0);
-        let need = self.b.ins().ishl_imm_u(cells, 1);
-        let need = self.b.ins().iadd_imm_s(need, machine::map_table::HEADER as i64);
+        let need = self.b.ins().iadd_imm_s(cells, machine::map_table::HEADER as i64);
         let fits = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, need);
         let good = self.b.ins().band(small, pow);
         let good = self.b.ins().band(good, fits);
@@ -9410,10 +9409,16 @@ impl<'a> Lower<'a> {
         [ptr, len, cap, mask]
     }
 
-    /// `map_table::home(h, seed, mask)`: the probe start, from the seed in
-    /// the table's header at `p` (`machine::hash_seed::mix`: the folded
-    /// 128-bit product of `h ^ seed` and `MIX_K`).
-    fn map_home(&mut self, p: cranelift_codegen::ir::Value, h: cranelift_codegen::ir::Value, mask: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+    /// `map_table::tag(h, seed)` from the seed in the table's header at
+    /// `p` (`machine::hash_seed::mix`: the folded 128-bit product of
+    /// `h ^ seed` and `MIX_K`, its high 32 bits), and the probe start, the
+    /// tag's low bits.
+    fn map_home(
+        &mut self,
+        p: cranelift_codegen::ir::Value,
+        h: cranelift_codegen::ir::Value,
+        mask: cranelift_codegen::ir::Value,
+    ) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
         let t = MemFlagsData::trusted();
         let seed = self.b.ins().load(types::I64, t, p, machine::map_table::SEED as i32 * 8);
         let x = self.b.ins().bxor(h, seed);
@@ -9421,7 +9426,8 @@ impl<'a> Lower<'a> {
         let lo = self.b.ins().imul(x, k);
         let hi = self.b.ins().umulhi(x, k);
         let m = self.b.ins().bxor(lo, hi);
-        self.b.ins().band(m, mask)
+        let tag = self.b.ins().ushr_imm_u(m, 32);
+        (tag, self.b.ins().band(tag, mask))
     }
 
     /// `machine::hash_seed::hash_bytes` of the string `s` (a string object)
@@ -9639,8 +9645,7 @@ impl<'a> Lower<'a> {
                 let [p, len, _, mask] = self.map_table_words(ix, slow);
                 // Slot `s`'s word in the tail: its cell, live while in `0..cap`.
                 let cells = self.b.ins().iadd_imm_s(mask, 1);
-                let tail = self.b.ins().ishl_imm_u(cells, 1);
-                let tail = self.b.ins().iadd_imm_s(tail, machine::map_table::HEADER as i64);
+                let tail = self.b.ins().iadd_imm_s(cells, machine::map_table::HEADER as i64);
                 let at = self.b.ins().iadd(tail, s);
                 let inb = self.b.ins().icmp(IntCC::UnsignedLessThan, at, len);
                 let nonneg = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, s, 0);
@@ -9701,7 +9706,7 @@ impl<'a> Lower<'a> {
                     }
                     None => None,
                 };
-                let start = self.map_home(p, h, mask);
+                let (tag, start) = self.map_home(p, h, mask);
                 // The probe: `(cell, cells seen, first tombstone or -1)`.
                 let (head, body, cand, next, empty) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
                 for blk in [head, next] {
@@ -9718,22 +9723,29 @@ impl<'a> Lower<'a> {
                 let full = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, seen, cells);
                 self.b.ins().brif(full, slow, &[], body, &[]);
                 self.b.switch_to_block(body);
-                let off = self.b.ins().ishl_imm_u(i, 4);
+                // One word per cell: `tag << 32 | ref`, `0` empty.
+                let off = self.b.ins().ishl_imm_u(i, 3);
                 let cell = self.b.ins().iadd(p, off);
-                let r = self.b.ins().load(types::I64, t, cell, hdr + 8);
-                let (nonempty, live_b, tomb_b) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-                self.b.ins().brif(r, nonempty, &[], empty, &[]);
+                let c = self.b.ins().load(types::I64, t, cell, hdr);
+                let nonempty = self.b.create_block();
+                self.b.ins().brif(c, nonempty, &[], empty, &[]);
                 self.b.switch_to_block(nonempty);
-                let pos = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, r, 0);
-                self.b.ins().brif(pos, live_b, &[], tomb_b, &[]);
-                // A tombstone: remember the first, for an insert to reuse.
-                self.b.switch_to_block(tomb_b);
-                let first = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, tomb, 0);
-                let tomb2 = self.b.ins().select(first, i, tomb);
-                self.b.ins().jump(next, &[i.into(), seen.into(), tomb2.into()]);
-                self.b.switch_to_block(live_b);
-                let ch = self.b.ins().load(types::I64, t, cell, hdr);
-                let same_h = self.b.ins().icmp(IntCC::Equal, ch, h);
+                let r = self.b.ins().band_imm_u(c, machine::map_table::TOMB_REF as i64);
+                if upsert {
+                    // A tombstone: remember the first, for an insert to reuse.
+                    let (live_b, tomb_b) = (self.b.create_block(), self.b.create_block());
+                    let is_tomb = self.b.ins().icmp_imm_s(IntCC::Equal, r, machine::map_table::TOMB_REF as i64);
+                    self.b.ins().brif(is_tomb, tomb_b, &[], live_b, &[]);
+                    self.b.switch_to_block(tomb_b);
+                    let first = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, tomb, 0);
+                    let tomb2 = self.b.ins().select(first, i, tomb);
+                    self.b.ins().jump(next, &[i.into(), seen.into(), tomb2.into()]);
+                    self.b.switch_to_block(live_b);
+                }
+                // A find needs no tombstone test: a tombstone's `ref - 1`
+                // is past any keys `Vec` a table numbers.
+                let ct = self.b.ins().ushr_imm_u(c, 32);
+                let same_h = self.b.ins().icmp(IntCC::Equal, ct, tag);
                 let s = self.b.ins().iadd_imm_s(r, -1);
                 let in_keys = self.b.ins().icmp(IntCC::UnsignedLessThan, s, klen);
                 let try_key = self.b.ins().band(same_h, in_keys);
@@ -9801,8 +9813,7 @@ impl<'a> Lower<'a> {
                     // `Vec`s with room, and as long as the table's slots.
                     let ok = match put {
                         Some((_, _, _, _, _, vlen, vcap)) => {
-                            let tail = self.b.ins().ishl_imm_u(cells, 1);
-                            let tail = self.b.ins().iadd_imm_s(tail, machine::map_table::HEADER as i64);
+                            let tail = self.b.ins().iadd_imm_s(cells, machine::map_table::HEADER as i64);
                             let n = self.b.ins().isub(len, tail);
                             let kroom = self.b.ins().icmp(IntCC::UnsignedLessThan, klen, kcap);
                             let vroom = self.b.ins().icmp(IntCC::UnsignedLessThan, vlen, vcap);
@@ -9819,14 +9830,20 @@ impl<'a> Lower<'a> {
                     self.b.ins().brif(ok, write, &[], slow, &[]);
                     self.b.switch_to_block(write);
                     let at = self.b.ins().select(reuse, tomb, i);
-                    let tail = self.b.ins().ishl_imm_u(cells, 1);
-                    let tail = self.b.ins().iadd_imm_s(tail, machine::map_table::HEADER as i64);
+                    let tail = self.b.ins().iadd_imm_s(cells, machine::map_table::HEADER as i64);
                     let n = self.b.ins().isub(len, tail);
-                    let off = self.b.ins().ishl_imm_u(at, 4);
-                    let cell = self.b.ins().iadd(p, off);
-                    self.b.ins().store(t, h, cell, hdr);
+                    // The cell `tag << 32 | (n + 1)`; `n + 1` under
+                    // `TOMB_REF`, or the native's answer.
                     let r = self.b.ins().iadd_imm_s(n, 1);
-                    self.b.ins().store(t, r, cell, hdr + 8);
+                    let fits = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, r, machine::map_table::TOMB_REF as i64);
+                    let store_b = self.b.create_block();
+                    self.b.ins().brif(fits, store_b, &[], slow, &[]);
+                    self.b.switch_to_block(store_b);
+                    let off = self.b.ins().ishl_imm_u(at, 3);
+                    let cell = self.b.ins().iadd(p, off);
+                    let hi = self.b.ins().ishl_imm_u(tag, 32);
+                    let word = self.b.ins().bor(hi, r);
+                    self.b.ins().store(t, word, cell, hdr);
                     // A tombstone reused keeps the count of cells in use.
                     let one = self.b.ins().iconst(types::I64, 1);
                     let add = self.b.ins().select(reuse, zero, one);
