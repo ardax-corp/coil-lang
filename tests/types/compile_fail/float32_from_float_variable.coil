@@ -1,0 +1,6 @@
+// @expected E0102 — only a literal becomes a `float32` by context: a
+// `float` value converts with `as float32`.
+fn main() {
+    let y = 1.5;
+    let x: float32 = y;
+}

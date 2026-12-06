@@ -615,6 +615,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     // Rust `as`: saturating, NaN is 0, as the runtime.
                     MirCastKind::FloatToInt => f64::from_bits(a) as i64 as u64,
                     MirCastKind::Word => a,
+                    MirCastKind::RoundF32 => f64::from(f64::from_bits(a) as f32).to_bits(),
                 });
             }
             MirInst::Phi { .. } => {}
@@ -974,7 +975,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             }
             MirInst::Stringify { dest, src, tag } => {
                 // The instruction's packed operand.
-                let op = tag.and_then(|t| common::ValueTag::from_u16(u16::try_from(t).ok()?)).map_or(0, common::stringify_operand);
+                let op = common::stringify_instruction_operand(*tag);
                 let w = rt::coil_native_stringify(ctx, get!(*src), u64::from(op));
                 check!();
                 set!(*dest, w);

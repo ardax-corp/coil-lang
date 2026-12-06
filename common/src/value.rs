@@ -50,6 +50,27 @@ pub const fn stringify_operand(tag: ValueTag) -> u32 {
     1 + tag as u32
 }
 
+/// A `STRINGIFY` instruction's tag for a `float32`: not a [`ValueTag`] (a
+/// `float32` boxes as the `Float` holding it), but its own scalar kind, so
+/// it prints its shortest single form (`0.1`, not `0.10000000149011612`).
+pub const STRINGIFY_FLOAT32_TAG: u32 = 0x100;
+
+/// The operand a `STRINGIFY` instruction's tag packs to: `0` for none or an
+/// unknown tag, [`stringify_operand`] for a [`ValueTag`], `1 + tag` for
+/// [`STRINGIFY_FLOAT32_TAG`].
+pub fn stringify_instruction_operand(tag: Option<u32>) -> u32 {
+    match tag {
+        Some(STRINGIFY_FLOAT32_TAG) => 1 + STRINGIFY_FLOAT32_TAG,
+        Some(t) => u16::try_from(t).ok().and_then(ValueTag::from_u16).map_or(0, stringify_operand),
+        None => 0,
+    }
+}
+
+/// Whether a `STRINGIFY` operand names a `float32`.
+pub const fn stringify_operand_is_float32(operand: u32) -> bool {
+    operand == 1 + STRINGIFY_FLOAT32_TAG
+}
+
 /// The scalar type a `STRINGIFY` operand names, or `None` for operand `0`.
 pub fn stringify_tag(operand: u32) -> Option<ValueTag> {
     let raw = operand.checked_sub(1)?;

@@ -153,7 +153,7 @@ pub fn unassigned_reads(module: &super::HirModule, body: &HirBody) -> Vec<HirId>
                 HirKind::Let { local, init: None } => {
                     let mut s = s;
                     let scalar = self.body.local(*local).ty.as_ref().and_then(primitive).is_some_and(|p| {
-                        matches!(p, coil_ty::INT | coil_ty::FLOAT | coil_ty::BOOL | coil_ty::BYTE)
+                        matches!(p, coil_ty::INT | coil_ty::FLOAT | coil_ty::FLOAT32 | coil_ty::BOOL | coil_ty::BYTE)
                     });
                     if !scalar {
                         s.insert(local.0);
@@ -974,7 +974,7 @@ impl Walk<'_> {
                     return Err("adjust-value");
                 }
                 match self.ty(id).and_then(primitive) {
-                    Some(coil_ty::INT | coil_ty::FLOAT) => Ok(()),
+                    Some(coil_ty::INT | coil_ty::FLOAT | coil_ty::FLOAT32) => Ok(()),
                     _ => Err("assign"),
                 }
             }
@@ -1100,7 +1100,7 @@ impl Walk<'_> {
             }
             // A type-only `let x: T;` of a scalar starts at zero.
             HirKind::Let { local, init: None } => match body.local(*local).ty.as_ref().and_then(primitive) {
-                Some(coil_ty::INT | coil_ty::FLOAT | coil_ty::BOOL | coil_ty::BYTE) => Ok(()),
+                Some(coil_ty::INT | coil_ty::FLOAT | coil_ty::FLOAT32 | coil_ty::BOOL | coil_ty::BYTE) => Ok(()),
                 // Any other one-word type starts as a null placeholder that
                 // `unassigned_reads` proves is never read (#1273).
                 _ if body.local(*local).ty.as_ref().and_then(|ty| classify(self.checker, ty)).is_some_and(|c| is_word(c) && c != ValueClass::Enum) =>

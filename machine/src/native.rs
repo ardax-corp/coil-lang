@@ -2410,6 +2410,7 @@ pub unsafe extern "C" fn coil_native_stringify(ctx: *mut NativeCtx, word: u64, t
     };
     let v = common::Value::from(word);
     let text = match common::stringify_tag(tag as u32) {
+        _ if common::stringify_operand_is_float32(tag as u32) => crate::format::stringify_float32(v),
         Some(t) => crate::format::stringify_immediate(t, v),
         None => crate::format::stringify_value(heap, v),
     };

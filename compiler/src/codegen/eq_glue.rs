@@ -591,7 +591,7 @@ impl Compiler {
 fn float_leaf(shape: &GlueShape) -> bool {
     fn ty_leaf(ty: &Ty) -> bool {
         let ty = strip_readonly(ty);
-        if crate::hir::classify::primitive(ty) == Some(coil_ty::FLOAT) {
+        if crate::hir::classify::primitive(ty).is_some_and(coil_ty::is_float_name) {
             return true;
         }
         if let Some(element) = coil_ty::vec_element_ty(ty) {

@@ -724,6 +724,9 @@ fn eval_cast(kind: MirCastKind, to: MirTy, c: MirConst) -> Option<MirConst> {
         (MirCastKind::FloatToInt, MirTy::I64, MirConst::F64(b)) => {
             Some(MirConst::I64(f64::from_bits(b) as i64))
         }
+        (MirCastKind::RoundF32, MirTy::F64, MirConst::F64(b)) => {
+            Some(MirConst::f64(f64::from(f64::from_bits(b) as f32)))
+        }
         _ => None,
     }
 }

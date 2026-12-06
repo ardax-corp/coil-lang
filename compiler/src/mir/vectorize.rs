@@ -560,7 +560,7 @@ fn cannot_trap(func: &MirFunc, inst: &MirInst) -> bool {
         MirInst::Bin { op, ty: MirTy::F64, .. } => matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div),
         MirInst::Bin { op, ty: MirTy::I64 | MirTy::Bool, .. } => matches!(op, MirBinOp::BitAnd | MirBinOp::BitOr | MirBinOp::Xor),
         MirInst::Unary { op: MirUnaryOp::Neg, src, .. } => func.ty(*src) == MirTy::F64,
-        MirInst::Cast { kind: MirCastKind::IntToFloat | MirCastKind::FloatToInt, .. } => true,
+        MirInst::Cast { kind: MirCastKind::IntToFloat | MirCastKind::FloatToInt | MirCastKind::RoundF32, .. } => true,
         MirInst::Cmp { .. } | MirInst::Const { .. } | MirInst::Index { .. } => true,
         _ => false,
     }

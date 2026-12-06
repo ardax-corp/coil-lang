@@ -198,7 +198,7 @@ impl MirTy {
         match ty {
             Ty::Readonly(inner) => return Self::from_coil_ty(checker, inner),
             Ty::Con(n) if n == coil_ty::INT || n == coil_ty::BYTE => return Self::I64,
-            Ty::Con(n) if n == coil_ty::FLOAT => return Self::F64,
+            Ty::Con(n) if coil_ty::is_float_name(n) => return Self::F64,
             Ty::Con(n) if n == coil_ty::BOOL => return Self::Bool,
             Ty::Con(n) if n == coil_ty::UNIT => return Self::Value,
             _ => {}

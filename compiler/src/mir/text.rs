@@ -171,6 +171,7 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             let name = match kind {
                 MirCastKind::IntToFloat => format!("fcvt.{to}.{from}"),
                 MirCastKind::FloatToInt => format!("ftrunc.{to}.{from}"),
+                MirCastKind::RoundF32 => format!("fround32.{to}.{from}"),
                 MirCastKind::Word => format!("word.{to}.{from}"),
             };
             write!(f, "{dest} = {name} {src}")
@@ -906,6 +907,19 @@ impl<'a> Parser<'a> {
             return Ok(MirInst::Cast {
                 dest,
                 kind: MirCastKind::FloatToInt,
+                to,
+                src,
+            });
+        }
+        if let Some(rest) = op.strip_prefix("fround32.") {
+            let mut parts = rest.split('.');
+            let to =
+                MirTy::parse(parts.next().unwrap_or("")).ok_or_else(|| ParseError(op.clone()))?;
+            let src = self.value()?;
+            ensure_ty(types, dest, to);
+            return Ok(MirInst::Cast {
+                dest,
+                kind: MirCastKind::RoundF32,
                 to,
                 src,
             });

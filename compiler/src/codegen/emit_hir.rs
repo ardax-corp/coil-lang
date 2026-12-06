@@ -10249,11 +10249,15 @@ impl Compiler {
         let prim = classify::primitive(&ty);
         let fits = match value {
             ConstValue::Int(_) => prim == Some(crate::typechecking::ty::INT),
-            ConstValue::Float(_) => prim == Some(crate::typechecking::ty::FLOAT),
+            ConstValue::Float(_) => prim == Some(crate::typechecking::ty::FLOAT) || prim == Some(crate::typechecking::ty::FLOAT32),
             ConstValue::Bool(_) => prim == Some(crate::typechecking::ty::BOOL),
             ConstValue::Str(_) => matches!(&ty, Ty::Con(n) if n == crate::typechecking::ty::STRING),
         };
-        fits.then(|| value.clone())
+        // A `float32` constant reads as its value rounded to a single.
+        fits.then(|| match value {
+            ConstValue::Float(f) if prim == Some(crate::typechecking::ty::FLOAT32) => ConstValue::Float(f64::from(*f as f32)),
+            _ => value.clone(),
+        })
     }
 
     /// Slot index and declared type of field `name` of the object `base`.
@@ -10513,7 +10517,7 @@ impl Compiler {
         let ty = apply_ty_prune(self.checker.subst(), Self::hir_ty(hir, id)?);
         let lane = |t: &Ty| match crate::typechecking::ty::strip_readonly(t) {
             Ty::Con(n) if n == crate::typechecking::ty::INT || n == crate::typechecking::ty::BYTE => Some(false),
-            Ty::Con(n) if n == crate::typechecking::ty::FLOAT => Some(true),
+            Ty::Con(n) if crate::typechecking::ty::is_float_name(n) => Some(true),
             _ => None,
         };
         lane(&ty).or_else(|| {
@@ -12860,6 +12864,7 @@ impl crate::hir::tables::GlobalTables for HirTables<'_> {
         match value {
             ConstValue::Int(n) if prim == Some(crate::typechecking::ty::INT) => Some(Lit::Int(*n)),
             ConstValue::Float(f) if prim == Some(crate::typechecking::ty::FLOAT) => Some(Lit::Float(*f)),
+            ConstValue::Float(f) if prim == Some(crate::typechecking::ty::FLOAT32) => Some(Lit::Float(f64::from(*f as f32))),
             ConstValue::Bool(b) if prim == Some(crate::typechecking::ty::BOOL) => Some(Lit::Bool(*b)),
             _ => None,
         }
