@@ -903,8 +903,7 @@ fn aot_package_links_extern_libraries_statically() {
     let run = run_command_with_timeout(run, 60);
     assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n144.0 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
     assert_eq!(run.status.code(), Some(0));
-    // A windows-gnu link still keeps libffi (#2907).
-    #[cfg(not(windows))]
+    // Probe for #2907: the check runs on windows-gnu too.
     {
         let image = std::fs::read(&exe).unwrap();
         assert!(!image.windows(12).any(|w| w == b"ffi_prep_cif"), "a program of direct calls to linked libraries links libffi");
