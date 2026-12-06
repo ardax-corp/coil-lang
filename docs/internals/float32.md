@@ -105,6 +105,20 @@ view (`ArraySlots::singles_*`) give its `f32` pointer and length. An
 the same bits, else takes the helper, after which every singles view is
 taken again (the store may have moved the storage to words). Pushes,
 lane loops and vector loops on `f32` storage still take the runtime.
-`examples/perf/float32_vec_scale.coil` is the hit bench (0.54 s to 0.35 s
-on a 1M-element scale-and-sum, 50 passes); what is left there is the
-`RoundF32` round trips of `float32` arithmetic, not the storage.
+`examples/perf/float32_vec_scale.coil` is the hit bench (1M elements,
+50 scale-and-sum passes: 0.54 s with the helpers, 0.35 s with the view).
+
+## Single registers
+
+The native backend runs `float32` arithmetic on singles
+(`single_values`, `Lower::round_single`): a `RoundF32` of a `+ - * /`
+whose operands are `RoundF32` results, single constants or φs of only
+those is that operation on `F32` registers, and each such value keeps an
+`F32` variable beside its double (a φ's moves along each edge). It gives
+the same bits as the double operation rounded once, for the reason above,
+so the MIR interpreter (which rounds the double) agrees. A `StoreIndex` of
+such a value into a singles view stores the single without the fit check.
+The double forms nothing reads are dead code. The hit bench goes from
+0.35 s to 0.28 s (a `Vec<float>` runs it in 0.17 s; what is left is the
+word-view check that runs before the singles view's), and the same loop
+over word storage with `float32` math from 0.37 s to 0.18 s.
