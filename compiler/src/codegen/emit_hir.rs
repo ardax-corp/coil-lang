@@ -5484,17 +5484,19 @@ impl Compiler {
             return Err("callee");
         };
         // A rest overload's pack is its last argument ([`Self::hir_call_shapes`]).
-        if name.contains("::") || fixed + usize::from(rest) != args.len() {
+        if fixed + usize::from(rest) != args.len() {
             return Err("callee-overload");
         }
         let known = |k: &str| self.functions.contains_key(k) || self.fn_entry_labels.contains_key(k);
+        // A qualified call (`shapes::sq(x)`) names its module's function
+        // as a `use`d bare name would (#3142).
         let mut base = self.resolve_free_fn(name);
         if !known(&base) && !self.native.contains_key(&base) && !self.namespace.is_empty() && !base.contains("::") {
             base = format!("{}::{}", self.namespace, base);
         }
         // A later overload's entry is reserved before its body is emitted.
         let mut key = overload_fn_key(&base, fixed, rest, id);
-        if !known(&key) {
+        if !known(&key) && !name.contains("::") {
             let simple = base.rsplit("::").next().unwrap_or(&base);
             key = overload_fn_key(simple, fixed, rest, id);
         }
