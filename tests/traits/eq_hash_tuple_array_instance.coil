@@ -4,6 +4,7 @@
 // `T: Hash` bounds through a monomorphic clone and a shared generic body
 // (a `PolyFn` value), so a tuple can key a `HashMap` (#1479).
 use tests::assert;
+use prelude::hash::combine as seeded_combine;
 use collections::map::HashMap;
 
 #[derive(Eq, Hash)]
@@ -26,7 +27,7 @@ fn hashed<T: Hash>(T x) -> int {
 
 // A derived `Hash`'s combination of two hashes.
 fn combine(int a, int b) -> int {
-    return ((a & 288230376151711743) * 31) ^ b;
+    return seeded_combine(a, b);
 }
 
 test("eq and ne of tuples and arrays") {
@@ -64,7 +65,7 @@ test("hash of tuples and arrays") {
     assert!((1, 2).hash() == combine(1.hash(), 2.hash()));
     assert!((1, 2).hash() == (1, 2).hash());
     assert!(("a", true, 3).hash() == combine(combine("a".hash(), true.hash()), 3.hash()));
-    assert!([1, 2, 3].hash() == combine(combine(1.hash(), 2.hash()), 3.hash()));
+    assert!([1, 2, 3].hash() == combine(combine(combine(0, 1.hash()), 2.hash()), 3.hash()));
     assert!(((), 5).hash() == combine(0, 5.hash()));
     let p = new Point(1, 2);
     assert!((p, [1]).hash() == combine(p.hash(), [1].hash()));

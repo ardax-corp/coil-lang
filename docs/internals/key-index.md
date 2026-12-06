@@ -174,6 +174,21 @@ seed: no `const` can hold one, so it never outlives the process. Native
 code mixes in place (`coil-native` `map_home`: `imul` and `umulhi` of the
 key's hash xored with `ix[3]`).
 
+The hashes themselves are seeded too, so equal-hash keys cannot be picked
+either. A tuple, record, array, derived `Hash` and `Option` / `Result`
+fold their parts with `prelude::hash::combine` (host native
+`hash_combine`, `hash_seed::combine`): the top 53 bits of the folded
+product of `acc ^ seed ^ MIX_K` and `h ^ rotl(seed, 32) ^ COMBINE_K`. The
+old `((acc & M) * 31) ^ h` sent `(0, 31)` and `(1, 0)` to one hash, and
+any two pairs a xor of 31 apart; now which part lists collide depends on
+the seed. Staying below 2^53 lets a hand-written `Hash` do `h * 31 + x` on
+a combined hash without overflowing. A derived class starts from its first
+field's hash, an enum from its variant index, a tuple from its first item,
+an array from `0`. Native code computes it in place, with the seed from
+`NativeCtx::hash_seed`; the MIR interpreter calls the host native. Being
+seeded, `hash_combine` is `HOST` (never folded at compile time), and a
+hash differs from run to run.
+
 ## Measured (callgrind, 2026-11-02)
 
 Word count (`HashMap<string, int>`), the map hit bench (`map_keys`) and coil-json large-object reads:

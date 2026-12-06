@@ -4,6 +4,7 @@
 // `Show` of `Option<T>` at `Option<int>` and `Result<int, string>`, called
 // directly, through a bounded generic's clone and through a dictionary.
 use tests::assert;
+use prelude::hash::combine;
 use string::format;
 
 trait Weigh<S> {
@@ -34,7 +35,7 @@ impl Mix for Option<T: Hash> {
     #[inline(never)]
     pub fn mix(Option<T> o) -> int {
         return match o {
-            Some(v) => 31 ^ v.hash(),
+            Some(v) => combine(1, v.hash()),
             None => 0,
         };
     }
@@ -80,17 +81,21 @@ test("this module's instance over a generic enum") {
     assert!(Weigh::weigh(a, none) == 6);
     assert!(weighed(a, Some(2)) == 3);
     let o: Option<int> = Some(4);
-    assert!(o.mix() == 27);
-    assert!(mixed(o) == 27);
+    assert!(o.mix() == combine(1, 4));
+    assert!(mixed(o) == combine(1, 4));
     assert!(none.mix() == 0);
     let total = 0;
+    let mixes = 0;
     let i = 0;
     while i < 9 {
         let p = pick(i);
         total += a.weigh(p) + p.mix();
+        if i % 3 != 0 {
+            mixes += combine(1, i);
+        }
         i += 1;
     }
-    assert!(total == 210);
+    assert!(total == 51 + mixes);
 }
 
 test("the prelude's instances over Option and Result") {
@@ -98,7 +103,7 @@ test("the prelude's instances over Option and Result") {
     let b: Option<int> = None;
     assert!(a.hash() == hashed(a));
     assert!(b.hash() == hashed(b));
-    assert!(a.hash() == (31 ^ hashed(7)));
+    assert!(a.hash() == combine(1, hashed(7)));
     assert!(b.hash() == 0);
     assert!(shared_hash(a, 3) == 3 * a.hash());
     assert!(a == Some(7));

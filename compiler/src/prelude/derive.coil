@@ -308,17 +308,16 @@ derive Ord(TypeDecl t) -> Code {
     };
 }
 
-// `(((a.hash() & M) * 31) ^ b.hash())`, from `seed` (the variant index).
-// Int overflow traps, so the running hash keeps its low 58 bits before the
-// multiply (`M * 31 < 2^63`) and takes the next field with `^`.
+// `hash_combine(hash_combine(seed, a.hash()), b.hash())`, from `seed` (the
+// variant index), under the process's hash seed (`prelude::hash::combine`).
+// A class starts from its first field's hash.
 fn hash_chain(string seed, Vec<string> values) -> string {
     let acc = seed;
     for v in values {
         if acc == "0" {
-            // `(0 * 31) ^ h` is `h`.
             acc = v + ".hash()";
         } else {
-            acc = "(((" + acc + " & 288230376151711743) * 31) ^ " + v + ".hash())";
+            acc = "__coil_hash_combine(" + acc + ", " + v + ".hash())";
         }
     }
     return acc;
@@ -351,6 +350,7 @@ derive Hash(TypeDecl t) -> Code {
         body = "return match " + p + " {\n" + arms + "default => 0,\n};";
     }
     return quote items {
+        use prelude::hash::combine as __coil_hash_combine;
         impl Hash for ${t.impl_head("Hash")} {
             fn hash(${t.self_type()} ${raw(p)}) -> int {
                 ${raw(body)}

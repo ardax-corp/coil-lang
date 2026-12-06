@@ -1,9 +1,21 @@
 // A virtual module's function imported by its own name and again under an
 // alias stays callable by both: the alias frees the short name only when
-// the auto-prelude bound it, not a `use`.
+// the auto-prelude bound it, not a `use` (a derived `Hash` imports the
+// seeded combiner under an alias of its own, beside the module's `use`).
 use tests::assert;
 use prelude::hash::{combine, combine as mix};
 
+#[derive(Hash, Eq)]
+class Pair {
+    pub a: int,
+    pub b: int,
+}
+
 test("both names call the same function") {
     assert!(combine(1, 2) == mix(1, 2));
+}
+
+test("a derived hash beside a module that uses the combiner") {
+    let p = new Pair(1, 2);
+    assert!(p.hash() == combine(1, 2));
 }

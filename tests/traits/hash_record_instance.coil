@@ -3,6 +3,7 @@
 // `Hash` combines fields. It meets a `T: Hash` bound through a monomorphic
 // clone and a shared generic body, so a record can key a `HashMap` (#2380).
 use tests::assert;
+use prelude::hash::combine as seeded_combine;
 use collections::map::HashMap;
 
 #[derive(Eq, Hash)]
@@ -17,7 +18,7 @@ fn hashed<T: Hash>(T x) -> int {
 
 // A derived `Hash`'s combination of two hashes.
 fn combine(int a, int b) -> int {
-    return ((a & 288230376151711743) * 31) ^ b;
+    return seeded_combine(a, b);
 }
 
 test("hash of a record") {
@@ -42,7 +43,7 @@ test("a record's parts hash through their own instances") {
     assert!({ a: [1, 2], u: () }.hash() == combine([1, 2].hash(), 0));
     assert!({ inner: { x: 1, y: 2 }, z: 3 }.hash() == combine({ x: 1, y: 2 }.hash(), 3.hash()));
     assert!(({ x: 1 }, 2).hash() == combine({ x: 1 }.hash(), 2.hash()));
-    assert!([{ x: 1 }, { x: 2 }].hash() == combine({ x: 1 }.hash(), { x: 2 }.hash()));
+    assert!([{ x: 1 }, { x: 2 }].hash() == combine(combine(0, { x: 1 }.hash()), { x: 2 }.hash()));
 }
 
 test("a record meets a Hash bound") {
