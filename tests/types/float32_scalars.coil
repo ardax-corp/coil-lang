@@ -16,6 +16,14 @@ fn scale(Vertex v, float32 k) -> Vertex {
     return new Vertex(v.x * k, v.y * k);
 }
 
+fn sum32(Vec<float32> xs) -> float32 {
+    let s: float32 = 0.0;
+    for x in xs {
+        s += x;
+    }
+    return s;
+}
+
 fn total<T: Num + Default>(Vec<T> xs) -> T {
     let sum = T::default();
     for x in xs {
@@ -92,6 +100,7 @@ test("float32 in collections and generics") {
     assert!(xs.len() == 4);
     assert!(xs[1].show() == "0.2");
     assert!(total(xs).show() == "1.0");
+    assert!(sum32([0.5, 0.25, -1.0]) == -0.25);
     let best: Option<float32> = Option::Some(0.5);
     assert!((best ?? 0.0) == 0.5);
     let pair: (float32, int) = (0.25, 3);
