@@ -103,8 +103,8 @@ view (`ArraySlots::singles_*`) give its `f32` pointer and length. An
 `Index` whose result is a number loads the single and widens it; a
 `StoreIndex` of a number demotes it and stores it when it widens back to
 the same bits, else takes the helper, after which every singles view is
-taken again (the store may have moved the storage to words). Pushes,
-lane loops and vector loops on `f32` storage still take the runtime.
+taken again (the store may have moved the storage to words). Pushes
+onto `f32` storage still take the runtime.
 `examples/perf/float32_vec_scale.coil` is the hit bench (1M elements,
 50 scale-and-sum passes: 0.54 s with the helpers, 0.35 s with the view).
 
@@ -122,3 +122,25 @@ The double forms nothing reads are dead code. The hit bench goes from
 0.35 s to 0.28 s (a `Vec<float>` runs it in 0.17 s; what is left is the
 word-view check that runs before the singles view's), and the same loop
 over word storage with `float32` math from 0.37 s to 0.18 s.
+
+## Vector loops
+
+A `RoundF32` cast in a loop the vectorizer takes is lane kind
+`simd::ROUND32` (81, archive 8.40), so `v[j] = v[j] * 0.5 + w[j]` over
+`float32` is a `VecLoop` like its `float` twin: the runtime's lanes round
+each lane as `x as f32 as f64`, native code as `fvdemote` +
+`fvpromote_low` (scalar `fdemote` + `fpromote`).
+
+Native code runs a store or reduce `VecLoop` over `f32` storage in place:
+where the word guard fails, a second loop (`singles_guard`) takes every
+array the op only reads and stores `float` lanes of in its singles view
+(`singles_arrays`, `Lower::lane_singles`), every other in its word view.
+A vector load reads two singles (8 bytes) and widens them; a store
+demotes the block's values and stores them once every lane widens back
+to its own bits, else the block runs one lane at a time and a value no
+single holds goes to the runtime at its lane. The runtime's lane code
+reads `f32` storage directly too (`vload_lanes`, `VloopOp::Load`).
+`examples/perf/float32_vec_lanes.coil` is the hit bench (1M elements, 50
+passes): the store loop goes from 0.34 s to 0.12 s, and the whole bench,
+whose `float` sum took the runtime's per-element fallback, from 248 s to
+0.17 s.
