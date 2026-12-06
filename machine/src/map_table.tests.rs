@@ -74,7 +74,7 @@ fn a_new_table_has_room_for_its_count() {
     for (n, cap) in [(0, 8), (3, 8), (4, 16), (100, 256)] {
         let t = Ix::new(&mut heap, n);
         let words = ints(&heap, t.ix);
-        assert_eq!(words.len(), HEADER + 2 * cap, "n={n}");
+        assert_eq!(words.len(), HEADER + cap, "n={n}");
         assert_eq!(&words[..HEADER], &[cap as i64 - 1, 0, 0, crate::hash_seed::seed() as i64]);
     }
 }
@@ -179,7 +179,7 @@ fn clear_empties_and_keeps_the_size() {
     host_map_clear(&mut heap, &[t.ix]);
     t.keys.clear();
     assert_eq!((t.len(&mut heap), t.cap(&heap), t.find(&mut heap, 3)), (0, cap, -1));
-    assert_eq!(ints(&heap, t.ix).len(), HEADER + 2 * cap);
+    assert_eq!(ints(&heap, t.ix).len(), HEADER + cap);
     assert_eq!(t.upsert(&mut heap, 3), (0, true));
 }
 
@@ -201,7 +201,7 @@ fn a_malformed_table_finds_nothing_and_adds_nothing() {
 fn longest_run(words: &[i64], cap: usize) -> usize {
     let (mut best, mut run) = (0, 0);
     for i in 0..2 * cap {
-        if words[HEADER + 2 * (i % cap) + 1] != 0 {
+        if words[HEADER + (i % cap)] != 0 {
             run += 1;
             best = best.max(run);
         } else {
@@ -235,7 +235,7 @@ fn clustered_hashes_spread_over_the_cells() {
 fn a_table_probes_with_its_own_seed() {
     let mut heap = Heap::default();
     let mut words = fresh(8, 8, crate::hash_seed::seed() ^ 0xABCD);
-    words.truncate(HEADER + 16);
+    words.truncate(HEADER + 8);
     let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
     let mut t = Ix { ix: Value::from(obj.addr()), keys: Vec::new() };
     for k in 0..100 {
@@ -245,4 +245,33 @@ fn a_table_probes_with_its_own_seed() {
         assert_eq!(t.find(&mut heap, k * 7), k, "key {}", k * 7);
     }
     assert_eq!(ints(&heap, t.ix)[SEED] as u64, crate::hash_seed::seed() ^ 0xABCD);
+}
+
+/// One word per cell: each live slot's cell holds its tag in the high half
+/// and `slot + 1` in the low half, and a removed slot's cell is a
+/// tombstone that later probes walk past.
+#[test]
+fn cells_pack_tag_and_slot_in_one_word() {
+    let mut heap = Heap::default();
+    let mut t = Ix::new(&mut heap, 0);
+    for k in 0..40 {
+        t.upsert(&mut heap, k * 13);
+    }
+    assert!(t.remove(&mut heap, 5));
+    let cap = t.cap(&heap);
+    let words = ints(&heap, t.ix);
+    let seed = words[SEED] as u64;
+    for s in 0..40usize {
+        let c = words[HEADER + cap + s];
+        if s == 5 {
+            assert_eq!(c, -1);
+            continue;
+        }
+        let cell = words[HEADER + c as usize] as u64;
+        assert_eq!((cell >> 32, cell & TOMB_REF), (tag(s as i64 * 13, seed), s as u64 + 1), "slot {s}");
+    }
+    assert_eq!(words.iter().skip(HEADER).take(cap).filter(|&&w| w as u64 == TOMB_CELL).count(), 1);
+    for k in 0..40 {
+        assert_eq!(t.find(&mut heap, k * 13), if k == 5 { -1 } else { k }, "key {}", k * 13);
+    }
 }

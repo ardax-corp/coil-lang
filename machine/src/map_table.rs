@@ -13,8 +13,13 @@
 //! | `ix[1]` | cells in use: live entries and tombstones |
 //! | `ix[2]` | live entries |
 //! | `ix[3]` | the hash seed the cells were placed with ([`SEED`]) |
-//! | `ix[4..4 + 2cap]` | cells `{hash, ref}`: `ref` is `slot + 1`, `0` empty, `-1` a tombstone |
-//! | `ix[4 + 2cap..]` | one word per slot, in insertion order: its cell, or `-1` once removed |
+//! | `ix[4..4 + cap]` | cells, one word each: `tag << 32 \| ref`, `ref` is `slot + 1`; `0` empty, [`TOMB_CELL`] a tombstone |
+//! | `ix[4 + cap..]` | one word per slot, in insertion order: its cell, or `-1` once removed |
+//!
+//! A key's `tag` is the high 32 bits of its hash mixed under the table's
+//! seed ([`tag`]), and its cell's home the tag's low bits: a probe compares
+//! tags and reads one word per cell, and growing places each cell again
+//! from its tag alone.
 //!
 //! The owner keeps keys and values in its own `Vec`s by slot, as with
 //! `key_index`. See `docs/internals/key-index.md`, "Map tables".
@@ -30,15 +35,41 @@ pub const HEADER: usize = 4;
 /// own seed, so it reads back what it was filled with.
 pub const SEED: usize = 3;
 const MIN_CAP: usize = 8;
-const EMPTY: i64 = 0;
+/// The most cells a table holds: a cell's home is its tag's low bits.
+pub const MAX_CAP: usize = 1 << 32;
+/// A slot word once its slot is removed.
 const TOMB: i64 = -1;
+/// The `ref` half of a tombstone cell, and that cell's word (tag `0`).
+pub const TOMB_REF: u64 = 0xFFFF_FFFF;
+pub const TOMB_CELL: u64 = TOMB_REF;
+/// The most slots a table numbers: `ref` (`slot + 1`) stays under
+/// [`TOMB_REF`].
+const MAX_SLOTS: usize = (TOMB_REF - 1) as usize;
 
-/// The probe start for hash `h` in a table seeded with `seed`: the low
-/// bits of [`crate::hash_seed::mix`], so hashes that differ only in high
-/// bits (float bit patterns) or by small strides (tuples) still spread.
+/// The tag of hash `h` in a table seeded with `seed`: the high 32 bits of
+/// [`crate::hash_seed::mix`], so hashes that differ only in high bits
+/// (float bit patterns) or by small strides (tuples) still spread.
 #[inline(always)]
-pub fn home(h: i64, seed: u64, mask: usize) -> usize {
-    (crate::hash_seed::mix(h, seed) as usize) & mask
+pub fn tag(h: i64, seed: u64) -> u64 {
+    crate::hash_seed::mix(h, seed) >> 32
+}
+
+/// The probe start of a cell with tag `t`: its low bits.
+#[inline(always)]
+fn home(t: u64, mask: usize) -> usize {
+    (t as usize) & mask
+}
+
+/// A live cell's word: tag `t`, slot `s`.
+#[inline(always)]
+fn cell(t: u64, s: usize) -> Value {
+    Value::from(((t << 32) | (s as u64 + 1)) as i64)
+}
+
+/// A cell's `ref` half: `slot + 1`, `0` empty, [`TOMB_REF`] a tombstone.
+#[inline(always)]
+fn ref_of(c: Value) -> u64 {
+    c.bits() & TOMB_REF
 }
 
 /// The seed table `ix` was made with.
@@ -53,6 +84,7 @@ fn cap_for(n: usize) -> usize {
     while (n + 1) * 2 > cap {
         cap *= 2;
     }
+    assert!(cap <= MAX_CAP, "map table: more than 2^31 entries");
     cap
 }
 
@@ -61,7 +93,7 @@ fn cap_for(n: usize) -> usize {
 pub fn table_cap(ix: &[Value]) -> Option<usize> {
     let mask = usize::try_from(ix.first()?.as_int()).ok()?;
     let cap = mask.checked_add(1)?;
-    (cap.is_power_of_two() && ix.len() >= HEADER.checked_add(cap.checked_mul(2)?)?).then_some(cap)
+    (cap.is_power_of_two() && cap <= MAX_CAP && ix.len() >= HEADER.checked_add(cap)?).then_some(cap)
 }
 
 fn arg(args: &[Value], i: usize) -> Value {
@@ -85,7 +117,7 @@ fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut Vec<Value>, usize)> {
 /// storage grows, seeded with `seed`. Its words come zeroed from the
 /// allocator (large ones as fresh pages), so the empty cells cost no stores.
 fn fresh(cap: usize, room: usize, seed: u64) -> Vec<Value> {
-    let len = HEADER + 2 * cap;
+    let len = HEADER + cap;
     let mut words = vec![0u64; len + room];
     words.truncate(len);
     let mut words = std::mem::ManuallyDrop::new(words);
@@ -127,13 +159,15 @@ fn string_eq(heap: &Heap, a: Value, b: Value) -> bool {
 /// The slot of the key equal to `k` (hash `h`) in `keys`, or `-1`.
 fn find(heap: &Heap, ix: &[Value], cap: usize, keys: &[Value], h: i64, k: Value, mode: i64) -> i64 {
     let mask = cap - 1;
-    let mut i = home(h, seed_of(ix), mask);
+    let t = tag(h, seed_of(ix));
+    let mut i = home(t, mask);
     for _ in 0..cap {
-        let r = ix[HEADER + 2 * i + 1].as_int();
-        if r == EMPTY {
+        let c = ix[HEADER + i];
+        if c.bits() == 0 {
             return -1;
         }
-        if r > 0 && ix[HEADER + 2 * i].as_int() == h {
+        let r = ref_of(c);
+        if c.bits() >> 32 == t && r != TOMB_REF {
             let s = (r - 1) as usize;
             if keys.get(s).is_some_and(|&x| same_key(heap, mode, x, k)) {
                 return s as i64;
@@ -165,7 +199,7 @@ pub fn host_map_find(heap: &mut Heap, args: &[Value]) -> Value {
 /// `renumber`, the removed slots are dropped and the live ones numbered
 /// from `0` in order; otherwise every slot keeps its number.
 fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
-    let tail = HEADER + 2 * old_cap;
+    let tail = HEADER + old_cap;
     let slots = ix.len() - tail;
     // Room for the slots the new cells take before they grow again.
     let room = (cap / 2).max(slots + 1);
@@ -177,7 +211,7 @@ fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
     // The new slot words go after the cells, written while the cells fill.
     let mut words: Vec<Value> = Vec::with_capacity(slots);
     {
-        let cells = &mut out[HEADER..HEADER + 2 * cap];
+        let cells = &mut out[HEADER..HEADER + cap];
         for c in slot_words {
             let Ok(c) = usize::try_from(c.as_int()) else {
                 if !renumber {
@@ -185,13 +219,12 @@ fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
                 }
                 continue;
             };
-            let h = old_cells[2 * c];
-            let mut i = home(h.as_int(), seed, mask);
-            while cells[2 * i + 1].bits() != 0 {
+            let t = old_cells[c].bits() >> 32;
+            let mut i = home(t, mask);
+            while cells[i].bits() != 0 {
                 i = (i + 1) & mask;
             }
-            cells[2 * i] = h;
-            cells[2 * i + 1] = Value::from(words.len() as i64 + 1);
+            cells[i] = cell(t, words.len());
             words.push(Value::from(i as i64));
         }
     }
@@ -216,14 +249,15 @@ fn add(ix: &mut Vec<Value>, cap: usize, h: i64) -> i64 {
         cap
     };
     let mask = cap - 1;
-    let mut i = home(h, seed_of(ix), mask);
+    let t = tag(h, seed_of(ix));
+    let mut i = home(t, mask);
     loop {
-        let r = ix[HEADER + 2 * i + 1].as_int();
-        if r == EMPTY || r == TOMB {
-            let s = ix.len() - (HEADER + 2 * cap);
-            ix[HEADER + 2 * i] = Value::from(h);
-            ix[HEADER + 2 * i + 1] = Value::from(s as i64 + 1);
-            if r == EMPTY {
+        let c = ix[HEADER + i].bits();
+        if c == 0 || c & TOMB_REF == TOMB_REF {
+            let s = ix.len() - (HEADER + cap);
+            assert!(s < MAX_SLOTS, "map table: more than 2^32 - 2 slots");
+            ix[HEADER + i] = cell(t, s);
+            if c == 0 {
                 ix[1] = Value::from(ix[1].as_int() + 1);
             }
             ix[2] = Value::from(ix[2].as_int() + 1);
@@ -295,19 +329,22 @@ pub fn host_map_probe(heap: &mut Heap, args: &[Value]) -> Value {
     };
     let (h, after) = (arg(args, 1).as_int(), arg(args, 2).as_int());
     let mask = cap - 1;
-    let mut i = home(h, seed_of(ix), mask);
+    let t = tag(h, seed_of(ix));
+    let mut i = home(t, mask);
     let mut past = after < 0;
     for _ in 0..cap {
-        let r = ix[HEADER + 2 * i + 1].as_int();
-        if r == EMPTY {
+        let c = ix[HEADER + i];
+        if c.bits() == 0 {
             break;
         }
-        if r > 0 {
+        let r = ref_of(c);
+        if r != TOMB_REF {
+            let s = (r - 1) as i64;
             if past {
-                if ix[HEADER + 2 * i].as_int() == h {
-                    return Value::from(r - 1);
+                if c.bits() >> 32 == t {
+                    return Value::from(s);
                 }
-            } else if r - 1 == after {
+            } else if s == after {
                 past = true;
             }
         }
@@ -319,7 +356,7 @@ pub fn host_map_probe(heap: &mut Heap, args: &[Value]) -> Value {
 /// Slot `s`'s cell in a well-formed table, when the slot is live.
 fn live_cell(ix: &[Value], cap: usize, s: i64) -> Option<usize> {
     let s = usize::try_from(s).ok()?;
-    let c = ix.get(HEADER + 2 * cap + s)?.as_int();
+    let c = ix.get(HEADER + cap + s)?.as_int();
     usize::try_from(c).ok().filter(|&c| c < cap)
 }
 
@@ -360,8 +397,8 @@ pub fn host_map_remove(heap: &mut Heap, args: &[Value]) -> Value {
     let Some((ix, _)) = table_mut(&tg) else {
         return Value::from(false);
     };
-    ix[HEADER + 2 * c + 1] = Value::from(TOMB);
-    ix[HEADER + 2 * cap + s as usize] = Value::from(TOMB);
+    ix[HEADER + c] = Value::from(TOMB_CELL as i64);
+    ix[HEADER + cap + s as usize] = Value::from(TOMB);
     ix[2] = Value::from(ix[2].as_int() - 1);
     Value::from(true)
 }
@@ -388,8 +425,8 @@ pub fn host_map_clear(heap: &mut Heap, args: &[Value]) -> Value {
     if let Some(tg) = array(heap, arg(args, 0))
         && let Some((ix, cap)) = table_mut(&tg)
     {
-        ix.truncate(HEADER + 2 * cap);
-        ix[HEADER..].fill(Value::from(EMPTY));
+        ix.truncate(HEADER + cap);
+        ix[HEADER..].fill(Value::from(0i64));
         ix[1] = Value::from(0i64);
         ix[2] = Value::from(0i64);
     }
@@ -470,7 +507,7 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
     }
     let (found, slots) = match (tg.as_ref().words(), kg.as_ref().words()) {
         (Some(ix), Some(keys)) => match table_cap(ix) {
-            Some(cap) => (find(heap, ix, cap, keys, h, k, mode), ix.len() - (HEADER + 2 * cap)),
+            Some(cap) => (find(heap, ix, cap, keys, h, k, mode), ix.len() - (HEADER + cap)),
             None => return malformed,
         },
         _ => return malformed,
