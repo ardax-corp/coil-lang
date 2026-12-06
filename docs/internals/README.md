@@ -74,7 +74,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | `machine` | Runtime: driver, heap (counts, cycle collector), tasks, reactor, FFI (libffi), host natives, the native ABI |
 | `coil-native` | MIR to Cranelift, JIT and AOT objects |
 | `coil-mir-interp` | The MIR interpreter |
-| `coil-rt` | Runtime library an AOT executable links (`libcoil_rt.a`) |
+| `coil-rt` | Runtime library an AOT executable links (`libcoil.a`) |
 | `common` | Values, archive format, host native table, startup ops, debug tables |
 | `coil-simd` | Stable SIMD helpers (`std::arch`) for numeric / byte kernels |
 | `coil-cli` | Shared CLI helpers: archive load, execute, git-style dispatch (`run_linked_package`, `try_run_embedded_with` for packaged apps) |
