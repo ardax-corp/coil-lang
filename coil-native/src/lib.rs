@@ -1561,6 +1561,79 @@ fn store_may_widen(f: &MirFunc, value: ValueId) -> bool {
     matches!(ty_of(f, value), MirTy::I64 | MirTy::MaybeObj | MirTy::Value)
 }
 
+/// The `float32` values of a body, for [`Lower::round_single`].
+#[derive(Default)]
+struct SingleValues {
+    /// `RoundF32` results and the φs of only such values and single
+    /// constants: kept in an `F32` variable beside their double.
+    vars: HashSet<ValueId>,
+    /// Double constants that are exactly a single (their bits).
+    consts: HashMap<ValueId, u64>,
+    /// `+ - * /` of two of the above whose result a `RoundF32` rounds:
+    /// `(op, lhs, rhs)` by result.
+    bins: HashMap<ValueId, (MirBinOp, ValueId, ValueId)>,
+    /// The variables declared so far.
+    declared: HashMap<ValueId, Variable>,
+}
+
+fn single_values(f: &MirFunc) -> SingleValues {
+    let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+    let exact = |bits: u64| f64::from(f64::from_bits(bits) as f32).to_bits() == bits;
+    let consts: HashMap<ValueId, u64> = insts()
+        .filter_map(|i| match i {
+            MirInst::Const { dest, c: MirConst::F64(bits) } if exact(*bits) => Some((*dest, *bits)),
+            _ => None,
+        })
+        .collect();
+    let mut vars: HashSet<ValueId> = insts()
+        .filter_map(|i| match i {
+            MirInst::Cast { dest, kind: MirCastKind::RoundF32, .. } => Some(*dest),
+            _ => None,
+        })
+        .collect();
+    if vars.is_empty() {
+        return SingleValues::default();
+    }
+    // φs of singles: start from every double φ, drop one with a source
+    // that is not a single until none changes.
+    let phis: Vec<(ValueId, Vec<ValueId>)> = insts()
+        .filter_map(|i| match i {
+            MirInst::Phi { dest, ty: MirTy::F64, args } => Some((*dest, args.iter().map(|(_, v)| *v).collect())),
+            _ => None,
+        })
+        .collect();
+    let mut live: HashSet<ValueId> = phis.iter().map(|(d, _)| *d).collect();
+    loop {
+        let is_single = |v: &ValueId, live: &HashSet<ValueId>| vars.contains(v) || consts.contains_key(v) || live.contains(v);
+        let gone: Vec<ValueId> = phis.iter().filter(|(d, srcs)| live.contains(d) && !srcs.iter().all(|s| is_single(s, &live))).map(|(d, _)| *d).collect();
+        if gone.is_empty() {
+            break;
+        }
+        for d in gone {
+            live.remove(&d);
+        }
+    }
+    vars.extend(live);
+    let single = |v: &ValueId| vars.contains(v) || consts.contains_key(v);
+    let rounded: HashSet<ValueId> = insts()
+        .filter_map(|i| match i {
+            MirInst::Cast { kind: MirCastKind::RoundF32, src, .. } => Some(*src),
+            _ => None,
+        })
+        .collect();
+    let bins = insts()
+        .filter_map(|i| match i {
+            MirInst::Bin { dest, op: op @ (MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div), ty: MirTy::F64, lhs, rhs }
+                if rounded.contains(dest) && single(lhs) && single(rhs) =>
+            {
+                Some((*dest, (*op, *lhs, *rhs)))
+            }
+            _ => None,
+        })
+        .collect();
+    SingleValues { vars, consts, bins, declared: HashMap::new() }
+}
+
 /// The viewed arrays whose byte view ([`machine::VIEW_BYTES`]) the body
 /// reads or writes through its pointer: those it reads bytes of
 /// ([`MirFunc::byte_loads`]) and those it stores a word that may be a
@@ -3759,6 +3832,10 @@ struct Lower<'a> {
     lazy_views: HashSet<ValueId>,
     /// Views a widening store drops ([`byte_views`]).
     byte_views: HashSet<ValueId>,
+    /// `float32` values ([`single_values`]): each holds a double that is
+    /// exactly a single, kept in an `F32` variable too, so `float32`
+    /// arithmetic runs on singles.
+    singles: SingleValues,
     /// New objects the frame increments right after they are made
     /// ([`born_owned`]): an inline allocation writes them with the frame's
     /// count already in, and any other way makes them and then counts.
@@ -4026,6 +4103,7 @@ impl<'a> Lower<'a> {
             byte_read: HashSet::new(),
             lazy_views: HashSet::new(),
             byte_views: HashSet::new(),
+            singles: SingleValues::default(),
             born: HashSet::new(),
             born_incs: HashSet::new(),
             cow_moved: HashSet::new(),
@@ -6296,6 +6374,7 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(first, &[]);
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
+        self.singles = single_values(f);
         let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views);
 
         for blk in &f.blocks {
@@ -6448,7 +6527,10 @@ impl<'a> Lower<'a> {
                     // Rust `as`: saturating, NaN is 0, as the runtime.
                     MirCastKind::FloatToInt => self.b.ins().fcvt_to_sint_sat(types::I64, a),
                     MirCastKind::RoundF32 => {
-                        let single = self.b.ins().fdemote(types::F32, a);
+                        let single = self.round_single(f, *src, a)?;
+                        if let Some(var) = self.single_var(*dest) {
+                            self.b.def_var(var, single);
+                        }
                         self.b.ins().fpromote(types::F64, single)
                     }
                     MirCastKind::Word => {
@@ -6987,13 +7069,21 @@ impl<'a> Lower<'a> {
                     let (sin, helper) = self.in_singles_view(*array, i);
                     self.b.switch_to_block(sin);
                     let at = self.b.block_params(sin)[0];
-                    let d = self.b.ins().bitcast(types::F64, MemFlagsData::new(), v);
-                    let s = self.b.ins().fdemote(types::F32, d);
-                    let back = self.b.ins().fpromote(types::F64, s);
-                    let back = self.b.ins().bitcast(types::I64, MemFlagsData::new(), back);
-                    let fits = self.b.ins().icmp(IntCC::Equal, back, v);
                     let sstore = self.b.create_block();
-                    self.b.ins().brif(fits, sstore, &[], helper, &[]);
+                    let s = if self.singles.vars.contains(value) || self.singles.consts.contains_key(value) {
+                        // A `float32` value: a single already.
+                        let s = self.single_of(f, *value);
+                        self.b.ins().jump(sstore, &[]);
+                        s
+                    } else {
+                        let d = self.b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+                        let s = self.b.ins().fdemote(types::F32, d);
+                        let back = self.b.ins().fpromote(types::F64, s);
+                        let back = self.b.ins().bitcast(types::I64, MemFlagsData::new(), back);
+                        let fits = self.b.ins().icmp(IntCC::Equal, back, v);
+                        self.b.ins().brif(fits, sstore, &[], helper, &[]);
+                        s
+                    };
                     self.b.switch_to_block(sstore);
                     self.b.ins().store(MemFlagsData::trusted(), s, at, 0);
                     self.b.ins().jump(join, &[]);
@@ -8966,6 +9056,50 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The `F32` variable of `float32` value `v` (a `RoundF32` result or a
+    /// φ of them, [`single_values`]), declared at its first use.
+    fn single_var(&mut self, v: ValueId) -> Option<Variable> {
+        if !self.singles.vars.contains(&v) {
+            return None;
+        }
+        if let Some(&var) = self.singles.declared.get(&v) {
+            return Some(var);
+        }
+        let var = self.b.declare_var(types::F32);
+        self.singles.declared.insert(v, var);
+        Some(var)
+    }
+
+    /// `v`, a double that is exactly a single, as that single: its `F32`
+    /// variable, the constant, or a demotion (exact) of the double.
+    fn single_of(&mut self, f: &MirFunc, v: ValueId) -> cranelift_codegen::ir::Value {
+        if let Some(&bits) = self.singles.consts.get(&v) {
+            return self.b.ins().f32const(f64::from_bits(bits) as f32);
+        }
+        if let Some(var) = self.single_var(v) {
+            return self.b.use_var(var);
+        }
+        let d = self.get(f, v);
+        self.b.ins().fdemote(types::F32, d)
+    }
+
+    /// `RoundF32` of `src` (its double `a`) as a single: a `+ - * /` of
+    /// two singles runs on singles, which rounds as the double operation
+    /// rounded once does (a double has more than `2 * 24 + 2` significand
+    /// bits); anything else is demoted.
+    fn round_single(&mut self, f: &MirFunc, src: ValueId, a: cranelift_codegen::ir::Value) -> Result<cranelift_codegen::ir::Value, String> {
+        if let Some(&(op, lhs, rhs)) = self.singles.bins.get(&src) {
+            let (x, y) = (self.single_of(f, lhs), self.single_of(f, rhs));
+            return Ok(match op {
+                MirBinOp::Add => self.b.ins().fadd(x, y),
+                MirBinOp::Sub => self.b.ins().fsub(x, y),
+                MirBinOp::Mul => self.b.ins().fmul(x, y),
+                _ => self.b.ins().fdiv(x, y),
+            });
+        }
+        Ok(self.b.ins().fdemote(types::F32, a))
+    }
+
     /// After a helper stored into an array: an `f32` array's storage may
     /// have moved to words (a word that is not a single), so each singles
     /// view is taken again at its next access.
@@ -10636,8 +10770,19 @@ impl<'a> Lower<'a> {
             };
             view_moves.push(((ok, ptr, len), from));
         }
+        // A `float32` φ takes its source's single along the edge.
+        let single_moves: Vec<_> = moves
+            .iter()
+            .filter_map(|&(dest, v)| self.single_var(dest).map(|var| (var, v)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(var, v)| (var, self.single_of(f, v)))
+            .collect();
         for ((dest, _), x) in moves.into_iter().zip(vals) {
             self.set(f, dest, x);
+        }
+        for (var, s) in single_moves {
+            self.b.def_var(var, s);
         }
         for ((ok, ptr, len), (o, p, l)) in view_moves {
             self.b.def_var(ok, o);

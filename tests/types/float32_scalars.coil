@@ -117,3 +117,17 @@ test("float32 compares and hashes") {
     assert!(a != b);
     assert!(a.hash() == a.hash());
 }
+
+test("a loop's float32 accumulation gives C float's bits") {
+    // The same loop in C `float`: 99.9990463256836 and 1.6482411623001099.
+    let s: float32 = 0.0;
+    let t: float32 = 1.0;
+    let i = 0;
+    while i < 1000 {
+        s += 0.1;
+        t = t * 1.001 / 1.0005;
+        i += 1;
+    }
+    assert!((s as float) == 99.9990463256836);
+    assert!((t as float) == 1.6482411623001099);
+}
