@@ -179,6 +179,43 @@ fn main() {
     .unwrap();
     check(&bin, &tmp, &arrays);
 
+    // A `Vec<float32>` extern param is a C `float *`: its singles are lent
+    // in place, or copied in and written back, and C's writes show up in
+    // the `Vec` either way.
+    let floats = tmp.join("floats32.coil");
+    std::fs::write(
+        &floats,
+        r#"
+extern "sum" {
+    fn scale_floats(Vec<float32> xs, int n, float32 k);
+    fn sum_floats(Vec<float32> xs, int n) -> float;
+}
+
+fn main() {
+    let v: Vec<float32> = [0.5, 1.5, -2.0];
+    scale_floats(v, 3, 2.0);
+    if v[0] != 1.0 || v[1] != 3.0 || v[2] != -4.0 {
+        panic "Vec<float32> was not written in place";
+    }
+    if sum_floats(v, 3) != 0.0 {
+        panic "Vec<float32> sum failed";
+    }
+    let w: Vec<float32> = Vec::new();
+    w.push(0.1);
+    w.push(0.2);
+    scale_floats(w, 2, 10.0);
+    if w[0] != (1.0 as float32) || w[1] != (2.0 as float32) {
+        panic "pushed Vec<float32> was not written";
+    }
+    if sum_floats([1.0, 2.5], 2) != 3.5 {
+        panic "literal Vec<float32> argument failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    check(&bin, &tmp, &floats);
+
     // `ConstBytes` lends a string's bytes in place and copies a `Vec<byte>`
     // without writing it back. The argument string is a temporary, so only
     // the runtime's in-flight argument roots keep it alive while the callback

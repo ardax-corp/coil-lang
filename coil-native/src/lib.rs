@@ -2750,7 +2750,7 @@ fn regs_of(tys: &[Type]) -> [Type; 4] {
 /// register, and goes through the runtime.
 fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<(Vec<CArg>, CRet, Option<CVa>)> {
     use common::tag;
-    use machine::native::{FFI_ARG_BYTES, FFI_ARG_CONST_BYTES, FFI_ARG_CSTR, FFI_ARG_PTR};
+    use machine::native::{FFI_ARG_BYTES, FFI_ARG_CONST_BYTES, FFI_ARG_CSTR, FFI_ARG_FLOATS32, FFI_ARG_PTR};
     // A variadic call's tags name every argument; the declared ones first.
     let tail = match &sig.variadic {
         Some(tags) => Some(tags.get(sig.params.len()..)?),
@@ -2809,6 +2809,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             (tag::STRING, _) => CArg::Ptr(FFI_ARG_CSTR),
             (tag::CONST_BYTES, _) => CArg::Ptr(FFI_ARG_CONST_BYTES),
             (tag::BYTES, _) => CArg::Ptr(FFI_ARG_BYTES),
+            (tag::FLOATS32, _) => CArg::Ptr(FFI_ARG_FLOATS32),
             (tag::PTR, _) => CArg::Ptr(FFI_ARG_PTR),
             (tag::CALLBACK, aux) => CArg::Callback(aux),
             (tag::STRUCT, id) => {
@@ -6855,6 +6856,17 @@ impl<'a> Lower<'a> {
                     self.b.ins().jump(join, &[w.into()]);
                     self.b.switch_to_block(helper);
                 }
+                // A number element of an `f32` array, in its singles view.
+                if ty_of(f, *dest) == MirTy::F64 && machine::native::array_slots().inline_view {
+                    let (sfast, helper) = self.in_singles_view(*array, i);
+                    self.b.switch_to_block(sfast);
+                    let at = self.b.block_params(sfast)[0];
+                    let s = self.b.ins().load(types::F32, MemFlagsData::trusted(), at, 0);
+                    let d = self.b.ins().fpromote(types::F64, s);
+                    let w = self.b.ins().bitcast(types::I64, MemFlagsData::new(), d);
+                    self.b.ins().jump(join, &[w.into()]);
+                    self.b.switch_to_block(helper);
+                }
                 let cx = self.cx();
                 let call = self.call_checked(self.index, &[cx, a, i]);
                 let w = self.b.inst_results(call)[0];
@@ -6969,7 +6981,24 @@ impl<'a> Lower<'a> {
                 // A byte into a byte array, in its byte view (a byte holds
                 // no object). Anything else takes the helper, which may
                 // move a byte array's storage to words.
-                let helper = if machine::native::array_slots().inline_view && vt == MirTy::I64 {
+                let helper = if machine::native::array_slots().inline_view && vt == MirTy::F64 {
+                    // A double that is exactly a single, into an `f32` array
+                    // in its singles view.
+                    let (sin, helper) = self.in_singles_view(*array, i);
+                    self.b.switch_to_block(sin);
+                    let at = self.b.block_params(sin)[0];
+                    let d = self.b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+                    let s = self.b.ins().fdemote(types::F32, d);
+                    let back = self.b.ins().fpromote(types::F64, s);
+                    let back = self.b.ins().bitcast(types::I64, MemFlagsData::new(), back);
+                    let fits = self.b.ins().icmp(IntCC::Equal, back, v);
+                    let sstore = self.b.create_block();
+                    self.b.ins().brif(fits, sstore, &[], helper, &[]);
+                    self.b.switch_to_block(sstore);
+                    self.b.ins().store(MemFlagsData::trusted(), s, at, 0);
+                    self.b.ins().jump(join, &[]);
+                    helper
+                } else if machine::native::array_slots().inline_view && vt == MirTy::I64 {
                     let (bin, helper) = self.in_byte_view(*array, i);
                     self.b.switch_to_block(bin);
                     let bstore = self.b.create_block();
@@ -7003,6 +7032,8 @@ impl<'a> Lower<'a> {
                     self.b.ins().jump(kept, &[]);
                     self.b.switch_to_block(kept);
                 }
+                // Any word may move `f32` storage to words.
+                self.drop_singles_views();
                 self.b.ins().jump(join, &[]);
                 self.b.switch_to_block(join);
                 let v = self.get(f, *value);
@@ -8429,7 +8460,7 @@ impl<'a> Lower<'a> {
                 let mut kind_v = self.b.ins().iconst(types::I64, kind as i64);
                 // A buffer that is another argument too is copied (as the
                 // runtime's call does), so C sees no aliasing.
-                if self.cb.is_none() && (kind == machine::native::FFI_ARG_CONST_BYTES || kind == machine::native::FFI_ARG_BYTES) {
+                if self.cb.is_none() && (kind == machine::native::FFI_ARG_CONST_BYTES || kind == machine::native::FFI_ARG_BYTES || kind == machine::native::FFI_ARG_FLOATS32) {
                     for (j, &other) in words.iter().enumerate() {
                         if j != i {
                             let o = self.get(f, other);
@@ -8869,8 +8900,9 @@ impl<'a> Lower<'a> {
     }
 
     /// Array `a`'s load view in place, as `coil_native_view` takes it:
-    /// `(state, pointer, length)` of its words ([`machine::VIEW_PLAIN`]) or
-    /// its packed bytes ([`machine::VIEW_BYTES`]), else state `0`.
+    /// `(state, pointer, length)` of its words ([`machine::VIEW_PLAIN`]),
+    /// its packed bytes ([`machine::VIEW_BYTES`]) or its singles
+    /// ([`machine::VIEW_SINGLES`]), else state `0`.
     fn inline_view(&mut self, a: cranelift_codegen::ir::Value) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
         let l = machine::native::array_slots();
         let t = MemFlagsData::trusted();
@@ -8897,12 +8929,21 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(join, &[plain.into(), p.into(), n.into()]);
         self.b.switch_to_block(bytes_test);
         let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.bytes_tag));
-        self.b.ins().brif(is, bytes_b, &[], join, &none);
+        let (singles_test, singles_b) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(is, bytes_b, &[], singles_test, &[]);
         self.b.switch_to_block(bytes_b);
         let p = self.b.ins().load(types::I64, t, a, l.bytes_ptr_at as i32);
         let n = self.b.ins().load(types::I64, t, a, l.bytes_len_at as i32);
         let bytes = self.b.ins().iconst(types::I64, machine::VIEW_BYTES as i64);
         self.b.ins().jump(join, &[bytes.into(), p.into(), n.into()]);
+        self.b.switch_to_block(singles_test);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.singles_tag));
+        self.b.ins().brif(is, singles_b, &[], join, &none);
+        self.b.switch_to_block(singles_b);
+        let p = self.b.ins().load(types::I64, t, a, l.singles_ptr_at as i32);
+        let n = self.b.ins().load(types::I64, t, a, l.singles_len_at as i32);
+        let singles = self.b.ins().iconst(types::I64, machine::VIEW_SINGLES as i64);
+        self.b.ins().jump(join, &[singles.into(), p.into(), n.into()]);
         self.b.switch_to_block(join);
         let ps = self.b.block_params(join);
         (ps[0], ps[1], ps[2])
@@ -8923,6 +8964,42 @@ impl<'a> Lower<'a> {
             let st = self.b.ins().select(bytes, unknown, st);
             self.b.def_var(ok, st);
         }
+    }
+
+    /// After a helper stored into an array: an `f32` array's storage may
+    /// have moved to words (a word that is not a single), so each singles
+    /// view is taken again at its next access.
+    fn drop_singles_views(&mut self) {
+        let oks: Vec<_> = self.views.values().map(|v| v.0).collect();
+        if oks.is_empty() {
+            return;
+        }
+        let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
+        for ok in oks {
+            let st = self.b.use_var(ok);
+            let singles = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_SINGLES as i64);
+            let st = self.b.ins().select(singles, unknown, st);
+            self.b.def_var(ok, st);
+        }
+    }
+
+    /// Branch on whether element `i` of `array` is in its singles view
+    /// ([`machine::VIEW_SINGLES`]): `(in view, otherwise)`, with the
+    /// single's address as the first block's parameter.
+    fn in_singles_view(&mut self, array: ValueId, i: cranelift_codegen::ir::Value) -> (Block, Block) {
+        let (ok, ptr, len) = self.views[&array];
+        let st = self.b.use_var(ok);
+        let n = self.b.use_var(len);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_SINGLES as i64);
+        let inb = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
+        let c = self.b.ins().band(is, inb);
+        let (fast, slow) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(fast, types::I64);
+        let p = self.b.use_var(ptr);
+        let off = self.b.ins().ishl_imm_u(i, 2);
+        let at = self.b.ins().iadd(p, off);
+        self.b.ins().brif(c, fast, &[at.into()], slow, &[]);
+        (fast, slow)
     }
 
     /// Branch on whether byte `i` of `array` is in its byte view
@@ -10170,7 +10247,9 @@ impl<'a> Lower<'a> {
     fn view_has_len(&mut self, ok: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
         let words = self.view_known(ok);
         let bytes = self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_BYTES as i64);
-        self.b.ins().bor(words, bytes)
+        let singles = self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_SINGLES as i64);
+        let packed = self.b.ins().bor(bytes, singles);
+        self.b.ins().bor(words, packed)
     }
 
     /// Where slot `index` of `o` is when `o` is a product object that has

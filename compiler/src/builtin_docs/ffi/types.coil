@@ -74,7 +74,10 @@ class UInt64 {}
 ///
 /// Written `ptr` in an `extern` block. A `Vec<int>` parameter is passed as
 /// a pointer to a temporary `int64_t[]` copy whose changes are copied back
-/// after the call. Keep a value C retains alive with `gc::root`.
+/// after the call. A `Vec<float32>` parameter is a C `float *`: its
+/// elements are stored 4 bytes each, and C reads and writes them in place
+/// (a copy written back only where a callback could run or the same `Vec`
+/// is another argument). Keep a value C retains alive with `gc::root`.
 ///
 /// # Examples
 ///

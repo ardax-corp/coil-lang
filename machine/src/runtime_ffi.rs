@@ -37,7 +37,8 @@ impl FfiCall {
 /// An FFI type tag word (`ffi::Type`) as the type it names.
 pub(crate) fn ffi_type_from_value(v: &Value, heap: &Heap) -> crate::memory::FfiType {
     let raw = v.bits();
-    let (tag, aux) = if raw <= common::tag::LAST as u64 {
+    // A bare tag above `LAST` (no aux) is never an object's address.
+    let (tag, aux) = if raw <= common::tag::LAST as u64 || raw == u64::from(common::tag::FLOATS32) {
         (raw as u32, 0)
     } else if raw > 0xFFFF {
         common::decode_tag_operand(raw as u32)

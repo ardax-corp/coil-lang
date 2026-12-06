@@ -66,3 +66,45 @@ an `extern struct` type, and an array literal at `[float32; N]` or
 needs no casts. `ffi::types::Float32Buf` stores and returns `float32`.
 `%f` prints the exact value of the single (`0.10000000149011612`); `show()`
 prints the shortest form (`0.1`).
+
+## Packed `Vec<float32>`
+
+A `Vec<float32>` (an array literal, `Vec::new`, `Vec::with_capacity` at
+`float32`) is stamped with element kind `common::WORD_F32` (5, archive
+8.39): `array_elem_stamp` gives it, the `Vec::new$singles` and
+`with_capacity$singles` twins carry it, and `Alloc`'s `kinds` word passes
+it to the runtime's `ALLOC_ARRAY` (which reads three bits of it). The
+runtime then keeps the elements as `ArrayData::Singles(Vec<f32>)`, 4 bytes
+each instead of 8.
+
+The storage is lossless the way packed bytes are: it only ever holds a
+word whose double is exactly an `f32`'s value, bit for bit
+(`single_of`), and a read widens the single back to that same word. Every
+`float32` fits. A store that does not fit (a `float` word a shared
+generic body writes, a boxed value) moves the array to word storage
+first, so packing never depends on the static type being right. A
+two-bit `kinds` reader (an 8.38 runtime, a `vec_stamp` from a shared
+body) sees `WORD_SCALAR` and keeps words.
+
+An `extern` parameter typed `Vec<float32>` gets FFI tag 20
+(`common::tag::FLOATS32`, above `tag::LAST` and never written by name):
+C sees a `float *`. A non-empty array in `f32` storage is lent in place
+under the byte buffers' rules (no callback can run, no other argument is
+the same array); anything else is copied in as singles and written back
+after the call (`singles_arg_from_value`, `Heap::update_array_singles`),
+on the libffi call and on native code's direct call
+(`FFI_ARG_FLOATS32`). The `ffi::Type` word decoder reads the bare tag as
+a tag, not an object address. So a vertex buffer built as a
+`Vec<float32>` goes to `glBufferData`-style APIs with no conversion.
+
+Native code reads and writes such an array in place through a singles
+view (`machine::VIEW_SINGLES`, `-3`): `coil_native_view` and the inline
+view (`ArraySlots::singles_*`) give its `f32` pointer and length. An
+`Index` whose result is a number loads the single and widens it; a
+`StoreIndex` of a number demotes it and stores it when it widens back to
+the same bits, else takes the helper, after which every singles view is
+taken again (the store may have moved the storage to words). Pushes,
+lane loops and vector loops on `f32` storage still take the runtime.
+`examples/perf/float32_vec_scale.coil` is the hit bench (0.54 s to 0.35 s
+on a 1M-element scale-and-sum, 50 passes); what is left there is the
+`RoundF32` round trips of `float32` arithmetic, not the storage.

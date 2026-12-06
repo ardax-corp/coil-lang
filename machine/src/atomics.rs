@@ -158,10 +158,10 @@ pub fn host_buffer_copy_from(heap: &mut Heap, args: &[Value]) -> Value {
             }),
         }
     } else {
-        let Some(s) = src.words() else {
+        if src.lanes() != 1 {
             panic!("thread::SharedBuffer: not a Vec of words");
-        };
-        s.iter().enumerate().for_each(|(k, v)| words[at + k].store(v.bits(), Ordering::Relaxed));
+        }
+        src.iter().enumerate().for_each(|(k, v)| words[at + k].store(v.bits(), Ordering::Relaxed));
     }
     Value::from(0i64)
 }

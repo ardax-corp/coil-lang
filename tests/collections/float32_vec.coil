@@ -1,0 +1,107 @@
+// A `Vec<float32>` keeps one `f32` per element (4 bytes): every
+// operation reads back the same `float32` it stored, and a value no
+// single holds (a `float` from a shared generic body) moves the
+// storage to words without losing an element.
+use tests::assert;
+
+fn total<T: Num + Default>(Vec<T> xs) -> T {
+    let sum = T::default();
+    for x in xs {
+        sum = sum + x;
+    }
+    return sum;
+}
+
+fn append<T>(Vec<T> xs, T x) {
+    xs.push(x);
+}
+
+fn shown(Vec<float32> xs) -> string {
+    let out = "";
+    for x in xs {
+        out = out + x.show() + " ";
+    }
+    return out;
+}
+
+test("pushes, reads and stores keep each float32") {
+    let v: Vec<float32> = Vec::new();
+    let i = 0;
+    while i < 20 {
+        v.push(i as float32 * 0.1);
+        i += 1;
+    }
+    assert!(v.len() == 20);
+    assert!(v[3].show() == "0.3");
+    assert!((v[3] as float) == 0.30000001192092896);
+    v[3] = 1.5;
+    v[4] += 0.25;
+    assert!(v[3] == 1.5);
+    assert!(v[4].show() == "0.65");
+    assert!(v.pop() == Some(1.9 as float32));
+    assert!(v.len() == 19);
+}
+
+test("a literal, with_capacity, insert and remove") {
+    let v: Vec<float32> = [1.0, 2.5, -0.1];
+    assert!(shown(v) == "1.0 2.5 -0.1 ");
+    let w: Vec<float32> = Vec::with_capacity(8);
+    w.push(3.0);
+    w.insert(0, 0.5);
+    w.push(-2.0);
+    assert!(w.remove(1) == Some(3.0 as float32));
+    assert!(shown(w) == "0.5 -2.0 ");
+    w.clear();
+    assert!(w.len() == 0);
+}
+
+test("a shared generic body reads and writes the elements") {
+    let v: Vec<float32> = [0.1, 0.2, 0.3];
+    assert!(total(v).show() == "0.6");
+    append(v, 4.0);
+    assert!(v.len() == 4 && v[3] == 4.0);
+}
+
+test("a copy and equality see the same elements") {
+    let a: Vec<float32> = [1.0, 0.1];
+    let b = a;
+    b.push(2.0);
+    assert!(a.len() == 2);
+    assert!(b.len() == 3);
+    let c: Vec<float32> = [1.0, 0.1];
+    assert!(a == c);
+    assert!(a != b);
+}
+
+test("float32 special values round-trip") {
+    let v: Vec<float32> = [0.0, -0.0];
+    v.push((1.0 / 0.0) as float32);
+    v.push((0.0 / 0.0) as float32);
+    assert!(v[2] > 1000000.0);
+    assert!(v[3] != v[3]);
+    assert!((1.0 / (v[1] as float)) < 0.0);
+}
+
+fn store_any<T>(Vec<T> xs, int i, T x) {
+    xs[i] = x;
+}
+
+test("a loop reads and writes singles in place around a generic store") {
+    let v: Vec<float32> = [1.0, 2.0, 3.0, 4.0];
+    let s: float32 = 0.0;
+    let i = 0;
+    while i < v.len() {
+        v[i] = v[i] * 0.5;
+        s += v[i];
+        if i == 1 {
+            // A shared generic body (the runtime's store helper) writes
+            // in the middle of the loop, under the loop's view.
+            let w: Vec<float> = [0.0];
+            store_any(w, 0, 0.1);
+            store_any(v, 3, 0.1 as float32);
+        }
+        i += 1;
+    }
+    assert!(s.show() == "3.05");
+    assert!(v[3].show() == "0.05");
+}

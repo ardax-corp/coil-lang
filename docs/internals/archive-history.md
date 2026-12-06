@@ -15,7 +15,7 @@ format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
 only add something to the format raise the minor (minor 38, below, is the
-current version, 8.38 with MIR section `FORMAT` 30). A runtime refuses a major
+current version, 8.39 with MIR section `FORMAT` 30). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -297,6 +297,17 @@ element tag in its low 5 bits and the length above them
 (`common::encode_array_aux`, at most 2047 elements), so `tag::LAST` stays
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
+
+Minor 39 (packed `Vec<float32>`, [float32.md](float32.md)) adds array
+element kind **5**, `common::WORD_F32`, in an array `Alloc`'s `kinds`
+word (`MakeArrayK`) and as `vec_stamp`'s kind: every element is a
+`float32`, so the runtime stores the array one `f32` per element. Its low
+two bits are `WORD_SCALAR`, which is how an 8.38 runtime (that masks the
+kind to two bits) reads it: the elements stay words. It also adds FFI tag
+**20**, `common::tag::FLOATS32`, for an `extern` parameter typed
+`Vec<float32>` (passed as `float *`; bare, above `tag::LAST`), which an
+8.38 runtime would read as an `int`. An 8.38 archive loads unchanged: it
+names neither.
 
 Minor 38 (seeded hashing, #3119) appends HostInvoke native **246**
 (`hash_combine`, `prelude::hash::combine`): the running hash of a tuple,

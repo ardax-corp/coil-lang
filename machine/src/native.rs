@@ -1668,7 +1668,8 @@ pub(crate) fn host_writes_words(id: u64) -> bool {
 /// An array's element words, for native code to index in place: writes
 /// `[pointer, length]` to `out` and returns [`crate::memory::VIEW_PLAIN`]
 /// for an array that stores words, [`crate::memory::VIEW_BYTES`] (the
-/// pointer and length of its bytes) for one that stores packed bytes, `0`
+/// pointer and length of its bytes) for one that stores packed bytes,
+/// [`crate::memory::VIEW_SINGLES`] for one that stores `f32`s, `0`
 /// for anything else (a lane array, a tuple, not an array), which native
 /// code then reads through the helpers above. With `for_store` set, marks the array as possibly holding references, as
 /// every runtime store does. The pointer stays valid while native code runs:
@@ -1685,9 +1686,10 @@ pub unsafe extern "C" fn coil_native_view(addr: u64, for_store: u64, out: *mut u
     let view = if for_store != 0 { gc.as_mut().words_view_for_store() } else { gc.as_ref().words_view_for_load() };
     let (ptr, len, state) = match view {
         Some((ptr, len)) => (ptr as u64, len, crate::memory::VIEW_PLAIN),
-        None => match gc.as_ref().bytes_view() {
-            Some((ptr, len)) => (ptr as u64, len, crate::memory::VIEW_BYTES),
-            None => return 0,
+        None => match (gc.as_ref().bytes_view(), gc.as_ref().singles_view()) {
+            (Some((ptr, len)), _) => (ptr as u64, len, crate::memory::VIEW_BYTES),
+            (None, Some((ptr, len))) => (ptr as u64, len, crate::memory::VIEW_SINGLES),
+            (None, None) => return 0,
         },
     };
     unsafe {
@@ -2112,7 +2114,7 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
         ALLOC_ARRAY => {
             let mut arr = ObjArray::from_values(values.to_vec(), heap);
             if extra != 0 {
-                arr.set_elem_kind(extra as u8 & 0x3);
+                arr.set_elem_kind(extra as u8 & 0x7);
                 // Not allocated yet: the allocation counts the packed size.
                 let _ = arr.take_resize();
             }
@@ -3073,6 +3075,7 @@ pub const FFI_ARG_CSTR: u64 = 0;
 pub const FFI_ARG_CONST_BYTES: u64 = 1;
 pub const FFI_ARG_BYTES: u64 = 2;
 pub const FFI_ARG_PTR: u64 = 3;
+pub const FFI_ARG_FLOATS32: u64 = 4;
 
 /// [`coil_native_ffi_arg`]'s kind bit: another argument of the call is
 /// the same word, so a buffer is copied, not lent.
@@ -3106,6 +3109,7 @@ pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, wor
         FFI_ARG_CSTR => DirectPtr::CStr,
         FFI_ARG_CONST_BYTES => DirectPtr::ConstBytes,
         FFI_ARG_BYTES => DirectPtr::Bytes,
+        FFI_ARG_FLOATS32 => DirectPtr::Floats32,
         _ => DirectPtr::Ptr,
     };
     let lend = kind & FFI_ARG_SHARED == 0;

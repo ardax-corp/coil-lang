@@ -653,7 +653,7 @@ pub fn word_kind(checker: &Checker, ty: &Ty) -> u8 {
 /// Element kind an array of `elem` is stamped with at construction
 /// (`MakeArrayK`): `WORD_POINTER` for ground heap words and closed
 /// two-word values (stored boxed), `WORD_BYTE` for `byte` / `bool` (the runtime packs those one byte per
-/// element), `WORD_SCALAR` for other scalars, else `WORD_UNKNOWN` (no stamp:
+/// element), `WORD_F32` for `float32` (one `f32` per element), `WORD_SCALAR` for other scalars, else `WORD_UNKNOWN` (no stamp:
 /// a type parameter's, which a shared body stamps from its `kinds` word).
 pub fn array_elem_stamp(checker: &Checker, elem: &Ty) -> u8 {
     let ty = apply_ty_prune(checker.subst(), elem);
@@ -661,6 +661,11 @@ pub fn array_elem_stamp(checker: &Checker, elem: &Ty) -> u8 {
         && matches!(name.as_str(), crate::typechecking::ty::BOOL | crate::typechecking::ty::BYTE)
     {
         return common::WORD_BYTE;
+    }
+    if let Ty::Con(name) = strip_readonly(&ty)
+        && name == crate::typechecking::ty::FLOAT32
+    {
+        return common::WORD_F32;
     }
     // A two-word value stored in an array is its boxed object (#2074).
     if matches!(of_resolved(checker, &ty), Layout::Pair(_)) {
@@ -740,6 +745,7 @@ mod word_tests {
         let stamp = |ty: Ty| array_elem_stamp(&c, &ty);
         assert_eq!(stamp(Ty::Con("byte".into())), common::WORD_BYTE);
         assert_eq!(stamp(Ty::Con("bool".into())), common::WORD_BYTE);
+        assert_eq!(stamp(Ty::Con("float32".into())), common::WORD_F32);
         assert_eq!(stamp(int()), common::WORD_SCALAR);
         assert_eq!(stamp(Ty::Con("float".into())), common::WORD_SCALAR);
         assert_eq!(stamp(string()), common::WORD_POINTER);

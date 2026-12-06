@@ -1735,6 +1735,17 @@ impl Heap {
         gc.as_mut().write_bytes_at(0, bytes);
     }
 
+    /// Overwrite the elements of array `addr` from the start with the
+    /// `f32`s in `singles` (extra ones are dropped): a `float *` buffer's
+    /// copy written back.
+    pub fn update_array_singles(&mut self, addr: u64, singles: &[f32]) {
+        let Some(Object::Array(mut gc)) = self.find_object_by_addr(addr) else {
+            return;
+        };
+        let values = singles.iter().map(|&s| Value::from(f64::from(s)));
+        gc.as_mut().overwrite_prefix(values);
+    }
+
     /// True if `addr` is a live heap object.
     /// True when `v` could be a heap reference: its address lies in the
     /// slab's mapped range. False proves it is not one.
@@ -2869,6 +2880,11 @@ enum ArrayData {
     /// below and code that knows the stride touch it.
     /// `k` is [`ObjArray::stride`].
     Lanes { words: Vec<Value> },
+    /// One `f32` per element (a `Vec<float32>`, stamped
+    /// [`common::WORD_F32`]). Lossless like `Bytes`: it holds only words
+    /// that are a double whose value an `f32` holds exactly (every
+    /// `float32`), and a read widens the single back to that same word.
+    Singles(Vec<f32>),
 }
 
 /// `coil_native_view`'s state for a view (`0`: no view): loads and
@@ -2880,6 +2896,13 @@ pub const VIEW_PLAIN: u64 = 1;
 /// byte goes in place in either direction; a store of a word that is not
 /// a byte takes the helper, which may move the storage to words.
 pub const VIEW_BYTES: u64 = -2i64 as u64;
+
+/// `coil_native_view`'s state for an `f32` array's view (`-3`, below every
+/// word view's state): the pointer and length are its singles'. A load
+/// widens a single in place; a store of a double that is exactly a single
+/// goes in place, any other word takes the helper, which may move the
+/// storage to words.
+pub const VIEW_SINGLES: u64 = -3i64 as u64;
 
 /// The word stored as one byte, when it fits.
 #[inline(always)]
@@ -2893,10 +2916,25 @@ fn word_of(b: u8) -> Value {
     Value::from(i64::from(b))
 }
 
+/// The word stored as one `f32`, when the double it holds is exactly an
+/// `f32`'s value (bit for bit, so a read gives back the same word).
+#[inline(always)]
+fn single_of(v: Value) -> Option<f32> {
+    let bits = v.bits();
+    let s = f64::from_bits(bits) as f32;
+    if f64::from(s).to_bits() == bits { Some(s) } else { None }
+}
+
+#[inline(always)]
+fn word_of_single(s: f32) -> Value {
+    Value::from(f64::from(s))
+}
+
 /// Element iterator of an [`ObjArray`] (bytes widen to words).
 pub enum ArrayIter<'a> {
     Words(std::iter::Copied<std::slice::Iter<'a, Value>>),
     Bytes(std::slice::Iter<'a, u8>),
+    Singles(std::slice::Iter<'a, f32>),
 }
 
 impl Iterator for ArrayIter<'_> {
@@ -2907,6 +2945,7 @@ impl Iterator for ArrayIter<'_> {
         match self {
             Self::Words(it) => it.next(),
             Self::Bytes(it) => it.next().map(|b| word_of(*b)),
+            Self::Singles(it) => it.next().map(|s| word_of_single(*s)),
         }
     }
 
@@ -2915,6 +2954,7 @@ impl Iterator for ArrayIter<'_> {
         match self {
             Self::Words(it) => it.size_hint(),
             Self::Bytes(it) => it.size_hint(),
+            Self::Singles(it) => it.size_hint(),
         }
     }
 }
@@ -2984,6 +3024,12 @@ pub struct ArraySlots {
     pub bytes_ptr_at: u32,
     pub bytes_len_at: u32,
     pub bytes_cap_at: u32,
+    /// `f32` storage's discriminant and its `Vec`'s pointer, length and
+    /// capacity words.
+    pub singles_tag: u8,
+    pub singles_ptr_at: u32,
+    pub singles_len_at: u32,
+    pub singles_cap_at: u32,
     /// [`ObjArray::may_hold_refs`], a `bool` byte.
     pub refs_at: u32,
     /// Native code may take a load's view of an array in place (its
@@ -3050,6 +3096,11 @@ pub fn array_slots() -> ArraySlots {
     let b = ObjArray::from_bytes(bytes);
     let ArrayData::Bytes(bv) = &b.data else { unreachable!("an array from bytes holds bytes") };
     let [bytes_ptr_at, bytes_len_at, bytes_cap_at] = vec_slots(std::ptr::from_ref(&b).cast(), bv).map(|o| data + o);
+    let mut singles = Vec::with_capacity(5);
+    singles.push(1.0f32);
+    let s = ObjArray::from_singles(singles);
+    let ArrayData::Singles(sv) = &s.data else { unreachable!("an array from singles holds singles") };
+    let [singles_ptr_at, singles_len_at, singles_cap_at] = vec_slots(std::ptr::from_ref(&s).cast(), sv).map(|o| data + o);
     ArraySlots {
         kind_at: at(std::ptr::from_ref(&header).cast(), header.kind.as_ptr()),
         kind: KIND_ARRAY,
@@ -3062,6 +3113,10 @@ pub fn array_slots() -> ArraySlots {
         bytes_ptr_at,
         bytes_len_at,
         bytes_cap_at,
+        singles_tag: tag_of(&s),
+        singles_ptr_at,
+        singles_len_at,
+        singles_cap_at,
         refs_at: data + at(base, std::ptr::from_ref(&a.may_hold_refs).cast()),
         inline_push: !cfg!(any(debug_assertions, feature = "rc-check")),
         inline_view: !cfg!(any(debug_assertions, feature = "rc-check")),
@@ -3120,6 +3175,18 @@ impl ObjArray {
             data: ArrayData::Bytes(bytes),
             may_hold_refs: false,
             elem_kind: common::WORD_UNKNOWN,
+            stride: 1,
+            tag_mask: 0,
+        }
+    }
+
+    /// An array of `f32` elements, each read as the double it widens to.
+    pub fn from_singles(singles: Vec<f32>) -> Self {
+        Self {
+            accounted: singles.capacity() * mem::size_of::<f32>(),
+            data: ArrayData::Singles(singles),
+            may_hold_refs: false,
+            elem_kind: common::WORD_SCALAR,
             stride: 1,
             tag_mask: 0,
         }
@@ -3285,7 +3352,7 @@ impl ObjArray {
         let k = &usize::from(self.stride);
         let (words, k, kind): (&[Value], usize, u8) = match &self.data {
             ArrayData::Words(w) => (w, 1, self.elem_kind),
-            ArrayData::Bytes(_) => (&[], 1, common::WORD_SCALAR),
+            ArrayData::Bytes(_) | ArrayData::Singles(_) => (&[], 1, common::WORD_SCALAR),
             ArrayData::Lanes { words } => (words, *k, common::WORD_SCALAR),
         };
         let mask = self.tag_mask;
@@ -3333,7 +3400,7 @@ impl ObjArray {
     /// stamped scalar.
     #[inline]
     pub fn holds_no_refs(&self) -> bool {
-        !self.may_hold_refs || matches!(self.data, ArrayData::Bytes(_)) || (self.lanes() == 1 && self.elem_kind == common::WORD_SCALAR)
+        !self.may_hold_refs || matches!(self.data, ArrayData::Bytes(_) | ArrayData::Singles(_)) || (self.lanes() == 1 && self.elem_kind == common::WORD_SCALAR)
     }
 
     /// Stamp the static element kind. A pointer or scalar kind is kept
@@ -3345,6 +3412,51 @@ impl ObjArray {
             self.elem_kind = kind;
         } else if kind == common::WORD_BYTE {
             self.pack();
+        } else if kind == common::WORD_F32 {
+            self.elem_kind = common::WORD_SCALAR;
+            self.pack_singles();
+        }
+    }
+
+    /// True when elements are stored one `f32` each.
+    #[inline]
+    pub fn is_singles(&self) -> bool {
+        matches!(self.data, ArrayData::Singles(_))
+    }
+
+    /// Switch to `f32` storage when every element is exactly an `f32`;
+    /// otherwise no-op.
+    pub fn pack_singles(&mut self) {
+        let ArrayData::Words(words) = &self.data else {
+            return;
+        };
+        let mut singles = Vec::with_capacity(words.capacity());
+        for v in words {
+            match single_of(*v) {
+                Some(s) => singles.push(s),
+                None => return,
+            }
+        }
+        self.data = ArrayData::Singles(singles);
+        self.may_hold_refs = false;
+    }
+
+    /// The elements as `f32`s, when stored so.
+    #[inline]
+    pub fn singles(&self) -> Option<&[f32]> {
+        match &self.data {
+            ArrayData::Singles(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// `f32` storage for in-place writes of singles (no unpack, no new
+    /// references).
+    #[inline]
+    pub fn singles_mut(&mut self) -> Option<&mut Vec<f32>> {
+        match &mut self.data {
+            ArrayData::Singles(s) => Some(s),
+            _ => None,
         }
     }
 
@@ -3374,22 +3486,30 @@ impl ObjArray {
     #[cold]
     #[inline(never)]
     fn unpack(&mut self) {
-        if let ArrayData::Bytes(bytes) = &self.data {
-            let mut words = Vec::with_capacity(bytes.capacity());
-            words.extend(bytes.iter().map(|b| word_of(*b)));
-            self.data = ArrayData::Words(words);
+        match &self.data {
+            ArrayData::Bytes(bytes) => {
+                let mut words = Vec::with_capacity(bytes.capacity());
+                words.extend(bytes.iter().map(|b| word_of(*b)));
+                self.data = ArrayData::Words(words);
+            }
+            ArrayData::Singles(singles) => {
+                let mut words = Vec::with_capacity(singles.capacity());
+                words.extend(singles.iter().map(|s| word_of_single(*s)));
+                self.data = ArrayData::Words(words);
+            }
+            ArrayData::Words(_) | ArrayData::Lanes { .. } => {}
         }
     }
 
     /// Word storage, unpacking first when needed.
     #[inline]
     fn words_vec(&mut self) -> &mut Vec<Value> {
-        if let ArrayData::Bytes(_) = self.data {
+        if let ArrayData::Bytes(_) | ArrayData::Singles(_) = self.data {
             self.unpack();
         }
         match &mut self.data {
             ArrayData::Words(w) => w,
-            ArrayData::Bytes(_) => unreachable!(),
+            ArrayData::Bytes(_) | ArrayData::Singles(_) => unreachable!(),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3399,7 +3519,7 @@ impl ObjArray {
     pub fn words(&self) -> Option<&[Value]> {
         match &self.data {
             ArrayData::Words(w) => Some(w),
-            ArrayData::Bytes(_) | ArrayData::Lanes { .. } => None,
+            ArrayData::Bytes(_) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
         }
     }
 
@@ -3407,7 +3527,7 @@ impl ObjArray {
     #[inline]
     pub fn bytes(&self) -> Option<&[u8]> {
         match &self.data {
-            ArrayData::Words(..) | ArrayData::Lanes { .. } => None,
+            ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
             ArrayData::Bytes(b) => Some(b),
         }
     }
@@ -3416,7 +3536,7 @@ impl ObjArray {
     #[inline]
     pub fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
         match &mut self.data {
-            ArrayData::Words(..) | ArrayData::Lanes { .. } => None,
+            ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
             ArrayData::Bytes(b) => Some(b),
         }
     }
@@ -3427,6 +3547,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => ArrayIter::Words(w.iter().copied()),
             ArrayData::Bytes(b) => ArrayIter::Bytes(b.iter()),
+            ArrayData::Singles(s) => ArrayIter::Singles(s.iter()),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3439,6 +3560,7 @@ impl ObjArray {
         let mut copy = match &self.data {
             ArrayData::Words(w) => Self::new(w.clone()),
             ArrayData::Bytes(b) => Self::from_bytes(b.clone()),
+            ArrayData::Singles(s) => Self::from_singles(s.clone()),
             ArrayData::Lanes { words } => Self::from_lanes(words.clone(), *k, self.tag_mask),
         };
         copy.elem_kind = self.elem_kind;
@@ -3450,6 +3572,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => w.clone(),
             ArrayData::Bytes(b) => b.iter().map(|b| word_of(*b)).collect(),
+            ArrayData::Singles(s) => s.iter().map(|s| word_of_single(*s)).collect(),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3459,6 +3582,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => w[start..end].to_vec(),
             ArrayData::Bytes(b) => b[start..end].iter().map(|b| word_of(*b)).collect(),
+            ArrayData::Singles(s) => s[start..end].iter().map(|s| word_of_single(*s)).collect(),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3469,6 +3593,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => w.get(i).copied(),
             ArrayData::Bytes(b) => b.get(i).map(|b| word_of(*b)),
+            ArrayData::Singles(s) => s.get(i).map(|s| word_of_single(*s)),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3480,6 +3605,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => read_indexed_in(w, index, unchecked),
             ArrayData::Bytes(b) => read_indexed_in(b, index, unchecked).map(word_of),
+            ArrayData::Singles(s) => read_indexed_in(s, index, unchecked).map(word_of_single),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3489,6 +3615,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => w.len(),
             ArrayData::Bytes(b) => b.len(),
+            ArrayData::Singles(s) => s.len(),
             ArrayData::Lanes { words } => words.len() / usize::from(self.stride),
         }
     }
@@ -3504,6 +3631,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => w.capacity(),
             ArrayData::Bytes(b) => b.capacity(),
+            ArrayData::Singles(s) => s.capacity(),
             ArrayData::Lanes { words } => words.capacity() / usize::from(self.stride),
         }
     }
@@ -3516,6 +3644,7 @@ impl ObjArray {
             ArrayData::Words(w) => w.capacity() * mem::size_of::<Value>(),
             ArrayData::Lanes { words: w, .. } => w.capacity() * mem::size_of::<Value>(),
             ArrayData::Bytes(b) => b.capacity(),
+            ArrayData::Singles(s) => s.capacity() * mem::size_of::<f32>(),
         }
     }
 
@@ -3545,14 +3674,23 @@ impl ObjArray {
     pub(crate) fn bytes_view(&self) -> Option<(*mut u8, usize)> {
         match &self.data {
             ArrayData::Bytes(b) => Some((b.as_ptr().cast_mut(), b.len())),
-            ArrayData::Words(_) | ArrayData::Lanes { .. } => None,
+            ArrayData::Words(_) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
+        }
+    }
+
+    /// An `f32` array's singles in place, for native code (`None` for any
+    /// other storage). Native code stores only singles through it.
+    pub(crate) fn singles_view(&self) -> Option<(*mut f32, usize)> {
+        match &self.data {
+            ArrayData::Singles(s) => Some((s.as_ptr().cast_mut(), s.len())),
+            _ => None,
         }
     }
 
     pub(crate) fn words_view_for_load(&self) -> Option<(*mut Value, usize)> {
         match &self.data {
             ArrayData::Words(w) => Some((w.as_ptr().cast_mut(), w.len())),
-            ArrayData::Bytes(_) | ArrayData::Lanes { .. } => None,
+            ArrayData::Bytes(_) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
         }
     }
 
@@ -3563,7 +3701,7 @@ impl ObjArray {
         self.note();
         match &mut self.data {
             ArrayData::Words(w) => Some((w.as_mut_ptr(), w.len())),
-            ArrayData::Bytes(_) | ArrayData::Lanes { .. } => None,
+            ArrayData::Bytes(_) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
         }
     }
 
@@ -3610,6 +3748,12 @@ impl ObjArray {
             unsafe { *b.get_unchecked_mut(i) = byte };
             return;
         }
+        if let ArrayData::Singles(s) = &mut self.data
+            && let Some(single) = single_of(v)
+        {
+            unsafe { *s.get_unchecked_mut(i) = single };
+            return;
+        }
         unsafe { *self.words_vec().get_unchecked_mut(i) = v };
     }
 
@@ -3640,6 +3784,12 @@ impl ObjArray {
             b.push(byte);
             return;
         }
+        if let ArrayData::Singles(s) = &mut self.data
+            && let Some(single) = single_of(v)
+        {
+            s.push(single);
+            return;
+        }
         self.note();
         self.words_vec().push(v);
     }
@@ -3649,7 +3799,7 @@ impl ObjArray {
     pub(crate) fn word_count(&self) -> usize {
         match &self.data {
             ArrayData::Words(w) => w.len(),
-            ArrayData::Bytes(_) => 0,
+            ArrayData::Bytes(_) | ArrayData::Singles(_) => 0,
             ArrayData::Lanes { words } => words.len(),
         }
     }
@@ -3658,7 +3808,7 @@ impl ObjArray {
     pub(crate) fn word_at(&self, i: usize) -> Option<Value> {
         match &self.data {
             ArrayData::Words(w) => w.get(i).copied(),
-            ArrayData::Bytes(_) => None,
+            ArrayData::Bytes(_) | ArrayData::Singles(_) => None,
             ArrayData::Lanes { words } => words.get(i).copied(),
         }
     }
@@ -3687,6 +3837,7 @@ impl ObjArray {
                 w[i] = v;
             }
             ArrayData::Bytes(b) if let Some(byte) = byte_of(v) => b[i] = byte,
+            ArrayData::Singles(s) if let Some(single) = single_of(v) => s[i] = single,
             _ => {
                 self.note();
                 self.words_vec()[i] = v;
@@ -3708,6 +3859,7 @@ impl ObjArray {
                 unsafe { *w.get_unchecked_mut(i) = v };
             }
             ArrayData::Bytes(b) if let Some(byte) = byte_of(v) => unsafe { *b.get_unchecked_mut(i) = byte },
+            ArrayData::Singles(s) if let Some(single) = single_of(v) => unsafe { *s.get_unchecked_mut(i) = single },
             _ => {
                 self.note();
                 unsafe { *self.words_vec().get_unchecked_mut(i) = v };
@@ -3743,6 +3895,13 @@ impl ObjArray {
                     unsafe { *self.words_vec().get_unchecked_mut(idx) = value };
                 }
             },
+            ArrayData::Singles(s) => match single_of(value) {
+                Some(single) => unsafe { *s.get_unchecked_mut(idx) = single },
+                None => {
+                    self.note();
+                    unsafe { *self.words_vec().get_unchecked_mut(idx) = value };
+                }
+            },
             ArrayData::Lanes { .. } => lane_misuse(),
         }
         true
@@ -3754,6 +3913,7 @@ impl ObjArray {
         match &mut self.data {
             ArrayData::Words(w) => w.pop(),
             ArrayData::Bytes(b) => b.pop().map(word_of),
+            ArrayData::Singles(s) => s.pop().map(word_of_single),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3766,6 +3926,12 @@ impl ObjArray {
             b.insert(i, byte);
             return;
         }
+        if let ArrayData::Singles(s) = &mut self.data
+            && let Some(single) = single_of(v)
+        {
+            s.insert(i, single);
+            return;
+        }
         self.note();
         self.words_vec().insert(i, v);
     }
@@ -3775,6 +3941,7 @@ impl ObjArray {
         match &mut self.data {
             ArrayData::Words(w) => w.remove(i),
             ArrayData::Bytes(b) => word_of(b.remove(i)),
+            ArrayData::Singles(s) => word_of_single(s.remove(i)),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3788,6 +3955,7 @@ impl ObjArray {
         match &mut self.data {
             ArrayData::Words(w) => drop(w.drain(from..to)),
             ArrayData::Bytes(b) => drop(b.drain(from..to)),
+            ArrayData::Singles(s) => drop(s.drain(from..to)),
             ArrayData::Lanes { words } => drop(words.drain(from * *k..to * *k)),
         }
     }
@@ -3802,6 +3970,7 @@ impl ObjArray {
         match &mut self.data {
             ArrayData::Words(w) => w[i..].rotate_right(1),
             ArrayData::Bytes(b) => b[i..].rotate_right(1),
+            ArrayData::Singles(s) => s[i..].rotate_right(1),
             ArrayData::Lanes { words } => words[i * *k..].rotate_right(*k),
         }
     }
@@ -3810,6 +3979,7 @@ impl ObjArray {
         match &mut self.data {
             ArrayData::Words(w) | ArrayData::Lanes { words: w, .. } => w.clear(),
             ArrayData::Bytes(b) => b.clear(),
+            ArrayData::Singles(s) => s.clear(),
         }
     }
 
@@ -3818,6 +3988,7 @@ impl ObjArray {
     pub fn extend_from(&mut self, src: &Self, lo: usize, hi: usize) {
         match (&mut self.data, &src.data) {
             (ArrayData::Bytes(out), ArrayData::Bytes(inp)) => out.extend_from_slice(&inp[lo..hi]),
+            (ArrayData::Singles(out), ArrayData::Singles(inp)) => out.extend_from_slice(&inp[lo..hi]),
             (ArrayData::Words(out), ArrayData::Words(inp)) => {
                 out.extend_from_slice(&inp[lo..hi]);
                 if src.may_hold_refs {
@@ -3846,6 +4017,10 @@ impl ObjArray {
         match &mut self.data {
             ArrayData::Bytes(out) => out.extend_from_slice(bytes),
             ArrayData::Words(out) => out.extend(bytes.iter().map(|&b| Value::from(i64::from(b)))),
+            ArrayData::Singles(_) => {
+                self.note();
+                self.words_vec().extend(bytes.iter().map(|&b| Value::from(i64::from(b))));
+            }
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3858,6 +4033,12 @@ impl ObjArray {
             b.resize(b.len() + n, byte);
             return;
         }
+        if let ArrayData::Singles(s) = &mut self.data
+            && let Some(single) = single_of(v)
+        {
+            s.resize(s.len() + n, single);
+            return;
+        }
         self.note();
         let w = self.words_vec();
         w.resize(w.len() + n, v);
@@ -3868,6 +4049,7 @@ impl ObjArray {
         match &mut self.data {
             ArrayData::Words(w) => w.reserve(extra),
             ArrayData::Bytes(b) => b.reserve(extra),
+            ArrayData::Singles(s) => s.reserve(extra),
             ArrayData::Lanes { words } => words.reserve(extra * *k),
         }
     }
@@ -3877,7 +4059,7 @@ impl ObjArray {
     /// ([`Self::restore_bytes`] puts them back); `None` for word storage.
     pub fn take_bytes(&mut self) -> Option<Vec<u8>> {
         match &mut self.data {
-            ArrayData::Words(..) | ArrayData::Lanes { .. } => None,
+            ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
             ArrayData::Bytes(b) => Some(std::mem::take(b)),
         }
     }
@@ -3891,6 +4073,7 @@ impl ObjArray {
         match &self.data {
             ArrayData::Words(w) => w.iter().map(|v| v.as_int() as u8).collect(),
             ArrayData::Bytes(b) => b.clone(),
+            ArrayData::Singles(s) => s.iter().map(|&s| word_of_single(s).as_int() as u8).collect(),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3904,6 +4087,11 @@ impl ObjArray {
             ArrayData::Words(w) => {
                 for (slot, &b) in w[at..at + n].iter_mut().zip(bytes) {
                     *slot = word_of(b);
+                }
+            }
+            ArrayData::Singles(_) => {
+                for (i, &b) in bytes[..n].iter().enumerate() {
+                    self.set(at + i, word_of(b));
                 }
             }
             ArrayData::Lanes { .. } => lane_misuse(),
@@ -3925,12 +4113,12 @@ impl ObjArray {
     #[inline(always)]
     pub fn words_mut(&mut self) -> &mut Vec<Value> {
         self.may_hold_refs = true;
-        if let ArrayData::Bytes(_) = self.data {
+        if let ArrayData::Bytes(_) | ArrayData::Singles(_) = self.data {
             self.unpack();
         }
         match &mut self.data {
             ArrayData::Words(w) => w,
-            ArrayData::Bytes(_) => unreachable!(),
+            ArrayData::Bytes(_) | ArrayData::Singles(_) => unreachable!(),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
     }
@@ -3941,7 +4129,7 @@ impl ObjArray {
     pub(crate) fn gc_words(&self) -> Option<&[Value]> {
         match &self.data {
             ArrayData::Words(w) | ArrayData::Lanes { words: w, .. } => Some(w),
-            ArrayData::Bytes(_) => None,
+            ArrayData::Bytes(_) | ArrayData::Singles(_) => None,
         }
     }
 
@@ -4310,6 +4498,9 @@ pub enum FfiType {
     /// A 32-bit C `float`: a coil `float` narrowed on the way in, widened on
     /// the way out.
     Float32,
+    /// `Vec<float32>` buffer, passed as `float *` and copied back unless
+    /// its `f32` storage is lent in place.
+    Floats32,
     /// A fixed-size C array `elem[len]` in an `extern struct` field: the
     /// element's tag (a number or bool) and the length. Its value is a
     /// coil `[T; len]`.
@@ -4337,6 +4528,7 @@ impl FfiType {
             x if x == t::BYTES => Self::Bytes,
             x if x == t::CONST_BYTES => Self::ConstBytes,
             x if x == t::FLOAT32 => Self::Float32,
+            x if x == t::FLOATS32 => Self::Floats32,
             x if x == t::ARRAY => {
                 let (elem, len) = common::decode_array_aux(aux);
                 Self::Array(elem, len)
@@ -4366,6 +4558,7 @@ impl FfiType {
             Self::Bytes => t::BYTES,
             Self::ConstBytes => t::CONST_BYTES,
             Self::Float32 => t::FLOAT32,
+            Self::Floats32 => t::FLOATS32,
             Self::Array(..) => t::ARRAY,
         }
     }
@@ -5665,6 +5858,66 @@ mod tests {
         assert!(!a.may_hold_refs(), "packed bytes never hold references");
         // The stamp is not kept as an element kind.
         assert_eq!(a.elem_kind(), common::WORD_UNKNOWN);
+    }
+
+    fn floats(a: &ObjArray) -> Vec<f64> {
+        a.iter().map(|v| v.as_float()).collect()
+    }
+
+    fn doubles(vals: &[f64]) -> Vec<Value> {
+        vals.iter().map(|&v| Value::from(v)).collect()
+    }
+
+    #[test]
+    fn f32_stamp_packs_singles_and_reads_back_the_same_words() {
+        let vals = [0.0, -0.0, 1.5, f64::from(0.1f32), f64::INFINITY, f64::from(f32::MAX)];
+        let mut a = ObjArray::new(doubles(&vals));
+        a.set_elem_kind(common::WORD_F32);
+        assert!(a.is_singles());
+        assert_eq!(a.storage_bytes(), a.capacity() * 4);
+        let back: Vec<u64> = a.iter().map(|v| v.bits()).collect();
+        assert_eq!(back, doubles(&vals).iter().map(|v| v.bits()).collect::<Vec<_>>());
+        assert!(a.read_indexed(6, false).is_none());
+        assert!(!a.may_hold_refs() && a.holds_no_refs());
+        assert_eq!(a.elem_kind(), common::WORD_SCALAR);
+        let nan = ObjArray::new(doubles(&[f64::NAN])).of_kind(common::WORD_F32);
+        assert!(nan.is_singles() && nan.get(0).is_some_and(|v| v.as_float().is_nan()));
+    }
+
+    #[test]
+    fn f32_stamp_keeps_words_when_an_element_is_not_a_single() {
+        let mut a = ObjArray::new(doubles(&[1.0, 0.1]));
+        a.set_elem_kind(common::WORD_F32);
+        assert!(!a.is_singles());
+        assert_eq!(floats(&a), vec![1.0, 0.1]);
+    }
+
+    #[test]
+    fn single_stores_that_fit_stay_singles_and_others_unpack() {
+        let mut a = ObjArray::from_singles(vec![0.0; 3]);
+        a.set(0, Value::from(2.5));
+        assert!(a.store_indexed(1, Value::from(-1.0), false));
+        assert!(!a.store_indexed(3, Value::from(1.0), false));
+        unsafe { a.set_unchecked(2, Value::from(0.25)) };
+        a.push(Value::from(8.0));
+        a.insert(0, Value::from(4.0));
+        a.fill_push(Value::from(1.0), 2);
+        assert!(a.is_singles());
+        assert_eq!(floats(&a), vec![4.0, 2.5, -1.0, 0.25, 8.0, 1.0, 1.0]);
+        assert_eq!(a.remove(0).as_float(), 4.0);
+        assert_eq!(a.pop().map(|v| v.as_float()), Some(1.0));
+        let copy = a.copy();
+        assert!(copy.is_singles());
+        assert_eq!(floats(&copy), floats(&a));
+        let mut b = ObjArray::from_singles(Vec::new());
+        b.extend_from(&a, 1, 3);
+        assert!(b.is_singles());
+        assert_eq!(floats(&b), vec![-1.0, 0.25]);
+        // A double no single holds (a word from a shared generic body, say)
+        // moves the storage to words, keeping every element.
+        a.push(Value::from(0.1));
+        assert!(!a.is_singles());
+        assert_eq!(floats(&a), vec![2.5, -1.0, 0.25, 8.0, 1.0, 0.1]);
     }
 
     #[test]

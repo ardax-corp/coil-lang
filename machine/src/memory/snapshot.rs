@@ -215,9 +215,10 @@ impl Capture<'_> {
             Object::Array(gc) => {
                 let a = gc.as_ref();
                 let kind = a.elem_kind();
+                // `f32` storage widens to the words it holds.
                 let words = a
                     .words()
-                    .unwrap_or_default()
+                    .map_or_else(|| std::borrow::Cow::Owned(a.to_vec()), std::borrow::Cow::Borrowed)
                     .iter()
                     .enumerate()
                     .map(|(i, v)| self.word(*v, kind, parent(SnapStep::Element(i))))
