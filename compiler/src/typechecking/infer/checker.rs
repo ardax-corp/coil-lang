@@ -5955,6 +5955,17 @@ impl Checker {
             }
         };
 
+        // A local that is no function shadows a builtin or an import of its
+        // name: the call is on the local and is a type error (#3103).
+        if let Some(scheme) = self.env.lookup(&ident).cloned()
+            && scheme.bounds.is_empty()
+            && !matches!(apply_ty_prune(&self.subst, &scheme.ty), Ty::Fun(..) | Ty::Var(_))
+        {
+            let flat_args = self.flatten_spread_call_args(args.as_deref().unwrap_or(&[]));
+            let arg_tys: Vec<Ty> = flat_args.iter().map(|arg| self.infer_call_arg(arg)).collect();
+            return self.apply_function(Some(&ident), &scheme.ty, &arg_tys, Some(&flat_args), id, range);
+        }
+
         // `env::exit` and the other gated host
         // calls are checked over what `main` / tests reach, after codegen
         // (`Compiler::capability_violations`).
