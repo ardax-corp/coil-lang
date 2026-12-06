@@ -342,7 +342,9 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         words("coil_aot_layout", machine::native::layout_fingerprint().to_le_bytes().to_vec())?;
         static_symbol_table(&mut module, statics)?;
         host_group_table(&mut module, bodies)?;
-        ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())?;
+        if !ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())? {
+            libffi_stubs(&mut module, &entry.libffi_stubs)?;
+        }
         define_entry_points(&mut module, entry, body_ids)?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
@@ -402,6 +404,71 @@ pub struct AotEntryPoints {
     /// The program's debug info: write DWARF for the code (function names,
     /// source lines) into the object. `None`: none.
     pub debug: Option<common::ProgramDebug>,
+    /// The libffi symbols to define in the object when the program needs no
+    /// libffi (it makes no FFI call, or takes `coil_ffi_link_linked`): the
+    /// runtime library's imports ([`libffi_imports`]). Functions trap,
+    /// `ffi_type_*` are zeroed. The link then resolves the runtime's
+    /// references to them here and pulls none of libffi's archive members:
+    /// for an executable whose linker cannot drop the unused runtime code
+    /// that holds them, windows-gnu, where GNU ld keeps every `.pdata`
+    /// entry and so every function (#2907). Empty for an object a host
+    /// links, which may bring its own libffi, and when a library linked in
+    /// uses libffi.
+    pub libffi_stubs: Vec<String>,
+}
+
+/// The `ffi_` symbols the runtime library `archive` imports from libffi:
+/// those a member that defines no `ffi_` symbol (one not of libffi)
+/// leaves undefined. Sorted, once each.
+pub fn libffi_imports(archive: &[u8]) -> Result<Vec<String>, String> {
+    use object::read::archive::ArchiveFile;
+    use object::{Object, ObjectSymbol};
+    let ar = ArchiveFile::parse(archive).map_err(|e| format!("cannot read the runtime library: {e}"))?;
+    let mut names = std::collections::BTreeSet::new();
+    for member in ar.members() {
+        let member = member.map_err(|e| format!("cannot read the runtime library: {e}"))?;
+        // Import-library members and the like are no objects to read.
+        let Ok(data) = member.data(archive) else { continue };
+        let Ok(file) = object::File::parse(data) else { continue };
+        let ffi = |s: &object::Symbol| s.name().ok().filter(|n| n.starts_with("ffi_")).map(str::to_string);
+        if file.symbols().any(|s| !s.is_undefined() && ffi(&s).is_some()) {
+            continue;
+        }
+        names.extend(file.symbols().filter(|s| s.is_undefined()).filter_map(|s| ffi(&s)));
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Define every name of `names` in `module`: an `ffi_type_*` as a zeroed
+/// `ffi_type`, any other as a function that traps.
+fn libffi_stubs<M: Module>(module: &mut M, names: &[String]) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    for name in names {
+        if name.starts_with("ffi_type_") {
+            // size_t size; unsigned short alignment, type; ffi_type **elements.
+            let mut d = cranelift_module::DataDescription::new();
+            d.define_zeroinit(24);
+            d.set_align(8);
+            let id = module.declare_data(name, Linkage::Export, false, false).map_err(e)?;
+            module.define_data(id, &d).map_err(e)?;
+            continue;
+        }
+        let sig = module.make_signature();
+        let id = module.declare_function(name, Linkage::Export, &sig).map_err(e)?;
+        ctx.func.signature = sig;
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let blk = b.create_block();
+        b.switch_to_block(blk);
+        b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(id, &mut ctx).map_err(|err| format!("cranelift `{name}` stub: {err:?}"))?;
+        module.clear_context(&mut ctx);
+    }
+    Ok(())
 }
 
 /// Define `entry`'s `main` and exports in `module`.
@@ -590,24 +657,28 @@ fn host_group_table(module: &mut cranelift_object::ObjectModule, bodies: &[Nativ
 /// `direct`: every library the program loads is linked into the
 /// executable and every extern call is direct, so with no
 /// `MirFfiOp::Invoke` either it takes `coil_ffi_link_linked`, which has
-/// none of them.
-fn ffi_link_table(module: &mut cranelift_object::ObjectModule, bodies: &[NativeBody], direct: bool) -> Result<(), String> {
+/// none of them. Whether it takes `coil_ffi_link`, the one that needs
+/// libffi.
+fn ffi_link_table(module: &mut cranelift_object::ObjectModule, bodies: &[NativeBody], direct: bool) -> Result<bool, String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let mut d = cranelift_module::DataDescription::new();
     d.define(vec![0u8; 8].into_boxed_slice());
     d.set_align(8);
+    let mut full = false;
     if uses_ffi(bodies) {
         let invokes = bodies
             .iter()
             .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
             .any(|i| matches!(i, MirInst::Ffi { op: compiler::native_mir::MirFfiOp::Invoke, .. }));
-        let name = if direct && !invokes { "coil_ffi_link_linked" } else { "coil_ffi_link" };
+        full = !direct || invokes;
+        let name = if full { "coil_ffi_link" } else { "coil_ffi_link_linked" };
         let link = module.declare_data(name, Linkage::Import, false, false).map_err(e)?;
         let gv = module.declare_data_in_data(link, &mut d);
         d.write_data_addr(0, gv, 0);
     }
     let id = module.declare_data("coil_aot_ffi", Linkage::Export, false, false).map_err(e)?;
-    module.define_data(id, &d).map_err(e)
+    module.define_data(id, &d).map_err(e)?;
+    Ok(full)
 }
 
 /// Whether `bodies` make an FFI call.
@@ -774,7 +845,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -4341,6 +4412,7 @@ impl<'a> Lower<'a> {
         };
         let fold_ok = match *fold {
             simd::REDUCE_ADD | simd::REDUCE_MUL => true,
+            simd::REDUCE_ADD32 | simd::REDUCE_MUL32 => float,
             simd::REDUCE_AND | simd::REDUCE_OR | simd::REDUCE_XOR => !float,
             k => (simd::REDUCE_TAKE..simd::REDUCE_TAKE + 6).contains(&k),
         };
@@ -4727,6 +4799,11 @@ impl<'a> Lower<'a> {
         match fold {
             simd::REDUCE_ADD if float => (self.b.ins().fadd(acc, x), None),
             simd::REDUCE_MUL if float => (self.b.ins().fmul(acc, x), None),
+            simd::REDUCE_ADD32 | simd::REDUCE_MUL32 => {
+                let r = if fold == simd::REDUCE_ADD32 { self.b.ins().fadd(acc, x) } else { self.b.ins().fmul(acc, x) };
+                let r = self.b.ins().fdemote(types::F32, r);
+                (self.b.ins().fpromote(types::F64, r), None)
+            }
             simd::REDUCE_ADD => {
                 let (r, of) = self.b.ins().sadd_overflow(acc, x);
                 (r, Some(of))
@@ -7648,7 +7725,55 @@ impl<'a> Lower<'a> {
                     let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.bytes_tag));
                     let small = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, v, 255);
                     let ok = self.b.ins().band(is, small);
-                    self.b.ins().brif(ok, byte_fits, &[], slow, &[]);
+                    // Singles: a `float` that a single holds exactly goes in
+                    // place when there is room, as a byte does.
+                    let single_b = if ty_of(f, *value) == MirTy::F64 { Some(self.b.create_block()) } else { None };
+                    self.b.ins().brif(ok, byte_fits, &[], single_b.unwrap_or(slow), &[]);
+                    if let Some(single_b) = single_b {
+                        self.b.switch_to_block(single_b);
+                        let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.singles_tag));
+                        let x = self.coerce(v, types::F64);
+                        let d = self.b.ins().fdemote(types::F32, x);
+                        let back = self.b.ins().fpromote(types::F64, d);
+                        let back = self.coerce(back, types::I64);
+                        let exact = self.b.ins().icmp(IntCC::Equal, back, v);
+                        let slen = self.b.ins().load(types::I64, t, a, l.singles_len_at as i32);
+                        let scap = self.b.ins().load(types::I64, t, a, l.singles_cap_at as i32);
+                        let room = self.b.ins().icmp(IntCC::UnsignedLessThan, slen, scap);
+                        let ok = self.b.ins().band(is, exact);
+                        let ok = self.b.ins().band(ok, room);
+                        let single_fast = self.b.create_block();
+                        self.b.ins().brif(ok, single_fast, &[], slow, &[]);
+                        self.b.switch_to_block(single_fast);
+                        let sptr = self.b.ins().load(types::I64, t, a, l.singles_ptr_at as i32);
+                        let off = self.b.ins().ishl_imm_u(slen, 2);
+                        let at = self.b.ins().iadd(sptr, off);
+                        self.b.ins().store(t, d, at, 0);
+                        let sn = self.b.ins().iadd_imm_s(slen, 1);
+                        self.b.ins().store(t, sn, a, l.singles_len_at as i32);
+                        // The storage did not move: another name of it (a
+                        // singles view with the old length) takes its view
+                        // again; this array's is in hand.
+                        let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
+                        for (ok, vp, _) in others {
+                            let p = self.b.use_var(vp);
+                            let st = self.b.use_var(ok);
+                            let same = self.b.ins().icmp(IntCC::Equal, p, sptr);
+                            let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
+                            let st = self.b.ins().select(same, unknown, st);
+                            self.b.def_var(ok, st);
+                        }
+                        self.set(f, *dest, a);
+                        for id in [*array, *dest] {
+                            if let Some(&(ok, vp, vl)) = self.views.get(&id) {
+                                let singles = self.b.ins().iconst(types::I64, machine::VIEW_SINGLES as i64);
+                                self.b.def_var(ok, singles);
+                                self.b.def_var(vp, sptr);
+                                self.b.def_var(vl, sn);
+                            }
+                        }
+                        self.b.ins().jump(join, &[]);
+                    }
                     self.b.switch_to_block(byte_fits);
                     let blen = self.b.ins().load(types::I64, t, a, l.bytes_len_at as i32);
                     let bcap = self.b.ins().load(types::I64, t, a, l.bytes_cap_at as i32);

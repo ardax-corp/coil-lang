@@ -103,8 +103,11 @@ view (`ArraySlots::singles_*`) give its `f32` pointer and length. An
 `Index` whose result is a number loads the single and widens it; a
 `StoreIndex` of a number demotes it and stores it when it widens back to
 the same bits, else takes the helper, after which every singles view is
-taken again (the store may have moved the storage to words). Pushes
-onto `f32` storage still take the runtime.
+taken again (the store may have moved the storage to words). A push
+of a number onto `f32` storage with room stores the single in place
+when it widens back to the same bits, as a byte push does on bytes
+(`examples/perf/float32_vec_push.coil`, 50 × 1M pushes: 0.6 s with the
+helper, 0.25 s in place); anything else takes the helper.
 `examples/perf/float32_vec_scale.coil` is the hit bench (1M elements,
 50 scale-and-sum passes: 0.54 s with the helpers, 0.35 s with the view).
 
@@ -130,6 +133,15 @@ A `RoundF32` cast in a loop the vectorizer takes is lane kind
 `float32` is a `VecLoop` like its `float` twin: the runtime's lanes round
 each lane as `x as f32 as f64`, native code as `fvdemote` +
 `fvpromote_low` (scalar `fdemote` + `fpromote`).
+
+A `float32` accumulator, `s += v[j]` with `s: float32`, steps as
+`acc' = RoundF32(acc + x)`. `match_reduce_on` takes the cast of the add
+or multiply as fold `simd::REDUCE_ADD32` / `REDUCE_MUL32` (archive 8.41):
+lane by lane in order, each step rounded to a single, so the result is
+C `float`'s bit for bit. Native code folds with `fadd` / `fmul`, then
+`fdemote` + `fpromote`; the terms still compute on vectors. A 1M-element
+`float32` sum, 100 passes, goes from 1.19 s to 0.73 s; what is left is
+the dependent add-and-round chain the order requires.
 
 Native code runs a store or reduce `VecLoop` over `f32` storage in place:
 where the word guard fails, a second loop (`singles_guard`) takes every

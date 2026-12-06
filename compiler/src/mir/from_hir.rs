@@ -10549,7 +10549,22 @@ impl Lower<'_> {
         if arms.is_empty() {
             return Ok(Val::Never);
         }
-        let arms = self.unbox_arms(arms)?;
+        let mut arms = self.unbox_arms(arms)?;
+        // A unit arm (a spliced callee's `return;`) meeting arms that give a
+        // word (the forwarded call's result): the unit is the word `0`, as
+        // `ret_unit` returns it (#3117).
+        if arms.iter().any(|(_, v)| matches!(v, Val::Unit))
+            && arms.iter().any(|(_, v)| matches!(v, Val::V(_)))
+            && !arms.iter().any(|(_, v)| matches!(v, Val::Pair(..)))
+        {
+            for (block, val) in &mut arms {
+                if matches!(val, Val::Unit) {
+                    self.b.switch_to_block(*block);
+                    let zero = self.b.ins_const(MirConst::I64(0)).map_err(mir)?;
+                    *val = Val::V(zero);
+                }
+            }
+        }
         let join = self.b.create_block();
         for &(block, _) in &arms {
             self.b.switch_to_block(block);

@@ -1,0 +1,23 @@
+// CPU: pushes onto a packed `Vec<float32>` (one `f32` per element), in
+// place in native code while there is room.
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+
+fn main() {
+    let n = 1000000;
+    let v: Vec<float32> = Vec::with_capacity(n);
+    let s = 0.0;
+    let r = 0;
+    while r < 50 {
+        v.clear();
+        let i = 0;
+        while i < n {
+            v.push((i % 1000) as float32 * 0.25);
+            i += 1;
+        }
+        s += v[r] as float;
+        r += 1;
+    }
+    let _ = write_all(stdout(), to_bytes(s.show() + " " + v.len().show() + "\n"));
+}
