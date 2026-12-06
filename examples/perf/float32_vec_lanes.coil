@@ -1,0 +1,34 @@
+// CPU: float32 vector loops over packed `Vec<float32>` storage: a store
+// loop (`v[j] = v[j] * 0.5 + w[j]`, rounded to singles as C `float`) and a
+// `float` sum, both read and written in place as singles.
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+
+fn main() {
+    let n = 1000000;
+    let v: Vec<float32> = Vec::with_capacity(n);
+    let w: Vec<float32> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        v.push((i % 1000) as float32 * 0.25);
+        w.push((i % 7) as float32 * 0.1);
+        i += 1;
+    }
+    let total = 0.0;
+    let r = 0;
+    while r < 50 {
+        let j = 0;
+        while j < n {
+            v[j] = v[j] * 0.5 + w[j];
+            j += 1;
+        }
+        let k = 0;
+        while k < n {
+            total += v[k] as float;
+            k += 1;
+        }
+        r += 1;
+    }
+    let _ = write_all(stdout(), to_bytes(total.show() + " " + v[999].show() + "\n"));
+}

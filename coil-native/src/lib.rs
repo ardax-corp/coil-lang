@@ -1803,6 +1803,42 @@ impl VecBad {
     }
 }
 
+/// [`Lower::native_reduce`]'s fold and lane layout, as
+/// [`Lower::reduce_loop`] emits it for each array layout.
+#[derive(Clone, Copy)]
+struct ReduceShape {
+    fold: u8,
+    float: bool,
+    lanewise: bool,
+    add: bool,
+    vec: bool,
+    lane_ty: Type,
+}
+
+/// Each array `e` loads, with the lane type it loads (`dense::TY_*`).
+fn lane_load_tys(e: &compiler::native_mir::VecExpr, out: &mut Vec<(ValueId, u8)>) {
+    use compiler::native_mir::VecExpr;
+    match e {
+        VecExpr::Splat { .. } | VecExpr::Index => {}
+        VecExpr::Load { array, ty, .. } => out.push((*array, *ty)),
+        VecExpr::Bin { lhs, rhs, .. } => {
+            lane_load_tys(lhs, out);
+            lane_load_tys(rhs, out);
+        }
+        VecExpr::Unary { src, .. } => lane_load_tys(src, out),
+        VecExpr::Select { mask, then, els } => {
+            lane_load_tys(mask, out);
+            lane_load_tys(then, out);
+            lane_load_tys(els, out);
+        }
+        VecExpr::Fma { a, b, c, .. } => {
+            lane_load_tys(a, out);
+            lane_load_tys(b, out);
+            lane_load_tys(c, out);
+        }
+    }
+}
+
 fn lane_refs(e: &compiler::native_mir::VecExpr, store: bool, out: &mut Vec<(ValueId, ValueId, bool)>) {
     use compiler::native_mir::VecExpr;
     match e {
@@ -3744,6 +3780,10 @@ struct Lower<'a> {
     /// A vector block's byte loads, widened once per block: `(array, off)`
     /// to its vectors.
     vec_bytes: HashMap<(ValueId, ValueId), Vec<cranelift_codegen::ir::Value>>,
+    /// In a native lane loop over `float32` arrays in `f32` storage: each
+    /// such array's first single (its loads and stores take singles at
+    /// `base + 4 * index`, [`Self::lane`], [`Self::vlane`]).
+    lane_singles: HashMap<ValueId, cranelift_codegen::ir::Value>,
     /// The arrays whose word view an op before this one may have dropped
     /// ([`views_dropped_in`]): only their element accesses take a dropped
     /// view again.
@@ -4074,6 +4114,7 @@ impl<'a> Lower<'a> {
             lanes_checked: false,
             lane_bytes: HashMap::new(),
             vec_bytes: HashMap::new(),
+            lane_singles: HashMap::new(),
             maybe_dropped: HashSet::new(),
             homes_slot: None,
             homes_ptr: None,
@@ -4332,7 +4373,6 @@ impl<'a> Lower<'a> {
         let fold_cost = (fold_cost.0 + stores.len() as f32, fold_cost.1 + stores.len() as f32 * 0.5);
         let vec = Self::vectors_pay(std::iter::once(term).chain(stores.iter().map(|s| &s.3)), fold_cost);
         let lane_ty = if float { types::F64 } else { types::I64 };
-        let vty = Self::vec_ty(lane_ty);
         let lo = self.get(f, *from);
         let lo = self.coerce(lo, types::I64);
         let hi = self.get(f, *to);
@@ -4345,6 +4385,76 @@ impl<'a> Lower<'a> {
         let exit = self.b.create_block();
         self.b.append_block_param(exit, lane_ty);
         self.b.append_block_param(exit, types::I64);
+        // A trap in lane `p` with the fold at `acc`: the runtime's lane
+        // code from there, lane `p` untouched.
+        let resume = self.b.create_block();
+        self.b.append_block_param(resume, types::I64);
+        self.b.append_block_param(resume, lane_ty);
+        let mut refs = Vec::new();
+        lane_refs(term, false, &mut refs);
+        for (array, off, _, value) in stores {
+            lane_refs(value, false, &mut refs);
+            refs.push((*array, *off, true));
+        }
+        // Arrays of `float32` read in place as singles, where the word
+        // guard fails ([`Self::singles_arrays`]).
+        let singles = if stores.is_empty() { self.singles_arrays(std::iter::once(term), stores) } else { None };
+        let try_singles = singles.as_ref().map(|_| self.b.create_block());
+        self.lanes_guard(f, &refs, lo, hi, try_singles.unwrap_or(slow));
+        let shape = ReduceShape { fold: *fold, float, lanewise, add, vec, lane_ty };
+        self.reduce_loop(f, term, stores, &shape, lo, hi, acc0, exit, resume);
+        if let (Some(arrays), Some(b)) = (singles, try_singles) {
+            self.b.switch_to_block(b);
+            self.singles_guard(f, &refs, &arrays, lo, hi, slow);
+            self.reduce_loop(f, term, stores, &shape, lo, hi, acc0, exit, resume);
+            self.lane_singles.clear();
+        }
+        self.b.switch_to_block(resume);
+        let (at, acc_at) = (self.b.block_params(resume)[0], self.b.block_params(resume)[1]);
+        let acc_w = self.coerce(acc_at, types::I64);
+        let (ran, frame) = self.vector_lanes_from(f, inst, Some(at), Some(acc_w));
+        let w = self.b.ins().stack_load(types::I64, lane_ty, frame, 0);
+        if !stores.is_empty() {
+            self.drop_views();
+        }
+        self.b.ins().jump(exit, &[w.into(), ran.into()]);
+        self.b.switch_to_block(slow);
+        // An access the guard could not show in place: the whole op on the
+        // runtime. The loop's result is its `dest` slot, as `VLoop` leaves it.
+        self.b.ins().jump(resume, &[lo.into(), acc0.into()]);
+        self.b.switch_to_block(exit);
+        let (r, ran) = (self.b.block_params(exit)[0], self.b.block_params(exit)[1]);
+        self.set(f, *dest, r);
+        if let Some(p) = pos {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.set(f, *p, zero);
+        }
+        if let Some(s) = stop_at {
+            self.set(f, *s, ran);
+        }
+        Ok(true)
+    }
+
+    /// [`Self::native_reduce`]'s loop for one layout, after its guard: from
+    /// `lo` with the fold at `acc0`, out to `exit(acc, stop)`, or on a trap
+    /// to `resume(p, acc)`.
+    #[allow(clippy::too_many_arguments)]
+    fn reduce_loop(
+        &mut self,
+        f: &MirFunc,
+        term: &compiler::native_mir::VecExpr,
+        stores: &[(ValueId, ValueId, u8, compiler::native_mir::VecExpr)],
+        shape: &ReduceShape,
+        lo: cranelift_codegen::ir::Value,
+        hi: cranelift_codegen::ir::Value,
+        acc0: cranelift_codegen::ir::Value,
+        exit: Block,
+        resume: Block,
+    ) {
+        use common::{dense, simd};
+        let ReduceShape { fold, float, lanewise, add, vec, lane_ty } = *shape;
+        let fold = &fold;
+        let vty = Self::vec_ty(lane_ty);
         // lp(p, acc, stop): one lane at a time up to `stop`; after(p, acc):
         // back to the blocks, or out at `hi`.
         let lp = self.b.create_block();
@@ -4384,18 +4494,6 @@ impl<'a> Lower<'a> {
             self.b.append_block_param(vflush, types::I64);
         }
         let vbody = self.b.create_block();
-        // A trap in lane `p` with the fold at `acc`: the runtime's lane
-        // code from there, lane `p` untouched.
-        let resume = self.b.create_block();
-        self.b.append_block_param(resume, types::I64);
-        self.b.append_block_param(resume, lane_ty);
-        let mut refs = Vec::new();
-        lane_refs(term, false, &mut refs);
-        for (array, off, _, value) in stores {
-            lane_refs(value, false, &mut refs);
-            refs.push((*array, *off, true));
-        }
-        self.lanes_guard(f, &refs, lo, hi, slow);
         let limit = self.vec_block_limit(hi);
         self.b.ins().jump(venter, &[lo.into(), acc0.into()]);
 
@@ -4595,34 +4693,10 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(lp, &[p1.into(), next.into(), stop.into()]);
         self.b.switch_to_block(lslow);
         self.b.ins().jump(resume, &[p.into(), acc.into()]);
-        self.b.switch_to_block(resume);
-        let (at, acc_at) = (self.b.block_params(resume)[0], self.b.block_params(resume)[1]);
-        let acc_w = self.coerce(acc_at, types::I64);
-        let (ran, frame) = self.vector_lanes_from(f, inst, Some(at), Some(acc_w));
-        let w = self.b.ins().stack_load(types::I64, lane_ty, frame, 0);
-        if !stores.is_empty() {
-            self.drop_views();
-        }
-        self.b.ins().jump(exit, &[w.into(), ran.into()]);
         self.b.switch_to_block(after);
         let (p, acc) = (self.b.block_params(after)[0], self.b.block_params(after)[1]);
         let end = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, p, hi);
         self.b.ins().brif(end, exit, &[acc.into(), hi.into()], venter, &[p.into(), acc.into()]);
-        self.b.switch_to_block(slow);
-        // An access the guard could not show in place: the whole op on the
-        // runtime. The loop's result is its `dest` slot, as `VLoop` leaves it.
-        self.b.ins().jump(resume, &[lo.into(), acc0.into()]);
-        self.b.switch_to_block(exit);
-        let (r, ran) = (self.b.block_params(exit)[0], self.b.block_params(exit)[1]);
-        self.set(f, *dest, r);
-        if let Some(p) = pos {
-            let zero = self.b.ins().iconst(types::I64, 0);
-            self.set(f, *p, zero);
-        }
-        if let Some(s) = stop_at {
-            self.set(f, *s, ran);
-        }
-        Ok(true)
     }
 
     /// A block's store values (four vectors per store, in `stores`' order)
@@ -4703,6 +4777,9 @@ impl<'a> Lower<'a> {
             lane_refs(value, false, &mut reads);
         }
         let bytes_ok = stores.iter().all(|s| s.2 == dense::TY_I64 && self.lanes_native_bytes(&s.3, 0)) && reads.iter().all(|&(a, _, _)| self.str_views.contains_key(&a));
+        // Singles: the `float32` arrays in `f32` storage, read and stored as
+        // singles, every other array in words.
+        let singles = if words_ok { self.singles_arrays(std::iter::empty(), stores) } else { None };
         if !words_ok && !bytes_ok {
             return Ok(false);
         }
@@ -4723,8 +4800,21 @@ impl<'a> Lower<'a> {
                 lane_refs(value, false, &mut refs);
                 refs.push((*array, *off, true));
             }
-            self.lanes_guard(f, &refs, lo, hi, try_bytes);
-            self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
+            match &singles {
+                Some(arrays) => {
+                    let try_singles = self.b.create_block();
+                    self.lanes_guard(f, &refs, lo, hi, try_singles);
+                    self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
+                    self.b.switch_to_block(try_singles);
+                    self.singles_guard(f, &refs, arrays, lo, hi, try_bytes);
+                    self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
+                    self.lane_singles.clear();
+                }
+                None => {
+                    self.lanes_guard(f, &refs, lo, hi, try_bytes);
+                    self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
+                }
+            }
         } else {
             self.b.ins().jump(try_bytes, &[]);
         }
@@ -4866,18 +4956,40 @@ impl<'a> Lower<'a> {
                 let h = self.b.ins().ushr_imm_u(any, 8);
                 bad.nonzero(self, h);
             }
+            // A value that is no single stores one lane at a time (where
+            // the runtime moves the array to words).
+            let quarters = VEC_BLOCK as usize / VEC_LANES as usize;
+            for ((array, _, _, _), w) in stores.iter().zip(values.chunks(quarters)) {
+                if self.lane_singles.contains_key(array) {
+                    for &v in w {
+                        let d = self.b.ins().fvdemote(v);
+                        let back = self.b.ins().fvpromote_low(d);
+                        let (back, v) = (self.vcoerce(back, types::I64X2), self.vcoerce(v, types::I64X2));
+                        let x = self.b.ins().bxor(back, v);
+                        bad.nonzero(self, x);
+                    }
+                }
+            }
             let stop = self.b.ins().iadd_imm_s(p, VEC_BLOCK);
             if let Some(trap) = bad.any(self) {
                 let go = self.b.create_block();
                 self.b.ins().brif(trap, lp, &[p.into(), stop.into()], go, &[]);
                 self.b.switch_to_block(go);
             }
-            let quarters = VEC_BLOCK as usize / VEC_LANES as usize;
             for ((array, off, _, _), w) in stores.iter().zip(values.chunks(quarters)) {
                 let o = self.get(f, *off);
                 let o = self.coerce(o, types::I64);
                 let i = self.b.ins().iadd(p, o);
-                if bytes {
+                if let Some(&base) = self.lane_singles.get(array) {
+                    let i = self.b.ins().ishl_imm_u(i, 2);
+                    let at = self.b.ins().iadd(base, i);
+                    for (k, &v) in w.iter().enumerate() {
+                        let d = self.b.ins().fvdemote(v);
+                        let d = self.vcoerce(d, types::I64X2);
+                        let pair = self.b.ins().extractlane(d, 0);
+                        self.b.ins().store(MemFlagsData::new().with_notrap(), pair, at, (k as i64 * VEC_LANES * 4) as i32);
+                    }
+                } else if bytes {
                     let w = self.vec_pack_bytes(w);
                     let at = self.b.ins().iadd(self.lane_bytes[array], i);
                     self.b.ins().store(MemFlagsData::new().with_notrap(), w, at, 0);
@@ -4914,11 +5026,33 @@ impl<'a> Lower<'a> {
             self.b.ins().brif(no_byte, slow, &[], go, &[]);
             self.b.switch_to_block(go);
         }
-        for ((array, off, _, _), w) in stores.iter().zip(values) {
+        // Into singles: the single of each value, or (no single) the lane on
+        // the runtime.
+        let mut singles = Vec::with_capacity(stores.len());
+        for ((array, _, _, _), &w) in stores.iter().zip(&values) {
+            singles.push(if self.lane_singles.contains_key(array) {
+                let x = self.coerce(w, types::F64);
+                let d = self.b.ins().fdemote(types::F32, x);
+                let back = self.b.ins().fpromote(types::F64, d);
+                let back = self.coerce(back, types::I64);
+                let no_single = self.b.ins().icmp(IntCC::NotEqual, back, w);
+                let go = self.b.create_block();
+                self.b.ins().brif(no_single, slow, &[], go, &[]);
+                self.b.switch_to_block(go);
+                Some(d)
+            } else {
+                None
+            });
+        }
+        for (((array, off, _, _), w), single) in stores.iter().zip(values).zip(singles) {
             let o = self.get(f, *off);
             let o = self.coerce(o, types::I64);
             let i = self.b.ins().iadd(p, o);
-            if bytes {
+            if let Some(d) = single {
+                let i = self.b.ins().ishl_imm_u(i, 2);
+                let at = self.b.ins().iadd(self.lane_singles[array], i);
+                self.b.ins().store(MemFlagsData::trusted(), d, at, 0);
+            } else if bytes {
                 let at = self.b.ins().iadd(self.lane_bytes[array], i);
                 self.b.ins().istore8(MemFlagsData::trusted(), w, at, 0);
             } else {
@@ -5337,7 +5471,7 @@ impl<'a> Lower<'a> {
             VecExpr::Splat { ty, .. } | VecExpr::Load { ty, .. } | VecExpr::Fma { ty, .. } => *ty == dense::TY_F64,
             VecExpr::Index => false,
             VecExpr::Bin { kind, .. } => matches!(*kind, simd::FADD64 | simd::FSUB64 | simd::FMUL64 | simd::FDIV64),
-            VecExpr::Unary { kind, .. } => matches!(*kind, simd::FNEG | simd::I2F),
+            VecExpr::Unary { kind, .. } => matches!(*kind, simd::FNEG | simd::I2F | simd::ROUND32),
             VecExpr::Select { then, .. } => Self::lane_is_float(then),
         }
     }
@@ -5355,7 +5489,7 @@ impl<'a> Lower<'a> {
                 ) || (simd::ICMP..simd::ICMP + 6).contains(kind)
                     || (simd::FCMP..simd::FCMP + 6).contains(kind)
             }
-            VecExpr::Unary { kind, .. } => matches!(*kind, simd::INEG | simd::FNEG | simd::I2F | simd::F2I),
+            VecExpr::Unary { kind, .. } => matches!(*kind, simd::INEG | simd::FNEG | simd::I2F | simd::F2I | simd::ROUND32),
             _ => true,
         }
     }
@@ -5399,6 +5533,94 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(go);
     }
 
+    /// The arrays a lane op may take as singles when their storage is
+    /// `f32` ([`machine::VIEW_SINGLES`]): those it only loads and stores
+    /// `float` lanes of. `None` when there are none.
+    fn singles_arrays<'e>(
+        &self,
+        exprs: impl IntoIterator<Item = &'e compiler::native_mir::VecExpr>,
+        stores: &[(ValueId, ValueId, u8, compiler::native_mir::VecExpr)],
+    ) -> Option<HashSet<ValueId>> {
+        use common::dense;
+        let mut tys = Vec::new();
+        for e in exprs {
+            lane_load_tys(e, &mut tys);
+        }
+        for (array, _, ty, value) in stores {
+            lane_load_tys(value, &mut tys);
+            tys.push((*array, *ty));
+        }
+        let (mut float, mut int) = (HashSet::new(), HashSet::new());
+        for (a, t) in tys {
+            if t == dense::TY_F64 {
+                float.insert(a);
+            } else {
+                int.insert(a);
+            }
+        }
+        let s: HashSet<ValueId> = float.difference(&int).copied().collect();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// [`Self::lanes_guard`] for a loop that takes `singles` as singles:
+    /// each of those in its singles view, every other array in its word
+    /// view, every access `(array, off, store)` of every lane `lo .. hi`
+    /// in it, or branch to `fail`. Their singles go into
+    /// [`Self::lane_singles`].
+    #[allow(clippy::too_many_arguments)]
+    fn singles_guard(
+        &mut self,
+        f: &MirFunc,
+        refs: &[(ValueId, ValueId, bool)],
+        singles: &HashSet<ValueId>,
+        lo: cranelift_codegen::ir::Value,
+        hi: cranelift_codegen::ir::Value,
+        fail: Block,
+    ) {
+        let mut seen = HashSet::new();
+        for &(array, _, _) in refs {
+            if seen.insert(array) {
+                self.ensure_view(f, array);
+            }
+        }
+        let mut all = self.b.ins().iconst(types::I8, 1);
+        for &(array, off, store) in refs {
+            let (ok, _, len) = self.views[&array];
+            let ok = self.b.use_var(ok);
+            let len = self.b.use_var(len);
+            let has = if singles.contains(&array) {
+                self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_SINGLES as i64)
+            } else if store {
+                self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_PLAIN as i64)
+            } else {
+                self.view_known(ok)
+            };
+            let o = self.get(f, off);
+            let o = self.coerce(o, types::I64);
+            let (first, of1) = self.b.ins().sadd_overflow(lo, o);
+            let (last, of2) = self.b.ins().sadd_overflow(hi, o);
+            let of = self.b.ins().bor(of1, of2);
+            let fine = self.b.ins().icmp_imm_s(IntCC::Equal, of, 0);
+            let ge = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0);
+            let le = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, last, len);
+            let a = self.b.ins().band(has, fine);
+            let b = self.b.ins().band(ge, le);
+            let c = self.b.ins().band(a, b);
+            all = self.b.ins().band(all, c);
+        }
+        let go = self.b.create_block();
+        self.b.ins().brif(all, go, &[], fail, &[]);
+        self.b.switch_to_block(go);
+        self.lane_singles.clear();
+        let mut arrays: Vec<_> = seen.into_iter().filter(|a| singles.contains(a)).collect();
+        arrays.sort_unstable();
+        for array in arrays {
+            let ptr = self.views[&array].1;
+            let p = self.b.use_var(ptr);
+            self.lane_singles.insert(array, p);
+        }
+    }
+
     /// Whether every node of `e` lowers to native lane code: word loads of
     /// arrays with a view, and the kinds [`Self::lane`] knows.
     fn lanes_native(&self, e: &compiler::native_mir::VecExpr, depth: u32) -> bool {
@@ -5419,7 +5641,7 @@ impl<'a> Lower<'a> {
                     || (simd::FCMP..simd::FCMP + 6).contains(kind);
                 known && self.lanes_native(lhs, depth + 1) && self.lanes_native(rhs, depth + 1)
             }
-            VecExpr::Unary { kind, src } => matches!(*kind, simd::INEG | simd::FNEG | simd::I2F | simd::F2I) && self.lanes_native(src, depth + 1),
+            VecExpr::Unary { kind, src } => matches!(*kind, simd::INEG | simd::FNEG | simd::I2F | simd::F2I | simd::ROUND32) && self.lanes_native(src, depth + 1),
             VecExpr::Select { mask, then, els } => {
                 self.lanes_native(mask, depth + 1) && self.lanes_native(then, depth + 1) && self.lanes_native(els, depth + 1)
             }
@@ -5442,6 +5664,15 @@ impl<'a> Lower<'a> {
                 self.coerce(x, if *ty == dense::TY_F64 { types::F64 } else { types::I64 })
             }
             VecExpr::Index => p,
+            VecExpr::Load { array, off, .. } if self.lanes_checked && self.lane_singles.contains_key(array) => {
+                let o = self.get(f, *off);
+                let o = int(self, o);
+                let i = self.b.ins().iadd(p, o);
+                let i = self.b.ins().ishl_imm_u(i, 2);
+                let addr = self.b.ins().iadd(self.lane_singles[array], i);
+                let x = self.b.ins().load(types::F32, MemFlagsData::trusted(), addr, 0);
+                self.b.ins().fpromote(types::F64, x)
+            }
             VecExpr::Load { array, off, .. } if self.lanes_checked && self.lane_bytes.contains_key(array) => {
                 let o = self.get(f, *off);
                 let o = int(self, o);
@@ -5542,6 +5773,11 @@ impl<'a> Lower<'a> {
                     simd::I2F => {
                         let a = int(self, a);
                         self.b.ins().fcvt_from_sint(types::F64, a)
+                    }
+                    simd::ROUND32 => {
+                        let a = flt(self, a);
+                        let s = self.b.ins().fdemote(types::F32, a);
+                        self.b.ins().fpromote(types::F64, s)
                     }
                     _ => {
                         let a = flt(self, a);
@@ -5653,6 +5889,7 @@ impl<'a> Lower<'a> {
                     simd::INEG => (2.0, 1.5),
                     simd::FNEG => (1.0, 0.5),
                     simd::I2F => (1.0, 1.5),
+                    simd::ROUND32 => (2.0, 1.0),
                     _ => (4.0, 4.0 + PER_LANE),
                 };
                 (a.0 + own.0, a.1 + own.1)
@@ -5768,6 +6005,18 @@ impl<'a> Lower<'a> {
                 let v = self.b.ins().scalar_to_vector(types::I64X2, p);
                 let p1 = self.b.ins().iadd_imm_s(p, 1);
                 self.b.ins().insertlane(v, p1, 1)
+            }
+            VecExpr::Load { array, off, .. } if self.lane_singles.contains_key(array) => {
+                // Two singles (8 bytes), widened.
+                let o = self.get(f, *off);
+                let o = self.coerce(o, types::I64);
+                let i = self.b.ins().iadd(at.p, o);
+                let i = self.b.ins().ishl_imm_u(i, 2);
+                let addr = self.b.ins().iadd(self.lane_singles[array], i);
+                let w = self.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let v = self.b.ins().scalar_to_vector(types::I64X2, w);
+                let v = self.vcoerce(v, types::F32X4);
+                self.b.ins().fvpromote_low(v)
             }
             VecExpr::Load { array, off, .. } if self.lane_bytes.contains_key(array) => {
                 // The block's bytes from `array`, read once and widened.
@@ -5890,6 +6139,11 @@ impl<'a> Lower<'a> {
                     simd::I2F => {
                         let a = iv(self, a);
                         self.b.ins().fcvt_from_sint(types::F64X2, a)
+                    }
+                    simd::ROUND32 => {
+                        let a = fv(self, a);
+                        let s = self.b.ins().fvdemote(a);
+                        self.b.ins().fvpromote_low(s)
                     }
                     _ => self.per_lane(a, a, types::F64, types::I64, bad, &|me, x, _| (me.b.ins().fcvt_to_sint_sat(types::I64, x), None)),
                 }
