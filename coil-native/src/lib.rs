@@ -342,7 +342,9 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         words("coil_aot_layout", machine::native::layout_fingerprint().to_le_bytes().to_vec())?;
         static_symbol_table(&mut module, statics)?;
         host_group_table(&mut module, bodies)?;
-        ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())?;
+        if !ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())? {
+            libffi_stubs(&mut module, &entry.libffi_stubs)?;
+        }
         define_entry_points(&mut module, entry, body_ids)?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
@@ -402,6 +404,71 @@ pub struct AotEntryPoints {
     /// The program's debug info: write DWARF for the code (function names,
     /// source lines) into the object. `None`: none.
     pub debug: Option<common::ProgramDebug>,
+    /// The libffi symbols to define in the object when the program needs no
+    /// libffi (it makes no FFI call, or takes `coil_ffi_link_linked`): the
+    /// runtime library's imports ([`libffi_imports`]). Functions trap,
+    /// `ffi_type_*` are zeroed. The link then resolves the runtime's
+    /// references to them here and pulls none of libffi's archive members:
+    /// for an executable whose linker cannot drop the unused runtime code
+    /// that holds them, windows-gnu, where GNU ld keeps every `.pdata`
+    /// entry and so every function (#2907). Empty for an object a host
+    /// links, which may bring its own libffi, and when a library linked in
+    /// uses libffi.
+    pub libffi_stubs: Vec<String>,
+}
+
+/// The `ffi_` symbols the runtime library `archive` imports from libffi:
+/// those a member that defines no `ffi_` symbol (one not of libffi)
+/// leaves undefined. Sorted, once each.
+pub fn libffi_imports(archive: &[u8]) -> Result<Vec<String>, String> {
+    use object::read::archive::ArchiveFile;
+    use object::{Object, ObjectSymbol};
+    let ar = ArchiveFile::parse(archive).map_err(|e| format!("cannot read the runtime library: {e}"))?;
+    let mut names = std::collections::BTreeSet::new();
+    for member in ar.members() {
+        let member = member.map_err(|e| format!("cannot read the runtime library: {e}"))?;
+        // Import-library members and the like are no objects to read.
+        let Ok(data) = member.data(archive) else { continue };
+        let Ok(file) = object::File::parse(data) else { continue };
+        let ffi = |s: &object::Symbol| s.name().ok().filter(|n| n.starts_with("ffi_")).map(str::to_string);
+        if file.symbols().any(|s| !s.is_undefined() && ffi(&s).is_some()) {
+            continue;
+        }
+        names.extend(file.symbols().filter(|s| s.is_undefined()).filter_map(|s| ffi(&s)));
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Define every name of `names` in `module`: an `ffi_type_*` as a zeroed
+/// `ffi_type`, any other as a function that traps.
+fn libffi_stubs<M: Module>(module: &mut M, names: &[String]) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    for name in names {
+        if name.starts_with("ffi_type_") {
+            // size_t size; unsigned short alignment, type; ffi_type **elements.
+            let mut d = cranelift_module::DataDescription::new();
+            d.define_zeroinit(24);
+            d.set_align(8);
+            let id = module.declare_data(name, Linkage::Export, false, false).map_err(e)?;
+            module.define_data(id, &d).map_err(e)?;
+            continue;
+        }
+        let sig = module.make_signature();
+        let id = module.declare_function(name, Linkage::Export, &sig).map_err(e)?;
+        ctx.func.signature = sig;
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let blk = b.create_block();
+        b.switch_to_block(blk);
+        b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(id, &mut ctx).map_err(|err| format!("cranelift `{name}` stub: {err:?}"))?;
+        module.clear_context(&mut ctx);
+    }
+    Ok(())
 }
 
 /// Define `entry`'s `main` and exports in `module`.
@@ -590,24 +657,28 @@ fn host_group_table(module: &mut cranelift_object::ObjectModule, bodies: &[Nativ
 /// `direct`: every library the program loads is linked into the
 /// executable and every extern call is direct, so with no
 /// `MirFfiOp::Invoke` either it takes `coil_ffi_link_linked`, which has
-/// none of them.
-fn ffi_link_table(module: &mut cranelift_object::ObjectModule, bodies: &[NativeBody], direct: bool) -> Result<(), String> {
+/// none of them. Whether it takes `coil_ffi_link`, the one that needs
+/// libffi.
+fn ffi_link_table(module: &mut cranelift_object::ObjectModule, bodies: &[NativeBody], direct: bool) -> Result<bool, String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let mut d = cranelift_module::DataDescription::new();
     d.define(vec![0u8; 8].into_boxed_slice());
     d.set_align(8);
+    let mut full = false;
     if uses_ffi(bodies) {
         let invokes = bodies
             .iter()
             .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
             .any(|i| matches!(i, MirInst::Ffi { op: compiler::native_mir::MirFfiOp::Invoke, .. }));
-        let name = if direct && !invokes { "coil_ffi_link_linked" } else { "coil_ffi_link" };
+        full = !direct || invokes;
+        let name = if full { "coil_ffi_link" } else { "coil_ffi_link_linked" };
         let link = module.declare_data(name, Linkage::Import, false, false).map_err(e)?;
         let gv = module.declare_data_in_data(link, &mut d);
         d.write_data_addr(0, gv, 0);
     }
     let id = module.declare_data("coil_aot_ffi", Linkage::Export, false, false).map_err(e)?;
-    module.define_data(id, &d).map_err(e)
+    module.define_data(id, &d).map_err(e)?;
+    Ok(full)
 }
 
 /// Whether `bodies` make an FFI call.
@@ -774,7 +845,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: Vec::new() };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
