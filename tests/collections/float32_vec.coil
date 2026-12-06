@@ -81,3 +81,27 @@ test("float32 special values round-trip") {
     assert!(v[3] != v[3]);
     assert!((1.0 / (v[1] as float)) < 0.0);
 }
+
+fn store_any<T>(Vec<T> xs, int i, T x) {
+    xs[i] = x;
+}
+
+test("a loop reads and writes singles in place around a generic store") {
+    let v: Vec<float32> = [1.0, 2.0, 3.0, 4.0];
+    let s: float32 = 0.0;
+    let i = 0;
+    while i < v.len() {
+        v[i] = v[i] * 0.5;
+        s += v[i];
+        if i == 1 {
+            // A shared generic body (the runtime's store helper) writes
+            // in the middle of the loop, under the loop's view.
+            let w: Vec<float> = [0.0];
+            store_any(w, 0, 0.1);
+            store_any(v, 3, 0.1 as float32);
+        }
+        i += 1;
+    }
+    assert!(s.show() == "3.05");
+    assert!(v[3].show() == "0.05");
+}
