@@ -105,3 +105,68 @@ test("a loop reads and writes singles in place around a generic store") {
     assert!(s.show() == "3.05");
     assert!(v[3].show() == "0.05");
 }
+
+// The same float32 arithmetic over `f32` storage and over words: a vector
+// loop over either rounds each step to a single, as C `float` does.
+test("vector loops over float32 storage round as C float") {
+    let n = 37;
+    let v: Vec<float32> = Vec::with_capacity(n);
+    let w: Vec<float32> = Vec::with_capacity(n);
+    let words: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        v.push(i as float32 * 0.1);
+        w.push((i % 5) as float32 * 0.3);
+        words.push((i as float32 * 0.1) as float);
+        i += 1;
+    }
+    let m = (0.7 as float32) as float;
+    let r = 0;
+    while r < 3 {
+        let j = 0;
+        while j < n {
+            v[j] = v[j] * 0.7 + w[j];
+            j += 1;
+        }
+        let k = 0;
+        while k < n {
+            words[k] = (((words[k] * m) as float32) as float + (w[k] as float)) as float32 as float;
+            k += 1;
+        }
+        r += 1;
+    }
+    let same = true;
+    let j = 0;
+    while j < n {
+        same = same && (v[j] as float) == words[j];
+        j += 1;
+    }
+    assert!(same);
+    // 3.6f * 0.7f + 0.3f, three times, in C float.
+    assert!((v[36] as float) == 1.8917999267578125);
+}
+
+test("a vector loop sums and folds float32 storage") {
+    let v: Vec<float32> = Vec::with_capacity(41);
+    let i = 0;
+    while i < 41 {
+        v.push((i % 9) as float32 * 0.1 - 0.3);
+        i += 1;
+    }
+    let total = 0.0;
+    let top = -1.0;
+    let k = 0;
+    while k < 41 {
+        total += v[k] as float;
+        if (v[k] as float) > top {
+            top = v[k] as float;
+        }
+        k += 1;
+    }
+    let expect = 0.0;
+    for x in v {
+        expect = expect + (x as float);
+    }
+    assert!(total == expect);
+    assert!(top == ((0.8 as float32 - 0.3) as float));
+}
