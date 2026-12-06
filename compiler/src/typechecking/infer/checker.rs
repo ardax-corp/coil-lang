@@ -4120,6 +4120,7 @@ impl Checker {
             // An `extern struct` by value: the record `invoke` gives too.
             Some(common::tag::STRUCT) => self.ty_from_ffi_type_expr(t),
             Some(common::tag::FLOAT32) => crate::typechecking::ty::float32(),
+            Some(common::tag::FLOATS32) => crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::float32()),
             _ if Self::extern_sized_int(t) => crate::typechecking::ty::int(),
             // A callback: a C `float` parameter or result is a `float`.
             _ => match t.1.as_ref() {
@@ -9339,7 +9340,15 @@ impl Checker {
                         } else if extern_call && self.extern_const_bytes_string(name, arg_tys.len(), i, arg) {
                             // A `ConstBytes` view of a string's bytes (#1665).
                         } else if let Some(elem) = extern_call
-                            .then(|| self.fixed_array_for_extern_vec(param.as_ref(), arg))
+                            .then(|| {
+                                // An array literal at `Vec<float32>`: its
+                                // float literals are `float32`s.
+                                let arg = arg_exprs
+                                    .and_then(|args| args.get(i))
+                                    .and_then(|e| self.float32_literal_retarget(param.as_ref(), arg, e))
+                                    .unwrap_or_else(|| arg.clone());
+                                self.fixed_array_for_extern_vec(param.as_ref(), &arg)
+                            })
                             .flatten()
                         {
                             // C sees one pointer to the elements either way.
@@ -13926,6 +13935,12 @@ impl Checker {
             } if common::is_builtin_ffi_enum(enum_name) => self.ffi_type_tag_from_variant(enum_name, variant_name),
             Expression::Type(name) | Expression::Identifier(name) => self.ffi_type_tag_from_name(name),
             Expression::Array(items) if items.len() == 1 => Some((tag::PTR, 0)),
+            // A `Vec<float32>` is a C `float *` over its singles.
+            Expression::TypeApp { name, args }
+                if *name == "Vec" && args.len() == 1 && self.ffi_type_tag_from_output(&args[0]) == Some((tag::FLOAT32, 0)) =>
+            {
+                Some((tag::FLOATS32, 0))
+            }
             // `Vec<T>` is the same heap array a `[T; N]` passes (#890).
             Expression::TypeApp { name, args } if *name == "Vec" && args.len() == 1 => Some((tag::PTR, 0)),
             Expression::Tuple(_) => Some((tag::PTR, 0)),

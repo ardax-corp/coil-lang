@@ -86,6 +86,17 @@ first, so packing never depends on the static type being right. A
 two-bit `kinds` reader (an 8.37 runtime, a `vec_stamp` from a shared
 body) sees `WORD_SCALAR` and keeps words.
 
+An `extern` parameter typed `Vec<float32>` gets FFI tag 20
+(`common::tag::FLOATS32`, above `tag::LAST` and never written by name):
+C sees a `float *`. A non-empty array in `f32` storage is lent in place
+under the byte buffers' rules (no callback can run, no other argument is
+the same array); anything else is copied in as singles and written back
+after the call (`singles_arg_from_value`, `Heap::update_array_singles`),
+on the libffi call and on native code's direct call
+(`FFI_ARG_FLOATS32`). The `ffi::Type` word decoder reads the bare tag as
+a tag, not an object address. So a vertex buffer built as a
+`Vec<float32>` goes to `glBufferData`-style APIs with no conversion.
+
 Native code has no in-place view of `f32` storage yet: its loads, stores
 and pushes on such an array take the runtime helpers (`coil_native_view`
 answers no view), which is correct but slower than a word array's inline

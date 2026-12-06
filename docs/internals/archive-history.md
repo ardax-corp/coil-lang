@@ -299,12 +299,15 @@ element tag in its low 5 bits and the length above them
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
 Minor 38 (packed `Vec<float32>`, [float32.md](float32.md)) adds array
-element kind **5**, `common::WORD_F32`, an `Alloc` of an array's `kinds`
-word (`MakeArrayK`) and `vec_stamp`'s kind: every element is a `float32`,
-so the runtime stores the array one `f32` per element. Its low two bits
-are `WORD_SCALAR`, which is how an 8.37 runtime (that masks the kind to
-two bits) reads it: the elements stay words. An 8.37 archive loads
-unchanged: it never names the kind.
+element kind **5**, `common::WORD_F32`, in an array `Alloc`'s `kinds`
+word (`MakeArrayK`) and as `vec_stamp`'s kind: every element is a
+`float32`, so the runtime stores the array one `f32` per element. Its low
+two bits are `WORD_SCALAR`, which is how an 8.37 runtime (that masks the
+kind to two bits) reads it: the elements stay words. It also adds FFI tag
+**20**, `common::tag::FLOATS32`, for an `extern` parameter typed
+`Vec<float32>` (passed as `float *`; bare, above `tag::LAST`), which an
+8.37 runtime would read as an `int`. An 8.37 archive loads unchanged: it
+names neither.
 
 Minor 37 (`float32`, [float32.md](float32.md)) appends MIR cast kind 3,
 `RoundF32` (an `f64` rounded to the nearest single and widened back), to

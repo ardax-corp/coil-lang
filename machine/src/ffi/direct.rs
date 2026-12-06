@@ -18,6 +18,8 @@ pub enum DirectPtr {
     ConstBytes,
     /// A `Vec<byte>` as `uint8_t *`, written back.
     Bytes,
+    /// A `Vec<float32>` as `float *`, written back.
+    Floats32,
     /// A `ptr`: an `int` address, or an `int` array or tuple as a
     /// temporary `int64_t[]` written back.
     Ptr,
@@ -31,6 +33,8 @@ pub struct DirectCopies {
     ints_back: Vec<(u64, usize)>,
     bytes: Vec<Vec<u8>>,
     bytes_back: Vec<(u64, usize)>,
+    singles: Vec<Vec<f32>>,
+    singles_back: Vec<(u64, usize)>,
 }
 
 impl DirectCopies {
@@ -54,6 +58,13 @@ impl DirectCopies {
                 }
                 p as u64
             }
+            DirectPtr::Floats32 => {
+                let (p, back) = singles_arg_from_value(heap, &value, lend, &mut self.singles)?;
+                if let Some(addr) = back {
+                    self.singles_back.push((addr, self.singles.len() - 1));
+                }
+                p as u64
+            }
             DirectPtr::Ptr => {
                 let (p, back) = array_buffer_from_value(heap, &value, lend, &mut self.ints)?;
                 if let Some(addr) = back {
@@ -71,6 +82,8 @@ impl DirectCopies {
         self.ints_back.clear();
         self.bytes.clear();
         self.bytes_back.clear();
+        self.singles.clear();
+        self.singles_back.clear();
         heap.reset_ffi_strings();
     }
 
@@ -79,6 +92,7 @@ impl DirectCopies {
     pub fn finish(&mut self, heap: &mut Heap) {
         copy_array_buffers_back(heap, &self.ints_back, &self.ints);
         copy_byte_buffers_back(heap, &self.bytes_back, &self.bytes);
+        copy_singles_buffers_back(heap, &self.singles_back, &self.singles);
         self.discard(heap);
     }
 }
@@ -185,6 +199,48 @@ pub(super) fn byte_arg_from_value(
     let ptr = buf.as_mut_ptr() as *mut c_void;
     bufs.push(buf);
     Ok((ptr, copy_back.then_some(addr)))
+}
+
+/// A `Vec<float32>` argument as C's `float *`. Its `f32` storage is lent
+/// in place under [`byte_arg_from_value`]'s rules (`lend`, not empty);
+/// anything else (word storage, a tuple, an empty array) is copied in as
+/// singles, `Some(addr)` then naming the array the copy goes back into
+/// after the call ([`copy_singles_buffers_back`]).
+pub(super) fn singles_arg_from_value(
+    heap: &Heap,
+    value: &Value,
+    lend: bool,
+    bufs: &mut Vec<Vec<f32>>,
+) -> Result<(*mut c_void, Option<u64>), FfiError> {
+    let addr = value.bits();
+    let (mut singles, back): (Vec<f32>, bool) = match heap.find_object_by_addr(addr) {
+        Some(Object::Array(mut gc)) => {
+            if lend
+                && let Some(s) = gc.as_mut().singles_mut()
+                && !s.is_empty()
+            {
+                return Ok((s.as_mut_ptr().cast::<c_void>(), None));
+            }
+            (gc.as_ref().iter().map(|v| v.as_float() as f32).collect(), true)
+        }
+        Some(Object::Enum(gc)) if gc.as_ref().is_tuple() => {
+            (gc.as_ref().elements().iter().map(|v| v.as_float() as f32).collect(), false)
+        }
+        _ => return Err(FfiError::Unsupported("a float * argument must be a Vec<float32>".into())),
+    };
+    // Never hand C a dangling pointer for an empty buffer.
+    singles.reserve(1);
+    let ptr = singles.as_mut_ptr();
+    bufs.push(singles);
+    Ok((ptr.cast::<c_void>(), back.then_some(addr)))
+}
+
+pub(super) fn copy_singles_buffers_back(heap: &mut Heap, targets: &[(u64, usize)], bufs: &[Vec<f32>]) {
+    for &(addr, buf_idx) in targets {
+        if let Some(buf) = bufs.get(buf_idx) {
+            heap.update_array_singles(addr, buf);
+        }
+    }
 }
 
 pub(super) fn copy_byte_buffers_back(heap: &mut Heap, targets: &[(u64, usize)], bufs: &[Vec<u8>]) {

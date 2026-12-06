@@ -1735,6 +1735,17 @@ impl Heap {
         gc.as_mut().write_bytes_at(0, bytes);
     }
 
+    /// Overwrite the elements of array `addr` from the start with the
+    /// `f32`s in `singles` (extra ones are dropped): a `float *` buffer's
+    /// copy written back.
+    pub fn update_array_singles(&mut self, addr: u64, singles: &[f32]) {
+        let Some(Object::Array(mut gc)) = self.find_object_by_addr(addr) else {
+            return;
+        };
+        let values = singles.iter().map(|&s| Value::from(f64::from(s)));
+        gc.as_mut().overwrite_prefix(values);
+    }
+
     /// True if `addr` is a live heap object.
     /// True when `v` could be a heap reference: its address lies in the
     /// slab's mapped range. False proves it is not one.
@@ -3424,6 +3435,16 @@ impl ObjArray {
         }
     }
 
+    /// `f32` storage for in-place writes of singles (no unpack, no new
+    /// references).
+    #[inline]
+    pub fn singles_mut(&mut self) -> Option<&mut Vec<f32>> {
+        match &mut self.data {
+            ArrayData::Singles(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// True when elements are stored one byte each.
     #[inline]
     pub fn is_packed(&self) -> bool {
@@ -4453,6 +4474,9 @@ pub enum FfiType {
     /// A 32-bit C `float`: a coil `float` narrowed on the way in, widened on
     /// the way out.
     Float32,
+    /// `Vec<float32>` buffer, passed as `float *` and copied back unless
+    /// its `f32` storage is lent in place.
+    Floats32,
     /// A fixed-size C array `elem[len]` in an `extern struct` field: the
     /// element's tag (a number or bool) and the length. Its value is a
     /// coil `[T; len]`.
@@ -4480,6 +4504,7 @@ impl FfiType {
             x if x == t::BYTES => Self::Bytes,
             x if x == t::CONST_BYTES => Self::ConstBytes,
             x if x == t::FLOAT32 => Self::Float32,
+            x if x == t::FLOATS32 => Self::Floats32,
             x if x == t::ARRAY => {
                 let (elem, len) = common::decode_array_aux(aux);
                 Self::Array(elem, len)
@@ -4509,6 +4534,7 @@ impl FfiType {
             Self::Bytes => t::BYTES,
             Self::ConstBytes => t::CONST_BYTES,
             Self::Float32 => t::FLOAT32,
+            Self::Floats32 => t::FLOATS32,
             Self::Array(..) => t::ARRAY,
         }
     }

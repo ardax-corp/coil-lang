@@ -3068,6 +3068,7 @@ pub const FFI_ARG_CSTR: u64 = 0;
 pub const FFI_ARG_CONST_BYTES: u64 = 1;
 pub const FFI_ARG_BYTES: u64 = 2;
 pub const FFI_ARG_PTR: u64 = 3;
+pub const FFI_ARG_FLOATS32: u64 = 4;
 
 /// [`coil_native_ffi_arg`]'s kind bit: another argument of the call is
 /// the same word, so a buffer is copied, not lent.
@@ -3101,6 +3102,7 @@ pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, wor
         FFI_ARG_CSTR => DirectPtr::CStr,
         FFI_ARG_CONST_BYTES => DirectPtr::ConstBytes,
         FFI_ARG_BYTES => DirectPtr::Bytes,
+        FFI_ARG_FLOATS32 => DirectPtr::Floats32,
         _ => DirectPtr::Ptr,
     };
     let lend = kind & FFI_ARG_SHARED == 0;
