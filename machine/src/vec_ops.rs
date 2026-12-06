@@ -21,7 +21,7 @@ fn pack_vec_option(heap: &mut Heap, value: Option<Value>) -> Value {
 /// so the call's own layout bits carry no payload kind.
 fn pack_vec_element(heap: &mut Heap, value: Option<Value>, kind: u8) -> Value {
     let kind = match kind {
-        common::WORD_BYTE => common::WORD_SCALAR,
+        common::WORD_BYTE | common::WORD_F32 => common::WORD_SCALAR,
         k @ (common::WORD_SCALAR | common::WORD_POINTER) => k,
         _ => return pack_vec_option(heap, value),
     };
@@ -170,6 +170,8 @@ fn stamp(heap: &mut Heap, handle: Value, kinds: i64) {
                 && gc.as_ref().elem_kind() == common::WORD_UNKNOWN
             {
                 gc.as_mut().set_elem_kind(kind);
+            } else if kinds == i64::from(common::WORD_F32) {
+                gc.as_mut().set_elem_kind(common::WORD_F32);
             }
         }
         Some(Object::Enum(mut gc)) => {

@@ -298,6 +298,14 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 38 (packed `Vec<float32>`, [float32.md](float32.md)) adds array
+element kind **5**, `common::WORD_F32`, an `Alloc` of an array's `kinds`
+word (`MakeArrayK`) and `vec_stamp`'s kind: every element is a `float32`,
+so the runtime stores the array one `f32` per element. Its low two bits
+are `WORD_SCALAR`, which is how an 8.37 runtime (that masks the kind to
+two bits) reads it: the elements stay words. An 8.37 archive loads
+unchanged: it never names the kind.
+
 Minor 37 (`float32`, [float32.md](float32.md)) appends MIR cast kind 3,
 `RoundF32` (an `f64` rounded to the nearest single and widened back), to
 the cast table of format 30, and a `STRINGIFY` tag of its own for a
