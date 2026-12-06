@@ -5395,12 +5395,14 @@ impl Compiler {
     }
 
     /// Thunk for `Vec::{name}` stamped with element kind `stamp`
-    /// (`$ptr` for ground pointers, `$bytes` for packed bytes / bools);
+    /// (`$ptr` for ground pointers, `$bytes` for packed bytes / bools,
+    /// `$singles` for `float32`s one `f32` each);
     /// `None` for an unstamped kind.
     pub(super) fn stamped_vec_ctor_name(name: &str, stamp: u8) -> Option<String> {
         let suffix = match stamp {
             common::WORD_POINTER => "ptr",
             common::WORD_BYTE => "bytes",
+            common::WORD_F32 => "singles",
             common::WORD_SCALAR => "scalar",
             _ => return None,
         };
@@ -5465,10 +5467,11 @@ impl Compiler {
         // reference counts know them for scalars. Call sites
         // pick them by static type. `Vec::from` needs no twin: the copy keeps
         // the source array's storage and kind.
-        for stamp in [common::WORD_POINTER, common::WORD_BYTE, common::WORD_SCALAR] {
+        for stamp in [common::WORD_POINTER, common::WORD_BYTE, common::WORD_F32, common::WORD_SCALAR] {
             // An element type the stamp is read off (`array_elem_stamp`).
             let elem = match stamp {
                 common::WORD_BYTE => coil_ty::byte(),
+                common::WORD_F32 => coil_ty::float32(),
                 common::WORD_SCALAR => coil_ty::int(),
                 _ => coil_ty::string(),
             };

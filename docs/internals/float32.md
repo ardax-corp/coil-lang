@@ -66,3 +66,27 @@ an `extern struct` type, and an array literal at `[float32; N]` or
 needs no casts. `ffi::types::Float32Buf` stores and returns `float32`.
 `%f` prints the exact value of the single (`0.10000000149011612`); `show()`
 prints the shortest form (`0.1`).
+
+## Packed `Vec<float32>`
+
+A `Vec<float32>` (an array literal, `Vec::new`, `Vec::with_capacity` at
+`float32`) is stamped with element kind `common::WORD_F32` (5, archive
+8.38): `array_elem_stamp` gives it, the `Vec::new$singles` and
+`with_capacity$singles` twins carry it, and `Alloc`'s `kinds` word passes
+it to the runtime's `ALLOC_ARRAY` (which reads three bits of it). The
+runtime then keeps the elements as `ArrayData::Singles(Vec<f32>)`, 4 bytes
+each instead of 8.
+
+The storage is lossless the way packed bytes are: it only ever holds a
+word whose double is exactly an `f32`'s value, bit for bit
+(`single_of`), and a read widens the single back to that same word. Every
+`float32` fits. A store that does not fit (a `float` word a shared
+generic body writes, a boxed value) moves the array to word storage
+first, so packing never depends on the static type being right. A
+two-bit `kinds` reader (an 8.37 runtime, a `vec_stamp` from a shared
+body) sees `WORD_SCALAR` and keeps words.
+
+Native code has no in-place view of `f32` storage yet: its loads, stores
+and pushes on such an array take the runtime helpers (`coil_native_view`
+answers no view), which is correct but slower than a word array's inline
+path.

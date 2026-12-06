@@ -3408,7 +3408,7 @@ impl Lower<'_> {
         // shared body's `kinds` word.
         let elem = self.expr_ty(id).and_then(array_elem).cloned();
         let stamp = match elem.as_ref().map_or(0, |e| self.cx.array_stamp(e)) {
-            common::WORD_BYTE => common::WORD_SCALAR,
+            common::WORD_BYTE | common::WORD_F32 => common::WORD_SCALAR,
             k => k,
         };
         let empty = self.b.ins_alloc_kinds(MirAllocKind::Array, Vec::new(), stamp.into()).map_err(mir)?;
