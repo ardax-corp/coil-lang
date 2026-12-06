@@ -872,6 +872,11 @@ impl Compiler {
                     }
                 }
                 HirKind::Call { .. } if plan.lens.contains_key(&(i as u32)) => {}
+                // A builtin whose result is its one argument (`int`'s
+                // `hash()`): that argument, as the call lowers.
+                HirKind::Call { args, .. } if args.len() == 1 && plan.calls.get(&(i as u32)).is_some_and(|c| matches!(c.builtin, Some(HirBuiltin::Identity))) => {
+                    out.exprs[i].kind = HirKind::Block { stmts: Vec::new(), tail: Some(args[0]) };
+                }
                 // A call of a function parameter needs nothing resolved: the
                 // splice binds the parameter to the caller's argument.
                 HirKind::Call { callee: Callee::Value(v), .. }

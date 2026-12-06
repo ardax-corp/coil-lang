@@ -253,3 +253,42 @@ fn main() {
     }
     assert!(key("count_if").is_none(), "a body calling a function value is not kept");
 }
+
+/// A clone that hashes an `int` key (`k.hash()`, which lowers to the key
+/// itself) is kept for other modules to splice, as one hashing a string
+/// is: `HashMap<int, V>::contains` inlines into its callers.
+#[test]
+fn method_clones_keep_int_hash() {
+    use crate::hir::HirKind;
+    let src = r#"
+class Keys<K: Hash> {
+    pub ks: Vec<K>,
+}
+
+impl Keys<K: Hash> {
+    pub fn code(K k) -> int {
+        return k.hash() + self.ks.len();
+    }
+}
+
+fn main() {
+    let a: Keys<int> = new Keys(Vec::new());
+    let b: Keys<string> = new Keys(Vec::new());
+    if a.code(7) != 7 || b.code("x") != "x".hash() {
+        panic "code";
+    }
+}
+"#;
+    let mut pipeline = crate::Pipeline::new();
+    pipeline.set_inline_max_cost(0);
+    if pipeline.compile_src(src).is_err() {
+        panic!("compile failed: {:?}", pipeline.messages().iter().map(|m| m.message()).collect::<Vec<_>>());
+    }
+    let kept = &pipeline.compiler().hir_resolved_clones;
+    let int = kept.keys().find(|k| k.starts_with("Keys::code$") && k.contains("int")).cloned();
+    let int = int.unwrap_or_else(|| panic!("Keys::code at int not kept: {:?}", kept.keys().collect::<Vec<_>>()));
+    assert!(
+        kept[&int].exprs.iter().all(|e| !matches!(&e.kind, HirKind::Call { callee: crate::hir::Callee::Resolved(r), .. } if r.key.contains("hash"))),
+        "the int hash is its key, not a call"
+    );
+}
