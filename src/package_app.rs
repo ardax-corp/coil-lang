@@ -92,7 +92,12 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
     // DWARF goes where a native debugger can read it: the object or library
     // a host links (`--emit`), or an executable that keeps its debug info.
     let dwarf = link.emit != Emit::Exe || link.strip == StripSymbols::None;
-    let entry = coil_native::AotEntryPoints { main: pipeline.main_offset().is_some(), exports: pipeline.exports(), debug: dwarf.then(|| debug.clone()) };
+    let entry = coil_native::AotEntryPoints {
+        main: pipeline.main_offset().is_some(),
+        exports: pipeline.exports(),
+        debug: dwarf.then(|| debug.clone()),
+        libffi_stubs: cfg!(windows) && link.emit == Emit::Exe && !links_libffi(link),
+    };
     let object = coil_native::aot(bodies, &pcs, &linked, linked.len() == declared, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
     if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
         for (name, why) in &object.refused {
@@ -103,6 +108,15 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         refused_exit(&object.refused);
     }
     Ok(object)
+}
+
+/// Whether a library or argument `link` adds to the executable may use
+/// libffi: a static library that names an `ffi_` symbol, or a linker
+/// argument that names `ffi`. Such a link keeps libffi's real definitions
+/// (`coil_native::AotEntryPoints::libffi_stubs`).
+#[cfg(not(target_family = "wasm"))]
+fn links_libffi(link: &LinkInputs) -> bool {
+    link.args.iter().any(|a| a.contains("ffi")) || link.statics.iter().any(|s| fs::read(&s.path).map_or(true, |lib| lib.windows(4).any(|w| w == b"ffi_")))
 }
 
 /// The body id of an AOT executable's `__start`: past every body's.

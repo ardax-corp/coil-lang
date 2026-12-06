@@ -342,7 +342,9 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         words("coil_aot_layout", machine::native::layout_fingerprint().to_le_bytes().to_vec())?;
         static_symbol_table(&mut module, statics)?;
         host_group_table(&mut module, bodies)?;
-        ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())?;
+        if !ffi_link_table(&mut module, bodies, all_linked && !ids.runtime_ffi.get())? && entry.libffi_stubs {
+            libffi_stubs(&mut module)?;
+        }
         define_entry_points(&mut module, entry, body_ids)?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
@@ -402,6 +404,71 @@ pub struct AotEntryPoints {
     /// The program's debug info: write DWARF for the code (function names,
     /// source lines) into the object. `None`: none.
     pub debug: Option<common::ProgramDebug>,
+    /// Define [`LIBFFI_STUB_FUNCTIONS`] and [`LIBFFI_STUB_TYPES`] when the
+    /// program needs no libffi (it makes no FFI call, or takes
+    /// `coil_ffi_link_linked`), so the link pulls none of libffi's archive
+    /// members in for the runtime's references to them. For an executable
+    /// whose linker cannot drop the unused runtime code that holds those
+    /// references: windows-gnu, where GNU ld keeps every `.pdata` entry
+    /// and so every function (#2907). Never for an object a host links,
+    /// which may bring its own libffi, nor when a library linked in uses
+    /// libffi.
+    pub libffi_stubs: bool,
+}
+
+/// The libffi functions the runtime library calls (`ffi::call`,
+/// `ffi::closure`): what [`AotEntryPoints::libffi_stubs`] defines, each as a
+/// trap. A runtime that imports one more makes the link pull its libffi
+/// member, which defines these too: a duplicate-symbol link error, not a
+/// silent trap.
+pub const LIBFFI_STUB_FUNCTIONS: &[&str] = &["ffi_call", "ffi_closure_alloc", "ffi_closure_free", "ffi_prep_cif", "ffi_prep_cif_var", "ffi_prep_closure_loc"];
+
+/// The libffi `ffi_type`s the runtime library names: what
+/// [`AotEntryPoints::libffi_stubs`] defines, zeroed.
+pub const LIBFFI_STUB_TYPES: &[&str] = &[
+    "ffi_type_void",
+    "ffi_type_uint8",
+    "ffi_type_sint8",
+    "ffi_type_uint16",
+    "ffi_type_sint16",
+    "ffi_type_uint32",
+    "ffi_type_sint32",
+    "ffi_type_uint64",
+    "ffi_type_sint64",
+    "ffi_type_float",
+    "ffi_type_double",
+    "ffi_type_pointer",
+];
+
+/// Define every [`LIBFFI_STUB_FUNCTIONS`] as a trap and every
+/// [`LIBFFI_STUB_TYPES`] as a zeroed `ffi_type` in `module`.
+fn libffi_stubs<M: Module>(module: &mut M) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    for name in LIBFFI_STUB_FUNCTIONS {
+        let sig = module.make_signature();
+        let id = module.declare_function(name, Linkage::Export, &sig).map_err(e)?;
+        ctx.func.signature = sig;
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let blk = b.create_block();
+        b.switch_to_block(blk);
+        b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(id, &mut ctx).map_err(|err| format!("cranelift `{name}` stub: {err:?}"))?;
+        module.clear_context(&mut ctx);
+    }
+    for name in LIBFFI_STUB_TYPES {
+        // size_t size; unsigned short alignment, type; ffi_type **elements.
+        let mut d = cranelift_module::DataDescription::new();
+        d.define_zeroinit(24);
+        d.set_align(8);
+        let id = module.declare_data(name, Linkage::Export, false, false).map_err(e)?;
+        module.define_data(id, &d).map_err(e)?;
+    }
+    Ok(())
 }
 
 /// Define `entry`'s `main` and exports in `module`.
@@ -590,24 +657,28 @@ fn host_group_table(module: &mut cranelift_object::ObjectModule, bodies: &[Nativ
 /// `direct`: every library the program loads is linked into the
 /// executable and every extern call is direct, so with no
 /// `MirFfiOp::Invoke` either it takes `coil_ffi_link_linked`, which has
-/// none of them.
-fn ffi_link_table(module: &mut cranelift_object::ObjectModule, bodies: &[NativeBody], direct: bool) -> Result<(), String> {
+/// none of them. Whether it takes `coil_ffi_link`, the one that needs
+/// libffi.
+fn ffi_link_table(module: &mut cranelift_object::ObjectModule, bodies: &[NativeBody], direct: bool) -> Result<bool, String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let mut d = cranelift_module::DataDescription::new();
     d.define(vec![0u8; 8].into_boxed_slice());
     d.set_align(8);
+    let mut full = false;
     if uses_ffi(bodies) {
         let invokes = bodies
             .iter()
             .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
             .any(|i| matches!(i, MirInst::Ffi { op: compiler::native_mir::MirFfiOp::Invoke, .. }));
-        let name = if direct && !invokes { "coil_ffi_link_linked" } else { "coil_ffi_link" };
+        full = !direct || invokes;
+        let name = if full { "coil_ffi_link" } else { "coil_ffi_link_linked" };
         let link = module.declare_data(name, Linkage::Import, false, false).map_err(e)?;
         let gv = module.declare_data_in_data(link, &mut d);
         d.write_data_addr(0, gv, 0);
     }
     let id = module.declare_data("coil_aot_ffi", Linkage::Export, false, false).map_err(e)?;
-    module.define_data(id, &d).map_err(e)
+    module.define_data(id, &d).map_err(e)?;
+    Ok(full)
 }
 
 /// Whether `bodies` make an FFI call.
@@ -774,7 +845,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: false };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
