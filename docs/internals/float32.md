@@ -52,3 +52,17 @@ calls the double `pow` and rounds, as most C `powf` do not promise either.
 entry of the archive's cast table (archive 8.37). The native backend lowers
 it to `fdemote` + `fpromote`, the MIR interpreter to `x as f32 as f64`,
 and instcombine folds it on a constant.
+
+## FFI
+
+An `extern` `float32` parameter, result, callback parameter or result,
+and `extern struct` field (or `[float32; N]` field element) is a Coil
+`float32`: it crosses as it is, demoted from its exact `f64` on the way to
+C and promoted on the way back, so nothing rounds. A `float32` passed to a
+C variadic `...` goes as a `double`, as C promotes it. A record literal at
+an `extern struct` type, and an array literal at `[float32; N]` or
+`Vec<float32>`, take their float literals as `float32`
+(`float32_literal_retarget`), so `v2f_scale({ x: 1.5, y: -2.0 }, 3.0)`
+needs no casts. `ffi::types::Float32Buf` stores and returns `float32`.
+`%f` prints the exact value of the single (`0.10000000149011612`); `show()`
+prints the shortest form (`0.1`).
