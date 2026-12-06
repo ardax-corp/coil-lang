@@ -255,7 +255,7 @@ host_groups! {
     75 => |o, r| push_wiring(o, r, crate::atomics::BUFFER_WIRING);
     // Append-only after the thread buffers: `string_keep` (8.36).
     76 => |o, r| push_wiring(o, r, crate::str_bytes::STRING_KEEP_WIRING);
-    // Append-only after string_keep: the seeded hash combiner (8.37).
+    // Append-only after string_keep: the seeded hash combiner (8.38).
     77 => |o, r| push_wiring(o, r, crate::hash_seed::HASH_COMBINE_WIRING);
 }
 

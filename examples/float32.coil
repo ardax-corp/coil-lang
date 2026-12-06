@@ -1,0 +1,37 @@
+// float32.coil — IEEE singles next to `float` (doubles). A float literal
+// is a `float32` where one is expected; arithmetic rounds each result to
+// a single, so it computes what C `float` does.
+// @output 0.3 0.30000000000000004\n1.0 0.33333334\n1087937.0\n
+
+use io::sync::print;
+use string::format;
+
+class Vec2 {
+    pub x: float32,
+    pub y: float32,
+}
+
+impl Vec2 {
+    pub fn dot(Vec2 o) -> float32 {
+        return self.x * o.x + self.y * o.y;
+    }
+}
+
+fn main() {
+    let a: float32 = 0.1;
+    let b: float32 = 0.2;
+    let _ = print(format("%s %s\n", (a + b).show(), (0.1 + 0.2).show()));
+
+    let v = new Vec2(0.5, 0.5);
+    let third: float32 = 1.0 / 3.0;
+    let _ = print(format("%s %s\n", v.dot(new Vec2(1.0, 1.0)).show(), third.show()));
+
+    // Ten million steps of 0.1 drift as a C `float` sum does.
+    let sum: float32 = 0.0;
+    let i = 0;
+    while i < 10000000 {
+        sum += 0.1;
+        i += 1;
+    }
+    let _ = print(format("%s\n", sum.show()));
+}

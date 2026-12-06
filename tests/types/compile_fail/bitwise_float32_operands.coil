@@ -1,0 +1,5 @@
+// @expected E0102 — bitwise operators take `int` / `byte` operands, not `float32`.
+fn main() {
+    let a: float32 = 1.0;
+    let c = a & a;
+}

@@ -1,0 +1,4 @@
+// @expected E0102 — a float literal at `float32` must fit a single.
+fn main() {
+    let x: float32 = 400000000000000000000000000000000000000.0;
+}

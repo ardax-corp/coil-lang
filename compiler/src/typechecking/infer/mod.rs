@@ -1010,7 +1010,7 @@ fn type_matches_specifier(ty: &Ty, spec: char) -> bool {
         'i' | 'b' | 'x' | 'u' | 'p' => {
             matches!(ty, Ty::Con(n) if n == "int" || n == crate::typechecking::ty::BYTE)
         }
-        'f' => matches!(ty, Ty::Con(n) if n == "float"),
+        'f' => matches!(ty, Ty::Con(n) if crate::typechecking::ty::is_float_name(n)),
         's' => matches!(ty, Ty::Con(n) if n == "string"),
         'z' => matches!(ty, Ty::Con(n) if n == "bool"),
         'v' => true, // Show check happens in `check_format_arg`

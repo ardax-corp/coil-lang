@@ -98,7 +98,7 @@ pub fn host_hash_combine(_heap: &mut crate::memory::Heap, args: &[common::Value]
     common::Value::from(combine(args[0].as_int(), args[1].as_int(), seed()))
 }
 
-/// [`host_hash_combine`], wired after `string_keep` (archive 8.37).
+/// [`host_hash_combine`], wired after `string_keep` (archive 8.38).
 pub const HASH_COMBINE_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::HASH_COMBINE_NATIVE, 2, host_hash_combine)];
 
 /// The process's hash seed.

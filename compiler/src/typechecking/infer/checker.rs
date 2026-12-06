@@ -2825,7 +2825,17 @@ impl Checker {
                 }
                 int()
             }
-            Expression::Float(_) => float(),
+            Expression::Float(n) => {
+                // Under an expected `float32` a float literal is one, rounded
+                // to the nearest single (as C's `0.1f`).
+                if let Some(exp) = self.expected_here.clone() {
+                    let exp = apply_ty_prune(&self.subst, &exp);
+                    if Self::is_float32_ty(&exp) {
+                        return self.float32_literal_ty(*n, range);
+                    }
+                }
+                float()
+            }
             Expression::String(s) => {
                 // Expected `byte` / `[byte]` / `[byte; N]`: string lit may type as that byte shape.
                 if let Some(exp) = self.expected_here.clone() {
@@ -3097,7 +3107,7 @@ impl Checker {
             Expression::Adjust { target, .. } => {
                 let ty = self.infer_mutable_lvalue(target, range.clone());
                 let pruned = apply_ty_prune(&self.subst, &ty);
-                if !matches!(pruned, Ty::Con(ref n) if n == INT || n == FLOAT) {
+                if !matches!(pruned, Ty::Con(ref n) if n == INT || n == FLOAT || n == crate::typechecking::ty::FLOAT32) {
                     let _ = self.error_with_help(
                         ErrorCode::GenericTypeError,
                         "Increment/decrement requires a numeric lvalue".to_string(),
@@ -3988,7 +3998,13 @@ impl Checker {
             val_ty
         } else {
             let tp = apply_ty_prune(&self.subst, &target_ty);
-            self.coerce_literal_operand_to_byte(&tp, value, &val_ty)
+            let vp = apply_ty_prune(&self.subst, &val_ty);
+            // `x += 0.5` on a `float32` takes the literal as one.
+            if Self::is_float32_ty(&tp) && matches!(&vp, Ty::Con(n) if n == FLOAT) {
+                self.coerce_float_literal_to_float32(value).unwrap_or(val_ty)
+            } else {
+                self.coerce_literal_operand_to_byte(&tp, value, &val_ty)
+            }
         };
         let tp = apply_ty_prune(&self.subst, &target_ty);
         let vp = apply_ty_prune(&self.subst, &val_ty);
@@ -7639,7 +7655,7 @@ impl Checker {
 
     fn is_numeric_operand_ty(ty: &Ty) -> bool {
         use crate::typechecking::ty::{BYTE, FLOAT, INT};
-        matches!(ty, Ty::Con(n) if n == INT || n == FLOAT || n == BYTE)
+        matches!(ty, Ty::Con(n) if n == INT || n == FLOAT || n == crate::typechecking::ty::FLOAT32 || n == BYTE)
     }
 
     /// Ground operands of an arithmetic / bitwise operator must be numeric
@@ -7651,7 +7667,7 @@ impl Checker {
         let lookup = Self::operand_instance_lookup_ty(ty);
         let trait_name = Generics::operator_trait(op).map(|(class, _)| class);
         let bitwise = trait_name.is_some_and(Generics::is_bitwise_trait);
-        let float = matches!(&lookup, Ty::Con(n) if n == crate::typechecking::ty::FLOAT);
+        let float = matches!(&lookup, Ty::Con(n) if crate::typechecking::ty::is_float_name(n));
         if matches!(lookup, Ty::Var(_) | Ty::Never) || (Self::is_numeric_operand_ty(&lookup) && !(bitwise && float)) {
             return;
         }
@@ -9893,6 +9909,14 @@ impl Checker {
         {
             return ty;
         }
+        // Float literals coerce to `float32`, rounded.
+        if Self::is_float32_ty(&expected)
+            && matches!(&actual, Ty::Con(n) if n == crate::typechecking::ty::FLOAT)
+            && let Some(expr) = expr
+            && let Some(ty) = self.coerce_float_literal_to_float32(expr)
+        {
+            return ty;
+        }
         // Integer literals may coerce to `byte` when in range 0..=255.
         if Self::is_byte_ty(&expected)
             && Self::is_int_ty(&actual)
@@ -10071,6 +10095,63 @@ impl Checker {
         matches!(ty, Ty::Con(n) if n == crate::typechecking::ty::BYTE)
     }
 
+    fn is_float32_ty(ty: &Ty) -> bool {
+        matches!(ty, Ty::Con(n) if n == crate::typechecking::ty::FLOAT32)
+    }
+
+    /// A float literal `n` typed as `float32`: E0102 when it is finite but
+    /// past the largest single (it would round to an infinity).
+    fn float32_literal_ty(&mut self, n: f64, range: Range<usize>) -> Ty {
+        if n.is_finite() && !(n as f32).is_finite() {
+            return self.error_with_help(
+                ErrorCode::TypeMismatch,
+                format!("float32 literal out of range: `{n}` is larger than the largest `float32`"),
+                range,
+                Some(format!("a `float32` holds magnitudes up to {:e}; use a `float` for this value", f32::MAX)),
+            );
+        }
+        crate::typechecking::ty::float32()
+    }
+
+    /// The value of a float literal operand (through `(…)` and a leading
+    /// `-`), if `expr` is one.
+    fn float_literal_value(expr: &Output) -> Option<f64> {
+        let expr = Self::peel_literal_expr(expr);
+        match expr.1.as_ref() {
+            Expression::Float(n) => Some(*n),
+            Expression::Negate(inner) => match Self::peel_literal_expr(inner).1.as_ref() {
+                Expression::Float(n) => Some(-n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A `float` literal where a `float32` is expected (an operand next to
+    /// a `float32`, a `let`, an argument, a return): it types as `float32`,
+    /// and its node and each wrapper are retargeted so HIR reads (and
+    /// rounds) it as one. `None` when `expr` is not a float literal.
+    fn coerce_float_literal_to_float32(&mut self, expr: &Output) -> Option<Ty> {
+        let n = Self::float_literal_value(expr)?;
+        let ty = self.float32_literal_ty(n, expr.0.into_range());
+        if Self::is_float32_ty(&ty) {
+            self.retarget_float32_literal(expr);
+        }
+        Some(ty)
+    }
+
+    /// Retarget a float literal, a `-` before it and the wrappers around
+    /// both to `float32`.
+    fn retarget_float32_literal(&mut self, expr: &Output) {
+        let ty = crate::typechecking::ty::float32();
+        self.retarget_literal_operand(expr, &ty);
+        let peeled = Self::peel_literal_expr(expr);
+        if let Expression::Negate(inner) = peeled.1.as_ref() {
+            self.retarget_node_ty(peeled.0.start, peeled.0.end, ty.clone());
+            self.retarget_literal_operand(inner, &ty);
+        }
+    }
+
     fn is_string_ty(ty: &Ty) -> bool {
         matches!(ty, Ty::Con(n) if n == crate::typechecking::ty::STRING)
     }
@@ -10232,6 +10313,16 @@ impl Checker {
     ) -> (Ty, Ty) {
         let lp = apply_ty_prune(&self.subst, &lt);
         let rp = apply_ty_prune(&self.subst, &rt);
+        // A float literal next to a `float32` is one (`x * 0.5`).
+        let is_float = |t: &Ty| matches!(t, Ty::Con(n) if n == crate::typechecking::ty::FLOAT);
+        if Self::is_float32_ty(&lp) && is_float(&rp) {
+            let rt = self.coerce_float_literal_to_float32(rhs).unwrap_or(rt);
+            return (lt, rt);
+        }
+        if Self::is_float32_ty(&rp) && is_float(&lp) {
+            let lt = self.coerce_float_literal_to_float32(lhs).unwrap_or(lt);
+            return (lt, rt);
+        }
         if Self::is_byte_ty(&lp) {
             let rt = self.coerce_literal_operand_to_byte(&lp, rhs, &rt);
             (lt, rt)
@@ -12391,6 +12482,7 @@ impl Checker {
         match name.to_ascii_lowercase().as_str() {
             "int" => "int".into(),
             "float" => "float".into(),
+            "float32" => "float32".into(),
             "string" => "string".into(),
             "bool" => "bool".into(),
             "byte" => "byte".into(),
@@ -12816,6 +12908,7 @@ impl Checker {
         match name.to_ascii_lowercase().as_str() {
             "int" => int(),
             "float" => float(),
+            "float32" => crate::typechecking::ty::float32(),
             "bool" => boolean(),
             "byte" => crate::typechecking::ty::byte(),
             "string" => string(),

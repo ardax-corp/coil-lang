@@ -121,6 +121,12 @@ pub(crate) fn result_is_ok(heap: &Heap, value: Value) -> bool {
     matches!(heap.find_object_by_addr(value.bits()), Some(Object::Enum(gc)) if gc.as_ref().tag == 0)
 }
 
+/// `STRINGIFY` of a `float32`: the shortest text that reads back as the
+/// same single.
+pub(crate) fn stringify_float32(v: Value) -> String {
+    format!("{:?}", v.as_float() as f32)
+}
+
 /// `STRINGIFY` of an immediate whose static type the compiler named.
 pub(crate) fn stringify_immediate(tag: ValueTag, v: Value) -> String {
     match tag {

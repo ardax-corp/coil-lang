@@ -34,6 +34,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Limitations](limitations.md) | Known gaps, workarounds, and tracking |
 | [Value representation](layout.md) | `rep(T)` per static type: niches, the two-slot call convention, shared generic bodies, the representation matrix |
 | [Optimization roadmap](optimization-roadmap.md) | AOT/JIT plan; landed opts (#304–#318); hit-bench prove rule; PGO removed (#301). Extra benches: `gc_churn`, Option/Result churn, `iv_mul_sr` / `licm_nested_chains` / `tail_sibling` / `cse_*` / `dest_prop_field_alias` |
+| [`float32`](float32.md) | IEEE single next to `float`: literal typing by context, carried as an exact `f64` rounded after each op (`RoundF32`), printing |
 | [Packed byte arrays](packed-bytes.md) | #927: `Vec<byte>` / `Vec<bool>` one byte per element; lossless `Bytes` storage, `WORD_BYTE` construction stamp, byte copies for I/O / FFI / threads; measurements |
 | [Heap identity](heap-identity.md) | Mapped slab + header poison for `find_object_by_addr` (COI-200) |
 | [Memory](memory.md) | Reference counts the compiler inserts and mostly elides, the cycle collector for cyclic classes, the allocator, rc-check and `COIL_RC_LEAKS`, known gaps (replaced the tracing GC, #2889) |

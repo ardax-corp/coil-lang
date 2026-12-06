@@ -148,7 +148,7 @@ const BIN_OPS: [MirBinOp; 11] = [
 ];
 const CMP_OPS: [MirCmpOp; 6] = [MirCmpOp::Lt, MirCmpOp::Le, MirCmpOp::Gt, MirCmpOp::Ge, MirCmpOp::Eq, MirCmpOp::Ne];
 const UNARY_OPS: [MirUnaryOp; 2] = [MirUnaryOp::Neg, MirUnaryOp::Not];
-const CASTS: [MirCastKind; 3] = [MirCastKind::IntToFloat, MirCastKind::FloatToInt, MirCastKind::Word];
+const CASTS: [MirCastKind; 4] = [MirCastKind::IntToFloat, MirCastKind::FloatToInt, MirCastKind::Word, MirCastKind::RoundF32];
 
 /// Index of `x` in `table`; `0xff`, which [`Reader::pick`] refuses, when
 /// it is not there.

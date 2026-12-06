@@ -2352,7 +2352,7 @@ impl Compiler {
         use crate::typechecking::ty;
         tys.iter().all(|t| match t {
             Ty::Con(name) => {
-                [ty::INT, ty::FLOAT, ty::BOOL, ty::STRING, ty::BYTE, "char"].contains(&name.as_str())
+                [ty::INT, ty::FLOAT, ty::FLOAT32, ty::BOOL, ty::STRING, ty::BYTE, "char"].contains(&name.as_str())
                     || checker.has_impl(name)
                     || checker.enum_variants(name).is_some()
             }
@@ -5102,6 +5102,37 @@ impl Compiler {
                 self.emit_builtin_entry(&fqn, &params, boolean.clone(), false, |b, a| b.bin(op, a[0], a[1], boolean.clone()));
             }
         }
+        // `float32` arithmetic is the `float` op on the `f64`s that hold its
+        // operands, rounded back to a single; it compares as a `float`.
+        let float32 = coil_ty::float32();
+        {
+            let params = [(float32.clone(), true), (float32.clone(), true)];
+            for (class, method, op) in [
+                ("Add", "add", BinOp::FloatAdd),
+                ("Sub", "sub", BinOp::FloatSub),
+                ("Mul", "mul", BinOp::FloatMul),
+                ("Div", "div", BinOp::FloatDiv),
+                ("Rem", "rem", BinOp::FloatRem),
+                ("Pow", "pow", BinOp::FloatPow),
+            ] {
+                let fqn = Generics::builtin_instance_fqn(class, coil_ty::FLOAT32, method);
+                self.emit_boxing_builtin_entry(&fqn, &params, float32.clone(), true, |b, a| {
+                    let v = b.bin(op, a[0], a[1], float.clone());
+                    b.push(HirKind::Cast { value: v }, float32.clone())
+                });
+            }
+            for (class, method, op) in [
+                ("Lt", "lt", BinOp::Lt),
+                ("Le", "le", BinOp::Le),
+                ("Gt", "gt", BinOp::Gt),
+                ("Ge", "ge", BinOp::Ge),
+                ("Eq", "eq", BinOp::Eq),
+                ("Eq", "ne", BinOp::Ne),
+            ] {
+                let fqn = Generics::builtin_instance_fqn(class, coil_ty::FLOAT32, method);
+                self.emit_builtin_entry(&fqn, &params, boolean.clone(), false, |b, a| b.bin(op, a[0], a[1], boolean.clone()));
+            }
+        }
         // Bitwise traits over the int lane (`byte` shares its tag and its
         // words). A `byte` `<<` keeps the low 8 bits, as `hir::build`'s
         // `wrap_byte` makes the operator on a `byte` do (#2778); the others
@@ -5131,6 +5162,7 @@ impl Compiler {
         for (class, method, ty, op) in [
             ("Neg", "neg", &int, UnOp::Neg),
             ("Neg", "neg", &float, UnOp::Neg),
+            ("Neg", "neg", &float32, UnOp::Neg),
             ("BitNot", "bitnot", &int, UnOp::BitNot),
         ] {
             let fqn = Generics::builtin_instance_fqn(class, &ty.to_string(), method);
@@ -5204,6 +5236,17 @@ impl Compiler {
             });
         }
 
+        // A `float32` shows its shortest single form.
+        let fqn = Generics::builtin_instance_fqn("Show", coil_ty::FLOAT32, "show");
+        if !self.functions.contains_key(&fqn) {
+            let tag = Some(common::STRINGIFY_FLOAT32_TAG);
+            let stringify = |b: &mut crate::hir::synth::Synth, word| b.builtin(Builtin::Stringify { tag }, vec![word], coil_ty::string());
+            self.note_raw_builtin_thunk(&fqn);
+            self.emit_builtin_entry(&fqn, &[(float32.clone(), false)], string.clone(), false, |b, a| stringify(b, a[0]));
+            let adapter = Self::dict_adapter_name(&fqn);
+            self.emit_builtin_entry(&adapter, &[(float32.clone(), true)], string.clone(), false, |b, a| stringify(b, a[0]));
+        }
+
         self.reserve_structural_thunks();
 
         // Show thunks for the builtin error enums: reserved here, emitted by
@@ -5229,7 +5272,7 @@ impl Compiler {
         );
 
         // Hash thunks: int/byte/bool/float hash as their own word; string HostInvoke hash_string.
-        for (ty, word) in [("int", &int), ("byte", &int), ("bool", &boolean), ("float", &float)] {
+        for (ty, word) in [("int", &int), ("byte", &int), ("bool", &boolean), ("float", &float), ("float32", &float32)] {
             let fqn = Generics::builtin_instance_fqn("Hash", ty, "hash");
             if self.functions.contains_key(&fqn) {
                 continue;
@@ -5247,6 +5290,7 @@ impl Compiler {
             ("int", Lit::Int(0), &int),
             ("byte", Lit::Int(0), &int),
             ("float", Lit::Float(0.0), &float),
+            ("float32", Lit::Float(0.0), &float32),
             ("bool", Lit::Bool(false), &boolean),
             ("string", Lit::Str(String::new()), &string),
         ] {
@@ -5270,6 +5314,10 @@ impl Compiler {
         for (from, to, from_tag, to_tag) in [
             ("int", "float", ValueTag::Int, ValueTag::Float),
             ("float", "int", ValueTag::Float, ValueTag::Int),
+            ("int", "float32", ValueTag::Int, ValueTag::Float),
+            ("float32", "int", ValueTag::Float, ValueTag::Int),
+            ("float", "float32", ValueTag::Float, ValueTag::Float),
+            ("float32", "float", ValueTag::Float, ValueTag::Float),
             ("int", "byte", ValueTag::Int, ValueTag::Int),
             ("byte", "int", ValueTag::Int, ValueTag::Int),
             ("int", "bool", ValueTag::Int, ValueTag::Bool),
@@ -5584,7 +5632,8 @@ impl Compiler {
         match ty {
             Ty::Con(name) => match name.as_str() {
                 INT | BYTE => Some(ValueTag::Int),
-                FLOAT => Some(ValueTag::Float),
+                // A `float32` boxes as the `f64` that holds it.
+                FLOAT | crate::typechecking::ty::FLOAT32 => Some(ValueTag::Float),
                 STRING => Some(ValueTag::String),
                 BOOL => Some(ValueTag::Bool),
                 UNIT => Some(ValueTag::Unit),
@@ -6478,6 +6527,7 @@ impl Compiler {
                     "result" => Ty::Con(common::BUILTIN_RESULT_ENUM.into()),
                     "int" => Ty::Con("int".into()),
                     "float" => Ty::Con("float".into()),
+                    "float32" => Ty::Con("float32".into()),
                     "string" => Ty::Con("string".into()),
                     "bool" => Ty::Con("bool".into()),
                     "byte" => Ty::Con("byte".into()),

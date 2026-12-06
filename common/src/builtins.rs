@@ -190,7 +190,7 @@ pub fn is_reserved_builtin_type(name: &str) -> bool {
 /// Primitive type names a type annotation matches in any letter case
 /// (`String` is `string`), so a user `class` or `enum` cannot take one of
 /// these names in any spelling (#1673).
-pub const BUILTIN_PRIMITIVE_TYPE_NAMES: &[&str] = &["int", "float", "bool", "byte", "string", "void"];
+pub const BUILTIN_PRIMITIVE_TYPE_NAMES: &[&str] = &["int", "float", "float32", "bool", "byte", "string", "void"];
 
 /// The primitive `name` spells in any letter case, if any.
 pub fn builtin_primitive_type_spelling(name: &str) -> Option<&'static str> {

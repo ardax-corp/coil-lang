@@ -388,6 +388,10 @@ pub enum MirCastKind {
     IntToFloat,
     /// `CastFloatToInt` — `f64` → `i64`, truncating toward zero.
     FloatToInt,
+    /// An `f64` rounded to the nearest IEEE single and widened back: the
+    /// value a `float32` holds (`docs/internals/float32.md`). After `+ - * /`
+    /// and `sqrt` in `f64` it gives the bits the single op would.
+    RoundF32,
     /// The same word retyped: a heap pointer or the `i64` zero (`None` /
     /// `Ok(())`) as a `NicheOpt` / `NicheRes` word, such a word known to
     /// hold a pointer as `HeapRef`, or a heap, niche, `bool` or `f64` word
@@ -402,6 +406,7 @@ impl MirCastKind {
         match self {
             Self::IntToFloat => from.is_int() && to.is_float(),
             Self::FloatToInt => from == MirTy::F64 && to.is_int(),
+            Self::RoundF32 => from == MirTy::F64 && to == MirTy::F64,
             // An `i64` and a maybe-object word are the same word.
             Self::Word if from.is_int() && to.is_int() => from != to,
             Self::Word => {

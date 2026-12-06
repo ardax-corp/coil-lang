@@ -496,6 +496,9 @@ impl Scheme {
 pub const INT: &str = "int";
 /// Name of the `float` type constructor.
 pub const FLOAT: &str = "float";
+/// Name of the `float32` type constructor: an IEEE single, carried as the
+/// `f64` that holds its value exactly (`docs/internals/float32.md`).
+pub const FLOAT32: &str = "float32";
 /// Name of the `string` type constructor.
 pub const STRING: &str = "string";
 /// Name of the `bool` type constructor.
@@ -537,13 +540,13 @@ pub struct BuiltinScalar {
 
 /// The builtin scalars. Their operators are the primitive ones: no user
 /// `impl` of an operator trait applies to them.
-pub const BUILTIN_SCALARS: [BuiltinScalar; 6] = [
+pub const BUILTIN_SCALARS: [BuiltinScalar; 7] = [
     BuiltinScalar {
         name: INT,
         word: true,
         no_heap: true,
         repr_backing: true,
-        casts_to: &[FLOAT, BYTE, BOOL],
+        casts_to: &[FLOAT, FLOAT32, BYTE, BOOL],
         traits: &[
             "Add", "Sub", "Mul", "Div", "Neg", "Rem", "Pow", "Lt", "Le", "Gt", "Ge", "Num", "Ord", "Shl", "Shr", "BitAnd", "BitOr", "BitXor", "BitNot", "Integral", "Eq", "Show", "Hash",
             "Default",
@@ -554,7 +557,17 @@ pub const BUILTIN_SCALARS: [BuiltinScalar; 6] = [
         word: true,
         no_heap: true,
         repr_backing: true,
-        casts_to: &[INT],
+        casts_to: &[INT, FLOAT32],
+        traits: &[
+            "Add", "Sub", "Mul", "Div", "Neg", "Rem", "Pow", "Lt", "Le", "Gt", "Ge", "Num", "Ord", "Eq", "Show", "Hash", "Default",
+        ],
+    },
+    BuiltinScalar {
+        name: FLOAT32,
+        word: true,
+        no_heap: true,
+        repr_backing: false,
+        casts_to: &[INT, FLOAT],
         traits: &[
             "Add", "Sub", "Mul", "Div", "Neg", "Rem", "Pow", "Lt", "Le", "Gt", "Ge", "Num", "Ord", "Eq", "Show", "Hash", "Default",
         ],
@@ -637,6 +650,16 @@ pub fn int() -> Ty {
 /// Build the `float` type.
 pub fn float() -> Ty {
     Ty::Con(FLOAT.into())
+}
+
+/// Build the `float32` type.
+pub fn float32() -> Ty {
+    Ty::Con(FLOAT32.into())
+}
+
+/// `float` or `float32`: a float register word.
+pub fn is_float_name(name: &str) -> bool {
+    name == FLOAT || name == FLOAT32
 }
 
 /// Build the `string` type.

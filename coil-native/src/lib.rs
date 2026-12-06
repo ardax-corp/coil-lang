@@ -6446,6 +6446,10 @@ impl<'a> Lower<'a> {
                     MirCastKind::IntToFloat => self.b.ins().fcvt_from_sint(types::F64, a),
                     // Rust `as`: saturating, NaN is 0, as the runtime.
                     MirCastKind::FloatToInt => self.b.ins().fcvt_to_sint_sat(types::I64, a),
+                    MirCastKind::RoundF32 => {
+                        let single = self.b.ins().fdemote(types::F32, a);
+                        self.b.ins().fpromote(types::F64, single)
+                    }
                     MirCastKind::Word => {
                         let (ft, tt) = (cl_ty(from), cl_ty(*to));
                         if ft == tt { a } else { self.b.ins().bitcast(tt, MemFlagsData::new(), a) }
@@ -7721,9 +7725,7 @@ impl<'a> Lower<'a> {
                 let v = self.get(f, *src);
                 let v = self.coerce(v, types::I64);
                 // The instruction's packed operand.
-                let op = tag
-                    .and_then(|t| common::ValueTag::from_u16(u16::try_from(t).ok()?))
-                    .map_or(0, common::stringify_operand);
+                let op = common::stringify_instruction_operand(*tag);
                 let op = self.b.ins().iconst(types::I64, i64::from(op));
                 let cx = self.cx();
                 let call = self.call_checked(self.stringify, &[cx, v, op]);

@@ -532,7 +532,7 @@ host_natives! {
     /// named in source: the compiler wraps a `string` it stores in a field,
     /// an element, a capture or a static.
     245 "string_keep" (1) TEXT, NO_CAP, LEAF => STRING_KEEP_ID, STRING_KEEP_NATIVE;
-    /// `hash_combine(acc, h)` (archive 8.37): the running hash `acc` of a
+    /// `hash_combine(acc, h)` (archive 8.38): the running hash `acc` of a
     /// tuple, record or derived `Hash` with the next part's hash `h` mixed
     /// in, under the process's hash seed (`machine/src/hash_seed.rs`), in
     /// `0..2^53`. Never folded at compile time: it differs from run to run.

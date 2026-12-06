@@ -241,7 +241,7 @@ fn body_shape(func: &MirFunc, body: BlockId, outer: &Counter, inner: &Counter, o
         let ok = match inst {
             MirInst::Const { .. } | MirInst::Index { .. } | MirInst::StoreIndex { .. } => true,
             MirInst::Bin { .. } | MirInst::Cmp { .. } | MirInst::Unary { .. } => !inst.may_trap(func),
-            MirInst::Cast { kind: MirCastKind::IntToFloat, .. } => true,
+            MirInst::Cast { kind: MirCastKind::IntToFloat | MirCastKind::RoundF32, .. } => true,
             _ => false,
         };
         if !ok {
