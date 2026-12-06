@@ -1,0 +1,69 @@
+// A `comptime` block may run a user `Iterator`'s `next` on an object the
+// block made: the writes stay in that object, not program state (#3110).
+use text::Text;
+use tests::assert;
+
+class Count {
+    pub n: int,
+    pub at: int,
+}
+
+impl Iterator for Count {
+    type Item = int;
+    fn next(Count it) -> Option<int> {
+        if it.at >= it.n {
+            return None;
+        }
+        it.at += 1;
+        return Some(it.at);
+    }
+}
+
+test("a block loops over a custom iterator it made") {
+    let n = comptime {
+        let k = 0;
+        for x in new Count(3, 0) {
+            k += x;
+        }
+        return k;
+    };
+    assert!(n == 6);
+}
+
+test("a block calls next on a custom iterator it made") {
+    let n = comptime {
+        let c = new Count(3, 0);
+        let a = c.next() ?? 0;
+        let b = c.next() ?? 0;
+        return a * 10 + b;
+    };
+    assert!(n == 12);
+}
+
+test("a block calls Iterator::next on a custom iterator it made") {
+    let n = comptime {
+        let c = new Count(2, 0);
+        let a = Iterator::next(c) ?? 0;
+        let b = Iterator::next(c) ?? 0;
+        return a + b;
+    };
+    assert!(n == 3);
+}
+
+test("a block loops over a lazy iterator a call made") {
+    let n = comptime {
+        let k = 0;
+        for line in "ab\nc\n".lines() {
+            k += line.len();
+        }
+        return k;
+    };
+    assert!(n == 3);
+}
+
+test("a block collects a lazy iterator a call made") {
+    let n = comptime {
+        return "a\nb\nc".lines().to_vec().len();
+    };
+    assert!(n == 3);
+}
