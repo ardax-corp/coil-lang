@@ -7,7 +7,10 @@ use libffi::middle::{Arg, Cif, CodePtr, Type};
 
 use crate::memory::{CStructLayout, FfiType, Heap, ObjString, Object};
 
-use super::direct::{array_buffer_from_value, byte_arg_from_value, copy_array_buffers_back, copy_byte_buffers_back};
+use super::direct::{
+    array_buffer_from_value, byte_arg_from_value, copy_array_buffers_back, copy_byte_buffers_back, copy_singles_buffers_back,
+    singles_arg_from_value,
+};
 use super::signature::{FfiError, FfiSignature};
 
 pub struct PreparedCall {
@@ -71,6 +74,7 @@ fn ffi_type_to_libffi(ty: FfiType, layouts: &[CStructLayout]) -> Result<Type, Ff
         | FfiType::Ptr
         | FfiType::Bytes
         | FfiType::ConstBytes
+        | FfiType::Floats32
         | FfiType::Callback(_) => {
             Ok(Type::pointer())
         }
@@ -630,6 +634,8 @@ pub fn invoke_via_libffi(
     let mut array_copy_back: Vec<(u64, usize)> = Vec::new();
     let mut byte_buffers: Vec<Vec<u8>> = Vec::new();
     let mut byte_copy_back: Vec<(u64, usize)> = Vec::new();
+    let mut singles_buffers: Vec<Vec<f32>> = Vec::new();
+    let mut singles_copy_back: Vec<(u64, usize)> = Vec::new();
     let mut struct_bufs: Vec<Vec<u8>> = Vec::new();
     let mut slots: Vec<ArgSlot> = Vec::with_capacity(effective_types.len());
 
@@ -725,6 +731,17 @@ pub fn invoke_via_libffi(
                 slots.push(ArgSlot::Ptr(ptr_storage.len()));
                 ptr_storage.push(ptr);
             }
+            FfiType::Floats32 => {
+                // Lent only when no other argument is the same word.
+                let lend = ctx.lend_arrays
+                    && args.iter().filter(|a| a.bits() == value.bits()).count() == 1;
+                let (ptr, heap_addr) = singles_arg_from_value(ctx.heap(), value, lend, &mut singles_buffers)?;
+                if let Some(addr) = heap_addr {
+                    singles_copy_back.push((addr, singles_buffers.len() - 1));
+                }
+                slots.push(ArgSlot::Ptr(ptr_storage.len()));
+                ptr_storage.push(ptr);
+            }
             FfiType::Callback(_) => {
                 slots.push(ArgSlot::Ptr(ptr_storage.len()));
                 ptr_storage.push(value.raw() as *mut c_void);
@@ -769,8 +786,8 @@ pub fn invoke_via_libffi(
         .collect();
 
     match sig.ret {
-        FfiType::Bytes | FfiType::ConstBytes => Err(FfiError::Unsupported(
-            "Bytes and ConstBytes are argument types; return a Ptr instead".into(),
+        FfiType::Bytes | FfiType::ConstBytes | FfiType::Floats32 => Err(FfiError::Unsupported(
+            "Bytes, ConstBytes and Vec<float32> are argument types; return a Ptr instead".into(),
         )),
         FfiType::Array(..) => Err(FfiError::Unsupported("a C array is a struct field type, not a result type".into())),
         FfiType::Void => {
@@ -779,42 +796,49 @@ pub fn invoke_via_libffi(
             }
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             Ok(None)
         }
         FfiType::Int | FfiType::Int32 | FfiType::Int16 | FfiType::Int8 => {
             let ret = unsafe { cif.call::<i64>(prepared.addr, &ffi_args) };
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             Ok(Some(Value::from(ret)))
         }
         FfiType::UInt8 | FfiType::UInt16 | FfiType::UInt32 | FfiType::UInt64 => {
             let ret = unsafe { cif.call::<u64>(prepared.addr, &ffi_args) };
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             Ok(Some(Value::from(ret as i64)))
         }
         FfiType::Float => {
             let ret = unsafe { cif.call::<f64>(prepared.addr, &ffi_args) };
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             Ok(Some(Value::from(ret)))
         }
         FfiType::Float32 => {
             let ret = unsafe { cif.call::<f32>(prepared.addr, &ffi_args) };
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             Ok(Some(Value::from(f64::from(ret))))
         }
         FfiType::Bool => {
             let ret = unsafe { cif.call::<u8>(prepared.addr, &ffi_args) };
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             Ok(Some(Value::from(ret != 0)))
         }
         FfiType::String => {
             let ret = unsafe { cif.call::<*mut c_char>(prepared.addr, &ffi_args) };
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             if ret.is_null() {
                 Ok(Some(Value::from(0u64)))
             } else {
@@ -830,6 +854,7 @@ pub fn invoke_via_libffi(
             let ret = unsafe { cif.call::<*mut c_void>(prepared.addr, &ffi_args) };
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             Ok(Some(Value::from(ret as u64)))
         }
         // Opaque function pointer — same representation as Ptr. Re-invoking
@@ -839,6 +864,7 @@ pub fn invoke_via_libffi(
             let ret = unsafe { cif.call::<*mut c_void>(prepared.addr, &ffi_args) };
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             Ok(Some(Value::from(ret as u64)))
         }
         FfiType::Struct(id) => {
@@ -861,6 +887,7 @@ pub fn invoke_via_libffi(
             }
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             let val = unpack_struct(ctx.heap(), &layout, &layouts, &ret_buf[..nbytes])?;
             Ok(Some(val))
         }
@@ -1085,6 +1112,41 @@ mod tests {
         let ret = byte_call(&mut heap, sum, FfiType::ConstBytes, &[arr, n], true);
         assert_eq!(ret.unwrap().unwrap().as_int(), 5);
         assert_eq!(CONST_BYTES_SEEN.get(), storage());
+    }
+
+    /// Doubles `n` floats at `xs` in place and records the pointer.
+    extern "C" fn double_floats(xs: *mut f32, n: i64) -> i64 {
+        CONST_BYTES_SEEN.set(xs as usize);
+        let xs = unsafe { std::slice::from_raw_parts_mut(xs, n as usize) };
+        xs.iter_mut().for_each(|x| *x *= 2.0);
+        n
+    }
+
+    #[test]
+    fn float32_vecs_are_lent_as_float_pointers_or_copied_back() {
+        use crate::memory::ObjArray;
+        let mut heap = Heap::default();
+        let f = double_floats as *mut c_void;
+        let n = Value::from(3_i64);
+        // `f32` storage: C writes the array's own singles.
+        let (obj, gc) = heap.alloc(ObjArray::from_singles(vec![0.5, 1.5, -2.0]), Object::Array);
+        let arr = Value::from(obj.addr());
+        let ret = byte_call(&mut heap, f, FfiType::Floats32, &[arr, n], true);
+        assert_eq!(ret.unwrap().unwrap().as_int(), 3);
+        assert_eq!(CONST_BYTES_SEEN.get(), gc.as_ref().singles().unwrap().as_ptr() as usize);
+        assert_eq!(gc.as_ref().singles(), Some(&[1.0f32, 3.0, -4.0][..]));
+        // Lending off: a copy, written back.
+        let ret = byte_call(&mut heap, f, FfiType::Floats32, &[arr, n], false);
+        assert_eq!(ret.unwrap().unwrap().as_int(), 3);
+        assert_ne!(CONST_BYTES_SEEN.get(), gc.as_ref().singles().unwrap().as_ptr() as usize);
+        assert_eq!(gc.as_ref().singles(), Some(&[2.0f32, 6.0, -8.0][..]));
+        // Word storage holding singles' values: copied in as singles and back.
+        let words = vec![Value::from(0.25), Value::from(4.0), Value::from(1.0)];
+        let (obj, gc) = heap.alloc(ObjArray::new(words), Object::Array);
+        let ret = byte_call(&mut heap, f, FfiType::Floats32, &[Value::from(obj.addr()), n], true);
+        assert_eq!(ret.unwrap().unwrap().as_int(), 3);
+        let after: Vec<f64> = gc.as_ref().iter().map(|v| v.as_float()).collect();
+        assert_eq!(after, vec![0.5, 8.0, 2.0]);
     }
 
     #[test]
