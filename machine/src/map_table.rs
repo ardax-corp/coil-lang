@@ -36,7 +36,7 @@ pub const HEADER: usize = 4;
 pub const SEED: usize = 3;
 const MIN_CAP: usize = 8;
 /// The most cells a table holds: a cell's home is its tag's low bits.
-pub const MAX_CAP: usize = 1 << 32;
+pub const MAX_CAP: u64 = 1 << 32;
 /// A slot word once its slot is removed.
 const TOMB: i64 = -1;
 /// The `ref` half of a tombstone cell, and that cell's word (tag `0`).
@@ -84,7 +84,7 @@ fn cap_for(n: usize) -> usize {
     while (n + 1) * 2 > cap {
         cap *= 2;
     }
-    assert!(cap <= MAX_CAP, "map table: more than 2^31 entries");
+    assert!(cap as u64 <= MAX_CAP, "map table: more than 2^31 entries");
     cap
 }
 
@@ -93,7 +93,7 @@ fn cap_for(n: usize) -> usize {
 pub fn table_cap(ix: &[Value]) -> Option<usize> {
     let mask = usize::try_from(ix.first()?.as_int()).ok()?;
     let cap = mask.checked_add(1)?;
-    (cap.is_power_of_two() && cap <= MAX_CAP && ix.len() >= HEADER.checked_add(cap)?).then_some(cap)
+    (cap.is_power_of_two() && cap as u64 <= MAX_CAP && ix.len() >= HEADER.checked_add(cap)?).then_some(cap)
 }
 
 fn arg(args: &[Value], i: usize) -> Value {
