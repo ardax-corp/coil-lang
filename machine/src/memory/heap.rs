@@ -2904,6 +2904,13 @@ pub const VIEW_PLAIN: u64 = 1;
 /// a byte takes the helper, which may move the storage to words.
 pub const VIEW_BYTES: u64 = -2i64 as u64;
 
+/// `coil_native_view`'s state for an `f32` array's view (`-3`, below every
+/// word view's state): the pointer and length are its singles'. A load
+/// widens a single in place; a store of a double that is exactly a single
+/// goes in place, any other word takes the helper, which may move the
+/// storage to words.
+pub const VIEW_SINGLES: u64 = -3i64 as u64;
+
 /// The word stored as one byte, when it fits.
 #[inline(always)]
 fn byte_of(v: Value) -> Option<u8> {
@@ -3024,6 +3031,12 @@ pub struct ArraySlots {
     pub bytes_ptr_at: u32,
     pub bytes_len_at: u32,
     pub bytes_cap_at: u32,
+    /// `f32` storage's discriminant and its `Vec`'s pointer, length and
+    /// capacity words.
+    pub singles_tag: u8,
+    pub singles_ptr_at: u32,
+    pub singles_len_at: u32,
+    pub singles_cap_at: u32,
     /// [`ObjArray::may_hold_refs`], a `bool` byte.
     pub refs_at: u32,
     /// Native code may take a load's view of an array in place (its
@@ -3090,6 +3103,11 @@ pub fn array_slots() -> ArraySlots {
     let b = ObjArray::from_bytes(bytes);
     let ArrayData::Bytes(bv) = &b.data else { unreachable!("an array from bytes holds bytes") };
     let [bytes_ptr_at, bytes_len_at, bytes_cap_at] = vec_slots(std::ptr::from_ref(&b).cast(), bv).map(|o| data + o);
+    let mut singles = Vec::with_capacity(5);
+    singles.push(1.0f32);
+    let s = ObjArray::from_singles(singles);
+    let ArrayData::Singles(sv) = &s.data else { unreachable!("an array from singles holds singles") };
+    let [singles_ptr_at, singles_len_at, singles_cap_at] = vec_slots(std::ptr::from_ref(&s).cast(), sv).map(|o| data + o);
     ArraySlots {
         kind_at: at(std::ptr::from_ref(&header).cast(), header.kind.as_ptr()),
         kind: KIND_ARRAY,
@@ -3102,6 +3120,10 @@ pub fn array_slots() -> ArraySlots {
         bytes_ptr_at,
         bytes_len_at,
         bytes_cap_at,
+        singles_tag: tag_of(&s),
+        singles_ptr_at,
+        singles_len_at,
+        singles_cap_at,
         refs_at: data + at(base, std::ptr::from_ref(&a.may_hold_refs).cast()),
         inline_push: !cfg!(any(debug_assertions, feature = "rc-check")),
         inline_view: !cfg!(any(debug_assertions, feature = "rc-check")),
@@ -3660,6 +3682,15 @@ impl ObjArray {
         match &self.data {
             ArrayData::Bytes(b) => Some((b.as_ptr().cast_mut(), b.len())),
             ArrayData::Words(_) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
+        }
+    }
+
+    /// An `f32` array's singles in place, for native code (`None` for any
+    /// other storage). Native code stores only singles through it.
+    pub(crate) fn singles_view(&self) -> Option<(*mut f32, usize)> {
+        match &self.data {
+            ArrayData::Singles(s) => Some((s.as_ptr().cast_mut(), s.len())),
+            _ => None,
         }
     }
 
