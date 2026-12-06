@@ -1,0 +1,9 @@
+// A virtual module's function imported by its own name and again under an
+// alias stays callable by both: the alias frees the short name only when
+// the auto-prelude bound it, not a `use`.
+use tests::assert;
+use prelude::hash::{combine, combine as mix};
+
+test("both names call the same function") {
+    assert!(combine(1, 2) == mix(1, 2));
+}
