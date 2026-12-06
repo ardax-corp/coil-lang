@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Append the native runtime library to a `coil` binary.
 
-    scripts/embed_runtime.py COIL LIBCOIL_RT
+    scripts/embed_runtime.py COIL LIBCOIL
 
-`coil package` then links AOT executables without a `libcoil_rt.a` beside
+`coil package` then links AOT executables without a `libcoil.a` beside
 it: it writes the embedded copy to its cache on first use
 (`package_app::embedded_runtime`). Layout after the binary: the library,
 its length (u64 little-endian), then the 8-byte magic `COILRT\\x00\\x01`.

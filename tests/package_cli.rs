@@ -587,7 +587,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Build `libcoil_rt.a` in the same private target directory and profile
+/// Build `libcoil.a` in the same private target directory and profile
 /// as [`build_matching_coil_embed`], for AOT packages (`COIL_RT_LIB`). Built
 /// once per test process, like the runner (#2303).
 fn build_matching_coil_rt(coil_bin: &Path) -> PathBuf {
@@ -609,8 +609,8 @@ fn build_coil_rt_once(coil_bin: &Path) -> PathBuf {
         cargo.env("RUSTC_BOOTSTRAP", "1").env("RUSTFLAGS", "-Zfunction-sections=yes");
     }
     let status = cargo.status().expect("spawn cargo build -p coil-rt");
-    let lib = target_dir.join(&profile_dir).join("libcoil_rt.a");
-    assert!(status.success() && lib.is_file(), "libcoil_rt.a missing at {}", lib.display());
+    let lib = target_dir.join(&profile_dir).join("libcoil.a");
+    assert!(status.success() && lib.is_file(), "libcoil.a missing at {}", lib.display());
     lib
 }
 

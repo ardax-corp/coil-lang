@@ -5,6 +5,8 @@ edition = "2024"
 description = "Runtime library AOT `coil package` executables link: the runtime, the native driver and its helpers, no VM"
 
 [lib]
+# `libcoil.a` (`coil.lib` on MSVC): the library a native Coil program links.
+name = "coil"
 path = "src/lib.rs"
 crate-type = ["staticlib"]
 
