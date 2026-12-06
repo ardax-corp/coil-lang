@@ -1,0 +1,12 @@
+// @expected E0119 — a parameter that shadows an imported function is the
+// `int` it was declared as; calling it is a type error at the call, not an
+// internal limitation of the whole body (#3103).
+use string::format;
+
+fn describe(int format) -> string {
+    return format("%i", format);
+}
+
+fn main() {
+    let _ = describe(3);
+}
