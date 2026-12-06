@@ -1,0 +1,43 @@
+// A method that only forwards to a generic class's method (one with an early
+// return) is spliced into its caller, whose result is the forwarded call: that
+// call used to be spliced again as the forwarder itself, binding `self` to the
+// wrong object ("native code reached an operation it does not model", #3085).
+use tests::assert;
+
+readonly class Item {
+    pub n: float,
+}
+
+class Slots<T> {
+    pub slots: Vec<Option<T>>,
+}
+
+impl Slots<T> {
+    pub fn get(int id) -> Option<T> {
+        if id >= self.slots.len() {
+            return Option::None;
+        }
+        return self.slots[id];
+    }
+}
+
+class Holder {
+    pub items: Slots<Item>,
+}
+
+impl Holder {
+    pub fn item(int id) -> Option<Item> {
+        return self.items.get(id);
+    }
+}
+
+test("a forwarding method over a generic method with an early return") {
+    let h = new Holder(new Slots([]));
+    h.items.slots.push(Option::Some(new Item(2.0)));
+    let got = 0.0;
+    if let Option::Some(x) = h.item(0) {
+        got = x.n;
+    }
+    assert!(got == 2.0);
+    assert!(h.item(1) == Option::None);
+}

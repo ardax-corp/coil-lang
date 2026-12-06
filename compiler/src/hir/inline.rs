@@ -796,7 +796,11 @@ impl Inliner<'_> {
         let packed = packs(&self.body.expr(call).ty, &self.body.expr(tail).ty);
         // A bare result keeps its place in the callee's scope, so a trap in
         // it names the callee's frame (#2887).
-        let (kind, place) = if stmts.is_empty() && !packed {
+        // A bare result that is itself a call stays a node of its own: the
+        // call's node would otherwise read as the original site again and
+        // splice its old callee a second time, over the new call's
+        // arguments (#3085).
+        let (kind, place) = if stmts.is_empty() && !packed && !matches!(self.body.expr(tail).kind, HirKind::Call { .. }) {
             let t = self.body.expr(tail);
             let (kind, place) = (t.kind.clone(), (t.src.unwrap_or(t.span), t.scope));
             self.tombstone(tail);
