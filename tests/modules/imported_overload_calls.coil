@@ -1,0 +1,29 @@
+// Calls of another module's `float` / `float32` overloads: a qualified
+// call (#3142) and a result times `1.0`, which folds to the call (#3141).
+use overload_provider;
+use overload_provider::bend;
+use tests::assert;
+
+test("a qualified call resolves an overload") {
+    assert!(overload_provider::sq(1.5) == 2.25);
+    assert!(overload_provider::sq(1.5 as float32) == 2.25 as float32);
+    assert!(overload_provider::bend(0.1) == 1.0);
+}
+
+test("an overloaded call times one folds to the call") {
+    let total = 0.0;
+    let c = 0;
+    while c < 10 {
+        total += 1.0 * bend(c as float / 10.0);
+        c += 1;
+    }
+    let other = 0.0;
+    c = 0;
+    while c < 10 {
+        other += bend(c as float / 10.0);
+        c += 1;
+    }
+    assert!(total == other);
+    let y = bend(0.6) * 1.0;
+    assert!(y == bend(0.6));
+}

@@ -270,19 +270,23 @@ fn post_level(body: &mut HirBody, id: HirId, hits: &mut usize, based: bool) {
         post(body, k, hits, base == Some(k));
     }
     merge_steps(body, id, hits);
-    if let Some(kind) = rewrite(body, id)
+    if let Some(child) = stand_in(body, id) {
+        // The operand takes the folded node's place whole: its node and
+        // span, which a call's overload and facts are keyed by (#3141), and
+        // its type (a branch that always leaves, `Never`). The operand
+        // itself is left unread, its node now the new one's.
+        let e = body.expr(child).clone();
+        body.exprs[child.0 as usize].node = None;
+        body.exprs[id.0 as usize] = e;
+        *hits += 1;
+    } else if let Some(kind) = rewrite(body, id)
         .or_else(|| square(body, id))
         .or_else(|| regroup(body, id))
         .or_else(|| known_variant(body, id, based))
     {
-        // An `if` that folds to a branch that always leaves leaves too.
-        let never = taken(body, id).is_some_and(|b| matches!(body.expr(b).ty, Some(Ty::Never)));
         let e = &mut body.exprs[id.0 as usize];
         e.kind = kind;
         e.node = None;
-        if never {
-            e.ty = Some(Ty::Never);
-        }
         *hits += 1;
     }
 }
@@ -312,10 +316,6 @@ fn rewrite(body: &HirBody, id: HirId) -> Option<HirKind> {
             identity(body, *op, *lhs, *rhs, e).or_else(|| literal_right(body, *op, *lhs, *rhs))
         }
         HirKind::Un { op: UnOp::Not, operand } => match &body.expr(*operand).kind {
-            // `!!b` is `b` only for a bool: `!!n` on an int is `n != 0`.
-            HirKind::Un { op: UnOp::Not, operand: inner } if body.expr(*inner).ty.as_ref().is_some_and(|t| named(t, "bool")) => {
-                Some(body.expr(*inner).kind.clone())
-            }
             HirKind::Lit(Lit::Bool(b)) => Some(HirKind::Lit(Lit::Bool(!b))),
             HirKind::Lit(Lit::Int(n)) if named(e.ty.as_ref()?, "bool") => Some(HirKind::Lit(Lit::Bool(*n == 0))),
             _ => None,
@@ -324,26 +324,39 @@ fn rewrite(body: &HirBody, id: HirId) -> Option<HirKind> {
             HirKind::Lit(Lit::Int(a)) => int_arith::neg(a).ok().map(|v| HirKind::Lit(Lit::Int(v))),
             _ => None,
         },
-        HirKind::Logic { and, lhs, rhs } => match body.expr(*lhs).kind {
-            // `true && b` is `b`, `false || b` is `b`; the other two are the literal.
-            HirKind::Lit(Lit::Bool(a)) if a == *and => Some(body.expr(*rhs).kind.clone()),
-            HirKind::Lit(Lit::Bool(a)) => Some(HirKind::Lit(Lit::Bool(a))),
+        // `false && b` is `false`, `true || b` is `true` (the other two are `b`, [`stand_in`]).
+        HirKind::Logic { and, lhs, .. } => match body.expr(*lhs).kind {
+            HirKind::Lit(Lit::Bool(a)) if a != *and => Some(HirKind::Lit(Lit::Bool(a))),
             _ => None,
         },
+        // A `false` with no `else` is `()` (a branch taken is [`stand_in`]).
+        HirKind::If { cond, els: None, .. } if matches!(body.expr(*cond).kind, HirKind::Lit(Lit::Bool(false))) => {
+            e.ty.as_ref().is_some_and(|t| named(t, "unit") || *t == ty::unit()).then(|| HirKind::Block { stmts: Vec::new(), tail: None })
+        }
+        _ => None,
+    }
+}
+
+/// The operand that stands in for `id` whole, when it folds to one.
+fn stand_in(body: &HirBody, id: HirId) -> Option<HirId> {
+    let e = body.expr(id);
+    match &e.kind {
+        HirKind::Bin { op, lhs, rhs } => identity_operand(body, *op, *lhs, *rhs, e),
+        // `!!b` is `b` only for a bool: `!!n` on an int is `n != 0`.
+        HirKind::Un { op: UnOp::Not, operand } => match body.expr(*operand).kind {
+            HirKind::Un { op: UnOp::Not, operand: inner } if body.expr(inner).ty.as_ref().is_some_and(|t| named(t, "bool")) => {
+                Some(inner)
+            }
+            _ => None,
+        },
+        // `true && b` is `b`, `false || b` is `b`.
+        HirKind::Logic { and, lhs, rhs } => matches!(body.expr(*lhs).kind, HirKind::Lit(Lit::Bool(a)) if a == *and).then_some(*rhs),
         // The branch taken stands in for the `if` when it has the same type,
-        // or always leaves (`if true { return a; }`, an `if` with no `else`
-        // and so `()`).
-        HirKind::If { cond, .. } => {
-            if !matches!(body.expr(*cond).kind, HirKind::Lit(Lit::Bool(_))) {
-                return None;
-            }
-            match taken(body, id) {
-                Some(b) => {
-                    let ty = &body.expr(b).ty;
-                    (*ty == e.ty || matches!(ty, Some(Ty::Never))).then(|| body.expr(b).kind.clone())
-                }
-                None => e.ty.as_ref().is_some_and(|t| named(t, "unit") || *t == ty::unit()).then(|| HirKind::Block { stmts: Vec::new(), tail: None }),
-            }
+        // or always leaves (`if true { return a; }`).
+        HirKind::If { cond, .. } if matches!(body.expr(*cond).kind, HirKind::Lit(Lit::Bool(_))) => {
+            let b = taken(body, id)?;
+            let ty = &body.expr(b).ty;
+            (*ty == e.ty || matches!(ty, Some(Ty::Never))).then_some(b)
         }
         _ => None,
     }
@@ -518,8 +531,8 @@ fn literal_right(body: &HirBody, op: BinOp, lhs: HirId, rhs: HirId) -> Option<Hi
     Some(HirKind::Bin { op, lhs: rhs, rhs: lhs })
 }
 
-/// `x op c` / `c op x` that is just `x` (or just `0`).
-fn identity(body: &HirBody, op: BinOp, lhs: HirId, rhs: HirId, e: &HirExpr) -> Option<HirKind> {
+/// The operand an identity (`x + 0`, `1.0 * x`, `x & -1`) leaves.
+fn identity_operand(body: &HirBody, op: BinOp, lhs: HirId, rhs: HirId, e: &HirExpr) -> Option<HirId> {
     let t = e.ty.as_ref()?;
     let int = named(t, "int");
     let float = named(t, "float");
@@ -529,8 +542,7 @@ fn identity(body: &HirBody, op: BinOp, lhs: HirId, rhs: HirId, e: &HirExpr) -> O
         _ => None,
     };
     // Only an operand of the result's own type stands in for it.
-    let same = |id: HirId| body.expr(id).ty.as_ref() == Some(t);
-    let keep = |id: HirId| same(id).then(|| body.expr(id).kind.clone());
+    let keep = |id: HirId| (body.expr(id).ty.as_ref() == Some(t)).then_some(id);
     let (a, b) = (lit(lhs), lit(rhs));
     match op {
         BinOp::IntAdd if b == Some(0.0) => keep(lhs),
@@ -544,6 +556,22 @@ fn identity(body: &HirBody, op: BinOp, lhs: HirId, rhs: HirId, e: &HirExpr) -> O
         BinOp::BitAnd if b == Some(-1.0) => keep(lhs),
         BinOp::BitAnd if a == Some(-1.0) => keep(rhs),
         BinOp::IntPow if b == Some(1.0) => keep(lhs),
+        _ => None,
+    }
+}
+
+/// `x op c` / `c op x` that is just `x` (or just `0`).
+fn identity(body: &HirBody, op: BinOp, lhs: HirId, rhs: HirId, e: &HirExpr) -> Option<HirKind> {
+    let t = e.ty.as_ref()?;
+    let int = named(t, "int");
+    let float = named(t, "float");
+    let lit = |id: HirId| match body.expr(id).kind {
+        HirKind::Lit(Lit::Int(v)) if int => Some(v as f64),
+        HirKind::Lit(Lit::Float(v)) if float => Some(v),
+        _ => None,
+    };
+    let (a, b) = (lit(lhs), lit(rhs));
+    match op {
         BinOp::IntPow if b == Some(0.0) && read(body, lhs) => Some(HirKind::Lit(Lit::Int(1))),
         BinOp::IntSub
             if matches!((&body.expr(lhs).kind, &body.expr(rhs).kind), (HirKind::Local(x), HirKind::Local(y)) if x == y) =>
