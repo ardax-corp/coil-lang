@@ -2550,6 +2550,18 @@ impl Lower<'_> {
     /// each and run its body inline. The armed flag guards a `defer` that
     /// a path to here did not reach.
     fn run_defers_from(&mut self, start: usize) -> Result<(), Refusal> {
+        // Every armed flag is read and cleared before the first body runs: a
+        // panic in one body leaves the others disarmed, so the unwind pad
+        // skips them (a panic in a `defer` stops the frame's defers, #2855).
+        let mut armed_at = Vec::new();
+        for k in (start..self.defers.len()).rev() {
+            if let Open::Defer(flag, _) = self.defers[k] {
+                let armed = self.b.use_local(flag, MirTy::Bool).map_err(mir)?;
+                let off = self.b.ins_const(MirConst::Bool(false)).map_err(mir)?;
+                self.b.def_local(flag, off).map_err(mir)?;
+                armed_at.push((k, armed));
+            }
+        }
         for k in (start..self.defers.len()).rev() {
             let (flag, body) = match self.defers[k] {
                 Open::Defer(flag, body) => (flag, body),
@@ -2559,12 +2571,11 @@ impl Lower<'_> {
                     continue;
                 }
             };
-            let armed = self.b.use_local(flag, MirTy::Bool).map_err(mir)?;
+            let _ = flag;
+            let armed = armed_at.iter().find(|(i, _)| *i == k).map(|(_, a)| *a).ok_or("armed defer")?;
             let (run, skip) = (self.b.create_block(), self.b.create_block());
             self.b.branch(armed, run, skip).map_err(mir)?;
             self.switch(run);
-            let off = self.b.ins_const(MirConst::Bool(false)).map_err(mir)?;
-            self.b.def_local(flag, off).map_err(mir)?;
             if self.stmt(body)? {
                 self.jump(skip)?;
             }

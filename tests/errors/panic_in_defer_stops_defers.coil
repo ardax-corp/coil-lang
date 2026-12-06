@@ -1,0 +1,53 @@
+// A `panic` inside a `defer` stops the frame's remaining defers, on a
+// normal exit as well as while another panic unwinds (#2855). Defers of
+// frames above it, already unwinding, are not part of this rule.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+shared class Trace {
+    pub text: string,
+}
+
+fn body(Trace t, bool first_panics) -> int {
+    defer use (mut t) {
+        t.text = t.text + "a";
+    }
+    defer use (mut t) {
+        t.text = t.text + "b";
+        panic "in defer";
+    }
+    defer use (mut t) {
+        t.text = t.text + "c";
+    }
+    if first_panics {
+        panic "first";
+    }
+    return 0;
+}
+
+fn message(Result<int, TaskError> r) -> string {
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+fn outcome(unit -> int f) -> string {
+    return message(scope(fn (Scope s) use (f) {
+        let _ = s.spawn(f);
+        0
+    }));
+}
+
+test("a panic in a defer on a normal exit stops the remaining defers") {
+    let t = new Trace("");
+    assert!(outcome(fn () use (t) => body(t, false)) == "in defer");
+    assert!(t.text == "cb");
+}
+
+test("a panic in a defer while another panic unwinds stops the remaining defers") {
+    let t = new Trace("");
+    let _ = outcome(fn () use (t) => body(t, true));
+    assert!(t.text == "cb");
+}
