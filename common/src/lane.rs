@@ -117,6 +117,10 @@ pub mod simd {
     /// range saturates). Neither traps.
     pub const I2F: u8 = 38;
     pub const F2I: u8 = 39;
+    /// A float lane rounded to the nearest single and widened back, as
+    /// MIR's `RoundF32` cast (archive 8.40): `float32` arithmetic in a
+    /// vector loop. It never traps.
+    pub const ROUND32: u8 = 81;
 
     /// Low byte of `VReduce`: fold the lanes into the scalar. `0` is add,
     /// which is what every existing archive emits.
@@ -192,7 +196,7 @@ pub mod simd {
     /// Whether a `VBin` of `kind` reads only its `a` register.
     #[inline]
     pub const fn is_unary_kind(kind: u8) -> bool {
-        matches!(kind, INEG | FNEG | I2F | F2I)
+        matches!(kind, INEG | FNEG | I2F | F2I | ROUND32)
     }
 }
 

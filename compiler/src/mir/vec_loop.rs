@@ -330,13 +330,13 @@ impl Place<'_, '_> {
             VOp::Load { array, ty, off } => VecExpr::Load { array: self.value(*array), off: self.off(*off), ty: *ty },
             VOp::Bin { kind, lhs, rhs } => VecExpr::Bin { kind: *kind, lhs: Box::new(self.expr(lhs)), rhs: Box::new(self.expr(rhs)) },
             // A cast of an invariant is cast once, in front of the loop.
-            VOp::Unary { kind: kind @ (simd::I2F | simd::F2I), src } if matches!(src.as_ref(), VOp::Splat { .. }) => {
+            VOp::Unary { kind: kind @ (simd::I2F | simd::F2I | simd::ROUND32), src } if matches!(src.as_ref(), VOp::Splat { .. }) => {
                 let VOp::Splat { v, .. } = src.as_ref() else { unreachable!() };
                 let v = self.value(*v);
-                let (cast, to, ty) = if *kind == simd::I2F {
-                    (MirCastKind::IntToFloat, MirTy::F64, dense::TY_F64)
-                } else {
-                    (MirCastKind::FloatToInt, MirTy::I64, dense::TY_I64)
+                let (cast, to, ty) = match *kind {
+                    simd::I2F => (MirCastKind::IntToFloat, MirTy::F64, dense::TY_F64),
+                    simd::F2I => (MirCastKind::FloatToInt, MirTy::I64, dense::TY_I64),
+                    _ => (MirCastKind::RoundF32, MirTy::F64, dense::TY_F64),
                 };
                 let dest = self.b.value(to);
                 self.b.push(self.at, MirInst::Cast { dest, kind: cast, to, src: v });

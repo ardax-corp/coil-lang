@@ -940,6 +940,7 @@ fn classify_with(
             let kind = match (kind, func.ty(*src), to) {
                 (MirCastKind::IntToFloat, MirTy::I64, MirTy::F64) => simd::I2F,
                 (MirCastKind::FloatToInt, MirTy::F64, MirTy::I64) => simd::F2I,
+                (MirCastKind::RoundF32, MirTy::F64, MirTy::F64) => simd::ROUND32,
                 _ => return None,
             };
             let s = classify_with(func, *src, iv, loop_blocks, sel)?;
