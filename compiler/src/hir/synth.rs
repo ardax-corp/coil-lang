@@ -437,8 +437,9 @@ pub type OrderTarget = dyn Fn(&str, usize) -> String;
 
 /// `Hash::hash` of `value` (#1479, #2380), a tuple or record (`product`,
 /// a record's fields in name order) or an array (`None`; `targets` holds
-/// its element's): `h = ((h & M) * 31) ^ hash(x)` over the items from `0`,
-/// as a derived `Hash` combines fields. `targets` names each item's `hash`
+/// its element's): from the first item's hash, `h = hash_combine(h,
+/// hash(x))` over the rest (the seeded combiner, `prelude::hash::combine`),
+/// as a derived `Hash` combines fields; an array's elements from `0`. `targets` names each item's `hash`
 /// entry (`None`: a `()` item, hashed as `0`); with `dict`, each is
 /// called with that local after the item (an open instance's, #2554).
 ///
@@ -449,7 +450,7 @@ pub fn structural_hash(b: &mut Synth, value: HirId, product: Option<&Product>, t
     let acc = b.local("h", int.clone(), LocalKind::Let);
     let zero = b.int(0);
     let init = b.let_(acc, zero);
-    let step = |b: &mut Synth, item: Option<HirId>, i: usize| {
+    let step = |b: &mut Synth, item: Option<HirId>, i: usize, first: bool| {
         let h = match (item, &targets[i]) {
             (Some(mut item), Some(target)) => {
                 if let Some(Some(ty)) = relayout.get(i) {
@@ -461,12 +462,12 @@ pub fn structural_hash(b: &mut Synth, value: HirId, product: Option<&Product>, t
             }
             _ => b.int(0),
         };
+        if first {
+            // `hash_combine` from `0` would only spend a multiply.
+            return b.assign(acc, h);
+        }
         let cur = b.read(acc);
-        let mask = b.int(288230376151711743);
-        let low = b.bin(BinOp::BitAnd, cur, mask, int.clone());
-        let k = b.int(31);
-        let spread = b.bin(BinOp::IntMul, low, k, int.clone());
-        let mixed = b.bin(BinOp::BitXor, spread, h, int.clone());
+        let mixed = b.call(common::HASH_COMBINE_NATIVE, vec![cur, h], int.clone());
         b.assign(acc, mixed)
     };
     let mut stmts = vec![init];
@@ -474,7 +475,7 @@ pub fn structural_hash(b: &mut Synth, value: HirId, product: Option<&Product>, t
         (None, Some(Ty::Array { element, .. })) => {
             let x = b.local("x", (*element).clone(), LocalKind::Pattern);
             let v = b.read(x);
-            let body = step(b, Some(v), 0);
+            let body = step(b, Some(v), 0, false);
             let body = b.block(vec![body], None, coil_ty::unit());
             let kind = Some(crate::typechecking::infer::ForInKind::Array);
             stmts.push(b.push(HirKind::ForIn { pat: HirPat::Bind(x), iterable: value, body, kind }, coil_ty::unit()));
@@ -497,7 +498,7 @@ pub fn structural_hash(b: &mut Synth, value: HirId, product: Option<&Product>, t
             stmts.push(b.push(HirKind::LetPat { pat: product.pat_of(pats), init: value }, coil_ty::unit()));
             for (i, local) in locals.into_iter().enumerate() {
                 let v = local.map(|l| b.read(l));
-                let s = step(b, v, i);
+                let s = step(b, v, i, i == 0);
                 stmts.push(s);
             }
         }

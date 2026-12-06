@@ -50,8 +50,8 @@ pub fn prelude_char(heap: &mut Heap, args: &[Value]) -> Value {
     pack_result_or_panic(heap, Ok(s))
 }
 
-/// Content hash for `Hash` on `string` — the `ObjString` FNV hash as `int`,
-/// cached on the string object after the first call.
+/// Content hash for `Hash` on `string`: `ObjString::hash` (seeded, 32 bits)
+/// as an `int`, cached on the string object after the first call.
 pub fn prelude_hash_string(heap: &mut Heap, args: &[Value]) -> Value {
     match heap.find_object_by_addr(args[0].bits()) {
         Some(crate::memory::Object::String(gc)) => Value::from(gc.as_ref().hash_code() as i64),

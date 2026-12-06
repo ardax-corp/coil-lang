@@ -116,6 +116,9 @@ def main():
         sys.exit(f"{coil} not found (build it or pass --bin)")
     engines = args.engine or ["native", "mir"]
     env = dict(os.environ, COIL_MAX_WORKER_THREADS=str(args.workers))
+    # One hash seed for every run: a program that prints a sum of hashes
+    # (`examples/perf/structural_pair_hash.coil`) prints the same each time.
+    env.setdefault("COIL_HASH_SEED", "0x5eed")
 
     os.chdir(ROOT)
     files = programs(args.path or default_paths())

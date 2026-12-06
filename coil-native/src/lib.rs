@@ -7546,6 +7546,9 @@ impl<'a> Lower<'a> {
                 let op = cells_op(f, *native_id, args).expect("guarded");
                 self.lower_cells_op(f, op, *dest, args);
             }
+            MirInst::HostInvoke { dest, dest_hi: None, native_id: common::HASH_COMBINE_ID, args, .. } if args.len() == 2 => {
+                self.lower_hash_combine(f, *dest, args);
+            }
             MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args } if map_op(f, *native_id, args).is_some() => {
                 let op = map_op(f, *native_id, args).expect("guarded");
                 self.lower_map_op(f, op, *dest, *native_id, *layout, args);
@@ -9421,6 +9424,114 @@ impl<'a> Lower<'a> {
         self.b.ins().band(m, mask)
     }
 
+    /// `machine::hash_seed::hash_bytes` of the string `s` (a string object)
+    /// under the context's seed, as an `i64` in `0..2^32`: full 8-byte
+    /// chunks folded in a loop, then the last 1 to 8 bytes as one word
+    /// (unaligned loads inside the string's bytes only).
+    fn inline_hash_bytes(&mut self, s: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        use machine::hash_seed::{COMBINE_K, MIX_K};
+        let t = MemFlagsData::trusted();
+        let mut bytes = MemFlagsData::new();
+        bytes.set_notrap();
+        let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
+        self.b.ins().call(self.str_view, &[s, out]);
+        let p = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0);
+        let n = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8);
+        let cx = self.cx();
+        let seed = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_HASH_SEED);
+        let key = self.b.ins().rotl_imm_u(seed, 32);
+        let key = self.b.ins().bxor_imm_s(key, COMBINE_K as i64);
+        let a0 = self.b.ins().bxor_imm_s(seed, MIX_K as i64);
+        let a0 = self.b.ins().bxor(a0, n);
+        let fold = |this: &mut Self, x: cranelift_codegen::ir::Value, k: cranelift_codegen::ir::Value| {
+            let lo = this.b.ins().imul(x, k);
+            let hi = this.b.ins().umulhi(x, k);
+            this.b.ins().bxor(lo, hi)
+        };
+        // while i + 8 < n: a = fold(a ^ word(i), key)
+        let (head, body, tail) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(head, types::I64);
+        self.b.append_block_param(head, types::I64);
+        self.b.append_block_param(tail, types::I64);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        self.b.ins().jump(head, &[zero.into(), a0.into()]);
+        self.b.switch_to_block(head);
+        let (i, a) = (self.b.block_params(head)[0], self.b.block_params(head)[1]);
+        let i8 = self.b.ins().iadd_imm_s(i, 8);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i8, n);
+        self.b.ins().brif(more, body, &[], tail, &[a.into()]);
+        self.b.switch_to_block(body);
+        let at = self.b.ins().iadd(p, i);
+        let w = self.b.ins().load(types::I64, bytes, at, 0);
+        let x = self.b.ins().bxor(a, w);
+        let a1 = fold(self, x, key);
+        self.b.ins().jump(head, &[i8.into(), a1.into()]);
+        // The last word: 8+ bytes, 4 to 7, 1 to 3, or none.
+        self.b.switch_to_block(tail);
+        let a = self.b.block_params(tail)[0];
+        let (long, mid_or_short, mid, short_or_none, short, done) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(done, types::I64);
+        let ge8 = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 8);
+        self.b.ins().brif(ge8, long, &[], mid_or_short, &[]);
+        self.b.switch_to_block(long);
+        let end = self.b.ins().iadd(p, n);
+        let w = self.b.ins().load(types::I64, bytes, end, -8);
+        self.b.ins().jump(done, &[w.into()]);
+        self.b.switch_to_block(mid_or_short);
+        let ge4 = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, 4);
+        self.b.ins().brif(ge4, mid, &[], short_or_none, &[]);
+        self.b.switch_to_block(mid);
+        let lo = self.b.ins().uload32(bytes, p, 0);
+        let end = self.b.ins().iadd(p, n);
+        let hi = self.b.ins().uload32(bytes, end, -4);
+        let hi = self.b.ins().ishl_imm_u(hi, 32);
+        let w = self.b.ins().bor(lo, hi);
+        self.b.ins().jump(done, &[w.into()]);
+        self.b.switch_to_block(short_or_none);
+        self.b.ins().brif(n, short, &[], done, &[zero.into()]);
+        self.b.switch_to_block(short);
+        let b0 = self.b.ins().uload8(types::I64, bytes, p, 0);
+        let half = self.b.ins().ushr_imm_u(n, 1);
+        let at = self.b.ins().iadd(p, half);
+        let b1 = self.b.ins().uload8(types::I64, bytes, at, 0);
+        let b1 = self.b.ins().ishl_imm_u(b1, 8);
+        let end = self.b.ins().iadd(p, n);
+        let b2 = self.b.ins().uload8(types::I64, bytes, end, -1);
+        let b2 = self.b.ins().ishl_imm_u(b2, 16);
+        let w = self.b.ins().bor(b0, b1);
+        let w = self.b.ins().bor(w, b2);
+        self.b.ins().jump(done, &[w.into()]);
+        self.b.switch_to_block(done);
+        let w = self.b.block_params(done)[0];
+        let x = self.b.ins().bxor(a, w);
+        let h = fold(self, x, key);
+        self.b.ins().band_imm_u(h, 0xFFFF_FFFF)
+    }
+
+    /// `hash_combine(acc, h)` in place, as `machine::hash_seed::combine`
+    /// under the seed in the context: no runtime call.
+    fn lower_hash_combine(&mut self, f: &MirFunc, dest: ValueId, args: &[ValueId]) {
+        use machine::hash_seed::{COMBINE_K, COMBINE_SHIFT, MIX_K};
+        let t = MemFlagsData::trusted();
+        let acc = self.get(f, args[0]);
+        let acc = self.coerce(acc, types::I64);
+        let h = self.get(f, args[1]);
+        let h = self.coerce(h, types::I64);
+        let cx = self.cx();
+        let seed = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_HASH_SEED);
+        let a = self.b.ins().bxor(acc, seed);
+        let a = self.b.ins().bxor_imm_s(a, MIX_K as i64);
+        let key = self.b.ins().rotl_imm_u(seed, 32);
+        let key = self.b.ins().bxor_imm_s(key, COMBINE_K as i64);
+        let b = self.b.ins().bxor(h, key);
+        let lo = self.b.ins().imul(a, b);
+        let hi = self.b.ins().umulhi(a, b);
+        let m = self.b.ins().bxor(lo, hi);
+        let out = self.b.ins().ushr_imm_u(m, i64::from(COMBINE_SHIFT));
+        self.set(f, dest, out);
+    }
+
     /// A map table op, a string hash, in place, with the host call as its
     /// slow path (`docs/internals/native.md`, "Map table ops"). Each reads
     /// what the native reads and gives the same result; `map_upsert` also
@@ -9504,37 +9615,14 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(have);
                 let h = self.b.ins().band_imm_u(w, 0xFFFF_FFFF);
                 self.b.ins().jump(join, &[h.into()]);
-                // Not cached yet (a string just built or sliced): FNV-1a
-                // over its bytes here, as `ObjString::hash`, then cache it
-                // as `ObjString::hash_code` does (`HASH_SET | h`; the
-                // interned bit is only ever set after `HASH_SET`). The
-                // bytes come from the leaf view helper, no host call.
+                // Not cached yet (a string just built or sliced): hash the
+                // bytes here as `machine::hash_seed::hash_bytes` does, under
+                // the seed in the context, then cache `HASH_SET | h` as
+                // `ObjString::hash_code` does (the interned bit is only ever
+                // set after `HASH_SET`). The bytes come from the leaf view
+                // helper, no host call.
                 self.b.switch_to_block(compute);
-                let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
-                self.b.ins().call(self.str_view, &[s, out]);
-                let p = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0);
-                let n = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8);
-                let (head, body, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-                self.b.append_block_param(head, types::I64);
-                self.b.append_block_param(head, types::I32);
-                self.b.append_block_param(done, types::I32);
-                let zero = self.b.ins().iconst(types::I64, 0);
-                let basis = self.b.ins().iconst(types::I32, i64::from(machine::native::FNV_BASIS as i32));
-                self.b.ins().jump(head, &[zero.into(), basis.into()]);
-                self.b.switch_to_block(head);
-                let (i, acc) = (self.b.block_params(head)[0], self.b.block_params(head)[1]);
-                let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
-                self.b.ins().brif(more, body, &[], done, &[acc.into()]);
-                self.b.switch_to_block(body);
-                let at = self.b.ins().iadd(p, i);
-                let byte = self.b.ins().uload8(types::I32, t, at, 0);
-                let x = self.b.ins().bxor(acc, byte);
-                let x = self.b.ins().imul_imm_s(x, i64::from(machine::native::FNV_PRIME as i32));
-                let i1 = self.b.ins().iadd_imm_s(i, 1);
-                self.b.ins().jump(head, &[i1.into(), x.into()]);
-                self.b.switch_to_block(done);
-                let h32 = self.b.block_params(done)[0];
-                let h = self.b.ins().uextend(types::I64, h32);
+                let h = self.inline_hash_bytes(s);
                 let cached = self.b.ins().bor_imm_u(h, sl.hash_set as i64);
                 self.b.ins().store(t, cached, s, sl.hash_at as i32);
                 self.b.ins().jump(join, &[h.into()]);

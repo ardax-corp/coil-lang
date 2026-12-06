@@ -1,14 +1,18 @@
-// A string's hash is the 32-bit FNV-1a of its bytes and `<` orders strings
-// by their bytes, whichever engine runs the code: native code runs these
-// as Coil twins (`prelude/twins.coil`), the interpreter as host natives, and both
-// must agree (a map keyed by strings is shared between them).
+// A string's hash depends only on its bytes (under the run's hash seed, so
+// no value is pinned here; `tests/hash_seed_cli.rs` checks it against the
+// Rust function) and `<` orders strings by their bytes, whichever engine
+// runs the code.
 use tests::assert;
 
-test("a string's hash is the FNV-1a of its bytes") {
-    assert!(black_box("").hash() == 2166136261);
-    assert!(black_box("abc").hash() == 440920331);
-    assert!(black_box("héllo").hash() == 1252296000);
-    assert!(black_box("abc").hash() == black_box("ab" + "c").hash());
+test("a string's hash depends only on its bytes") {
+    let abc = black_box("abc").hash();
+    assert!(abc == black_box("ab" + "c").hash());
+    assert!(abc != black_box("abd").hash() && abc != black_box("ab").hash());
+    assert!(black_box("héllo").hash() == black_box("hé" + "llo").hash());
+    let long = black_box("a string longer than sixteen bytes");
+    assert!(long.hash() == black_box("a string longer " + "than sixteen bytes").hash());
+    // A 32-bit hash, never negative.
+    assert!(abc >= 0 && abc < 4294967296);
 }
 
 test("strings order by their bytes") {

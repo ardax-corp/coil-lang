@@ -14,8 +14,8 @@ Major 8 minor 0 drops what no engine reads or makes any more. It is the one
 format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
-only add something to the format raise the minor (minor 37, below, is the
-current version, 8.37 with MIR section `FORMAT` 30). A runtime refuses a major
+only add something to the format raise the minor (minor 38, below, is the
+current version, 8.38 with MIR section `FORMAT` 30). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -297,6 +297,14 @@ element tag in its low 5 bits and the length above them
 (`common::encode_array_aux`, at most 2047 elements), so `tag::LAST` stays
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
+
+Minor 38 (seeded hashing, #3119) appends HostInvoke native **246**
+(`hash_combine`, `prelude::hash::combine`): the running hash of a tuple,
+record, array, derived `Hash` or `Option` / `Result` with the next part's
+hash mixed in under the process's hash seed (`machine/src/hash_seed.rs`).
+Native code computes it in place from the seed in its context
+(`NativeCtx::hash_seed`). An 8.37 archive loads unchanged: it never names
+it, and its own bodies keep the old `((h & M) * 31) ^ x` combiner.
 
 Minor 37 (`float32`, [float32.md](float32.md)) appends MIR cast kind 3,
 `RoundF32` (an `f64` rounded to the nearest single and widened back), to
