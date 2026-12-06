@@ -97,7 +97,14 @@ on the libffi call and on native code's direct call
 a tag, not an object address. So a vertex buffer built as a
 `Vec<float32>` goes to `glBufferData`-style APIs with no conversion.
 
-Native code has no in-place view of `f32` storage yet: its loads, stores
-and pushes on such an array take the runtime helpers (`coil_native_view`
-answers no view), which is correct but slower than a word array's inline
-path.
+Native code reads and writes such an array in place through a singles
+view (`machine::VIEW_SINGLES`, `-3`): `coil_native_view` and the inline
+view (`ArraySlots::singles_*`) give its `f32` pointer and length. An
+`Index` whose result is a number loads the single and widens it; a
+`StoreIndex` of a number demotes it and stores it when it widens back to
+the same bits, else takes the helper, after which every singles view is
+taken again (the store may have moved the storage to words). Pushes,
+lane loops and vector loops on `f32` storage still take the runtime.
+`examples/perf/float32_vec_scale.coil` is the hit bench (0.54 s to 0.35 s
+on a 1M-element scale-and-sum, 50 passes); what is left there is the
+`RoundF32` round trips of `float32` arithmetic, not the storage.
