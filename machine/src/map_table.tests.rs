@@ -75,7 +75,7 @@ fn a_new_table_has_room_for_its_count() {
         let t = Ix::new(&mut heap, n);
         let words = ints(&heap, t.ix);
         assert_eq!(words.len(), HEADER + 2 * cap, "n={n}");
-        assert_eq!(&words[..HEADER], &[cap as i64 - 1, 0, 0, 0]);
+        assert_eq!(&words[..HEADER], &[cap as i64 - 1, 0, 0, crate::hash_seed::seed() as i64]);
     }
 }
 
@@ -195,4 +195,54 @@ fn a_malformed_table_finds_nothing_and_adds_nothing() {
         assert!(host_map_live(&mut heap, &[ix, Value::from(0i64)]).bits() == 0);
         assert_eq!(ints(&heap, ix), bad.to_vec());
     }
+}
+
+/// The longest run of occupied cells: how far the worst probe walks.
+fn longest_run(words: &[i64], cap: usize) -> usize {
+    let (mut best, mut run) = (0, 0);
+    for i in 0..2 * cap {
+        if words[HEADER + 2 * (i % cap) + 1] != 0 {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
+}
+
+/// Keys whose hashes the old fold sent to one cell (multiples of
+/// 2^22 + 64, #3119) and small coordinate hashes (`(x * 31) ^ y`) spread
+/// over the table: no long runs of occupied cells.
+#[test]
+fn clustered_hashes_spread_over_the_cells() {
+    let mut heap = Heap::default();
+    for keys in [(1..=4000).map(|i| i * 4_194_368).collect::<Vec<i64>>(), (0..60).flat_map(|x| (0..60).map(move |y| (x * 31) ^ y)).collect()] {
+        let mut t = Ix::new(&mut heap, 0);
+        for &k in &keys {
+            t.upsert(&mut heap, k);
+        }
+        let cap = t.cap(&heap);
+        let run = longest_run(&ints(&heap, t.ix), cap);
+        assert!(run < 64, "longest run {run} of {cap} cells");
+    }
+}
+
+/// A table probes with the seed in its own header, whatever the process's
+/// seed is: a table made under another seed still finds its keys, and
+/// keeps that seed when it grows.
+#[test]
+fn a_table_probes_with_its_own_seed() {
+    let mut heap = Heap::default();
+    let mut words = fresh(8, 8, crate::hash_seed::seed() ^ 0xABCD);
+    words.truncate(HEADER + 16);
+    let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
+    let mut t = Ix { ix: Value::from(obj.addr()), keys: Vec::new() };
+    for k in 0..100 {
+        t.upsert(&mut heap, k * 7);
+    }
+    for k in 0..100 {
+        assert_eq!(t.find(&mut heap, k * 7), k, "key {}", k * 7);
+    }
+    assert_eq!(ints(&heap, t.ix)[SEED] as u64, crate::hash_seed::seed() ^ 0xABCD);
 }

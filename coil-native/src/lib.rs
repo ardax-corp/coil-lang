@@ -9405,15 +9405,18 @@ impl<'a> Lower<'a> {
         [ptr, len, cap, mask]
     }
 
-    /// `map_table::home(h, mask)`: the probe start.
-    fn map_home(&mut self, h: cranelift_codegen::ir::Value, mask: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
-        let s32 = self.b.ins().iconst(types::I64, 32);
-        let hi = self.b.ins().sshr(h, s32);
-        let h = self.b.ins().bxor(h, hi);
-        let s16 = self.b.ins().iconst(types::I64, 16);
-        let hi = self.b.ins().sshr(h, s16);
-        let h = self.b.ins().bxor(h, hi);
-        self.b.ins().band(h, mask)
+    /// `map_table::home(h, seed, mask)`: the probe start, from the seed in
+    /// the table's header at `p` (`machine::hash_seed::mix`: the folded
+    /// 128-bit product of `h ^ seed` and `MIX_K`).
+    fn map_home(&mut self, p: cranelift_codegen::ir::Value, h: cranelift_codegen::ir::Value, mask: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let t = MemFlagsData::trusted();
+        let seed = self.b.ins().load(types::I64, t, p, machine::map_table::SEED as i32 * 8);
+        let x = self.b.ins().bxor(h, seed);
+        let k = self.b.ins().iconst(types::I64, machine::hash_seed::MIX_K as i64);
+        let lo = self.b.ins().imul(x, k);
+        let hi = self.b.ins().umulhi(x, k);
+        let m = self.b.ins().bxor(lo, hi);
+        self.b.ins().band(m, mask)
     }
 
     /// A map table op, a string hash, in place, with the host call as its
@@ -9608,7 +9611,7 @@ impl<'a> Lower<'a> {
                     }
                     None => None,
                 };
-                let start = self.map_home(h, mask);
+                let start = self.map_home(p, h, mask);
                 // The probe: `(cell, cells seen, first tombstone or -1)`.
                 let (head, body, cand, next, empty) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
                 for blk in [head, next] {
