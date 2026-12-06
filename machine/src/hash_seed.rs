@@ -62,6 +62,37 @@ pub fn combine(acc: i64, h: i64, seed: u64) -> i64 {
     (fold_mul(acc as u64 ^ seed ^ MIX_K, h as u64 ^ combine_key(seed)) >> COMBINE_SHIFT) as i64
 }
 
+/// `bytes` hashed under `seed`, as a string's `hash()` is: 8 bytes per
+/// folded multiply by the secret [`combine_key`], from `seed ^ MIX_K ^ len`,
+/// the last 1 to 8 bytes read as one word (overlapping the previous chunk
+/// when the string is longer than 8; a string of 4 to 7 bytes as two
+/// overlapping 4-byte halves, of 1 to 3 as its first, middle and last
+/// byte), its low 32 bits kept (the string caches 32). Equal bytes hash
+/// equal within a run; which strings collide depends on the seed.
+#[must_use]
+pub fn hash_bytes(bytes: &[u8], seed: u64) -> u32 {
+    let n = bytes.len();
+    let key = combine_key(seed);
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+    let half = |at: usize| u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")));
+    let mut a = seed ^ MIX_K ^ n as u64;
+    let mut i = 0;
+    while i + 8 < n {
+        a = fold_mul(a ^ word(i), key);
+        i += 8;
+    }
+    let tail = if n >= 8 {
+        word(n - 8)
+    } else if n >= 4 {
+        half(0) | half(n - 4) << 32
+    } else if n > 0 {
+        u64::from(bytes[0]) | u64::from(bytes[n / 2]) << 8 | u64::from(bytes[n - 1]) << 16
+    } else {
+        0
+    };
+    fold_mul(a ^ tail, key) as u32
+}
+
 /// `hash_combine(acc, h)` under the process's seed.
 pub fn host_hash_combine(_heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
     common::Value::from(combine(args[0].as_int(), args[1].as_int(), seed()))
@@ -117,6 +148,27 @@ mod tests {
             assert_eq!(pairs.len(), 200 * 200);
         }
         assert_ne!(combine(combine(0, 0, 7), 31, 7), combine(combine(0, 1, 7), 0, 7));
+    }
+
+    /// Strings that share a prefix, differ in one byte, or only in length
+    /// get distinct hashes; each length class reads every byte.
+    #[test]
+    fn hash_bytes_separates_near_strings() {
+        let seed = 0x5EED;
+        let words: Vec<String> = (0..20_000).map(|i| format!("key{i}")).collect();
+        let hs: std::collections::HashSet<u32> = words.iter().map(|w| hash_bytes(w.as_bytes(), seed)).collect();
+        assert!(hs.len() > 19_990, "{}", hs.len());
+        let base = b"abcdefghijklmnopqrstuvwxyz0123456789".to_vec();
+        for n in 0..base.len() {
+            let h = hash_bytes(&base[..n], seed);
+            for at in 0..n {
+                let mut b = base[..n].to_vec();
+                b[at] ^= 1;
+                assert_ne!(hash_bytes(&b, seed), h, "length {n}, byte {at}");
+            }
+        }
+        assert_ne!(hash_bytes(b"", seed), hash_bytes(b"\0", seed));
+        assert_ne!(hash_bytes(b"ab", seed), hash_bytes(b"ab", seed ^ 1));
     }
 
     /// A combined hash is never negative and stays below 2^53.

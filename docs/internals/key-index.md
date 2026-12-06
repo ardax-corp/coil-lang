@@ -184,7 +184,11 @@ any two pairs a xor of 31 apart; now which part lists collide depends on
 the seed. Staying below 2^53 lets a hand-written `Hash` do `h * 31 + x` on
 a combined hash without overflowing. A derived class starts from its first
 field's hash, an enum from its variant index, a tuple from its first item,
-an array from `0`. Native code computes it in place, with the seed from
+an array from `0`. A string hashes its bytes under the seed too
+(`hash_seed::hash_bytes`: 8 bytes per folded multiply by
+`rotl(seed, 32) ^ COMBINE_K`, its low 32 bits cached in the string), in
+place of 32-bit FNV-1a, which took a multiply per byte and collided for
+chosen inputs. Native code computes `hash_combine` in place, with the seed from
 `NativeCtx::hash_seed`; the MIR interpreter calls the host native. Being
 seeded, `hash_combine` is `HOST` (never folded at compile time), and a
 hash differs from run to run.
