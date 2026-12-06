@@ -66,6 +66,7 @@ jobs:
             base-devel
             python
             mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-lld
             mingw-w64-ucrt-x86_64-libffi
             mingw-w64-ucrt-x86_64-pkgconf
       - name: Configure pkg-config

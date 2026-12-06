@@ -8,8 +8,12 @@
 # std optimized for size, and no unwind tables (the runtime is
 # `panic = "abort"`). A hello world shrinks by about 300 KB with the same
 # instruction counts (docs/internals/native.md, "Size and speed").
-# Elsewhere (macOS and Windows until it is measured there), or with
-# COIL_RT_PLAIN=1, it is a plain `cargo build`.
+# On windows-gnu, whose target puts every function of a crate in one
+# section, it is built with a section per function (`-Zfunction-sections`,
+# through RUSTC_BOOTSTRAP=1): with lld, `coil package` then drops the
+# runtime code a program does not reach (the release runtime linked with no
+# FFI: 1.55 MB -> 0.73 MB stripped). Elsewhere (macOS), or with COIL_RT_PLAIN=1, it is a plain
+# `cargo build`.
 #
 # Needs `rustup component add rust-src` for the rebuilt std.
 set -eu
@@ -26,6 +30,20 @@ if [ "${COIL_RT_PLAIN:-0}" = 1 ]; then
 fi
 
 if [ "$small" = 0 ]; then
+  case "$host" in
+    *-windows-gnu*)
+      if [ "${COIL_RT_PLAIN:-0}" != 1 ]; then
+        # Its own target dir: other flags would rebuild every crate of the
+        # workspace build.
+        RUSTC_BOOTSTRAP=1 RUSTFLAGS="${RUSTFLAGS:-} -Zfunction-sections=yes" \
+          cargo build --release -p coil-rt --target-dir "$target_dir/rt-sections"
+        mkdir -p "$target_dir/release"
+        cp "$target_dir/rt-sections/release/libcoil_rt.a" "$target_dir/release/libcoil_rt.a"
+        echo "built $target_dir/release/libcoil_rt.a (a section per function)"
+        exit 0
+      fi
+      ;;
+  esac
   cargo build --release -p coil-rt
   exit 0
 fi

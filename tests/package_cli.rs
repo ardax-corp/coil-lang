@@ -601,7 +601,14 @@ fn build_coil_rt_once(coil_bin: &Path) -> PathBuf {
     let mut args = coil_embed_build_args(&target_dir, &profile_dir);
     let at = args.iter().position(|a| a == "coil-embed").expect("package arg");
     args[at] = "coil-rt".into();
-    let status = Command::new("cargo").args(&args).status().expect("spawn cargo build -p coil-rt");
+    let mut cargo = Command::new("cargo");
+    cargo.args(&args);
+    // A section per function, as `scripts/build_runtime.sh` builds it there:
+    // the windows-gnu target has none.
+    if cfg!(all(windows, target_env = "gnu")) {
+        cargo.env("RUSTC_BOOTSTRAP", "1").env("RUSTFLAGS", "-Zfunction-sections=yes");
+    }
+    let status = cargo.status().expect("spawn cargo build -p coil-rt");
     let lib = target_dir.join(&profile_dir).join("libcoil_rt.a");
     assert!(status.success() && lib.is_file(), "libcoil_rt.a missing at {}", lib.display());
     lib
