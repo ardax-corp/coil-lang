@@ -738,16 +738,16 @@ extern "sum" {
     fn apply_f32_cb(fn(float32 a, float32 b) -> float32 cb, float32 a, float32 b) -> float32;
 }
 
-fn eight(int a, float b, float c, int d, bool e, int f, int g, int h) -> float {
+fn eight(int a, float b, float32 c, int d, bool e, int f, int g, int h) -> float {
     let k = if e {
         100
     } else {
         0
     };
-    return (a + d + f + g + h + k) as float + b + c;
+    return (a + d + f + g + h + k) as float + b + c as float;
 }
 
-fn mul(float a, float b) -> float {
+fn mul(float32 a, float32 b) -> float32 {
     return a * b;
 }
 

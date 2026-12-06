@@ -1,5 +1,5 @@
-// `ffi::types::Float32Buf`: C `float` elements, each a `float` in Coil
-// rounded to 32 bits when stored, four bytes each.
+// `ffi::types::Float32Buf`: C `float` elements, each a `float32` in Coil,
+// four bytes each. `%f` prints the exact value of a single.
 // @output 3 0.0 1.5 -2.25 0.10000000149011612 12 [1.5, 0.0, 8.0] 0 0 192 63\n
 use ffi::types::Float32Buf;
 use io::sync::println;

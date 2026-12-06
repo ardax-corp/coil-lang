@@ -149,11 +149,13 @@ class Bytes {}
 /// separately. Argument only.
 class ConstBytes {}
 
-/// FFI tag for a 32-bit float (C `float`), passed from and returned as `float`.
+/// FFI tag for a 32-bit float (C `float`), passed from and returned as a
+/// Coil `float32`.
 ///
-/// Written `float32` in an `extern` block or an `extern struct` field. A
-/// Coil `float` is rounded to the nearest 32-bit float for an argument or a
-/// field, and a result or field read back is widened exactly.
+/// Written `float32` in an `extern` block or an `extern struct` field. The
+/// value crosses as it is, with no rounding either way; a `float` converts
+/// with `as float32`. A `float32` passed to a C variadic `...` goes as a
+/// `double`, as C promotes it.
 ///
 /// # Examples
 ///

@@ -8,8 +8,7 @@ use prelude::ffi::{f32_bits, f32_from_bits};
 
 /// A buffer of 32-bit C `float`s that C reads and writes as a `float *`.
 ///
-/// Each element is a `float` in Coil, rounded to 32 bits when it is
-/// stored. Pass the buffer to C through a `Bytes` parameter (or
+/// Each element is a `float32` in Coil. Pass the buffer to C through a `Bytes` parameter (or
 /// `ConstBytes` for one C only reads) as `buf.bytes()` in the call itself:
 /// C gets a pointer to the elements, no copy, and its writes land in the
 /// buffer.
@@ -45,8 +44,8 @@ impl Float32Buf {
         return new Float32Buf(data);
     }
 
-    /// A buffer of `values`, each rounded to a C `float`.
-    pub static fn from(Vec<float> values) -> Float32Buf {
+    /// A buffer of `values`.
+    pub static fn from(Vec<float32> values) -> Float32Buf {
         let buf = Float32Buf::new(values.len());
         for i in 0..values.len() {
             buf.set(i, values[i]);
@@ -59,29 +58,29 @@ impl Float32Buf {
         return self.data.len() / 4;
     }
 
-    /// Element `i`, widened to a `float`; panics past the end.
-    pub fn get(int i) -> float {
+    /// Element `i`; panics past the end.
+    pub fn get(int i) -> float32 {
         let at = i * 4;
         let b0 = self.data[at] as int;
         let b1 = self.data[at + 1] as int;
         let b2 = self.data[at + 2] as int;
         let b3 = self.data[at + 3] as int;
-        return f32_from_bits(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        return f32_from_bits(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as float32;
     }
 
-    /// Store `v`, rounded to a C `float`, at element `i`; panics past the end.
-    pub fn set(int i, float v) {
+    /// Store `v` at element `i`; panics past the end.
+    pub fn set(int i, float32 v) {
         let at = i * 4;
-        let bits = f32_bits(v);
+        let bits = f32_bits(v as float);
         self.data[at] = (bits & 255) as byte;
         self.data[at + 1] = ((bits >> 8) & 255) as byte;
         self.data[at + 2] = ((bits >> 16) & 255) as byte;
         self.data[at + 3] = ((bits >> 24) & 255) as byte;
     }
 
-    /// The elements, each widened to a `float`.
-    pub fn to_vec() -> Vec<float> {
-        let out: Vec<float> = Vec::new();
+    /// The elements.
+    pub fn to_vec() -> Vec<float32> {
+        let out: Vec<float32> = Vec::new();
         for i in 0..self.len() {
             out.push(self.get(i));
         }

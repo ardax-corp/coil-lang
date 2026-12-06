@@ -41,6 +41,6 @@ fn main() {
         format(" %i %i %i", widen32(trunc32(-1)), widen32(trunc32(4294967297)), low_byte(-1)),
     );
     let _ = print(format(" %i %i", widen_u16(-1), sized_mix(-3, 4000000000, -7)));
-    // A 32-bit C float is a `float` in coil, narrowed and widened likewise.
+    // A 32-bit C float is a `float32` in coil, passed as it is.
     let _ = print(format(" %f %f", half32(3.0), widen_f32(0.1)));
 }
