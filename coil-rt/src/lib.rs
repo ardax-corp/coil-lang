@@ -77,10 +77,37 @@ fn linked_package() -> (&'static [u8], Option<&'static coil_cli::FfiLink>) {
     (package, ffi)
 }
 
+/// The program's argv, from `main`'s. std reads argv itself only on glibc
+/// (an `.init_array` hook), macOS and Windows: in a staticlib whose `main`
+/// is C's, `std::env::args()` is empty on musl (#3145). Windows keeps
+/// std's, which decodes the UTF-16 command line.
+#[cfg(unix)]
+fn program_args(argc: i32, argv: *const *const u8) {
+    if argv.is_null() || argc <= 0 {
+        return;
+    }
+    let args = (0..argc as usize)
+        .map(|i| {
+            // SAFETY: `main`'s argv holds `argc` NUL-terminated strings.
+            let p = unsafe { *argv.add(i) };
+            if p.is_null() {
+                return String::new();
+            }
+            // SAFETY: as above.
+            unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_string_lossy().into_owned()
+        })
+        .collect();
+    machine::env::set_program_args(args);
+}
+
+#[cfg(not(unix))]
+fn program_args(_argc: i32, _argv: *const *const u8) {}
+
 /// A Coil program's entry: the `main` the AOT object defines (when the
 /// program has one) calls it.
 #[unsafe(no_mangle)]
-pub extern "C" fn coil_rt_main(_argc: i32, _argv: *const *const u8) -> i32 {
+pub extern "C" fn coil_rt_main(argc: i32, argv: *const *const u8) -> i32 {
+    program_args(argc, argv);
     if let Err(e) = install_linked() {
         eprintln!("coil: {e}");
         exit(1);
