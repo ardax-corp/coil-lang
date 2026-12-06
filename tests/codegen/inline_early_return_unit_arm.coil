@@ -2,6 +2,7 @@
 // forwards to a method: the arms meeting after the splice are a unit and a
 // call's word, which used to be an internal error "arm value" (#3117).
 use tests::assert;
+
 readonly class Box {
     pub w: float,
 }
