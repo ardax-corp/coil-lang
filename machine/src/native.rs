@@ -124,11 +124,16 @@ pub struct NativeCtx {
     /// [`coil_native_fn_entry`]; native code enters a hit's body as it
     /// does a code offset's.
     pub fn_cache: [[u64; 2]; FN_CACHE_SLOTS],
+    /// The process's hash seed (`crate::hash_seed::seed`), which inline
+    /// `hash_combine` mixes with.
+    pub hash_seed: u64,
 }
 
 /// Slots of [`NativeCtx::fn_cache`].
 pub const FN_CACHE_SLOTS: usize = 16;
 pub const NATIVE_CTX_FN_CACHE: i32 = std::mem::offset_of!(NativeCtx, fn_cache) as i32;
+/// Byte offset of [`NativeCtx::hash_seed`].
+pub const NATIVE_CTX_HASH_SEED: i32 = std::mem::offset_of!(NativeCtx, hash_seed) as i32;
 
 /// [`NativeCtx::gen_homes`] of a generator frame without homes: it owns
 /// nothing while suspended.
@@ -196,7 +201,6 @@ pub const NATIVE_CTX_HAS_FINALIZERS: i32 = std::mem::offset_of!(NativeCtx, has_f
 /// Byte offset of [`NativeCtx::calls`].
 pub const NATIVE_CTX_CALLS: i32 = std::mem::offset_of!(NativeCtx, calls) as i32;
 
-pub use crate::memory::{FNV_BASIS, FNV_PRIME};
 pub use crate::memory::{ArraySlots, InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, StringSlots, array_slots, inline_object, product_slots, layout_fingerprint, string_alloc, string_free, string_slots};
 
 /// Byte offsets of [`NativeCtx::alloc_counts`] and [`NativeCtx::alloc_bumps`].
@@ -494,6 +498,7 @@ impl NativeCtx {
             fast: std::ptr::null(),
             fast_len: 0,
             fn_cache: [[0; 2]; FN_CACHE_SLOTS],
+            hash_seed: crate::hash_seed::seed(),
         }
     }
 

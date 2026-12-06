@@ -669,10 +669,14 @@ strings. An upsert runs in place only where pushes may be written in place
   (`string_slots`: the kind byte, `ObjString`'s hash word and its "set"
   bit). When it is not cached yet (a string just built, lowered or split)
   it takes the bytes from `coil_native_str_view` (a leaf helper, no host
-  call), runs FNV-1a over them in place (`machine::native::FNV_BASIS` /
-  `FNV_PRIME`, as `ObjString::hash`) and caches `HASH_SET | h` in the
-  header as `ObjString::hash_code` does. Only a word that is not a string
-  object itself calls the native.
+  call), hashes them in place under the seed in `NativeCtx::hash_seed`,
+  8 bytes per folded multiply (`inline_hash_bytes`, as
+  `machine::hash_seed::hash_bytes` and so `ObjString::hash`), and caches
+  `HASH_SET | h` in the header as `ObjString::hash_code` does. Only a word that
+  is not a string object itself calls the native.
+- `hash_combine` (a tuple's, record's or derived `Hash`'s parts) is two
+  xors, a rotate, `imul` / `umulhi` and a shift in place, with the seed
+  from `NativeCtx::hash_seed` (`machine::hash_seed::combine`).
 
 `layout_fingerprint` covers `string_slots`.
 

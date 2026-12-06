@@ -16,7 +16,7 @@ use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 pub const ARCHIVE_MAJOR: u16 = 8;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 38;
+pub const ARCHIVE_MINOR: u16 = 39;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -61,7 +61,7 @@ pub const WORD_POINTER: u8 = 2;
 /// element. Runtimes that predate it ignore the stamp (elements stay words).
 pub const WORD_BYTE: u8 = 3;
 
-/// Array element kind only (`MakeArrayK`, archive 8.38): every element is
+/// Array element kind only (`MakeArrayK`, archive 8.39): every element is
 /// a `float32`, so the runtime may store the array one `f32` per element.
 /// It does not fit the two bits of a [`PackedKinds`] word: only an
 /// array's own kind carries it. Runtimes that predate it read the low two

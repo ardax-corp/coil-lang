@@ -79,6 +79,10 @@ pub const PRELUDE_THREAD_MODULE: &str = "prelude::thread";
 /// (`ffi::types::Float32Buf`, in Coil) stores C `float`s with.
 pub const PRELUDE_FFI_MODULE: &str = "prelude::ffi";
 
+/// The seeded hash combiner the core prelude's `hash_combine` (and so
+/// every tuple, record and derived `Hash`) mixes part hashes with.
+pub const PRELUDE_HASH_MODULE: &str = "prelude::hash";
+
 /// Prelude callables exported from virtual modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreludeFn {
@@ -971,6 +975,8 @@ impl VirtualModules {
                 ("f32_from_bits", common::FFI_F32_FROM_BITS_NATIVE),
             ]),
         );
+
+        modules.insert(PRELUDE_HASH_MODULE, host_exports(&[("combine", common::HASH_COMBINE_NATIVE)]));
 
         modules.insert(
             PRELUDE_PROCESS_MODULE,

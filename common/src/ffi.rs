@@ -38,7 +38,7 @@ pub mod tag {
     /// the extern call gave it, which a closure callback is called through.
     /// Never bare, so it sits above [`LAST`].
     pub const USERDATA: u32 = 19;
-    /// A `float32` buffer (`Vec<float32>`, archive 8.38): passed as
+    /// A `float32` buffer (`Vec<float32>`, archive 8.39): passed as
     /// `float *`, its `f32` storage lent in place or a copy written back.
     /// Never written by name: an `extern` parameter typed `Vec<float32>`
     /// gets it, so it is not a variant of `ffi::types` and sits above
