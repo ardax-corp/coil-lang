@@ -27,11 +27,16 @@ pub fn fold_mul(a: u64, b: u64) -> u64 {
 }
 
 /// `h` spread under `seed`: every bit of `h` reaches the low bits a table
-/// masks.
+/// masks. Two folded multiplies, the seed xored in before each: the folded
+/// product of `h ^ seed` and [`MIX_K`], xored with the seed turned half way
+/// round, folded with [`COMBINE_K`]. One multiply was not enough (#3133):
+/// for about 1 seed in 100 the xor turned an arithmetic stride of keys into
+/// products whose middle bits (a map table's home) bunched into one run of
+/// cells, so every insert and lookup walked it.
 #[inline(always)]
 #[must_use]
 pub fn mix(h: i64, seed: u64) -> u64 {
-    fold_mul(h as u64 ^ seed, MIX_K)
+    fold_mul(fold_mul(h as u64 ^ seed, MIX_K) ^ seed.rotate_left(32), COMBINE_K)
 }
 
 /// The second multiplier word's constant in [`combine`]: 2^64 / π, odd.

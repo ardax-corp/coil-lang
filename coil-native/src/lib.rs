@@ -10019,8 +10019,9 @@ impl<'a> Lower<'a> {
 
     /// `map_table::tag(h, seed)` from the seed in the table's header at
     /// `p` (`machine::hash_seed::mix`: the folded 128-bit product of
-    /// `h ^ seed` and `MIX_K`, its high 32 bits), and the probe start, the
-    /// tag's low bits.
+    /// `h ^ seed` and `MIX_K`, xored with `rotl(seed, 32)` and folded with
+    /// `COMBINE_K`, its high 32 bits), and the probe start, the tag's low
+    /// bits.
     fn map_home(
         &mut self,
         p: cranelift_codegen::ir::Value,
@@ -10031,6 +10032,12 @@ impl<'a> Lower<'a> {
         let seed = self.b.ins().load(types::I64, t, p, machine::map_table::SEED as i32 * 8);
         let x = self.b.ins().bxor(h, seed);
         let k = self.b.ins().iconst(types::I64, machine::hash_seed::MIX_K as i64);
+        let lo = self.b.ins().imul(x, k);
+        let hi = self.b.ins().umulhi(x, k);
+        let m = self.b.ins().bxor(lo, hi);
+        let turned = self.b.ins().rotl_imm_u(seed, 32);
+        let x = self.b.ins().bxor(m, turned);
+        let k = self.b.ins().iconst(types::I64, machine::hash_seed::COMBINE_K as i64);
         let lo = self.b.ins().imul(x, k);
         let hi = self.b.ins().umulhi(x, k);
         let m = self.b.ins().bxor(lo, hi);

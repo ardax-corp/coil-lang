@@ -211,20 +211,41 @@ fn longest_run(words: &[i64], cap: usize) -> usize {
     best
 }
 
+/// An empty table that probes with `seed`, whatever the process's seed is.
+fn table_with_seed(heap: &mut Heap, seed: u64) -> Ix {
+    let mut words = fresh(8, 8, seed);
+    words.truncate(HEADER + 8);
+    let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
+    Ix { ix: Value::from(obj.addr()), keys: Vec::new() }
+}
+
 /// Keys whose hashes the old fold sent to one cell (multiples of
-/// 2^22 + 64, #3119) and small coordinate hashes (`(x * 31) ^ y`) spread
-/// over the table: no long runs of occupied cells.
+/// 2^22 + 64, #3119), small coordinate hashes (`(x * 31) ^ y`), and
+/// power-of-two and odd strides spread over the table under every seed in
+/// a fixed list: no long runs of occupied cells. The list holds the seeds
+/// under which a single seeded multiply piled the #3119 stride into one
+/// run of up to 1920 cells (#3133), so the check does not depend on the
+/// process's seed.
 #[test]
 fn clustered_hashes_spread_over_the_cells() {
-    let mut heap = Heap::default();
-    for keys in [(1..=4000).map(|i| i * 4_194_368).collect::<Vec<i64>>(), (0..60).flat_map(|x| (0..60).map(move |y| (x * 31) ^ y)).collect()] {
-        let mut t = Ix::new(&mut heap, 0);
-        for &k in &keys {
-            t.upsert(&mut heap, k);
+    let families: Vec<Vec<i64>> = vec![
+        (1..=4000).map(|i| i * 4_194_368).collect(),
+        (0..60).flat_map(|x| (0..60).map(move |y| (x * 31) ^ y)).collect::<std::collections::BTreeSet<i64>>().into_iter().collect(),
+        (0..4000).map(|i| i << 32).collect(),
+        (0..4000).map(|i| i * 1000).collect(),
+    ];
+    let seeds = [0xe69b_ae29_f652_d008, 0xe585_552f_ac95_4ab5, 0xd37c_9961_1d77_5b7c, 0, 1, 0xDEAD_BEEF, u64::MAX, 0x5EED];
+    for seed in seeds {
+        for keys in &families {
+            let mut heap = Heap::default();
+            let t = table_with_seed(&mut heap, seed);
+            for &k in keys {
+                host_map_add(&mut heap, &[t.ix, Value::from(k)]);
+            }
+            let cap = t.cap(&heap);
+            let run = longest_run(&ints(&heap, t.ix), cap);
+            assert!(run < 64, "seed {seed:#x}: longest run {run} of {cap} cells");
         }
-        let cap = t.cap(&heap);
-        let run = longest_run(&ints(&heap, t.ix), cap);
-        assert!(run < 64, "longest run {run} of {cap} cells");
     }
 }
 
@@ -234,10 +255,7 @@ fn clustered_hashes_spread_over_the_cells() {
 #[test]
 fn a_table_probes_with_its_own_seed() {
     let mut heap = Heap::default();
-    let mut words = fresh(8, 8, crate::hash_seed::seed() ^ 0xABCD);
-    words.truncate(HEADER + 8);
-    let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
-    let mut t = Ix { ix: Value::from(obj.addr()), keys: Vec::new() };
+    let mut t = table_with_seed(&mut heap, crate::hash_seed::seed() ^ 0xABCD);
     for k in 0..100 {
         t.upsert(&mut heap, k * 7);
     }

@@ -165,8 +165,11 @@ generated code.
 A table never places a key at the low bits of its hash: a map table's home
 is the low bits of its tag, the high 32 bits of
 `machine::hash_seed::mix(h, seed)` (a `key_index` table's, the low bits of
-`mix` itself), the folded 128-bit product of `h ^ seed` and an odd constant
-(`MIX_K`). Hashes that differ only in high
+`mix` itself): the folded 128-bit product of `h ^ seed` and an odd constant
+(`MIX_K`), xored with `rotl(seed, 32)` and folded again with `COMBINE_K`.
+One multiply was not enough (#3133): for about 1 seed in 100 a stride of
+keys came out of it with bunched middle bits and filled one run of up to
+1920 cells. Hashes that differ only in high
 bits (float bit patterns), by a power-of-two stride, or by small amounts
 (tuple and derived hashes of small fields) still spread, and nobody who does
 not know the seed can choose keys that share one run of cells (#3119:
@@ -178,8 +181,9 @@ or `0x` hex) to repeat a run. A map table stores the seed it was made with
 in `ix[3]` and probes with that one, also after it grows, so a table always
 reads back what it was filled with. A `key_index` table uses the process's
 seed: no `const` can hold one, so it never outlives the process. Native
-code mixes in place (`coil-native` `map_home`: `imul` and `umulhi` of the
-key's hash xored with `ix[3]`).
+code mixes in place (`coil-native` `map_home`: two `imul` and `umulhi`
+folds, of the key's hash xored with `ix[3]`, then of that xored with
+`ix[3]` turned).
 
 The hashes themselves are seeded too, so equal-hash keys cannot be picked
 either. A tuple, record, array, derived `Hash` and `Option` / `Result`
