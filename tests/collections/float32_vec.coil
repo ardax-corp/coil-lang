@@ -170,3 +170,38 @@ test("a vector loop sums and folds float32 storage") {
     assert!(total == expect);
     assert!(top == ((0.8 as float32 - 0.3) as float));
 }
+
+// A `float32` accumulator rounds after every step, as C `float` does, so a
+// vector loop folding into one gives the single, not the `float` sum.
+test("a float32 running sum and product round every step") {
+    let v: Vec<float32> = Vec::with_capacity(1000);
+    let w: Vec<float32> = Vec::with_capacity(300);
+    let i = 0;
+    while i < 1000 {
+        v.push((i % 9) as float32 * 0.1 - 0.3);
+        if i < 300 {
+            w.push(1.0 + (i % 7) as float32 * 0.001);
+        }
+        i += 1;
+    }
+    let s: float32 = 0.25;
+    let k = 0;
+    while k < 1000 {
+        s += v[k];
+        k += 1;
+    }
+    let p: float32 = 1.0;
+    let j = 0;
+    while j < 300 {
+        p *= w[j];
+        j += 1;
+    }
+    let wide = 0.25;
+    for x in v {
+        wide = wide + (x as float);
+    }
+    // numpy.float32, step by step.
+    assert!((s as float) == 99.85009765625);
+    assert!((p as float) == 2.4475035667419434);
+    assert!((s as float) != wide);
+}
