@@ -4341,6 +4341,7 @@ impl<'a> Lower<'a> {
         };
         let fold_ok = match *fold {
             simd::REDUCE_ADD | simd::REDUCE_MUL => true,
+            simd::REDUCE_ADD32 | simd::REDUCE_MUL32 => float,
             simd::REDUCE_AND | simd::REDUCE_OR | simd::REDUCE_XOR => !float,
             k => (simd::REDUCE_TAKE..simd::REDUCE_TAKE + 6).contains(&k),
         };
@@ -4727,6 +4728,11 @@ impl<'a> Lower<'a> {
         match fold {
             simd::REDUCE_ADD if float => (self.b.ins().fadd(acc, x), None),
             simd::REDUCE_MUL if float => (self.b.ins().fmul(acc, x), None),
+            simd::REDUCE_ADD32 | simd::REDUCE_MUL32 => {
+                let r = if fold == simd::REDUCE_ADD32 { self.b.ins().fadd(acc, x) } else { self.b.ins().fmul(acc, x) };
+                let r = self.b.ins().fdemote(types::F32, r);
+                (self.b.ins().fpromote(types::F64, r), None)
+            }
             simd::REDUCE_ADD => {
                 let (r, of) = self.b.ins().sadd_overflow(acc, x);
                 (r, Some(of))
