@@ -1815,6 +1815,28 @@ struct ReduceShape {
     lane_ty: Type,
 }
 
+/// Which of the arrays a lane op may take as singles ([`Lower::singles_arrays`])
+/// to try in `f32` storage, one native loop each, after the all-words
+/// loop: every nonempty subset, largest first, so a loop mixing
+/// `Vec<float32>` and `Vec<float>` storage runs natively whichever of its
+/// arrays hold singles. Past [`MAX_SINGLES_SPLIT`] arrays only all of them.
+fn singles_layouts(arrays: &HashSet<ValueId>) -> Vec<HashSet<ValueId>> {
+    let mut all: Vec<ValueId> = arrays.iter().copied().collect();
+    all.sort_unstable();
+    if all.len() > MAX_SINGLES_SPLIT {
+        return vec![arrays.clone()];
+    }
+    let mut out: Vec<HashSet<ValueId>> = (1u32..1 << all.len())
+        .map(|m| all.iter().enumerate().filter(|(i, _)| m & (1 << i) != 0).map(|(_, a)| *a).collect())
+        .collect();
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    out
+}
+
+/// Most `float` arrays one lane op tries each mix of word and `f32`
+/// storage for ([`singles_layouts`]: `2^n - 1` loops).
+const MAX_SINGLES_SPLIT: usize = 3;
+
 /// Each array `e` loads, with the lane type it loads (`dense::TY_*`).
 fn lane_load_tys(e: &compiler::native_mir::VecExpr, out: &mut Vec<(ValueId, u8)>) {
     use compiler::native_mir::VecExpr;
@@ -4400,13 +4422,14 @@ impl<'a> Lower<'a> {
         // Arrays of `float32` read in place as singles, where the word
         // guard fails ([`Self::singles_arrays`]).
         let singles = if stores.is_empty() { self.singles_arrays(std::iter::once(term), stores) } else { None };
-        let try_singles = singles.as_ref().map(|_| self.b.create_block());
-        self.lanes_guard(f, &refs, lo, hi, try_singles.unwrap_or(slow));
+        let layouts = singles.map(|s| singles_layouts(&s)).unwrap_or_default();
+        let tries: Vec<Block> = layouts.iter().map(|_| self.b.create_block()).collect();
+        self.lanes_guard(f, &refs, lo, hi, tries.first().copied().unwrap_or(slow));
         let shape = ReduceShape { fold: *fold, float, lanewise, add, vec, lane_ty };
         self.reduce_loop(f, term, stores, &shape, lo, hi, acc0, exit, resume);
-        if let (Some(arrays), Some(b)) = (singles, try_singles) {
-            self.b.switch_to_block(b);
-            self.singles_guard(f, &refs, &arrays, lo, hi, slow);
+        for (k, arrays) in layouts.iter().enumerate() {
+            self.b.switch_to_block(tries[k]);
+            self.singles_guard(f, &refs, arrays, lo, hi, tries.get(k + 1).copied().unwrap_or(slow));
             self.reduce_loop(f, term, stores, &shape, lo, hi, acc0, exit, resume);
             self.lane_singles.clear();
         }
@@ -4806,20 +4829,15 @@ impl<'a> Lower<'a> {
                 lane_refs(value, false, &mut refs);
                 refs.push((*array, *off, true));
             }
-            match &singles {
-                Some(arrays) => {
-                    let try_singles = self.b.create_block();
-                    self.lanes_guard(f, &refs, lo, hi, try_singles);
-                    self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
-                    self.b.switch_to_block(try_singles);
-                    self.singles_guard(f, &refs, arrays, lo, hi, try_bytes);
-                    self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
-                    self.lane_singles.clear();
-                }
-                None => {
-                    self.lanes_guard(f, &refs, lo, hi, try_bytes);
-                    self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
-                }
+            let layouts = singles.as_ref().map(singles_layouts).unwrap_or_default();
+            let tries: Vec<Block> = layouts.iter().map(|_| self.b.create_block()).collect();
+            self.lanes_guard(f, &refs, lo, hi, tries.first().copied().unwrap_or(try_bytes));
+            self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
+            for (k, arrays) in layouts.iter().enumerate() {
+                self.b.switch_to_block(tries[k]);
+                self.singles_guard(f, &refs, arrays, lo, hi, tries.get(k + 1).copied().unwrap_or(try_bytes));
+                self.store_loop(f, stores, false, vec, lo, hi, rt, exit);
+                self.lane_singles.clear();
             }
         } else {
             self.b.ins().jump(try_bytes, &[]);
