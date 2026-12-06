@@ -855,6 +855,37 @@ fn aot_package_strips_symbols_as_asked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A program with no FFI call links none of the runtime's FFI code: the
+/// link drops the functions nothing reaches. On windows-gnu that takes lld
+/// and a runtime built with a section per function (`--gc-sections` under
+/// GNU ld keeps every function there: it keeps every `.pdata` entry).
+#[test]
+fn aot_package_drops_unreached_runtime_code() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let rt = build_matching_coil_rt(Path::new(&bin));
+    let dir = std::env::temp_dir().join(format!("coil_aot_gc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("app.coil");
+    std::fs::write(&entry, "use io::sync::println;\nfn main() {\n    let _ = println(\"no ffi\");\n}\n").unwrap();
+    let out = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let mut cmd = Command::new(&bin);
+    cmd.arg("package");
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    // The default keeps the symbol table, which names every function the
+    // executable keeps, and drops the debug info, which names the rest too.
+    cmd.arg(&entry).arg("-o").arg(&out).env("COIL_RT_LIB", &rt);
+    assert_linked_native_code(&cmd.output().expect("spawn coil package"));
+    let run = run_with_timeout(&out, 30);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "no ffi\n");
+    let image = std::fs::read(&out).unwrap();
+    // `machine::ffi::call::prepare_cif`: reached only through `coil_ffi_link`.
+    assert!(!image.windows(11).any(|w| w == b"prepare_cif"), "a program with no FFI call links the runtime's FFI code");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--link-static` links an `extern` block's library into the AOT
 /// executable: it runs with no shared library anywhere, and the interpreter runner
 /// cannot take one. Every library linked and every call direct (a
