@@ -230,7 +230,7 @@ fn table_with_seed(heap: &mut Heap, seed: u64) -> Ix {
 fn clustered_hashes_spread_over_the_cells() {
     let families: Vec<Vec<i64>> = vec![
         (1..=4000).map(|i| i * 4_194_368).collect(),
-        (0..60).flat_map(|x| (0..60).map(move |y| (x * 31) ^ y)).collect(),
+        (0..60).flat_map(|x| (0..60).map(move |y| (x * 31) ^ y)).collect::<std::collections::BTreeSet<i64>>().into_iter().collect(),
         (0..4000).map(|i| i << 32).collect(),
         (0..4000).map(|i| i * 1000).collect(),
     ];
@@ -238,9 +238,9 @@ fn clustered_hashes_spread_over_the_cells() {
     for seed in seeds {
         for keys in &families {
             let mut heap = Heap::default();
-            let mut t = table_with_seed(&mut heap, seed);
+            let t = table_with_seed(&mut heap, seed);
             for &k in keys {
-                t.upsert(&mut heap, k);
+                host_map_add(&mut heap, &[t.ix, Value::from(k)]);
             }
             let cap = t.cap(&heap);
             let run = longest_run(&ints(&heap, t.ix), cap);
