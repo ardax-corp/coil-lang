@@ -648,7 +648,10 @@ strings. An upsert runs in place only where pushes may be written in place
   long enough for the cells) and a candidate slot under the keys' length,
   or the op takes the host call. So a hand-made `Vec<int>` can never make
   native code read outside its storage.
-- The probe compares the cell's hash, then the key word. A string key
+- The probe loads one word per cell: `0` ends it, the high half is compared
+  with the key's tag (`map_table::tag`, from the mixed hash), and the low
+  half less one is the candidate slot. A find skips the tombstone test: a
+  tombstone's slot is past any keys `Vec`. Then the key word. A string key
   whose word differs calls `coil_native_map_str_eq`, a leaf helper with no
   context, on a hash match.
 - An upsert of an absent key writes the cell, the two counts and the slot's

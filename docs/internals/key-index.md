@@ -80,13 +80,18 @@ Source: `machine/src/map_table.rs`; native code's in-place ops are in
 | `ix[1]` | cells in use: live entries and tombstones |
 | `ix[2]` | live entries |
 | `ix[3]` | the seed its cells were placed with (`map_table::SEED`) |
-| `ix[4 .. 4 + 2cap]` | cells `{hash, ref}`: `ref` is `slot + 1`, `0` empty, `-1` a tombstone |
-| `ix[4 + 2cap ..]` | one word per slot, in insertion order: its cell, or `-1` once removed |
+| `ix[4 .. 4 + cap]` | cells, one word each: `tag << 32 \| ref`, `ref` is `slot + 1`; `0` empty, `0xFFFF_FFFF` (tag `0`, `ref` all ones) a tombstone |
+| `ix[4 + cap ..]` | one word per slot, in insertion order: its cell, or `-1` once removed |
 
-The hash sits beside the slot in the cell, so a probe compares hashes on the
-cell's own cache line and reads a key only when the hash matches. The slot
-words give liveness and remove-by-slot without a probe. Probing is linear
-from `home(h)` as above, under the seed in `ix[3]`. An insert that would take the cells past
+A key's tag is the high 32 bits of its hash mixed under the table's seed
+(`map_table::tag`), and its cell's home is the tag's low bits. A probe reads
+one word per cell (eight to a cache line) and reads a key only when the tags
+match, and growing places each cell again from its tag alone, with no key
+read. The slot words give liveness and remove-by-slot without a probe.
+Probing is linear from the home, under the seed in `ix[3]`. A table holds at
+most 2^32 cells and numbers at most 2^32 - 2 slots (`ref` stays under the
+tombstone's); past that `map_table` panics. Until #3119's step 4 each cell
+was two words, the full hash beside `ref`. An insert that would take the cells past
 half full, counting tombstones, rebuilds them at the size that keeps the
 live entries under half full (never smaller), keeping every slot's number.
 An insert reuses the first tombstone its probe passed. Only `map_compact`,
@@ -157,9 +162,11 @@ generated code.
 
 ## Seeds
 
-A table never places a key at the low bits of its hash: `home(h)` is the
-low bits of `machine::hash_seed::mix(h, seed)`, the folded 128-bit product
-of `h ^ seed` and an odd constant (`MIX_K`). Hashes that differ only in high
+A table never places a key at the low bits of its hash: a map table's home
+is the low bits of its tag, the high 32 bits of
+`machine::hash_seed::mix(h, seed)` (a `key_index` table's, the low bits of
+`mix` itself), the folded 128-bit product of `h ^ seed` and an odd constant
+(`MIX_K`). Hashes that differ only in high
 bits (float bit patterns), by a power-of-two stride, or by small amounts
 (tuple and derived hashes of small fields) still spread, and nobody who does
 not know the seed can choose keys that share one run of cells (#3119:
