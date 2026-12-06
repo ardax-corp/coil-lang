@@ -3503,8 +3503,20 @@ impl Checker {
                 }
                 // Build the record type in source order.
                 let mut record_fields: Vec<(String, Ty)> = Vec::with_capacity(fields.len());
+                // Where a record type is expected (an `extern struct`
+                // argument), each field's value is checked at its field's
+                // type, so a literal takes it (`{ x: 1.5 }` at `float32`).
+                let expected_fields = self.expected_here.clone().and_then(|exp| match apply_ty_prune(&self.subst, &exp) {
+                    Ty::Record { fields } => Some(fields),
+                    _ => None,
+                });
                 for f in fields {
+                    let prev_expected = self.current_expected.take();
+                    if let Some(t) = expected_fields.as_ref().and_then(|fs| fs.iter().find(|(n, _)| n == f.name)) {
+                        self.current_expected = Some(t.1.clone());
+                    }
                     let fty = self.infer(&f.value);
+                    self.current_expected = prev_expected;
                     let fty_pruned = apply_ty_prune(&self.subst, &fty);
                     record_fields.push((f.name.to_string(), fty_pruned));
                 }
@@ -4107,13 +4119,13 @@ impl Checker {
             }
             // An `extern struct` by value: the record `invoke` gives too.
             Some(common::tag::STRUCT) => self.ty_from_ffi_type_expr(t),
-            Some(common::tag::FLOAT32) => float(),
+            Some(common::tag::FLOAT32) => crate::typechecking::ty::float32(),
             _ if Self::extern_sized_int(t) => crate::typechecking::ty::int(),
             // A callback: a C `float` parameter or result is a `float`.
             _ => match t.1.as_ref() {
                 Expression::TypeFn { params, ret, .. } => {
                     let c_float = |this: &mut Self, t: &Output| match this.ffi_type_tag_from_output(t) {
-                        Some((common::tag::FLOAT32, _)) => float(),
+                        Some((common::tag::FLOAT32, _)) => crate::typechecking::ty::float32(),
                         _ => this.parse_type_name(t),
                     };
                     let mut tys = Vec::new();
@@ -4260,8 +4272,8 @@ impl Checker {
                 .as_ref()
                 .map(|r| match self.ffi_type_tag_from_output(r) {
                     Some((common::tag::STRUCT, _)) => self.ty_from_ffi_type_expr(r),
-                    // A C `float` is a coil `float`, widened at the call (#2997).
-                    Some((common::tag::FLOAT32, _)) => float(),
+                    // A C `float` is a coil `float32`, passed as it is.
+                    Some((common::tag::FLOAT32, _)) => crate::typechecking::ty::float32(),
                     _ if Self::extern_sized_int(r) => crate::typechecking::ty::int(),
                     _ => self.parse_type_name(r),
                 })
@@ -9627,7 +9639,9 @@ impl Checker {
         use common::tag;
         match ty {
             Ty::Con(n) => match n.to_ascii_lowercase().as_str() {
-                "float" => (tag::FLOAT, 0),
+                // A variadic C argument: a `float` passes as a `double`
+                // (C's default argument promotion), a `float32` too.
+                "float" | "float32" => (tag::FLOAT, 0),
                 "string" => (tag::STRING, 0),
                 "bool" => (tag::BOOL, 0),
                 "byte" | "uint8" => (tag::UINT8, 0),
@@ -9903,13 +9917,19 @@ impl Checker {
         {
             return ty;
         }
-        // Float literals coerce to `float32`, rounded.
-        if Self::is_float32_ty(&expected)
-            && matches!(&actual, Ty::Con(n) if n == crate::typechecking::ty::FLOAT)
-            && let Some(expr) = expr
-            && let Some(ty) = self.coerce_float_literal_to_float32(expr)
+        // Float literals coerce to `float32`, rounded: on their own, or as
+        // fields and items of a record or array literal at a type that has
+        // `float32` there (`{ x: 1.5 }` for an `extern struct`).
+        if let Some(expr) = expr
+            && let Some(ty) = self.float32_literal_retarget(&expected, &actual, expr)
         {
-            return ty;
+            if Self::is_float32_ty(&ty) {
+                return ty;
+            }
+            // The literal's other coercions (an array literal at a `Vec`)
+            // apply to its retargeted type; no float literal is left to
+            // retarget there.
+            return self.coerce_or_unify(&expected, &ty, Some(expr), range, context);
         }
         // Integer literals may coerce to `byte` when in range 0..=255.
         if Self::is_byte_ty(&expected)
@@ -10132,6 +10152,54 @@ impl Checker {
             self.retarget_float32_literal(expr);
         }
         Some(ty)
+    }
+
+    /// `expr`'s type once its float literals that stand where `expected`
+    /// has a `float32` are retargeted to `float32` ([`Self::coerce_float_literal_to_float32`]),
+    /// through record and array literals. `None` when no literal changed.
+    fn float32_literal_retarget(&mut self, expected: &Ty, actual: &Ty, expr: &Output) -> Option<Ty> {
+        let expected = apply_ty_prune(&self.subst, expected);
+        let actual = apply_ty_prune(&self.subst, actual);
+        let node = unwrap_expr_wrappers(expr);
+        match (&expected, &actual, node.1.as_ref()) {
+            (e, Ty::Con(n), _) if Self::is_float32_ty(e) && n == FLOAT => self.coerce_float_literal_to_float32(expr),
+            (Ty::Record { fields: want }, Ty::Record { fields: have }, Expression::Dict(values)) => {
+                let mut changed = false;
+                let mut out = Vec::with_capacity(have.len());
+                for (name, ty) in have {
+                    let field = want.iter().find(|(n, _)| n == name).zip(values.iter().find(|v| v.name == name.as_str()));
+                    let new = field.and_then(|((_, want), v)| self.float32_literal_retarget(want, ty, &v.value));
+                    changed |= new.is_some();
+                    out.push((name.clone(), new.unwrap_or_else(|| ty.clone())));
+                }
+                if !changed {
+                    return None;
+                }
+                let ty = crate::typechecking::ty::record(out);
+                self.retarget_node_ty(node.0.start, node.0.end, ty.clone());
+                Some(ty)
+            }
+            // An array literal at `[float32; N]` or `Vec<float32>`.
+            (_, _, Expression::Array(items)) if !items.is_empty() => {
+                let elem = |t: &Ty| match strip_readonly(t) {
+                    Ty::Array { element, .. } => Some(element.as_ref().clone()),
+                    t => vec_element_ty(t).cloned(),
+                };
+                let (want, have) = (elem(&expected)?, elem(&actual)?);
+                let mut new = None;
+                for item in items {
+                    new = Some(self.float32_literal_retarget(&want, &have, item)?);
+                }
+                let new = new?;
+                let ty = match strip_readonly(&actual) {
+                    Ty::Array { length, .. } => Ty::Array { element: Box::new(new), length: *length },
+                    _ => crate::typechecking::ty::vec_app_ty(new),
+                };
+                self.retarget_node_ty(node.0.start, node.0.end, ty.clone());
+                Some(ty)
+            }
+            _ => None,
+        }
     }
 
     /// Retarget a float literal, a `-` before it and the wrappers around
@@ -13994,13 +14062,15 @@ impl Checker {
                     tag::ARRAY => {
                         let (elem, len) = common::decode_array_aux(aux);
                         let elem = match elem {
-                            tag::FLOAT | tag::FLOAT32 => float(),
+                            tag::FLOAT => float(),
+                            tag::FLOAT32 => crate::typechecking::ty::float32(),
                             tag::BOOL => boolean(),
                             _ => int(),
                         };
                         crate::typechecking::ty::array_fixed(elem, len as usize)
                     }
-                    tag::FLOAT | tag::FLOAT32 => float(),
+                    tag::FLOAT => float(),
+                    tag::FLOAT32 => crate::typechecking::ty::float32(),
                     tag::STRING => string(),
                     tag::BOOL => boolean(),
                     tag::VOID => unit_ty(),
@@ -14020,7 +14090,8 @@ impl Checker {
         use common::tag;
         match self.ffi_type_tag_from_output(expr) {
             Some((t, _)) if t == tag::VOID => unit_ty(),
-            Some((t, _)) if t == tag::FLOAT || t == tag::FLOAT32 => float(),
+            Some((t, _)) if t == tag::FLOAT => float(),
+            Some((t, _)) if t == tag::FLOAT32 => crate::typechecking::ty::float32(),
             Some((t, _)) if t == tag::STRING => string(),
             Some((t, _)) if t == tag::BOOL => boolean(),
             Some((t, id)) if t == tag::STRUCT => self.c_struct_record_ty(id, 0),
