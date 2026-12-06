@@ -1,0 +1,45 @@
+// Overloads by `float` / `float32` another module calls: a small one and
+// one large enough to stay a call (coil-lang#3141, #3142).
+
+fn sq(float x) -> float {
+    return x * x;
+}
+
+fn sq(float32 x) -> float32 {
+    return x * x;
+}
+
+fn mag(float x) -> float {
+    if x <= 0.0 {
+        return 0.0 - x;
+    }
+    return x;
+}
+
+fn bend(float x) -> float {
+    let a = mag(x);
+    if a < 0.5 {
+        if a < 0.25 {
+            return 1.0;
+        }
+        return a * 2.0;
+    }
+    if !(x - x == 0.0) {
+        return x - x;
+    }
+    let q = (a * 4.0) as int;
+    if q % 4 == 0 {
+        return a + 1.0;
+    }
+    if q % 4 == 1 {
+        return -a;
+    }
+    if q % 4 == 2 {
+        return a * a;
+    }
+    return a - 3.0;
+}
+
+fn bend(float32 x) -> float32 {
+    return bend(x as float) as float32;
+}
