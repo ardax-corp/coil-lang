@@ -583,9 +583,12 @@ fn link_with_cc(object: &[u8], rt: &Path, link: &LinkInputs) -> Result<Vec<u8>, 
                 .output()
                 .map_err(|e| format!("cannot run `{}` to link ({e})", cc.to_string_lossy()))
         };
-        // lld where `cc` can use it: a smaller executable (about 40 KB),
-        // else the default linker.
-        let lld = cfg!(target_os = "linux") && !link.args.iter().any(|a| a.contains("-fuse-ld"));
+        // lld where `cc` can use it, else the default linker. On Linux a
+        // smaller executable (about 40 KB). On windows-gnu it is what drops
+        // unreached code at all: GNU ld keeps every `.pdata` entry, and each
+        // names a function, so it keeps every function of the runtime (with
+        // a runtime built a section per function, `scripts/build_runtime.sh`).
+        let lld = cfg!(any(target_os = "linux", windows)) && !link.args.iter().any(|a| a.contains("-fuse-ld"));
         let run = match lld.then(|| cc_run(&["-fuse-ld=lld"])) {
             Some(Ok(run)) if run.status.success() => run,
             _ => cc_run(&[])?,

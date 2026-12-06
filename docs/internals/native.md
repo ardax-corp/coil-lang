@@ -826,8 +826,14 @@ refusal. If the object or the link fails (no `cc`, no `libcoil_rt.a`) the packag
 and says so: the runner is several times larger, so it is packaged only with `--no-aot`.
 On Windows `cc` is a mingw toolchain's. A runtime library built in debug carries
 `coil-rt profile: debug;` (`coil_rt::PROFILE_MARK`), and `coil package` warns when it
-links one. On Linux the link uses lld when `cc -fuse-ld=lld` works (about 40 KB
-smaller), else the default linker; a `--link-arg` naming `-fuse-ld` picks it instead.
+links one. On Linux and Windows the link uses lld when `cc -fuse-ld=lld` works, else
+the default linker; a `--link-arg` naming `-fuse-ld` picks it instead. On Linux lld is
+about 40 KB smaller. On windows-gnu it is what drops unreached code at all: GNU ld's PE
+script keeps every `.pdata` entry, each names a function, so `--gc-sections` keeps every
+function; and the windows-gnu target puts a crate's functions in one section, so
+`scripts/build_runtime.sh` builds the runtime there with `-Zfunction-sections=yes`
+(the release runtime linked with no FFI: 1.55 MB -> 0.73 MB stripped, cross-linked).
+MSYS2 has lld as `mingw-w64-ucrt-x86_64-lld`.
 `.github/workflows/native-platforms.yml` runs every way a program starts on macOS and
 Windows.
 
