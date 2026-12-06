@@ -103,8 +103,11 @@ view (`ArraySlots::singles_*`) give its `f32` pointer and length. An
 `Index` whose result is a number loads the single and widens it; a
 `StoreIndex` of a number demotes it and stores it when it widens back to
 the same bits, else takes the helper, after which every singles view is
-taken again (the store may have moved the storage to words). Pushes
-onto `f32` storage still take the runtime.
+taken again (the store may have moved the storage to words). A push
+of a number onto `f32` storage with room stores the single in place
+when it widens back to the same bits, as a byte push does on bytes
+(`examples/perf/float32_vec_push.coil`, 50 × 1M pushes: 0.6 s with the
+helper, 0.25 s in place); anything else takes the helper.
 `examples/perf/float32_vec_scale.coil` is the hit bench (1M elements,
 50 scale-and-sum passes: 0.54 s with the helpers, 0.35 s with the view).
 
