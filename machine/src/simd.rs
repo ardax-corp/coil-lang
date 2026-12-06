@@ -166,6 +166,12 @@ pub fn eval_vreduce(ty: u8, acc: Value, src: &[u64; LANES], fold: u8) -> Result<
             let lanes = as_i64(src);
             Value::from(lanes.iter().try_fold(acc.as_int(), |a, &x| int_arith::mul(a, x))?)
         }
+        (dense::TY_F64, simd::REDUCE_ADD32) => {
+            Value::from(as_f64(src).iter().fold(acc.as_float(), |a, &x| f64::from((a + x) as f32)))
+        }
+        (dense::TY_F64, simd::REDUCE_MUL32) => {
+            Value::from(as_f64(src).iter().fold(acc.as_float(), |a, &x| f64::from((a * x) as f32)))
+        }
         (dense::TY_F64, simd::REDUCE_MUL) => {
             let lanes = as_f64(src);
             Value::from(lanes::fold_mul_f64(acc.as_float(), &lanes))

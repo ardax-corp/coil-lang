@@ -603,7 +603,8 @@ pub(super) struct ReduceLoop {
     pub(super) n: ValueId,
     pub(super) term: VOp,
     pub(super) ty: u8,
-    /// [`simd::REDUCE_ADD`] or [`simd::REDUCE_MUL`].
+    /// A `simd::REDUCE_*` fold ([`simd::REDUCE_ADD32`] /
+    /// [`simd::REDUCE_MUL32`] for a `float32` accumulator).
     pub(super) fold: u8,
     /// Stores the same body makes (a loop that maps and folds), in body
     /// order. Empty for a plain reduction.
@@ -683,7 +684,12 @@ pub(super) fn match_reduce_on(func: &MirFunc, lp: &super::licm::LoopInfo) -> Opt
             return None;
         }
 
-    let bin = func.def_inst(acc_next)?;
+    // A `float32` fold rounds every step: `acc' = round32(acc ⊕ x)`.
+    let (step, round32) = match func.def_inst(acc_next)? {
+        MirInst::Cast { kind: MirCastKind::RoundF32, src, .. } if acc_ty == MirTy::F64 => (*src, true),
+        _ => (acc_next, false),
+    };
+    let bin = func.def_inst(step)?;
     let MirInst::Bin {
         op,
         ty,
@@ -695,6 +701,9 @@ pub(super) fn match_reduce_on(func: &MirFunc, lp: &super::licm::LoopInfo) -> Opt
         return None;
     };
     let fold = match (op, ty) {
+        (MirBinOp::Add, _) if round32 => simd::REDUCE_ADD32,
+        (MirBinOp::Mul, _) if round32 => simd::REDUCE_MUL32,
+        _ if round32 => return None,
         (MirBinOp::Add, _) => simd::REDUCE_ADD,
         (MirBinOp::Mul, _) => simd::REDUCE_MUL,
         (MirBinOp::BitAnd, MirTy::I64) => simd::REDUCE_AND,

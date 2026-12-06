@@ -134,6 +134,15 @@ A `RoundF32` cast in a loop the vectorizer takes is lane kind
 each lane as `x as f32 as f64`, native code as `fvdemote` +
 `fvpromote_low` (scalar `fdemote` + `fpromote`).
 
+A `float32` accumulator, `s += v[j]` with `s: float32`, steps as
+`acc' = RoundF32(acc + x)`. `match_reduce_on` takes the cast of the add
+or multiply as fold `simd::REDUCE_ADD32` / `REDUCE_MUL32` (archive 8.41):
+lane by lane in order, each step rounded to a single, so the result is
+C `float`'s bit for bit. Native code folds with `fadd` / `fmul`, then
+`fdemote` + `fpromote`; the terms still compute on vectors. A 1M-element
+`float32` sum, 100 passes, goes from 1.19 s to 0.73 s; what is left is
+the dependent add-and-round chain the order requires.
+
 Native code runs a store or reduce `VecLoop` over `f32` storage in place:
 where the word guard fails, a second loop (`singles_guard`) takes every
 array the op only reads and stores `float` lanes of in its singles view

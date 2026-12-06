@@ -130,6 +130,11 @@ pub mod simd {
     pub const REDUCE_AND: u8 = 2;
     pub const REDUCE_OR: u8 = 3;
     pub const REDUCE_XOR: u8 = 4;
+    /// Float add / multiply rounded to the nearest single after every
+    /// step, as `float32` arithmetic (archive 8.41): a `float32` running
+    /// sum or product, the accumulator a single carried as its `f64`.
+    pub const REDUCE_ADD32: u8 = 5;
+    pub const REDUCE_MUL32: u8 = 6;
     /// `REDUCE_TAKE + pred` (archive 6.3, `pred` one of the `CMP_LT` code
     /// ..= `CMP_GE`): lane by lane in order, `acc = x` when `x pred acc`
     /// (a max is `CMP_GT`, a min `CMP_LT`; floats compare as IEEE).
