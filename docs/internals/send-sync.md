@@ -261,4 +261,8 @@ each other's objects instead of copying them. In place so far:
   still has some when it ends leaves it as an orphan; what other threads
   hand it is freed at any thread's next safepoint (`reap_orphans`), and the
   orphan goes once none is left. A `drop` an orphan's object owes never
-  runs, so such an object keeps its orphan.
+  runs, so such an object keeps its orphan. A thread's result is the usual
+  survivor: `join` copies it into the joiner's heap and drops the shared
+  word (`own_joined_result` in `thread.rs`, #3122), so a program that keeps
+  many threads' results keeps no orphans for them. An auto-par chunk's
+  result, used up at once, stays shared.

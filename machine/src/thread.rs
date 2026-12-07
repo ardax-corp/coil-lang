@@ -1925,7 +1925,28 @@ fn try_host_join(heap: &mut Heap, handle: Value) -> Result<Value, ThreadErrorTag
     if let Err(ThreadErrorTag::Panicked) = joined {
         set_join_panic(state.take_panic_message().unwrap_or_default());
     }
-    portable_to_value(heap, joined?)
+    let joined = joined?;
+    // An auto-par chunk's result is used up at once: it stays shared.
+    let joined = if state.cancel.is_none() { own_joined_result(heap, joined) } else { joined };
+    portable_to_value(heap, joined)
+}
+
+/// A finished thread's result shared by pointer (B2.3) keeps the thread's
+/// heap alive as an orphan for as long as the result lives, holding its
+/// chunks and a heap id (#3122). The thread is done, so `join` copies the
+/// result into the joiner's heap instead and gives the shared word up: the
+/// thread's heap goes once nothing else names its objects. A result that
+/// is the joiner's own object, or that cannot be copied, stays shared.
+fn own_joined_result(heap: &Heap, p: PortableValue) -> PortableValue {
+    let PortableValue::Shared(w) = &p else { return p };
+    if heap.owns_slot(w.0) {
+        return p;
+    }
+    let mut cx = Encode {
+        visited: HashSet::default(),
+        statics: false,
+    };
+    encode_value(heap, Value::from(w.0), &mut cx).unwrap_or(p)
 }
 
 pub fn host_detach(heap: &mut Heap, args: &[Value]) -> Value {
