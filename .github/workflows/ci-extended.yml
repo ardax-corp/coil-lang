@@ -1,0 +1,319 @@
+name: CI extended
+
+# The specialised and slow checks, run only when asked. ci.yml is what every
+# pull request and every push to main runs; this file adds:
+#
+#   extended   Linux: rc-check (the cycle collector and a check of every
+#              count at each safepoint, `Heap::rc_check`), auto-par, mir-opt,
+#              mir-verify, mir-parked, clone-budget-0, and the debug O0 and
+#              leak-smoke cells. Windows: the corpus-wide tests (HIR and the
+#              `coil fmt` round trip). macOS: rc-check (only with `macos`).
+#   macos      macOS (aarch64): the workspace suite with the corpus-wide
+#              tests, and the default harness cell in debug and release.
+#
+# When each group runs:
+#
+#   - on a pull request with the label `ci:extended` / `ci:macos`: adding
+#     the label starts the run, and every later push runs it again;
+#   - Actions > CI extended > Run workflow, on any branch, with the groups
+#     ticked (workflow_dispatch);
+#   - every night on main (both groups);
+#   - macos also on every push to main, as before.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: "rc-check, auto-par, MIR cells, debug O0 / leak-smoke, Windows corpus tests"
+        type: boolean
+        default: true
+      macos:
+        description: "macOS tests and harness (with extended: macOS rc-check)"
+        type: boolean
+        default: true
+
+# A new push to a pull request cancels that PR's older run. Adding a label
+# that is not a `ci:` one starts a run of its own group, which skips
+# everything and leaves a running extended run alone.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:')) && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CI: "true"
+
+jobs:
+  # ───────────────────────────────── extended ─────────────────────────────────
+
+  harness-build:
+    name: harness build (${{ matrix.mode }}, ubuntu-latest)
+    if: &extended >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.extended) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:extended'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        mode: [debug, release, rc-check]
+    env:
+      MODE: ${{ matrix.mode }}
+    steps: &harness-build-steps
+      - uses: actions/checkout@v4
+
+      - &deps-ubuntu
+        name: Install system deps (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev build-essential
+
+      - &deps-macos
+        name: Install system deps (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libffi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: harness-build-${{ env.MODE }}
+          cache-directories: ${{ env.MODE == 'rc-check' && 'target/rc-check' || '' }}
+
+      - name: Build
+        run: scripts/ci_harness_build.sh "$MODE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harness-bin-${{ runner.os }}-${{ env.MODE }}
+          path: harness-bin
+          retention-days: 1
+
+  # scripts/ci_harness.sh says what each cell runs.
+  harness:
+    name: harness ${{ matrix.variant }} (${{ matrix.mode }}, ubuntu-latest)
+    needs: harness-build
+    runs-on: ubuntu-latest
+    # rc-check walks the heap at every safepoint: its cases get a 1200 s
+    # wall limit instead of 600 s.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mode: debug, variant: O0 }
+          - { mode: debug, variant: leak-smoke }
+          - { mode: release, variant: mir-opt }
+          - { mode: release, variant: mir-parked }
+          - { mode: release, variant: mir-verify }
+          - { mode: release, variant: clone-budget-0 }
+          - { mode: release, variant: auto-par }
+          # The rc-check build's coil-test (harness-bin/rc-check/).
+          - { mode: rc-check, variant: rc-check }
+    env: &harness-env
+      MODE: ${{ matrix.mode }}
+      RUST_BACKTRACE: "1"
+      FLAGS: --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src
+    steps: &harness-steps
+      - uses: actions/checkout@v4
+
+      # A PR pairs with the coil-stdlib branch of the same name when one
+      # exists; otherwise the default.
+      - &pick-stdlib
+        name: Pick the coil-stdlib branch
+        id: stdlib
+        shell: bash
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          ref=""
+          if [ -n "$HEAD_REF" ] && git ls-remote --exit-code --heads \
+              https://github.com/ardax-corp/coil-stdlib "$HEAD_REF" >/dev/null; then
+            ref="$HEAD_REF"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - &checkout-stdlib
+        uses: actions/checkout@v4
+        with:
+          repository: ardax-corp/coil-stdlib
+          path: .deps/coil-stdlib
+          ref: ${{ steps.stdlib.outputs.ref }}
+
+      - *deps-ubuntu
+      - *deps-macos
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness-bin-${{ runner.os }}-${{ env.MODE }}
+          path: harness-bin
+
+      - name: Language harness (${{ matrix.variant }}, ${{ env.MODE }})
+        run: scripts/ci_harness.sh ${{ matrix.variant }}
+
+      - uses: actions/upload-artifact@v4
+        if: failure() || cancelled()
+        with:
+          name: harness-logs-${{ runner.os }}-${{ env.MODE }}-${{ matrix.variant }}
+          path: target/corpora
+          retention-days: 7
+
+  test-corpus-windows-gnu:
+    name: test corpus (windows-gnu)
+    if: *extended
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - *pick-stdlib
+      - *checkout-stdlib
+
+      - name: Install system deps (Windows)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            base-devel
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-libffi
+            mingw-w64-ucrt-x86_64-pkgconf
+
+      - name: Configure pkg-config (Windows)
+        shell: msys2 {0}
+        run: |
+          echo "PKG_CONFIG=$MINGW_PREFIX/bin/pkgconf.exe" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$MINGW_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$MINGW_PREFIX/bin" >> "$GITHUB_PATH"
+          pkgconf --exists libffi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-windows-ucrt-default
+          save-if: false
+
+      - name: HIR and coil fmt round trip over the corpus
+        shell: msys2 {0}
+        run: |
+          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
+          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
+          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
+          cargo test -p compiler --test hir_corpus
+          cargo test -p parser --test fmt_round_trip
+
+  # ─────────────────────────────────── macOS ───────────────────────────────────
+  #
+  # macOS runners are capped and can queue for a long time, so these jobs
+  # are never in a check branch protection requires.
+
+  test-macos:
+    name: test (macos-latest)
+    if: &macos >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && inputs.macos) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:macos'))
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - *pick-stdlib
+      - *checkout-stdlib
+      - *deps-macos
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+
+      - name: Build all CLI binaries
+        run: cargo build
+
+      # The whole suite in one job, the corpus-wide tests included: a second
+      # macOS job would only queue for another of the capped runners.
+      - name: Workspace tests
+        run: |
+          # The default nofile limit (256) is low for parallel test runs.
+          ulimit -n 65536 || true
+          scripts/ci_test.sh all
+
+      - name: Showcase project tests
+        run: BIN=./target/debug/coil ./examples/projects/run-tests.sh
+
+  harness-build-macos:
+    name: harness build (${{ matrix.mode }}, macos-latest)
+    if: *macos
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [debug, release]
+    env:
+      MODE: ${{ matrix.mode }}
+    steps: *harness-build-steps
+
+  # The native code and its runtime calls are per target, the compiler
+  # settings are not: the default cell is enough here.
+  harness-macos:
+    name: harness default (${{ matrix.mode }}, macos-latest)
+    needs: harness-build-macos
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [debug, release]
+        variant: [default]
+    env: *harness-env
+    steps: *harness-steps
+
+  # rc-check on aarch64, when both groups run (the nightly run, or a pull
+  # request with both labels).
+  harness-build-macos-rc-check:
+    name: harness build (rc-check, macos-latest)
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.extended && inputs.macos) ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'ci:extended') &&
+       contains(github.event.pull_request.labels.*.name, 'ci:macos'))
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      MODE: rc-check
+    steps: *harness-build-steps
+
+  harness-macos-rc-check:
+    name: harness rc-check (release, macos-latest)
+    needs: harness-build-macos-rc-check
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        mode: [rc-check]
+        variant: [rc-check]
+    env: *harness-env
+    steps: *harness-steps
