@@ -57,7 +57,11 @@ time and each `extern` library's load and declarations. The finalizer registry
 (one `gc_register_finalizer` per class with a `drop`) is `__finalizer_setup`, called
 first of all, since a collection during any initializer must find the `drop` of what
 it made. Codegen records the steps (`SetupStep`) and builds each function's MIR from
-them, so they compile like any body.
+them, so they compile like any body. A setup of more than 16 steps is split over
+several bodies (`__module_setup`, `__module_setup_part1`, ...) that startup calls in
+order: one body per program grew with every `extern` declared, and Cranelift's SSA
+construction keeps a table of values by blocks per function, so a library of a few
+hundred externs took gigabytes to compile (#3159).
 
 Initializers computed while compiling (`const`s and pure `static let`s) are
 `StartupOp::Init` steps of their own. `Pipeline::compute_consts` replaces them with
