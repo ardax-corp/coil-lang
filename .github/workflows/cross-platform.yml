@@ -1,0 +1,40 @@
+name: cross-platform
+
+# The release matrix (toolkits, link kits, lld) and the cross builds on top
+# of it, for pull requests that change how a kit is packed or how a cross
+# link runs. Main gets the same check from edge.yml, before every edge release.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - scripts/build_target_kit.py
+      - scripts/check_target_kit.sh
+      - scripts/kit_link.py
+      - scripts/kit_hello.coil
+      - scripts/build_lld.sh
+      - scripts/build_runtime.sh
+      - src/package_app.rs
+      - .github/workflows/release-binaries.yml
+      - .github/workflows/lld.yml
+      - .github/workflows/cross.yml
+      - .github/workflows/cross-platform.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/release-binaries.yml
+    # The called workflow's tag-only release job asks for contents: write.
+    permissions:
+      contents: write
+
+  cross:
+    needs: build
+    uses: ./.github/workflows/cross.yml

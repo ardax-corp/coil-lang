@@ -56,8 +56,15 @@ jobs:
     permissions:
       contents: write
 
-  publish:
+  # Every link kit cross-links hello world from Linux and the result runs.
+  cross:
     needs: build
+    uses: ./.github/workflows/cross.yml
+    with:
+      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+  publish:
+    needs: [build, cross]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -86,6 +93,23 @@ jobs:
             unzip -l "$a" | grep -q '/libcoil\.a$' || { echo "::error::$a has no libcoil.a"; exit 1; }
           done
 
+      # Every toolkit ships lld for `coil package --target`, and every link
+      # kit is there (spool target add fetches them from this release).
+      - name: Check lld and the link kits ship
+        working-directory: dist
+        run: |
+          for a in coil-*-*-*.tar.gz; do
+            case "$a" in coil-target-*) continue ;; esac
+            tar -tzf "$a" | grep -q '/targets/lld/lld$' || { echo "::error::$a has no targets/lld/lld"; exit 1; }
+          done
+          for a in coil-*.zip; do
+            unzip -l "$a" | grep -q '/targets/lld/lld\.exe$' || { echo "::error::$a has no targets/lld/lld.exe"; exit 1; }
+          done
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu aarch64-apple-darwin; do
+            k="coil-target-$t.tar.gz"
+            tar -tzf "$k" | grep -qx "$t/kit.toml" || { echo "::error::$k is missing or has no $t/kit.toml"; exit 1; }
+          done
+
       - name: Checksums
         working-directory: dist
         run: |
@@ -106,7 +130,7 @@ jobs:
           Built: $(date -u '+%Y-%m-%d %H:%M UTC')
 
           Not a stable release: the binaries and this tag are replaced on every build.
-          \`coil-<triple>.tar.gz\` (\`.zip\` on Windows) holds the whole toolkit (coil, coil-test, coil-fmt, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime \`coil package\` links native executables with, which coil also carries inside it) under one directory; \`coil-embed-<triple>\` is the standalone packaging runner. \`coil-wasm32-wasip1.wasm\` is coil for WASI (the website playground). \`SHA256SUMS\` lists their checksums."
+          \`coil-<triple>.tar.gz\` (\`.zip\` on Windows) holds the whole toolkit (coil, coil-test, coil-fmt, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime \`coil package\` links native executables with, which coil also carries inside it, and \`targets/lld/lld\`, the linker \`coil package --target\` runs) under one directory; \`coil-target-<triple>.tar.gz\` is the link kit for building that target from any host (\`spool target add <triple>\`, or unpack it into \`targets/\` beside coil); \`coil-embed-<triple>\` is the standalone packaging runner. \`coil-wasm32-wasip1.wasm\` is coil for WASI (the website playground). \`SHA256SUMS\` lists their checksums."
           if gh release view edge >/dev/null 2>&1; then
             gh release edit edge --prerelease --title "edge" --notes "$notes"
           else
