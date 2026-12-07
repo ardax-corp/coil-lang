@@ -1,0 +1,29 @@
+// Imports only `Key` from `static_clip::a`, whose `static clip` it must not
+// see: its methods' `clip(...)` calls are its own later `fn clip` (#3160).
+use static_clip::a::Key;
+
+class Editor {
+    name: string,
+}
+
+impl Editor {
+    pub fn label() -> string {
+        return clip(self.name, 3);
+    }
+}
+
+fn clip(string s, int n) -> string {
+    return s;
+}
+
+fn label() -> string {
+    let e = new Editor("hello");
+    return e.label();
+}
+
+fn key_name(Key k) -> string {
+    return match k {
+        Key::A => "A",
+        Key::B => "B",
+    };
+}
