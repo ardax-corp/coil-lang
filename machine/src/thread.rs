@@ -269,6 +269,11 @@ pub enum PortableValue {
     Array(Vec<PortableValue>, u8),
     /// A packed byte array (`Vec<byte>` / `Vec<bool>`), kept packed.
     Bytes(Vec<u8>),
+    /// An `f32` array (`Vec<float32>`), kept one single per element.
+    Singles(Vec<f32>),
+    /// A lane array (a `Vec` of a two-word or wider element, #302): its
+    /// words, `k` per element, and its pointer tags (#3147).
+    Lanes { words: Vec<PortableValue>, k: u8, tag_mask: u64 },
     /// A variant, or a tuple under [`common::PRODUCT_TAG`].
     Enum {
         tag: u32,
@@ -348,6 +353,13 @@ impl std::fmt::Debug for PortableValue {
             Self::String(s) => write!(f, "String({s:?})"),
             Self::Array(a, k) => f.debug_tuple("Array").field(a).field(k).finish(),
             Self::Bytes(b) => f.debug_tuple("Bytes").field(b).finish(),
+            Self::Singles(s) => f.debug_tuple("Singles").field(s).finish(),
+            Self::Lanes { words, k, tag_mask } => f
+                .debug_struct("Lanes")
+                .field("words", words)
+                .field("k", k)
+                .field("tag_mask", tag_mask)
+                .finish(),
             Self::Enum {
                 tag,
                 payload,
@@ -384,6 +396,10 @@ impl PartialEq for PortableValue {
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Array(a, ka), Self::Array(b, kb)) => a == b && ka == kb,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::Singles(a), Self::Singles(b)) => a.iter().map(|x| x.to_bits()).eq(b.iter().map(|x| x.to_bits())),
+            (Self::Lanes { words: a, k: ka, tag_mask: ma }, Self::Lanes { words: b, k: kb, tag_mask: mb }) => {
+                a == b && ka == kb && ma == mb
+            }
             (
                 Self::Enum {
                     tag: t1,
@@ -1405,6 +1421,20 @@ fn encode_object(heap: &Heap, obj: Object, cx: &mut Encode) -> Result<PortableVa
         Object::Array(gc) if gc.as_ref().is_packed() => {
             Ok(PortableValue::Bytes(gc.as_ref().to_byte_vec()))
         }
+        Object::Array(gc) if let Some(singles) = gc.as_ref().singles() => Ok(PortableValue::Singles(singles.to_vec())),
+        // Two or more words per element (#3147): each word crosses as a
+        // word of a one-word array would.
+        Object::Array(gc) if let Some(lanes) = gc.as_ref().lane_words() => {
+            let mut words = Vec::with_capacity(lanes.len());
+            for w in lanes {
+                words.push(encode_value(heap, *w, cx)?);
+            }
+            Ok(PortableValue::Lanes {
+                words,
+                k: u8::try_from(gc.as_ref().lanes()).map_err(|_| ThreadErrorTag::NotSendable)?,
+                tag_mask: gc.as_ref().tag_mask(),
+            })
+        }
         Object::Array(gc) => {
             let mut out = Vec::with_capacity(gc.as_ref().len());
             for e in gc.as_ref().iter() {
@@ -1504,6 +1534,18 @@ fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
         }
         PortableValue::Bytes(bytes) => {
             let (obj, _) = heap.alloc(ObjArray::from_bytes(bytes), Object::Array);
+            Ok(Value::from(obj.addr()))
+        }
+        PortableValue::Singles(singles) => {
+            let (obj, _) = heap.alloc(ObjArray::from_singles(singles), Object::Array);
+            Ok(Value::from(obj.addr()))
+        }
+        PortableValue::Lanes { words, k, tag_mask } => {
+            let mut lanes = Vec::with_capacity(words.len());
+            for w in words {
+                lanes.push(decode_portable(heap, w)?);
+            }
+            let (obj, _) = heap.alloc(ObjArray::from_lanes(lanes, usize::from(k), tag_mask), Object::Array);
             Ok(Value::from(obj.addr()))
         }
         PortableValue::Enum {
