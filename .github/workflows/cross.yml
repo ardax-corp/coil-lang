@@ -87,19 +87,19 @@ jobs:
         if: steps.has.outputs.yes == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static
+          sudo apt-get install -y qemu-user
           check() { got="$("$@" | tr -d '\r')"; echo "$got"; [[ "$got" == "$WANT" ]]; }
           check out/hello-x86_64-unknown-linux-musl
-          check qemu-aarch64-static out/hello-aarch64-unknown-linux-musl
+          check qemu-aarch64 out/hello-aarch64-unknown-linux-musl
 
       - name: Run (windows-gnu, wine)
         if: steps.has.outputs.yes == 'true'
         # Wine is a second opinion; the Windows job below is the check.
         continue-on-error: true
         run: |
-          sudo apt-get install -y wine64
+          sudo apt-get install -y wine
           export WINEDEBUG=-all
-          got="$(wine64 out/hello-x86_64-pc-windows-gnu.exe 2>/dev/null || wine out/hello-x86_64-pc-windows-gnu.exe)"
+          got="$(wine out/hello-x86_64-pc-windows-gnu.exe)"
           got="$(printf '%s' "$got" | tr -d '\r')"
           echo "$got"
           [[ "$got" == "$WANT" ]]

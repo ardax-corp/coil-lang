@@ -91,7 +91,7 @@ A kit that cannot link hello world fails its job. The toolkit archive gets
 `cross.yml` (after the build, in the same run): on Ubuntu, unpack the
 x86_64-linux-gnu toolkit, unpack every kit into its `targets/`, `coil
 package --target` hello world for each triple, run the musl ones (aarch64
-under `qemu-aarch64-static`) and windows-gnu under wine (advisory), then run
+under `qemu-aarch64`) and windows-gnu under wine (advisory), then run
 the Mach-O on a macOS runner and the `.exe` on a Windows runner. `edge.yml`
 publishes only when it passes, and checks that every toolkit has lld and
 every kit is there. `cross-platform.yml` runs the build and `cross.yml` for
