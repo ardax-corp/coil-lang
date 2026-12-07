@@ -206,6 +206,15 @@ fn named(mut command: Command, bin_name: &str) -> Command {
     command
 }
 
+/// `coil test`'s (or with `mutate`, `coil mutate`'s) command line as a
+/// completion spec, for `coil completions`.
+pub fn completion_spec(mutate: bool) -> String {
+    if mutate {
+        return coil_args::completion::write_spec(&MutateCli::command());
+    }
+    coil_args::completion::write_spec(&TestCli::command())
+}
+
 pub fn print_mutate_help() {
     print_command_help(named(MutateCli::command(), "coil mutate"), "coil mutate");
 }
