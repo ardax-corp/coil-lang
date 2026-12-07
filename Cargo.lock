@@ -475,6 +475,7 @@ dependencies = [
  "machine",
  "object 0.40.0",
  "sha2",
+ "target-lexicon",
 ]
 
 [[package]]

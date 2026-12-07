@@ -252,7 +252,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         // makes: every extern call is one a callback may come back through.
         plan.ffi_callbacks |= !entry.exports.is_empty();
         let refused = plan.refused.clone();
-        let isa = aot_isa(&entry.target_cpu)?;
+        let isa = aot_isa(&entry.target_cpu, entry.target.as_deref())?;
         let compile_isa = isa.clone();
         let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         let mut module = cranelift_object::ObjectModule::new(builder);
@@ -407,6 +407,9 @@ pub struct AotEntryPoints {
     pub libffi_stubs: Vec<String>,
     /// The CPUs the code runs on (`--target-cpu`).
     pub target_cpu: TargetCpu,
+    /// The target triple the object is for (`--target`), such as
+    /// `aarch64-apple-darwin`; `None`: the host's.
+    pub target: Option<String>,
 }
 
 /// The `ffi_` symbols the runtime library `archive` imports from libffi:
@@ -750,9 +753,9 @@ enum Attempt {
     Without(usize, String),
 }
 
-/// The ISA of an AOT object (`coil package`): the host's target, for the
-/// CPUs `cpu` names.
-fn aot_isa(cpu: &TargetCpu) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+/// The ISA of an AOT object (`coil package`): `target`'s (a triple; `None`:
+/// the host's), for the CPUs `cpu` names.
+fn aot_isa(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
     flags.set("enable_verifier", VERIFY_CLIF).map_err(|e| e.to_string())?;
@@ -762,26 +765,36 @@ fn aot_isa(cpu: &TargetCpu) -> Result<cranelift_codegen::isa::OwnedTargetIsa, St
     flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
     wide_returns(&mut flags)?;
-    aot_isa_builder(cpu)?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+    aot_isa_builder(cpu, target)?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
 }
 
-/// `Err` when `cpu` names no CPU or feature level of the host's target:
-/// what `--target-cpu` is checked with before the program compiles.
-pub fn check_target_cpu(cpu: &TargetCpu) -> Result<(), String> {
-    aot_isa_builder(cpu).map(drop)
+/// `Err` when `cpu` names no CPU or feature level of `target` (a triple;
+/// `None`: the host's), or `target` is not one Cranelift builds for here:
+/// what `--target-cpu` and `--target` are checked with before the program
+/// compiles.
+pub fn check_target_cpu(cpu: &TargetCpu, target: Option<&str>) -> Result<(), String> {
+    aot_isa_builder(cpu, target).map(drop)
 }
 
-/// The ISA builder for the host's target with the CPU features `cpu`
-/// names: the packaging machine's for [`TargetCpu::Native`], else only
-/// those every CPU [`TargetCpu`] covers has.
-fn aot_isa_builder(cpu: &TargetCpu) -> Result<cranelift_codegen::isa::Builder, String> {
+/// The ISA builder for `target` (a triple; `None`: the host's) with the
+/// CPU features `cpu` names: the packaging machine's for
+/// [`TargetCpu::Native`] (only for the host), else only those every CPU
+/// [`TargetCpu`] covers has.
+fn aot_isa_builder(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_codegen::isa::Builder, String> {
+    let host = target.is_none_or(|t| t.parse::<target_lexicon::Triple>().is_ok_and(|t| t == target_lexicon::Triple::host()));
     if *cpu == TargetCpu::Native {
+        if !host {
+            return Err("`--target-cpu native` is this machine's CPU; with `--target` for another target, name a CPU or feature level (or leave the default baseline)".to_string());
+        }
         return cranelift_native::builder().map_err(|e| e.to_string());
     }
-    let mut builder = cranelift_native::builder_with_options(false).map_err(|e| e.to_string())?;
+    let mut builder = match target {
+        Some(triple) if !host => cranelift_codegen::isa::lookup_by_name(triple).map_err(|e| format!("target `{triple}`: {e}"))?,
+        _ => cranelift_native::builder_with_options(false).map_err(|e| e.to_string())?,
+    };
     let names: &[&str] = match cpu {
         TargetCpu::Named(name) => &[name.as_str()],
-        _ => BASELINE_CPU,
+        _ => baseline_cpu(builder.triple()),
     };
     for name in names {
         let arch = builder.triple().architecture;
@@ -797,6 +810,9 @@ fn aot_isa_builder(cpu: &TargetCpu) -> Result<cranelift_codegen::isa::Builder, S
 /// without it the code is the same as for `x86-64-v2`. AVX-512 subsets
 /// imply AVX-512F.
 fn implied_features(builder: &mut cranelift_codegen::isa::Builder) -> Result<(), String> {
+    if builder.triple().architecture != target_lexicon::Architecture::X86_64 {
+        return Ok(());
+    }
     let probe = builder.finish(settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
     let on = |name: &str| probe.isa_flags().iter().any(|f| f.name == name && f.as_bool() == Some(true));
     let avx512 = ["has_avx512bitalg", "has_avx512dq", "has_avx512vl", "has_avx512vbmi", "has_avx512vnni"].into_iter().any(on);
@@ -809,20 +825,20 @@ fn implied_features(builder: &mut cranelift_codegen::isa::Builder) -> Result<(),
     Ok(())
 }
 
-/// The presets and features of [`TargetCpu::Baseline`] for the host's
-/// target: x86-64-v3 (AVX2, FMA, BMI1/2, LZCNT: Intel Haswell and AMD
-/// Excavator on, not the Atom-class Celerons and Pentiums before 2021;
+/// The presets and features of [`TargetCpu::Baseline`] for `triple`:
+/// x86-64-v3 (AVX2, FMA, BMI1/2, LZCNT: Intel Haswell and AMD Excavator
+/// on, not the Atom-class Celerons and Pentiums before 2021;
 /// `--target-cpu x86-64-v2` or `x86-64` reaches those) on x86-64;
 /// Armv8.0 on aarch64, plus on macOS what every Apple silicon CPU has
 /// (LSE atomics, FP16, dot product).
-const BASELINE_CPU: &[&str] = if cfg!(target_arch = "x86_64") {
-    &["x86-64-v3"]
-} else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-    &["has_lse", "has_fp16", "has_dotprod"]
-} else {
-    &[]
-};
-
+fn baseline_cpu(triple: &target_lexicon::Triple) -> &'static [&'static str] {
+    use target_lexicon::{Architecture, OperatingSystem};
+    match (triple.architecture, triple.operating_system) {
+        (Architecture::X86_64, _) => &["x86-64-v3"],
+        (Architecture::Aarch64(_), OperatingSystem::Darwin(_) | OperatingSystem::MacOSX(_)) => &["has_lse", "has_fp16", "has_dotprod"],
+        _ => &[],
+    }
+}
 
 /// The ISA native code is compiled for here: what a code image is only good
 /// for, along with the build that made it.
@@ -911,7 +927,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: Vec::new(), target_cpu: TargetCpu::Native };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: Vec::new(), target_cpu: TargetCpu::Native, target: None };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -11633,32 +11649,51 @@ mod tests {
 
     #[test]
     fn an_aot_executable_needs_no_cpu_feature_past_the_baseline() {
-        let isa = aot_isa(&TargetCpu::Baseline).unwrap();
+        let isa = aot_isa(&TargetCpu::Baseline, None).unwrap();
         let past: Vec<_> = cpu_features(&*isa).into_iter().filter(|f| !baseline_features().contains(f)).collect();
         assert!(past.is_empty(), "the AOT ISA needs CPU features past the baseline: {past:?}");
     }
 
     #[test]
     fn target_cpu_native_takes_the_host_features() {
-        let native = aot_isa(&TargetCpu::Native).unwrap();
+        let native = aot_isa(&TargetCpu::Native, None).unwrap();
         assert_eq!(cpu_features(&*native), cpu_features(&*jit_isa().unwrap()));
+    }
+
+    #[test]
+    fn a_target_triple_picks_the_isa_and_its_baseline() {
+        use cranelift_codegen::isa::CallConv;
+        let mac = aot_isa(&TargetCpu::Baseline, Some("aarch64-apple-darwin")).unwrap();
+        assert_eq!(mac.name(), "aarch64");
+        assert_eq!(mac.default_call_conv(), CallConv::AppleAarch64);
+        assert!(cpu_features(&*mac).contains(&"has_lse"));
+        let linux = aot_isa(&TargetCpu::Baseline, Some("aarch64-unknown-linux-musl")).unwrap();
+        assert!(cpu_features(&*linux).is_empty(), "Armv8.0");
+        let win = aot_isa(&TargetCpu::Baseline, Some("x86_64-pc-windows-gnu")).unwrap();
+        assert_eq!(win.default_call_conv(), CallConv::WindowsFastcall);
+        assert!(cpu_features(&*win).contains(&"has_avx2"));
+        let v2 = aot_isa(&"x86-64-v2".parse().unwrap(), Some("x86_64-apple-darwin")).unwrap();
+        assert!(!cpu_features(&*v2).contains(&"has_avx"));
+        let foreign = if cfg!(target_arch = "aarch64") { "x86_64-unknown-linux-musl" } else { "aarch64-unknown-linux-musl" };
+        assert!(check_target_cpu(&TargetCpu::Native, Some(foreign)).unwrap_err().contains("--target-cpu native"));
+        assert!(check_target_cpu(&TargetCpu::Baseline, Some("sparc-sun-solaris")).is_err());
     }
 
     #[test]
     fn target_cpu_names_a_cpu_or_feature_level() {
         if cfg!(target_arch = "x86_64") {
-            let v3 = aot_isa(&"x86-64-v3".parse().unwrap()).unwrap();
+            let v3 = aot_isa(&"x86-64-v3".parse().unwrap(), None).unwrap();
             let v3 = cpu_features(&*v3);
             assert!(v3.contains(&"has_avx2") && v3.contains(&"has_avx"), "{v3:?}");
-            let v4 = cpu_features(&*aot_isa(&"x86-64-v4".parse().unwrap()).unwrap());
+            let v4 = cpu_features(&*aot_isa(&"x86-64-v4".parse().unwrap(), None).unwrap());
             assert!(v4.contains(&"has_avx512f") && v4.contains(&"has_avx"), "{v4:?}");
             // AVX too: Cranelift's v3 preset leaves it out, and VEX code needs it.
-            let baseline = cpu_features(&*aot_isa(&TargetCpu::Baseline).unwrap());
+            let baseline = cpu_features(&*aot_isa(&TargetCpu::Baseline, None).unwrap());
             assert!(baseline.contains(&"has_avx2") && baseline.contains(&"has_avx"), "{baseline:?}");
-            let v1 = aot_isa(&"x86-64".parse().unwrap()).unwrap();
+            let v1 = aot_isa(&"x86-64".parse().unwrap(), None).unwrap();
             assert!(cpu_features(&*v1).is_empty());
         }
-        let err = aot_isa(&"no-such-cpu".parse().unwrap()).err().unwrap();
+        let err = aot_isa(&"no-such-cpu".parse().unwrap(), None).err().unwrap();
         assert!(err.contains("--target-cpu no-such-cpu"), "{err}");
         assert!("".parse::<TargetCpu>().is_err());
     }
