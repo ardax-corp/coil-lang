@@ -43,6 +43,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Optimizer hints](opt-hints.md) | `#[inline]` / `#[cold]` / `#[hot]`: surface, precedence, cold inference, `feature/opt-hints` steps (no PGO) |
 | [Native code](native.md) | MIR to Cranelift, JIT and AOT; program start, panics, stack depth, roots and collections, host calls, tasks, generators, the driver |
 | [Cross targets](cross-targets.md) | `coil package --target`: the target table, ISA from the triple, link kits (`kit.toml`) and lld, `coil targets` |
+| [Link kits](link-kits.md) | What `coil package --target` links with: the per-target kits and lld in each release, how a release builds and checks them, the cross CI |
 | [Embedding](embedding.md) | A host application that owns `main` runs Coil: what works today (extern calls, callbacks), the C API and two loaders planned on `feature/embed`, phases |
 | [MIR interpreter](mir-interp.md) | `--mir`, `--engine mir`: raw MIR as the reference output; the native ABI with frames of its own; comptime, debugger and parking on it; the engine plan |
 | [Par lock hints](par-lock-hints.md) | F3 (COI-369): userland locks + E0805 call-bag escape hints (no compiler locks) |

@@ -1,0 +1,143 @@
+name: cross
+
+# Cross builds from one Linux host: unpack the x86_64-linux-gnu toolkit, put
+# every link kit under its targets/ (where `spool target add` puts them),
+# `coil package --target` a hello world for each kit's triple, and run every
+# executable: the musl ones on the runner (aarch64 under qemu), windows-gnu
+# under wine and on a Windows runner, the Mach-O on a macOS runner.
+#
+# Called after release-binaries in the same run (edge.yml gates the edge
+# release on it; cross-platform.yml runs both for pull requests that change
+# the kits or the cross link).
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  WANT: "hello from coil: fib(20)=6765 words=2 f=7.25"
+
+jobs:
+  linux:
+    name: cross (build on Linux)
+    runs-on: ubuntu-latest
+    outputs:
+      ran: ${{ steps.has.outputs.yes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ardax-corp/coil-stdlib
+          path: .deps/coil-stdlib
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install the toolkit and the kits
+        run: |
+          tar -xzf dist/coil-x86_64-unknown-linux-gnu.tar.gz
+          coil_dir="$PWD/coil-x86_64-unknown-linux-gnu"
+          ls dist/coil-target-*.tar.gz
+          for k in dist/coil-target-*.tar.gz; do
+            tar -xzf "$k" -C "$coil_dir/targets"
+          done
+          ls -la "$coil_dir/targets" "$coil_dir/targets/lld"
+          echo "COIL=$coil_dir/coil" >> "$GITHUB_ENV"
+
+      # Until `coil package --target` is on main (coil-lang#3166) there is
+      # nothing to run; once it is, this never skips.
+      - name: Does coil have --target?
+        id: has
+        run: |
+          if "$COIL" package --help | grep -q -- '--target <'; then
+            echo "yes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::this coil has no \`coil package --target\`: cross builds skipped"
+            echo "yes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package hello world for every target
+        if: steps.has.outputs.yes == 'true'
+        run: |
+          mkdir -p out
+          for dir in coil-x86_64-unknown-linux-gnu/targets/*/; do
+            triple="$(basename "$dir")"
+            [[ "$triple" == lld ]] && continue
+            ext=""; [[ "$triple" == *windows* ]] && ext=".exe"
+            echo "::group::$triple"
+            "$COIL" package --target "$triple" --root .deps/coil-stdlib/src \
+              scripts/kit_hello.coil -o "out/hello-$triple$ext"
+            file "out/hello-$triple$ext"
+            echo "::endgroup::"
+          done
+          ls -la out
+
+      - name: Run (musl)
+        if: steps.has.outputs.yes == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+          check() { got="$("$@" | tr -d '\r')"; echo "$got"; [[ "$got" == "$WANT" ]]; }
+          check out/hello-x86_64-unknown-linux-musl
+          check qemu-aarch64 out/hello-aarch64-unknown-linux-musl
+
+      - name: Run (windows-gnu, wine)
+        if: steps.has.outputs.yes == 'true'
+        # Wine is a second opinion; the Windows job below is the check.
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y wine
+          export WINEDEBUG=-all
+          got="$(wine out/hello-x86_64-pc-windows-gnu.exe)"
+          got="$(printf '%s' "$got" | tr -d '\r')"
+          echo "$got"
+          [[ "$got" == "$WANT" ]]
+
+      - uses: actions/upload-artifact@v4
+        if: steps.has.outputs.yes == 'true'
+        with:
+          name: cross-hello
+          path: out/*
+          retention-days: 7
+
+  run:
+    name: cross (run on ${{ matrix.triple }})
+    needs: linux
+    if: needs.linux.outputs.ran == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            triple: aarch64-apple-darwin
+            exe: hello-aarch64-apple-darwin
+          - os: windows-latest
+            triple: x86_64-pc-windows-gnu
+            exe: hello-x86_64-pc-windows-gnu.exe
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cross-hello
+          path: out
+      - name: Run
+        shell: bash
+        run: |
+          chmod +x "out/${{ matrix.exe }}"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            codesign -v "out/${{ matrix.exe }}" && echo "ad-hoc signature verifies"
+          fi
+          got="$("out/${{ matrix.exe }}" | tr -d '\r')"
+          echo "$got"
+          [[ "$got" == "$WANT" ]]

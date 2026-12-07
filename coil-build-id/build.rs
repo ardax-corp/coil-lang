@@ -33,7 +33,10 @@ fn main() {
     let mut hash = Fnv128::default();
     for file in &files {
         let rel = file.strip_prefix(base).unwrap_or(file).to_string_lossy().replace('\\', "/");
-        let bytes = std::fs::read(file).unwrap_or_default();
+        // CRLF as LF: a Windows checkout (core.autocrlf) has the same
+        // sources, and its build must stamp the same id (link kits are built
+        // on each OS's runner and checked against the coil that uses them).
+        let bytes = crlf_to_lf(std::fs::read(file).unwrap_or_default());
         hash.write(rel.as_bytes());
         hash.write(&[0]);
         hash.write(&(bytes.len() as u64).to_le_bytes());
@@ -41,6 +44,23 @@ fn main() {
     }
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     println!("cargo:rustc-env=COIL_BUILD_ID={version}-{:032x}", hash.finish());
+}
+
+fn crlf_to_lf(bytes: Vec<u8>) -> Vec<u8> {
+    if !bytes.windows(2).any(|w| w == b"\r\n") {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 /// The `members` of `dir/Cargo.toml` when it declares a `[workspace]`.

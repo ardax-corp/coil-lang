@@ -1,0 +1,18 @@
+use io::sync::println;
+use string::format;
+
+fn fib(int n) -> int {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    let v = [1.5, 2.5, 3.5];
+    let f = v[0] * v[1] + v[2];
+    let words: Vec<string> = Vec::new();
+    words.push(format("w%i", 1));
+    words.push("two");
+    let _ = println(format("hello from coil: fib(20)=%i words=%i f=%f", fib(20), words.len(), f));
+}
