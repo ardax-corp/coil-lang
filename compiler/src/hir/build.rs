@@ -289,6 +289,7 @@ impl BodyBuilder {
                 declared: None,
                 stated_escape: None,
                 hints: Default::default(),
+                realtime: false,
                 contract_spans: Vec::new(),
                 locals: Vec::new(),
                 exprs: Vec::new(),
@@ -841,6 +842,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         b.body.declared = effects.as_ref().map(declared_effects);
         b.body.stated_escape = stated_escape(attrs, span_of(node));
         b.body.hints = opt_hints(attrs);
+        b.body.realtime = attrs.iter().any(|a| a.name == "realtime") && !is_coro;
         b.body.contract_spans = contracts.iter().map(|c| (c.span.start, c.span.end)).collect();
         b.body.is_generic = !type_params.is_empty();
         // A trait's default method body has only the trait method's scheme.
@@ -925,6 +927,11 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         if !ensures.is_empty() {
             self.check_ensures(&mut b, root, &ensures, full);
         }
+        let root = if b.body.realtime {
+            self.realtime_entry(&mut b, root, full, span_of(node))
+        } else {
+            root
+        };
         b.body.root = Some(root);
         // In a generic class's shared method body `self` is the one object
         // word for every instance: its reads take the bare class type, not
@@ -946,6 +953,30 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         let mut body = b.finish(self.checker);
         alias_generic_fn_calls(&mut body, self.checker);
         self.module.bodies.push(body);
+    }
+
+    /// A `#[realtime]` function's entry (`machine/src/realtime.rs`):
+    /// `let token = realtime_enter("name"); defer { realtime_exit(token) }`
+    /// first in its body, so every return, `?` and fall-through leaves
+    /// through the exit. Returns the body's root.
+    fn realtime_entry(&mut self, b: &mut BodyBuilder, root: HirId, name: &str, span: Span) -> HirId {
+        let host = |n: &str| Callee::Named { name: n.to_string(), def: None, overload: None };
+        let lit = self.synth(b, span, HirKind::Lit(Lit::Str(name.to_string())), Some(coil_ty::string()));
+        let enter = self.synth(b, span, HirKind::Call { callee: host(common::REALTIME_ENTER_NATIVE), args: vec![lit] }, Some(coil_ty::int()));
+        let token = b.local("realtime$token", Some(coil_ty::int()), LocalKind::Let);
+        // The defer's thunk reads it as one word, as a capture.
+        b.body.locals[token.0 as usize].captured = true;
+        let bind = self.synth(b, span, HirKind::Let { local: token, init: Some(enter) }, Some(coil_ty::unit()));
+        let read = self.synth(b, span, HirKind::Local(token), Some(coil_ty::int()));
+        let exit = self.synth(b, span, HirKind::Call { callee: host(common::REALTIME_EXIT_NATIVE), args: vec![read] }, Some(coil_ty::unit()));
+        let body = self.synth(b, span, HirKind::Block { stmts: vec![exit], tail: None }, Some(coil_ty::unit()));
+        let defer = self.synth(b, span, HirKind::Defer { captures: vec![Some(token)], body }, Some(coil_ty::unit()));
+        if let HirKind::Block { stmts, .. } = &mut b.body.exprs[root.0 as usize].kind {
+            stmts.splice(0..0, [bind, defer]);
+            return root;
+        }
+        let ty = b.body.exprs[root.0 as usize].ty.clone();
+        self.synth(b, span, HirKind::Block { stmts: vec![bind, defer], tail: Some(root) }, ty)
     }
 
     /// A Result-mode body with a unit `Ok` that can fall off its end returns

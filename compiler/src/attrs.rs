@@ -18,7 +18,7 @@ use reporting::{ErrorCode, Message};
 
 use crate::macros::{CallPosition, MacroDecl, MacroKind, PendingMacro};
 
-const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot"];
+const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime"];
 
 /// Optimizer hints: speed only, never behaviour (`docs/internals/opt-hints.md`).
 const OPT_HINTS: &[&str] = &["inline", "cold", "hot"];
@@ -354,6 +354,19 @@ fn validate_attrs<'x, 'a>(
                 span.into_range(),
             ));
         }
+        if attr.name == "realtime" && target != "function" {
+            messages.push(Message::error(
+                ErrorCode::GenericTypeError,
+                format!("`#[realtime]` applies to a function or method, not a {}", target),
+                span.into_range(),
+            ));
+        } else if attr.name == "realtime" && attr.args != AttrArgs::Empty {
+            messages.push(Message::error(
+                ErrorCode::GenericTypeError,
+                "`#[realtime]` takes no arguments".to_string(),
+                span.into_range(),
+            ));
+        }
         if attr.name == "derive" && !matches!(target, "class" | "enum") {
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
@@ -553,8 +566,15 @@ fn expand_decls<'a>(decls: &mut Vec<Output<'a>>, pending: &mut Vec<PendingMacro>
         // Attribute macros expand outermost first: only an item's first one
         // runs now; the rest stay on the item it is given and expand in the
         // next round (in the macro's output).
-        if let Expression::Function { attrs, body, .. } = decls[i].1.as_mut() {
+        if let Expression::Function { attrs, body, is_coro, .. } = decls[i].1.as_mut() {
             let is_ffi_sig = body.is_none();
+            if *is_coro && attrs.iter().any(|a| a.name == "realtime") {
+                messages.push(Message::error(
+                    ErrorCode::GenericTypeError,
+                    "`#[realtime]` applies to a function, not a generator".to_string(),
+                    span.into_range(),
+                ));
+            }
             if let Some(a) = validate_attrs(attrs, "function", &mut messages, span, is_ffi_sig).first() {
                 pending.push(pending_attr(a.name, &a.args, span, None));
             }
