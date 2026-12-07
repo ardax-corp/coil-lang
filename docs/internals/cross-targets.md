@@ -26,7 +26,7 @@ one table, `src/target.rs` (`Target`, `TARGETS`):
 | `x86_64-pc-windows-gnu` | yes | `-flavor gnu -m i386pep` (lld's MinGW mode) | console subsystem, `mainCRTStartup` from `crt2.o` |
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | no | (host `cc`) | glibc is the host's own; cross builds use musl |
 | `x86_64-pc-windows-msvc` | no | (host `cc`) | Microsoft's libraries are not ours to ship; cross builds use windows-gnu |
-| `wasm32-wasip1` | (planned) | none | the MIR interpreter and the archive in one `.wasm` |
+| `wasm32-wasip1` | yes | none | the kit's `coil-embed.wasm` (MIR interpreter) with the program in one `.wasm` ([wasm.md](wasm.md), `src/package_wasm.rs`); `kit.toml` optional, `lld_flavor = "none"` |
 
 `--target host` (the default) is the host. `--emit obj --target T` needs no
 kit (an object needs no link); `--emit lib` and an executable do. The native
