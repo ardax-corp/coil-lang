@@ -1,0 +1,13 @@
+// A method calling a `fn` its module defines after the `impl` calls that
+// `fn`, not an imported module's `static` of the same name, which the
+// module did not import (#3160).
+// @output hello\nA\n
+use io::sync::println;
+use static_clip::b::label;
+use static_clip::b::key_name;
+use static_clip::a::Key;
+
+fn main() {
+    println(label());
+    println(key_name(Key::A));
+}

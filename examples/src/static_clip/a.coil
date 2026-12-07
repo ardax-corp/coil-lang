@@ -1,0 +1,8 @@
+// A module with a `static` named like a later module's own `fn`
+// (tests/modules/method_calls_later_fn_beside_imported_static.coil, #3160).
+static let clip: string = "";
+
+enum Key {
+    A,
+    B,
+}
