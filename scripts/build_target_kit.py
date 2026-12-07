@@ -170,7 +170,14 @@ def mingw_inputs(kit: Path, cc: str) -> dict:
 
 def undefined_symbols(archive: Path) -> list[str]:
     """Symbols the archive's members import from outside it."""
-    out = run(["nm", "-g", "-P", str(archive)])
+    # Apple's nm exits 1 on an archive member it cannot read (and says so on
+    # stderr) but still lists the rest; an empty listing is the failure.
+    res = subprocess.run(["nm", "-g", "-P", str(archive)], capture_output=True, text=True)
+    if res.stderr.strip():
+        print(f"nm: {res.stderr.strip()[:2000]}", file=sys.stderr)
+    out = res.stdout
+    if not out.strip():
+        sys.exit(f"error: nm listed no symbols in {archive} (exit {res.returncode})")
     defined: set[str] = set()
     undefined: set[str] = set()
     for line in out.splitlines():
