@@ -98,6 +98,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         exports: pipeline.exports(),
         debug: dwarf.then(|| debug.clone()),
         libffi_stubs,
+        target_cpu: link.target_cpu.clone(),
     };
     let object = coil_native::aot(bodies, &pcs, &linked, linked.len() == declared, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
     if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
@@ -413,6 +414,8 @@ pub struct LinkInputs {
     /// `--target wasm32-wasip1`: a `.wasm` for the MIR interpreter
     /// ([`crate::package_wasm`]) instead of an executable for this host.
     pub wasm: bool,
+    /// The CPUs the native code runs on (`--target-cpu`).
+    pub target_cpu: common::TargetCpu,
 }
 
 /// What `coil package` writes (`--emit`).
@@ -1051,6 +1054,17 @@ pub fn cmd_package(
     let aot = link.aot;
     if link.emit != Emit::Exe && !aot {
         fail_and_exit(pipeline, ErrorCode::IoError, "`--emit` needs native code; it cannot be used with `--no-aot` or `--runner`".to_string());
+    }
+    if !aot && link.target_cpu != common::TargetCpu::Baseline {
+        fail_and_exit(
+            pipeline,
+            ErrorCode::IoError,
+            "`--target-cpu` sets the CPU of AOT native code; the JIT runner of `--no-aot` and `--runner` compiles for the CPU it runs on".to_string(),
+        );
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Err(e) = coil_native::check_target_cpu(&link.target_cpu) {
+        fail_and_exit(pipeline, ErrorCode::IoError, e);
     }
     if link.emit != Emit::Exe && !link.args.is_empty() {
         fail_and_exit(pipeline, ErrorCode::IoError, "`--link-arg` goes to the link of an executable; `--emit` leaves that link to you".to_string());

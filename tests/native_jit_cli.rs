@@ -932,6 +932,62 @@ fn ffi_calls_run_from_native_code() {
     // The FFI ops run in Rust, no stubs.
 }
 
+/// A library of a few hundred `extern` functions compiles natively in
+/// memory that grows with the externs, not with their square (#3159): each
+/// extern's declaration is a few blocks of module setup, and one body of
+/// all of them took gigabytes in Cranelift's SSA construction.
+#[cfg(target_os = "linux")]
+#[test]
+fn many_externs_compile_in_bounded_memory() {
+    const EXTERNS: usize = 300;
+    const LIMIT_KB: u64 = 1024 * 1024;
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-many-externs", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let c: String = (0..EXTERNS).map(|i| format!("long long f{i}(void) {{ return {i}; }}\n")).collect();
+    std::fs::write(dir.join("many.c"), c).expect("write C source");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(dir.join("libmany.so")).arg(dir.join("many.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let decls: String = (0..EXTERNS).map(|i| format!("    fn f{i}() -> int;\n")).collect();
+    let file = dir.join("many.coil");
+    std::fs::write(
+        &file,
+        format!("{HEADER}extern \"many\" {{\n{decls}}}\nfn main() {{ let _ = println(format(\"%i\", f1() + f{}())); }}\n", EXTERNS - 1),
+    )
+    .expect("write source");
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "many", "--dload-trusted", "many", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.env("COIL_NATIVE_STATS", "2");
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("spawn coil");
+    // Peak resident memory, polled while it runs; past the limit it is
+    // killed rather than left to take the machine's memory.
+    let status_path = format!("/proc/{}/status", child.id());
+    let mut peak_kb = 0u64;
+    while child.try_wait().expect("wait").is_none() {
+        let hwm = std::fs::read_to_string(&status_path)
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmHWM:").and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())));
+        if let Some(kb) = hwm {
+            peak_kb = peak_kb.max(kb);
+        }
+        if peak_kb > LIMIT_KB {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().expect("coil output");
+    assert!(peak_kb <= LIMIT_KB, "{EXTERNS} externs took {peak_kb} kB, over {LIMIT_KB} kB");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{}\n", 1 + EXTERNS - 1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stats = String::from_utf8_lossy(&out.stderr);
+    assert!(compiled(&stats, "__module_setup"), "stats: {stats}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_struct_passed_on_the_stack_while_heap_words_are_live() {

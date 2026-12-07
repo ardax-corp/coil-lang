@@ -57,7 +57,11 @@ time and each `extern` library's load and declarations. The finalizer registry
 (one `gc_register_finalizer` per class with a `drop`) is `__finalizer_setup`, called
 first of all, since a collection during any initializer must find the `drop` of what
 it made. Codegen records the steps (`SetupStep`) and builds each function's MIR from
-them, so they compile like any body.
+them, so they compile like any body. A setup of more than 16 steps is split over
+several bodies (`__module_setup`, `__module_setup_part1`, ...) that startup calls in
+order: one body per program grew with every `extern` declared, and Cranelift's SSA
+construction keeps a table of values by blocks per function, so a library of a few
+hundred externs took gigabytes to compile (#3159).
 
 Initializers computed while compiling (`const`s and pure `static let`s) are
 `StartupOp::Init` steps of their own. `Pipeline::compute_consts` replaces them with
@@ -773,7 +777,14 @@ checked add.
 the [JIT runner](#jit-runner) instead):
 
 1. The build captures MIR; `coil_native::aot()` lowers it with `cranelift-object` (PIC)
-   into `program.o`. The object defines `coil_aot_entries` / `coil_aot_entry_count`
+   into `program.o`, for the host's target and the CPUs `--target-cpu` names
+   (`common::TargetCpu`, `coil_native::aot_isa_builder`): `baseline` by default
+   (x86-64-v3, Haswell and later; Armv8.0 on aarch64, on macOS with what every Apple
+   silicon CPU has), so an executable runs on a machine other than the one that packaged
+   it (#3156); `x86-64-v2` or `x86-64` reach older and Atom-class x86 CPUs; `native` the packaging CPU's every feature (what the JIT and code images
+   always take); or a Cranelift CPU or level such as `x86-64-v3`, with the features it
+   implies that Cranelift's presets leave out (AVX under AVX2, which VEX encodings and FMA
+   need). The object defines `coil_aot_entries` / `coil_aot_entry_count`
    (one `AotEntry` per compiled body, the function address relocated in),
    `coil_aot_sites` / `coil_aot_site_count` (call-site words) and
    `coil_aot_refused_count` (bodies left out), `coil_aot_package` /
