@@ -250,19 +250,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         // makes: every extern call is one a callback may come back through.
         plan.ffi_callbacks |= !entry.exports.is_empty();
         let refused = plan.refused.clone();
-        let mut flags = settings::builder();
-        flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
-        flags.set("enable_verifier", VERIFY_CLIF).map_err(|e| e.to_string())?;
-        // Executables are position independent on most hosts.
-        flags.set("is_pic", "true").map_err(|e| e.to_string())?;
-        flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
-        flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
-        stack_probes(&mut flags)?;
-        wide_returns(&mut flags)?;
-        let isa = cranelift_native::builder()
-            .map_err(|e| e.to_string())?
-            .finish(settings::Flags::new(flags))
-            .map_err(|e| e.to_string())?;
+        let isa = aot_isa()?;
         let compile_isa = isa.clone();
         let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         let mut module = cranelift_object::ObjectModule::new(builder);
@@ -756,6 +744,23 @@ enum Attempt {
     Done(NativeProgram, Vec<(String, usize)>),
     /// Body `i` does not lower: try again without it.
     Without(usize, String),
+}
+
+/// The ISA of an AOT object (`coil package`).
+fn aot_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    flags.set("enable_verifier", VERIFY_CLIF).map_err(|e| e.to_string())?;
+    // Executables are position independent on most hosts.
+    flags.set("is_pic", "true").map_err(|e| e.to_string())?;
+    flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
+    flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
+    stack_probes(&mut flags)?;
+    wide_returns(&mut flags)?;
+    cranelift_native::builder()
+        .map_err(|e| e.to_string())?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| e.to_string())
 }
 
 /// The ISA native code is compiled for here: what a code image is only good
@@ -11543,6 +11548,31 @@ mod tests {
         b.term = Some(Terminator::Return { lo: Some(ValueId(0)), hi: None, more: Vec::new() });
         f.blocks.push(b);
         f
+    }
+
+    /// The CPU features an executable may need when packaged without
+    /// `--target-cpu`: x86-64-v2 on x86-64 (#3156), Armv8.0 on aarch64
+    /// (with the features every Apple silicon CPU has on macOS).
+    fn baseline_features() -> &'static [&'static str] {
+        if cfg!(target_arch = "x86_64") {
+            &["has_sse3", "has_ssse3", "has_cmpxchg16b", "has_sse41", "has_sse42", "has_popcnt"]
+        } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            &["has_lse", "has_fp16", "has_dotprod"]
+        } else {
+            &[]
+        }
+    }
+
+    /// The CPU features `isa` turns on.
+    fn cpu_features(isa: &dyn cranelift_codegen::isa::TargetIsa) -> Vec<&'static str> {
+        isa.isa_flags().into_iter().filter(|f| f.name.starts_with("has_") && f.as_bool() == Some(true)).map(|f| f.name).collect()
+    }
+
+    #[test]
+    fn an_aot_executable_needs_no_cpu_feature_past_the_baseline() {
+        let isa = aot_isa().unwrap();
+        let past: Vec<_> = cpu_features(&*isa).into_iter().filter(|f| !baseline_features().contains(f)).collect();
+        assert!(past.is_empty(), "the AOT ISA needs CPU features past the baseline: {past:?}");
     }
 
     #[test]
