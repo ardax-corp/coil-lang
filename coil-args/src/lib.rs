@@ -4,6 +4,8 @@
 //! `coil compile` and `coil-test` / `coil-debug` / `coil-dissect` / `coil-lsp`
 //! accept the same tokens. `coil-embed` does not depend on this crate.
 
+pub mod completion;
+
 use std::path::PathBuf;
 
 use clap::{ArgMatches, Args, Command, FromArgMatches};
