@@ -32,7 +32,7 @@ the places [cross-targets.md](cross-targets.md) lists (`targets/` beside
 | `libcoil.a` | all | the runtime (`scripts/build_runtime.sh`) |
 | `libcoil_load.a` | all | the JIT-loading embedding library (`coil-load`) |
 | `coil-embed[.exe]` | all | the JIT runner, for `--no-aot --target` |
-| `crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a` | musl | Rust's self-contained musl set |
+| `crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a`, `libgcc.a` | musl | Rust's self-contained musl set; Alpine gcc's libgcc for the runtime's C code (aarch64 outline atomics) |
 | `crt2.o crtbegin.o crtend.o`, `lib*.a` | windows-gnu | MinGW startup, the MinGW CRT and UCRT, `libgcc.a`, `libgcc_eh.a` (the unwinder), the import libraries |
 | `libSystem.tbd` (`libiconv.tbd`) | macOS | text stubs, see below |
 

@@ -15,7 +15,8 @@ docs/internals/link-kits.md):
     TRIPLE/coil-embed[.exe]  the JIT runner (`--no-aot`)
     + the target's own link inputs:
       *-linux-musl    crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a, from
-                      Rust's self-contained musl set (the runtime is built
+                      Rust's self-contained musl set, and the runner gcc's
+                      libgcc.a (for libffi's C code; the runtime is built
                       panic = "abort" with std rebuilt: it needs no unwinder)
       *-windows-gnu   crt2.o crtbegin.o crtend.o and every library the
                       MinGW gcc of this runner links a program with (its
@@ -83,10 +84,14 @@ def musl_inputs(triple: str, kit: Path) -> dict:
     sc = rust_self_contained(triple)
     for f in ["crt1.o", "crti.o", "crtbegin.o", "crtend.o", "crtn.o", "libc.a"]:
         shutil.copy2(sc / f, kit / f)
+    # The C code in the runtime (libffi, built by the runner's gcc) calls
+    # libgcc's helpers: on aarch64 the outline atomics (__aarch64_swp4_sync...).
+    libgcc = Path(run(["gcc", "-print-libgcc-file-name"]).strip())
+    shutil.copy2(libgcc, kit / "libgcc.a")
     return {
         "lld_flavor": "elf",
         "pre": ["crt1.o", "crti.o", "crtbegin.o"],
-        "libs": ["libcoil.a", "libc.a"],
+        "libs": ["libcoil.a", "libgcc.a", "libc.a"],
         "post": ["crtend.o", "crtn.o"],
         "system": [],
     }
