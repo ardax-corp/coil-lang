@@ -1,0 +1,34 @@
+// #3122: a value a spawned thread built stays alive after `join` on that
+// thread's heap. Keeping the results of more threads than the old 254
+// heap ids allowed must not panic.
+use string::format;
+use tests::assert;
+use thread::{join, spawn};
+
+readonly class Res {
+    pub name: string,
+    pub lines: Vec<string>,
+}
+
+fn work(int i) -> Res {
+    let lines: Vec<string> = [];
+    let k = 0;
+    while k < 3 {
+        lines.push(format("line %i of %i", k, i));
+        k += 1;
+    }
+    return new Res(format("job %i", i), lines);
+}
+
+test("results of 300 joined threads stay alive together") {
+    let kept: Vec<Res> = [];
+    let i = 0;
+    while i < 300 {
+        kept.push(join(spawn(fn () use (i) => work(i))?)?);
+        i += 1;
+    }
+    assert!(kept.len() == 300);
+    assert!(kept[0].name == "job 0");
+    assert!(kept[299].name == "job 299");
+    assert!(kept[150].lines[2] == "line 2 of 150");
+}
