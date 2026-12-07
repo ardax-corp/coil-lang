@@ -10,6 +10,9 @@
 //! says how they link ([`Kit`]). The layout is in
 //! `docs/internals/cross-targets.md`.
 
+// wasm `coil` makes no native code: it links nothing, only lists targets.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -317,7 +320,9 @@ pub struct Kit {
     /// The build of `coil` the kit's runtime goes with
     /// (`coil_build_id::BUILD_ID`).
     pub build_id: String,
-    pub flavor: LldFlavor,
+    /// How lld links it; `None` (`"none"`): nothing to link (wasm32-wasip1,
+    /// whose kit holds only its runner).
+    pub flavor: Option<LldFlavor>,
     /// Startup objects, before the program's objects.
     pub pre: Vec<String>,
     /// Libraries after the program and its static libraries: the runtime,
@@ -356,8 +361,8 @@ impl Kit {
         if kit.triple != target.triple {
             return Err(format!("`{}` is a kit for `{}`, not `{}`", path.display(), kit.triple, target.triple));
         }
-        if Some(kit.flavor) != target.cross {
-            return Err(format!("`{}`: lld_flavor `{}` does not link `{}`", path.display(), kit.flavor.name(), target.triple));
+        if kit.flavor != target.cross {
+            return Err(format!("`{}`: lld_flavor `{}` does not link `{}`", path.display(), kit.flavor.map_or("none", LldFlavor::name), target.triple));
         }
         if kit.build_id != coil_build_id::BUILD_ID {
             return Err(format!(
@@ -396,7 +401,10 @@ impl Kit {
             _ => return Err("missing `format`".to_string()),
         }
         let flavor = string("lld_flavor")?;
-        let flavor = LldFlavor::parse(&flavor).ok_or_else(|| format!("unknown lld_flavor `{flavor}` (elf, mingw or macho)"))?;
+        let flavor = match flavor.as_str() {
+            "none" => None,
+            name => Some(LldFlavor::parse(name).ok_or_else(|| format!("unknown lld_flavor `{name}` (elf, mingw, macho or none)"))?),
+        };
         let names = [list("pre")?, list("libs")?, list("post")?];
         if let Some(bad) = names.iter().flatten().find(|n| n.is_empty() || Path::new(n.as_str()).is_absolute() || n.split(['/', '\\']).any(|p| p == "..")) {
             return Err(format!("`{bad}` is not a file in the kit"));
@@ -561,7 +569,8 @@ pub fn find_lld() -> Result<PathBuf, String> {
 pub fn lld_args(target: Target, kit: &Kit, objects: &[PathBuf], exe: &Path, strip: Option<bool>, extra: &[String]) -> Vec<String> {
     let s = |p: &Path| p.display().to_string();
     let mut args: Vec<String> = Vec::new();
-    match kit.flavor {
+    let flavor = kit.flavor.unwrap_or(LldFlavor::Elf);
+    match flavor {
         LldFlavor::Elf => {
             args.extend(["-flavor", "gnu", "-static", "--gc-sections", "--eh-frame-hdr", "-z", "noexecstack", "--build-id"].map(String::from));
         }
@@ -582,7 +591,7 @@ pub fn lld_args(target: Target, kit: &Kit, objects: &[PathBuf], exe: &Path, stri
     args.push(format!("-L{}", kit.dir.display()));
     args.extend(kit.pre.iter().map(|f| s(&kit.file(f))));
     args.extend(objects.iter().map(|p| s(p)));
-    let group = kit.flavor != LldFlavor::Macho;
+    let group = flavor != LldFlavor::Macho;
     if group {
         args.push("--start-group".to_string());
     }
@@ -592,13 +601,13 @@ pub fn lld_args(target: Target, kit: &Kit, objects: &[PathBuf], exe: &Path, stri
         args.push("--end-group".to_string());
     }
     args.extend(kit.post.iter().map(|f| s(&kit.file(f))));
-    match (kit.flavor, strip) {
+    match (flavor, strip) {
         (_, None) => {}
         (LldFlavor::Macho, Some(_)) => args.push("-S".to_string()),
         (_, Some(false)) => args.push("--strip-debug".to_string()),
         (_, Some(true)) => args.push("--strip-all".to_string()),
     }
-    if kit.flavor == LldFlavor::Macho && strip == Some(true) {
+    if flavor == LldFlavor::Macho && strip == Some(true) {
         args.push("-x".to_string());
     }
     args.extend(extra.iter().cloned());
@@ -620,13 +629,7 @@ fn target_state(target: Target) -> TargetState {
     if target.is_host() {
         return state(String::new(), true, "");
     }
-    if target.os == Os::Wasi {
-        return match find_kit_file(target.triple, &target.runner()) {
-            Some(runner) => state(runner.parent().map(|d| d.display().to_string()).unwrap_or_default(), true, ""),
-            None => state(String::new(), false, "no kit installed"),
-        };
-    }
-    if target.cross.is_none() {
+    if target.cross.is_none() && target.os != Os::Wasi {
         return state(String::new(), false, "builds only on its own host");
     }
     let dirs = target.kit_dirs();
@@ -744,7 +747,9 @@ mod tests {
     #[test]
     fn kit_toml_parses_and_is_checked() {
         let kit = Kit::parse(Path::new("/k"), &kit_text("x86_64-unknown-linux-musl", "elf", "b1")).unwrap();
-        assert_eq!(kit.flavor, LldFlavor::Elf);
+        assert_eq!(kit.flavor, Some(LldFlavor::Elf));
+        let wasm = Kit::parse(Path::new("/k"), "format = 1\ntriple = \"wasm32-wasip1\"\ncoil_build_id = \"b\"\nlld_flavor = \"none\"\n").unwrap();
+        assert_eq!(wasm.flavor, None);
         assert_eq!(kit.pre, ["crt1.o", "crti.o"]);
         assert_eq!(kit.libs, ["libcoil.a", "libc.a"]);
         assert_eq!(kit.post, ["crtn.o"]);
