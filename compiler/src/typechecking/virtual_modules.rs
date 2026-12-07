@@ -527,6 +527,7 @@ pub enum GcBuiltin {
     Upgrade,
     HeapBytes,
     Collect,
+    SetAutoCollect,
 }
 
 impl GcBuiltin {
@@ -539,6 +540,7 @@ impl GcBuiltin {
             Self::Upgrade => "upgrade",
             Self::HeapBytes => "heap_bytes",
             Self::Collect => "collect",
+            Self::SetAutoCollect => "set_auto_collect",
         }
     }
 
@@ -551,6 +553,7 @@ impl GcBuiltin {
             Self::Upgrade => "gc_upgrade",
             Self::HeapBytes => "gc_heap_bytes",
             Self::Collect => "gc_collect",
+            Self::SetAutoCollect => "gc_set_auto_collect",
         }
     }
 
@@ -563,6 +566,7 @@ impl GcBuiltin {
             Self::Upgrade,
             Self::HeapBytes,
             Self::Collect,
+            Self::SetAutoCollect,
         ]
     }
 }

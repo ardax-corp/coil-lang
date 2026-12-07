@@ -537,6 +537,10 @@ host_natives! {
     /// in, under the process's hash seed (`machine/src/hash_seed.rs`), in
     /// `0..2^53`. Never folded at compile time: it differs from run to run.
     246 "hash_combine" (2) HOST, NO_CAP, LEAF => HASH_COMBINE_ID, HASH_COMBINE_NATIVE;
+    /// `gc::set_auto_collect(on)` (archive 8.42): whether allocation
+    /// pressure runs the cycle collector on the calling thread's heap
+    /// (`Heap::set_auto_cycles`); returns the setting it replaced.
+    247 "gc_set_auto_collect" (1) GC_R, NO_CAP => GC_SET_AUTO_COLLECT_ID, GC_SET_AUTO_COLLECT_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -638,7 +642,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 247);
+    assert!(HOST_NATIVES.len() == 248);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
