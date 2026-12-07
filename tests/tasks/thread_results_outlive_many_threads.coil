@@ -1,7 +1,6 @@
 // #3122: a value a spawned thread built stays alive after `join` on that
 // thread's heap. Keeping the results of more threads than the old 254
 // heap ids allowed must not panic.
-// @skip leak-smoke each kept thread heap holds about 1.2 MiB of address space, so 255 of them pass the cell's 256 MiB cap by design
 use string::format;
 use tests::assert;
 use thread::{join, spawn};
