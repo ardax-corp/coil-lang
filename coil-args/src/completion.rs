@@ -198,7 +198,12 @@ impl Node {
     }
 
     fn build(self, base: Option<&Command>) -> Result<Command, String> {
-        let mut cmd = Command::new(self.name.clone());
+        // The spec lists every command and flag itself: clap adds neither
+        // a `help` subcommand nor, when the spec has one, `--help`.
+        let mut cmd = Command::new(self.name.clone()).disable_help_subcommand(true);
+        if self.args.iter().any(|a| a.get_id() == "help") {
+            cmd = cmd.disable_help_flag(true);
+        }
         if !self.about.is_empty() {
             cmd = cmd.about(self.about);
         }
@@ -517,6 +522,15 @@ mod tests {
         let make = find(&cmd, "make").unwrap();
         let ids: Vec<&str> = make.get_arguments().map(|a| a.get_id().as_str()).collect();
         assert_eq!(ids, ["level", "out", "files", "jit"]);
+    }
+
+    #[test]
+    fn a_spec_may_have_its_own_help_command_and_flag() {
+        let spec = "cmd\ttool\t\nflag\t\thelp\th\t\t\tShow help\ncmd\thelp\tShow help\ncmd\tcache\t\ncmd\tcache gc\t\n";
+        for shell in Shell::value_variants() {
+            let script = render(*shell, read_spec(spec, None).unwrap(), "tool");
+            assert!(script.contains("gc"), "{shell:?}: {script}");
+        }
     }
 
     #[test]
