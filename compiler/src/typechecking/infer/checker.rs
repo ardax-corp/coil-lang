@@ -4418,7 +4418,8 @@ impl Checker {
         }
     }
 
-    /// An extern declaration's attributes: only `#[owned]` (a `string`
+    /// An extern declaration's attributes: `#[symbol("C_name")]` (the C
+    /// function it binds, when not its own name), and `#[owned]` (a `string`
     /// result C allocated, freed with `free`) or `#[owned(free = "f")]`
     /// (freed with `f`, declared in the same block as `fn f(ptr p);`).
     fn check_extern_attrs(&mut self, decl: &ExternFunction, declarations: &[ExternFunction]) {
@@ -4429,8 +4430,12 @@ impl Checker {
             m.push(Label::new(help, span.clone()));
             this.messages.push(m);
         };
-        if let Some(attr) = decl.attrs.iter().find(|a| a.name != parser::ast::OWNED_ATTR) {
-            fail(self, &format!("Unknown attribute `{}` on an extern function", attr.name), "an extern function takes only `#[owned]` or `#[owned(free = \"name\")]`".to_string());
+        if let Some(attr) = decl.attrs.iter().find(|a| a.name != parser::ast::OWNED_ATTR && a.name != parser::ast::SYMBOL_ATTR) {
+            fail(self, &format!("Unknown attribute `{}` on an extern function", attr.name), "an extern function takes only `#[owned]`, `#[owned(free = \"name\")]` or `#[symbol(\"C_name\")]`".to_string());
+            return;
+        }
+        if decl.attrs.iter().any(|a| a.name == parser::ast::SYMBOL_ATTR) && decl.symbol.is_none() {
+            fail(self, "Expected `#[symbol(\"C_name\")]`", "`symbol` names the C function this declaration binds, as one string".to_string());
             return;
         }
         let Some(owned) = decl.owned_free() else { return };
