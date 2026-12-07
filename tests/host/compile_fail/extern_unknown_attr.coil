@@ -1,4 +1,4 @@
-// @expected E0403 — an extern function takes only `#[owned]`.
+// @expected E0403 — an extern function takes only `#[owned]` and `#[symbol]`.
 extern "sum" {
     #[inline]
     fn sum(int a, int b) -> int;

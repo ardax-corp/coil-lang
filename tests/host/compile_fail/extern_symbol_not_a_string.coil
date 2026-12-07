@@ -1,0 +1,7 @@
+// @expected E0403 — `#[symbol]` takes the C function's name as one string.
+extern "sum" {
+    #[symbol(sum)]
+    fn add(int a, int b) -> int;
+}
+
+fn main() {}
