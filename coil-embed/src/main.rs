@@ -1,6 +1,10 @@
 //! Packaged-app runner: the runtime and Cranelift, no interpreter, parser or linker.
 //! `coil package` appends the program with its MIR, which this JITs at start.
 //! It is what `--no-aot` packages, and what a failed link falls back to.
+//!
+//! Built for `wasm32-wasip1` it runs the MIR on the interpreter instead, and
+//! the program is not appended but placed in its memory
+//! (`coil package --target wasm32-wasip1`, docs/internals/wasm.md).
 
 use std::process::exit;
 
@@ -8,6 +12,7 @@ use std::process::exit;
 /// `coil_cli::is_coil_embed_runner`).
 static RUNNER_MARKER: &[u8] = b"coil-embed-runner:v1";
 
+#[cfg(not(target_family = "wasm"))]
 fn main() {
     // Keep the marker in the image through LTO and section GC.
     std::hint::black_box(RUNNER_MARKER);
@@ -17,4 +22,46 @@ fn main() {
     }
     eprintln!("coil-embed: not a packaged executable (use `coil package` to build one)");
     exit(1);
+}
+
+/// Where `coil package --target wasm32-wasip1` says the program is: this
+/// magic, then its address and length (little-endian `u32`s), which
+/// packaging writes into the module's data (`src/package_wasm.rs`).
+/// Unpackaged, they hold [`PAYLOAD_NONE`].
+#[cfg(target_family = "wasm")]
+#[repr(C)]
+struct PayloadSlot {
+    magic: [u8; 16],
+    at: u32,
+    len: u32,
+}
+
+#[cfg(target_family = "wasm")]
+const PAYLOAD_NONE: (u32, u32) = (u32::from_le_bytes(*b"LIOC"), u32::MAX);
+
+#[cfg(target_family = "wasm")]
+static PAYLOAD: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-pkg:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
+
+#[cfg(target_family = "wasm")]
+fn main() {
+    std::hint::black_box(RUNNER_MARKER);
+    std::hint::black_box(&PAYLOAD.magic);
+    // Packaging changes these after the build: never fold them.
+    let at = unsafe { std::ptr::read_volatile(&PAYLOAD.at) };
+    let len = unsafe { std::ptr::read_volatile(&PAYLOAD.len) };
+    if (at, len) == PAYLOAD_NONE {
+        eprintln!("coil-embed: not a packaged program (use `coil package --target wasm32-wasip1` to build one)");
+        exit(1);
+    }
+    // SAFETY: packaging placed `len` bytes at `at`, in a data segment past
+    // the initial heap, which nothing else uses.
+    let data = unsafe { std::slice::from_raw_parts(at as usize as *const u8, len as usize) };
+    let exe = std::env::args().next().unwrap_or_else(|| "program.wasm".to_string());
+    match coil_cli::run_package_in_memory(data, exe.into(), coil_mir_interp::install_section) {
+        Some(panicked) => exit(if panicked { 1 } else { 0 }),
+        None => {
+            eprintln!("coil-embed: the packaged program is corrupt");
+            exit(1);
+        }
+    }
 }
