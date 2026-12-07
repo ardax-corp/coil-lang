@@ -5484,6 +5484,16 @@ impl Checker {
                 .is_some_and(|f| f != 0 && f < self.module_frame)
     }
 
+    /// `name`'s innermost binding is in a frame an earlier module's check
+    /// left behind: not a local, an import or a def of this module.
+    fn bound_by_other_module_frame(&self, name: &str) -> bool {
+        self.lambda_uncaptured_outer.is_none()
+            && self
+                .env
+                .lookup_frame(name)
+                .is_some_and(|f| f != 0 && f < self.module_frame)
+    }
+
     fn binds_in_this_module(&self, name: &str) -> bool {
         self.env
             .lookup_frame(name)
@@ -5984,8 +5994,11 @@ impl Checker {
         self.gate_ffi_exec_call(&ident, range.clone());
 
         // A local that is no function shadows a builtin or an import of its
-        // name: the call is on the local and is a type error (#3103).
+        // name: the call is on the local and is a type error (#3103). A
+        // binding only an earlier module's frame still holds (its `static`)
+        // is not in scope here and shadows nothing (#3160).
         if let Some(scheme) = self.env.lookup(&ident).cloned()
+            && !self.bound_by_other_module_frame(&ident)
             && scheme.bounds.is_empty()
             && !matches!(apply_ty_prune(&self.subst, &scheme.ty), Ty::Fun(..) | Ty::Var(_))
         {
