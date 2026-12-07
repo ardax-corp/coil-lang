@@ -1,0 +1,111 @@
+# Cross targets (`coil package --target`)
+
+`coil package --target TRIPLE` builds for another operating system or
+architecture than the one it runs on. The compiler front end and MIR are
+target-neutral; three things depend on the target, and all three come from
+one table, `src/target.rs` (`Target`, `TARGETS`):
+
+1. The native code. `coil_native::aot` takes the triple
+   (`AotEntryPoints::target`) and builds the Cranelift ISA from it
+   (`isa::lookup_by_name`; `cranelift-codegen` is built with `x86` and
+   `arm64` on every host), with the target's baseline CPU
+   (`baseline_cpu`: x86-64-v3, Armv8.0, plus LSE/FP16/dot product on Apple
+   silicon). `--target-cpu native` is refused for another target. The object
+   format (ELF, Mach-O, COFF) and the calling convention follow the triple.
+2. The link. A build for the host links with `cc` as before
+   ([native.md](native.md), "AOT `coil package`"). Another target links with
+   lld, which `coil` runs itself (`target::lld_args`, `package_app::link_with_lld`):
+   no C compiler, sysroot or SDK, only lld and the target's link kit.
+3. The runtime and the JIT runner. Both come from the kit: `libcoil.a` among
+   its `libs`, `coil-embed[.exe]` beside `kit.toml` for `--no-aot`.
+
+| Target | From another host | lld | Notes |
+|--------|-------------------|-----|-------|
+| `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | yes | `-flavor gnu` (ELF) | fully static; runs on any Linux. No shared libraries: an `extern` block needs `--link-static` |
+| `x86_64-apple-darwin`, `aarch64-apple-darwin` | yes | `-flavor darwin` (ld64.lld) | links against the kit's `libSystem.tbd`, ad-hoc signed (`-adhoc_codesign`); Developer ID signing and notarization are the distributor's |
+| `x86_64-pc-windows-gnu` | yes | `-flavor gnu -m i386pep` (lld's MinGW mode) | console subsystem, `mainCRTStartup` from `crt2.o` |
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | no | (host `cc`) | glibc is the host's own; cross builds use musl |
+| `x86_64-pc-windows-msvc` | no | (host `cc`) | Microsoft's libraries are not ours to ship; cross builds use windows-gnu |
+| `wasm32-wasip1` | (planned) | none | the MIR interpreter and the archive in one `.wasm` |
+
+`--target host` (the default) is the host. `--emit obj --target T` needs no
+kit (an object needs no link); `--emit lib` and an executable do. The native
+lock records the target's OS and architecture, and `--ffi-native` rows name
+the target's library files (`tls.dll`, `libtls.dylib`). `--check-native` is
+skipped for another target (it looks on this machine).
+
+## Where kits and lld are found
+
+A kit is a directory `targets/<triple>/`, looked for under, in order
+(`target::kit_dirs`):
+
+1. `COIL_TARGETS_DIR`
+2. `targets/` beside `coil` (a release archive)
+3. `$COIL_HOME/targets`
+4. `~/.coil/targets` (where `spool target add` installs)
+
+lld (`target::find_lld`): `COIL_LLD`, else `lld/ld.lld`, `lld/lld` or
+`lld/ld64.lld` under one of those roots, else `ld.lld`, `lld` or `ld64.lld` on
+`PATH`. `coil` always passes `-flavor`, so any of lld's names links every
+target; a release ships one multi-call `targets/lld/lld`. `--emit lib` for
+another target archives with `AR`, else `llvm-ar` beside lld or on `PATH`.
+
+## `kit.toml`
+
+```toml
+format = 1                                   # what this coil reads (KIT_FORMAT)
+triple = "x86_64-unknown-linux-musl"
+coil_build_id = "0.1.0-<32 hex>"             # coil_build_id::BUILD_ID of the coil it goes with
+lld_flavor = "elf"                           # elf | mingw | macho
+pre = ["crt1.o", "crti.o", "crtbegin.o"]     # before the program's objects
+libs = ["libcoil.a", "libunwind.a", "libc.a"]  # after the program and --link-static libraries
+post = ["crtend.o", "crtn.o"]                # last
+system = []                                  # -l names found in the kit (-L <kit>)
+```
+
+Paths are relative to the kit directory and may not leave it. A kit for
+another build of `coil` is refused: its runtime must match the code this
+`coil` makes (`coil targets --build-id` prints the id). Every file `pre`,
+`libs` and `post` name must exist. Link flags (`-static`, `--gc-sections`,
+`-m i386pep`, `-platform_version`, stripping) are the `Target` table's, not
+the kit's.
+
+The link is, for ELF and MinGW:
+
+```
+lld -flavor gnu [-static --gc-sections --eh-frame-hdr | -m i386pep --subsystem console --gc-sections -Bstatic]
+    -o EXE -L KIT PRE... program.o STATICS... --start-group LIBS... -lSYSTEM... --end-group POST... [strip] LINK-ARGS...
+```
+
+and for Mach-O (no group: ld64 searches archives again on its own):
+
+```
+lld -flavor darwin -arch arm64|x86_64 -platform_version macos 11.0|10.12 11.0|10.12 -dead_strip -adhoc_codesign
+    -o EXE -L KIT PRE... program.o STATICS... LIBS... -lSystem POST...
+```
+
+What a release kit holds per target (the plan's step 3): the runtime
+(`scripts/build_runtime.sh` for that triple), `coil-embed`, `libcoil_load.a`,
+and musl's self-contained CRT objects and `libc.a` with `libunwind.a`; MinGW's
+`crt2.o`, `libmingw32.a`, `libmingwex.a`, the C runtime, `libgcc`/`libgcc_eh`
+and the import libraries the runtime calls (kernel32, ntdll, userenv, ws2_32,
+dbghelp, advapi32, bcrypt, synchronization); for macOS a generated
+`libSystem.tbd` listing the symbols the runtime imports.
+
+## `coil targets`
+
+Lists every triple: the host, each kit found (and why one is refused), and
+the lld cross links use. `--build-id` prints the id a kit must carry.
+`--json` is what spool reads:
+
+```json
+{"build_id":"…","host":"x86_64-unknown-linux-gnu","lld":"/usr/bin/ld.lld",
+ "targets":[{"triple":"x86_64-unknown-linux-musl","dir":"/…/targets/x86_64-unknown-linux-musl","ok":true,"reason":""}, …]}
+```
+
+## Tests
+
+`tests/cross_target_cli.rs`: an object for every cross target in its format
+and architecture, kit errors, refused targets, `coil targets --json`. With
+`COIL_TEST_TARGETS_DIR` set to a directory of kits it links each one it finds
+and runs the musl executable on Linux x86-64.
