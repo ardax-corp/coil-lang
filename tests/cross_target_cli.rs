@@ -77,13 +77,17 @@ fn package(dir: &Path, targets: &Path, out: &Path, args: &[&str]) -> std::proces
 fn an_object_for_every_cross_target() {
     let dir = temp_dir("objects");
     let none = dir.join("no-kits");
+    let json = String::from_utf8(isolated(&dir, &none).args(["targets", "--json"]).output().unwrap().stdout).unwrap();
     for (triple, want) in CROSS {
         let out = dir.join(format!("{triple}.o"));
         let o = package(&dir, &none, &out, &["--target", triple, "--emit", "obj"]);
         let stderr = String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success(), "{triple}: {stderr}");
         assert!(stderr.contains(&format!("for {triple}")), "{stderr}");
-        assert!(stderr.contains("install the target's kit"), "{stderr}");
+        // The host's own triple links with `cc` and the runtime beside coil.
+        if !json.contains(&format!("\"host\":\"{triple}\"")) {
+            assert!(stderr.contains("install the target's kit"), "{stderr}");
+        }
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(object_format(&bytes), Some(*want), "{triple}");
     }
@@ -96,12 +100,15 @@ fn an_object_for_every_cross_target() {
 fn a_link_without_a_kit_says_where_to_get_one() {
     let dir = temp_dir("no_kit");
     let none = dir.join("no-kits");
+    let json = String::from_utf8(isolated(&dir, &none).args(["targets", "--json"]).output().unwrap().stdout).unwrap();
+    // Another target than the host's.
+    let triple = if json.contains("\"host\":\"aarch64-apple-darwin\"") { "x86_64-pc-windows-gnu" } else { "aarch64-apple-darwin" };
     for extra in [&[][..], &["--no-aot"], &["--emit", "lib"]] {
-        let args = [&["--target", "aarch64-apple-darwin"][..], extra].concat();
+        let args = [&["--target", triple][..], extra].concat();
         let o = package(&dir, &none, &dir.join("app"), &args);
         let stderr = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success(), "{extra:?}");
-        assert!(stderr.contains("aarch64-apple-darwin") && stderr.contains(&none.display().to_string()), "{extra:?}: {stderr}");
+        assert!(stderr.contains(triple) && stderr.contains(&none.display().to_string()), "{extra:?}: {stderr}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
