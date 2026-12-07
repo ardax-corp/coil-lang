@@ -3,7 +3,8 @@
 use std::process::exit;
 
 use coil_args::print_cli_error;
-use coil_test::args::{MUTATE, Parsed, parse_args, print_help, print_mutate_help};
+use coil_args::completion::SPEC_FLAG;
+use coil_test::args::{MUTATE, Parsed, completion_spec, parse_args, print_help, print_mutate_help};
 use coil_test::mutate::cmd_mutate;
 use coil_test::mutate::job::{WORKER_ARG, worker_main};
 use coil_test::runner::cmd_test;
@@ -12,6 +13,11 @@ fn main() {
     coil_build_id::check_parent("coil-test");
     comptime::install();
     let raw: Vec<String> = std::env::args().collect();
+    let first = raw.get(1).map(String::as_str);
+    if first == Some(SPEC_FLAG) || (first == Some(MUTATE) && raw.get(2).map(String::as_str) == Some(SPEC_FLAG)) {
+        print!("{}", completion_spec(first == Some(MUTATE)));
+        exit(0);
+    }
     if raw.get(1).map(String::as_str) == Some(WORKER_ARG) {
         // `coil mutate` runs each mutant here, with its own flags.
         let mut argv = vec![raw[0].clone(), MUTATE.to_string()];

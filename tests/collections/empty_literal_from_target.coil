@@ -1,0 +1,35 @@
+// #3148: an empty `[]` takes its type from an annotated `static let` and
+// from the place it is assigned to, as from a `let` annotation.
+use tests::assert;
+
+static let seen: Vec<int> = [];
+
+static let names: Vec<string> = ["a"];
+
+class Bag {
+    pub items: Vec<int>,
+}
+
+fn note(int v) -> int {
+    seen.push(v);
+    return seen.len();
+}
+
+test("a static Vec starts from an empty literal") {
+    assert!(note(4) == 1);
+    assert!(seen[0] == 4);
+}
+
+test("assigning an empty literal to a static, a local and a field") {
+    names = [];
+    assert!(names.len() == 0);
+    names.push("b");
+    assert!(names[0] == "b");
+    let xs: Vec<int> = [1, 2];
+    xs = [];
+    xs.push(3);
+    assert!(xs.len() == 1);
+    let b = new Bag([7]);
+    b.items = [];
+    assert!(b.items.len() == 0);
+}

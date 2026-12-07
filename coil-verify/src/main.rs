@@ -95,6 +95,10 @@ fn main() {
     coil_build_id::check_parent("coil-verify");
     comptime::install();
     let raw: Vec<String> = std::env::args().collect();
+    if raw.get(1).map(String::as_str) == Some(coil_args::completion::SPEC_FLAG) {
+        print!("{}", coil_args::completion::write_spec(&command()));
+        exit(0);
+    }
     let cli = match parse_with::<VerifyCli>(command(), &raw) {
         Ok(Some(cli)) => cli,
         Ok(None) => {

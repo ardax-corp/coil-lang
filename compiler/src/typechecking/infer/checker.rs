@@ -2990,8 +2990,19 @@ impl Checker {
                 if is_yield_expression(value) {
                     self.yield_receives_used = true;
                 }
-                let val_ty = self.infer(value);
-                let target_ty = self.infer_mutable_lvalue(name, range.clone());
+                // `xs = [];`: the target's type types the empty literal
+                // (#3148), as a `let`'s annotation does.
+                let (val_ty, target_ty) = if matches!(value.1.as_ref(), Expression::Array(items) if items.is_empty()) {
+                    let target_ty = self.infer_mutable_lvalue(name, range.clone());
+                    let prev_expected = self.current_expected.take();
+                    self.current_expected = Some(apply_ty_prune(&self.subst, &target_ty));
+                    let val_ty = self.infer(value);
+                    self.current_expected = prev_expected;
+                    (val_ty, target_ty)
+                } else {
+                    let val_ty = self.infer(value);
+                    (val_ty, self.infer_mutable_lvalue(name, range.clone()))
+                };
                 // A `forall` field or local takes a value as a `forall`
                 // parameter does (#2725).
                 let target_ty = apply_ty_prune(&self.subst, &target_ty);
@@ -3915,7 +3926,12 @@ impl Checker {
                 }
                 let fqn = self.qualify_module_name(name);
                 let declared = ty.as_ref().map(|t| self.parse_type_name(t));
+                // The annotation types the initializer, as a `let`'s does
+                // (`static let seen: Vec<int> = [];`, #3148).
+                let prev_expected = self.current_expected.take();
+                self.current_expected = declared.clone();
                 let init_ty = self.infer(init);
+                self.current_expected = prev_expected;
                 let slot_ty = if let Some(d) = declared {
                     // A `forall` static takes its value as a `forall`
                     // parameter does: made at that type (#2762).

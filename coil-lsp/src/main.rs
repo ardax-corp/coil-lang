@@ -149,6 +149,10 @@ fn parse_options(
 
 fn main() {
     coil_build_id::check_parent("coil-lsp");
+    if std::env::args().nth(1).as_deref() == Some(coil_args::completion::SPEC_FLAG) {
+        print!("{}", coil_args::completion::write_spec(&lsp_command()));
+        return;
+    }
     comptime::install();
     let cwd = std::env::current_dir().unwrap_or_default();
     let options = match parse_options(std::env::args().skip(1), &cwd) {

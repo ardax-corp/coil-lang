@@ -142,7 +142,8 @@ speculative). A value crosses between them by pointer, not as a copy
 - The last owner of another heap's object hands it to that heap (`remote_free`), which frees it
   at its next safepoint, so a `drop` runs on the thread that owns the object.
 - A heap whose thread ends while others still name its objects stays alive as an orphan until
-  they are gone (`memory/orphans.rs`).
+  they are gone (`memory/orphans.rs`). `join` copies a shared result into the joiner's heap and
+  gives the shared word up (`own_joined_result`), so a kept result does not keep its thread's heap.
 - A marked object of a heap's own whose one owner is back on that heap loses `FLAG_XHEAP` on its
   next write (`Heap::cow_reclaim`) and is written in place again.
 
