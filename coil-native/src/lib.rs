@@ -259,8 +259,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
         stack_probes(&mut flags)?;
         wide_returns(&mut flags)?;
-        let isa = cranelift_native::builder()
-            .map_err(|e| e.to_string())?
+        let isa = aot_isa_builder()?
             .finish(settings::Flags::new(flags))
             .map_err(|e| e.to_string())?;
         let compile_isa = isa.clone();
@@ -756,6 +755,17 @@ enum Attempt {
     Done(NativeProgram, Vec<(String, usize)>),
     /// Body `i` does not lower: try again without it.
     Without(usize, String),
+}
+
+/// EXPERIMENT (cross-platform probe): `COIL_AOT_TARGET=<triple>` picks the
+/// AOT target with baseline CPU features; else the host's ISA and features.
+fn aot_isa_builder() -> Result<cranelift_codegen::isa::Builder, String> {
+    match std::env::var("COIL_AOT_TARGET") {
+        Ok(t) => {
+            cranelift_codegen::isa::lookup_by_name(&t).map_err(|e| format!("target `{t}`: {e}"))
+        }
+        Err(_) => cranelift_native::builder().map_err(|e| e.to_string()),
+    }
 }
 
 /// The ISA native code is compiled for here: what a code image is only good

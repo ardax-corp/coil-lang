@@ -13,7 +13,7 @@ machine = { path = "../machine", default-features = false }
 # is empty there.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 sha2 = "0.10"
-cranelift-codegen = "0.138"
+cranelift-codegen = { version = "0.138", features = ["x86", "arm64"] }
 cranelift-frontend = "0.138"
 cranelift-jit = "0.138"
 cranelift-module = "0.138"
