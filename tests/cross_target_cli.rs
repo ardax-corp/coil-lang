@@ -128,7 +128,8 @@ fn targets_that_do_not_cross_build_are_refused() {
         let stderr = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success() && stderr.contains("builds only on"), "{triple}: {stderr}");
     }
-    let o = package(&dir, &none, &dir.join("app.o"), &["--target", "aarch64-apple-darwin", "--emit", "obj", "--target-cpu", "native"]);
+    let other = if host.contains("\"host\":\"aarch64-") { "x86_64-pc-windows-gnu" } else { "aarch64-apple-darwin" };
+    let o = package(&dir, &none, &dir.join("app.o"), &["--target", other, "--emit", "obj", "--target-cpu", "native"]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--target-cpu native"));
     let o = package(&dir, &none, &dir.join("app"), &["--target", "sparc-sun-solaris"]);
     let stderr = String::from_utf8_lossy(&o.stderr);
