@@ -190,7 +190,7 @@ struct ChunkTable {
     hi: AtomicU64,
     /// This slab's heap id once published ([`Slab::publish`]); 0 before.
     /// New chunks then go into the process-wide directory too.
-    published: u8,
+    published: HeapId,
 }
 
 /// Offsets in a [`Slab`] of its chunk span's `[lo, hi)` words, which native
@@ -302,10 +302,19 @@ impl Drop for ChunkTable {
     }
 }
 
+/// A published heap's id ([`Slab::publish`]): `1..MAX_HEAPS`, 0 while
+/// unpublished. A thread's heap stays published while values it made are
+/// alive elsewhere, so ids must outnumber the threads whose results a
+/// program keeps (#3122).
+pub type HeapId = u16;
+
+/// Heap ids, 0 (unpublished) included.
+const MAX_HEAPS: usize = 4096;
+
 /// The process-wide chunk directory (B2.1): every chunk of a *published*
 /// heap ([`Slab::publish`]), keyed like [`ChunkDir`] by `addr >> 16`, so a
 /// lookup on any thread finds the slot and the id of the heap that owns
-/// it. Each bucket holds two words, `(heap id << 56) | chunk entry`, where
+/// it. Each bucket holds two words, `(heap id << 48) | chunk entry`, where
 /// the entry is the chunk's [`ChunkTable`] slot (segments never move, so
 /// the pointer stays valid while the slab lives). Many writers: inserts and
 /// removes are compare-and-swaps on the two words. Leaves are never freed.
@@ -315,7 +324,7 @@ impl Drop for ChunkTable {
 /// unmaps them, but a lookup already past the directory would read freed
 /// memory. Today only the frozen arena publishes, and it is never dropped.
 mod global {
-    use super::{CHUNK, Chunk, DIR_LEN, DirLeafPair, Layout, PageMeta};
+    use super::{CHUNK, Chunk, DIR_LEN, DirLeafPair, HeapId, Layout, MAX_HEAPS, PageMeta};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
@@ -323,16 +332,32 @@ mod global {
     /// Set once any heap publishes, so a program that never shares pays one
     /// load on a lookup miss.
     static ANY: AtomicBool = AtomicBool::new(false);
-    /// Heap ids in use, 1..=254 (0: unpublished; 255 is the shared owner
-    /// mark of B2.2).
-    static IDS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+    /// Heap ids in use, `1..MAX_HEAPS` (0: unpublished).
+    static IDS: Mutex<[bool; MAX_HEAPS]> = Mutex::new([false; MAX_HEAPS]);
     /// Per heap id: the objects another thread took the last owner of,
-    /// for the owning heap to free ([`super::remote_free`]).
-    static REMOTE: [Remote; 256] = [const { Remote { due: AtomicBool::new(false), list: Mutex::new(Vec::new()) } }; 256];
+    /// for the owning heap to free ([`super::remote_free`]). The lists
+    /// are made on first use and kept for the id's next heap; the tables
+    /// are all zero, so they cost no file size.
+    static REMOTE_DUE: [AtomicBool; MAX_HEAPS] = [const { AtomicBool::new(false) }; MAX_HEAPS];
+    static REMOTE_LIST: [AtomicPtr<Mutex<Vec<u64>>>; MAX_HEAPS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_HEAPS];
 
-    struct Remote {
-        due: AtomicBool,
-        list: Mutex<Vec<u64>>,
+    /// Heap `id`'s remote-free list, made on first use.
+    fn remote_list(id: HeapId) -> &'static Mutex<Vec<u64>> {
+        let slot = &REMOTE_LIST[id as usize];
+        let mut list = slot.load(Ordering::Acquire);
+        if list.is_null() {
+            let fresh = Box::into_raw(Box::new(Mutex::new(Vec::new())));
+            list = match slot.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => fresh,
+                Err(won) => {
+                    // SAFETY: `fresh` was never shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    won
+                }
+            };
+        }
+        // SAFETY: a list, once made, is never freed.
+        unsafe { &*list }
     }
 
     /// `[lo, hi)` of every published chunk ever: a cheap reject that only
@@ -345,28 +370,30 @@ mod global {
     }
     pub(super) static SPAN: Span = Span { lo: AtomicU64::new(u64::MAX), hi: AtomicU64::new(0) };
 
-    const PTR_MASK: u64 = (1 << 56) - 1;
+    /// A chunk entry's address bits; the heap id sits above them.
+    const PTR_BITS: u32 = 48;
+    const PTR_MASK: u64 = (1 << PTR_BITS) - 1;
 
-    pub(super) fn alloc_id() -> u8 {
+    pub(super) fn alloc_id() -> HeapId {
         let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
-        let id = (1..=254u8).find(|&i| !ids[i as usize]).expect("more than 254 published heaps");
-        ids[id as usize] = true;
-        id
+        let Some(id) = (1..MAX_HEAPS).find(|&i| !ids[i]) else {
+            panic!("more than {} thread heaps hold values that are still alive", MAX_HEAPS - 1);
+        };
+        ids[id] = true;
+        id as HeapId
     }
 
-    pub(super) fn free_id(id: u8) {
+    pub(super) fn free_id(id: HeapId) {
         XLIVE[id as usize].store(0, Ordering::Release);
         ORPHANED[id as usize].store(false, Ordering::Release);
-        let r = &REMOTE[id as usize];
-        r.list.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        r.due.store(false, Ordering::Release);
+        remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).clear();
+        REMOTE_DUE[id as usize].store(false, Ordering::Release);
         IDS.lock().unwrap_or_else(|e| e.into_inner())[id as usize] = false;
     }
 
-    pub(super) fn remote_push(id: u8, addr: u64) {
-        let r = &REMOTE[id as usize];
-        r.list.lock().unwrap_or_else(|e| e.into_inner()).push(addr);
-        r.due.store(true, Ordering::Release);
+    pub(super) fn remote_push(id: HeapId, addr: u64) {
+        remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).push(addr);
+        REMOTE_DUE[id as usize].store(true, Ordering::Release);
         if ORPHANED[id as usize].load(Ordering::Acquire) {
             ORPHAN_DUE.store(true, Ordering::Release);
         }
@@ -375,25 +402,25 @@ mod global {
     /// Per heap id: how many of its objects other heaps may name
     /// ([`super::super::FLAG_XHEAP`]) are alive. A heap whose thread ends
     /// with some still alive outlives it as an orphan.
-    static XLIVE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    static XLIVE: [AtomicU64; MAX_HEAPS] = [const { AtomicU64::new(0) }; MAX_HEAPS];
     /// Per heap id: its thread ended and it lives on as an orphan.
-    static ORPHANED: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+    static ORPHANED: [AtomicBool; MAX_HEAPS] = [const { AtomicBool::new(false) }; MAX_HEAPS];
     /// Some orphan has objects to free ([`remote_push`]).
     static ORPHAN_DUE: AtomicBool = AtomicBool::new(false);
 
-    pub(super) fn xlive_add(id: u8, n: u64) {
+    pub(super) fn xlive_add(id: HeapId, n: u64) {
         XLIVE[id as usize].fetch_add(n, Ordering::AcqRel);
     }
 
-    pub(super) fn xlive_sub(id: u8) {
+    pub(super) fn xlive_sub(id: HeapId) {
         XLIVE[id as usize].fetch_sub(1, Ordering::AcqRel);
     }
 
-    pub(super) fn xlive(id: u8) -> u64 {
+    pub(super) fn xlive(id: HeapId) -> u64 {
         XLIVE[id as usize].load(Ordering::Acquire)
     }
 
-    pub(super) fn set_orphaned(id: u8, on: bool) {
+    pub(super) fn set_orphaned(id: HeapId, on: bool) {
         ORPHANED[id as usize].store(on, Ordering::Release);
         if on && remote_due(id) {
             ORPHAN_DUE.store(true, Ordering::Release);
@@ -408,14 +435,13 @@ mod global {
         ORPHAN_DUE.load(Ordering::Acquire) && ORPHAN_DUE.swap(false, Ordering::AcqRel)
     }
 
-    pub(super) fn remote_due(id: u8) -> bool {
-        id != 0 && REMOTE[id as usize].due.load(Ordering::Acquire)
+    pub(super) fn remote_due(id: HeapId) -> bool {
+        id != 0 && REMOTE_DUE[id as usize].load(Ordering::Acquire)
     }
 
-    pub(super) fn remote_take(id: u8) -> Vec<u64> {
-        let r = &REMOTE[id as usize];
-        r.due.store(false, Ordering::Release);
-        std::mem::take(&mut *r.list.lock().unwrap_or_else(|e| e.into_inner()))
+    pub(super) fn remote_take(id: HeapId) -> Vec<u64> {
+        REMOTE_DUE[id as usize].store(false, Ordering::Release);
+        std::mem::take(&mut *remote_list(id).lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn split(addr: u64) -> Option<(usize, usize)> {
@@ -451,9 +477,11 @@ mod global {
         (0..2u64).map(move |k| first + (k << 16)).filter(move |&b| b < start + CHUNK as u64).filter_map(split)
     }
 
-    pub(super) fn insert(id: u8, chunk: &Chunk) {
+    pub(super) fn insert(id: HeapId, chunk: &Chunk) {
         let start = chunk.ptr as u64;
-        let word = (u64::from(id) << 56) | (std::ptr::from_ref(chunk) as u64 & PTR_MASK);
+        let entry = std::ptr::from_ref(chunk) as u64;
+        assert!(entry <= PTR_MASK, "a chunk entry above the directory's address bits");
+        let word = (u64::from(id) << PTR_BITS) | entry;
         for (hi, lo) in buckets(start) {
             let leaf = leaf(hi, true);
             // SAFETY: leaves are never freed.
@@ -489,7 +517,7 @@ mod global {
     }
 
     /// The id of the published heap with an object slot at `addr`.
-    pub(super) fn owner_of_slot(addr: u64) -> Option<u8> {
+    pub(super) fn owner_of_slot(addr: u64) -> Option<HeapId> {
         if !may_contain(addr) {
             return None;
         }
@@ -508,7 +536,7 @@ mod global {
             // (see the module note).
             let c = unsafe { &*((w & PTR_MASK) as *const Chunk) };
             let start = c.ptr as u64;
-            (addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start)).then_some((w >> 56) as u8)
+            (addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start)).then_some((w >> PTR_BITS) as HeapId)
         })
     }
 
@@ -527,7 +555,7 @@ type DirLeafPair = [[AtomicU64; 2]; DIR_LEN];
 /// The id of the published heap ([`Slab::publish`]) with an object slot at
 /// `addr`, on any thread.
 #[inline]
-pub fn published_owner(addr: u64) -> Option<u8> {
+pub fn published_owner(addr: u64) -> Option<HeapId> {
     global::owner_of_slot(addr)
 }
 
@@ -677,7 +705,7 @@ impl Slab {
     /// Put this slab's chunks, now and later, in the process-wide directory
     /// under a fresh heap id, so lookups on every thread find its objects
     /// ([`published_owner`]). Idempotent; returns the id.
-    pub fn publish(&mut self) -> u8 {
+    pub fn publish(&mut self) -> HeapId {
         if self.chunks.published == 0 {
             let id = global::alloc_id();
             self.chunks.published = id;
@@ -732,7 +760,7 @@ impl Slab {
     }
 
     /// This slab's heap id, 0 while unpublished.
-    pub fn heap_id(&self) -> u8 {
+    pub fn heap_id(&self) -> HeapId {
         self.chunks.published
     }
 

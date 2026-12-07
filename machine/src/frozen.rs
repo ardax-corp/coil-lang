@@ -28,7 +28,7 @@ use crate::thread::{ThreadErrorTag, portable_to_value, value_to_portable};
 struct Arena {
     heap: *mut Heap,
     /// The arena heap's id in the process-wide chunk directory.
-    id: u8,
+    id: crate::memory::HeapId,
     write: Mutex<()>,
 }
 

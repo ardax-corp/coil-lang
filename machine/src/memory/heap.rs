@@ -31,7 +31,7 @@ thread_local! {
     /// when it runs none or the heap is not published. While non-zero,
     /// every [`GcData::as_mut`] on this thread must target an object no
     /// other published heap owns.
-    static WRITE_OWNER: Cell<u8> = const { Cell::new(0) };
+    static WRITE_OWNER: Cell<super::HeapId> = const { Cell::new(0) };
 }
 
 /// While alive, this thread runs one reactor job on `heap`: it may write
@@ -43,7 +43,7 @@ thread_local! {
 #[must_use]
 pub struct OwnerWriteScope {
     #[cfg(any(debug_assertions, feature = "rc-check"))]
-    prev: u8,
+    prev: super::HeapId,
 }
 
 impl OwnerWriteScope {
@@ -71,7 +71,7 @@ impl OwnerWriteScope {
     }
 
     #[cfg(any(debug_assertions, feature = "rc-check"))]
-    fn set(owner: u8) -> Self {
+    fn set(owner: super::HeapId) -> Self {
         Self { prev: WRITE_OWNER.with(|g| g.replace(owner)) }
     }
 }
@@ -90,7 +90,7 @@ impl Drop for OwnerWriteScope {
 #[cfg(any(debug_assertions, feature = "rc-check"))]
 #[cold]
 #[inline(never)]
-fn owner_write_violation(addr: u64, owner: u8, writer: u8) -> ! {
+fn owner_write_violation(addr: u64, owner: super::HeapId, writer: super::HeapId) -> ! {
     let msg = format!(
         "owner write check: a job on heap {writer} wrote object {addr:#x} of \
          heap {owner}; see docs/internals/shared-heap-guard.md"
@@ -1573,14 +1573,14 @@ impl Heap {
     /// Put this heap's chunks in the process-wide directory, so every
     /// thread's lookups find its objects; returns its heap id (1..=254).
     /// The heap must then outlive every thread that may hold a word into it.
-    pub fn publish(&mut self) -> u8 {
+    pub fn publish(&mut self) -> super::HeapId {
         self.slab.publish()
     }
 
     /// [`Self::publish`] for a program whose threads share objects (B2.3):
     /// later unit variants come from the frozen arena, which every thread
     /// reads and nothing frees. Returns the heap id.
-    pub fn publish_for_threads(&mut self) -> u8 {
+    pub fn publish_for_threads(&mut self) -> super::HeapId {
         if !self.immortals_in_arena {
             self.immortals_in_arena = true;
             // The variants made before stay this heap's: a value naming one
@@ -1644,7 +1644,7 @@ impl Heap {
     }
 
     /// This heap's id, 0 while unpublished ([`Self::publish`]).
-    pub fn heap_id(&self) -> u8 {
+    pub fn heap_id(&self) -> super::HeapId {
         self.slab.heap_id()
     }
 

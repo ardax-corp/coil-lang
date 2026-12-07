@@ -462,7 +462,7 @@ jobs:
               # Parked frames, because a fiber's reserved stack counts as
               # address space with nothing behind it.
               code_kb=$(( $(size -d harness-bin/coil-test | awk 'NR==2 {print $4}') / 1024 ))
-              MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1 $run -j 1 --limit-as-kb $(( code_kb + 262144 )) -- --engine mir $FLAGS ;;
+              MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1 $run -j 1 --limit-as-kb $(( code_kb + 262144 )) -- --engine mir --cell leak-smoke $FLAGS ;;
             # The cycle collector at every safepoint, after a check that
             # no heap word names a freed object and no count is below the
             # heap words that own it (`Heap::rc_check`). The memory corpus
