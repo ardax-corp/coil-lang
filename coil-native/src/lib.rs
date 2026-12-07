@@ -2660,9 +2660,9 @@ struct CbIds {
 /// through `ffi::declare` / `ffi::invoke`, whose signatures only the run
 /// knows. A callback a library kept may run during any later call.
 fn may_call_back(bodies: &[NativeBody]) -> bool {
-    // Module setup declares each extern function: its callbacks are the
-    // extern calls'.
-    let setup = |b: &NativeBody| b.name.ends_with("__module_setup");
+    // Module setup (each of its parts) declares each extern function: its
+    // callbacks are the extern calls'.
+    let setup = |b: &NativeBody| b.name.ends_with("__module_setup") || b.name.contains("__module_setup_part");
     bodies.iter().any(|b| {
         b.mir.blocks.iter().flat_map(|blk| &blk.insts).any(|i| match i {
             MirInst::ExternCall { sig, .. } => sig.params.iter().any(|&t| common::decode_tag_operand(t).0 == common::tag::CALLBACK),
