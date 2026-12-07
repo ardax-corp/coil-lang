@@ -23,6 +23,7 @@ mod code_cache;
 mod completions;
 mod package_app;
 mod package_wasm;
+mod target;
 
 use cli::{CliArgs, Command, DEFAULT_OUT, parse_args, print_version};
 use package_app::{FfiNative, cmd_package, native_lock_from_ffi_natives};
@@ -855,6 +856,9 @@ fn main() {
         print_version();
         exit(0);
     }
+    if let Command::Targets { json, build_id } = cli.command {
+        exit(target::cmd_targets(json, build_id));
+    }
     if let Command::Completions { shell, spec } = &cli.command {
         exit(completions::cmd_completions(*shell, spec.as_deref()));
     }
@@ -1000,6 +1004,7 @@ fn main() {
                 | Command::Fmt
                 | Command::Lsp
                 | Command::Version
+                | Command::Targets { .. }
                 | Command::Completions { .. } => {
                     unreachable!()
                 }
