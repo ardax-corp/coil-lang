@@ -1,0 +1,15 @@
+// @expected E0119 — `#[realtime]` applies to a function, not a generator.
+#[realtime]
+gen fn count(int n) {
+    let i = 0;
+    while i < n {
+        yield i;
+        i += 1;
+    }
+}
+
+fn main() {
+    for x in count(3) {
+        print(x);
+    }
+}

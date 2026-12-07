@@ -541,6 +541,15 @@ host_natives! {
     /// pressure runs the cycle collector on the calling thread's heap
     /// (`Heap::set_auto_cycles`); returns the setting it replaced.
     247 "gc_set_auto_collect" (1) GC_R, NO_CAP => GC_SET_AUTO_COLLECT_ID, GC_SET_AUTO_COLLECT_NATIVE;
+    /// `realtime_enter(name)` (archive 8.43): a `#[realtime]` function's
+    /// entry (`machine/src/realtime.rs`). The calling thread's heap starts
+    /// watching what the call does; the result is the token its
+    /// `realtime_exit` takes. Never named in source.
+    248 "realtime_enter" (1) HOST, NO_CAP => REALTIME_ENTER_ID, REALTIME_ENTER_NATIVE;
+    /// `realtime_exit(token)` (archive 8.43): the function's `defer`
+    /// reports what the call allocated, freed, grew, collected or blocked
+    /// on, once per function and kind.
+    249 "realtime_exit" (1) HOST, NO_CAP => REALTIME_EXIT_ID, REALTIME_EXIT_NATIVE;
 }
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
@@ -642,7 +651,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 248);
+    assert!(HOST_NATIVES.len() == 250);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

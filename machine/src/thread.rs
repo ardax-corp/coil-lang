@@ -1094,7 +1094,11 @@ fn host_spawn_context() -> Result<ThreadSpawnContext, ThreadErrorTag> {
 /// worker free for another job ([`crate::reactor::Reactor::has_room`]).
 /// No: auto-par's fork-join runs its work on this thread, as a job would
 /// only wait in the queue behind the ones that fill the pool.
-fn host_par_room(_heap: &mut Heap, _args: &[Value]) -> Value {
+fn host_par_room(heap: &mut Heap, _args: &[Value]) -> Value {
+    // A `#[realtime]` call never waits on the pool (`crate::realtime`).
+    if heap.watching() {
+        return Value::from(false);
+    }
     let room = HOST_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.cpu_reactor.as_ref().map(|r| r.has_room())));
     // A runtime bound to no pool (no driver yet) spawns through the shared
     // one, which has room unless this target has no threads.

@@ -2865,6 +2865,9 @@ pub unsafe extern "C" fn coil_native_host(ctx: *mut NativeCtx, id: u64, layout: 
     let Some(host) = natives.host_call(id as usize) else {
         return unsafe { bail(ctx) };
     };
+    if heap.watching() {
+        crate::realtime::note_host(id as usize);
+    }
     if host.collect {
         if c.machine.is_null() {
             return unsafe { bail(ctx) };

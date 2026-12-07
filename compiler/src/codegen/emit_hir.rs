@@ -4284,6 +4284,7 @@ impl Compiler {
             declared: body.declared.clone(),
             stated_escape: body.stated_escape.clone(),
             hints: body.hints,
+            realtime: body.realtime,
             contract_spans: body.contract_spans.clone(),
             locals: body
                 .locals

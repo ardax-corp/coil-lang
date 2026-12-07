@@ -11,7 +11,7 @@ nice-to-have since 2026-10-07), and replaces the question in #2279.
 | Direction | Mechanism | Limits |
 |-----------|-----------|--------|
 | Coil calls the host | `extern` blocks, direct calls, bound at link time in AOT ([native.md](native.md#host-calls)) | C types; no 32-bit float yet (#2997) |
-| The host calls Coil | C callbacks: a top-level function passed as a function pointer gets a thunk (`coil_cb_thunk_*`) | At most 5 scalar or string parameters; only during a Coil call into the library on that thread, else `coil_native_callback` aborts |
+| The host calls Coil | C callbacks: a top-level function passed as a function pointer gets a thunk (`coil_cb_thunk_*`) | At most 5 scalar or string parameters; a call on a thread C started (an audio thread) runs on that thread's own runtime and heap ([native.md](native.md), `machine/src/foreign.rs`), not a closure; `#[realtime]` guards a deadline ([realtime.md](realtime.md)) |
 | The host owns `main` | `extern fn` exports and the runtime lifecycle (phase 1, below) | One runtime per process; exports take what a callback takes |
 
 `machine::Isolate` ([isolate.rs](../../machine/src/isolate.rs)) is the

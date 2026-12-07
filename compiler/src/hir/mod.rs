@@ -161,6 +161,10 @@ pub struct HirBody {
     pub stated_escape: Option<StatedEscape>,
     /// `#[inline]` / `#[cold]` / `#[hot]` on the function.
     pub hints: OptHints,
+    /// `#[realtime]` on the function: its loops never fork (auto-par), and
+    /// it enters and leaves the runtime's realtime watch
+    /// (`machine/src/realtime.rs`).
+    pub realtime: bool,
     /// The function's `requires` / `ensures` clauses: what runs inside one
     /// must have no visible effect.
     pub contract_spans: Vec<Span>,
