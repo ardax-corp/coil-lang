@@ -32,31 +32,57 @@ env:
   COIL_RELEASE_BINS: "coil coil-debug coil-dissect coil-fmt coil-lsp coil-test coil-embed"
 
 jobs:
+  # The lld each toolkit ships for `coil package --target` (cached by LLVM
+  # version).
+  lld:
+    uses: ./.github/workflows/lld.yml
+    with:
+      ref: ${{ inputs.ref }}
+
   build:
     name: binaries (${{ matrix.triple }})
+    needs: lld
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
+        # lld: the lld artifact (lld.yml) the toolkit ships. kit: also pack
+        # coil-target-<triple>.tar.gz, the link kit `coil package --target`
+        # uses from any host (scripts/build_target_kit.py); glibc is not a
+        # cross target, so its triples have none.
           - os: ubuntu-latest
             triple: x86_64-unknown-linux-gnu
             rust_toolchain: stable
             libc: gnu
+            lld: x86_64-linux
+            kit: false
           - os: ubuntu-24.04-arm
             triple: aarch64-unknown-linux-gnu
             rust_toolchain: stable
             libc: gnu
+            lld: aarch64-linux
+            kit: false
           # Native musl build inside Alpine (libffi available as musl
           # packages — avoids fragile glibc→musl cross-linking).
           - os: ubuntu-latest
             triple: x86_64-unknown-linux-musl
             rust_toolchain: stable
             libc: musl
+            lld: x86_64-linux
+            kit: true
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-musl
+            rust_toolchain: stable
+            libc: musl
+            lld: aarch64-linux
+            kit: true
           - os: macos-latest
             triple: aarch64-apple-darwin
             rust_toolchain: stable
             libc: ""
+            lld: aarch64-macos
+            kit: true
           # x86_64-apple-darwin / macos-13: GitHub Intel runners stay queued
           # for hours and pin the whole matrix (COI-100). Restore in COI-101.
           - os: windows-latest
@@ -65,10 +91,28 @@ jobs:
             triple: x86_64-pc-windows-gnu
             rust_toolchain: stable-x86_64-pc-windows-gnu
             libc: ""
+            lld: x86_64-windows
+            kit: true
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+
+      # The kit check packages a hello world that imports io::sync.
+      - uses: actions/checkout@v4
+        if: matrix.kit
+        with:
+          repository: ardax-corp/coil-stdlib
+          path: .deps/coil-stdlib
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lld-${{ matrix.lld }}
+          path: lld-bin
+
+      - name: Make lld executable
+        shell: bash
+        run: chmod +x lld-bin/*
 
       - name: Install system deps (Ubuntu glibc)
         if: runner.os == 'Linux' && matrix.libc == 'gnu'
@@ -94,6 +138,7 @@ jobs:
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-libffi
             mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python
 
       - name: Configure pkg-config (Windows)
         if: runner.os == 'Windows'
@@ -139,6 +184,7 @@ jobs:
         run: |
           cargo build --release -p coil
           cargo build --release -p coil-embed
+          cargo build --release -p coil-load
           scripts/build_runtime.sh
           cargo build --release -p coil-debug -p coil-dissect -p coil-fmt -p coil-lsp -p coil-test
 
@@ -151,12 +197,13 @@ jobs:
             -e CARGO_HOME=/src/.cargo-musl \
             -e RUSTFLAGS="-C target-feature=-crt-static" \
             -e CARGO_TARGET_DIR=/src/target-musl \
+            -e TRIPLE=${{ matrix.triple }} \
             -v "$PWD":/src \
             -w /src \
             rust:1-alpine \
             sh -c '
               set -eu
-              apk add --no-cache build-base libffi-dev pkgconf
+              apk add --no-cache build-base libffi-dev pkgconf python3
               host="$(rustc -vV | sed -n "s/^host: //p")"
               echo "rustc host=$host (expected ${{ matrix.triple }})"
               case "$host" in
@@ -168,10 +215,19 @@ jobs:
               # Split so helper-only features stay out of coil.
               cargo build --release -p coil
               cargo build --release -p coil-embed
+              cargo build --release -p coil-load
               rustup component add rust-src
               scripts/build_runtime.sh
               cargo build --release -p coil-debug -p coil-dissect -p coil-fmt -p coil-lsp -p coil-test
+              # The link kit, and its check: hello world linked with the
+              # kit and lld alone (Rust`s self-contained musl set is here).
+              r=target-musl/release
+              python3 scripts/build_target_kit.py --triple "$TRIPLE" --coil $r/coil \
+                --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
+              sh scripts/check_target_kit.sh "$TRIPLE" $r/coil lld-bin/lld
             '
+          # The container wrote these as root.
+          sudo chown -R "$(id -u):$(id -g)" dist kit-check
           mkdir -p target/release
           for b in $COIL_RELEASE_BINS; do
             cp "target-musl/release/$b" "target/release/$b"
@@ -201,10 +257,31 @@ jobs:
           # Split so helper-only features stay out of coil.
           cargo build --release -p coil
           cargo build --release -p coil-embed
+          cargo build --release -p coil-load
           # A section per function, for `coil package` to drop what a
           # program does not reach when it links with lld.
           scripts/build_runtime.sh
           cargo build --release -p coil-debug -p coil-dissect -p coil-fmt -p coil-lsp -p coil-test
+
+      # The link kit `coil package --target` takes from any host, and its
+      # check: hello world linked with the kit and the shipped lld alone, and
+      # run. (musl: in the Alpine step above.)
+      - name: Pack and check the link kit
+        if: matrix.kit && matrix.libc != 'musl' && runner.os != 'Windows'
+        run: |
+          r=target/release
+          python3 scripts/build_target_kit.py --triple "${{ matrix.triple }}" --coil $r/coil \
+            --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
+          sh scripts/check_target_kit.sh "${{ matrix.triple }}" $r/coil lld-bin/lld
+
+      - name: Pack and check the link kit (Windows)
+        if: matrix.kit && runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          r=target/release
+          python scripts/build_target_kit.py --triple "${{ matrix.triple }}" --cc gcc --coil $r/coil.exe \
+            --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed.exe --out dist
+          sh scripts/check_target_kit.sh "${{ matrix.triple }}" $r/coil.exe lld-bin/lld.exe
 
       - name: Stage embed binary and toolkit archive
         shell: bash
@@ -242,6 +319,11 @@ jobs:
 
           # Standalone packaging runner (same download name as before).
           cp "target/release/coil-embed${ext}" "dist/coil-embed-${triple}${ext}"
+
+          # lld for `coil package --target` (lld.yml).
+          mkdir -p "staging/coil-${triple}/targets/lld"
+          cp "lld-bin/lld${ext}" "staging/coil-${triple}/targets/lld/lld${ext}"
+          chmod +x "staging/coil-${triple}/targets/lld/lld${ext}"
 
           # Full toolkit: compiler + debugger + LSP + fmt + dissect + embed.
           if [[ "${{ runner.os }}" == "Windows" ]]; then
