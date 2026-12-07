@@ -9,12 +9,13 @@ use coil_args::{
     OptLevelFlags, RootFlags, expand_o_shorts, merge_entry,
 };
 use compiler::{DebugLevel, EarlyFree, HostGrants, OptLevel};
+use coil_args::completion::Shell;
 use crate::package_app::{FfiNative, LinkInputs, parse_ffi_native, parse_static_link};
 
 pub(crate) const DEFAULT_OUT: &str = "out.ccoil";
 
 const RESERVED: &[&str] = &[
-    "compile", "run", "test", "package", "dissect", "debug", "fmt", "lsp", "natives", "verify",
+    "compile", "run", "test", "package", "dissect", "debug", "fmt", "lsp", "natives", "verify", "completions",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +72,12 @@ pub(crate) enum Command {
     Lsp,
     /// Print the toolchain version (`CARGO_PKG_VERSION`) and exit.
     Version,
+    /// Print a shell completion script for coil, or for the command line a
+    /// `--spec` file describes.
+    Completions {
+        shell: Shell,
+        spec: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +349,25 @@ enum RawCommand {
         #[arg(required = true, trailing_var_arg = true)]
         paths: Vec<String>,
     },
+    /// Print a shell completion script (bash, zsh, fish, powershell, elvish, nushell, clink)
+    #[command(after_help = "Load it in the shell's start-up file, for example:\n\
+  bash        source <(coil completions bash)\n\
+  zsh         source <(coil completions zsh)\n\
+  fish        coil completions fish > ~/.config/fish/completions/coil.fish\n\
+  PowerShell  coil completions powershell | Out-String | Invoke-Expression\n\
+  elvish      eval (coil completions elvish | slurp)\n\
+  nushell     coil completions nushell | save -f ($nu.data-dir | path join completions coil.nu)\n\
+  cmd         coil completions clink > %LOCALAPPDATA%\\clink\\coil.lua   (needs Clink)\n\
+`spool setup` installs these for coil and spool.")]
+    Completions {
+        /// The shell to write the script for
+        #[arg(value_enum)]
+        shell: Shell,
+        /// Complete the command line this spec describes (`-`: stdin) instead
+        /// of coil's; see coil-args/src/completion.rs for the format
+        #[arg(long, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
+        spec: Option<String>,
+    },
     /// Start the Coil language server over stdin/stdout (re-execs `coil-lsp`)
     #[command(disable_help_flag = true)]
     Lsp {
@@ -365,6 +391,11 @@ enum NativesAction {
         #[arg(long)]
         tsv: bool,
     },
+}
+
+/// coil's own command line, as clap sees it (for completion scripts).
+pub(crate) fn raw_command() -> clap::Command {
+    RawCli::command()
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -533,6 +564,15 @@ impl RawCli {
                 };
                 CliArgs { opt_level: mir_level.unwrap_or(cli.opt_level), ..cli }
             }
+            Some(RawCommand::Completions { shell, spec }) => cli_from(
+                Command::Completions { shell, spec },
+                LogFlags::default(),
+                false,
+                OptLevelFlags::default(),
+                CompileProfileFlags::default(),
+                HostGrantFlags::default(),
+                Vec::new(),
+            ),
             Some(RawCommand::Lsp { args: _ }) => cli_from(
                 Command::Lsp,
                 LogFlags::default(),

@@ -20,6 +20,7 @@ mod build_cache;
 mod cli;
 #[cfg(not(target_family = "wasm"))]
 mod code_cache;
+mod completions;
 mod package_app;
 
 use cli::{CliArgs, Command, DEFAULT_OUT, parse_args, print_version};
@@ -853,6 +854,9 @@ fn main() {
         print_version();
         exit(0);
     }
+    if let Command::Completions { shell, spec } = &cli.command {
+        exit(completions::cmd_completions(*shell, spec.as_deref()));
+    }
 
     let config = match ReportConfig::from_cli_flags(cli.log_json, cli.log_lsp) {
         Ok(c) => c,
@@ -994,7 +998,8 @@ fn main() {
                 | Command::Debug { .. }
                 | Command::Fmt
                 | Command::Lsp
-                | Command::Version => {
+                | Command::Version
+                | Command::Completions { .. } => {
                     unreachable!()
                 }
             }
