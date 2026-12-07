@@ -1,0 +1,99 @@
+# Link kits
+
+`coil package --target <triple>` links an executable for another OS or CPU
+with lld and a **link kit**: the runtime and the few system files the target's
+link needs, built on that target's release runner and shipped as
+`coil-target-<triple>.tar.gz`. A user installs no C compiler, sysroot or SDK.
+This page is about what is in a kit, how a release builds and checks it, and
+the CI that cross-builds from Linux; [cross-targets.md](cross-targets.md) is the coil side (target table, lld
+lookup, the link).
+
+## Kits
+
+| Triple | lld flavour | Built on |
+|---|---|---|
+| `x86_64-unknown-linux-musl` | `elf` | `ubuntu-latest`, in Alpine |
+| `aarch64-unknown-linux-musl` | `elf` | `ubuntu-24.04-arm`, in Alpine |
+| `x86_64-pc-windows-gnu` | `mingw` | `windows-latest`, MSYS2 UCRT64 |
+| `aarch64-apple-darwin` | `macho` | `macos-latest` |
+| `wasm32-wasip1` | `none` | `ubuntu-latest` (the `wasm` job) |
+
+The wasm32-wasip1 kit is only `coil-embed.wasm` and its `kit.toml`: nothing
+is linked, the program is appended to that runner (`wasm.md`).
+
+glibc has no kit: a Linux cross build is musl and fully static, and builds
+for glibc stay on Linux with the host's `cc`. MSVC is native-only.
+
+## Layout
+
+A kit unpacks to `targets/<triple>/`. coil looks for it in
+the places [cross-targets.md](cross-targets.md) lists (`targets/` beside
+`coil` among them; `spool target add` writes `$COIL_HOME/targets`).
+
+| File | Kits | What |
+|---|---|---|
+| `kit.toml` | all | see below |
+| `libcoil.a` | all | the runtime (`scripts/build_runtime.sh`) |
+| `libcoil_load.a` | all | the JIT-loading embedding library (`coil-load`) |
+| `coil-embed[.exe]` | all | the JIT runner, for `--no-aot --target` |
+| `crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a`, `libgcc.a` | musl | Rust's self-contained musl set; Alpine gcc's libgcc for the runtime's C code (aarch64 outline atomics) |
+| `crt2.o crtbegin.o crtend.o`, `lib*.a` | windows-gnu | MinGW startup, the MinGW CRT and UCRT, `libgcc.a`, `libgcc_eh.a` (the unwinder), the import libraries |
+| `libSystem.tbd` (`libiconv.tbd`) | macOS | text stubs, see below |
+
+`kit.toml` (its fields, how coil checks it and the lld command line it turns
+into: [cross-targets.md](cross-targets.md)) names the kit's triple, the
+`coil_build_id` of the coil it was built with, the lld flavour and the
+ordered link inputs. The build id is a hash of the sources, so every runner
+building one commit stamps the same id. `scripts/kit_link.py` is a small
+reference driver the release checks link with.
+
+**Unwinding.** Linux runtimes are built with std rebuilt, `panic = "abort"`,
+no unwind tables: the musl kits need no unwinder. windows-gnu still unwinds
+through `libgcc_eh.a`; macOS takes `_Unwind_*` from libSystem.
+
+**windows-gnu inputs** come from the runner's own MinGW gcc: the kit script
+links a test program with `gcc -v` plus the libraries `coil package` names
+(kernel32, ntdll, userenv, ws2_32, dbghelp, and advapi32, bcrypt, shell32,
+user32, ole32, oleaut32 the runtime's crates may import), reads the link line
+and copies each object and resolved `-l` library in order. They are the
+MSYS2 UCRT64 files the runtime was compiled against.
+
+**macOS** needs no SDK. `libSystem.tbd` is a TAPI v4 text stub for
+`/usr/lib/libSystem.B.dylib` naming what the runtime imports (`nm` of
+`libcoil.a`: undefined minus defined), the C calls Cranelift may emit in a
+program object (`memcpy`, `floor`, `fma`...) and `dyld_stub_binder`. It is
+regenerated from the runtime on every build, so it cannot go stale, and no
+Apple file is copied. iconv symbols go to `libiconv.tbd`
+(`/usr/lib/libiconv.2.dylib`). lld ad-hoc signs arm64 output; stripping a
+signed Mach-O breaks the signature, so strip before signing. A user's static
+library that calls into libSystem beyond these names does not link from
+another host (it does on a Mac).
+
+## lld
+
+Each toolkit archive ships one multi-call lld at `targets/lld/lld[.exe]`
+(coil runs it with `-flavor gnu` or `-flavor darwin`; `COIL_LLD` or an lld
+on `PATH` also serve). `.github/workflows/lld.yml` builds it from the LLVM
+release source (`scripts/build_lld.sh`, `LLD_VERSION`), X86 and AArch64
+only, and caches it by version: static in Alpine for Linux (one binary per
+arch for the glibc and the musl toolkit), static with MinGW for Windows,
+system libraries only on macOS.
+
+## Release flow
+
+`release-binaries.yml`, per runner: build coil, `coil-embed`, `coil-load`
+and the runtime; `scripts/build_target_kit.py` packs the kit; then
+`scripts/check_target_kit.sh` compiles `scripts/kit_hello.coil` to an
+object, links it with the kit and lld alone, runs it and compares the output.
+A kit that cannot link hello world fails its job. The toolkit archive gets
+`targets/lld/`.
+
+`cross.yml` (after the build, in the same run): on Ubuntu, unpack the
+x86_64-linux-gnu toolkit, unpack every kit into its `targets/`, `coil
+package --target` hello world for each triple, run the musl ones (aarch64
+under `qemu-aarch64`) and windows-gnu under wine (advisory), then run
+the Mach-O on a macOS runner and the `.exe` on a Windows runner. `edge.yml`
+publishes only when it passes, and checks that every toolkit has lld and
+every kit is there. `cross-platform.yml` runs the build and `cross.yml` for
+pull requests that touch the kit scripts, the release workflows or
+`package_app.rs`, and on `workflow_dispatch`.
