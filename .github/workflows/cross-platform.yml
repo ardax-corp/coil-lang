@@ -40,4 +40,7 @@ jobs:
 
   cross:
     needs: build
+    # Also when one host's build failed (a macOS runner that never came):
+    # the cross builds need only the Linux toolkit and the kits that exist.
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/cross.yml
