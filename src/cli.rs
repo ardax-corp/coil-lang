@@ -272,6 +272,12 @@ enum RawCommand {
         /// keeps both. Coil backtraces use `-g`, not these
         #[arg(long = "strip-symbols", value_name = "WHAT", value_enum, default_value_t)]
         strip_symbols: crate::package_app::StripSymbols,
+        /// The CPUs the AOT code runs on: `baseline` (default) x86-64-v3
+        /// (Haswell and later) or Armv8.0, `native` this machine's CPU with
+        /// every feature it has, or a CPU or feature level such as
+        /// `x86-64-v2` or `skylake`: that CPU and later ones
+        #[arg(long = "target-cpu", value_name = "CPU", default_value = "baseline")]
+        target_cpu: common::TargetCpu,
         /// Entry `.coil` file
         file: Option<String>,
     },
@@ -693,6 +699,7 @@ impl RawCli {
                 link_static,
                 link_arg,
                 strip_symbols,
+                target_cpu,
                 file,
             }) => {
                 let filename = merge_entry(file, entry_flag.entry)?;
@@ -714,7 +721,7 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols },
+                            link: LinkInputs { aot: !no_aot && runner.is_none(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu },
                             runner,
                             natives: ffi_native,
                             check_native,
@@ -1115,6 +1122,23 @@ mod tests {
             assert_eq!(link.strip, want, "{arg}");
         }
         assert!(parse_args(&args(&["package", "app.coil", "--strip-symbols", "some"])).is_err());
+    }
+
+    #[test]
+    fn parse_package_target_cpu() {
+        let cli = parse_args(&args(&["package", "app.coil"])).unwrap();
+        let Command::Package { link, .. } = cli.command else { panic!("not a package command") };
+        assert_eq!(link.target_cpu, common::TargetCpu::Baseline);
+        for (arg, want) in [
+            ("baseline", common::TargetCpu::Baseline),
+            ("native", common::TargetCpu::Native),
+            ("x86-64-v3", common::TargetCpu::Named("x86-64-v3".into())),
+        ] {
+            let cli = parse_args(&args(&["package", "app.coil", "--target-cpu", arg])).unwrap();
+            let Command::Package { link, .. } = cli.command else { panic!("not a package command") };
+            assert_eq!(link.target_cpu, want, "{arg}");
+        }
+        assert!(parse_args(&args(&["package", "app.coil", "--target-cpu", ""])).is_err());
     }
 
     #[test]

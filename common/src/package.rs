@@ -619,6 +619,36 @@ pub fn default_natives_root() -> std::path::PathBuf {
     home.join(".coil").join("natives")
 }
 
+/// The CPUs an AOT object's code runs on (`coil package --target-cpu`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TargetCpu {
+    /// The default (`baseline`): x86-64-v3 (Haswell and later) on x86-64,
+    /// Armv8.0 on aarch64 (on macOS, what every Apple silicon CPU has).
+    #[default]
+    Baseline,
+    /// The CPU that packages, with every feature it has (`native`): the
+    /// executable may not run on another CPU.
+    Native,
+    /// A CPU or feature level Cranelift names, such as `x86-64-v3` or
+    /// `skylake`: the executable runs on that CPU and later ones.
+    Named(String),
+}
+
+impl std::str::FromStr for TargetCpu {
+    type Err = String;
+
+    /// `baseline`, `native` or a CPU name. A CPU name is checked when the
+    /// object is built, against the host's target.
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "" => Err("a CPU name is empty".to_string()),
+            "baseline" => Ok(TargetCpu::Baseline),
+            "native" => Ok(TargetCpu::Native),
+            name => Ok(TargetCpu::Named(name.to_string())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
