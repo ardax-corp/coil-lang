@@ -18,6 +18,9 @@ use rkyv::rancor::Error;
 use sha2::{Digest, Sha256};
 
 use crate::fail_and_exit;
+use crate::target::Target;
+#[cfg(not(target_family = "wasm"))]
+use crate::target::Kit;
 
 /// Compile `filename` to an archive at the pipeline's `-g` level
 /// (`coil package` defaults to `-g1`; `--strip-debug` is `-g0`).
@@ -99,6 +102,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         debug: dwarf.then(|| debug.clone()),
         libffi_stubs,
         target_cpu: link.target_cpu.clone(),
+        target: link.target.backend_triple(),
     };
     let object = coil_native::aot(bodies, &pcs, &linked, linked.len() == declared, package, &entry).map_err(|e| format!("native code for the package failed ({e})"))?;
     if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
@@ -119,7 +123,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
 /// libffi itself. Elsewhere the linker drops libffi unaided.
 #[cfg(not(target_family = "wasm"))]
 fn libffi_stubs(rt: &Path, link: &LinkInputs) -> Result<Vec<String>, String> {
-    if !cfg!(windows) || links_libffi(link) {
+    if !link.target.stubs_libffi() || links_libffi(link) {
         return Ok(Vec::new());
     }
     let lib = fs::read(rt).map_err(|e| format!("cannot read `{}`: {e}", rt.display()))?;
@@ -177,12 +181,21 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         // Static libraries link only into an AOT executable.
         if !link.statics.is_empty() {
             eprintln!("error: {why}; `--link-static` needs the AOT executable");
+        } else if !link.target.is_host() {
+            eprintln!("error: {why}");
         } else {
             eprintln!("error: {why}; pass `--no-aot` to package the JIT runner instead");
         }
         exit(1);
     };
-    let rt = match runtime_library() {
+    let kit = match link.target.is_host() {
+        true => None,
+        false => match Kit::find(link.target) {
+            Ok(kit) => Some(kit),
+            Err(e) => return fallback(e),
+        },
+    };
+    let rt = match kit.as_ref().map_or_else(runtime_library, |kit| kit_runtime(kit, link.target)) {
         Ok(p) => p,
         Err(e) => return fallback(e),
     };
@@ -196,7 +209,11 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
             rt.display()
         );
     }
-    match link_with_cc(&object.bytes, &rt, link) {
+    let linked = match &kit {
+        Some(kit) => link_with_lld(&object.bytes, kit, link),
+        None => link_with_cc(&object.bytes, &rt, link),
+    };
+    match linked {
         Ok(exe) => Some((exe, object.compiled.len(), rt)),
         Err(e) => fallback(e),
     }
@@ -216,12 +233,31 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         Ok(o) => o,
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
-    let rt = match runtime_library() {
+    // Another target's object needs no kit to be written, only to be
+    // linked: without one, say where it comes from.
+    let mut kit_missing = None;
+    let kit = match link.target.is_host() {
+        true => None,
+        false => match Kit::find(link.target) {
+            Ok(kit) => Some(kit),
+            Err(e) if link.emit == Emit::Obj => {
+                kit_missing = Some(e);
+                None
+            }
+            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
+        },
+    };
+    let rt = match (&kit, &kit_missing) {
+        (_, Some(_)) => Ok(PathBuf::new()),
+        (Some(kit), None) => kit_runtime(kit, link.target),
+        (None, None) => runtime_library(),
+    };
+    let rt = match rt {
         Ok(p) => p,
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
     let bytes = match link.emit {
-        Emit::Lib => match static_library(&object.bytes, &rt) {
+        Emit::Lib => match static_library(&object.bytes, &rt, link.target) {
             Ok(b) => b,
             Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
         },
@@ -241,16 +277,32 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         let _ = pipeline.finish_reporting();
     }
     eprintln!(
-        "wrote `{output}` for {}-{} ({} bytes; native code for {} functions)",
-        std::env::consts::OS,
-        std::env::consts::ARCH,
+        "wrote `{output}` for {} ({} bytes; native code for {} functions)",
+        link.target.triple,
         bytes.len(),
         object.compiled.len()
     );
+    if let Some(why) = kit_missing {
+        eprintln!("note: to link it, install the target's kit: {why}");
+        return;
+    }
+    if let Some(kit) = &kit {
+        // The kit's own runtime comes in with its libraries; a library
+        // already holds it.
+        let mut kit = kit.clone();
+        if link.emit == Emit::Lib {
+            kit.libs.retain(|l| !Path::new(l.as_str()).file_name().is_some_and(|f| f == link.target.runtime_lib()));
+        }
+        let objects: Vec<PathBuf> = std::iter::once(PathBuf::from(output)).chain(link.statics.iter().map(|s| s.path.clone())).collect();
+        let lld = crate::target::find_lld().map_or_else(|_| "ld.lld".to_string(), |p| p.display().to_string());
+        let args = crate::target::lld_args(link.target, &kit, &objects, Path::new(&format!("app{}", link.target.exe_suffix())), None, &[]);
+        eprintln!("link it with: {lld} {}", args.join(" "));
+        return;
+    }
     let statics: Vec<String> = link.statics.iter().map(|s| s.path.display().to_string()).collect();
     let runtime = if link.emit == Emit::Lib { Vec::new() } else { vec![rt.display().to_string()] };
     let shared = shared_cc_args(&link.shared);
-    let line = [vec!["cc".to_string(), output.to_string()], statics, shared, runtime, vec!["-o".to_string(), "app".to_string()], system_libs().iter().map(|l| (*l).to_string()).collect()].concat();
+    let line = [vec!["cc".to_string(), output.to_string()], statics, shared, runtime, vec!["-o".to_string(), "app".to_string()], link.target.cc_system_libs().iter().map(|l| (*l).to_string()).collect()].concat();
     eprintln!("link it with: {}", line.join(" "));
 }
 
@@ -413,6 +465,9 @@ pub struct LinkInputs {
     pub strip: StripSymbols,
     /// The CPUs the native code runs on (`--target-cpu`).
     pub target_cpu: common::TargetCpu,
+    /// What the package is for (`--target`): the host, or a target linked
+    /// with its kit.
+    pub target: Target,
 }
 
 /// What `coil package` writes (`--emit`).
@@ -560,17 +615,11 @@ pub fn embedded_runtime(exe: &Path, cache: &Path) -> Result<Option<PathBuf>, Str
     Ok(Some(path))
 }
 
-/// The system libraries the runtime needs, and dropping what nothing the
-/// program runs references.
+/// The runtime in `kit` for `target` (the kit lists it among its
+/// libraries).
 #[cfg(not(target_family = "wasm"))]
-fn system_libs() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
-        &["-Wl,-dead_strip", "-liconv", "-lSystem", "-lc", "-lm"]
-    } else if cfg!(windows) {
-        &["-Wl,--gc-sections", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp"]
-    } else {
-        &["-Wl,--gc-sections", "-ldl", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-lc"]
-    }
+fn kit_runtime(kit: &Kit, target: Target) -> Result<PathBuf, String> {
+    kit.runtime(target).ok_or_else(|| format!("the kit in `{}` lists no `{}` among its libs", kit.dir.display(), target.runtime_lib()))
 }
 
 /// A new directory for one link's files.
@@ -605,7 +654,7 @@ fn link_with_cc(object: &[u8], rt: &Path, link: &LinkInputs) -> Result<Vec<u8>, 
                 .arg(&exe)
                 .args(linker)
                 .args(&link.args)
-                .args(system_libs())
+                .args(link.target.cc_system_libs())
                 .args(link.strip.cc_args())
                 .output()
                 .map_err(|e| format!("cannot run `{}` to link ({e})", cc.to_string_lossy()))
@@ -615,7 +664,7 @@ fn link_with_cc(object: &[u8], rt: &Path, link: &LinkInputs) -> Result<Vec<u8>, 
         // unreached code at all: GNU ld keeps every `.pdata` entry, and each
         // names a function, so it keeps every function of the runtime (with
         // a runtime built a section per function, `scripts/build_runtime.sh`).
-        let lld = cfg!(any(target_os = "linux", windows)) && !link.args.iter().any(|a| a.contains("-fuse-ld"));
+        let lld = link.target.cc_tries_lld() && !link.args.iter().any(|a| a.contains("-fuse-ld"));
         let run = match lld.then(|| cc_run(&["-fuse-ld=lld"])) {
             Some(Ok(run)) if run.status.success() => run,
             _ => cc_run(&[])?,
@@ -631,16 +680,62 @@ fn link_with_cc(object: &[u8], rt: &Path, link: &LinkInputs) -> Result<Vec<u8>, 
     out
 }
 
-/// The runtime library `rt` with `object` added (`ar`, or `AR`).
+/// Link `object` for `link.target` with `kit` and lld
+/// ([`crate::target::lld_args`]): no C compiler, the kit's startup files
+/// and libraries.
 #[cfg(not(target_family = "wasm"))]
-fn static_library(object: &[u8], rt: &Path) -> Result<Vec<u8>, String> {
+fn link_with_lld(object: &[u8], kit: &Kit, link: &LinkInputs) -> Result<Vec<u8>, String> {
+    let lld = crate::target::find_lld()?;
+    let dir = link_dir()?;
+    let obj = dir.join("program.o");
+    let exe = dir.join(format!("program{}", link.target.exe_suffix()));
+    let out = (|| {
+        fs::write(&obj, object).map_err(|e| format!("cannot write `{}`: {e}", obj.display()))?;
+        let objects: Vec<PathBuf> = std::iter::once(obj.clone()).chain(link.statics.iter().map(|s| s.path.clone())).collect();
+        let strip = match link.strip {
+            StripSymbols::None => None,
+            StripSymbols::Debug => Some(false),
+            StripSymbols::All => Some(true),
+        };
+        let args = crate::target::lld_args(link.target, kit, &objects, &exe, strip, &link.args);
+        let run = std::process::Command::new(&lld).args(&args).output().map_err(|e| format!("cannot run `{}` to link ({e})", lld.display()))?;
+        if !run.status.success() {
+            let err = String::from_utf8_lossy(&run.stderr);
+            let shown: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).take(8).collect();
+            return Err(format!("linking for `{}` with `{}` failed:\n{}", link.target.triple, lld.display(), if shown.is_empty() { "no output".to_string() } else { shown.join("\n") }));
+        }
+        fs::read(&exe).map_err(|e| format!("cannot read `{}`: {e}", exe.display()))
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    out
+}
+
+/// The archiver for a static library for `target`: `AR`, else `ar` for the
+/// host and `llvm-ar` (beside lld, or on `PATH`) for another target, whose
+/// object format the host's `ar` may not index.
+#[cfg(not(target_family = "wasm"))]
+fn archiver(target: Target) -> std::ffi::OsString {
+    if let Some(ar) = std::env::var_os("AR").filter(|a| !a.is_empty()) {
+        return ar;
+    }
+    if target.is_host() {
+        return "ar".into();
+    }
+    let name = format!("llvm-ar{}", std::env::consts::EXE_SUFFIX);
+    crate::target::find_lld().ok().and_then(|lld| Some(lld.parent()?.join(&name))).filter(|p| p.is_file()).map_or_else(|| name.into(), Into::into)
+}
+
+/// The runtime library `rt` with `object` added (`ar`, or `AR`; see
+/// [`archiver`]).
+#[cfg(not(target_family = "wasm"))]
+fn static_library(object: &[u8], rt: &Path, target: Target) -> Result<Vec<u8>, String> {
     let dir = link_dir()?;
     let obj = dir.join("coil_program.o");
     let lib = dir.join("libprogram.a");
     let out = (|| {
         fs::write(&obj, object).map_err(|e| format!("cannot write `{}`: {e}", obj.display()))?;
         fs::copy(rt, &lib).map_err(|e| format!("cannot copy `{}`: {e}", rt.display()))?;
-        let ar = std::env::var_os("AR").unwrap_or_else(|| "ar".into());
+        let ar = archiver(target);
         let run = std::process::Command::new(&ar)
             .arg("rs")
             .arg(&lib)
@@ -658,10 +753,16 @@ fn static_library(object: &[u8], rt: &Path) -> Result<Vec<u8>, String> {
     out
 }
 
-fn resolve_runner_path(runner: Option<&Path>) -> Result<PathBuf, String> {
+/// The JIT runner a package goes on: `--runner`, else this `coil`'s for
+/// the host, else the one in `target`'s kit.
+fn resolve_runner_path(runner: Option<&Path>, target: Target) -> Result<PathBuf, String> {
     match runner {
         Some(p) => Ok(p.to_path_buf()),
-        None => resolve_default_runner(),
+        None if target.is_host() => resolve_default_runner(),
+        None => crate::target::find_kit_file(target.triple, &target.runner()).ok_or_else(|| {
+            let tried: Vec<String> = target.kit_dirs().iter().map(|d| d.display().to_string()).collect();
+            format!("no `{}` for `{target}` (looked in {}); install the target's kit, or pass `--runner`", target.runner(), tried.join(", "))
+        }),
     }
 }
 
@@ -741,21 +842,15 @@ pub struct SharedLink {
     pub path: PathBuf,
 }
 
-/// Whether this host links an `extern` block's shared library at link
-/// time: ELF hosts, where `$ORIGIN` lets the executable find it beside
-/// itself. macOS (an install name the library chose) and Windows keep
-/// opening it at start through the `dload` gate.
-pub const LINKS_SHARED_LIBRARIES: bool = cfg!(all(unix, not(target_os = "macos")));
-
 /// The shared libraries an AOT executable links: each library an `extern`
 /// block names that has an `--ffi-native` row (not a system library, not
 /// `--link-static`). The hash is checked here, at link time: a library
 /// whose sha256 differs from its pin (`--dload-pin`, `coil.lock`) is an
 /// error. At start the loader finds it by name (its soname) beside the
 /// executable, in its `lib/` or on the system's path, and it is trusted.
-pub fn shared_links(lock: &NativeLock, natives: &[FfiNative], externs: &[(String, String)], statics: &[StaticLink], pins: &[(String, String)]) -> Result<Vec<SharedLink>, String> {
+pub fn shared_links(target: Target, lock: &NativeLock, natives: &[FfiNative], externs: &[(String, String)], statics: &[StaticLink], pins: &[(String, String)]) -> Result<Vec<SharedLink>, String> {
     let mut out: Vec<SharedLink> = Vec::new();
-    if !LINKS_SHARED_LIBRARIES {
+    if !target.links_shared_libraries() {
         return Ok(out);
     }
     for (lib, _) in externs {
@@ -868,6 +963,7 @@ pub fn parse_ffi_native(spec: &str) -> Result<FfiNative, String> {
 
 /// Build a [`NativeLock`] from `dload` stems and `--ffi-native` rows.
 pub fn build_native_lock(
+    target: Target,
     natives: &[FfiNative],
     libraries: &[String],
     linked: &[StaticLink],
@@ -901,7 +997,7 @@ pub fn build_native_lock(
                      pass one with name/version/path (system libs like `c` need no entry)"
             )
         })?;
-        let filename = platform_shared_lib_filename(&decl.name);
+        let filename = target.shared_lib_filename(&decl.name);
         let lib_path = decl.path.join(&filename);
         if !lib_path.is_file() {
             return Err(format!(
@@ -926,8 +1022,8 @@ pub fn build_native_lock(
     // Constant stems only: `--ffi-native` rows the program never loads are ignored.
 
     Ok(NativeLock {
-        os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
+        os: target.os_name().to_string(),
+        arch: target.arch_name().to_string(),
         entries,
     })
 }
@@ -998,6 +1094,21 @@ pub fn cmd_package(
     link: &LinkInputs,
 ) {
     let aot = link.aot;
+    let target = link.target;
+    if target.os == crate::target::Os::Wasi {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("`--target {target}`: packaging for WASI is not built yet"));
+    }
+    if !target.is_host() && target.cross.is_none() {
+        let instead = match target.os {
+            crate::target::Os::Windows => "x86_64-pc-windows-gnu",
+            _ => "the musl target of the same architecture (a static executable for any Linux)",
+        };
+        fail_and_exit(
+            pipeline,
+            ErrorCode::IoError,
+            format!("`{target}` builds only on a `{target}` host (its libraries are that system's own); from here use {instead}"),
+        );
+    }
     if link.emit != Emit::Exe && !aot {
         fail_and_exit(pipeline, ErrorCode::IoError, "`--emit` needs native code; it cannot be used with `--no-aot` or `--runner`".to_string());
     }
@@ -1009,7 +1120,7 @@ pub fn cmd_package(
         );
     }
     #[cfg(not(target_family = "wasm"))]
-    if let Err(e) = coil_native::check_target_cpu(&link.target_cpu) {
+    if let Err(e) = coil_native::check_target_cpu(&link.target_cpu, target.backend_triple().as_deref()) {
         fail_and_exit(pipeline, ErrorCode::IoError, e);
     }
     if link.emit != Emit::Exe && !link.args.is_empty() {
@@ -1045,14 +1156,14 @@ pub fn cmd_package(
         flags |= PACKAGE_FLAG_USES_FFI;
     }
 
-    let native_lock = match build_native_lock(natives, &libraries, &link.statics) {
+    let native_lock = match build_native_lock(target, natives, &libraries, &link.statics) {
         Ok(lock) => lock,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
 
     let mut with_shared;
     let link = if aot {
-        let shared = match shared_links(&native_lock, natives, &pipeline.extern_symbols(), &link.statics, &pipeline.dload_native_pins()) {
+        let shared = match shared_links(target, &native_lock, natives, &pipeline.extern_symbols(), &link.statics, &pipeline.dload_native_pins()) {
             Ok(s) => s,
             Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
         };
@@ -1090,7 +1201,9 @@ pub fn cmd_package(
     let base_dir = Path::new(filename)
         .parent()
         .filter(|p| !p.as_os_str().is_empty());
-    if check_native && uses_ffi {
+    if check_native && uses_ffi && !target.is_host() {
+        eprintln!("note: `--check-native` looks for libraries on this machine; skipped for `{target}`");
+    } else if check_native && uses_ffi {
         let libs = libraries;
     let mut gate = machine::DloadGate::from_consumer_trusted(
         &pipeline.dload_native_pins(),
@@ -1143,17 +1256,16 @@ pub fn cmd_package(
             let _ = pipeline.finish_reporting();
         }
         eprintln!(
-            "packaged `{}` for {}-{} ({} bytes; native code for {} functions, runtime {})",
+            "packaged `{}` for {} ({} bytes; native code for {} functions, runtime {})",
             output,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
+            target.triple,
             packaged.len(),
             compiled,
             rt.display()
         );
         return;
     }
-    let runner_path = match resolve_runner_path(runner) {
+    let runner_path = match resolve_runner_path(runner, target) {
         Ok(p) => p,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
