@@ -1288,6 +1288,12 @@ impl Heap {
         cfg!(feature = "rc-check") || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)
     }
 
+    /// Whether allocation pressure runs the cycle collector
+    /// ([`Self::set_auto_cycles`]).
+    pub fn auto_cycles(&self) -> bool {
+        self.auto_cycles
+    }
+
     /// Whether allocation pressure runs the cycle collector; off, only an
     /// explicit collection does. Counts still free what has no cycle.
     pub fn set_auto_cycles(&mut self, on: bool) {

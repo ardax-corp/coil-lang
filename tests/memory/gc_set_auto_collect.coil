@@ -1,0 +1,52 @@
+// @skip rc-check a cycle collection at every safepoint frees the rings the test expects to pile up
+// `gc::set_auto_collect(false)` stops allocation pressure from running the
+// cycle collector on this thread's heap: dropped rings pile up until a
+// `collect()`. Acyclic garbage is still freed by its counts.
+use tests::assert;
+use gc::{heap_bytes, collect, set_auto_collect};
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+fn ring(int i) {
+    let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+    let b = new Ring(Vec::from([i]), Option::Some(a));
+    a.next = Option::Some(b);
+}
+
+test("off: rings wait for collect, on again: they do not pile up") {
+    assert!(set_auto_collect(false));
+    let before = heap_bytes();
+    let i = 0;
+    while i < 100000 {
+        ring(i);
+        i += 1;
+    }
+    // 100k rings are over 25 MB, none freed without a collection.
+    assert!(heap_bytes() - before > 16000000);
+    let _ = collect();
+    assert!(heap_bytes() - before < 4000000);
+    assert!(!set_auto_collect(true));
+    let after = heap_bytes();
+    i = 0;
+    while i < 200000 {
+        ring(i);
+        i += 1;
+    }
+    assert!(heap_bytes() - after < 16000000);
+}
+
+test("off: acyclic garbage is still freed at once") {
+    let _ = set_auto_collect(false);
+    let before = heap_bytes();
+    let i = 0;
+    while i < 100000 {
+        let v = Vec::from([i, i, i, i]);
+        assert!(v.len() == 4);
+        i += 1;
+    }
+    assert!(heap_bytes() - before < 1000000);
+    let _ = set_auto_collect(true);
+}

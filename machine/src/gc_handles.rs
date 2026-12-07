@@ -116,6 +116,19 @@ pub fn host_gc_heap_bytes(heap: &mut Heap, _args: &[Value]) -> Value {
     Value::from(heap.size() as i64)
 }
 
+/// `gc::set_auto_collect(on) -> bool` — whether allocation pressure runs
+/// the cycle collector on this thread's heap; the setting it replaced.
+/// Counts still free acyclic garbage at once either way.
+pub fn host_gc_set_auto_collect(heap: &mut Heap, args: &[Value]) -> Value {
+    let was = heap.auto_cycles();
+    heap.set_auto_cycles(args.first().is_some_and(|v| v.as_bool()));
+    Value::from(was)
+}
+
+/// [`host_gc_set_auto_collect`], wired after `hash_combine` (archive 8.42).
+pub const GC_AUTO_COLLECT_WIRING: &[(&str, usize, crate::HostValueFn)] =
+    &[(common::GC_SET_AUTO_COLLECT_NATIVE, 1, host_gc_set_auto_collect)];
+
 /// Registry name for `gc::collect`. HostInvoke runs a full collect via
 /// [`crate::HostOp::Collect`], not a heap-only stub.
 pub const GC_COLLECT_NATIVE: &str = "gc_collect";

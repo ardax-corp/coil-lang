@@ -1133,6 +1133,7 @@ impl Checker {
             }
             GcBuiltin::HeapBytes => Scheme::mono(Ty::fun(&[], int())),
             GcBuiltin::Collect => Scheme::mono(Ty::fun(&[], int())),
+            GcBuiltin::SetAutoCollect => Scheme::mono(Ty::fun(&[Ty::Con(BOOL.into())], Ty::Con(BOOL.into()))),
         }
     }
 
