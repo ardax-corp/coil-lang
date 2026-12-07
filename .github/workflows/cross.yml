@@ -96,10 +96,14 @@ jobs:
         if: steps.has.outputs.yes == 'true'
         # Wine is a second opinion; the Windows job below is the check.
         continue-on-error: true
+        # A first wine start can sit forever on a mono/gecko prompt with no
+        # display: skip those and bound the step.
+        timeout-minutes: 10
         run: |
           sudo apt-get install -y wine
-          export WINEDEBUG=-all
-          got="$(wine out/hello-x86_64-pc-windows-gnu.exe)"
+          export WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="
+          timeout 300 wineboot --init || true
+          got="$(timeout 120 wine out/hello-x86_64-pc-windows-gnu.exe)"
           got="$(printf '%s' "$got" | tr -d '\r')"
           echo "$got"
           [[ "$got" == "$WANT" ]]
