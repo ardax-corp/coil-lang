@@ -293,7 +293,8 @@ request, Actions > CI extended > Run workflow on any branch, or nightly on main.
 `rc-check` (Linux, and macOS with `ci:macos` too), `auto-par`, `mir-opt`, `mir-verify`,
 `mir-parked`, `clone-budget-0`, debug `O0` and `leak-smoke`, and the corpus-wide Rust
 tests on Windows. macOS (the workspace suite and the `default` cell in debug and release)
-runs there too: on every push to main, nightly, or with the label `ci:macos`.
+runs there too, only when asked: the label `ci:macos` or the `macos` input of Run workflow
+(macOS runners are capped, and queued jobs held runs for hours).
 
 ### Configuration cells and known failures
 

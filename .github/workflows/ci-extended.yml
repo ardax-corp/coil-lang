@@ -17,11 +17,11 @@ name: CI extended
 #     the label starts the run, and every later push runs it again;
 #   - Actions > CI extended > Run workflow, on any branch, with the groups
 #     ticked (workflow_dispatch);
-#   - every night on main (both groups);
-#   - macos also on every push to main, as before.
+#   - every night on main (extended only).
+#
+# macOS never runs on its own: its runners are capped, and queued macOS jobs
+# kept runs waiting for hours. Ask for it with the label or the input.
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
@@ -36,7 +36,7 @@ on:
       macos:
         description: "macOS tests and harness (with extended: macOS rc-check)"
         type: boolean
-        default: true
+        default: false
 
 # A new push to a pull request cancels that PR's older run. Adding a label
 # that is not a `ci:` one starts a run of its own group, which skips
@@ -222,14 +222,12 @@ jobs:
 
   # ─────────────────────────────────── macOS ───────────────────────────────────
   #
-  # macOS runners are capped and can queue for a long time, so these jobs
-  # are never in a check branch protection requires.
+  # Only on request (label `ci:macos` or the `macos` input): macOS runners are
+  # capped and can queue for a long time.
 
   test-macos:
     name: test (macos-latest)
     if: &macos >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'push') ||
       (github.event_name == 'workflow_dispatch' && inputs.macos) ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:macos'))
     runs-on: macos-latest
@@ -290,12 +288,11 @@ jobs:
     env: *harness-env
     steps: *harness-steps
 
-  # rc-check on aarch64, when both groups run (the nightly run, or a pull
-  # request with both labels).
+  # rc-check on aarch64, when both groups are asked for (both labels, or
+  # both inputs).
   harness-build-macos-rc-check:
     name: harness build (rc-check, macos-latest)
     if: >-
-      github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.extended && inputs.macos) ||
       (github.event_name == 'pull_request' &&
        contains(github.event.pull_request.labels.*.name, 'ci:extended') &&
