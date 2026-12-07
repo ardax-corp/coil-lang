@@ -167,6 +167,15 @@ pub struct Heap {
     auto_cycles: bool,
     /// Cycle collections run ([`Self::cycle_runs`]).
     cycle_runs: u64,
+    /// A `#[realtime]` call is running on this heap's thread
+    /// ([`crate::realtime`]): native code allocates through the runtime, so
+    /// [`Self::runtime_allocs`] sees every object, and auto-par runs inline.
+    watch: bool,
+    /// Objects allocated through [`Self::alloc`] (native code's inline
+    /// allocation is not counted; it is closed while [`Self::watch`]).
+    runtime_allocs: u64,
+    /// Array storage grown ([`Self::account_resize`]).
+    array_grows: u64,
     /// The live and resident bytes at the last release of empty chunks
     /// ([`Self::release_chunks_if_due`]).
     release_live: usize,
@@ -285,6 +294,9 @@ impl Default for Heap {
             gc_next_threshold: GC_NEXT_THRESHOLD,
             auto_cycles: true,
             cycle_runs: 0,
+            watch: false,
+            runtime_allocs: 0,
+            array_grows: 0,
             release_live: 0,
             release_resident: 0,
             byte_cap: usize::MAX,
@@ -447,6 +459,7 @@ impl Heap {
         let size = object.size();
         self.counts.alloc_bytes += size;
         self.counts.live_count += 1;
+        self.runtime_allocs += 1;
         if young {
             content.header.generation.set(GEN_YOUNG);
             return (object, content);
@@ -469,7 +482,7 @@ impl Heap {
     /// ([`HeapCounts::inline_gate`]): called wherever one of the
     /// object-independent conditions of a young allocation changes.
     pub(crate) fn sync_inline_gate(&mut self) {
-        let open = !cfg!(feature = "rc-check") && self.nursery;
+        let open = !cfg!(feature = "rc-check") && self.nursery && !self.watch;
         self.counts.inline_gate = u64::from(open);
         self.sync_free_gate();
     }
@@ -1305,6 +1318,27 @@ impl Heap {
         self.cycle_runs
     }
 
+    /// Whether a `#[realtime]` call is running on this heap's thread.
+    #[inline]
+    pub fn watching(&self) -> bool {
+        self.watch
+    }
+
+    /// Start or stop watching for a `#[realtime]` call: closed, native code
+    /// allocates and frees through the runtime, which counts.
+    pub fn set_watch(&mut self, on: bool) {
+        if self.watch != on {
+            self.watch = on;
+            self.sync_inline_gate();
+        }
+    }
+
+    /// What [`crate::realtime`] compares across a call: objects allocated
+    /// through the runtime, live objects, array grows, cycle collections.
+    pub fn watch_counts(&self) -> (u64, usize, u64, u64) {
+        (self.runtime_allocs, self.counts.live_count, self.array_grows, self.cycle_runs)
+    }
+
     /// Allocate instances, enums, boxes, tuples, arrays and closures in the
     /// nursery (the runtime turns it on; `--nursery off` keeps it off).
     pub fn set_nursery(&mut self, on: bool) {
@@ -1334,6 +1368,9 @@ impl Heap {
     /// Adjust tracked heap bytes after an in-place grow/shrink of a managed
     /// object's internal Rust allocation (for example `ObjArray.elements`).
     pub fn account_resize(&mut self, old_size: usize, new_size: usize) {
+        if new_size > old_size {
+            self.array_grows += 1;
+        }
         if new_size >= old_size {
             self.counts.alloc_bytes += new_size - old_size;
         } else {

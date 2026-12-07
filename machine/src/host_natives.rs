@@ -259,6 +259,8 @@ host_groups! {
     77 => |o, r| push_wiring(o, r, crate::hash_seed::HASH_COMBINE_WIRING);
     // Append-only after the hash combiner: `gc::set_auto_collect` (8.42).
     78 => |o, r| push_wiring(o, r, crate::gc_handles::GC_AUTO_COLLECT_WIRING);
+    // Append-only after it: `#[realtime]`'s enter and exit (8.43).
+    79 => |o, r| push_wiring(o, r, crate::realtime::REALTIME_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1374,7 +1376,8 @@ mod tests {
         assert_eq!(names.get(244).map(String::as_str), Some(common::THREAD_BUFFER_COPY_FROM_NATIVE));
         assert_eq!(names.get(245).map(String::as_str), Some(common::STRING_KEEP_NATIVE));
         assert_eq!(names.get(246).map(String::as_str), Some(common::HASH_COMBINE_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::GC_SET_AUTO_COLLECT_NATIVE));
+        assert_eq!(names.get(247).map(String::as_str), Some(common::GC_SET_AUTO_COLLECT_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::REALTIME_EXIT_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1847,7 +1850,11 @@ mod tests {
             registrations.get(end + 111).map(|(n, _)| n.as_str()),
             Some(common::GC_SET_AUTO_COLLECT_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 112);
+        assert_eq!(
+            registrations.get(end + 113).map(|(n, _)| n.as_str()),
+            Some(common::REALTIME_EXIT_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 114);
     }
 
     #[test]
