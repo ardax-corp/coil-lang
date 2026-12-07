@@ -27,6 +27,8 @@ jobs:
   linux:
     name: cross (build on Linux)
     runs-on: ubuntu-latest
+    outputs:
+      ran: ${{ steps.has.outputs.yes }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,7 +55,20 @@ jobs:
           ls -la "$coil_dir/targets" "$coil_dir/targets/lld"
           echo "COIL=$coil_dir/coil" >> "$GITHUB_ENV"
 
+      # Until `coil package --target` is on main (coil-lang#3166) there is
+      # nothing to run; once it is, this never skips.
+      - name: Does coil have --target?
+        id: has
+        run: |
+          if "$COIL" package --help | grep -q -- '--target <'; then
+            echo "yes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::this coil has no \`coil package --target\`: cross builds skipped"
+            echo "yes=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Package hello world for every target
+        if: steps.has.outputs.yes == 'true'
         run: |
           mkdir -p out
           for dir in coil-x86_64-unknown-linux-gnu/targets/*/; do
@@ -69,6 +84,7 @@ jobs:
           ls -la out
 
       - name: Run (musl)
+        if: steps.has.outputs.yes == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-user-static
@@ -77,6 +93,7 @@ jobs:
           check qemu-aarch64-static out/hello-aarch64-unknown-linux-musl
 
       - name: Run (windows-gnu, wine)
+        if: steps.has.outputs.yes == 'true'
         # Wine is a second opinion; the Windows job below is the check.
         continue-on-error: true
         run: |
@@ -88,6 +105,7 @@ jobs:
           [[ "$got" == "$WANT" ]]
 
       - uses: actions/upload-artifact@v4
+        if: steps.has.outputs.yes == 'true'
         with:
           name: cross-hello
           path: out/*
@@ -96,6 +114,7 @@ jobs:
   run:
     name: cross (run on ${{ matrix.triple }})
     needs: linux
+    if: needs.linux.outputs.ran == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

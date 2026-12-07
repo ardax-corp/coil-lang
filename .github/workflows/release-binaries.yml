@@ -42,6 +42,9 @@ jobs:
   build:
     name: binaries (${{ matrix.triple }})
     needs: lld
+    # A host whose lld leg failed (macOS runners can stay unavailable) fails
+    # at its own download step; the other hosts still build.
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
