@@ -235,7 +235,9 @@ mod tests {
 
     #[test]
     fn a_done_case_is_off_the_list_and_a_stuck_one_is_found() {
-        let limit = Duration::from_millis(20);
+        // Well above scheduling noise on a loaded runner: the first check
+        // must come before the limit (#3153).
+        let limit = Duration::from_millis(500);
         let inner = Arc::new(Inner {
             limit,
             cases: Mutex::new(BTreeMap::new()),
