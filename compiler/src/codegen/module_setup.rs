@@ -2,7 +2,8 @@
 //! initializers' stores and each `extern` library's load and declarations.
 //! The finalizer registry is one more (`__finalizer_setup`), called first of
 //! all. Startup calls them before `main`, so each is a body like any other
-//! (`docs/internals/native.md`, "Module setup").
+//! (`docs/internals/native.md`, "Module setup"). A long setup is split
+//! over several such bodies (`__module_setup_part1`, ...), run in order.
 //!
 //! The initializers computed while compiling (`const`s and pure `static
 //! let`s, [`ComptimeConst`]) are startup steps of their own, ahead of that
@@ -14,6 +15,9 @@ use crate::mir::{MirAllocKind, MirBuilder, MirConst, MirFfiOp, MirFunc, MirGcKin
 
 /// The setup function's name.
 pub(crate) const MODULE_SETUP_FN: &str = "__module_setup";
+
+/// The most setup steps one setup body runs ([`Compiler::emit_module_setup`]).
+const SETUP_PART_STEPS: usize = 16;
 
 /// The finalizer registry's function name.
 const FINALIZER_SETUP_FN: &str = "__finalizer_setup";
@@ -67,13 +71,17 @@ impl Compiler {
         }
         // Statics run first, then the `extern` setup, as their ops do.
         setup.sort_by_key(|s| !matches!(s, SetupStep::Static { .. }));
-        if !setup.is_empty() {
-            let name = MODULE_SETUP_FN.to_string();
+        // In parts of at most `SETUP_PART_STEPS` steps, each a body startup
+        // calls in turn: one body for every `extern` of a large library is
+        // a body native code generation needs memory for in the square of
+        // its size (#3159). The steps share nothing but statics.
+        for (k, part) in setup.chunks(SETUP_PART_STEPS).enumerate() {
+            let name = if k == 0 { MODULE_SETUP_FN.to_string() } else { format!("{MODULE_SETUP_FN}_part{k}") };
             let (_, label) = self.bind_function_entry(name.clone());
             // Its code is emitted from the MIR below.
             self.bodies.advance();
             self.bodies.record(name.clone(), Some(label));
-            match self.module_setup_mir(&setup) {
+            match self.module_setup_mir(&name, part) {
                 Ok(mut func) => {
                     func.shrink_to_fit();
                     self.bodies.set_last_mir(func);
@@ -255,11 +263,12 @@ impl Compiler {
         }
     }
 
-    /// `__module_setup`'s MIR: each step as its ops run, an `extern`'s
-    /// failed load or declaration panicking with the error's message.
-    fn module_setup_mir(&self, steps: &[SetupStep]) -> Result<MirFunc, String> {
+    /// The MIR of `name`, a part of module setup: each step as its ops
+    /// run, an `extern`'s failed load or declaration panicking with the
+    /// error's message.
+    fn module_setup_mir(&self, name: &str, steps: &[SetupStep]) -> Result<MirFunc, String> {
         let mir = |e: crate::mir::MirError| e.to_string();
-        let mut b = MirBuilder::new(MODULE_SETUP_FN);
+        let mut b = MirBuilder::new(name);
         b.allow_host_edges = true;
         for step in steps {
             match step {

@@ -223,25 +223,33 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--triple", required=True)
     ap.add_argument("--coil", required=True, type=Path, help="the coil binary these were built with")
-    ap.add_argument("--runtime", required=True, type=Path)
-    ap.add_argument("--load", required=True, type=Path)
+    ap.add_argument("--runtime", type=Path, help="libcoil.a (not for wasm32-wasip1)")
+    ap.add_argument("--load", type=Path, help="libcoil_load.a (not for wasm32-wasip1)")
     ap.add_argument("--embed", required=True, type=Path)
     ap.add_argument("--cc", default=os.environ.get("CC", "gcc"), help="MinGW gcc (windows-gnu)")
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args()
 
-    if not re.search(rb"coil-rt profile: release;", a.runtime.read_bytes()):
-        sys.exit(f"error: {a.runtime} is not a release build of the runtime")
-
     stage = Path(tempfile.mkdtemp())
     kit = stage / a.triple
     kit.mkdir()
-    shutil.copy2(a.runtime, kit / "libcoil.a")
-    shutil.copy2(a.load, kit / "libcoil_load.a")
-    exe = ".exe" if "windows" in a.triple else ""
-    shutil.copy2(a.embed, kit / f"coil-embed{exe}")
+    if a.triple == "wasm32-wasip1":
+        # No link: `coil package --target wasm32-wasip1` appends the program
+        # to this runner (docs/internals/wasm.md).
+        shutil.copy2(a.embed, kit / "coil-embed.wasm")
+    else:
+        if a.runtime is None or a.load is None:
+            sys.exit("error: --runtime and --load are needed for a native kit")
+        if not re.search(rb"coil-rt profile: release;", a.runtime.read_bytes()):
+            sys.exit(f"error: {a.runtime} is not a release build of the runtime")
+        shutil.copy2(a.runtime, kit / "libcoil.a")
+        shutil.copy2(a.load, kit / "libcoil_load.a")
+        exe = ".exe" if "windows" in a.triple else ""
+        shutil.copy2(a.embed, kit / f"coil-embed{exe}")
 
-    if a.triple.endswith("-linux-musl"):
+    if a.triple == "wasm32-wasip1":
+        inputs = {"lld_flavor": "none", "pre": [], "libs": [], "post": [], "system": []}
+    elif a.triple.endswith("-linux-musl"):
         inputs = musl_inputs(a.triple, kit)
     elif a.triple.endswith("-windows-gnu"):
         inputs = mingw_inputs(kit, a.cc)
@@ -274,7 +282,7 @@ def main() -> None:
     with tarfile.open(archive, "w:gz") as tar:
         for p in sorted(kit.iterdir()):
             info = tar.gettarinfo(str(p), f"{a.triple}/{p.name}")
-            info.mode = 0o755 if p.name.startswith("coil-embed") else 0o644
+            info.mode = 0o755 if p.name.startswith("coil-embed") and p.suffix != ".wasm" else 0o644
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             with open(p, "rb") as fh:

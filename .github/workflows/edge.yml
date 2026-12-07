@@ -87,6 +87,7 @@ jobs:
         working-directory: dist
         run: |
           for a in coil-*.tar.gz; do
+            [[ "$a" == coil-target-wasm32-wasip1.tar.gz ]] && continue
             tar -tzf "$a" | grep -q '/libcoil\.a$' || { echo "::error::$a has no libcoil.a"; exit 1; }
           done
           for a in coil-*.zip; do
@@ -105,7 +106,7 @@ jobs:
           for a in coil-*.zip; do
             unzip -l "$a" | grep -q '/targets/lld/lld\.exe$' || { echo "::error::$a has no targets/lld/lld.exe"; exit 1; }
           done
-          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu aarch64-apple-darwin; do
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu aarch64-apple-darwin wasm32-wasip1; do
             k="coil-target-$t.tar.gz"
             tar -tzf "$k" | grep -qx "$t/kit.toml" || { echo "::error::$k is missing or has no $t/kit.toml"; exit 1; }
           done
@@ -130,7 +131,7 @@ jobs:
           Built: $(date -u '+%Y-%m-%d %H:%M UTC')
 
           Not a stable release: the binaries and this tag are replaced on every build.
-          \`coil-<triple>.tar.gz\` (\`.zip\` on Windows) holds the whole toolkit (coil, coil-test, coil-fmt, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime \`coil package\` links native executables with, which coil also carries inside it, and \`targets/lld/lld\`, the linker \`coil package --target\` runs) under one directory; \`coil-target-<triple>.tar.gz\` is the link kit for building that target from any host (\`spool target add <triple>\`, or unpack it into \`targets/\` beside coil); \`coil-embed-<triple>\` is the standalone packaging runner. \`coil-wasm32-wasip1.wasm\` is coil for WASI (the website playground). \`SHA256SUMS\` lists their checksums."
+          \`coil-<triple>.tar.gz\` (\`.zip\` on Windows) holds the whole toolkit (coil, coil-test, coil-fmt, coil-lsp, coil-debug, coil-dissect, coil-embed, and libcoil.a, the runtime \`coil package\` links native executables with, which coil also carries inside it, and \`targets/lld/lld\`, the linker \`coil package --target\` runs) under one directory; \`coil-target-<triple>.tar.gz\` is the kit for building that target from any host (\`spool target add <triple>\`, or unpack it into \`targets/\` beside coil; the wasm32-wasip1 one holds only coil-embed.wasm); \`coil-embed-<triple>\` is the standalone packaging runner. \`coil-wasm32-wasip1.wasm\` is coil for WASI (the website playground). \`coil-embed-wasm32-wasip1.wasm\` is the runner \`coil package --target wasm32-wasip1\` uses (the same file as in its kit). \`SHA256SUMS\` lists their checksums."
           if gh release view edge >/dev/null 2>&1; then
             gh release edit edge --prerelease --title "edge" --notes "$notes"
           else

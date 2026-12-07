@@ -893,6 +893,46 @@ fn aot_package_strips_symbols_as_asked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--target-cpu` picks the CPUs the AOT code runs on: the default
+/// (`baseline`) and `native` both run here and print the same, and a name
+/// that is no CPU of the target is refused before anything compiles
+/// (#3156).
+#[test]
+fn aot_package_takes_a_target_cpu() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let rt = build_matching_coil_rt(Path::new(&bin));
+    let dir = std::env::temp_dir().join(format!("coil_aot_target_cpu_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("app.coil");
+    std::fs::write(
+        &entry,
+        "use io::sync::println;\nuse string::format;\n\nfn main() {\n    let v = [1.5, 2.5, 3.5];\n    let _ = println(format(\"%f\", v[0] * v[1] + v[2]));\n}\n",
+    )
+    .unwrap();
+    let package = |extra: &[&str], out: &Path| {
+        let mut cmd = Command::new(&bin);
+        cmd.arg("package");
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        cmd.arg(&entry).arg("-o").arg(out).args(extra).env("COIL_RT_LIB", &rt);
+        cmd.output().expect("spawn coil package")
+    };
+    for extra in [&[][..], &["--target-cpu", "baseline"], &["--target-cpu", "native"]] {
+        let out = dir.join("app");
+        let o = package(extra, &out);
+        assert_linked_native_code(&o);
+        let run = run_with_timeout(&out, 30);
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "7.25\n", "{extra:?}");
+    }
+    let o = package(&["--target-cpu", "no-such-cpu"], &dir.join("bad"));
+    assert!(!o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("--target-cpu no-such-cpu"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A program with no FFI call links none of the runtime's FFI code: the
 /// link drops the functions nothing reaches. On windows-gnu that takes lld
 /// and a runtime built with a section per function (`--gc-sections` under

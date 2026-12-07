@@ -16,6 +16,10 @@ lookup, the link).
 | `aarch64-unknown-linux-musl` | `elf` | `ubuntu-24.04-arm`, in Alpine |
 | `x86_64-pc-windows-gnu` | `mingw` | `windows-latest`, MSYS2 UCRT64 |
 | `aarch64-apple-darwin` | `macho` | `macos-latest` |
+| `wasm32-wasip1` | `none` | `ubuntu-latest` (the `wasm` job) |
+
+The wasm32-wasip1 kit is only `coil-embed.wasm` and its `kit.toml`: nothing
+is linked, the program is appended to that runner (`wasm.md`).
 
 glibc has no kit: a Linux cross build is musl and fully static, and builds
 for glibc stay on Linux with the host's `cc`. MSVC is native-only.

@@ -218,6 +218,15 @@ pub fn try_run_embedded_with(prepare: impl FnOnce(&[u8]) -> Result<(), String>) 
     run_package(&data, exe, machine::standard_host_natives(), Some(&FFI_LINK), prepare)
 }
 
+/// Run the package `data` held in this process's memory (it ends with its
+/// trailer, as an appended one does): a runner on a host that cannot read
+/// its own image (`coil-embed` for `wasm32-wasip1`). `exe` stands for the
+/// running program (its directory is where FFI would look). `Some(panicked)`;
+/// `None` when `data` holds no package.
+pub fn run_package_in_memory(data: &[u8], exe: PathBuf, prepare: impl FnOnce(&[u8]) -> Result<(), String>) -> Option<bool> {
+    run_package(data, exe, machine::standard_host_natives(), Some(&FFI_LINK), prepare)
+}
+
 /// Run the package that ends `data`; `exe` is the running executable.
 fn run_package(
     data: &[u8],

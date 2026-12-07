@@ -23,6 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
+pub use common::TargetCpu;
+
 use compiler::native_mir::{
     AllocCall, BlockId, Label, MirAllocKind, alloc_call, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp,
     NativeBody, Terminator, ValueId, allocates, barrier_pairs, heap_word, is_generator, numeric, scalar,
@@ -250,19 +252,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         // makes: every extern call is one a callback may come back through.
         plan.ffi_callbacks |= !entry.exports.is_empty();
         let refused = plan.refused.clone();
-        let mut flags = settings::builder();
-        flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
-        flags.set("enable_verifier", VERIFY_CLIF).map_err(|e| e.to_string())?;
-        // Executables are position independent on most hosts.
-        flags.set("is_pic", "true").map_err(|e| e.to_string())?;
-        flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
-        flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
-        stack_probes(&mut flags)?;
-        wide_returns(&mut flags)?;
-        let isa = cranelift_native::builder()
-            .map_err(|e| e.to_string())?
-            .finish(settings::Flags::new(flags))
-            .map_err(|e| e.to_string())?;
+        let isa = aot_isa(&entry.target_cpu)?;
         let compile_isa = isa.clone();
         let builder = cranelift_object::ObjectBuilder::new(isa, "coil_aot", default_libcall_names()).map_err(|e| e.to_string())?;
         let mut module = cranelift_object::ObjectModule::new(builder);
@@ -415,6 +405,8 @@ pub struct AotEntryPoints {
     /// links, which may bring its own libffi, and when a library linked in
     /// uses libffi.
     pub libffi_stubs: Vec<String>,
+    /// The CPUs the code runs on (`--target-cpu`).
+    pub target_cpu: TargetCpu,
 }
 
 /// The `ffi_` symbols the runtime library `archive` imports from libffi:
@@ -758,6 +750,80 @@ enum Attempt {
     Without(usize, String),
 }
 
+/// The ISA of an AOT object (`coil package`): the host's target, for the
+/// CPUs `cpu` names.
+fn aot_isa(cpu: &TargetCpu) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    flags.set("enable_verifier", VERIFY_CLIF).map_err(|e| e.to_string())?;
+    // Executables are position independent on most hosts.
+    flags.set("is_pic", "true").map_err(|e| e.to_string())?;
+    flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
+    flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
+    stack_probes(&mut flags)?;
+    wide_returns(&mut flags)?;
+    aot_isa_builder(cpu)?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+}
+
+/// `Err` when `cpu` names no CPU or feature level of the host's target:
+/// what `--target-cpu` is checked with before the program compiles.
+pub fn check_target_cpu(cpu: &TargetCpu) -> Result<(), String> {
+    aot_isa_builder(cpu).map(drop)
+}
+
+/// The ISA builder for the host's target with the CPU features `cpu`
+/// names: the packaging machine's for [`TargetCpu::Native`], else only
+/// those every CPU [`TargetCpu`] covers has.
+fn aot_isa_builder(cpu: &TargetCpu) -> Result<cranelift_codegen::isa::Builder, String> {
+    if *cpu == TargetCpu::Native {
+        return cranelift_native::builder().map_err(|e| e.to_string());
+    }
+    let mut builder = cranelift_native::builder_with_options(false).map_err(|e| e.to_string())?;
+    let names: &[&str] = match cpu {
+        TargetCpu::Named(name) => &[name.as_str()],
+        _ => BASELINE_CPU,
+    };
+    for name in names {
+        let arch = builder.triple().architecture;
+        builder.enable(name).map_err(|_| format!("`--target-cpu {name}`: not a CPU or feature level for {arch}"))?;
+    }
+    implied_features(&mut builder)?;
+    Ok(builder)
+}
+
+/// Turn on the x86 features those on imply, which some of Cranelift's
+/// presets leave out: `x86-64-v3` has AVX2 and FMA but not AVX, and
+/// Cranelift's x64 backend takes `has_avx` for VEX encodings and FMA, so
+/// without it the code is the same as for `x86-64-v2`. AVX-512 subsets
+/// imply AVX-512F.
+fn implied_features(builder: &mut cranelift_codegen::isa::Builder) -> Result<(), String> {
+    let probe = builder.finish(settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    let on = |name: &str| probe.isa_flags().iter().any(|f| f.name == name && f.as_bool() == Some(true));
+    let avx512 = ["has_avx512bitalg", "has_avx512dq", "has_avx512vl", "has_avx512vbmi", "has_avx512vnni"].into_iter().any(on);
+    if avx512 && !on("has_avx512f") {
+        builder.enable("has_avx512f").map_err(|e| e.to_string())?;
+    }
+    if (avx512 || on("has_avx512f") || on("has_avx2") || on("has_fma")) && !on("has_avx") {
+        builder.enable("has_avx").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The presets and features of [`TargetCpu::Baseline`] for the host's
+/// target: x86-64-v3 (AVX2, FMA, BMI1/2, LZCNT: Intel Haswell and AMD
+/// Excavator on, not the Atom-class Celerons and Pentiums before 2021;
+/// `--target-cpu x86-64-v2` or `x86-64` reaches those) on x86-64;
+/// Armv8.0 on aarch64, plus on macOS what every Apple silicon CPU has
+/// (LSE atomics, FP16, dot product).
+const BASELINE_CPU: &[&str] = if cfg!(target_arch = "x86_64") {
+    &["x86-64-v3"]
+} else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+    &["has_lse", "has_fp16", "has_dotprod"]
+} else {
+    &[]
+};
+
+
 /// The ISA native code is compiled for here: what a code image is only good
 /// for, along with the build that made it.
 fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
@@ -845,7 +911,7 @@ fn jit_once(
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
-        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: Vec::new() };
+        let entry = AotEntryPoints { main: false, exports: exports.to_vec(), debug: None, libffi_stubs: Vec::new(), target_cpu: TargetCpu::Native };
         define_exports(&mut module, &entry, body_ids, &mut export_ids)?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -2660,9 +2726,9 @@ struct CbIds {
 /// through `ffi::declare` / `ffi::invoke`, whose signatures only the run
 /// knows. A callback a library kept may run during any later call.
 fn may_call_back(bodies: &[NativeBody]) -> bool {
-    // Module setup declares each extern function: its callbacks are the
-    // extern calls'.
-    let setup = |b: &NativeBody| b.name.ends_with("__module_setup");
+    // Module setup (each of its parts) declares each extern function: its
+    // callbacks are the extern calls'.
+    let setup = |b: &NativeBody| b.name.ends_with("__module_setup") || b.name.contains("__module_setup_part");
     bodies.iter().any(|b| {
         b.mir.blocks.iter().flat_map(|blk| &blk.insts).any(|i| match i {
             MirInst::ExternCall { sig, .. } => sig.params.iter().any(|&t| common::decode_tag_operand(t).0 == common::tag::CALLBACK),
@@ -11543,6 +11609,58 @@ mod tests {
         b.term = Some(Terminator::Return { lo: Some(ValueId(0)), hi: None, more: Vec::new() });
         f.blocks.push(b);
         f
+    }
+
+    /// The CPU features an executable may need when packaged without
+    /// `--target-cpu`: x86-64-v3 on x86-64 (#3156), Armv8.0 on aarch64
+    /// (with the features every Apple silicon CPU has on macOS).
+    fn baseline_features() -> &'static [&'static str] {
+        if cfg!(target_arch = "x86_64") {
+            &[
+                "has_sse3", "has_ssse3", "has_cmpxchg16b", "has_sse41", "has_sse42", "has_popcnt", "has_avx", "has_avx2", "has_fma", "has_bmi1", "has_bmi2", "has_lzcnt",
+            ]
+        } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            &["has_lse", "has_fp16", "has_dotprod"]
+        } else {
+            &[]
+        }
+    }
+
+    /// The CPU features `isa` turns on.
+    fn cpu_features(isa: &dyn cranelift_codegen::isa::TargetIsa) -> Vec<&'static str> {
+        isa.isa_flags().into_iter().filter(|f| f.name.starts_with("has_") && f.as_bool() == Some(true)).map(|f| f.name).collect()
+    }
+
+    #[test]
+    fn an_aot_executable_needs_no_cpu_feature_past_the_baseline() {
+        let isa = aot_isa(&TargetCpu::Baseline).unwrap();
+        let past: Vec<_> = cpu_features(&*isa).into_iter().filter(|f| !baseline_features().contains(f)).collect();
+        assert!(past.is_empty(), "the AOT ISA needs CPU features past the baseline: {past:?}");
+    }
+
+    #[test]
+    fn target_cpu_native_takes_the_host_features() {
+        let native = aot_isa(&TargetCpu::Native).unwrap();
+        assert_eq!(cpu_features(&*native), cpu_features(&*jit_isa().unwrap()));
+    }
+
+    #[test]
+    fn target_cpu_names_a_cpu_or_feature_level() {
+        if cfg!(target_arch = "x86_64") {
+            let v3 = aot_isa(&"x86-64-v3".parse().unwrap()).unwrap();
+            let v3 = cpu_features(&*v3);
+            assert!(v3.contains(&"has_avx2") && v3.contains(&"has_avx"), "{v3:?}");
+            let v4 = cpu_features(&*aot_isa(&"x86-64-v4".parse().unwrap()).unwrap());
+            assert!(v4.contains(&"has_avx512f") && v4.contains(&"has_avx"), "{v4:?}");
+            // AVX too: Cranelift's v3 preset leaves it out, and VEX code needs it.
+            let baseline = cpu_features(&*aot_isa(&TargetCpu::Baseline).unwrap());
+            assert!(baseline.contains(&"has_avx2") && baseline.contains(&"has_avx"), "{baseline:?}");
+            let v1 = aot_isa(&"x86-64".parse().unwrap()).unwrap();
+            assert!(cpu_features(&*v1).is_empty());
+        }
+        let err = aot_isa(&"no-such-cpu".parse().unwrap()).err().unwrap();
+        assert!(err.contains("--target-cpu no-such-cpu"), "{err}");
+        assert!("".parse::<TargetCpu>().is_err());
     }
 
     #[test]

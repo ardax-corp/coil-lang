@@ -272,6 +272,17 @@ enum RawCommand {
         /// keeps both. Coil backtraces use `-g`, not these
         #[arg(long = "strip-symbols", value_name = "WHAT", value_enum, default_value_t)]
         strip_symbols: crate::package_app::StripSymbols,
+        /// Build for another target: `host` (default) or `wasm32-wasip1`,
+        /// one `.wasm` that runs the program on the MIR interpreter under a
+        /// WASI host
+        #[arg(long, value_name = "TRIPLE")]
+        target: Option<String>,
+        /// The CPUs the AOT code runs on: `baseline` (default) x86-64-v3
+        /// (Haswell and later) or Armv8.0, `native` this machine's CPU with
+        /// every feature it has, or a CPU or feature level such as
+        /// `x86-64-v2` or `skylake`: that CPU and later ones
+        #[arg(long = "target-cpu", value_name = "CPU", default_value = "baseline")]
+        target_cpu: common::TargetCpu,
         /// Entry `.coil` file
         file: Option<String>,
     },
@@ -693,8 +704,15 @@ impl RawCli {
                 link_static,
                 link_arg,
                 strip_symbols,
+                target,
+                target_cpu,
                 file,
             }) => {
+                let wasm = match target.as_deref() {
+                    None | Some("host") => false,
+                    Some(crate::package_wasm::TRIPLE) => true,
+                    Some(other) => return Err(format!("unknown --target `{other}` (known: host, {})", crate::package_wasm::TRIPLE)),
+                };
                 let filename = merge_entry(file, entry_flag.entry)?;
                 require_hy_entry(&filename)?;
                 if is_reserved(&filename) {
@@ -703,6 +721,7 @@ impl RawCli {
                 let out = output.unwrap_or_else(|| {
                     let stem = Path::new(&filename).file_stem().and_then(|s| s.to_str()).unwrap_or("a.out");
                     match emit {
+                        crate::package_app::Emit::Exe if wasm => format!("{stem}.wasm"),
                         crate::package_app::Emit::Exe => stem.to_string(),
                         crate::package_app::Emit::Obj => format!("{stem}.o"),
                         crate::package_app::Emit::Lib => format!("lib{stem}.a"),
@@ -714,7 +733,7 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols },
+                            link: LinkInputs { aot: !no_aot && runner.is_none(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, wasm },
                             runner,
                             natives: ffi_native,
                             check_native,
@@ -1115,6 +1134,23 @@ mod tests {
             assert_eq!(link.strip, want, "{arg}");
         }
         assert!(parse_args(&args(&["package", "app.coil", "--strip-symbols", "some"])).is_err());
+    }
+
+    #[test]
+    fn parse_package_target_cpu() {
+        let cli = parse_args(&args(&["package", "app.coil"])).unwrap();
+        let Command::Package { link, .. } = cli.command else { panic!("not a package command") };
+        assert_eq!(link.target_cpu, common::TargetCpu::Baseline);
+        for (arg, want) in [
+            ("baseline", common::TargetCpu::Baseline),
+            ("native", common::TargetCpu::Native),
+            ("x86-64-v3", common::TargetCpu::Named("x86-64-v3".into())),
+        ] {
+            let cli = parse_args(&args(&["package", "app.coil", "--target-cpu", arg])).unwrap();
+            let Command::Package { link, .. } = cli.command else { panic!("not a package command") };
+            assert_eq!(link.target_cpu, want, "{arg}");
+        }
+        assert!(parse_args(&args(&["package", "app.coil", "--target-cpu", ""])).is_err());
     }
 
     #[test]
