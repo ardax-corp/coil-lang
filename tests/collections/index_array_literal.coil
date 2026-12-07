@@ -1,0 +1,64 @@
+// #3118: an index straight into an array literal reads the element, as
+// it does through a local holding the literal.
+use tests::assert;
+use thread::{join, spawn, ThreadError};
+
+fn weight(int i) -> int {
+    return [0, 4, 9, 13][i];
+}
+
+fn name(int i) -> string {
+    return ["ada", "bo", "cy"][i];
+}
+
+fn pick(int i) -> (int, int) {
+    return [(1, 2), (3, 4)][i];
+}
+
+static let seen: Vec<int> = Vec::new();
+
+fn note(int v) -> int {
+    seen.push(v);
+    return v;
+}
+
+fn calls() -> int {
+    seen = Vec::new();
+    let x = [note(1), note(2)][note(1)];
+    return x * 1000 + seen[0] * 100 + seen[1] * 10 + seen[2];
+}
+
+test("an index into an array literal reads its element") {
+    assert!(weight(2) == 9);
+    assert!(weight(0) == 0);
+    assert!([7, 8, 9][1] == 8);
+}
+
+test("an index into a literal of strings or pairs") {
+    assert!(name(1) == "bo");
+    let (a, b) = pick(1);
+    assert!(a == 3 && b == 4);
+}
+
+test("the literal's items run before the index") {
+    assert!(calls() == 2121);
+}
+
+fn past_end() -> int {
+    return weight(4);
+}
+
+fn panics(() -> int f) -> bool {
+    let t = match spawn(f) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    return match join(t) {
+        Result::Err(ThreadError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+test("an index past a literal's end panics") {
+    assert!(panics(past_end));
+}
