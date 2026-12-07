@@ -1,0 +1,9 @@
+// @expected E0119 — `#[realtime]` takes no arguments.
+#[realtime(strict)]
+fn mix(int n) -> int {
+    return n;
+}
+
+fn main() {
+    print(mix(1));
+}
