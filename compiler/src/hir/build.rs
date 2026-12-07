@@ -1632,6 +1632,23 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                     let ty = b.body.exprs[read.0 as usize].ty.clone();
                     return self.synth(b, span, HirKind::Block { stmts: vec![bind], tail: Some(read) }, ty);
                 }
+                // `[[1, 2], [3, 4]][i][j]`: the outer index goes inside the
+                // block the inner one made, onto its read.
+                if let HirKind::Block { stmts, tail: Some(inner) } = &b.body.exprs[base_id.0 as usize].kind
+                    && stmts.len() == 1
+                    && let HirKind::Let { local, .. } = b.body.exprs[stmts[0].0 as usize].kind
+                    && b.body.locals[local.0 as usize].name.starts_with("$lit")
+                    && matches!(b.body.exprs[inner.0 as usize].kind, HirKind::Index { .. })
+                {
+                    let (bind, inner) = (stmts[0], *inner);
+                    let read = self.emit(b, node, HirKind::Index { base: inner, index, kind });
+                    let ty = b.body.exprs[read.0 as usize].ty.clone();
+                    let block = &mut b.body.exprs[base_id.0 as usize];
+                    block.kind = HirKind::Block { stmts: vec![bind], tail: Some(read) };
+                    block.ty = ty;
+                    self.stamp(b, base_id);
+                    return base_id;
+                }
                 self.emit(b, node, HirKind::Index { base: base_id, index, kind })
             }
             E::Index(_, None) => self.unsupported(b, node, "append outside assignment"),

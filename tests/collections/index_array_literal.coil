@@ -62,3 +62,11 @@ fn panics(() -> int f) -> bool {
 test("an index past a literal's end panics") {
     assert!(panics(past_end));
 }
+
+test("an index into a nested literal") {
+    let i = 1;
+    assert!([[1, 2], [3, 4]][i][0] == 3);
+    assert!([[1, 2], [3, 4]][0][i] == 2);
+    let s: Vec<Vec<int>> = [[5], [6, 7]];
+    assert!(s[i][1] == 7);
+}
