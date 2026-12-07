@@ -774,10 +774,10 @@ the [JIT runner](#jit-runner) instead):
 
 1. The build captures MIR; `coil_native::aot()` lowers it with `cranelift-object` (PIC)
    into `program.o`, for the host's target and the CPUs `--target-cpu` names
-   (`common::TargetCpu`, `coil_native::aot_isa_builder`): `baseline` by default, every
-   CPU of the target (x86-64-v2; Armv8.0 on aarch64, on macOS with what every Apple
+   (`common::TargetCpu`, `coil_native::aot_isa_builder`): `baseline` by default
+   (x86-64-v3, Haswell and later; Armv8.0 on aarch64, on macOS with what every Apple
    silicon CPU has), so an executable runs on a machine other than the one that packaged
-   it (#3156); `native` the packaging CPU's every feature (what the JIT and code images
+   it (#3156); `x86-64-v2` or `x86-64` reach older and Atom-class x86 CPUs; `native` the packaging CPU's every feature (what the JIT and code images
    always take); or a Cranelift CPU or level such as `x86-64-v3`, with the features it
    implies that Cranelift's presets leave out (AVX under AVX2, which VEX encodings and FMA
    need). The object defines `coil_aot_entries` / `coil_aot_entry_count`

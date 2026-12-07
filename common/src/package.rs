@@ -622,7 +622,7 @@ pub fn default_natives_root() -> std::path::PathBuf {
 /// The CPUs an AOT object's code runs on (`coil package --target-cpu`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TargetCpu {
-    /// Every CPU of the target (`baseline`): x86-64-v2 on x86-64,
+    /// The default (`baseline`): x86-64-v3 (Haswell and later) on x86-64,
     /// Armv8.0 on aarch64 (on macOS, what every Apple silicon CPU has).
     #[default]
     Baseline,

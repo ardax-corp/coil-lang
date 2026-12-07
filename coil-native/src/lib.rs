@@ -810,12 +810,13 @@ fn implied_features(builder: &mut cranelift_codegen::isa::Builder) -> Result<(),
 }
 
 /// The presets and features of [`TargetCpu::Baseline`] for the host's
-/// target:
-/// x86-64-v2 (SSE4.2, POPCNT, CMPXCHG16B: every x86-64 CPU since 2009)
-/// on x86-64; Armv8.0 on aarch64, plus on macOS what every Apple silicon
-/// CPU has (LSE atomics, FP16, dot product).
+/// target: x86-64-v3 (AVX2, FMA, BMI1/2, LZCNT: Intel Haswell and AMD
+/// Excavator on, not the Atom-class Celerons and Pentiums before 2021;
+/// `--target-cpu x86-64-v2` or `x86-64` reaches those) on x86-64;
+/// Armv8.0 on aarch64, plus on macOS what every Apple silicon CPU has
+/// (LSE atomics, FP16, dot product).
 const BASELINE_CPU: &[&str] = if cfg!(target_arch = "x86_64") {
-    &["x86-64-v2"]
+    &["x86-64-v3"]
 } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
     &["has_lse", "has_fp16", "has_dotprod"]
 } else {
@@ -11611,11 +11612,13 @@ mod tests {
     }
 
     /// The CPU features an executable may need when packaged without
-    /// `--target-cpu`: x86-64-v2 on x86-64 (#3156), Armv8.0 on aarch64
+    /// `--target-cpu`: x86-64-v3 on x86-64 (#3156), Armv8.0 on aarch64
     /// (with the features every Apple silicon CPU has on macOS).
     fn baseline_features() -> &'static [&'static str] {
         if cfg!(target_arch = "x86_64") {
-            &["has_sse3", "has_ssse3", "has_cmpxchg16b", "has_sse41", "has_sse42", "has_popcnt"]
+            &[
+                "has_sse3", "has_ssse3", "has_cmpxchg16b", "has_sse41", "has_sse42", "has_popcnt", "has_avx", "has_avx2", "has_fma", "has_bmi1", "has_bmi2", "has_lzcnt",
+            ]
         } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
             &["has_lse", "has_fp16", "has_dotprod"]
         } else {
@@ -11649,6 +11652,9 @@ mod tests {
             assert!(v3.contains(&"has_avx2") && v3.contains(&"has_avx"), "{v3:?}");
             let v4 = cpu_features(&*aot_isa(&"x86-64-v4".parse().unwrap()).unwrap());
             assert!(v4.contains(&"has_avx512f") && v4.contains(&"has_avx"), "{v4:?}");
+            // AVX too: Cranelift's v3 preset leaves it out, and VEX code needs it.
+            let baseline = cpu_features(&*aot_isa(&TargetCpu::Baseline).unwrap());
+            assert!(baseline.contains(&"has_avx2") && baseline.contains(&"has_avx"), "{baseline:?}");
             let v1 = aot_isa(&"x86-64".parse().unwrap()).unwrap();
             assert!(cpu_features(&*v1).is_empty());
         }

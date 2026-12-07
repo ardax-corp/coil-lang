@@ -265,10 +265,10 @@ enum RawCommand {
         /// keeps both. Coil backtraces use `-g`, not these
         #[arg(long = "strip-symbols", value_name = "WHAT", value_enum, default_value_t)]
         strip_symbols: crate::package_app::StripSymbols,
-        /// The CPUs the AOT code runs on: `baseline` (default) every CPU of
-        /// the target (x86-64-v2, Armv8.0), `native` this machine's CPU with
+        /// The CPUs the AOT code runs on: `baseline` (default) x86-64-v3
+        /// (Haswell and later) or Armv8.0, `native` this machine's CPU with
         /// every feature it has, or a CPU or feature level such as
-        /// `x86-64-v3` or `skylake`: that CPU and later ones
+        /// `x86-64-v2` or `skylake`: that CPU and later ones
         #[arg(long = "target-cpu", value_name = "CPU", default_value = "baseline")]
         target_cpu: common::TargetCpu,
         /// Entry `.coil` file
