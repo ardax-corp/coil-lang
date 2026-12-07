@@ -30,6 +30,8 @@ env:
   CI: "true"
   # Default-members: coil, coil-embed, coil-debug, coil-dissect, coil-fmt, coil-lsp, coil-test
   COIL_RELEASE_BINS: "coil coil-debug coil-dissect coil-fmt coil-lsp coil-test coil-embed"
+  # The cache key lld.yml saves its build under: keep LLD_VERSION the same there.
+  LLD_VERSION: "22.1.6"
 
 jobs:
   # The lld each toolkit ships for `coil package --target` (cached by LLVM
@@ -109,13 +111,27 @@ jobs:
           path: .deps/coil-stdlib
 
       - uses: actions/download-artifact@v4
+        id: lld-artifact
+        continue-on-error: true
         with:
           name: lld-${{ matrix.lld }}
           path: lld-bin
 
+      # The lld job's leg for this host may never have got a runner (macOS
+      # runners can stay unavailable): take the build it cached earlier.
+      - name: Restore lld from the cache
+        if: steps.lld-artifact.outcome != 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: lld-out
+          key: lld-${{ env.LLD_VERSION }}-${{ matrix.lld }}-${{ hashFiles('scripts/build_lld.sh') }}
+          fail-on-cache-miss: true
+
       - name: Make lld executable
         shell: bash
-        run: chmod +x lld-bin/*
+        run: |
+          if [[ -d lld-out ]]; then mkdir -p lld-bin && cp lld-out/* lld-bin/; fi
+          chmod +x lld-bin/*
 
       - name: Install system deps (Ubuntu glibc)
         if: runner.os == 'Linux' && matrix.libc == 'gnu'

@@ -22,6 +22,7 @@ permissions:
   contents: read
 
 env:
+  # release-binaries.yml restores the cache by this key too: change both.
   LLD_VERSION: "22.1.6"
 
 jobs:
