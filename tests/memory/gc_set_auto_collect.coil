@@ -1,3 +1,4 @@
+// @skip rc-check a cycle collection at every safepoint frees the rings the test expects to pile up
 // `gc::set_auto_collect(false)` stops allocation pressure from running the
 // cycle collector on this thread's heap: dropped rings pile up until a
 // `collect()`. Acyclic garbage is still freed by its counts.
