@@ -790,7 +790,8 @@ mod tests {
         let musl = Target::find("x86_64-unknown-linux-musl").unwrap();
         let kit = Kit::parse(Path::new("/k"), &kit_text(musl.triple, "elf", "b")).unwrap();
         let args = lld_args(musl, &kit, &[PathBuf::from("/t/program.o")], Path::new("/t/app"), Some(false), &[]);
-        let at = |a: &str| args.iter().position(|x| x == a).unwrap_or_else(|| panic!("{a} not in {args:?}"));
+        // Windows joins a kit file with `\`.
+        let at = |a: &str| args.iter().position(|x| x.replace('\\', "/") == a).unwrap_or_else(|| panic!("{a} not in {args:?}"));
         assert!(at("-flavor") < at("-static"));
         assert!(at("/k/crti.o") < at("/t/program.o"));
         assert!(at("/t/program.o") < at("--start-group"));
