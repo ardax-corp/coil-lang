@@ -21,8 +21,11 @@ on:
       - .github/workflows/cross-platform.yml
   workflow_dispatch:
 
+# Not `${{ github.workflow }}-${{ github.ref }}`: the called release-binaries
+# uses that group too (github.workflow is the caller's there), and one group
+# held by both is a deadlock GitHub cancels.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: cross-platform-pr-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
