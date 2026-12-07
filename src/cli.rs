@@ -15,7 +15,7 @@ use crate::package_app::{FfiNative, LinkInputs, parse_ffi_native, parse_static_l
 pub(crate) const DEFAULT_OUT: &str = "out.ccoil";
 
 const RESERVED: &[&str] = &[
-    "compile", "run", "test", "package", "dissect", "debug", "fmt", "lsp", "natives", "verify", "completions",
+    "compile", "run", "test", "package", "dissect", "debug", "fmt", "lsp", "natives", "verify", "completions", "targets",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +77,11 @@ pub(crate) enum Command {
     Completions {
         shell: Shell,
         spec: Option<String>,
+    },
+    /// List the targets `coil package --target` builds for and their kits.
+    Targets {
+        json: bool,
+        build_id: bool,
     },
 }
 
@@ -272,17 +277,18 @@ enum RawCommand {
         /// keeps both. Coil backtraces use `-g`, not these
         #[arg(long = "strip-symbols", value_name = "WHAT", value_enum, default_value_t)]
         strip_symbols: crate::package_app::StripSymbols,
-        /// Build for another target: `host` (default) or `wasm32-wasip1`,
-        /// one `.wasm` that runs the program on the MIR interpreter under a
-        /// WASI host
-        #[arg(long, value_name = "TRIPLE")]
-        target: Option<String>,
         /// The CPUs the AOT code runs on: `baseline` (default) x86-64-v3
         /// (Haswell and later) or Armv8.0, `native` this machine's CPU with
         /// every feature it has, or a CPU or feature level such as
         /// `x86-64-v2` or `skylake`: that CPU and later ones
         #[arg(long = "target-cpu", value_name = "CPU", default_value = "baseline")]
         target_cpu: common::TargetCpu,
+        /// The target triple to build for (`coil targets` lists them), or
+        /// `host` (default). Another target links with lld and that target's
+        /// kit; `wasm32-wasip1` is one `.wasm` that runs the program on the
+        /// MIR interpreter under a WASI host
+        #[arg(long, value_name = "TRIPLE", default_value = "host")]
+        target: crate::target::Target,
         /// Entry `.coil` file
         file: Option<String>,
     },
@@ -290,6 +296,16 @@ enum RawCommand {
     Natives {
         #[command(subcommand)]
         action: NativesAction,
+    },
+    /// List the targets `coil package --target` builds for, with each one's
+    /// link kit and the lld that links it
+    Targets {
+        /// Print it as JSON
+        #[arg(long)]
+        json: bool,
+        /// Print only this coil's build id (what a kit's `coil_build_id` must be)
+        #[arg(long = "build-id", conflicts_with = "json")]
+        build_id: bool,
     },
     /// In-memory compile and dump filtered MIR / HIR / AST
     Dissect {
@@ -575,6 +591,15 @@ impl RawCli {
                 };
                 CliArgs { opt_level: mir_level.unwrap_or(cli.opt_level), ..cli }
             }
+            Some(RawCommand::Targets { json, build_id }) => cli_from(
+                Command::Targets { json, build_id },
+                LogFlags::default(),
+                false,
+                OptLevelFlags::default(),
+                CompileProfileFlags::default(),
+                HostGrantFlags::default(),
+                Vec::new(),
+            ),
             Some(RawCommand::Completions { shell, spec }) => cli_from(
                 Command::Completions { shell, spec },
                 LogFlags::default(),
@@ -704,15 +729,11 @@ impl RawCli {
                 link_static,
                 link_arg,
                 strip_symbols,
-                target,
                 target_cpu,
+                target,
                 file,
             }) => {
-                let wasm = match target.as_deref() {
-                    None | Some("host") => false,
-                    Some(crate::package_wasm::TRIPLE) => true,
-                    Some(other) => return Err(format!("unknown --target `{other}` (known: host, {})", crate::package_wasm::TRIPLE)),
-                };
+                let wasm = target.os == crate::target::Os::Wasi;
                 let filename = merge_entry(file, entry_flag.entry)?;
                 require_hy_entry(&filename)?;
                 if is_reserved(&filename) {
@@ -733,7 +754,7 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, wasm },
+                            link: LinkInputs { aot: !no_aot && runner.is_none(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,

@@ -18,26 +18,9 @@ pub const TRIPLE: &str = "wasm32-wasip1";
 /// The runner's file name in the target's kit directory.
 const RUNNER: &str = "coil-embed.wasm";
 
-/// Where `coil` looks for a target's kit (`targets/<triple>/`), in order:
-/// `COIL_TARGETS_DIR`, `targets/` beside `coil`, `$COIL_HOME/targets`,
-/// `~/.coil/targets` (the plan's kit layout).
+/// Where `coil` looks for a target's kit ([`crate::target::kit_dirs`]).
 fn kit_dirs(triple: &str) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(dir) = std::env::var_os("COIL_TARGETS_DIR") {
-        roots.push(PathBuf::from(dir));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        roots.push(dir.join("targets"));
-    }
-    if let Some(home) = std::env::var_os("COIL_HOME") {
-        roots.push(PathBuf::from(home).join("targets"));
-    }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        roots.push(PathBuf::from(home).join(".coil").join("targets"));
-    }
-    roots.into_iter().map(|r| r.join(triple)).collect()
+    crate::target::kit_dirs(triple)
 }
 
 /// The `coil-embed` for this target: `--runner`, else the kit's.

@@ -776,6 +776,10 @@ checked add.
 `coil package` links a native executable by default (`--no-aot` or `--runner` package
 the [JIT runner](#jit-runner) instead):
 
+This is a build for the host. `--target TRIPLE` builds for another one: the ISA from the
+triple, and a link with lld and that target's kit instead of `cc`
+([cross-targets.md](cross-targets.md)).
+
 1. The build captures MIR; `coil_native::aot()` lowers it with `cranelift-object` (PIC)
    into `program.o`, for the host's target and the CPUs `--target-cpu` names
    (`common::TargetCpu`, `coil_native::aot_isa_builder`): `baseline` by default
