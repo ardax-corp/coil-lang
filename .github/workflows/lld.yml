@@ -64,7 +64,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh -c '
             set -eu
-            apk add --no-cache build-base cmake ninja python3 linux-headers xz tar
+            apk add --no-cache build-base cmake ninja python3 linux-headers xz tar zlib-dev zlib-static zstd-dev zstd-static
             LLD_WORK=/src/lld-work scripts/build_lld.sh llvm-src.tar.xz lld-out
           '
           sudo chown -R "$(id -u)" lld-out
@@ -95,6 +95,8 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-zstd
             tar
             xz
 
@@ -116,6 +118,13 @@ jobs:
           lld=lld-out/lld; [[ -f lld-out/lld.exe ]] && lld=lld-out/lld.exe
           "$lld" -flavor gnu --version
           "$lld" -flavor darwin --version
+          # Compressed debug sections (gcc on Alpine writes them) need zlib.
+          printf 'int main(void){return 0;}\n' > z.c
+          if command -v gcc >/dev/null && [[ "$RUNNER_OS" == Linux ]]; then
+            gcc -c -g -gz=zlib z.c -o z.o
+            "$lld" -flavor gnu -r z.o -o z2.o
+            echo "lld reads zlib-compressed sections"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
