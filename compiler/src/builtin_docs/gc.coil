@@ -176,3 +176,26 @@ fn heap_bytes() -> int {}
 /// assert!(freed >= 0);
 /// ```
 fn collect() -> int {}
+
+/// Turns the cycle collector's automatic runs on this thread's heap on or
+/// off, and returns the setting it replaced. On by default.
+///
+/// Reference counts free a value as soon as its last owner goes, whatever
+/// this says; only reference cycles wait for the cycle collector, which
+/// otherwise runs on its own once the heap has grown enough. Off, it runs
+/// only when `collect` is called. Use it on a thread that must never pause
+/// at an unchosen moment, such as an audio callback, and call `collect`
+/// where a pause is fine. The setting belongs to the calling thread: other
+/// threads keep their own.
+///
+/// # Examples
+///
+/// ```
+/// use gc::{set_auto_collect, collect};
+/// # use tests::assert;
+/// let was = set_auto_collect(false);
+/// assert!(was);
+/// let _ = collect();
+/// assert!(!set_auto_collect(true));
+/// ```
+fn set_auto_collect(bool on) -> bool {}
