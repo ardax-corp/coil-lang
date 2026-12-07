@@ -64,7 +64,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh -c '
             set -eu
-            apk add --no-cache build-base cmake ninja python3 linux-headers xz tar zlib-dev zlib-static zstd-dev zstd-static
+            apk add --no-cache build-base cmake ninja python3 linux-headers xz tar zlib-dev zlib-static
             LLD_WORK=/src/lld-work scripts/build_lld.sh llvm-src.tar.xz lld-out
           '
           sudo chown -R "$(id -u)" lld-out
@@ -96,7 +96,6 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-zlib
-            mingw-w64-ucrt-x86_64-zstd
             tar
             xz
 

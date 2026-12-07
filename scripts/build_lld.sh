@@ -36,23 +36,23 @@ if [ ! -d "$work/llvm-project/llvm" ]; then
   fi
 fi
 
-# zlib (and zstd where it links statically): a C compiler may compress debug
-# sections (Alpine's gcc does, in libffi's objects in libcoil.a), and lld
+# zlib, static where the binary is: a C compiler may compress debug sections
+# with it (Alpine's gcc does, in libffi's objects in libcoil.a), and lld
 # refuses compressed input it cannot read.
 exe=""
 static_flags=""
 pic=ON
-zstd=OFF
+zlib_static=OFF
 case "$(uname -s)" in
   Linux)
     static_flags="-static"
     pic=OFF
-    zstd=FORCE_ON
+    zlib_static=ON
     ;;
   MINGW* | MSYS* | CYGWIN*)
     exe=".exe"
     static_flags="-static"
-    zstd=FORCE_ON
+    zlib_static=ON
     ;;
 esac
 
@@ -62,8 +62,8 @@ cmake -S "$work/llvm-project/llvm" -B "$work/build" -G Ninja \
   -DLLVM_TARGETS_TO_BUILD="X86;AArch64" \
   -DLLVM_ENABLE_ASSERTIONS=OFF \
   -DLLVM_ENABLE_ZLIB=FORCE_ON \
-  -DLLVM_ENABLE_ZSTD="$zstd" \
-  -DLLVM_USE_STATIC_ZSTD=ON \
+  -DZLIB_USE_STATIC_LIBS="$zlib_static" \
+  -DLLVM_ENABLE_ZSTD=OFF \
   -DLLVM_ENABLE_LIBXML2=OFF \
   -DLLVM_ENABLE_TERMINFO=OFF \
   -DLLVM_ENABLE_LIBEDIT=OFF \
