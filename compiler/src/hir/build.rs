@@ -1616,7 +1616,39 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             E::Index(base, Some(index)) => {
                 let base_id = self.expr(b, base);
                 let index = self.expr(b, index);
-                let kind = index_kind(self.ty_at(b, base_id).as_ref());
+                let base_ty = self.ty_at(b, base_id);
+                let kind = index_kind(base_ty.as_ref());
+                // An index straight into a literal (`[0, 4, 9][i]`) reads it
+                // through a local holding the literal, as `let w = [..];
+                // w[i]` does (#3118).
+                if matches!(kind, IndexKind::Array | IndexKind::Tuple)
+                    && matches!(b.body.exprs[base_id.0 as usize].kind, HirKind::Make { kind: MakeKind::Array | MakeKind::Tuple, .. })
+                {
+                    let span = span_of(node);
+                    let local = b.local(&format!("$lit{}", b.body.locals.len()), base_ty.clone(), LocalKind::Let);
+                    let bind = self.synth(b, span, HirKind::Let { local, init: Some(base_id) }, Some(coil_ty::unit()));
+                    let base = self.synth(b, span, HirKind::Local(local), base_ty);
+                    let read = self.emit(b, node, HirKind::Index { base, index, kind });
+                    let ty = b.body.exprs[read.0 as usize].ty.clone();
+                    return self.synth(b, span, HirKind::Block { stmts: vec![bind], tail: Some(read) }, ty);
+                }
+                // `[[1, 2], [3, 4]][i][j]`: the outer index goes inside the
+                // block the inner one made, onto its read.
+                if let HirKind::Block { stmts, tail: Some(inner) } = &b.body.exprs[base_id.0 as usize].kind
+                    && stmts.len() == 1
+                    && let HirKind::Let { local, .. } = b.body.exprs[stmts[0].0 as usize].kind
+                    && b.body.locals[local.0 as usize].name.starts_with("$lit")
+                    && matches!(b.body.exprs[inner.0 as usize].kind, HirKind::Index { .. })
+                {
+                    let (bind, inner) = (stmts[0], *inner);
+                    let read = self.emit(b, node, HirKind::Index { base: inner, index, kind });
+                    let ty = b.body.exprs[read.0 as usize].ty.clone();
+                    let block = &mut b.body.exprs[base_id.0 as usize];
+                    block.kind = HirKind::Block { stmts: vec![bind], tail: Some(read) };
+                    block.ty = ty;
+                    self.stamp(b, base_id);
+                    return base_id;
+                }
                 self.emit(b, node, HirKind::Index { base: base_id, index, kind })
             }
             E::Index(_, None) => self.unsupported(b, node, "append outside assignment"),
