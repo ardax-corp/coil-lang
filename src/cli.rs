@@ -285,7 +285,8 @@ enum RawCommand {
         target_cpu: common::TargetCpu,
         /// The target triple to build for (`coil targets` lists them), or
         /// `host` (default). Another target links with lld and that target's
-        /// kit
+        /// kit; `wasm32-wasip1` is one `.wasm` that runs the program on the
+        /// MIR interpreter under a WASI host
         #[arg(long, value_name = "TRIPLE", default_value = "host")]
         target: crate::target::Target,
         /// Entry `.coil` file
@@ -732,6 +733,7 @@ impl RawCli {
                 target,
                 file,
             }) => {
+                let wasm = target.os == crate::target::Os::Wasi;
                 let filename = merge_entry(file, entry_flag.entry)?;
                 require_hy_entry(&filename)?;
                 if is_reserved(&filename) {
@@ -740,6 +742,7 @@ impl RawCli {
                 let out = output.unwrap_or_else(|| {
                     let stem = Path::new(&filename).file_stem().and_then(|s| s.to_str()).unwrap_or("a.out");
                     match emit {
+                        crate::package_app::Emit::Exe if wasm => format!("{stem}.wasm"),
                         crate::package_app::Emit::Exe => stem.to_string(),
                         crate::package_app::Emit::Obj => format!("{stem}.o"),
                         crate::package_app::Emit::Lib => format!("lib{stem}.a"),

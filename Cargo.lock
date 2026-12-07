@@ -401,6 +401,7 @@ name = "coil-embed"
 version = "0.1.0"
 dependencies = [
  "coil-cli",
+ "coil-mir-interp",
  "coil-native",
 ]
 

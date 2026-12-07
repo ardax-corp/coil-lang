@@ -273,6 +273,25 @@ fn through_archive(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> 
     back
 }
 
+/// Install an archive's MIR section (`compiler::native_mir::archive`) for
+/// the next run, as `coil_native::install_section` does with native code:
+/// the runner of a program packaged for a host with no native code
+/// (`coil package --target wasm32-wasip1`).
+pub fn install_section(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("the program carries no MIR; build it again with `coil package`".to_string());
+    }
+    let (bodies, pcs) = compiler::native_mir::archive::decode(bytes)?;
+    let program = prepare(bodies, &pcs);
+    if let Some((name, why)) = program.refused.first() {
+        return Err(format!("`{name}` cannot run: {why}"));
+    }
+    // Its entries point into it for the rest of the process.
+    std::mem::forget(program.keep);
+    machine::native::install_for_next_run(program.entries, program.sites, true);
+    Ok(())
+}
+
 /// Make `bodies` runnable. `body_ids` maps a body's name to its
 /// body id, as for `coil_native::jit`.
 pub fn prepare(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> InterpProgram {

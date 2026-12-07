@@ -1084,6 +1084,57 @@ pub fn native_lock_from_ffi_natives(natives: &[FfiNative]) -> Result<NativeLock,
     })
 }
 
+/// `coil package --target wasm32-wasip1`: `program` with its MIR in the
+/// `coil-embed` built for that target, as one `.wasm`.
+#[allow(clippy::too_many_arguments)]
+fn package_wasm(
+    pipeline: &mut Pipeline,
+    mut program: ArchivedProgram,
+    bodies: &[compiler::native_mir::NativeBody],
+    flags: u32,
+    runner: Option<&Path>,
+    natives: &[FfiNative],
+    link: &LinkInputs,
+    output: &str,
+) {
+    let triple = crate::package_wasm::TRIPLE;
+    let refuse = |what: &str| format!("{what} cannot be used with `--target {triple}`: a WebAssembly module loads no native libraries");
+    if !natives.is_empty() {
+        fail_and_exit(pipeline, ErrorCode::IoError, refuse("`--ffi-native`"));
+    }
+    if !link.statics.is_empty() {
+        fail_and_exit(pipeline, ErrorCode::IoError, refuse("`--link-static`"));
+    }
+    if !link.args.is_empty() {
+        fail_and_exit(pipeline, ErrorCode::IoError, refuse("`--link-arg`"));
+    }
+    if link.emit != Emit::Exe {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit` needs native code, which `--target {triple}` does not have"));
+    }
+    if flags & PACKAGE_FLAG_USES_FFI != 0 {
+        eprintln!("note: this program uses FFI; on {triple} an FFI call fails (no native libraries)");
+    }
+    let runner_path = match crate::package_wasm::find_runner(runner) {
+        Ok(p) => p,
+        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+    };
+    add_native_mir(pipeline, &mut program, bodies);
+    let archive = payload_bytes(pipeline, &program);
+    let package = append_package_payload_with_natives(&[], &archive, None, flags, ARCHIVE_VERSION);
+    let module = match crate::package_wasm::package_module(&runner_path, &package) {
+        Ok(m) => m,
+        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+    };
+    if let Err(e) = fs::write(output, &module) {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
+    }
+    if let Err(e) = pipeline.finish_reporting() {
+        pipeline.emit_spanless_warning(ErrorCode::IoError, format!("failed to flush diagnostics: {e}"));
+        let _ = pipeline.finish_reporting();
+    }
+    eprintln!("packaged `{output}` for {triple} ({} bytes; runner {})", module.len(), runner_path.display());
+}
+
 pub fn cmd_package(
     pipeline: &mut Pipeline,
     filename: &str,
@@ -1095,10 +1146,8 @@ pub fn cmd_package(
 ) {
     let aot = link.aot;
     let target = link.target;
-    if target.os == crate::target::Os::Wasi {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("`--target {target}`: packaging for WASI is not built yet"));
-    }
-    if !target.is_host() && target.cross.is_none() {
+    let wasi = target.os == crate::target::Os::Wasi;
+    if !target.is_host() && target.cross.is_none() && !wasi {
         let instead = match target.os {
             crate::target::Os::Windows => "x86_64-pc-windows-gnu",
             _ => "the musl target of the same architecture (a static executable for any Linux)",
@@ -1120,7 +1169,9 @@ pub fn cmd_package(
         );
     }
     #[cfg(not(target_family = "wasm"))]
-    if let Err(e) = coil_native::check_target_cpu(&link.target_cpu, target.backend_triple().as_deref()) {
+    if !wasi
+        && let Err(e) = coil_native::check_target_cpu(&link.target_cpu, target.backend_triple().as_deref())
+    {
         fail_and_exit(pipeline, ErrorCode::IoError, e);
     }
     if link.emit != Emit::Exe && !link.args.is_empty() {
@@ -1154,6 +1205,11 @@ pub fn cmd_package(
     let mut flags = 0u32;
     if uses_ffi {
         flags |= PACKAGE_FLAG_USES_FFI;
+    }
+
+    if target.os == crate::target::Os::Wasi {
+        package_wasm(pipeline, program, &bodies, flags, runner, natives, link, output);
+        return;
     }
 
     let native_lock = match build_native_lock(target, natives, &libraries, &link.statics) {

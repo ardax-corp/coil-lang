@@ -634,6 +634,12 @@ fn target_state(target: Target) -> TargetState {
     }
     let dirs = target.kit_dirs();
     let Some(dir) = dirs.iter().find(|d| d.join("kit.toml").is_file()) else {
+        // A WASI kit is its runner; `kit.toml` is optional there.
+        if target.os == Os::Wasi
+            && let Some(runner) = find_kit_file(target.triple, &target.runner())
+        {
+            return state(runner.parent().map(|d| d.display().to_string()).unwrap_or_default(), true, "");
+        }
         return state(String::new(), false, "no kit installed");
     };
     match Kit::load(dir, target) {

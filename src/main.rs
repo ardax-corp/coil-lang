@@ -22,6 +22,7 @@ mod cli;
 mod code_cache;
 mod completions;
 mod package_app;
+mod package_wasm;
 mod target;
 
 use cli::{CliArgs, Command, DEFAULT_OUT, parse_args, print_version};
