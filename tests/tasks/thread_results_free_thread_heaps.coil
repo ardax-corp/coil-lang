@@ -1,0 +1,35 @@
+// #3122 follow-up: `join` takes a copy of a finished thread's result into
+// the joiner's heap, so the thread's heap is freed instead of staying
+// alive for the result. Keeping the results of more threads than there
+// are heap ids (4095) must not run out of them.
+use string::format;
+use tests::assert;
+use thread::{join, spawn};
+
+readonly class Res {
+    pub name: string,
+    pub lines: Vec<string>,
+}
+
+fn work(int i) -> Res {
+    let lines: Vec<string> = [];
+    let k = 0;
+    while k < 2 {
+        lines.push(format("line %i of %i", k, i));
+        k += 1;
+    }
+    return new Res(format("job %i", i), lines);
+}
+
+test("results of 4200 joined threads are kept without their thread heaps") {
+    let kept: Vec<Res> = [];
+    let i = 0;
+    while i < 4200 {
+        kept.push(join(spawn(fn () use (i) => work(i))?)?);
+        i += 1;
+    }
+    assert!(kept.len() == 4200);
+    assert!(kept[0].name == "job 0");
+    assert!(kept[4199].name == "job 4199");
+    assert!(kept[4100].lines[1] == "line 1 of 4100");
+}
