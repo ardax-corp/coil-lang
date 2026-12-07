@@ -24,11 +24,12 @@ if [ ! -d "$work/llvm-project/llvm" ]; then
   mkdir -p "$work/llvm-project"
   # Only what an lld build reads (GNU tar; bsdtar on macOS takes it all).
   if tar --version 2>/dev/null | grep -q GNU; then
-    # No tests, docs or mlgo-utils: they hold symlinks, which MSYS2 tar
+    # No tests, docs or the three symlinks in mlgo-utils: MSYS2 tar
     # cannot make on Windows, and lld needs none of them.
     tar -xJf "$src" -C "$work/llvm-project" --strip-components=1 \
       --exclude='*/llvm/test/*' --exclude='*/lld/test/*' --exclude='*/llvm/docs/*' \
-      --exclude='*/llvm/utils/mlgo-utils/*' \
+      --exclude='*/mlgo-utils/combine_training_corpus.py' \
+      --exclude='*/mlgo-utils/extract_ir.py' --exclude='*/mlgo-utils/make_corpus.py' \
       --wildcards '*/llvm/*' '*/lld/*' '*/cmake/*' '*/libunwind/include/*' '*/third-party/*'
   else
     tar -xJf "$src" -C "$work/llvm-project" --strip-components=1
