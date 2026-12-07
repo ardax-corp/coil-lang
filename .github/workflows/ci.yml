@@ -606,7 +606,8 @@ jobs:
 
 
   # coil for wasm32-wasip1, the build the website playground runs in the
-  # browser: clippy for that target, then every corpus under Node's WASI.
+  # browser: clippy for that target, then every corpus under Node's WASI,
+  # then programs packaged for it (`coil package --target wasm32-wasip1`).
   # Files that need sockets or symlinks say so (`// @needs`) and are skipped.
   wasm:
     name: wasm (wasm32-wasip1)
@@ -633,7 +634,7 @@ jobs:
           key: wasm
 
       - name: Clippy (wasm32-wasip1)
-        run: cargo clippy --target wasm32-wasip1 -p coil -- -D warnings
+        run: cargo clippy --target wasm32-wasip1 -p coil -p coil-embed -- -D warnings
 
       - name: Build coil.wasm
         run: cargo build --release --target wasm32-wasip1 -p coil
@@ -656,6 +657,15 @@ jobs:
           python3 scripts/test_corpora.py --wasm target/wasm32-wasip1/release/coil.wasm -- \
             --allow-read --allow-write --allow-net --allow-env \
             --root examples/src --root .deps/coil-stdlib/src
+
+      # `coil package --target wasm32-wasip1`: examples packaged with the
+      # wasm32-wasip1 coil-embed run under Node as they do natively.
+      - name: Package for wasm32-wasip1
+        run: |
+          cargo build --release --target wasm32-wasip1 -p coil-embed
+          cargo build -p coil
+          scripts/wasm_package_smoke.sh target/debug/coil \
+            target/wasm32-wasip1/release/coil-embed.wasm .deps/coil-stdlib/src
 
       - uses: actions/upload-artifact@v4
         if: failure()
