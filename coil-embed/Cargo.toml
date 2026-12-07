@@ -9,7 +9,13 @@ path = "src/main.rs"
 
 [dependencies]
 coil-cli = { path = "../coil-cli", default-features = false }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 coil-native = { path = "../coil-native" }
+
+# No native code on wasm: the runner interprets the program's MIR.
+[target.'cfg(target_family = "wasm")'.dependencies]
+coil-mir-interp = { path = "../coil-mir-interp" }
 
 [features]
 default = []

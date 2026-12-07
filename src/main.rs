@@ -22,6 +22,7 @@ mod cli;
 mod code_cache;
 mod completions;
 mod package_app;
+mod package_wasm;
 
 use cli::{CliArgs, Command, DEFAULT_OUT, parse_args, print_version};
 use package_app::{FfiNative, cmd_package, native_lock_from_ffi_natives};

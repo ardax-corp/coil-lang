@@ -48,3 +48,42 @@ needs something wasm lacks says so in its header and is skipped there:
 ```
 
 Known features: `sockets`, `symlinks`, `ffi`, `processes`, `threads` (threads that run at the same time and take turns, such as a request and reply loop between two of them), `unix` (Unix-only behaviour such as signals; false on Windows and wasm), and `wasm` (a file about the wasm build's own limits, such as its operator-chain limit; it runs only there). An unknown name fails the file.
+
+## Packaged programs
+
+`coil package --target wasm32-wasip1 app.coil` writes `app.wasm`: one
+module that runs the program under any WASI preview 1 host
+(`wasmtime app.wasm`, `node` with `node:wasi`, a browser shim). There is no
+wasm code generator: the module is `coil-embed` built for `wasm32-wasip1`,
+which runs the program's MIR on the interpreter, with the program inside it.
+What differs from a native build is the table above (no FFI, sockets, child
+processes or OS threads; files only where the host preopens them).
+
+- **Runner.** `cargo build --release --target wasm32-wasip1 -p coil-embed`
+  (about 1.3 MB). On wasm `coil-embed` depends on `coil-mir-interp`, not
+  `coil-native`, and installs the MIR with `coil_mir_interp::install_section`.
+  `coil package` finds it as `coil-embed.wasm` in the target's kit directory,
+  `wasm32-wasip1/` under `COIL_TARGETS_DIR`, `targets/` beside `coil`,
+  `$COIL_HOME/targets` or `~/.coil/targets`, or takes `--runner PATH`.
+  Releases publish it as `coil-embed-wasm32-wasip1.wasm`.
+- **Where the program goes.** A module cannot carry bytes after its end the
+  way an ELF or PE file can, and a WASI program cannot read its own module.
+  `src/package_wasm.rs` adds the package (the archive with its MIR section and
+  the usual trailer) as one more active data segment at the end of the
+  module's initial memory, raises the memory's minimum by the pages it needs,
+  and bumps the data count. wasi-libc's heap ends at `__heap_end`, where the
+  initial memory ended at link time, and grows with `memory.grow` past the new
+  minimum, so nothing allocates over it. The runner learns the address and
+  length from its payload slot: a static that starts with the magic
+  `coil-wasm-pkg:v1`, which packaging finds in the module's data and fills in
+  (an unpackaged runner holds a sentinel and refuses to start).
+- **Grants and arguments** work as for native packages: grants are fixed when
+  it is packaged (`-A`, `--allow-read`, ...), and the program's arguments are
+  the host's (`wasmtime app.wasm a b`). The host decides which directories
+  the program can reach (`wasmtime --dir .`).
+- `--ffi-native`, `--link-static`, `--link-arg` and `--emit obj|lib` are
+  refused for this target; a program that makes FFI calls packages with a note
+  and fails at the call.
+- CI's `wasm` job packages a cross-section of `examples/` and compares each
+  module's output under Node with native `coil`
+  (`scripts/wasm_package_smoke.sh`).
