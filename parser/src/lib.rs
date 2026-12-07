@@ -3224,9 +3224,9 @@ impl<'pratt> Pratt<'pratt> {
             .map_with(
                 |(((attrs, name), (args, variadic)), returns), e| ExternFunction {
                     span: e.span(),
+                    symbol: crate::ast::extern_symbol_attr(&attrs),
                     attrs,
                     name,
-                    symbol: None,
                     args,
                     returns,
                     variadic,

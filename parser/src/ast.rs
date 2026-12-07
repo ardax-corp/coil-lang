@@ -1072,7 +1072,8 @@ pub struct ExternFunction<'expr> {
     /// string the caller frees (see `ExternFunction::owned_free`).
     pub attrs: Vec<Attribute<'expr>>,
     pub name: &'expr str,
-    /// Optional C symbol when it differs from the Zero Script name (`#[ffi(name = "sym")]`).
+    /// The C symbol when it differs from the Coil name (`#[symbol("sym")]`),
+    /// so one C function can be declared with two Coil signatures.
     pub symbol: Option<&'expr str>,
     pub args: Output<'expr>,
     pub returns: Option<Output<'expr>>,
@@ -1083,6 +1084,18 @@ pub struct ExternFunction<'expr> {
 /// The attribute on an extern declaration whose C function returns a
 /// string the caller owns.
 pub const OWNED_ATTR: &str = "owned";
+
+/// `#[symbol("C_name")]` on an extern function: the C symbol it binds.
+pub const SYMBOL_ATTR: &str = "symbol";
+
+/// The C symbol a well-formed `#[symbol("C_name")]` names; the checker
+/// reports any other shape.
+pub fn extern_symbol_attr<'expr>(attrs: &[Attribute<'expr>]) -> Option<&'expr str> {
+    match attrs.iter().find(|a| a.name == SYMBOL_ATTR)?.args {
+        AttrArgs::String(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
 
 /// How an `#[owned]` extern result is freed, once copied into a Coil string.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

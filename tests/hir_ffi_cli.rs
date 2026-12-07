@@ -645,6 +645,63 @@ fn main() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// `#[symbol("C_name")]` binds a second Coil declaration to a C function
+/// another one already names, with a signature of its own.
+#[test]
+fn extern_symbol_attribute_binds_one_c_function_twice() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_extern_symbol_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    let src = tmp.join("symbol.coil");
+    std::fs::write(
+        &src,
+        r##"
+extern "sum" {
+    fn sum_array(Vec<int> xs, int n) -> int;
+    #[symbol("sum_array")]
+    fn sum_prefix(Vec<int> xs, int n) -> int;
+    #[symbol("sum")]
+    fn add(int a, int b) -> int;
+}
+
+fn main() {
+    let xs = [1, 2, 3, 4, 5];
+    if sum_array(xs, 5) != 15 || sum_prefix(xs, 2) != 3 || add(40, 2) != 42 {
+        panic "#[symbol] did not bind the C function";
+    }
+}
+"##,
+    )
+    .unwrap();
+    check(&bin, &tmp, &src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// A program whose C code calls back passes buffers and structs too: a
 /// `Bytes` buffer C fills after a callback that makes extern calls with
 /// buffers of its own, a C `double *` array, and a struct too large for
