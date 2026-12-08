@@ -1288,6 +1288,63 @@ fn main() {
     }
 }
 
+/// A module whose functions read its own `const`s still has the other
+/// modules' method clones they call compiled ahead of it, so they splice:
+/// `SharedBuffer::get` at `s * SS + f` stayed a call in every function
+/// of a mixer module (#3186).
+#[test]
+fn a_foreign_clone_splices_into_a_body_reading_its_module_const() {
+    let files = [
+        (
+            "src/mixer.coil",
+            r#"
+use thread::SharedBuffer;
+
+const SS: int = 8;
+
+#[inline(never)]
+fn sget(SharedBuffer<float> b, int s, int f) -> float {
+    return b.get(s * SS + f);
+}
+"#,
+        ),
+        (
+            "src/main.coil",
+            r#"
+use mixer::sget;
+use thread::SharedBuffer;
+
+fn main() {
+    let b: SharedBuffer<float> = SharedBuffer::new(64);
+    b.set(9, 1.5);
+    if sget(b, 1, 1) + sget(b, 2, 3) != 1.5 {
+        panic "sget";
+    }
+}
+"#,
+        ),
+    ];
+    let (root, entry) = build_project("foreign_clone_module_const", &manifest_src_and_stdlib(), &files, "src/main.coil");
+    with_project_cwd(&root, || {
+        // `SharedBuffer`'s prelude derives `Eq` / `Hash`.
+        comptime::install();
+        let mut pipeline = Pipeline::new();
+        bind_ns_pipeline(&mut pipeline, &[root.join("src")]);
+        let compiled = match compile_file(&mut pipeline, entry.to_str().unwrap()) {
+            Ok(compiled) => compiled,
+            Err(_) => {
+                for msg in pipeline.messages() {
+                    eprintln!("PIPELINE ERROR: {}", msg.message());
+                }
+                panic!("compile failed");
+            }
+        };
+        let kept: Vec<&str> = callees(&compiled, "mixer::sget").into_iter().filter(|n| n.contains("SharedBuffer::get")).collect();
+        assert!(kept.is_empty(), "`sget` keeps a call to {kept:?}");
+        let _ = run_compiled(compiled, &pipeline);
+    });
+}
+
 /// The callees of `caller` among `compiled`'s bodies, by name.
 fn callees<'a>(compiled: &'a Compiled, caller: &str) -> Vec<&'a str> {
     compiled

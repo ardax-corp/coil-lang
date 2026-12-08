@@ -5463,3 +5463,45 @@ fn main() {
     assert!(calls_left(&pipeline, &compiled, "main", "total") > 0, "a walk over a whole vector keeps its call");
     assert_eq!(run_example_src(src), "2 2 1 15 195");
 }
+
+/// A `#[realtime]` body inlines like any other: its entry `defer`
+/// (`realtime_exit`) reads only its token, so the calls in its loop still
+/// splice (#3186).
+#[test]
+fn a_realtime_body_inlines_its_calls() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+fn at(Vec<float> v, int i) -> float {
+    let x = v[i];
+    return x + x;
+}
+#[realtime]
+fn total(Vec<float> v, int n) -> float {
+    let t = 0.0;
+    let i = 0;
+    while i < n {
+        t = t + at(v, i);
+        i += 1;
+    }
+    return t;
+}
+fn main() {
+    let v: Vec<float> = [1.0, 2.0, 3.0, 4.0];
+    write(stdout(), to_bytes(format("%f", total(v, 4))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let called: Vec<&str> = compiled
+        .insts("total")
+        .filter_map(|i| match i {
+            MirInst::Call { target, .. } => compiled.bodies.iter().find(|b| b.entry == Some(*target)),
+            _ => None,
+        })
+        .map(|b| b.name.as_str())
+        .filter(|n| *n == "at")
+        .collect();
+    assert!(called.is_empty(), "total keeps calls: {called:?}\n{}", compiled.body("total"));
+    assert_eq!(run_example_src(src), "20.0");
+}
