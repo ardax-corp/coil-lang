@@ -1278,6 +1278,9 @@ fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
     f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts).any(|inst| match inst {
         // A byte read in place.
         MirInst::HostInvoke { native_id, .. } if *native_id == common::STRING_BYTE_AT_ID => false,
+        // An `Atomic` or `SharedBuffer` op on the lock object's cells, in
+        // place (`Lower::lower_cells_op`): numbers only, no helper.
+        MirInst::HostInvoke { native_id, args, .. } if cells_op(f, *native_id, args).is_some() => false,
         MirInst::Call { .. } | MirInst::Cow { .. } | MirInst::VecLoop { .. } => true,
         _ => {
             let p = inst.props();
@@ -9926,12 +9929,24 @@ impl<'a> Lower<'a> {
         let v = self.get(f, value);
         let v = self.coerce(v, types::I64);
         let join = self.b.create_block();
-        let (sfast, words) = self.in_singles_view(array, i);
-        self.b.switch_to_block(sfast);
-        let at = self.b.block_params(sfast)[0];
+        let words = self.b.create_block();
+        // The singles view's store runs here, before the branch: into the
+        // element in view, into scratch otherwise (the word view or the
+        // helper then stores it). Cranelift computes a pure value where it
+        // is first used, and again in each later block that use's block
+        // does not dominate: stored in the in-view arm, the single's
+        // arithmetic ran again for the next store and the loop's back edge.
+        let view = self.views[&array];
+        let n = self.b.use_var(view.singles);
+        let c = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
+        let p = self.b.use_var(view.ptr);
+        let off = self.b.ins().ishl_imm_u(i, 2);
+        let at = self.b.ins().iadd(p, off);
+        let scratch = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
+        let at = self.b.ins().select(c, at, scratch);
         let s = self.single_of(f, value);
         self.b.ins().store(MemFlagsData::trusted(), s, at, 0);
-        self.b.ins().jump(join, &[]);
+        self.b.ins().brif(c, join, &[], words, &[]);
         self.b.switch_to_block(words);
         let (fast, slow, wjoin) = self.in_view_as(f, array, i, false, true);
         self.b.switch_to_block(fast);

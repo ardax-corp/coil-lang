@@ -128,8 +128,11 @@ over word storage with `float32` math from 0.37 s to 0.18 s.
 
 A `float32` value that does not come from arithmetic is rounded where it
 enters the body, so it is a single too: lowering casts a `float32`
-parameter (`RoundF32` before its local is defined) and an `Index` of a
-`Vec<float32>` element (a no-op on packed storage, exact on word storage).
+parameter (`RoundF32` before its local is defined), an `Index` of a
+`Vec<float32>` element (a no-op on packed storage, exact on word storage),
+and a `float32` field read or call result (`value_level`), so a loop value
+seeded from a field (`let lp = voice.lp;`) is a φ of singles and its loop
+runs on `F32` registers instead of converting each trip.
 `instcombine` drops a `RoundF32` of a value that is already single (a
 `RoundF32` result, a single constant, or a φ of only those), so arithmetic
 on such values adds no casts. Native code then loads a `float32` element
@@ -137,7 +140,12 @@ from the singles view first (`Lower::single_index`), keeping the `F32`
 register and producing the double only when something other than a
 `RoundF32` reads it (`only_rounded`); a `StoreIndex` of a single
 (`single_store_index`) stores through the singles view, then the word
-view, then the helper. The `float32_comb` hit bench (#3177) goes from 8.5
+view, then the helper. The singles view's store runs before that branch,
+into the element when it is in view and into scratch otherwise, so the
+single is computed once there: Cranelift computes a pure value where it is
+first used, so one first used inside the in-view arm was computed again in
+each later block that arm does not dominate (the next store, the loop's
+back edge). The `float32_comb` hit bench (#3177) goes from 8.5
 to about 2.8 ns a step, against 1.7 ns for C.
 
 ## Vector loops
