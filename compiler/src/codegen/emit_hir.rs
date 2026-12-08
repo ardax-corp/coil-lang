@@ -12286,9 +12286,9 @@ impl Compiler {
         };
 
         let mut stmts = Vec::new();
+        // The worker's function value, made where the fork spawns (`fork`):
+        // a call that runs the range on this thread allocates none (#3170).
         let f = b.local("__coil_par_fn", worker_ty.clone(), LocalKind::Temp);
-        let global = b.push(HirKind::Global { name: worker.to_string(), def: None }, worker_ty);
-        stmts.push(b.let_(f, global));
 
         let read = |b: &mut Synth, x: Bound| match x {
             Bound::Const(n) => b.int(n),
@@ -12379,7 +12379,9 @@ impl Compiler {
                 let (ok, err) = (b.result_pat(true, HirPat::Bind(handles[i])), b.result_pat(false, HirPat::Wild));
                 tail = b.match_(spawning, vec![(ok, tail), (err, failed)], coil_ty::never());
             }
-            tail
+            let global = b.push(HirKind::Global { name: worker.to_string(), def: None }, worker_ty.clone());
+            let bind = b.let_(f, global);
+            b.block(vec![bind, tail], None, coil_ty::never())
         };
 
         // The tests that give the fold's terms one sign (`site.guard`):
