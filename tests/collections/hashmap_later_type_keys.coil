@@ -1,0 +1,70 @@
+// A stdlib `HashMap` keyed by enums and classes declared here, after the
+// map's module: its methods are clones compiled from the map's body at
+// these types, whose probe runs in place (#3207). Keys of one hash (`Clash`)
+// resume the probe past each candidate `==` turns down.
+use tests::assert;
+use collections::map::HashMap;
+
+#[derive(Eq, Hash)]
+enum Tag {
+    A,
+    B,
+    C,
+}
+
+#[derive(Eq, Hash)]
+enum Key {
+    I(int),
+    S(string),
+}
+
+#[derive(Eq)]
+class Clash {
+    pub name: string,
+}
+
+impl Hash for Clash {
+    pub fn hash(Clash c) -> int {
+        return 7;
+    }
+}
+
+test("fieldless enum keys") {
+    let m: HashMap<Tag, int> = HashMap::new();
+    assert!(m.insert(Tag::B, 2));
+    assert!(m.insert(Tag::A, 1));
+    assert!(!m.insert(Tag::B, 20));
+    assert!(m.get_or(Tag::B, 0) == 20 && m.get_or(Tag::A, 0) == 1);
+    assert!(m.get_or(Tag::C, -1) == -1 && !m.contains(Tag::C));
+    assert!((m.get(Tag::A) ?? 0) == 1 && m.get(Tag::C).is_none());
+    assert!(m.remove(Tag::A) && !m.contains(Tag::A) && m.len() == 1);
+}
+
+test("enum keys with payloads") {
+    let m: HashMap<Key, int> = HashMap::new();
+    let i = 0;
+    while i < 500 {
+        assert!(m.insert(Key::I(i), i));
+        assert!(m.insert(Key::S("s" + i.show()), -i));
+        i = i + 1;
+    }
+    assert!(m.len() == 1000);
+    assert!(m.get_or(Key::I(321), 0) == 321 && m.get_or(Key::S("s321"), 0) == -321);
+    assert!(m.get_or(Key::I(500), -7) == -7 && m.get_or(Key::S("s500"), -7) == -7);
+    assert!(m.or_insert(Key::I(600), 6) == 6 && m.or_insert(Key::I(600), 9) == 6);
+}
+
+test("class keys of one hash are told apart by ==") {
+    let m: HashMap<Clash, int> = HashMap::new();
+    let i = 0;
+    while i < 40 {
+        assert!(m.insert(new Clash("c" + i.show()), i));
+        i = i + 1;
+    }
+    assert!(m.get_or(new Clash("c37"), -1) == 37 && m.get_or(new Clash("c0"), -1) == 0);
+    assert!(!m.contains(new Clash("nope")));
+    assert!(m.remove(new Clash("c3")));
+    assert!(!m.contains(new Clash("c3")) && m.get_or(new Clash("c4"), -1) == 4);
+    assert!(m.insert(new Clash("c3"), 99));
+    assert!(m.get_or(new Clash("c3"), 0) == 99 && m.len() == 40);
+}
