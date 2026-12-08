@@ -62,7 +62,9 @@ class Command {
 
 /// A started child process.
 ///
-/// Dropping a `Child` does not stop the process; call `kill` or `wait`.
+/// Dropping a `Child` does not stop the process; call `kill` or `wait`. A
+/// dropped child that is still running is waited for in the background,
+/// so it does not linger as a zombie once it ends.
 class Child {
     __id: int,
 }

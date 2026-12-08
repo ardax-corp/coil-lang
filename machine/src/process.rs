@@ -255,9 +255,71 @@ pub fn pid(id: i64) -> Result<i64, IoErrorTag> {
 }
 
 /// Forget the child (its class's finalizer). A child still running keeps
-/// running; its pipes still held here close.
+/// running; its pipes still held here close, and the [reaper](reap_later)
+/// waits for it so it is not left a zombie when it ends.
 pub fn release(id: i64) {
-    children().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    let entry = children().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    let Some(entry) = entry else {
+        return;
+    };
+    // Another native may still hold the entry for a moment (a `wait` in
+    // flight on another thread); it waits for the child itself then.
+    let Ok(child) = Arc::try_unwrap(entry) else {
+        return;
+    };
+    let mut child = child.into_inner().unwrap_or_else(|e| e.into_inner());
+    child.stdin = None;
+    child.stdout = None;
+    child.stderr = None;
+    if let Ok(None) = child.try_wait() {
+        reap_later(child);
+    }
+}
+
+/// Children released while still running. One reaper thread, started on
+/// first use, polls them with `try_wait` until each has ended and sleeps on
+/// [`REAPER`]'s condvar while there is none.
+struct Reaper {
+    queue: Mutex<Vec<Child>>,
+    more: std::sync::Condvar,
+}
+
+static REAPER: OnceLock<Reaper> = OnceLock::new();
+
+/// How often the reaper looks at the children it holds.
+const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn reap_later(child: Child) {
+    let mut started = false;
+    let reaper = REAPER.get_or_init(|| {
+        started = true;
+        Reaper { queue: Mutex::new(Vec::new()), more: std::sync::Condvar::new() }
+    });
+    reaper.queue.lock().unwrap_or_else(|e| e.into_inner()).push(child);
+    reaper.more.notify_one();
+    if started {
+        let spawned = std::thread::Builder::new()
+            .name("coil-reaper".into())
+            .stack_size(64 * 1024)
+            .spawn(|| reap_loop(REAPER.get().expect("reaper initialised")));
+        if spawned.is_err() {
+            // No thread: the children stay in the queue and are reaped by
+            // the OS when this process ends, as before.
+        }
+    }
+}
+
+fn reap_loop(reaper: &Reaper) {
+    let mut queue = reaper.queue.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        // `try_wait` fails only for a child that is already gone.
+        queue.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        queue = if queue.is_empty() {
+            reaper.more.wait(queue).unwrap_or_else(|e| e.into_inner())
+        } else {
+            reaper.more.wait_timeout(queue, REAP_POLL).unwrap_or_else(|e| e.into_inner()).0
+        };
+    }
 }
 
 fn host_spawn(heap: &mut Heap, args: &[Value]) -> Value {
@@ -388,6 +450,24 @@ mod tests {
         assert_eq!(wait(id), Ok(128 + libc::SIGTERM as i64));
         assert_eq!(signal(id, libc::SIGTERM as i64), Err(IoErrorTag::InvalidInput));
         release(id);
+    }
+
+    /// Whether `pid` names a process at all, a zombie included.
+    fn exists(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the pid can be signalled.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn a_released_child_is_reaped_when_it_ends() {
+        let id = spawn(&spec("sh", &["-c", "sleep 0.2"], 0)).unwrap();
+        let pid = pid(id).unwrap() as libc::pid_t;
+        release(id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while exists(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!exists(pid), "released child {pid} was left a zombie");
     }
 
     #[test]
