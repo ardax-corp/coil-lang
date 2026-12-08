@@ -15,10 +15,16 @@
 //! mode restore, `SIGWINCH`) count as the runtime's: a registration
 //! replaces them while it lasts and puts them back after. A handler that
 //! anything else installed (a host embedding Coil) is left alone:
-//! [`register`] fails with [`SignalFail::InUse`].
+//! [`register`] fails with [`SignalFail::InUse`]. A host that wants Coil to
+//! see such a signal declares it [`forward`]ed and hands each arrival to
+//! [`deliver`] (`coil_signal_forward` / `coil_signal_deliver`).
+//!
+//! In a process that embeds Coil ([`set_hosted`]) a handler's stop unwinds
+//! the Coil calls but never ends the process: the host reads
+//! [`stop_status`] and decides.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The callback a registration runs on the signal thread, with the signal
@@ -42,6 +48,24 @@ pub struct Token(u64);
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// Signal numbers [`forward`] and [`deliver`] take: below this.
+const SIG_SLOTS: usize = 65;
+
+/// Signals the host forwards with [`deliver`]: a registration installs no
+/// OS handler for them.
+static FORWARDED: [AtomicBool; SIG_SLOTS] = [const { AtomicBool::new(false) }; SIG_SLOTS];
+
+/// Signals with a registration, for [`deliver`], which may run in a signal
+/// handler and so takes no lock. Written under the registry lock.
+static REGISTERED: [AtomicBool; SIG_SLOTS] = [const { AtomicBool::new(false) }; SIG_SLOTS];
+
+/// A host embeds the runtime: a stop never ends the process.
+static HOSTED: AtomicBool = AtomicBool::new(false);
+
+fn slot(sig: i32) -> Option<usize> {
+    usize::try_from(sig).ok().filter(|&s| s < SIG_SLOTS)
+}
+
 struct Registry {
     /// Callbacks per signal, in registration order.
     by_signal: BTreeMap<i32, Vec<(Token, Callback)>>,
@@ -60,10 +84,15 @@ pub fn register(sig: i32, callback: Callback) -> Result<Token, SignalFail> {
     let first = !reg.by_signal.contains_key(&sig);
     if first {
         os::start_thread();
-        os::install(sig)?;
+        if !forwarded(sig) {
+            os::install(sig)?;
+        }
     }
     let token = Token(NEXT_TOKEN.fetch_add(1, Ordering::Relaxed));
     reg.by_signal.entry(sig).or_default().push((token, callback));
+    if let Some(i) = slot(sig) {
+        REGISTERED[i].store(true, Ordering::SeqCst);
+    }
     Ok(token)
 }
 
@@ -83,8 +112,55 @@ pub fn unregister(token: Token) {
     }
     if let Some(sig) = emptied {
         reg.by_signal.remove(&sig);
+        if let Some(i) = slot(sig) {
+            REGISTERED[i].store(false, Ordering::SeqCst);
+        }
         os::uninstall(sig);
     }
+}
+
+fn forwarded(sig: i32) -> bool {
+    slot(sig).is_some_and(|i| FORWARDED[i].load(Ordering::SeqCst))
+}
+
+/// The host forwards `sig` itself with [`deliver`]: a registration for it
+/// installs no OS handler, so one the host installed is never `InUse`. A
+/// registration that already installed the runtime's handler gives it up.
+pub fn forward(sig: i32) -> Result<(), SignalFail> {
+    os::check(sig)?;
+    let i = slot(sig).ok_or(SignalFail::Unsupported)?;
+    let _reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if !FORWARDED[i].swap(true, Ordering::SeqCst) {
+        // Gives back what was there before the runtime's handler, if any.
+        os::uninstall(sig);
+    }
+    Ok(())
+}
+
+/// Hand `sig` to its registrations as if the OS had delivered it: whether
+/// any exists. Async-signal-safe on Unix (atomics and a pipe write), so a
+/// host may call it from its own signal handler.
+pub fn deliver(sig: i32) -> bool {
+    if !slot(sig).is_some_and(|i| REGISTERED[i].load(Ordering::SeqCst)) {
+        return false;
+    }
+    os::deliver(sig);
+    true
+}
+
+/// A host embeds the runtime (`machine::Embedded`): from now on a stop
+/// unwinds the Coil calls and leaves ending the process to the host.
+pub fn set_hosted() {
+    HOSTED.store(true, Ordering::SeqCst);
+}
+
+/// The exit status a handler's stop asked for: its `Exit` code, or
+/// `128 + n` for `Default` on signal `n`. `None` while no handler asked.
+pub fn stop_status() -> Option<i32> {
+    STOP.lock().unwrap_or_else(|e| e.into_inner()).map(|s| match s {
+        Stop::Exit(code) => code,
+        Stop::Default(sig) => 128 + sig,
+    })
 }
 
 /// Whether any registration exists for `sig`.
@@ -146,6 +222,9 @@ fn request_stop(stop: Stop) {
     {
         let mut s = STOP.lock().unwrap_or_else(|e| e.into_inner());
         if s.is_some() {
+            if HOSTED.load(Ordering::SeqCst) {
+                return;
+            }
             drop(s);
             end(stop);
         }
@@ -209,6 +288,9 @@ pub fn host_signal_on(heap: &mut crate::memory::Heap, args: &[common::Value]) ->
         // A signal while the program unwinds for an earlier one: the user
         // insists, so the process ends now, as the signal would end it.
         if crate::thread::stopping() {
+            if HOSTED.load(Ordering::SeqCst) {
+                return; // the host decides how its process ends
+            }
             end(Stop::Default(sig));
         }
         match handler(i64::from(sig)) {
@@ -437,6 +519,11 @@ mod os {
         COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
+    /// What the runtime's handler does, for a signal the host forwards.
+    pub fn deliver(sig: i32) {
+        on_signal(sig);
+    }
+
     /// Deliver `sig` again with its default disposition: the process ends
     /// as it would have without a handler (a shell sees the signal). Returns
     /// only when the default is to ignore it.
@@ -499,8 +586,8 @@ mod os {
         let Some(sig) = event_signal(event) else {
             return 0;
         };
-        if !super::is_registered(sig) {
-            return 0; // the next handler (the default: exit) runs
+        if !super::is_registered(sig) || super::forwarded(sig) {
+            return 0; // the next handler (the host's, or the default: exit) runs
         }
         COUNTS[sig as usize].fetch_add(1, Ordering::Relaxed);
         if let Some(tx) = SENDER.get() {
@@ -536,6 +623,16 @@ mod os {
         COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
+    /// Hand a signal the host forwards to the signal thread.
+    pub fn deliver(sig: i32) {
+        if let Some(c) = COUNTS.get(sig as usize) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(tx) = SENDER.get() {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(sig);
+        }
+    }
+
     /// End the process as the console event's default handler would:
     /// Ctrl+C and Ctrl+Break with `STATUS_CONTROL_C_EXIT`, the others 1.
     pub fn reraise(sig: i32) {
@@ -562,6 +659,7 @@ mod os {
     pub fn count(_sig: i32) -> u64 {
         0
     }
+    pub fn deliver(_sig: i32) {}
     pub fn reraise(_sig: i32) {}
 }
 
