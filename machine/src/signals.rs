@@ -116,15 +116,158 @@ fn dispatch(sig: i32) {
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn spawn_signal_thread(next: impl FnMut() -> Option<i32> + Send + 'static) {
     let mut next = next;
-    let _ = std::thread::Builder::new().name("coil-signals".into()).spawn(move || {
+    // Handlers run Coil code here: a worker's stack.
+    let _ = std::thread::Builder::new().name("coil-signals".into()).stack_size(8 * 1024 * 1024).spawn(move || {
         while let Some(sig) = next() {
             dispatch(sig);
         }
     });
 }
 
+// ---- The `signal` module's natives ----
+
+/// How a handler's action ends the program once every Coil call unwound.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Stop {
+    /// `Action::Exit(code)`.
+    Exit(i32),
+    /// `Action::Default`: the signal again, with its default disposition.
+    Default(i32),
+}
+
+static STOP: Mutex<Option<Stop>> = Mutex::new(None);
+
+/// A handler asked the program to stop: note how it ends, then unwind
+/// every Coil call so `defer`s run ([`crate::thread::stop_calls`]). The
+/// end comes from [`finish_stop`], after `main` returned and its threads
+/// were joined. A second request (another signal while unwinding) ends the
+/// process at once.
+fn request_stop(stop: Stop) {
+    {
+        let mut s = STOP.lock().unwrap_or_else(|e| e.into_inner());
+        if s.is_some() {
+            drop(s);
+            end(stop);
+        }
+        *s = Some(stop);
+    }
+    crate::thread::stop_calls();
+}
+
+/// End the process as `stop` says.
+fn end(stop: Stop) -> ! {
+    use std::io::Write;
+    crate::io::flush_open_captures();
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    match stop {
+        Stop::Exit(code) => std::process::exit(code),
+        Stop::Default(sig) => {
+            os::reraise(sig);
+            // Its default is to ignore it: end as a shell reports a signal.
+            std::process::exit(128 + sig)
+        }
+    }
+}
+
+/// After `main` returned and its threads were joined: end the process as
+/// a handler's stop asked. Returns when no handler asked.
+pub(crate) fn finish_stop() {
+    let stop = *STOP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(stop) = stop {
+        end(stop);
+    }
+}
+
+/// `signal_on(sig, handler) -> int`: run the Coil `fn(int) -> int`
+/// `handler` on the signal thread each time `sig` arrives, and act on its
+/// result (`common::SIGNAL_ACTION_*`, or an exit code). The handler's
+/// token, or a negative `common::SIGNAL_FAIL_*`.
+pub fn host_signal_on(heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
+    let fail = |f: SignalFail| {
+        common::Value::from(match f {
+            SignalFail::Forbidden => common::SIGNAL_FAIL_FORBIDDEN,
+            SignalFail::Unsupported => common::SIGNAL_FAIL_UNSUPPORTED,
+            SignalFail::InUse => common::SIGNAL_FAIL_IN_USE,
+        })
+    };
+    let (Some(sig), Some(f)) = (args.first(), args.get(1)) else {
+        return fail(SignalFail::Unsupported);
+    };
+    let Ok(sig) = i32::try_from(sig.as_int()) else {
+        return fail(SignalFail::Unsupported);
+    };
+    if let Err(e) = os::check(sig) {
+        return fail(e);
+    }
+    let Ok(handler) = crate::thread::callback_from_value(heap, *f) else {
+        return fail(SignalFail::Unsupported);
+    };
+    crate::thread::arm_stop();
+    let callback: Callback = Arc::new(move |sig| {
+        // A signal while the program unwinds for an earlier one: the user
+        // insists, so the process ends now, as the signal would end it.
+        if crate::thread::stopping() {
+            end(Stop::Default(sig));
+        }
+        match handler(i64::from(sig)) {
+            Some(common::SIGNAL_ACTION_CONTINUE) => {}
+            Some(code) if code >= 0 => request_stop(Stop::Exit(code as i32)),
+            // `Default`, or a handler that panicked.
+            _ => request_stop(Stop::Default(sig)),
+        }
+    });
+    match register(sig, callback) {
+        Ok(Token(t)) => common::Value::from(t as i64),
+        Err(e) => fail(e),
+    }
+}
+
+/// `signal_remove(token)`: drop the handler [`host_signal_on`] returned.
+pub fn host_signal_remove(_heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
+    if let Some(t) = args.first().and_then(|v| u64::try_from(v.as_int()).ok()) {
+        unregister(Token(t));
+    }
+    common::Value::default()
+}
+
+/// `signal_stopping() -> bool`: whether a handler asked the program to stop.
+pub fn host_signal_stopping(_heap: &mut crate::memory::Heap, _args: &[common::Value]) -> common::Value {
+    common::Value::from(crate::thread::stopping())
+}
+
+/// `signal_number(kind) -> int`: this platform's number for the
+/// `signal::Signal` variant at index `kind`, or -1.
+pub fn host_signal_number(_heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
+    let kind = args.first().map_or(-1, |v| v.as_int());
+    common::Value::from(usize::try_from(kind).ok().and_then(|k| os::KIND_NUMBERS.get(k).copied()).map_or(-1, i64::from))
+}
+
+/// The host wiring of the `signal` natives, after `#[realtime]`'s
+/// (archive 8.45).
+pub const SIGNAL_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
+    (common::SIGNAL_ON_NATIVE, 2, host_signal_on),
+    (common::SIGNAL_REMOVE_NATIVE, 1, host_signal_remove),
+    (common::SIGNAL_STOPPING_NATIVE, 0, host_signal_stopping),
+    (common::SIGNAL_NUMBER_NATIVE, 1, host_signal_number),
+];
+
 #[cfg(unix)]
 mod os {
+    /// The `signal::Signal` variants' numbers, by variant index.
+    pub const KIND_NUMBERS: [i32; 11] = [
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGQUIT,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGWINCH,
+        libc::SIGCHLD,
+        libc::SIGPIPE,
+        libc::SIGALRM,
+        libc::SIGCONT,
+    ];
     use super::SignalFail;
     use std::sync::Once;
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -292,6 +435,21 @@ mod os {
     pub fn count(sig: i32) -> u64 {
         COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
     }
+
+    /// Deliver `sig` again with its default disposition: the process ends
+    /// as it would have without a handler (a shell sees the signal). Returns
+    /// only when the default is to ignore it.
+    pub fn reraise(sig: i32) {
+        // SAFETY: plain libc calls on a valid signal number.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, sig);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            libc::raise(sig);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -307,6 +465,10 @@ mod os {
     pub const SIGHUP: i32 = 1;
     pub const SIGQUIT: i32 = 3;
     pub const SIGTERM: i32 = 15;
+
+    /// The `signal::Signal` variants that have a console event, by
+    /// variant index.
+    pub const KIND_NUMBERS: [i32; 4] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT];
 
     const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
@@ -372,11 +534,21 @@ mod os {
     pub fn count(sig: i32) -> u64 {
         COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
     }
+
+    /// End the process as the console event's default handler would:
+    /// Ctrl+C and Ctrl+Break with `STATUS_CONTROL_C_EXIT`, the others 1.
+    pub fn reraise(sig: i32) {
+        const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+        let code = if sig == SIGINT || sig == SIGQUIT { STATUS_CONTROL_C_EXIT as i32 } else { 1 };
+        std::process::exit(code);
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
 mod os {
     use super::SignalFail;
+
+    pub const KIND_NUMBERS: [i32; 0] = [];
 
     pub fn check(_sig: i32) -> Result<(), SignalFail> {
         Err(SignalFail::Unsupported)
@@ -389,6 +561,7 @@ mod os {
     pub fn count(_sig: i32) -> u64 {
         0
     }
+    pub fn reraise(_sig: i32) {}
 }
 
 #[cfg(all(test, unix))]

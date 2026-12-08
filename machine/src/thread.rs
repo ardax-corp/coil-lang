@@ -686,10 +686,39 @@ pub(crate) fn stopping() -> bool {
 /// later on a thread not stopped yet is poisoned as it starts.
 pub(crate) fn stop_calls() {
     STOPPING.store(true, Ordering::SeqCst);
+    {
+        let (lock, wake) = stop_wake();
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        wake.notify_all();
+    }
     let all: Vec<_> = all_thread_calls().lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
     for shared in all {
         let limits = shared.limits.lock().unwrap_or_else(|e| e.into_inner());
         shared.stop(&limits);
+    }
+}
+
+fn stop_wake() -> &'static (Mutex<()>, Condvar) {
+    static WAKE: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+    WAKE.get_or_init(|| (Mutex::new(()), Condvar::new()))
+}
+
+/// Sleep for `d`, or until [`stop_calls`] runs: a sleeping call returns
+/// early so the stop reaches it at its caller's next call or loop header.
+pub(crate) fn sleep_unless_stopped(d: std::time::Duration) {
+    if !STOP_ARMED.load(Ordering::SeqCst) {
+        std::thread::sleep(d);
+        return;
+    }
+    let deadline = std::time::Instant::now() + d;
+    let (lock, wake) = stop_wake();
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !stopping() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        g = wake.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -2009,6 +2038,41 @@ fn try_host_spawn(heap: &mut Heap, args: &[Value], speculative: bool) -> Result<
     register_live_thread(&live_threads, Arc::clone(&state));
     let (obj, _) = heap.alloc(ObjThread { state }, Object::Thread);
     Ok(Value::from(obj.addr()))
+}
+
+/// A Coil `fn(int) -> int` that a runtime thread can call, each call a
+/// job the calling thread runs itself ([`crate::reactor::Reactor::run_now`]): what the `signal`
+/// module's handlers run as ([`crate::signals`]). Its captures and the
+/// statics are taken now, as `spawn` takes them, and copied to each call.
+/// The result is `None` when the call panicked.
+pub(crate) fn callback_from_value(
+    heap: &mut Heap,
+    f: Value,
+) -> Result<impl Fn(i64) -> Option<i64> + Send + Sync + 'static, ThreadErrorTag> {
+    heap.publish_for_threads();
+    let (entry, arity, captures) = spawn_fn_from_value(heap, f)?;
+    if arity != 1 {
+        return Err(ThreadErrorTag::Other);
+    }
+    let ctx = host_spawn_context()?;
+    let statics = copy_statics_out(heap, &ctx.statics, &ctx.program.static_word_kinds, false);
+    let parts = Mutex::new((ctx, captures, statics));
+    Ok(move |arg: i64| {
+        let (ctx, mut args, statics) = {
+            let p = parts.lock().unwrap_or_else(|e| e.into_inner());
+            (p.0.clone(), p.1.clone(), p.2.clone())
+        };
+        args.push(SpawnArg::Value(PortableValue::Immediate(Value::from(arg).bits())));
+        let reactor = Arc::clone(&ctx.reactor);
+        let state = Arc::new(JoinState::new());
+        let mut job = crate::reactor::job_from_spawn_context(ctx, entry, args, Arc::clone(&state));
+        job.statics = Some(statics);
+        reactor.run_now(job);
+        match state.wait_result() {
+            Ok(PortableValue::Immediate(bits)) => Some(Value::from(bits).as_int()),
+            _ => None,
+        }
+    })
 }
 
 /// Spawn an auto-par chunk or arm. Only compiler-made fork-joins call this,

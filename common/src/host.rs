@@ -550,7 +550,35 @@ host_natives! {
     /// reports what the call allocated, freed, grew, collected or blocked
     /// on, once per function and kind.
     249 "realtime_exit" (1) HOST, NO_CAP => REALTIME_EXIT_ID, REALTIME_EXIT_NATIVE;
+    /// `signal_on(sig, handler)` (archive 8.45): run `handler(sig)` on the
+    /// runtime's signal thread each time `sig` arrives
+    /// (`machine/src/signals.rs`). The handler's result is the action:
+    /// `SIGNAL_ACTION_CONTINUE`, `SIGNAL_ACTION_DEFAULT` or an exit code.
+    /// Returns the handler's token, or a negative `SIGNAL_FAIL_*`.
+    250 "signal_on" (2) THREAD_R, NO_CAP => SIGNAL_ON_ID, SIGNAL_ON_NATIVE;
+    /// `signal_remove(token)` (archive 8.45): drop a handler; the signal's
+    /// earlier disposition is back once its last handler is gone.
+    251 "signal_remove" (1) HOST, NO_CAP => SIGNAL_REMOVE_ID, SIGNAL_REMOVE_NATIVE;
+    /// `signal_stopping()` (archive 8.45): whether a handler asked the
+    /// program to stop and it is unwinding.
+    252 "signal_stopping" (0) HOST, NO_CAP => SIGNAL_STOPPING_ID, SIGNAL_STOPPING_NATIVE;
+    /// `signal_number(kind)` (archive 8.45): this platform's number for the
+    /// `signal::Signal` variant at index `kind` (`Interrupt` 0 to
+    /// `Continue` 10), or -1 when it has none.
+    253 "signal_number" (1) HOST, NO_CAP, LEAF => SIGNAL_NUMBER_ID, SIGNAL_NUMBER_NATIVE;
 }
+
+/// A signal handler's result: keep running.
+pub const SIGNAL_ACTION_CONTINUE: i64 = -1;
+/// A signal handler's result: unwind the program, then end it as the
+/// signal would have (re-raised with its default disposition).
+pub const SIGNAL_ACTION_DEFAULT: i64 = -2;
+/// `signal_on` failed: the signal cannot be handled (`KILL`, `STOP`, a fault).
+pub const SIGNAL_FAIL_FORBIDDEN: i64 = -1;
+/// `signal_on` failed: this platform has no such signal or no signals.
+pub const SIGNAL_FAIL_UNSUPPORTED: i64 = -2;
+/// `signal_on` failed: something other than Coil handles the signal.
+pub const SIGNAL_FAIL_IN_USE: i64 = -3;
 
 /// `eq_mode`: the type's `==` is not one the runtime runs; the caller compares
 /// candidates from `probe` itself.
@@ -651,7 +679,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 250);
+    assert!(HOST_NATIVES.len() == 254);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
