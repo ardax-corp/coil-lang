@@ -58,6 +58,8 @@ class Command {
     in_mode: int,
     out_mode: int,
     err_mode: int,
+    // Flag bits 7 (own process group) and 8 (stop with this program).
+    extra: int,
 }
 
 /// A started child process.
@@ -149,7 +151,7 @@ impl Command {
         let argv: Vec<string> = Vec::new();
         let envs: Vec<string> = Vec::new();
         let removed: Vec<string> = Vec::new();
-        return new Command(program, argv, envs, removed, false, "", -1, -1, -1);
+        return new Command(program, argv, envs, removed, false, "", -1, -1, -1, 0);
     }
 
     /// Adds one argument.
@@ -205,6 +207,28 @@ impl Command {
         self.err_mode = mode;
     }
 
+    /// Starts the child in a process group of its own (Unix), or a console
+    /// process group of its own (Windows). A Ctrl+C in the terminal then
+    /// reaches only this program, which decides what the child gets:
+    /// `Child::interrupt`, `Child::terminate`, or nothing.
+    pub fn process_group(bool own) {
+        self.extra = self.extra | 128;
+        if !own {
+            self.extra = self.extra - 128;
+        }
+    }
+
+    /// Ends the child (as `Child::terminate` does) when this program ends:
+    /// when `main` returns, when the program exits, and when a `signal`
+    /// handler stops it. A program killed outright (`SIGKILL`, a crash)
+    /// cannot end its children.
+    pub fn stop_with_parent(bool on) {
+        self.extra = self.extra | 256;
+        if !on {
+            self.extra = self.extra - 256;
+        }
+    }
+
     /// Starts the program and returns at once. Streams not set otherwise
     /// are inherited.
     ///
@@ -234,7 +258,7 @@ impl Command {
     /// `Err(ProcessError::Spawn(e))` when the program could not be
     /// started, `Err(ProcessError::Io(e))` when reading or waiting failed.
     pub fn output() -> Result<Output, ProcessError> {
-        let bits = __flags(self.clear, __mode(self.in_mode, 2), 1, 1);
+        let bits = __flags(self.clear, __mode(self.in_mode, 2), 1, 1) | self.extra;
         let id = match process_spawn(
             self.program,
             self.argv,
@@ -256,7 +280,7 @@ impl Command {
             stdin_mode,
             __mode(self.out_mode, 0),
             __mode(self.err_mode, 0),
-        );
+        ) | self.extra;
         return match process_spawn(
             self.program,
             self.argv,
@@ -358,12 +382,38 @@ impl Child {
         };
     }
 
-    /// Sends POSIX signal `sig` (15 is `SIGTERM`, 2 `SIGINT`) to the child.
+    /// Asks the child to end: `SIGTERM` on Unix, which it may handle to
+    /// clean up first; on Windows it ends at once, as `kill`.
     ///
     /// # Errors
     ///
-    /// `Err(ProcessError::Io(IoError::InvalidInput))` on Windows, for a
-    /// child that was already waited for, and for an unknown signal.
+    /// `Err(ProcessError::Io(IoError::InvalidInput))` for a child that was
+    /// already waited for.
+    pub fn terminate() -> Result<unit, ProcessError> {
+        return self.signal(15);
+    }
+
+    /// Interrupts the child as Ctrl+C would: `SIGINT` on Unix; on Windows a
+    /// Ctrl+Break event, which reaches only a child started with
+    /// `Command::process_group(true)`.
+    ///
+    /// # Errors
+    ///
+    /// `Err(ProcessError::Io(IoError::InvalidInput))` for a child that was
+    /// already waited for, and on Windows for a child in this program's own
+    /// console process group.
+    pub fn interrupt() -> Result<unit, ProcessError> {
+        return self.signal(2);
+    }
+
+    /// Sends POSIX signal `sig` (15 is `SIGTERM`, 2 `SIGINT`) to the child.
+    /// On Windows only 15 and 9 (end it, as `kill`) and 2 and 3 (Ctrl+Break,
+    /// as `interrupt`) are known.
+    ///
+    /// # Errors
+    ///
+    /// `Err(ProcessError::Io(IoError::InvalidInput))` for a child that was
+    /// already waited for and for an unknown signal.
     pub fn signal(int sig) -> Result<unit, ProcessError> {
         return match process_signal(self.__id, sig) {
             Result::Ok(_) => (),
