@@ -1,0 +1,64 @@
+// CPU: Index and StoreIndex on `Vec<float>` fields in a loop.
+// A comb filter: a ring buffer read and written at a moving index, a
+// feedback store, and an accumulator, the shape of an audio voice (#3177).
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+
+shared class St {
+    pub buf: Vec<float>,
+    pub xs: Vec<float>,
+    pub acc: Vec<float>,
+}
+
+fn zeros(int n) -> Vec<float> {
+    let v: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        v.push(0.0);
+        i += 1;
+    }
+    return v;
+}
+
+fn comb(St st, int at, int len, int idx0, int frames, float undamp, float damp1, float feedback) -> int {
+    let buf = mut st.buf;
+    let xs = mut st.xs;
+    let acc = mut st.acc;
+    let idx = idx0;
+    let store: float = 0.0;
+    let k = 0;
+    while k < frames {
+        let p = at + idx;
+        let y = buf[p];
+        let s: float = y * undamp + store * damp1;
+        if s < 0.0000000000000000000000001 && s > -0.0000000000000000000000001 {
+            s = 0.0;
+        }
+        store = s;
+        buf[p] = xs[k] + s * feedback;
+        idx += 1;
+        if idx >= len {
+            idx = 0;
+        }
+        acc[k] = acc[k] + y;
+        k += 1;
+    }
+    return idx;
+}
+
+fn main() {
+    let st = new St(zeros(20000), zeros(1024), zeros(1024));
+    let i = 0;
+    while i < 1024 {
+        st.xs[i] = ((i % 17) as float) * 0.01;
+        i += 1;
+    }
+    let idx = 0;
+    let n = 0;
+    while n < 40000 {
+        idx = comb(st, 100, 1500, idx, 1024, 0.8, 0.2, 0.84);
+        n += 1;
+    }
+    let _ = write_all(stdout(), to_bytes(st.acc[7].show() + " " + idx.show()));
+}

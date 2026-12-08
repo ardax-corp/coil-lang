@@ -1,0 +1,57 @@
+// CPU: a gathered min/max over `Vec<float>`: each element is read once
+// across the `if`, and each `if` becomes a select (#3099).
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+
+fn main() {
+    let n = 1000000;
+    let v: Vec<float> = [];
+    let ord: Vec<int> = [];
+    let i = 0;
+    while i < n * 6 {
+        v.push(((i * 7919) % 1000) as float * 0.001);
+        i += 1;
+    }
+    i = 0;
+    while i < n {
+        ord.push((i * 7919) % n);
+        i += 1;
+    }
+    let acc = 0.0;
+    let r = 0;
+    while r < 20 {
+        let x0 = 1000.0;
+        let y0 = 1000.0;
+        let z0 = 1000.0;
+        let x1 = -1000.0;
+        let y1 = -1000.0;
+        let z1 = -1000.0;
+        i = 0;
+        while i < n {
+            let t = ord[i] * 6;
+            if v[t] < x0 {
+                x0 = v[t];
+            }
+            if v[t + 1] < y0 {
+                y0 = v[t + 1];
+            }
+            if v[t + 2] < z0 {
+                z0 = v[t + 2];
+            }
+            if v[t + 3] > x1 {
+                x1 = v[t + 3];
+            }
+            if v[t + 4] > y1 {
+                y1 = v[t + 4];
+            }
+            if v[t + 5] > z1 {
+                z1 = v[t + 5];
+            }
+            i += 1;
+        }
+        acc += x0 + y0 + z0 + x1 + y1 + z1 + (r as float);
+        r += 1;
+    }
+    let _ = write_all(stdout(), to_bytes(acc.show()));
+}
