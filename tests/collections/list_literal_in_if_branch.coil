@@ -4,17 +4,29 @@
 use tests::assert;
 
 fn pick(bool c, Vec<int> other, int x) -> Vec<int> {
-    let v: Vec<int> = if c { other } else { [x] };
+    let v: Vec<int> = if c {
+        other
+    } else {
+        [x]
+    };
     return v;
 }
 
 fn pick_empty(bool c, Vec<int> other) -> Vec<int> {
-    let v: Vec<int> = if c { other } else { [] };
+    let v: Vec<int> = if c {
+        other
+    } else {
+        []
+    };
     return v;
 }
 
 fn ret_branch(bool c, int x) -> Vec<int> {
-    return if c { [x, x] } else { [x] };
+    return if c {
+        [x, x]
+    } else {
+        [x]
+    };
 }
 
 fn by_match(int n, int x) -> Vec<int> {
