@@ -566,6 +566,9 @@ pub struct Checker {
     /// `readonly class` keys: every instance is immutable after `new`, its
     /// fields read `readonly` and `readonly C` is `C` (#1558).
     readonly_classes: HashSet<String>,
+    /// A readonly class's invariants as any module checks them, by class
+    /// key ([`crate::typechecking::class_facts`]).
+    class_facts: HashMap<String, crate::typechecking::class_facts::ClassFacts>,
 
     /// `shared class` keys: identity types copy-on-write never copies
     /// (resources, channels, `Ref<T>`).

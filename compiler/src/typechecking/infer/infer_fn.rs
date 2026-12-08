@@ -217,6 +217,13 @@ impl Checker {
         }
         self.pop_scope();
         self.impl_owner = prev_owner;
+        if self.readonly_classes.contains(key) {
+            let int = crate::typechecking::ty::int();
+            let int_field = |f: &str| self.declared_class_field_ty(key, f).is_some_and(|t| crate::typechecking::ty::strip_readonly(t) == &int);
+            if let Some(facts) = crate::typechecking::class_facts::class_facts(invariants, int_field) {
+                self.class_facts.insert(key.to_string(), facts);
+            }
+        }
     }
 
     /// A loop's `invariant` is a `bool` and its `decreases` an `int`, in the

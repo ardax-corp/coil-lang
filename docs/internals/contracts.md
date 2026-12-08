@@ -119,6 +119,33 @@ clauses per class (`class_invariants`) and checks them:
 
 A violation is reported once, however many bodies check the clause.
 
+### Facts
+
+An instance of a `readonly class` never changes, so a clause that held when
+it was built holds at every later read. The optimizer reads those clauses as
+facts, which is only sound if no instance escapes the check, so a readonly
+class's clauses are checked differently:
+
+- after every `new C(…)` in any module (a class's clauses used to be checked
+  only by a `new` in its own module), and at every contract level but `off`,
+  `-O2`'s `requires` included;
+- from a form any module can rebuild: `ClassFacts` in
+  `typechecking/class_facts.rs`, which the checker records per class key
+  (`Checker::class_facts`) and HIR build turns into checks (`checked_new`).
+  It takes compares and `&&` / `||` / `!` over the object's `int` fields and
+  integer literals. A class with any other clause gets no facts and keeps
+  the old checks (defining module only, at `all`).
+
+A read of a field that a top-level conjunct bounds below by zero
+(`self.size >= 0`, `self.n > -1`, `self.k == 4`) gets `HirFlags::NONNEG`
+whenever contracts are on. With it, `i < 0 || i >= self.size` lowers to one
+unsigned compare ([mir.md](mir.md), "Compares"). `SharedBuffer` declares
+`invariant self.size >= 0`. `--contracts=off` turns off both the checks
+and the facts.
+
+There is no clause the compiler trusts without checking: a wrong one would
+turn a range check into an out-of-bounds access.
+
 ## Trait methods
 
 A trait method's `requires` and `ensures` hold for every impl of it.
@@ -149,7 +176,8 @@ clause, as it does for `#[`.
 
 `--contracts=all|requires|off` on `coil`, `coil test` and `coil dissect`
 sets `Pipeline::set_contracts`. `all` adds `ensures`, `old`, invariants and
-`decreases` to `requires`. With no flag, `-O0`, `-O1` and `-Og` check
+`decreases` to `requires`; a readonly class's invariants are checked at
+every level but `off` (see "Facts" above). With no flag, `-O0`, `-O1` and `-Og` check
 everything. `-O2` and above (the default) check only `requires`: cheap entry
 checks that protect a library from its callers. `coil test` checks
 everything unless told otherwise. The level reaches HIR build through

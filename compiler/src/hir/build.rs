@@ -29,6 +29,7 @@ use super::{
     HirLocal, HirModule, HirPat, HirPatFields, IndexKind, Lit, LocalId, LocalKind, MakeKind, Span,
     UnOp,
 };
+use crate::typechecking::class_facts::{ClassFacts, InvCmp, InvExpr};
 use crate::typechecking::infer::{Checker, ForInKind, TypedSidecar};
 use crate::typechecking::def_id::{DefId, DefKind};
 use crate::typechecking::ty::{
@@ -1025,6 +1026,77 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         self.synth(b, span, HirKind::If { cond: not, then, els: None }, Some(coil_ty::unit()))
     }
 
+    /// The [`ClassFacts`] of a readonly class type.
+    fn facts_of(&self, ty: Option<&Ty>) -> Option<&'c ClassFacts> {
+        let ty = crate::typechecking::subst::apply_ty_prune(self.checker.subst(), ty?);
+        let key = match strip_readonly(&ty) {
+            Ty::Con(n) => n.clone(),
+            Ty::App(head, _) => match head.as_ref() {
+                Ty::Con(n) => n.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        self.checker.class_facts(&key)
+    }
+
+    /// `{ let self = made; checks; self }` with a readonly class's clauses
+    /// built from `facts`, so any module can check them.
+    fn checked_new(&mut self, b: &mut BodyBuilder, span: Span, made: HirId, facts: &ClassFacts, fname: &str) -> HirId {
+        let ty = b.body.exprs[made.0 as usize].ty.clone();
+        b.scopes.push(HashMap::new());
+        let this = b.local("self", ty.clone(), LocalKind::Let);
+        let mut stmts = vec![self.synth(b, span, HirKind::Let { local: this, init: Some(made) }, Some(coil_ty::unit()))];
+        for clause in &facts.clauses {
+            let cond = self.inv_expr(b, span, this, &clause.expr);
+            let not = self.synth(b, span, HirKind::Un { op: UnOp::Not, operand: cond }, Some(coil_ty::boolean()));
+            let mut text = format!("contract violated: invariant {}", clause.text);
+            if let Some(m) = &clause.message {
+                text.push_str(&format!(" (\"{m}\")"));
+            }
+            text.push_str(&format!(" in {fname}"));
+            let then = self.contract_panic(b, span, text, false);
+            stmts.push(self.synth(b, span, HirKind::If { cond: not, then, els: None }, Some(coil_ty::unit())));
+        }
+        b.scopes.pop();
+        let tail = self.synth(b, span, HirKind::Local(this), ty.clone());
+        self.synth(b, span, HirKind::Block { stmts, tail: Some(tail) }, ty)
+    }
+
+    /// `e` over the fields of the object in `this`.
+    fn inv_expr(&mut self, b: &mut BodyBuilder, span: Span, this: LocalId, e: &InvExpr) -> HirId {
+        let bool_ty = Some(coil_ty::boolean());
+        match e {
+            InvExpr::Field(name) => {
+                let ty = b.body.locals[this.0 as usize].ty.clone();
+                let base = self.synth(b, span, HirKind::Local(this), ty);
+                self.synth(b, span, HirKind::Field { base, name: name.clone() }, Some(coil_ty::int()))
+            }
+            InvExpr::Int(k) => self.synth(b, span, HirKind::Lit(Lit::Int(*k)), Some(coil_ty::int())),
+            InvExpr::Cmp(op, l, r) => {
+                let (lhs, rhs) = (self.inv_expr(b, span, this, l), self.inv_expr(b, span, this, r));
+                let op = match op {
+                    InvCmp::Lt => BinOp::Lt,
+                    InvCmp::Le => BinOp::Le,
+                    InvCmp::Gt => BinOp::Gt,
+                    InvCmp::Ge => BinOp::Ge,
+                    InvCmp::Eq => BinOp::Eq,
+                    InvCmp::Ne => BinOp::Ne,
+                };
+                self.synth(b, span, HirKind::Bin { op, lhs, rhs }, bool_ty)
+            }
+            InvExpr::And(l, r) | InvExpr::Or(l, r) => {
+                let and = matches!(e, InvExpr::And(..));
+                let (lhs, rhs) = (self.inv_expr(b, span, this, l), self.inv_expr(b, span, this, r));
+                self.synth(b, span, HirKind::Logic { and, lhs, rhs }, bool_ty)
+            }
+            InvExpr::Not(inner) => {
+                let operand = self.inv_expr(b, span, this, inner);
+                self.synth(b, span, HirKind::Un { op: UnOp::Not, operand }, bool_ty)
+            }
+        }
+    }
+
     /// `coil verify` proved this `ensures` / `invariant` check never fails
     /// here (see [`crate::verify::proof`]).
     fn proved(&self, b: &BodyBuilder, c: &Contract<'_>, fname: &str) -> bool {
@@ -1621,6 +1693,14 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                 let fname = format!("new {name}");
                 let made = self.emit(b, node, HirKind::Make { kind: MakeKind::Class(name), args });
                 let made = self.after(b, span_of(node), ahead, made);
+                // A readonly class's clauses, checked in any module whenever
+                // contracts are on: the optimizer reads them as facts.
+                if super::contract_level().checks_requires()
+                    && let Some(facts) = self.facts_of(b.body.exprs[made.0 as usize].ty.as_ref())
+                {
+                    let facts = facts.clone();
+                    return self.checked_new(b, span_of(node), made, &facts, &fname);
+                }
                 if invariants.is_empty() {
                     return made;
                 }
@@ -1641,7 +1721,15 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
 
             E::Access(base, field) => {
                 let base = self.expr(b, base);
-                self.emit(b, node, HirKind::Field { base, name: field.to_string() })
+                let read = self.emit(b, node, HirKind::Field { base, name: field.to_string() });
+                // A field a readonly class's checked clause bounds below
+                // by zero (no `new` of the class skips the check).
+                if super::contract_level().checks_requires()
+                    && self.facts_of(b.body.exprs[base.0 as usize].ty.as_ref()).is_some_and(|f| f.nonneg.contains(*field))
+                {
+                    b.body.exprs[read.0 as usize].flags.insert(HirFlags::NONNEG);
+                }
+                read
             }
             E::OptionalAccess(base, field) => self.optional_access(b, node, base, field),
             E::Index(base, Some(index)) => {

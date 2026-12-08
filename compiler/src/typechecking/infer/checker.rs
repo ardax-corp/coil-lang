@@ -233,6 +233,7 @@ impl Checker {
             static_tails: HashMap::new(),
             const_class_fields: HashMap::new(),
             readonly_classes: HashSet::new(),
+            class_facts: HashMap::new(),
             shared_classes: HashSet::new(),
             view_classes: HashSet::new(),
             borrow_fields: HashMap::new(),
@@ -1718,6 +1719,7 @@ impl Checker {
         self.static_methods.retain(|k, _| k.contains("::") || Self::is_lang_enum_key(k));
         self.const_class_fields.retain(|k, _| k.contains("::"));
         self.readonly_classes.retain(|k| k.contains("::"));
+        self.class_facts.retain(|k, _| k.contains("::"));
         self.shared_classes.retain(|k| k.contains("::"));
         self.view_classes.retain(|k| k.contains("::"));
         self.borrow_fields.retain(|k, _| k.contains("::"));
@@ -16200,6 +16202,12 @@ impl Checker {
     }
 
     /// Whether class `key` was declared `readonly class`.
+    /// A readonly class's invariants as any module checks them, when
+    /// every clause is one ([`crate::typechecking::class_facts`]).
+    pub fn class_facts(&self, key: &str) -> Option<&crate::typechecking::class_facts::ClassFacts> {
+        self.class_facts.get(key)
+    }
+
     pub fn is_readonly_class(&self, key: &str) -> bool {
         self.readonly_classes.contains(key)
     }

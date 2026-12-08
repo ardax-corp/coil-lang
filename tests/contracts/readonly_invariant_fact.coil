@@ -1,0 +1,68 @@
+// A `readonly class` invariant is checked after every `new` (at every
+// level but `--contracts off`: `readonly_invariant_cli.rs` runs the other
+// levels and modules), and the optimizer reads it as a fact: a field it
+// bounds below by zero is non-negative in every range check, which then
+// still rejects every index out of range.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+readonly class Window
+    invariant self.size >= 0, "negative size"
+{
+    size: int,
+}
+
+impl Window {
+    pub fn len() -> int {
+        return self.size;
+    }
+
+    pub fn holds(int i) -> bool {
+        return i >= 0 && i < self.size;
+    }
+
+    pub fn misses(int i) -> bool {
+        return i < 0 || i >= self.size;
+    }
+}
+
+fn message(Result<int, TaskError> r) -> string {
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+fn build(int n) -> string {
+    return message(
+        scope(fn (Scope s) use (n) {
+            let _ = s.spawn(fn () use (n) {
+                let w = new Window(n);
+                w.len()
+            });
+            0
+        }),
+    );
+}
+
+test("a readonly invariant is checked after new") {
+    assert!(build(3) == "ok");
+    let m = build(-1);
+    assert!(
+        m == "contract violated: invariant self.size >= 0 (\"negative size\") in new Window",
+        m,
+    );
+}
+
+test("a range check on a field the invariant bounds keeps every edge") {
+    let w = new Window(3);
+    let min = -9223372036854775807 - 1;
+    for i in [min, -1, 0, 2, 3, 4, 9223372036854775807] {
+        assert!(w.holds(i) == (i >= 0 && i < 3));
+        assert!(w.misses(i) == (i < 0 || i >= 3));
+    }
+    let empty = new Window(0);
+    assert!(!empty.holds(0));
+    assert!(empty.misses(0));
+}
