@@ -92,7 +92,11 @@ was. Tests: `sccp.tests.rs`.
 ## CSE and GVN
 
 `mir::cse` numbers values in one block, including `DIV` / `MOD` / `DIVF` / `MODF`
-and repeated element, field, length and pure-call reads. `mir::gvn` walks the
+and repeated element, field, length and pure-call reads. A block whose only
+predecessor was numbered first starts from that predecessor's live reads, so an
+element read before an `if` and again in its arm is read once (#3099); a store, an
+append or a call still ends them. When GVN hoists anything, CSE runs again so the
+hoisted reads meet their copies. `mir::gvn` walks the
 dominator tree and hoists a pure expression onto a fork when **every** successor
 computes it and the operands already dominate the fork. Integer `Div` / `Rem` stay
 in their arms (a zero-trip or untaken path must not trap). There is no join-φ PRE

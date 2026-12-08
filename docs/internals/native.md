@@ -138,6 +138,25 @@ A view has a state word (`machine::VIEW_PLAIN` = 1): a view stores and loads in
 place when it is set (`ok != 0`). The state is part of `layout_fingerprint`, so
 AOT code built for another protocol is refused.
 
+Each view is five variables (`ViewVars`): the state, the pointer and one length per
+kind (`words`, `bytes`, `singles`), of which only the length of the current kind is
+nonzero. An access checks its index against its kind's length with one unsigned
+compare, and dropping a view zeroes its lengths, so no access tests the state.
+
+A view that a loop uses and that is defined outside it is refilled on the edge into
+the loop (`loop_refills`, `edge_refills`) when something before the loop may have
+dropped it (a call, a `Cow`, a push), so the refill and its helper call stay out of
+the loop body. Inside a loop, the slow path of `Index` and `StoreIndex` calls
+`coil_quiet_index` / `coil_quiet_store_index`: local wrappers of the helpers with
+Cranelift's `PreserveAll` convention, which clobber no register, so a cold helper
+call does not make the register allocator spill every value live across it (#3177).
+
+A branch whose two arms are empty (or one is the join) and whose join φs are integers
+or booleans is lowered as `select`s and a jump (`Lower::pick`). A `float` φ is
+selected only for the min/max idiom, where its two values are the operands of the
+compare that decides the branch: elsewhere a select would put a dependency on a
+loop-carried float chain that the branch predictor hides (#3099).
+
 `Cow`, `CowIndex`, `Alloc` and `ArrayPush` call `coil_native_cow`, `_cow_field`,
 `_cow_index`, `_alloc` and `_array_push`. A unique check (`Cow` unique, with a
 field or not, and `CowIndex`) tests the word inline first: the element is read
