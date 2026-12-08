@@ -6,8 +6,10 @@
 //! `x >u n` / `x <=u n` the same way. The counted loop
 //! `for i in 0..b.len() { b.get(i) }` is the common case: the loop test
 //! `i < len` dominates `get`'s check `i >=u size` once CSE has made the
-//! two reads of the readonly field one value. InstCombine then folds the
-//! branch on the constant.
+//! two reads of the readonly field one value. A branch on a folded check
+//! becomes a jump, and the blocks only it reached (the panic) go: a block
+//! nothing branches to would be a root of its own, and its edge into the
+//! loop would leave the loop header undominated by the entry.
 //!
 //! `x` is non-negative when it is a constant `>= 0`, an array length, the
 //! sum of two non-negative values (an `int` add traps on overflow, so its
@@ -92,7 +94,54 @@ pub fn range_fold(f: &mut MirFunc) -> usize {
             }
         }
     }
+    if !folded.is_empty() {
+        fold_branches(f, &folded);
+    }
     folded.len()
+}
+
+/// Make each branch on a value of `folded` a jump; drop the blocks that
+/// no longer run and the φ inputs from them.
+fn fold_branches(f: &mut MirFunc, folded: &HashMap<ValueId, bool>) {
+    let mut changed = false;
+    for b in &mut f.blocks {
+        if let Some(Terminator::Br { cond, taken, not_taken }) = b.term
+            && let Some(&c) = folded.get(&cond)
+        {
+            b.term = Some(Terminator::Jump { dest: if c { taken } else { not_taken } });
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    let mut reach = vec![false; f.blocks.len()];
+    let mut stack = vec![f.entry];
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut reach[b.index()], true) {
+            continue;
+        }
+        if let Some(t) = &f.block(b).term {
+            stack.extend(t.succs());
+        }
+    }
+    let succs: Vec<Vec<BlockId>> = f.blocks.iter().map(|b| b.term.as_ref().map_or(Vec::new(), Terminator::succs)).collect();
+    for b in &mut f.blocks {
+        if !reach[b.id.index()] {
+            b.insts.clear();
+            b.term = Some(Terminator::Unreachable);
+            continue;
+        }
+        let id = b.id;
+        for inst in &mut b.insts {
+            if let MirInst::Phi { args, .. } = inst {
+                args.retain(|(from, _)| reach[from.index()] && succs[from.index()].contains(&id));
+            }
+        }
+    }
+    let order: Vec<BlockId> = f.blocks.iter().map(|b| b.id).filter(|b| reach[b.index()]).collect();
+    super::from_hir::tidy(f, &order);
+    super::cse::dce(f);
 }
 
 /// Which values are known `>= 0`.

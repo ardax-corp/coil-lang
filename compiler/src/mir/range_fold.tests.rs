@@ -3,22 +3,20 @@
 use super::*;
 use crate::mir::parse_func;
 
-/// The constants the checks in `text` fold to, by dest.
-fn folded(text: &str) -> Vec<(u32, bool)> {
+/// Fold the checks in `text`: the count, and whether the arm a folded
+/// check never takes (`return v0`, its only use of `v0` as a value) went.
+/// The result must still verify, dominance included: the arm's block,
+/// left with no branch into it, would otherwise be a root of its own.
+fn folded(text: &str) -> (usize, bool) {
     let mut f = parse_func(text).expect(text);
     f.verify().unwrap();
-    range_fold(&mut f);
-    let mut out: Vec<(u32, bool)> = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter_map(|i| match i {
-            MirInst::Const { dest, c: MirConst::Bool(c) } => Some((dest.0, *c)),
-            _ => None,
-        })
-        .collect();
-    out.sort_unstable();
-    out
+    let n = range_fold(&mut f);
+    f.verify().unwrap_or_else(|e| panic!("{e}\n{f}"));
+    f.verify_dominance().unwrap_or_else(|e| panic!("{e}\n{f}"));
+    let unsigned = f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Cmp { op, .. } if op.is_unsigned()));
+    assert_eq!(unsigned, n == 0, "{f}");
+    let returns_v0 = f.blocks.iter().any(|b| matches!(b.term, Some(Terminator::Return { lo: Some(ValueId(0)), .. })));
+    (n, !returns_v0)
 }
 
 /// `while i < n { if <check> { … } i = i + step }`, `i` from `start`.
@@ -49,18 +47,20 @@ bb5:
 
 #[test]
 fn a_check_inside_a_counted_loop_folds() {
-    assert_eq!(folded(&counted("icmp.slt v3, v0", "icmp.uge v3, v0", "0", "1")), vec![(6, false)]);
-    assert_eq!(folded(&counted("icmp.sgt v0, v3", "icmp.ult v3, v0", "0", "2")), vec![(6, true)]);
-    assert_eq!(folded(&counted("icmp.sle v3, v0", "icmp.ugt v3, v0", "3", "1")), vec![(6, false)]);
+    // The panic arm (`bb5`) goes.
+    assert_eq!(folded(&counted("icmp.slt v3, v0", "icmp.uge v3, v0", "0", "1")), (1, true));
+    assert_eq!(folded(&counted("icmp.sle v3, v0", "icmp.ugt v3, v0", "3", "1")), (1, true));
+    // Always taken: the loop's latch goes instead, and `bb5` stays.
+    assert_eq!(folded(&counted("icmp.sgt v0, v3", "icmp.ult v3, v0", "0", "2")), (1, false));
 }
 
 #[test]
 fn a_check_the_loop_test_does_not_decide_stays() {
     // `i <= n` does not put `i` below `n`.
-    assert!(folded(&counted("icmp.sle v3, v0", "icmp.uge v3, v0", "0", "1")).is_empty());
+    assert_eq!(folded(&counted("icmp.sle v3, v0", "icmp.uge v3, v0", "0", "1")), (0, false));
     // A counter that may go negative.
-    assert!(folded(&counted("icmp.slt v3, v0", "icmp.uge v3, v0", "-1", "1")).is_empty());
-    assert!(folded(&counted("icmp.slt v3, v0", "icmp.uge v3, v0", "5", "-1")).is_empty());
+    assert_eq!(folded(&counted("icmp.slt v3, v0", "icmp.uge v3, v0", "-1", "1")), (0, false));
+    assert_eq!(folded(&counted("icmp.slt v3, v0", "icmp.uge v3, v0", "5", "-1")), (0, false));
     // Another bound.
-    assert!(folded(&counted("icmp.slt v3, v2", "icmp.uge v3, v0", "0", "1")).is_empty());
+    assert_eq!(folded(&counted("icmp.slt v3, v2", "icmp.uge v3, v0", "0", "1")), (0, false));
 }
