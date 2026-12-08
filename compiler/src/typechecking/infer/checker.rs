@@ -261,6 +261,7 @@ impl Checker {
             defer_empty_array: false,
             mixed_literals: Vec::new(),
             fn_body_depth: 0,
+            static_init_defers: false,
             param_reqs: Default::default(),
             open_structural_goals: Vec::new(),
             async_depth: 0,
@@ -3931,7 +3932,13 @@ impl Checker {
                 // (`static let seen: Vec<int> = [];`, #3148).
                 let prev_expected = self.current_expected.take();
                 self.current_expected = declared.clone();
+                // A goal the initializer leaves open (`SharedBuffer::new(4)`'s
+                // `BufferElement<a>`) is settled once the annotation types
+                // it, as a local `let`'s is (#3168).
+                let goals_mark = self.deferred_goals.len();
+                let prev_defers = std::mem::replace(&mut self.static_init_defers, declared.is_some());
                 let init_ty = self.infer(init);
+                self.static_init_defers = prev_defers;
                 self.current_expected = prev_expected;
                 let slot_ty = if let Some(d) = declared {
                     // A `forall` static takes its value as a `forall`
@@ -3942,6 +3949,7 @@ impl Checker {
                     } else {
                         self.coerce_or_unify(&d, &init_ty, Some(init), &range, "static initializer");
                     }
+                    self.check_deferred_goals(goals_mark);
                     apply_ty_prune(&self.subst, &d)
                 } else {
                     apply_ty_prune(&self.subst, &init_ty)
@@ -11048,7 +11056,7 @@ impl Checker {
                 // statement may still pin `a`, so the enclosing body retries
                 // this goal and the ones after it (their dictionaries stay
                 // in call order) before searching would report (#2085).
-                if self.fn_body_depth > 0
+                if (self.fn_body_depth > 0 || self.static_init_defers)
                     && !self.retrying_deferred_goals
                     && resolved_args.iter().all(|a| matches!(a, Ty::Var(_)))
                     && self.matching_instances(&c.class, &resolved_args).len() > 1

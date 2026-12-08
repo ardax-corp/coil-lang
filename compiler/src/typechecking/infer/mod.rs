@@ -666,6 +666,10 @@ pub struct Checker {
     /// Function bodies being checked: a mixed literal outside one (a type
     /// alias's right-hand side) is reported where it stands.
     fn_body_depth: usize,
+    /// Inside an annotated `static let`'s initializer: an open goal there
+    /// waits for the annotation, as one in a body waits for a later
+    /// statement (#3168).
+    static_init_defers: bool,
 
     /// Operands that must have a property (`gc::weak`'s argument is
     /// weakable, a value handed to another thread is `Send`), declared
