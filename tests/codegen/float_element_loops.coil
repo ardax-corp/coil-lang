@@ -1,0 +1,433 @@
+// Element loops over `Vec<float>` and `Vec<float32>` (#3177, #3099): the
+// views a loop reads are taken again on its way in after a call dropped
+// them, an access checks its index against one length, `float32`
+// parameters and elements run on single registers, the helper of an
+// access that is not in a view clobbers no register, an element read in
+// an `if` and again in its arm is read once, and an `if` that only picks
+// the smaller or larger of two values is a select. Each loop is checked
+// against the same loop with `black_box` on its values, which keeps every
+// one of those out.
+use tests::assert;
+use thread::{join, spawn, ThreadError};
+
+shared class Delay32 {
+    pub buf: Vec<float32>,
+    pub xs: Vec<float32>,
+    pub acc: Vec<float32>,
+}
+
+shared class Delay64 {
+    pub buf: Vec<float>,
+    pub xs: Vec<float>,
+    pub acc: Vec<float>,
+}
+
+fn zeros32(int n) -> Vec<float32> {
+    let v: Vec<float32> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        v.push(0.0);
+        i += 1;
+    }
+    return v;
+}
+
+fn zeros64(int n) -> Vec<float> {
+    let v: Vec<float> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        v.push(0.0);
+        i += 1;
+    }
+    return v;
+}
+
+// A Freeverb comb filter: a loop-carried `store`, two reads and a write of
+// the delay line, a read-modify-write of the output, a denormal flush.
+fn comb32(
+    Delay32 st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float32 undamp,
+    float32 damp1,
+    float32 feedback,
+) -> int {
+    let buf = mut st.buf;
+    let xs = mut st.xs;
+    let acc = mut st.acc;
+    let idx = idx0;
+    let store: float32 = 0.0;
+    let k = 0;
+    while k < frames {
+        let p = at + idx;
+        let y = buf[p];
+        let s: float32 = y * undamp + store * damp1;
+        if s < 0.00000000000000000001 && s > -0.00000000000000000001 {
+            s = 0.0;
+        }
+        store = s;
+        buf[p] = xs[k] + s * feedback;
+        idx += 1;
+        if idx >= len {
+            idx = 0;
+        }
+        acc[k] = acc[k] + y;
+        k += 1;
+    }
+    return idx;
+}
+
+fn comb32_ref(
+    Delay32 st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float32 undamp,
+    float32 damp1,
+    float32 feedback,
+) -> int {
+    let buf = mut st.buf;
+    let xs = mut st.xs;
+    let acc = mut st.acc;
+    let idx = idx0;
+    let store: float32 = 0.0;
+    let k = 0;
+    while k < frames {
+        let p = at + idx;
+        let y = black_box(buf[p]);
+        let s: float32 = y * black_box(undamp) + store * black_box(damp1);
+        if s < 0.00000000000000000001 && s > -0.00000000000000000001 {
+            s = 0.0;
+        }
+        store = black_box(s);
+        buf[p] = black_box(xs[k]) + s * black_box(feedback);
+        idx += 1;
+        if idx >= len {
+            idx = 0;
+        }
+        acc[k] = black_box(acc[k]) + y;
+        k += 1;
+    }
+    return idx;
+}
+
+fn comb64(
+    Delay64 st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float undamp,
+    float damp1,
+    float feedback,
+) -> int {
+    let buf = mut st.buf;
+    let xs = mut st.xs;
+    let acc = mut st.acc;
+    let idx = idx0;
+    let store = 0.0;
+    let k = 0;
+    while k < frames {
+        let p = at + idx;
+        let y = buf[p];
+        let s = y * undamp + store * damp1;
+        if s < 0.00000000000000000001 && s > -0.00000000000000000001 {
+            s = 0.0;
+        }
+        store = s;
+        buf[p] = xs[k] + s * feedback;
+        idx += 1;
+        if idx >= len {
+            idx = 0;
+        }
+        acc[k] = acc[k] + y;
+        k += 1;
+    }
+    return idx;
+}
+
+fn comb64_ref(
+    Delay64 st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float undamp,
+    float damp1,
+    float feedback,
+) -> int {
+    let buf = mut st.buf;
+    let xs = mut st.xs;
+    let acc = mut st.acc;
+    let idx = idx0;
+    let store = 0.0;
+    let k = 0;
+    while k < frames {
+        let p = at + idx;
+        let y = black_box(buf[p]);
+        let s = y * black_box(undamp) + store * black_box(damp1);
+        if s < 0.00000000000000000001 && s > -0.00000000000000000001 {
+            s = 0.0;
+        }
+        store = black_box(s);
+        buf[p] = black_box(xs[k]) + s * black_box(feedback);
+        idx += 1;
+        if idx >= len {
+            idx = 0;
+        }
+        acc[k] = black_box(acc[k]) + y;
+        k += 1;
+    }
+    return idx;
+}
+
+fn same32(Vec<float32> a, Vec<float32> b) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn same64(Vec<float> a, Vec<float> b) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+test("a float32 comb filter computes what the scalar loop computes") {
+    let a = new Delay32(zeros32(700), zeros32(64), zeros32(64));
+    let b = new Delay32(zeros32(700), zeros32(64), zeros32(64));
+    let i = 0;
+    while i < 64 {
+        a.xs[i] = ((i % 17) as float32) * 0.01;
+        b.xs[i] = ((i % 17) as float32) * 0.01;
+        i += 1;
+    }
+    let (ia, ib) = (0, 0);
+    let rep = 0;
+    while rep < 40 {
+        ia = comb32(a, 10, 557, ia, 64, 0.8, 0.2, 0.84);
+        ib = comb32_ref(b, 10, 557, ib, 64, 0.8, 0.2, 0.84);
+        rep += 1;
+    }
+    assert!(ia == ib);
+    assert!(same32(a.buf, b.buf));
+    assert!(same32(a.acc, b.acc));
+    assert!(a.acc[5] != 0.0);
+}
+
+test("a float comb filter computes what the scalar loop computes") {
+    let a = new Delay64(zeros64(700), zeros64(64), zeros64(64));
+    let b = new Delay64(zeros64(700), zeros64(64), zeros64(64));
+    let i = 0;
+    while i < 64 {
+        a.xs[i] = ((i % 17) as float) * 0.01;
+        b.xs[i] = ((i % 17) as float) * 0.01;
+        i += 1;
+    }
+    let (ia, ib) = (0, 0);
+    let rep = 0;
+    while rep < 40 {
+        ia = comb64(a, 10, 557, ia, 64, 0.8, 0.2, 0.84);
+        ib = comb64_ref(b, 10, 557, ib, 64, 0.8, 0.2, 0.84);
+        rep += 1;
+    }
+    assert!(ia == ib);
+    assert!(same64(a.buf, b.buf));
+    assert!(same64(a.acc, b.acc));
+    assert!(a.acc[5] != 0.0);
+}
+
+fn store_any<T>(Vec<T> xs, int i, T x) {
+    xs[i] = x;
+}
+
+fn grow32(Vec<float32> v) {
+    v.push(0.5);
+}
+
+test("a float32 loop after a call that moved its array") {
+    let v: Vec<float32> = [1.0, 2.0, 3.0];
+    // The push may move the elements: the loop takes its view again.
+    grow32(v);
+    let s: float32 = 0.0;
+    let i = 0;
+    while i < v.len() {
+        s += v[i] * 0.5;
+        i += 1;
+    }
+    assert!(s.show() == "3.25");
+}
+
+test("float32 reads and stores around a generic store in the loop") {
+    let v: Vec<float32> = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let s: float32 = 0.0;
+    let i = 0;
+    while i < v.len() {
+        let x = v[i] * 0.25;
+        v[i] = x + 1.0;
+        s += x;
+        if i == 2 {
+            store_any(v, 4, 0.1 as float32);
+        }
+        i += 1;
+    }
+    assert!(s.show() == "2.525");
+    assert!(v[4].show() == "1.025");
+    assert!(v[0] == 1.25);
+}
+
+test("float32 parameters round as C float") {
+    let v: Vec<float32> = [0.1, 0.2, 0.3];
+    let k: float32 = 0.7;
+    assert!(scaled_sum(v, k).show() == "0.42000002");
+    assert!(
+        (scaled_sum(v, k) as float) ==
+        ((((0.1 as float32) * k + (0.2 as float32) * k) + (0.3 as float32) * k) as float),
+    );
+}
+
+fn scaled_sum(Vec<float32> v, float32 k) -> float32 {
+    let s: float32 = 0.0;
+    let i = 0;
+    while i < v.len() {
+        s = s + v[i] * k;
+        i += 1;
+    }
+    return s;
+}
+
+// The bounding box of points gathered through an index (a BVH build).
+fn bounds(Vec<float> v, Vec<int> ord) -> (float, float, float, float) {
+    let x0 = 1000.0;
+    let y0 = 1000.0;
+    let x1 = -1000.0;
+    let y1 = -1000.0;
+    let i = 0;
+    while i < ord.len() {
+        let t = ord[i] * 2;
+        if v[t] < x0 {
+            x0 = v[t];
+        }
+        if v[t + 1] < y0 {
+            y0 = v[t + 1];
+        }
+        if v[t] > x1 {
+            x1 = v[t];
+        }
+        if v[t + 1] > y1 {
+            y1 = v[t + 1];
+        }
+        i += 1;
+    }
+    return (x0, y0, x1, y1);
+}
+
+fn bounds_ref(Vec<float> v, Vec<int> ord) -> (float, float, float, float) {
+    let x0 = 1000.0;
+    let y0 = 1000.0;
+    let x1 = -1000.0;
+    let y1 = -1000.0;
+    let i = 0;
+    while i < ord.len() {
+        let t = ord[i] * 2;
+        if black_box(v[t]) < x0 {
+            x0 = black_box(v[t]);
+        }
+        if black_box(v[t + 1]) < y0 {
+            y0 = black_box(v[t + 1]);
+        }
+        if black_box(v[t]) > x1 {
+            x1 = black_box(v[t]);
+        }
+        if black_box(v[t + 1]) > y1 {
+            y1 = black_box(v[t + 1]);
+        }
+        i += 1;
+    }
+    return (x0, y0, x1, y1);
+}
+
+test("a gathered min and max, NaN and -0.0 among the values") {
+    let v: Vec<float> = [];
+    let ord: Vec<int> = [];
+    let n = 50;
+    let i = 0;
+    while i < n * 2 {
+        v.push(((i * 7919) % 1000) as float * 0.001 - 0.5);
+        i += 1;
+    }
+    v[7] = 0.0 / 0.0;
+    v[12] = -0.0;
+    v[13] = 0.0 / 0.0;
+    i = 0;
+    while i < n {
+        ord.push((i * 31) % n);
+        i += 1;
+    }
+    let (a, b, c, d) = bounds(v, ord);
+    let (ra, rb, rc, rd) = bounds_ref(v, ord);
+    assert!(a == ra && b == rb && c == rc && d == rd);
+    assert!(a < 0.0 && c > 0.0);
+}
+
+fn read_past(Vec<float32> v) -> int {
+    let s: float32 = 0.0;
+    let i = 0;
+    while i <= v.len() {
+        s += v[i] * 2.0;
+        i += 1;
+    }
+    return s as int;
+}
+
+fn store_past(Vec<float> v) -> int {
+    let i = 0;
+    while i <= v.len() {
+        v[i] = v[i] * 2.0;
+        i += 1;
+    }
+    return v.len();
+}
+
+fn read_past_32() -> int {
+    return read_past([1.0, 2.0, 3.0]);
+}
+
+fn store_past_64() -> int {
+    return store_past([1.0, 2.0, 3.0]);
+}
+
+fn panics(() -> int f) -> bool {
+    let t = match spawn(f) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    return match join(t) {
+        Result::Err(ThreadError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+test("an access past the end in a loop still panics") {
+    assert!(panics(read_past_32));
+    assert!(panics(store_past_64));
+}

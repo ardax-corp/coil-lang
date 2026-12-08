@@ -63,6 +63,7 @@ fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
     let finite = known_finite(func, &consts);
     let nonzero = known_nonzero(&consts);
     let neg_of = neg_sources(func);
+    let singles = single_values(func, &consts);
 
     for block in &mut func.blocks {
         for inst in &mut block.insts {
@@ -72,6 +73,15 @@ fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
             }
             if let MirInst::Const { dest, c } = *inst {
                 consts.insert(dest, c);
+                continue;
+            }
+            if let MirInst::Cast { kind: MirCastKind::RoundF32, src, dest, .. } = *inst
+                && singles.contains(&src)
+            {
+                // Rounding a single changes nothing.
+                subst.insert(dest, src);
+                drop.insert(dest);
+                hits += 1;
                 continue;
             }
             match fold_inst(inst, &consts, &finite, &nonzero, &neg_of, strength) {
@@ -147,6 +157,43 @@ fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
     }
 
     hits
+}
+
+/// Doubles that are exactly a single: `RoundF32` results, constants a
+/// single holds, and the φs of only such values (a greatest fixed point,
+/// so a loop's φ of itself counts).
+fn single_values(func: &MirFunc, consts: &HashMap<ValueId, MirConst>) -> HashSet<ValueId> {
+    let insts = || func.blocks.iter().flat_map(|b| &b.insts);
+    let exact = |c: &MirConst| matches!(c, MirConst::F64(b) if f64::from(f64::from_bits(*b) as f32).to_bits() == *b);
+    let mut set: HashSet<ValueId> = insts()
+        .filter_map(|i| match i {
+            MirInst::Cast { dest, kind: MirCastKind::RoundF32, .. } => Some(*dest),
+            _ => None,
+        })
+        .chain(consts.iter().filter(|(_, c)| exact(c)).map(|(v, _)| *v))
+        .collect();
+    let phis: Vec<(ValueId, Vec<ValueId>)> = insts()
+        .filter_map(|i| match i {
+            MirInst::Phi { dest, ty: MirTy::F64, args } => Some((*dest, args.iter().map(|(_, v)| *v).collect())),
+            _ => None,
+        })
+        .collect();
+    let mut live: HashSet<ValueId> = phis.iter().map(|(d, _)| *d).collect();
+    loop {
+        let gone: Vec<ValueId> = phis
+            .iter()
+            .filter(|(d, srcs)| live.contains(d) && !srcs.iter().all(|s| set.contains(s) || live.contains(s)))
+            .map(|(d, _)| *d)
+            .collect();
+        if gone.is_empty() {
+            break;
+        }
+        for d in gone {
+            live.remove(&d);
+        }
+    }
+    set.extend(live);
+    set
 }
 
 /// The constant `inst` computes from the constants in `consts`, when it
@@ -1031,5 +1078,33 @@ bb2:
                 .iter()
                 .any(|i| matches!(i, MirInst::Unary { op: MirUnaryOp::Neg, .. }))
         }));
+    }
+
+    fn count_round(func: &MirFunc) -> usize {
+        func.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i, MirInst::Cast { kind: MirCastKind::RoundF32, .. }))
+            .count()
+    }
+
+    /// A `RoundF32` of a value that is already single is that value: a
+    /// rounded `float32` parameter read again, or a single constant.
+    #[test]
+    fn round_f32_of_a_single_is_dropped() {
+        let mut b = MirBuilder::new("single");
+        let x = b.add_param(MirTy::F64).unwrap();
+        let r = b.ins_cast(MirCastKind::RoundF32, MirTy::F64, x).unwrap();
+        let again = b.ins_cast(MirCastKind::RoundF32, MirTy::F64, r).unwrap();
+        let k = b.ins_const(MirConst::f64(0.5)).unwrap();
+        let rk = b.ins_cast(MirCastKind::RoundF32, MirTy::F64, k).unwrap();
+        let s = b.ins_binop(MirBinOp::Add, again, rk).unwrap();
+        b.set_ret_ty(MirTy::F64);
+        b.ret(Some(s)).unwrap();
+        let mut f = b.finish().unwrap();
+        assert_eq!(count_round(&f), 3);
+        instcombine(&mut f);
+        f.verify().unwrap();
+        assert_eq!(count_round(&f), 1, "{f}");
     }
 }

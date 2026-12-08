@@ -1644,6 +1644,11 @@ fn array_elem(ty: &Ty) -> Option<&Ty> {
     }
 }
 
+/// `float32`.
+fn is_float32(ty: &Ty) -> bool {
+    matches!(strip_readonly(ty), Ty::Con(n) if n == crate::typechecking::ty::FLOAT32)
+}
+
 /// `byte` itself (not a scalar enum backed by one).
 fn is_byte(ty: &Ty) -> bool {
     matches!(strip_readonly(ty), Ty::Con(n) if n == crate::typechecking::ty::BYTE)
@@ -1886,8 +1891,15 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
             }
         };
         let heap_pair = hir.local(param).ty.as_ref().is_some_and(|t| cx.pair_holds_heap(t));
+        let single = words == [MirTy::F64] && hir.local(param).ty.as_ref().is_some_and(is_float32);
         for (i, ty) in words.into_iter().enumerate() {
-            let v = lower.b.add_param(ty).map_err(mir)?;
+            let mut v = lower.b.add_param(ty).map_err(mir)?;
+            // A `float32` parameter is a single already: rounded once at
+            // entry, its uses run on single registers in native code
+            // (`docs/internals/float32.md`, "Single registers").
+            if single {
+                v = lower.b.ins_cast(MirCastKind::RoundF32, MirTy::F64, v).map_err(mir)?;
+            }
             lower.b.def_local(LocalId(next), v).map_err(mir)?;
             if heap_pair && i == 0 {
                 lower.b.mark_maybe_obj(v);
@@ -7832,6 +7844,12 @@ impl Lower<'_> {
         let v = self.at_expr(id, |l| l.b.ins_index(arr, idx, ty, proven).map_err(mir))?;
         if byte {
             self.b.mark_byte_load(v);
+        }
+        // A `float32` element is a single already: rounding it changes
+        // nothing, and tells native code its value fits a single register
+        // (`docs/internals/float32.md`, "Single registers").
+        if ty == MirTy::F64 && self.expr_ty(base).and_then(array_elem).is_some_and(is_float32) {
+            return Ok(Val::V(self.b.ins_cast(MirCastKind::RoundF32, MirTy::F64, v).map_err(mir)?));
         }
         Ok(Val::V(v))
     }

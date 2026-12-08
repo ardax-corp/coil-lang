@@ -126,6 +126,20 @@ The double forms nothing reads are dead code. The hit bench goes from
 word-view check that runs before the singles view's), and the same loop
 over word storage with `float32` math from 0.37 s to 0.18 s.
 
+A `float32` value that does not come from arithmetic is rounded where it
+enters the body, so it is a single too: lowering casts a `float32`
+parameter (`RoundF32` before its local is defined) and an `Index` of a
+`Vec<float32>` element (a no-op on packed storage, exact on word storage).
+`instcombine` drops a `RoundF32` of a value that is already single (a
+`RoundF32` result, a single constant, or a φ of only those), so arithmetic
+on such values adds no casts. Native code then loads a `float32` element
+from the singles view first (`Lower::single_index`), keeping the `F32`
+register and producing the double only when something other than a
+`RoundF32` reads it (`only_rounded`); a `StoreIndex` of a single
+(`single_store_index`) stores through the singles view, then the word
+view, then the helper. The `float32_comb` hit bench (#3177) goes from 8.5
+to about 2.8 ns a step, against 1.7 ns for C.
+
 ## Vector loops
 
 A `RoundF32` cast in a loop the vectorizer takes is lane kind

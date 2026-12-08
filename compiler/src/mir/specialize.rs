@@ -41,8 +41,16 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
         check_after(func, "strength_reduce");
         crate::mir::cse(func);
         check_after(func, "cse");
-        crate::mir::gvn(func);
-        check_after(func, "gvn");
+        // Values GVN shares across blocks make reads equal that were not
+        // (`v[t + 1]` with `t + 1` computed again in a branch): a second
+        // CSE shares those (#3099).
+        if crate::mir::gvn(func) > 0 {
+            check_after(func, "gvn");
+            crate::mir::cse(func);
+            check_after(func, "cse");
+        } else {
+            check_after(func, "gvn");
+        }
     }
     // A fresh tuple read item by item (a flat wide field's) is its items.
     if opts.mir_fold && crate::mir::forward_tuple_loads(func) > 0 {
