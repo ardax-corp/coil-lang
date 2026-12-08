@@ -158,14 +158,13 @@ fn jit_with(
     debug: Option<&common::ProgramDebug>,
 ) -> Result<(NativeProgram, Vec<(String, usize)>), String> {
     // A body `plan` admits may still fail to lower; its callers already
-    // name it, so leave it out and build the module again.
+    // name it, so leave it out and build the module again. Each attempt
+    // reports every body that failed, so the attempts are few (#3180).
     let mut excluded = forced_refusals(bodies);
     loop {
         match jit_once(bodies, body_ids, &excluded, exports, keep_image, debug)? {
             Attempt::Done(program, entries) => return Ok((program, entries)),
-            Attempt::Without(i, why) => {
-                excluded.insert(i, why);
-            }
+            Attempt::Without(failed) => excluded.extend(failed),
         }
     }
 }
@@ -258,8 +257,8 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         let mut module = cranelift_object::ObjectModule::new(builder);
         let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
             Ok(done) => done,
-            Err((i, why)) => {
-                excluded.insert(i, why);
+            Err(failed) => {
+                excluded.extend(failed);
                 continue;
             }
         };
@@ -764,8 +763,8 @@ fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(
 enum Attempt {
     /// The program and its exports' C entries.
     Done(NativeProgram, Vec<(String, usize)>),
-    /// Body `i` does not lower: try again without it.
-    Without(usize, String),
+    /// These bodies do not lower: try again without them.
+    Without(Vec<(usize, String)>),
 }
 
 /// The ISA of an AOT object (`coil package`): `target`'s (a triple; `None`:
@@ -953,7 +952,7 @@ fn jit_once(
 
     let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, recorder.as_mut(), &debug_locals(debug))? {
         Ok(done) => done,
-        Err((i, why)) => return Ok(Attempt::Without(i, why)),
+        Err(failed) => return Ok(Attempt::Without(failed)),
     };
     let mut export_ids = Vec::new();
     if !exports.is_empty() {
@@ -1083,8 +1082,10 @@ struct Plan {
 type Defined = (Ids, Vec<usize>, Vec<NativeSite>);
 
 /// Declare and define every body `plan` compiles (its implementation,
-/// cleanup pad and driver entry) in `module`. `Ok(Err((i, why)))` when body
-/// `i` does not lower: the caller tries again without it.
+/// cleanup pad and driver entry) in `module`. `Ok(Err(failed))` names the
+/// bodies that do not lower, each with why: the caller tries again without
+/// them. After the first failure the rest are only lowered, not compiled,
+/// to find the others in the same attempt.
 #[allow(clippy::type_complexity)]
 fn define_all<M: Module>(
     module: &mut M,
@@ -1094,7 +1095,7 @@ fn define_all<M: Module>(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     mut recorder: Option<&mut image::Recorder>,
     locals: &DebugLocals,
-) -> Result<Result<Defined, (usize, String)>, String> {
+) -> Result<Result<Defined, Vec<(usize, String)>>, String> {
     let ids = declare(module, bodies, plan)?;
     if let Some(cb) = &ids.cb {
         define_callbacks(module, cb, recorder.as_deref_mut())?;
@@ -1105,9 +1106,10 @@ fn define_all<M: Module>(
     let mut ctx = module.make_context();
     let mut defined = Vec::new();
     let mut sites = Vec::new();
+    let mut failed: Vec<(usize, String)> = Vec::new();
     // Lowering declares what it calls in the module, so it runs in order;
     // each function compiles on its own as soon as it is lowered.
-    let (lowered, done) = compile_while(isa, compile_threads(plan.compile.len() * 2), |submit| {
+    let ((), done) = compile_while(isa, compile_threads(plan.compile.len() * 2), |submit| {
         for &i in &plan.compile {
             let body = &bodies[i];
             ctx.func.signature = impl_signature(&*module, &body.mir, plan.tail_conv.contains(&i));
@@ -1130,8 +1132,18 @@ fn define_all<M: Module>(
                 r.map(|()| std::mem::take(&mut lower.src_locs))
             };
             let locs = match lowered {
-                Ok(locs) => locs,
-                Err(why) => return Err((i, why)),
+                Ok(locs) if failed.is_empty() => locs,
+                Ok(_) => {
+                    module.clear_context(&mut ctx);
+                    continue;
+                }
+                Err(why) => {
+                    failed.push((i, why));
+                    // A body left half built leaves the builder's state behind.
+                    module.clear_context(&mut ctx);
+                    fbc = FunctionBuilderContext::new();
+                    continue;
+                }
             };
             let mut job = Job::take(ids.imp[&i], i, "", &mut ctx).with_locs(locs);
             job.labels = has_labels;
@@ -1155,7 +1167,12 @@ fn define_all<M: Module>(
                 };
                 let locs = match lowered {
                     Ok(locs) => locs,
-                    Err(why) => return Err((i, format!("cleanup pad: {why}"))),
+                    Err(why) => {
+                        failed.push((i, format!("cleanup pad: {why}")));
+                        module.clear_context(&mut ctx);
+                        fbc = FunctionBuilderContext::new();
+                        continue;
+                    }
                 };
                 submit(Job::take(pad_id, i, " pad", &mut ctx).with_locs(locs));
                 module.clear_context(&mut ctx);
@@ -1167,16 +1184,21 @@ fn define_all<M: Module>(
             module.clear_context(&mut ctx);
             defined.push(i);
         }
-        Ok(())
     });
-    if let Err(failed) = lowered {
+    if !failed.is_empty() {
         return Ok(Err(failed));
     }
+    let mut funcs = Vec::with_capacity(done.len());
     for done in done {
-        let mut func = match done {
-            Ok(func) => func,
-            Err(failed) => return Ok(Err(failed)),
-        };
+        match done {
+            Ok(func) => funcs.push(func),
+            Err(why) => failed.push(why),
+        }
+    }
+    if !failed.is_empty() {
+        return Ok(Err(failed));
+    }
+    for mut func in funcs {
         if !func.lines.is_empty() || func.frame.is_some() {
             let id = func.id;
             let len = func.bytes.len() as u32;
@@ -12479,9 +12501,7 @@ mod tests {
                     assert_eq!(p.refused.len(), 4, "refused: {:?}", p.refused);
                     return n;
                 }
-                Attempt::Without(i, why) => {
-                    excluded.insert(i, why);
-                }
+                Attempt::Without(failed) => excluded.extend(failed),
             }
         }
     }
