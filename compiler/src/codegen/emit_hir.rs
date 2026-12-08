@@ -2973,7 +2973,9 @@ impl Compiler {
             // in the caller: LICM hoists the call out of the caller's loop,
             // which its spliced loop would not be.
             // A callee's loop inlines only when it is short: a long one
-            // pays for its call many times over and keeps its own body.
+            // pays for its call many times over and keeps its own body. A
+            // small one (a scan, [`inline::Shape::small_loop`]) typically
+            // runs a few trips, which cost less than its call.
             if shape.looping() {
                 let short = inline::short_loops(callee).is_some_and(|ps| {
                     ps.iter().all(|&p| {
@@ -2983,7 +2985,7 @@ impl Compiler {
                 });
                 // Unless it only reads a slice the call passes: spliced,
                 // the slice is never built (string-slices step 3).
-                if !short && !callee.hints.always && !reads_slice(id, callee) {
+                if !short && !shape.small_loop() && !callee.hints.always && !reads_slice(id, callee) {
                     return Err("long loop".to_string());
                 }
             }
