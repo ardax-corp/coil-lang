@@ -326,3 +326,57 @@ fn a_stop_wakes_reads_receives_child_waits_and_tasks() {
         assert_eq!(status.code(), Some(code), "{body}: {status:?}");
     }
 }
+
+/// Whether process `pid` exists (`kill -0`). A zombie counts: the test
+/// waits for its parent, `coil`, to be gone first, and init reaps it.
+fn alive(pid: &str) -> bool {
+    Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// `stop_with_parent` children are ended when the program ends, whether
+/// `main` returns or a handler stops it; others go on running.
+#[test]
+fn stop_with_parent_children_end_with_the_program() {
+    let dir = scratch("tied");
+    for (wait, signals) in [("", &[][..]), ("    sleep_ms(30000);\n", &["INT"][..])] {
+        let src = format!(
+            r#"use signal::{{Signal, Action}};
+use io::sync::println;
+use process::{{Command, Stdio}};
+use clock::sleep_ms;
+use string::format;
+
+fn start(bool tied) -> int {{
+    let c = Command::new("sleep");
+    c.arg("30");
+    c.stdout(Stdio::Null);
+    c.stop_with_parent(tied);
+    return match c.spawn() {{
+        Result::Ok(child) => child.pid(),
+        Result::Err(_) => -1,
+    }};
+}}
+
+fn main() {{
+    let h = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(0));
+    let tied = start(true);
+    let free = start(false);
+    let _ = println("ready");
+    let _ = println(format("%i %i", tied, free));
+{wait}}}
+"#
+        );
+        let (out, status) = run(&dir, &src, signals, Duration::ZERO);
+        assert!(status.success(), "{status:?}");
+        let pids: Vec<&str> = out.split_whitespace().collect();
+        let [tied, free] = pids[..] else { panic!("{out:?}") };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(tied) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (tied_alive, free_alive) = (alive(tied), alive(free));
+        let _ = Command::new("kill").args([free]).status();
+        assert!(!tied_alive, "a stop_with_parent child outlived the program");
+        assert!(free_alive, "a child without stop_with_parent was ended");
+    }
+}
