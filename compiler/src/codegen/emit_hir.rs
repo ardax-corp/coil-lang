@@ -4657,7 +4657,16 @@ impl Compiler {
                     *self.generic_fn_value_refusal.borrow_mut() = Some((open, expr.span));
                     return Err("generic-fn-value");
                 }
-                let poly = self.hir_global_polyfn(hir, HirId(i as u32), name).ok_or("global")?;
+                let Some(poly) = self.hir_global_polyfn(hir, HirId(i as u32), name) else {
+                    // Planned ahead of its module's compile for the clones
+                    // it calls (`hir_plan_bodies_for_clones`), a body reads
+                    // its module's consts and statics before they are
+                    // bound: the calls around them still plan (#3186).
+                    if self.planning_for_clones {
+                        continue;
+                    }
+                    return Err("global");
+                };
                 emit.plan.polyfns.insert(i as u32, poly);
                 continue;
             }
