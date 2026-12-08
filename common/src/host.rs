@@ -566,6 +566,10 @@ host_natives! {
     /// `signal::Signal` variant at index `kind` (`Interrupt` 0 to
     /// `Continue` 10), or -1 when it has none.
     253 "signal_number" (1) HOST, NO_CAP, LEAF => SIGNAL_NUMBER_ID, SIGNAL_NUMBER_NATIVE;
+    /// `signal_disposition(sig, ignore)` (archive 8.46): drop every
+    /// handler of `sig`, then have the OS ignore it (`ignore` true) or give
+    /// it its default action. 0, or a negative `SIGNAL_FAIL_*`.
+    254 "signal_disposition" (2) HOST, NO_CAP => SIGNAL_DISPOSITION_ID, SIGNAL_DISPOSITION_NATIVE;
 }
 
 /// A signal handler's result: keep running.
@@ -679,7 +683,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 254);
+    assert!(HOST_NATIVES.len() == 255);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

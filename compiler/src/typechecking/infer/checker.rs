@@ -1299,6 +1299,7 @@ impl Checker {
             "signal_remove" => Ty::fun(&[int()], unit_ty()),
             "signal_number" => Ty::fun(&[int()], int()),
             "signal_stopping" => Ty::fun(&[], boolean()),
+            "signal_disposition" => Ty::fun(&[int(), boolean()], int()),
 
             "task_scope_open" => Ty::fun(&[], int()),
             "task_scope_close" | "task_join" => Ty::fun(&[int()], int()),
