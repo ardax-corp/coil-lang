@@ -181,6 +181,8 @@ pub(crate) struct Scheduler {
     /// Coroutines of removed task records: each record owned a count on
     /// its coroutine, which the runtime drops at its next safepoint.
     pub released: Vec<RefCoroutine>,
+    /// A `signal` stop cancelled every task ([`crate::thread::stopping`]).
+    pub stop_cancelled: bool,
     next_task: TaskId,
     next_scope: ScopeId,
     next_timer: u64,
@@ -235,6 +237,7 @@ impl Scheduler {
             current: ROOT,
             live: 0,
             released: Vec::new(),
+            stop_cancelled: false,
             next_task: 1,
             next_scope: 1,
             next_timer: 0,
@@ -851,9 +854,42 @@ impl crate::runtime::Runtime {
     /// No task is ready: block until IO readiness, a timer or another OS
     /// thread wakes one. `false` when nothing could ever wake a task.
     pub(crate) fn task_wait_events(&mut self) -> bool {
-        use crate::task::{Block, Wake};
+        use crate::task::{Block, TaskState, Wake};
         // How often IO polling looks for wakes from other threads.
         const THREAD_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
+        // A `signal` stop: cancel every task once, so each unwinds from
+        // its wait and runs its `defer`s (shielded ones finish first).
+        if crate::thread::stopping() && !self.sched.as_ref().is_some_and(|s| s.stop_cancelled) {
+            let s = self.sched.as_mut().expect("scheduler");
+            s.stop_cancelled = true;
+            // Children first, by id, the root last: they unwind before the
+            // root leaves their scope.
+            let mut ids: Vec<_> = s.tasks.keys().copied().collect();
+            ids.sort_unstable_by_key(|&id| (id == crate::task::ROOT, id));
+            for &id in &ids {
+                self.task_request_cancel(id);
+            }
+            // The root task (never cancelled) and one cancel skips, the
+            // current task, still wait: wake them, and their host call
+            // unwinds as it returns (its call is poisoned).
+            let s = self.sched.as_mut().expect("scheduler");
+            for id in ids {
+                let Some(rec) = s.tasks.get_mut(&id) else { continue };
+                if rec.state != TaskState::Blocked || matches!(rec.block, Some(Block::Cancel)) {
+                    continue;
+                }
+                let block = rec.block.take();
+                rec.timer_seq = None;
+                rec.state = TaskState::Ready;
+                rec.wake = Some(match block {
+                    Some(Block::Thread(_) | Block::IoRetry(_)) => Wake::Retry,
+                    _ => Wake::Unit,
+                });
+                s.run_queue.push_back(id);
+                s.drop_wait(id, block);
+            }
+            return true;
+        }
         let s = self.sched.as_mut().expect("scheduler");
         if s.take_posted() {
             return true;
@@ -865,6 +901,11 @@ impl crate::runtime::Runtime {
             return false;
         }
         let mut timeout = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        if crate::thread::stop_armed() {
+            // Look for a `signal` stop now and then (see above).
+            const STOP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+            timeout = Some(timeout.map_or(STOP_SLICE, |t| t.min(STOP_SLICE)));
+        }
         let reactor = std::sync::Arc::clone(&s.reactor);
         let waker = std::sync::Arc::clone(&s.waker);
         if has_io && has_thread {
