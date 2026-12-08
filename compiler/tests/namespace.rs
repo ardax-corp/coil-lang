@@ -1345,6 +1345,117 @@ fn main() {
     });
 }
 
+/// Another module's generic method called at a type declared after that
+/// module (an enum or a class of the entry module) compiles from its body
+/// at that type, as at `int` or `string`, rather than as a thunk calling
+/// its shared body with dictionaries: a `HashMap<Tag, int>` lookup cost
+/// 10-20x one keyed by `int` (#3207).
+#[test]
+fn a_foreign_method_clones_at_a_later_modules_types() {
+    let files = [(
+        "src/main.coil",
+        r#"
+use collections::map::HashMap;
+
+#[derive(Eq, Hash)]
+enum Tag {
+    A,
+    B,
+}
+
+#[derive(Eq, Hash)]
+enum Key {
+    I(int),
+    S(string),
+}
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+impl Eq for Point {
+    fn eq(Point a, Point b) -> bool {
+        return a.x == b.x && a.y == b.y;
+    }
+}
+
+impl Hash for Point {
+    fn hash(Point p) -> int {
+        return p.x * 31 + p.y;
+    }
+}
+
+#[inline(never)]
+fn tag_of(HashMap<Tag, int> m, Tag t) -> int {
+    return m.get_or(t, 0);
+}
+
+#[inline(never)]
+fn key_of(HashMap<Key, int> m, Key k) -> int {
+    return m.get_or(k, 0);
+}
+
+#[inline(never)]
+fn point_of(HashMap<Point, int> m, Point p) -> int {
+    return m.get_or(p, 0);
+}
+
+fn main() {
+    let tags: HashMap<Tag, int> = HashMap::new();
+    let _ = tags.insert(Tag::B, 3);
+    let keys: HashMap<Key, int> = HashMap::new();
+    let _ = keys.insert(Key::S("nocturnal"), 4);
+    let _ = keys.insert(Key::I(7), 5);
+    let points: HashMap<Point, int> = HashMap::new();
+    let _ = points.insert(new Point(1, 2), 6);
+    let got = [
+        tag_of(tags, Tag::B),
+        tag_of(tags, Tag::A),
+        key_of(keys, Key::S("nocturnal")),
+        key_of(keys, Key::I(7)),
+        key_of(keys, Key::I(8)),
+        point_of(points, new Point(1, 2)),
+        point_of(points, new Point(2, 1)),
+    ];
+    if got != [3, 0, 4, 5, 0, 6, 0] {
+        panic "lookups";
+    }
+}
+"#,
+    )];
+    let (root, entry) = build_project("foreign_clone_later_types", &manifest_src_and_stdlib(), &files, "src/main.coil");
+    with_project_cwd(&root, || {
+        comptime::install();
+        let mut pipeline = Pipeline::new();
+        bind_ns_pipeline(&mut pipeline, &[root.join("src")]);
+        let compiled = match compile_file(&mut pipeline, entry.to_str().unwrap()) {
+            Ok(compiled) => compiled,
+            Err(_) => {
+                for msg in pipeline.messages() {
+                    eprintln!("PIPELINE ERROR: {}", msg.message());
+                }
+                panic!("compile failed");
+            }
+        };
+        // Each lookup and the clones it calls: none reaches a shared
+        // `HashMap` body (one named without `$inst$`) or a dictionary.
+        let mut seen: Vec<&str> = vec!["tag_of", "key_of", "point_of"];
+        let mut at = 0;
+        while at < seen.len() {
+            let name = seen[at];
+            at += 1;
+            for callee in callees(&compiled, name) {
+                if callee.starts_with("collections::map::") && !seen.contains(&callee) {
+                    assert!(callee.contains("$inst$") && !callee.ends_with("$dict"), "`{name}` calls the shared `{callee}`");
+                    seen.push(callee);
+                }
+            }
+        }
+        let _ = run_compiled(compiled, &pipeline);
+    });
+}
+
 /// The callees of `caller` among `compiled`'s bodies, by name.
 fn callees<'a>(compiled: &'a Compiled, caller: &str) -> Vec<&'a str> {
     compiled
