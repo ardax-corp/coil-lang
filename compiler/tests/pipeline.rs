@@ -5310,6 +5310,52 @@ fn main() {
     assert_eq!(run_example_src(src), "41");
 }
 
+/// A call in the value of an element store that reads the element first
+/// (`o[i] = o[i] + at(src, i)`) splices like one in a local's store: a
+/// `SharedBuffer::get` in a DSP loop stayed a call (#3186).
+#[test]
+fn a_call_in_an_element_store_inlines() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+fn at(Vec<float> v, int i) -> float {
+    let x = v[i];
+    return x + x;
+}
+fn mix(Vec<float> src, SharedBuffer<float> sb, Vec<float32> out, int n) -> Vec<float32> {
+    let o = mut out;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] + (at(src, i) as float32) * 0.25;
+        o[i] = o[i] + (sb.get(i) as float32) * 0.25;
+        i += 1;
+    }
+    return o;
+}
+fn main() {
+    let src: Vec<float> = [1.0, 2.0, 3.0, 4.0];
+    let sb: SharedBuffer<float> = SharedBuffer::from(src);
+    let out: Vec<float32> = [1.0 as float32, 1.0 as float32, 1.0 as float32, 1.0 as float32];
+    out = mix(src, sb, out, 4);
+    write(stdout(), to_bytes(format("%f %f", out[0] as float, out[3] as float)));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let called: Vec<&str> = compiled
+        .insts("mix")
+        .filter_map(|i| match i {
+            MirInst::Call { target, .. } => compiled.bodies.iter().find(|b| b.entry == Some(*target)),
+            _ => None,
+        })
+        .map(|b| b.name.as_str())
+        .filter(|n| *n == "at" || n.contains("SharedBuffer::get"))
+        .collect();
+    assert!(called.is_empty(), "mix keeps calls: {called:?}\n{}", compiled.body("mix"));
+    assert_eq!(run_example_src(src), "1.75 4.0");
+}
+
 /// The MIR calls `caller` still makes to bodies whose name ends in `callee`.
 fn calls_left(pipeline: &Pipeline, compiled: &Compiled, caller: &str, callee: &str) -> usize {
     let ids = body_ids(pipeline);
