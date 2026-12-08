@@ -53,6 +53,16 @@ ids come from their own range (`RECORD_TYPE_ID_BASE`,
 `common::is_record_type_id`), so `==` compares two records slot by slot and two
 class instances by identity (#1618).
 
+**Compares.** `Cmp` takes the six ordered and equality ops on `int`, `float`
+and heap words, and four unsigned ones (`ULt`, `ULe`, `UGt`, `UGe`; text
+`icmp.ult` and so on) on `int` only: the operands as unsigned 64-bit words, so
+a negative value is above every non-negative one. Lowering (`range_test` in
+`from_hir.rs`) writes a range check as one of them: `x < 0 || x >= n` is
+`x >=u n` and `x >= 0 && x < n` is `x <u n`, when `x` is a local and `n` is
+known non-negative (a literal, a structural length or a value flagged
+`NONNEG`). Lane code has no unsigned compare: the vectorizers and the byte scan
+refuse a loop that needs one.
+
 **Allocation and collection.** `Alloc`, `ArrayPush`, `Format`, `Stringify` and
 `Cow` are the ops that make or grow objects. A `GcBarrier` follows each as its
 safepoint and names the word that op made (`GcBarrier.object`, which also keeps

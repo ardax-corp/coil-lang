@@ -723,7 +723,7 @@ fn eval_f64(op: MirBinOp, a_bits: u64, b_bits: u64) -> Option<u64> {
 
 fn eval_cmp(op: MirCmpOp, ty: MirTy, a: MirConst, b: MirConst) -> Option<bool> {
     match (ty, a, b) {
-        (MirTy::I64, MirConst::I64(x), MirConst::I64(y)) => Some(cmp_ord(op, x, y)),
+        (MirTy::I64, MirConst::I64(x), MirConst::I64(y)) => Some(cmp_int(op, x, y)),
         (MirTy::F64, MirConst::F64(x), MirConst::F64(y)) => {
             cmp_float(op, f64::from_bits(x), f64::from_bits(y))
         }
@@ -731,7 +731,8 @@ fn eval_cmp(op: MirCmpOp, ty: MirTy, a: MirConst, b: MirConst) -> Option<bool> {
     }
 }
 
-fn cmp_ord<T: Ord>(op: MirCmpOp, a: T, b: T) -> bool {
+fn cmp_int(op: MirCmpOp, a: i64, b: i64) -> bool {
+    let (ua, ub) = (a as u64, b as u64);
     match op {
         MirCmpOp::Lt => a < b,
         MirCmpOp::Le => a <= b,
@@ -739,6 +740,10 @@ fn cmp_ord<T: Ord>(op: MirCmpOp, a: T, b: T) -> bool {
         MirCmpOp::Ge => a >= b,
         MirCmpOp::Eq => a == b,
         MirCmpOp::Ne => a != b,
+        MirCmpOp::ULt => ua < ub,
+        MirCmpOp::ULe => ua <= ub,
+        MirCmpOp::UGt => ua > ub,
+        MirCmpOp::UGe => ua >= ub,
     }
 }
 
@@ -752,6 +757,8 @@ fn cmp_float<T: PartialOrd>(op: MirCmpOp, a: T, b: T) -> Option<bool> {
         MirCmpOp::Ge => a >= b,
         MirCmpOp::Eq => a == b,
         MirCmpOp::Ne => a != b,
+        // Never on floats.
+        MirCmpOp::ULt | MirCmpOp::ULe | MirCmpOp::UGt | MirCmpOp::UGe => return None,
     })
 }
 

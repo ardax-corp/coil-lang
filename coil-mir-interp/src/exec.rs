@@ -246,6 +246,10 @@ fn icmp(op: MirCmpOp, a: i64, b: i64) -> bool {
         MirCmpOp::Ge => a >= b,
         MirCmpOp::Eq => a == b,
         MirCmpOp::Ne => a != b,
+        MirCmpOp::ULt => (a as u64) < (b as u64),
+        MirCmpOp::ULe => (a as u64) <= (b as u64),
+        MirCmpOp::UGt => (a as u64) > (b as u64),
+        MirCmpOp::UGe => (a as u64) >= (b as u64),
     }
 }
 
@@ -259,6 +263,8 @@ fn fcmp(op: MirCmpOp, a: f64, b: f64) -> bool {
         MirCmpOp::Eq => a == b,
         // `!=` is true when unordered.
         MirCmpOp::Ne => a != b,
+        // The verifier refuses an unsigned float compare.
+        MirCmpOp::ULt | MirCmpOp::ULe | MirCmpOp::UGt | MirCmpOp::UGe => false,
     }
 }
 

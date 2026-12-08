@@ -426,21 +426,6 @@ fn counted(func: &MirFunc, lp: &LoopInfo, loops: &[LoopInfo], preds: &[Vec<Block
     if ivs.is_empty() {
         return false;
     }
-    let mirror = |op: C| match op {
-        C::Lt => C::Gt,
-        C::Le => C::Ge,
-        C::Gt => C::Lt,
-        C::Ge => C::Le,
-        other => other,
-    };
-    let negate = |op: C| match op {
-        C::Lt => C::Ge,
-        C::Le => C::Gt,
-        C::Gt => C::Le,
-        C::Ge => C::Lt,
-        C::Eq => C::Ne,
-        C::Ne => C::Eq,
-    };
     lp.blocks.iter().any(|&b| {
         let Some(Terminator::Br { cond, taken, not_taken }) = &func.block(b).term else { return false };
         let stays_taken = match (lp.blocks.contains(taken), lp.blocks.contains(not_taken)) {
@@ -452,20 +437,21 @@ fn counted(func: &MirFunc, lp: &LoopInfo, loops: &[LoopInfo], preds: &[Vec<Block
             return false;
         }
         let Some((_, MirInst::Cmp { op, ty: MirTy::I64, lhs, rhs, .. })) = defs.get(cond) else { return false };
-        let stay = if stays_taken { *op } else { negate(*op) };
+        let stay = if stays_taken { *op } else { op.negate() };
         ivs.iter().any(|(iv, (sign, unit), stepped)| {
             let counter = |v: &ValueId| v == iv || stepped.contains(v);
             // `iv stay bound`, the counter on the left.
             let stay = match (counter(lhs), counter(rhs)) {
                 (true, false) if !inside(*rhs) => stay,
-                (false, true) if !inside(*lhs) => mirror(stay),
+                (false, true) if !inside(*lhs) => stay.swap(),
                 _ => return false,
             };
             match stay {
                 C::Lt | C::Le => *sign > 0,
                 C::Gt | C::Ge => *sign < 0,
                 C::Ne => *unit,
-                C::Eq => false,
+                // An unsigned bound says nothing of a signed counter's way out.
+                C::Eq | C::ULt | C::ULe | C::UGt | C::UGe => false,
             }
         })
     })

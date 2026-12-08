@@ -5,8 +5,8 @@ The current archive version is `ARCHIVE_MAJOR.ARCHIVE_MINOR` in
 additive change; any other change to the format bumps the major and resets the
 minor. A runtime loads an archive of its own major and a minor it knows, and no
 other: there are no legacy decoders. The format of the MIR section has a version of
-its own, `FORMAT` in `compiler/src/mir/archive.rs` (30 today; a reader takes
-30 only and refuses any other).
+its own, `FORMAT` in `compiler/src/mir/archive.rs` (31 today; a reader takes
+31 only and refuses any other).
 
 ## Major 8
 
@@ -14,8 +14,8 @@ Major 8 minor 0 drops what no engine reads or makes any more. It is the one
 format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
-only add something to the format raise the minor (minor 43, below, is the
-current version, 8.43 with MIR section `FORMAT` 30). A runtime refuses a major
+only add something to the format raise the minor (minor 44, below, is the
+current version, 8.44 with MIR section `FORMAT` 31). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -297,6 +297,14 @@ element tag in its low 5 bits and the length above them
 (`common::encode_array_aux`, at most 2047 elements), so `tag::LAST` stays
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
+
+Minor 44 (range checks, [mir.md](mir.md)) adds unsigned `int` compares
+to the MIR section: compare ops **6** to **9** (`ULt`, `ULe`, `UGt`, `UGe`,
+text `icmp.ult` and so on), and MIR section `FORMAT` 31
+(`common::MIR_SECTION_UNSIGNED_CMP_FORMAT`). `x < 0 || x >= n` with `n`
+known non-negative lowers to one `x >=u n`. A reader of format 30 refuses
+the section; an 8.43 archive's MIR section is format 30 and is refused
+in turn, as every MIR format change is.
 
 Minor 43 (`#[realtime]`, [realtime.md](realtime.md)) appends HostInvoke
 natives **248** (`realtime_enter`) and **249** (`realtime_exit`), which the

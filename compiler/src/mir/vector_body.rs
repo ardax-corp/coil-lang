@@ -311,13 +311,15 @@ pub(crate) fn byte_scan_body(
         }
 
         fn eval(&mut self, e: &LaneExpr) -> Option<u8> {
+            // Byte scans compare no unsigned lanes (`byte_scan` refuses them).
             let pred = |op: MirCmpOp| match op {
-                MirCmpOp::Lt => dense::CMP_LT,
-                MirCmpOp::Le => dense::CMP_LE,
-                MirCmpOp::Gt => dense::CMP_GT,
-                MirCmpOp::Ge => dense::CMP_GE,
-                MirCmpOp::Eq => dense::CMP_EQ,
-                MirCmpOp::Ne => dense::CMP_NE,
+                MirCmpOp::Lt => Some(dense::CMP_LT),
+                MirCmpOp::Le => Some(dense::CMP_LE),
+                MirCmpOp::Gt => Some(dense::CMP_GT),
+                MirCmpOp::Ge => Some(dense::CMP_GE),
+                MirCmpOp::Eq => Some(dense::CMP_EQ),
+                MirCmpOp::Ne => Some(dense::CMP_NE),
+                MirCmpOp::ULt | MirCmpOp::ULe | MirCmpOp::UGt | MirCmpOp::UGe => None,
             };
             let base = self.next;
             let r = match e {
@@ -331,24 +333,17 @@ pub(crate) fn byte_scan_body(
                 LaneExpr::Cmp { op, lhs, rhs } => match (*lhs, *rhs) {
                     (LaneVal::Stream(a), LaneVal::Stream(b)) => {
                         let (r, x, y) = (self.reg()?, self.stream(a)?, self.stream(b)?);
-                        self.vbin(simd::B_CMP + pred(*op), r, x, y);
+                        self.vbin(simd::B_CMP + pred(*op)?, r, x, y);
                         r
                     }
                     (LaneVal::Stream(a), LaneVal::Scalar(k)) => {
                         let (r, x) = (self.reg()?, self.stream(a)?);
                         let slot = self.regs[self.scalars.get(usize::from(k))?.index()];
-                        self.vbin(simd::BS_CMP + pred(*op), r, slot, x);
+                        self.vbin(simd::BS_CMP + pred(*op)?, r, slot, x);
                         r
                     }
                     (LaneVal::Scalar(_), LaneVal::Stream(_)) => {
-                        let flipped = match op {
-                            MirCmpOp::Lt => MirCmpOp::Gt,
-                            MirCmpOp::Le => MirCmpOp::Ge,
-                            MirCmpOp::Gt => MirCmpOp::Lt,
-                            MirCmpOp::Ge => MirCmpOp::Le,
-                            o => *o,
-                        };
-                        return self.eval(&LaneExpr::Cmp { op: flipped, lhs: *rhs, rhs: *lhs });
+                        return self.eval(&LaneExpr::Cmp { op: op.swap(), lhs: *rhs, rhs: *lhs });
                     }
                     (LaneVal::Scalar(_), LaneVal::Scalar(_)) => return None,
                 },

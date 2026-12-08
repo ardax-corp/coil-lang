@@ -1,0 +1,31 @@
+// CPU: guarded reads `if i < 0 || i >= v.len() { … }` at data-driven
+// indexes, a few out of range. The range check is one unsigned compare.
+use io::sync::println;
+use string::format;
+
+#[inline(never)]
+fn at(Vec<int> v, int i) -> int {
+    if i < 0 || i >= v.len() {
+        return 0;
+    }
+    return v[i];
+}
+
+fn main() {
+    let n = 1000;
+    let v: Vec<int> = Vec::with_capacity(n);
+    let k = 0;
+    while k < n {
+        v.push(k * 7 % 13);
+        k += 1;
+    }
+    let sum = 0;
+    let x = 12345;
+    let r = 0;
+    while r < 3000000 {
+        x = (x * 1103515245 + 12345) % 2147483648;
+        sum = sum + at(v, x % 1010 - 5);
+        r += 1;
+    }
+    let _ = println(format("%i", sum));
+}

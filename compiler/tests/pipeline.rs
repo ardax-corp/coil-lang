@@ -25,7 +25,7 @@ fn workspace_stdlib() -> PathBuf {
     workspace.join(".deps/coil-stdlib/src")
 }
 
-use compiler::native_mir::{MirAllocKind, MirFfiOp, MirFunc, MirInst, NativeBody};
+use compiler::native_mir::{MirAllocKind, MirCmpOp, MirFfiOp, MirFunc, MirInst, NativeBody};
 use compiler::{CompileFail, Pipeline};
 use machine::native::NativeCode;
 use machine::reactor::{Reactor, TestCase, TestReport};
@@ -5634,4 +5634,44 @@ fn main() {
         compiled.body("mix")
     );
     assert_eq!(run_example_src(src), "2.0 2.0");
+}
+
+/// A range check against a length is one unsigned compare: `i < 0 ||
+/// i >= v.len()` is `i >=u v.len()`. A bound that may be negative keeps
+/// both signed compares.
+#[test]
+fn a_range_check_against_a_length_is_one_compare() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+#[inline(never)]
+fn get(Vec<int> v, int i) -> int {
+    if i < 0 || i >= v.len() {
+        return -1;
+    }
+    return v[i];
+}
+#[inline(never)]
+fn outside(int i, int n) -> bool {
+    return i < 0 || i >= n;
+}
+fn main() {
+    let v: Vec<int> = Vec::from([1, 2, 3]);
+    let o = if outside(2, 5) { 1 } else { 0 };
+    write(stdout(), to_bytes(format("%i %i", get(v, 1), o)));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let cmps = |name: &str| -> Vec<MirCmpOp> {
+        compiled
+            .insts(name)
+            .filter_map(|i| match i {
+                MirInst::Cmp { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(cmps("get"), [MirCmpOp::UGe], "{}", compiled.body("get"));
+    assert_eq!(cmps("outside"), [MirCmpOp::Lt, MirCmpOp::Ge], "{}", compiled.body("outside"));
 }

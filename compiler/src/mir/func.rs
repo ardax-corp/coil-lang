@@ -751,8 +751,11 @@ impl MirFunc {
                 }
             }
             MirInst::Cmp {
-                dest, ty, lhs, rhs, ..
+                dest, op, ty, lhs, rhs,
             } => {
+                if op.is_unsigned() && *ty != MirTy::I64 {
+                    return Err(format!("{dest} unsigned cmp on {ty}"));
+                }
                 let lt = self.vty(*lhs);
                 let rt = self.vty(*rhs);
                 if ty.is_heap_word() {

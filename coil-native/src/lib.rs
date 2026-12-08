@@ -7144,18 +7144,11 @@ impl<'a> Lower<'a> {
                         MirCmpOp::Eq => FloatCC::Equal,
                         // `!=` is true when unordered.
                         MirCmpOp::Ne => FloatCC::NotEqual,
+                        MirCmpOp::ULt | MirCmpOp::ULe | MirCmpOp::UGt | MirCmpOp::UGe => return Err("unsigned float compare".into()),
                     };
                     self.b.ins().fcmp(cc, a, c)
                 } else {
-                    let cc = match op {
-                        MirCmpOp::Lt => IntCC::SignedLessThan,
-                        MirCmpOp::Le => IntCC::SignedLessThanOrEqual,
-                        MirCmpOp::Gt => IntCC::SignedGreaterThan,
-                        MirCmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
-                        MirCmpOp::Eq => IntCC::Equal,
-                        MirCmpOp::Ne => IntCC::NotEqual,
-                    };
-                    self.b.ins().icmp(cc, a, c)
+                    self.b.ins().icmp(int_cc(*op), a, c)
                 };
                 let x = self.b.ins().uextend(types::I64, t);
                 self.set(f, *dest, x);
@@ -10358,15 +10351,7 @@ impl<'a> Lower<'a> {
             }
             LaneExpr::Cmp { op, lhs: LaneVal::Scalar(a), rhs: LaneVal::Scalar(c) } => {
                 // The same in every lane.
-                let cc = match op {
-                    MirCmpOp::Lt => IntCC::SignedLessThan,
-                    MirCmpOp::Le => IntCC::SignedLessThanOrEqual,
-                    MirCmpOp::Gt => IntCC::SignedGreaterThan,
-                    MirCmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
-                    MirCmpOp::Eq => IntCC::Equal,
-                    MirCmpOp::Ne => IntCC::NotEqual,
-                };
-                let t = self.b.ins().icmp(cc, scal[usize::from(*a)], scal[usize::from(*c)]);
+                let t = self.b.ins().icmp(int_cc(*op), scal[usize::from(*a)], scal[usize::from(*c)]);
                 let m = self.b.ins().ineg(t);
                 self.b.ins().splat(types::I8X16, m)
             }
@@ -10381,10 +10366,10 @@ impl<'a> Lower<'a> {
                 };
                 let (a, c) = (val(lhs), val(rhs));
                 let cc = match op {
-                    MirCmpOp::Lt => IntCC::UnsignedLessThan,
-                    MirCmpOp::Le => IntCC::UnsignedLessThanOrEqual,
-                    MirCmpOp::Gt => IntCC::UnsignedGreaterThan,
-                    MirCmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
+                    MirCmpOp::Lt | MirCmpOp::ULt => IntCC::UnsignedLessThan,
+                    MirCmpOp::Le | MirCmpOp::ULe => IntCC::UnsignedLessThanOrEqual,
+                    MirCmpOp::Gt | MirCmpOp::UGt => IntCC::UnsignedGreaterThan,
+                    MirCmpOp::Ge | MirCmpOp::UGe => IntCC::UnsignedGreaterThanOrEqual,
                     MirCmpOp::Eq => IntCC::Equal,
                     MirCmpOp::Ne => IntCC::NotEqual,
                 };
@@ -12146,6 +12131,23 @@ fn born_owned(f: &MirFunc) -> (HashSet<ValueId>, HashSet<ValueId>) {
         }
     }
     (born, incs)
+}
+
+
+/// The Cranelift condition of an `int` compare.
+fn int_cc(op: MirCmpOp) -> IntCC {
+    match op {
+        MirCmpOp::Lt => IntCC::SignedLessThan,
+        MirCmpOp::Le => IntCC::SignedLessThanOrEqual,
+        MirCmpOp::Gt => IntCC::SignedGreaterThan,
+        MirCmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+        MirCmpOp::Eq => IntCC::Equal,
+        MirCmpOp::Ne => IntCC::NotEqual,
+        MirCmpOp::ULt => IntCC::UnsignedLessThan,
+        MirCmpOp::ULe => IntCC::UnsignedLessThanOrEqual,
+        MirCmpOp::UGt => IntCC::UnsignedGreaterThan,
+        MirCmpOp::UGe => IntCC::UnsignedGreaterThanOrEqual,
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,84 @@
+// A range check `x < 0 || x >= n` with `n` known non-negative lowers to
+// one unsigned compare (`x >=u n`), and `x >= 0 && x < n` to `x <u n`.
+// Each must agree with the two signed compares at the edges: negative
+// values (`int` min among them), zero, `n - 1`, `n` and `int` max.
+use tests::assert;
+
+fn outside(Vec<int> v, int i) -> bool {
+    return i < 0 || i >= v.len();
+}
+
+fn outside_swapped(Vec<int> v, int i) -> bool {
+    return v.len() <= i || 0 > i;
+}
+
+fn outside_past(int i) -> bool {
+    return i < 0 || i > 10;
+}
+
+fn outside_le(int i) -> bool {
+    return i <= -1 || i >= 7;
+}
+
+fn inside(Vec<int> v, int i) -> bool {
+    return i >= 0 && i < v.len();
+}
+
+fn inside_upto(int i) -> bool {
+    return 0 <= i && i <= 10;
+}
+
+fn inside_gt(int i) -> bool {
+    return i > -1 && 7 > i;
+}
+
+// `n` may be negative here: two compares, as written.
+fn outside_any(int i, int n) -> bool {
+    return i < 0 || i >= n;
+}
+
+fn get(Vec<int> v, int i) -> int {
+    if i < 0 || i >= v.len() {
+        return -1;
+    }
+    return v[i];
+}
+
+test("a range check agrees with its two compares at the edges") {
+    let v: Vec<int> = Vec::from([10, 20, 30]);
+    let empty: Vec<int> = Vec::new();
+    let min = -9223372036854775807 - 1;
+    let max = 9223372036854775807;
+    for i in [min, -5, -1, 0, 1, 2, 3, 4, max] {
+        let want = i < 0 || i >= 3;
+        assert!(outside(v, i) == want);
+        assert!(outside_swapped(v, i) == want);
+        assert!(inside(v, i) == !want);
+        assert!(outside(empty, i));
+        assert!(!inside(empty, i));
+    }
+    for i in [min, -1, 0, 5, 9, 10, 11, max] {
+        assert!(outside_past(i) == (i < 0 || i > 10));
+        assert!(inside_upto(i) == (i >= 0 && i <= 10));
+    }
+    for i in [min, -2, -1, 0, 6, 7, 8, max] {
+        assert!(outside_le(i) == (i < 0 || i >= 7));
+        assert!(inside_gt(i) == (i >= 0 && i < 7));
+    }
+}
+
+test("a range check with a length that may be negative keeps its sign") {
+    assert!(!outside_any(-1, -5) == false);
+    assert!(outside_any(-1, 5));
+    assert!(outside_any(0, -5));
+    assert!(!outside_any(2, 5));
+}
+
+test("a guarded read returns the element or the fallback") {
+    let v: Vec<int> = Vec::from([10, 20, 30]);
+    assert!(get(v, 0) == 10);
+    assert!(get(v, 2) == 30);
+    assert!(get(v, 3) == -1);
+    assert!(get(v, -1) == -1);
+    assert!(get(v, -9223372036854775807 - 1) == -1);
+}

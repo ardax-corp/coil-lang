@@ -5512,6 +5512,15 @@ impl Lower<'_> {
     }
 
     fn logic(&mut self, and: bool, lhs: HirId, rhs: HirId) -> Result<Val, Refusal> {
+        if let Some((x, n, op)) = self.range_test(and, lhs, rhs) {
+            let Some(xv) = self.word(x)? else {
+                return Ok(Val::Never);
+            };
+            let Some(nv) = self.word(n)? else {
+                return Ok(Val::Never);
+            };
+            return Ok(Val::V(self.b.ins_cmp(op, xv, nv).map_err(mir)?));
+        }
         let Some(l) = self.word(lhs)? else {
             return Ok(Val::Never);
         };
@@ -5543,6 +5552,106 @@ impl Lower<'_> {
         }
         self.switch(join);
         Ok(Val::V(self.b.ins_stack_phi(args).map_err(mir)?))
+    }
+
+    /// A range check as one unsigned compare: `x < 0 || x >= n` is
+    /// `x >=u n` and `x >= 0 && x < n` is `x <u n` (`>` / `<=` the same),
+    /// in either order and either spelling of each test, when `x` is an
+    /// `int` local and `n` is known non-negative. A negative `x` is above
+    /// every such `n` as an unsigned word, so the one compare fails it
+    /// too. `n` is then read whatever `x` is: it must have no effect and
+    /// not trap (a local, literal, field, structural `len()` of a local).
+    fn range_test(&self, and: bool, lhs: HirId, rhs: HirId) -> Option<(HirId, HirId, MirCmpOp)> {
+        let (lo, hi) = (self.int_cmp(lhs)?, self.int_cmp(rhs)?);
+        // `x op k` with `x` the local, for either side holding it.
+        let oriented = |(op, a, b): (BinOp, HirId, HirId), x: HirLocal| -> Option<(BinOp, HirId)> {
+            let local = |id: HirId| matches!(self.hir.expr(id).kind, HirKind::Local(l) if l == x);
+            if local(a) {
+                Some((op, b))
+            } else if local(b) {
+                let swapped = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    _ => return None,
+                };
+                Some((swapped, a))
+            } else {
+                None
+            }
+        };
+        let lit = |id: HirId| match self.hir.expr(id).kind {
+            HirKind::Lit(Lit::Int(k)) => Some(k),
+            HirKind::Un { op: UnOp::Neg, operand } => match self.hir.expr(operand).kind {
+                HirKind::Lit(Lit::Int(k)) => k.checked_neg(),
+                _ => None,
+            },
+            _ => None,
+        };
+        // Which test is `x < 0` (`x >= 0` under `&&`), and its `x`.
+        let low = |(op, a, b): (BinOp, HirId, HirId)| -> Option<HirLocal> {
+            [a, b].into_iter().find_map(|side| {
+                let HirKind::Local(x) = self.hir.expr(side).kind else { return None };
+                let (op, k) = oriented((op, a, b), x)?;
+                let k = lit(k)?;
+                let below = matches!((op, k), (BinOp::Lt, 0) | (BinOp::Le, -1));
+                let at_least = matches!((op, k), (BinOp::Ge, 0) | (BinOp::Gt, -1));
+                (if and { at_least } else { below }).then_some(x)
+            })
+        };
+        let (x, high, high_first) = match (low(lo), low(hi)) {
+            (Some(x), _) => (x, hi, false),
+            (None, Some(x)) => (x, lo, true),
+            _ => return None,
+        };
+        let (op, n) = oriented(high, x)?;
+        let op = match (and, op) {
+            (false, BinOp::Ge) => MirCmpOp::UGe,
+            (false, BinOp::Gt) => MirCmpOp::UGt,
+            (true, BinOp::Lt) => MirCmpOp::ULt,
+            (true, BinOp::Le) => MirCmpOp::ULe,
+            _ => return None,
+        };
+        let x_id = [lo.1, lo.2].into_iter().find(|&id| matches!(self.hir.expr(id).kind, HirKind::Local(l) if l == x))?;
+        if !self.nonneg(n) || (!high_first && !self.safe_early(n)) {
+            return None;
+        }
+        Some((x_id, n, op))
+    }
+
+    /// `id` is `a op b` on two `int`s, lowered as a plain compare.
+    fn int_cmp(&self, id: HirId) -> Option<(BinOp, HirId, HirId)> {
+        let HirKind::Bin { op: op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), lhs, rhs } = self.hir.expr(id).kind else {
+            return None;
+        };
+        let site = self.site(id);
+        if self.cx.aggregate(id).is_some() || site.call.is_some() || site.bound_call.is_some() || site.op_call.is_some() {
+            return None;
+        }
+        let int = |e: HirId| self.expr_ty(e).is_some_and(|t| matches!(strip_readonly(t), Ty::Con(n) if n == crate::typechecking::ty::INT));
+        (int(lhs) && int(rhs)).then_some((op, lhs, rhs))
+    }
+
+    /// An `int` known to be `>= 0`: a literal, a value the checker or a
+    /// HIR pass proved ([`HirFlags::NONNEG`]), or a structural length.
+    fn nonneg(&self, id: HirId) -> bool {
+        let e = self.hir.expr(id);
+        match e.kind {
+            HirKind::Lit(Lit::Int(k)) => k >= 0,
+            _ if e.flags.contains(HirFlags::NONNEG) => true,
+            HirKind::Call { ref args, .. } => self.cx.len_of(id).is_some() && args.len() == 1,
+            _ => false,
+        }
+    }
+
+    /// `id` may be evaluated where the source would skip it: no effect,
+    /// no trap.
+    fn safe_early(&self, id: HirId) -> bool {
+        match &self.hir.expr(id).kind {
+            HirKind::Call { args, .. } => self.cx.len_of(id).is_some() && matches!(args.as_slice(), [a] if query::pure_base(self.hir, *a)),
+            _ => query::logic_eager(self.hir, id),
+        }
     }
 
     /// `id` as a block statement: what it lowers carries the statement's
