@@ -143,9 +143,11 @@ impl Drop for ComptimeCapture {
 /// ([`start_raw_capture`]), each comes after the MIR passes
 /// ([`super::specialize::optimize_mir`]) at `opts`' level: native code
 /// gets the same loop rewrites (vector loops, byte scans, bulk copies and
-/// fills, which call the runtime's kernels). A generator, a body with a
-/// cleanup pad, a debugger's or a coverage build's keep their MIR as
-/// lowered.
+/// fills, which call the runtime's kernels). A generator, a debugger's or
+/// a coverage build's keep their MIR as lowered. A body with a cleanup pad
+/// takes the passes: its pad reads only the homes the body stores, and
+/// every pass keeps a `HomeStore` where it is, ahead of what may panic
+/// after it (#3201).
 pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<Label>, &'a MirFunc)>, opts: &crate::opt::OptimizeOptions) {
     NATIVE_CAPTURE.with(|c| {
         if let Some(capture) = c.borrow_mut().as_mut() {
@@ -165,7 +167,7 @@ pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<L
 /// Whether native code takes `func` through the dense passes.
 fn optimizable(func: &MirFunc) -> bool {
     let yields = func.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, super::MirInst::Yield { .. }));
-    !yields && func.cleanup.is_none() && !func.debug_keep && !func.keep_lines && func.emit_refusal.is_none()
+    !yields && !func.debug_keep && !func.keep_lines && func.emit_refusal.is_none()
 }
 
 /// A [`super::MirInst::ByteScan`] or [`super::MirInst::VecLoop`] as the

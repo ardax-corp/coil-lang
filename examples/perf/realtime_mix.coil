@@ -1,0 +1,39 @@
+// CPU: the element update of `elem_store_call` in a `#[realtime]` function,
+// whose entry `defer` gives it a cleanup pad: its loop compiles as the
+// unmarked one (#3201). An element update whose value calls a small method,
+// `o[i] = o[i] + src.get(i) * g`, the shape of a sample mixer reading a
+// `SharedBuffer<float>` into a `Vec<float32>`. The call splices into the
+// loop (#3186).
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+use thread::SharedBuffer;
+
+#[realtime]
+fn mix(SharedBuffer<float> src, Vec<float32> out, int n, float32 g) -> Vec<float32> {
+    let o = mut out;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] + (src.get(i) as float32) * g;
+        i += 1;
+    }
+    return o;
+}
+
+fn main() {
+    let n = 4096;
+    let src: SharedBuffer<float> = SharedBuffer::new(n);
+    let out: Vec<float32> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        src.set(i, ((i % 7) as float) * 0.001);
+        out.push(0.0);
+        i += 1;
+    }
+    let r = 0;
+    while r < 20000 {
+        out = mix(src, out, n, 0.5);
+        r += 1;
+    }
+    let _ = write_all(stdout(), to_bytes(out[5].show() + " " + out[4094].show()));
+}
