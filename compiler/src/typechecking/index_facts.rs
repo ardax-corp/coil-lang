@@ -391,7 +391,7 @@ fn nonneg_result_fns(checker: &Checker, ast: &Output<'_>) -> HashSet<String> {
         contracts.iter().any(|c| {
             c.kind == parser::ast::ContractKind::Ensures
                 && super::class_facts::bounds_result_nonneg(&c.expr)
-                && (level.checks_ensures() || entry && proved(name, c))
+                && (level.checks_ensures() || super::class_facts::is_result_floor(&c.expr) || entry && proved(name, c))
         })
     };
     walk(ast, true, &mut seen, &mut hit, &mut found);

@@ -213,6 +213,14 @@ pub fn bounds_result_nonneg(clause: &Output<'_>) -> bool {
     }
 }
 
+/// An `ensures` clause that is one lower bound on `result` by a literal
+/// `>= 0` and nothing else (`result >= 0`, `result > -1`, `0 <= result`).
+/// Such a clause is checked at every contract level but `off`, so the
+/// optimizer can build on it at `-O2` as well.
+pub fn is_result_floor(clause: &Output<'_>) -> bool {
+    !matches!(peel(clause), Expression::And(..) | Expression::Eq(..)) && bounds_result_nonneg(clause)
+}
+
 fn peel<'a>(e: &'a Output<'a>) -> &'a Expression<'a> {
     match e.1.as_ref() {
         Expression::Group(inner) | Expression::Expr(inner) => peel(inner),

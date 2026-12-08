@@ -147,7 +147,10 @@ A call's result is a fact the same way when its function's `ensures` bounds
 `result` below by zero (`ensures result >= 0`) and that clause holds at run
 time: checked (`--contracts=all`, the default at `-O0` / `-O1`), or proved by
 a complete `coil verify` proof of the entry module while `requires` are
-checked. `index_facts` (`nonneg_result_fns`) collects such free functions of
+checked. A clause that is only such a floor (`result >= 0`, `result > -1`,
+`0 <= result`; `class_facts::is_result_floor`) is checked at every level but
+`off`, `-O2`'s `requires` included, and even when proved: its check, inlined
+with the function, is the edge MIR `range_fold` reads as a lower bound. `index_facts` (`nonneg_result_fns`) collects such free functions of
 the module being walked (a name defined twice in it is left out), and a local
 bound to a call of one by name (`let n = count(v);`) is non-negative until it
 is assigned again, so `i < 0 || i >= n` is one compare.
