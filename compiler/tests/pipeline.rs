@@ -5706,3 +5706,75 @@ fn main() {
         .collect();
     assert_eq!(cmps, [MirCmpOp::UGe], "{}", compiled.body("read"));
 }
+
+#[test]
+fn a_loop_bounded_by_the_length_drops_the_range_check() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+#[inline(never)]
+fn sum(SharedBuffer<int> b) -> int {
+    let s = 0;
+    for i in 0..b.len() {
+        s = s + b.get(i);
+    }
+    return s;
+}
+fn main() {
+    let b: SharedBuffer<int> = SharedBuffer::new(4);
+    b.set(2, 7);
+    write(stdout(), to_bytes(format("%i", sum(b))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let unsigned = compiled
+        .insts("sum")
+        .filter(|i| matches!(i, MirInst::Cmp { op, .. } if op.is_unsigned()))
+        .count();
+    assert_eq!(unsigned, 0, "{}", compiled.body("sum"));
+}
+
+/// The range check of `at` against a length `count` returns, whose
+/// `ensures result >= 0` is checked at `level`.
+fn ensures_fact_cmps(level: compiler::ContractLevel) -> Vec<MirCmpOp> {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+#[inline(never)]
+fn count(Vec<int> v) -> int
+    ensures result >= 0
+{
+    return v.len();
+}
+#[inline(never)]
+fn at(Vec<int> v, int i) -> int {
+    let n = count(v);
+    if i < 0 || i >= n {
+        return -1;
+    }
+    return n;
+}
+fn main() {
+    write(stdout(), to_bytes(format("%i", at(Vec::from([1, 2]), 1))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_contracts(level);
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    compiled
+        .insts("at")
+        .filter_map(|i| match i {
+            MirInst::Cmp { op, .. } => Some(*op),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_checked_ensures_bound_makes_a_range_check_one_compare() {
+    assert_eq!(ensures_fact_cmps(compiler::ContractLevel::All), [MirCmpOp::UGe]);
+    // Not checked: `count` may return anything, so both compares stay.
+    assert_eq!(ensures_fact_cmps(compiler::ContractLevel::Requires).len(), 2);
+}

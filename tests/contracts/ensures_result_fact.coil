@@ -1,0 +1,44 @@
+// A local bound to a call whose `ensures` bounds the result `>= 0` is
+// non-negative where that clause is checked, so `i < 0 || i >= n` may be
+// one unsigned compare. It must agree with the two signed compares.
+use tests::assert;
+
+fn count(Vec<int> v) -> int
+    ensures result >= 0
+{
+    return v.len();
+}
+
+fn at(Vec<int> v, int i) -> int {
+    let n = count(v);
+    if i < 0 || i >= n {
+        return -1;
+    }
+    return v[i];
+}
+
+// Reassigned to something that may be negative: no fact.
+fn shifted(Vec<int> v, int i, int k) -> bool {
+    let n = count(v);
+    n = n - k;
+    return i < 0 || i >= n;
+}
+
+test("a range check against an ensured length agrees at the edges") {
+    let v: Vec<int> = Vec::from([10, 20, 30]);
+    let min = -9223372036854775807 - 1;
+    assert!(at(v, 0) == 10);
+    assert!(at(v, 2) == 30);
+    assert!(at(v, 3) == -1);
+    assert!(at(v, -1) == -1);
+    assert!(at(v, min) == -1);
+    assert!(at(Vec::new(), 0) == -1);
+}
+
+test("a reassigned length keeps both compares") {
+    let v: Vec<int> = Vec::from([10, 20, 30]);
+    assert!(shifted(v, 0, 5));
+    assert!(shifted(v, -1, 0));
+    assert!(!shifted(v, 1, 1));
+    assert!(shifted(v, 2, 1));
+}
