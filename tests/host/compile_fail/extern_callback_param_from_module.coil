@@ -1,0 +1,14 @@
+// @expected E0403 — a C callback declared in another module still names a
+// top-level function: a `fn` parameter forwarded to it has no C entry (#3171).
+// @flags --allow-dload sum
+use cb_extern_forward::through;
+
+fn doubler(int x) -> int {
+    return x * 2;
+}
+
+fn main() {
+    if through(doubler, 21) != 42 {
+        panic "wrong";
+    }
+}

@@ -726,6 +726,10 @@ pub struct Checker {
     /// index per name: each takes a named top-level function, whose entry
     /// C calls.
     extern_callbacks: HashMap<String, Vec<usize>>,
+    /// [`Self::extern_callbacks`] by the FQN of each extern (`m::apply_cb`),
+    /// kept across files: a module that imports one checks its callback
+    /// arguments too (#3171).
+    module_extern_callbacks: HashMap<String, Vec<usize>>,
 
     /// Per-call-site FFI type tags for variadic FFI invokes (keyed by call span).
     /// Used by codegen because runtime `Value`s are untagged.

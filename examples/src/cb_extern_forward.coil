@@ -1,0 +1,7 @@
+// Forwards a `fn` parameter to `cb_extern_decl::apply_cb`, a C callback
+// declared in another module: E0403 (#3171).
+use cb_extern_decl::apply_cb;
+
+fn through(fn(int x) -> int f, int x) -> int {
+    return apply_cb(f, x);
+}
