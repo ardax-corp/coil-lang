@@ -93,7 +93,7 @@ was. Tests: `sccp.tests.rs`.
 
 `mir::cse` numbers values in one block, including `DIV` / `MOD` / `DIVF` / `MODF`
 and repeated element, field, length and pure-call reads. A block whose only
-predecessor was numbered first starts from that predecessor's live reads, so an
+predecessor was numbered first starts from that predecessor's live number reads, so an
 element read before an `if` and again in its arm is read once (#3099); a store, an
 append or a call still ends them. When GVN hoists anything, CSE runs again so the
 hoisted reads meet their copies. `mir::gvn` walks the
