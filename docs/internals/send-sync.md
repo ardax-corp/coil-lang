@@ -165,18 +165,20 @@ call. A later step lowers them to inline atomics in native code (#3006).
 
 ## SharedBuffer
 
-`thread::SharedBuffer<T>` is a fixed number of `int`, `float` or `byte`
-elements that every thread holding it reads and writes in place, so
+`thread::SharedBuffer<T>` is a fixed number of `int`, `float`, `float32` or
+`byte` elements that every thread holding it reads and writes in place, so
 workers can fill disjoint parts of one buffer and the spawner reads the
 results after `join`, with no copy. It sits in `thread_locks` beside
 `Atomic`: a `readonly class` of a `Mutex<int>` handle and the length, so
 it is `Send` and `Sync` and crosses threads as the handle does.
 
 The elements are the handle's cells (`MutexInner::with_cells`): one word
-per `int` or `float` (a `float` by its bits), and bytes packed eight to a
-word, read through an `AtomicU8` view. `T` is bounded by the prelude trait
-`BufferElement`, which `int`, `float` and `byte` implement; its static
-`element_kind()` (`0`, `1`, `2`) is the last argument of every native
+per `int` or `float` (a `float` by its bits), bytes packed eight to a word,
+read through an `AtomicU8` view, and `float32`s packed two to a word as their
+`f32` bits, through an `AtomicU32` view (#3204). `T` is bounded by the
+prelude trait `BufferElement`, which `int`, `float`, `byte` and `float32`
+implement; its static `element_kind()` (`0`, `1`, `2`, `3`) is the last
+argument of every native
 (**239** to **244**, archive 8.33; `machine/src/atomics.rs`), and any other
 `T` is an E0119 "No instance" error where the buffer is made or used. The
 bound is on the `impl`, not the class: a class bound naming a prelude trait
@@ -188,7 +190,11 @@ leave one of the two values and a reader never sees a torn one. Races are
 the program's to avoid; `join` and `Atomic` order threads. The methods
 check every index and range and panic outside it; the natives trust them.
 `get`, `set` and `fill` pass the element as its word, so their HostInvoke
-edges take an `f64` where `T` is `float` (`host_allow::buffer_element`).
+edges take an `f64` where `T` is `float` or `float32`
+(`host_allow::buffer_element`); a `float32` widens from and narrows to its
+`f32` in the cells. Native code reads and writes the elements in place, and
+loads the cells address with `readonly` and `can_move` flags, since it never
+changes while the buffer lives, so a loop loads it once.
 
 ## Thread heaps that share objects (B2)
 

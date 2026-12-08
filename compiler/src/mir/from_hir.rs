@@ -8871,6 +8871,12 @@ impl Lower<'_> {
             let ty = self.expr_ty(id).ok_or("host tuple type")?.clone();
             return self.unbox_word(&ty, out, lo_ty, hi_ty);
         }
+        // A `float32` result (a `SharedBuffer<float32>` element) is a single
+        // already: as for an element read, rounding it changes nothing and
+        // tells native code it fits a single register (#3204).
+        if ret == Some(MirTy::F64) && self.expr_ty(id).is_some_and(is_float32) {
+            return Ok(Val::V(self.b.ins_cast(MirCastKind::RoundF32, MirTy::F64, out).map_err(mir)?));
+        }
         Ok(if unit { Val::Unit } else { Val::V(out) })
     }
 
