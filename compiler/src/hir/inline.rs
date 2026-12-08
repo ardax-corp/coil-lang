@@ -334,8 +334,28 @@ fn has_return(b: &HirBody, e: HirId) -> bool {
 /// A match arm whose body is a bare expression with a call in it gets a
 /// block around it, so its calls have a statement to hoist into, as an
 /// arm written `{ ... }` does (`Bin(op, l, r) => apply(op, eval(l), eval(r))`).
+/// So does an `else if`: its condition's calls hoist ahead of the inner
+/// `if`, under the outer one's `else`, as they do in `else { if .. }`.
 fn wrap_arms(b: &mut HirBody) {
+    let has_call = |b: &HirBody, e: HirId| {
+        let mut call = false;
+        b.visit(e, &mut |x| call |= matches!(x.kind, HirKind::Call { .. }));
+        call
+    };
     for i in 0..b.exprs.len() {
+        if let HirKind::If { els: Some(els), .. } = b.exprs[i].kind
+            && matches!(b.expr(els).kind, HirKind::If { .. })
+            && has_call(b, els)
+        {
+            let e = b.expr(els);
+            let block = HirExpr { kind: HirKind::Block { stmts: Vec::new(), tail: Some(els) }, node: None, flags: HirFlags::default(), src: None, ..e.clone() };
+            let id = b.push(block);
+            let HirKind::If { els, .. } = &mut b.exprs[i].kind else {
+                unreachable!()
+            };
+            *els = Some(id);
+            continue;
+        }
         let HirKind::Match { arms, .. } = &b.exprs[i].kind else {
             continue;
         };
@@ -343,11 +363,7 @@ fn wrap_arms(b: &mut HirBody) {
             .iter()
             .enumerate()
             .filter(|(_, a)| !matches!(b.expr(a.body).kind, HirKind::Block { .. }))
-            .filter(|(_, a)| {
-                let mut call = false;
-                b.visit(a.body, &mut |x| call |= matches!(x.kind, HirKind::Call { .. }));
-                call
-            })
+            .filter(|(_, a)| has_call(b, a.body))
             .map(|(k, a)| (k, a.body))
             .collect();
         for (k, body) in bare {
