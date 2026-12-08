@@ -143,7 +143,7 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
             };
             calls_len_only &= args.len() == 1 && name.rsplit("::").next() == Some("len");
         }
-        looping |= matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. });
+        looping |= matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. }) && !e.flags.contains(HirFlags::ONCE);
         cost += match &e.kind {
             HirKind::Lambda { .. }
             | HirKind::Defer { .. }
@@ -204,7 +204,7 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
 /// `while` ends with, or a `while` test that is an `&&` / `||`), or its
 /// bound is a parameter (`while i < j`), the end of a range the caller picked.
 fn exits_early(b: &HirBody) -> bool {
-    let whiles = b.exprs.iter().filter(|e| matches!(e.kind, HirKind::Loop { .. })).count();
+    let whiles = b.exprs.iter().filter(|e| matches!(e.kind, HirKind::Loop { .. }) && !e.flags.contains(HirFlags::ONCE)).count();
     let loops = whiles + b.exprs.iter().filter(|e| matches!(e.kind, HirKind::ForIn { .. })).count();
     let stores = b.exprs.iter().any(|e| match e.kind {
         HirKind::Assign { place, .. } => matches!(b.expr(place).kind, HirKind::Index { .. }),
@@ -212,6 +212,11 @@ fn exits_early(b: &HirBody) -> bool {
         _ => false,
     });
     if loops != 1 || stores {
+        return false;
+    }
+    // A `return` in the loop ([`loop_exit`]) is a search that may run to the
+    // end of what it walks (`find_byte`, `is_ascii`): no scan.
+    if loop_returns(b) {
         return false;
     }
     let breaks = b.exprs.iter().filter(|e| matches!(e.kind, HirKind::Break)).count();
@@ -227,6 +232,11 @@ fn exits_early(b: &HirBody) -> bool {
             }
             _ => false,
         })
+}
+
+/// `b` returns from inside a loop: [`loop_exit`] wrapped it.
+pub fn loop_returns(b: &HirBody) -> bool {
+    b.exprs.iter().any(|e| e.flags.contains(HirFlags::ONCE))
 }
 
 /// `body` with one exit, as another module splices it: as it is when it
@@ -263,15 +273,149 @@ pub fn single_exit(callee: &HirBody) -> Option<HirBody> {
         return None;
     };
     let mut folded = 0;
-    let value = fold_exit(&mut b, &stmts, tail, &mut folded)?;
-    if folded != returns {
-        return None;
-    }
+    let limit = callee.exprs.len() * 4 + 256;
+    let Some(value) = fold_exit(&mut b, &stmts, tail, &mut folded).filter(|_| b.exprs.len() <= limit) else {
+        return loop_exit(callee);
+    };
     b.exprs[root.0 as usize].kind = HirKind::Block {
         stmts: Vec::new(),
         tail: Some(value),
     };
     b.exprs[root.0 as usize].ty = ret_ty(&b);
+    // Every exit folded: none is left where the body still reaches.
+    blank_orphans(&mut b, root);
+    if b.exprs.iter().any(|e| matches!(e.kind, HirKind::Return(_))) {
+        return loop_exit(callee);
+    }
+    Some(b)
+}
+
+/// `callee` with every `return` turned into a `break` out of a loop that
+/// runs once around its body ([`HirFlags::ONCE`]), for exits [`fold_exit`]
+/// cannot fold: a guard nested in an `if`, a `raise` in a returned `match`
+/// arm, a `return` in a loop. `return v` stores `v` in a result temp first;
+/// one in a loop of the callee also sets a flag, which each loop around it
+/// tests after it ends to `break` on outward. The callee's own `break` /
+/// `continue` still name its own loops.
+fn loop_exit(callee: &HirBody) -> Option<HirBody> {
+    let root = callee.root?;
+    if !matches!(callee.expr(root).kind, HirKind::Block { .. }) {
+        return None;
+    }
+    let mut b = callee.clone();
+    let span = b.expr(root).span;
+    let ret_ty = b.ret.clone().unwrap_or_else(ty::unit);
+    let valued = ret_ty != ty::unit() && ret_ty != ty::never();
+    // A result temp starts unset, which a scalar may (`let x: int;`).
+    if valued && super::classify::primitive(&ret_ty).is_none() {
+        return None;
+    }
+    let ret_layout = b.ret_layout.clone();
+    // Returns, and whether each sits in a loop of the callee; the loops that
+    // hold one, with the block and position each is a statement of.
+    let mut returns = Vec::new();
+    let mut todo = vec![(root, false)];
+    while let Some((id, in_loop)) = todo.pop() {
+        let e = b.expr(id);
+        if matches!(e.kind, HirKind::Return(_)) {
+            returns.push((id, in_loop));
+        }
+        let inner = in_loop || matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. });
+        todo.extend(b.children(id).map(|c| (c, inner)));
+    }
+    if returns.is_empty() {
+        return None;
+    }
+    let looped = returns.iter().any(|&(_, l)| l);
+    let result = valued.then(|| b.temp("$ret", Some(ret_ty.clone())));
+    let done = looped.then(|| b.temp("$done", Some(ty::boolean())));
+    let local = |b: &mut HirBody, l: LocalId, ty: Option<ty::Ty>, layout: Option<crate::layout::Layout>| {
+        let id = b.push_new(HirKind::Local(l), ty, span);
+        if let Some(layout) = layout {
+            b.exprs[id.0 as usize].layout = layout;
+        }
+        id
+    };
+    let unit = Some(ty::unit());
+    // `return v` -> `{ $ret = v; $done = true; break }`.
+    for &(r, in_loop) in &returns {
+        // A node two parents share is rewritten once.
+        let HirKind::Return(v) = b.expr(r).kind else { continue };
+        let mut out = Vec::new();
+        match (result, v) {
+            (Some(l), Some(v)) => {
+                let place = local(&mut b, l, Some(ret_ty.clone()), Some(ret_layout.clone()));
+                out.push(b.push_new(HirKind::Assign { place, value: v }, unit.clone(), span));
+            }
+            (None, Some(v)) => out.push(v),
+            (Some(_), None) => return None,
+            (None, None) => {}
+        }
+        if in_loop && let Some(d) = done {
+            let place = local(&mut b, d, Some(ty::boolean()), None);
+            let value = b.push_new(HirKind::Lit(Lit::Bool(true)), Some(ty::boolean()), span);
+            out.push(b.push_new(HirKind::Assign { place, value }, unit.clone(), span));
+        }
+        let brk = b.push_new(HirKind::Break, Some(ty::never()), span);
+        let e = &mut b.exprs[r.0 as usize];
+        e.kind = HirKind::Block { stmts: out, tail: Some(brk) };
+        e.ty = Some(ty::never());
+    }
+    // After each loop that held a return: `if $done { break; }`.
+    if let Some(d) = done {
+        let holders: Vec<HirId> = (0..b.exprs.len() as u32)
+            .map(HirId)
+            .filter(|&id| matches!(b.expr(id).kind, HirKind::Loop { .. } | HirKind::ForIn { .. }))
+            .filter(|&id| returns.iter().any(|&(r, l)| l && b.any(id, &|x| x == r)))
+            .collect();
+        for l in holders {
+            let block = (0..b.exprs.len()).find(|&k| match &b.exprs[k].kind {
+                HirKind::Block { stmts, tail } => stmts.contains(&l) || *tail == Some(l),
+                _ => false,
+            })?;
+            let cond = local(&mut b, d, Some(ty::boolean()), None);
+            let brk = b.push_new(HirKind::Break, Some(ty::never()), span);
+            let then = push_block(&mut b, Vec::new(), Some(brk), Some(ty::never()), span);
+            let test = b.push_new(HirKind::If { cond, then, els: None }, unit.clone(), span);
+            let HirKind::Block { stmts, tail } = &mut b.exprs[block].kind else { unreachable!() };
+            if *tail == Some(l) {
+                *tail = None;
+                stmts.push(l);
+            }
+            let at = stmts.iter().position(|&x| x == l).expect("the loop's statement");
+            stmts.insert(at + 1, test);
+        }
+    }
+    // The body, then its tail stored, then out: `loop { ..; $ret = tail; break }`.
+    // The tests above may have gone into the root block itself.
+    let HirKind::Block { stmts: mut inner, tail } = b.expr(root).kind.clone() else {
+        unreachable!()
+    };
+    match (tail, result) {
+        (Some(t), Some(l)) if b.expr(t).ty.as_ref() != Some(&ty::never()) => {
+            let place = local(&mut b, l, Some(ret_ty.clone()), Some(ret_layout.clone()));
+            inner.push(b.push_new(HirKind::Assign { place, value: t }, unit.clone(), span));
+        }
+        (Some(t), _) => inner.push(t),
+        (None, _) => {}
+    }
+    let brk = b.push_new(HirKind::Break, Some(ty::never()), span);
+    let body = push_block(&mut b, inner, Some(brk), Some(ty::never()), span);
+    let wrapper = b.push_new(HirKind::Loop { body }, unit.clone(), span);
+    b.exprs[wrapper.0 as usize].flags.insert(HirFlags::ONCE);
+    let mut outer = Vec::new();
+    if let Some(l) = result {
+        outer.push(b.push_new(HirKind::Let { local: l, init: None }, unit.clone(), span));
+    }
+    if let Some(d) = done {
+        let init = b.push_new(HirKind::Lit(Lit::Bool(false)), Some(ty::boolean()), span);
+        outer.push(b.push_new(HirKind::Let { local: d, init: Some(init) }, unit.clone(), span));
+    }
+    outer.push(wrapper);
+    let value = result.map(|l| local(&mut b, l, Some(ret_ty.clone()), Some(ret_layout.clone())));
+    b.exprs[root.0 as usize].kind = HirKind::Block { stmts: outer, tail: value };
+    b.exprs[root.0 as usize].ty = Some(if valued { ret_ty } else { ty::unit() });
+    blank_orphans(&mut b, root);
     Some(b)
 }
 
@@ -294,9 +438,21 @@ fn fold_exit_level(b: &mut HirBody, stmts: &[HirId], tail: Option<HirId>, folded
         return fold_exit(b, &all, None, folded);
     }
     for (i, &s) in stmts.iter().enumerate() {
+        // A `return` before the end: the exit; what follows never runs.
+        if (i + 1 < stmts.len() || tail.is_some())
+            && let HirKind::Return(v) = b.expr(s).kind
+        {
+            *folded += 1;
+            b.exprs[s.0 as usize].kind = HirKind::Lit(Lit::Unit);
+            b.exprs[s.0 as usize].ty = Some(ty::unit());
+            let ty = ret_ty(b);
+            let value = v.unwrap_or_else(|| b.push_new(HirKind::Lit(Lit::Unit), Some(ty::unit()), span));
+            return Some(push_block(b, stmts[..i].to_vec(), Some(value), ty, span));
+        }
         let HirKind::If { cond, then, els } = b.expr(s).kind.clone() else {
-            if has_return(b, s) {
-                return None;
+            // A last `return` is the trailing one, below.
+            if has_return(b, s) && !matches!(b.expr(s).kind, HirKind::Return(_)) {
+                return fold_through(b, stmts, i, tail, folded);
             }
             continue;
         };
@@ -316,7 +472,7 @@ fn fold_exit_level(b: &mut HirBody, stmts: &[HirId], tail: Option<HirId>, folded
             // A last `if` whose branches both return.
             (true, Some(e)) if last && else_exits => (fold_branch(b, then, folded)?, fold_branch(b, e, folded)?),
             _ if !has_return(b, s) => continue,
-            _ => return None,
+            _ => return fold_through(b, stmts, i, tail, folded),
         };
         let ty = ret_ty(b);
         b.exprs[s.0 as usize].kind = HirKind::If {
@@ -358,6 +514,182 @@ fn ret_ty(b: &HirBody) -> Option<ty::Ty> {
     b.ret.clone().or_else(|| Some(ty::unit()))
 }
 
+/// Statement `stmts[i]`, an `if` or `match` with a `return` in some branch
+/// that does not always exit, folded with what follows it: that rest goes
+/// into each branch that can fall through (a fresh copy after the first),
+/// so every branch ends in the function's value. A `let`, `return` or local
+/// store whose value is such an `if` or `match` first moves into its
+/// branches (`let x = match r { Ok(v) => v, Err(e) => return Err(e) }`).
+fn fold_through(b: &mut HirBody, stmts: &[HirId], i: usize, tail: Option<HirId>, folded: &mut usize) -> Option<HirId> {
+    let span = b.expr(b.root?).span;
+    let s = stmts[i];
+    push_into_branches(b, s)?;
+    let rest = &stmts[i + 1..];
+    let mut used = false;
+    let kind = match b.expr(s).kind.clone() {
+        HirKind::If { cond, then, els } => {
+            if has_return(b, cond) {
+                return None;
+            }
+            let then = fold_rest(b, then, rest, tail, &mut used, folded)?;
+            let els = match els {
+                Some(e) => fold_rest(b, e, rest, tail, &mut used, folded)?,
+                None => {
+                    let empty = push_block(b, Vec::new(), None, Some(ty::unit()), span);
+                    fold_rest(b, empty, rest, tail, &mut used, folded)?
+                }
+            };
+            HirKind::If { cond, then, els: Some(els) }
+        }
+        HirKind::Match { scrutinee, mut arms } => {
+            if has_return(b, scrutinee) {
+                return None;
+            }
+            for arm in &mut arms {
+                arm.body = fold_rest(b, arm.body, rest, tail, &mut used, folded)?;
+            }
+            HirKind::Match { scrutinee, arms }
+        }
+        _ => return None,
+    };
+    let ty = ret_ty(b);
+    b.exprs[s.0 as usize].kind = kind;
+    b.exprs[s.0 as usize].ty = ty.clone();
+    Some(push_block(b, stmts[..i].to_vec(), Some(s), ty, span))
+}
+
+/// `branch`, then (unless it always exits) `rest` and `tail`, folded to the
+/// function's value. `used`: an earlier branch took the originals, so this
+/// one takes a copy.
+fn fold_rest(b: &mut HirBody, branch: HirId, rest: &[HirId], tail: Option<HirId>, used: &mut bool, folded: &mut usize) -> Option<HirId> {
+    let mut all = match b.expr(branch).kind.clone() {
+        HirKind::Block { stmts, tail: t } => stmts.into_iter().chain(t).collect(),
+        _ => vec![branch],
+    };
+    let mut tail = tail;
+    if !exits(b, branch) {
+        if std::mem::replace(used, true) {
+            all.extend(rest.iter().map(|&x| deep_copy(b, x)));
+            tail = tail.map(|t| deep_copy(b, t));
+        } else {
+            all.extend_from_slice(rest);
+        }
+    } else {
+        tail = None;
+    }
+    fold_exit(b, &all, tail, folded)
+}
+
+/// A fresh copy of the subtree at `id`.
+fn deep_copy(b: &mut HirBody, id: HirId) -> HirId {
+    // Walks recurse through here once per level of the tree.
+    common::deep_stack(|| {
+        let mut map = std::collections::HashMap::new();
+        for k in b.children(id).collect::<Vec<_>>() {
+            map.insert(k, deep_copy(b, k));
+        }
+        let mut e = b.expr(id).clone();
+        e.kind = map_ids(&e.kind, &|x| map.get(&x).copied().unwrap_or(x), &|l| l);
+        b.push(e)
+    })
+}
+
+/// Statement `s`, a `let`, `return` or local store whose value is an `if`
+/// or `match` holding a `return`, becomes that `if` / `match` with the
+/// statement moved into each branch that yields a value: `return Ok(match ..)`
+/// returns `Ok(v)` from each arm. `None` when `s` is another shape with a
+/// `return` deeper in it.
+fn push_into_branches(b: &mut HirBody, s: HirId) -> Option<()> {
+    let span = b.expr(s).span;
+    // The statement, its value, and that value under at most one wrapping
+    // `Make` of one operand.
+    let (value, wrap) = match b.expr(s).kind.clone() {
+        HirKind::If { .. } | HirKind::Match { .. } => return Some(()),
+        HirKind::Let { init: Some(v), .. } | HirKind::Return(Some(v)) => (v, None),
+        HirKind::Assign { place, value } if matches!(b.expr(place).kind, HirKind::Local(_)) => (value, None),
+        _ => return None,
+    };
+    let (inner, wrap) = match b.expr(value).kind.clone() {
+        HirKind::Make { args, .. } if args.len() == 1 && matches!(b.expr(args[0]).kind, HirKind::If { .. } | HirKind::Match { .. }) => {
+            (args[0], Some(value))
+        }
+        _ => (value, wrap),
+    };
+    if !has_return(b, inner) {
+        return None;
+    }
+    // A value the statement converts (packed into a trait value) converts
+    // where it stands, not in each branch.
+    let target = match b.expr(s).kind {
+        HirKind::Let { local, .. } => b.local(local).ty.clone(),
+        HirKind::Assign { place, .. } => b.expr(place).ty.clone(),
+        _ => b.ret.clone(),
+    };
+    if target.is_none() || target != b.expr(value).ty {
+        return None;
+    }
+    let branches: Vec<HirId> = match b.expr(inner).kind.clone() {
+        HirKind::If { cond, then, els: Some(e) } if !has_return(b, cond) => vec![then, e],
+        HirKind::Match { scrutinee, arms } if !has_return(b, scrutinee) => arms.iter().map(|a| a.body).collect(),
+        _ => return None,
+    };
+    let stmt = b.expr(s).clone();
+    let mut new = Vec::new();
+    for branch in branches {
+        if exits(b, branch) {
+            new.push(branch);
+            continue;
+        }
+        let (stmts, t) = match b.expr(branch).kind.clone() {
+            HirKind::Block { stmts, tail: Some(t) } => (stmts, t),
+            HirKind::Block { .. } => return None,
+            _ => (Vec::new(), branch),
+        };
+        // The branch's value in the statement's place, under its wrapper.
+        let v = match wrap {
+            Some(w) => {
+                let mut m = b.expr(w).clone();
+                let HirKind::Make { kind, .. } = m.kind else { unreachable!() };
+                m.kind = HirKind::Make { kind, args: vec![t] };
+                m.node = None;
+                b.push(m)
+            }
+            None => t,
+        };
+        let mut st = stmt.clone();
+        st.kind = match st.kind {
+            HirKind::Let { local, .. } => HirKind::Let { local, init: Some(v) },
+            HirKind::Return(_) => HirKind::Return(Some(v)),
+            HirKind::Assign { place, .. } => HirKind::Assign { place: deep_copy(b, place), value: v },
+            _ => unreachable!(),
+        };
+        let never = matches!(st.kind, HirKind::Return(_));
+        let st = b.push(st);
+        let (ty, tail, mut stmts) = if never { (Some(ty::never()), Some(st), stmts) } else { (Some(ty::unit()), None, stmts) };
+        if !never {
+            stmts.push(st);
+        }
+        new.push(push_block(b, stmts, tail, ty, span));
+    }
+    let mut k = 0;
+    let kind = match b.expr(inner).kind.clone() {
+        HirKind::If { cond, .. } => HirKind::If { cond, then: new[0], els: Some(new[1]) },
+        HirKind::Match { scrutinee, mut arms } => {
+            for arm in &mut arms {
+                arm.body = new[k];
+                k += 1;
+            }
+            HirKind::Match { scrutinee, arms }
+        }
+        _ => unreachable!(),
+    };
+    let returns = matches!(b.expr(s).kind, HirKind::Return(_));
+    let e = &mut b.exprs[s.0 as usize];
+    e.kind = kind;
+    e.ty = Some(if returns { ty::never() } else { ty::unit() });
+    Some(())
+}
+
 /// A branch block that ends in `return`, as a block that ends in its value.
 fn fold_branch(b: &mut HirBody, branch: HirId, folded: &mut usize) -> Option<HirId> {
     match b.expr(branch).kind.clone() {
@@ -368,11 +700,12 @@ fn fold_branch(b: &mut HirBody, branch: HirId, folded: &mut usize) -> Option<Hir
     }
 }
 
-/// `branch` (a block, or an `else if`) ends in a `return` on every path.
+/// `branch` (a block, an `else if`, or a bare `return` arm) ends in a
+/// `return` on every path.
 fn exits(b: &HirBody, branch: HirId) -> bool {
     let last = match &b.expr(branch).kind {
         HirKind::Block { stmts, tail } => tail.or_else(|| stmts.last().copied()),
-        HirKind::If { .. } => Some(branch),
+        HirKind::If { .. } | HirKind::Return(_) => Some(branch),
         _ => return false,
     };
     last.is_some_and(|l| match &b.expr(l).kind {
@@ -484,7 +817,8 @@ pub fn inline_calls<'a>(
     while let Some((id, in_loop)) = todo.pop() {
         if !std::mem::replace(&mut live[id.0 as usize], true) {
             looped[id.0 as usize] = in_loop;
-            let inner = in_loop || matches!(b.body.expr(id).kind, HirKind::Loop { .. } | HirKind::ForIn { .. });
+            let e = b.body.expr(id);
+            let inner = in_loop || matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. }) && !e.flags.contains(HirFlags::ONCE);
             todo.extend(b.body.children(id).map(|c| (c, inner)));
         }
     }
