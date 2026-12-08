@@ -73,11 +73,29 @@ A handler that returns `Exit` or `Default` records the stop
    (`handles_signals` in `coil-native`); other programs compile exactly as
    before.
 
-3. **Sleeps.** `clock::sleep_ms` waits on a condvar the stop notifies
-   ([`crate::thread::sleep_unless_stopped`]), returns early, and the caller
-   stops at its next call or loop header.
+3. **Waits.** Once a program has handlers, a wait that would sleep
+   through a stop looks for it ([`crate::thread::stopping`]) and returns
+   early: `clock::sleep_ms` waits on a condvar the stop notifies
+   ([`crate::thread::sleep_unless_stopped`]); a blocking read of a
+   terminal, pipe or socket polls its descriptor in 50 ms slices first
+   ([`crate::thread::wait_readable_unless_stopped`], Unix); socket and
+   accept waits run in 50 ms slices (`io_wait_unless_stopped`); a
+   channel `recv` looks at each 5 ms slice; `Child::wait` polls the child
+   every 10 ms (the child goes on, and is reaped once released). A host
+   call that returns while its call is poisoned unwinds at once
+   (`host_invoke` in `machine/src/native.rs`), before its caller sees the
+   early result. `stopping()` turns true only after every listed call is
+   poisoned (`STOPPED`, after `STOPPING`), so no wait returns into a call
+   the stop has not reached yet. Joins and locks need nothing of their
+   own: the thread they wait for unwinds too and ends or releases.
 
-4. **Reporting and exit.** The driver does not report a `TRAP_STACK` taken
+4. **Tasks.** The first time a stopped program's scheduler waits for
+   events (`task_wait_events`), it cancels every task and wakes every
+   blocked one, children first and the root task last, so each unwinds
+   from its wait and runs its `defer`s before the root leaves their scope.
+   A scheduler that has handlers to serve waits in 50 ms slices.
+
+5. **Reporting and exit.** The driver does not report a `TRAP_STACK` taken
    while stopping. After `main` has unwound and the threads it left have
    been joined, `run_natively` calls `signals::finish_stop`: stdout and
    stderr are flushed and the process exits with the code, or, for
@@ -86,11 +104,10 @@ A handler that returns `Exit` or `Default` records the stop
    signal that arrives while the program unwinds ends the process at once
    the same way.
 
-Not yet: stream, socket, join, channel, lock and `Child::wait` waits are not
-woken (a second signal ends such a program), task scopes do not cancel
-their tasks on a stop, and the MIR interpreter (`coil debug`) does not
-check the stop at loop headers. The typechecker does not check a handler's
-captures for `Send` as it does a `spawn` closure's.
+Not yet: a blocking console read on Windows is not woken, the MIR
+interpreter (`coil debug`) does not check the stop at loop headers, and
+the typechecker does not check a handler's captures for `Send` as it does
+a `spawn` closure's.
 
 Foreign code (an `extern` call into C) is not interrupted. The stop lands
 when the call returns to Coil.
