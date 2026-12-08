@@ -1,0 +1,48 @@
+// CPU: interpolated, filtered reads from a `SharedBuffer<float32>`, the
+// shape of an audio voice loop reading shared sample data (#3204). Each
+// element is four bytes in the buffer and a single in a register.
+use thread::SharedBuffer;
+use io::sync::println;
+use string::format;
+
+fn voice(SharedBuffer<float32> src, Vec<float32> out, int n, float step) -> Vec<float32> {
+    let o = mut out;
+    let pos = 0.0;
+    let lp: float32 = 0.0;
+    let f = 0;
+    while f < n {
+        let i = pos as int;
+        let t = (pos - (i as float)) as float32;
+        let a = src.get(i * 2);
+        let b = src.get(i * 2 + 2);
+        let x: float32 = a + (b - a) * t;
+        lp = lp + 0.25 * (x - lp);
+        o[f] = o[f] + lp * 0.5;
+        pos = pos + step;
+        f += 1;
+    }
+    return o;
+}
+
+fn main() {
+    let n = 4096;
+    let len = 1 << 20;
+    let src: SharedBuffer<float32> = SharedBuffer::new(len);
+    let k = 0;
+    while k < len {
+        src.set(k, (((k % 13) as float) * 0.01) as float32);
+        k += 1;
+    }
+    let out: Vec<float32> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        out.push(0.0 as float32);
+        i += 1;
+    }
+    let r = 0;
+    while r < 4000 {
+        out = voice(src, out, n, 1.37);
+        r += 1;
+    }
+    let _ = println(format("%f %f", out[5] as float, out[4000] as float));
+}
