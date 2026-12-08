@@ -1,26 +1,20 @@
 name: CI
 
-# Two stages. Linux runs first, on every push to a pull request (drafts
-# included) and on main. Windows and macOS start only once every Linux job
-# is green, and on a pull request only once it is ready for review: a change
-# that breaks Linux almost always breaks the other two as well, and their
-# runners are the slow, scarce ones. Marking a draft ready for review
-# (`ready_for_review`) starts a full run.
+# The checks every pull request and every push to main runs. The specialised
+# and slow ones (the rc-check count check, auto-par, the MIR cells, macOS)
+# live in ci-extended.yml and run only when asked: see the top of that file.
 #
-#   stage 1 (Linux):  clippy, fmt, test, test corpus, test-release, harness
-#                     builds and cells, wasm  ->  `linux-ok`
-#   stage 2:          Windows (clippy, test, test corpus, harness) and macOS
-#                     (test with the corpus tests, harness builds and cells)
-#   `ci-ok`:          the one check branch protection requires: Linux and
-#                     Windows green (Windows skipped is fine on a draft).
-#                     macOS stays out of it: its runners are capped and can
-#                     queue for a long time, and a PR may merge with macOS
-#                     still queued (a macOS job that failed still needs a
-#                     look).
+#   Linux:    clippy, fmt, test (two halves), test corpus, test (release
+#             checks), harness builds and cells, wasm  ->  `linux-ok`
+#   Windows:  clippy, test (two halves), harness. Starts once clippy and fmt
+#             pass, beside the rest of Linux, and on a pull request only once
+#             it is ready for review (`ready_for_review` starts a full run).
+#   `ci-ok`:  the one check branch protection requires: Linux and Windows
+#             green (Windows skipped is fine on a draft).
 #
-# Every job sets its own `timeout-minutes`; a job's limit covers that job
-# only, so splitting slow platforms into several jobs gives each part its
-# own budget.
+# Every job sets its own `timeout-minutes`. The steps that do the work are
+# scripts (scripts/ci_test.sh, ci_harness_build.sh, ci_harness.sh), so a
+# failing job can be rerun locally with the same command.
 on:
   push:
     branches: [main]
@@ -44,10 +38,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CI: "true"
-  # The two corpus-wide tests, which compile or format every `.coil` file
-  # and take about half of the workspace suite's run time. They run in their
-  # own `test corpus` job beside `test`, and `test` skips them. Renaming
-  # either test only makes it run in both jobs.
+  # The two corpus-wide tests, which compile or format every `.coil` file.
+  # They run in their own `test corpus` job, and the `test` halves skip them.
+  # Renaming either test only makes it run in both jobs.
   CORPUS_TESTS_SKIP: >-
     --skip positive_corpus_builds_hir_without_problems
     --skip fmt_is_idempotent_and_keeps_the_ast_on_the_corpus
@@ -56,13 +49,12 @@ env:
 # `[[bench]]` treat argv after `--` as their own CLI and abort the suite.
 
 jobs:
-  # ───────────────────────────── stage 1: Linux ─────────────────────────────
+  # ─────────────────────────────────── Linux ───────────────────────────────────
 
   # Every crate's default feature set is empty, and `coil-debug` /
   # `coil-dissect` already turn on `compiler/dissect` for the whole
   # workspace, so one feature set covers `--no-default-features` /
   # `--features dissect` too.
-  # Criterion benches stay out (`--lib --tests --bins`).
   clippy:
     name: clippy (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -134,18 +126,18 @@ jobs:
         run: python3 scripts/gen_rep_matrix.py --check
 
 
-  # The workspace suite minus the two corpus-wide tests (`test corpus`).
-  # Linux here; macOS runs the same steps in stage 2 (`test-macos`), with
-  # the corpus-wide tests included.
+  # The workspace suite minus the two corpus-wide tests (`test corpus`), in
+  # two halves on two runners (scripts/ci_test.sh): cargo runs one test
+  # binary after another, and a few slow CLI binaries are half of the time.
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    name: test (ubuntu-latest, ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-    steps: &test-steps
+        shard: [1, 2]
+    steps:
       - uses: actions/checkout@v4
 
       # A PR pairs with the coil-stdlib branch of the same name when one
@@ -173,77 +165,45 @@ jobs:
 
       - &deps-ubuntu
         name: Install system deps (Ubuntu)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libffi-dev build-essential z3
 
-      - &deps-macos
-        name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install libffi
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      # `test corpus` restores this cache too; only this job saves it.
+      # `test corpus` restores this cache too. The second half builds every
+      # crate's tests, so its cache is the one kept.
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
+          save-if: ${{ matrix.shard == 2 }}
 
       - name: Build all CLI binaries
         run: cargo build
 
-      - name: Workspace tests
-        run: |
-          set -euo pipefail
-          # macOS: the default nofile limit (256) is low for parallel test runs.
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            ulimit -n 65536 || true
-          fi
-          # macOS keeps the corpus-wide tests in this job: a second macOS
-          # job would only queue for another of the capped runners.
-          skip="$CORPUS_TESTS_SKIP"
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            skip=""
-          fi
-          # A FAILED summary with exit 0 must still fail the job.
-          log="$(mktemp)"
-          set +e
-          # shellcheck disable=SC2086 # a word list
-          cargo test --workspace --lib --tests --bins --no-fail-fast -- $skip 2>&1 | tee "$log"
-          code="${PIPESTATUS[0]}"
-          set -e
-          if grep -E -q 'test result: FAILED|error: test failed' "$log" && [ "$code" -eq 0 ]; then
-            echo "::error::tests reported failure but cargo exited 0" >&2
-            exit 1
-          fi
-          exit "$code"
+      - name: Workspace tests (${{ matrix.shard }}/2)
+        # shellcheck disable=SC2086 # CORPUS_TESTS_SKIP is a word list
+        run: scripts/ci_test.sh ${{ matrix.shard }} $CORPUS_TESTS_SKIP
 
       - name: Showcase project tests
-        run: |
-          BIN=./target/debug/coil ./examples/projects/run-tests.sh
+        if: matrix.shard == 2
+        run: BIN=./target/debug/coil ./examples/projects/run-tests.sh
 
 
   # The two corpus-wide tests `test` skips: HIR for every positive `.coil`
   # program, and the `coil fmt` round trip over the corpus. Each already
   # spreads its files over every core.
   test-corpus:
-    name: test corpus (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-    steps: &test-corpus-steps
+    name: test corpus (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
       - uses: actions/checkout@v4
       - *pick-stdlib
       - *checkout-stdlib
       - *deps-ubuntu
-      - *deps-macos
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -261,8 +221,7 @@ jobs:
         run: cargo test -p parser --test fmt_round_trip
 
 
-  # Release-profile checks: Linux only, beside `test` instead of after its
-  # workspace suite.
+  # Release-profile checks.
   test-release:
     name: test (release checks)
     runs-on: ubuntu-latest
@@ -299,36 +258,27 @@ jobs:
           CARGO_PROFILE_RELEASE_PANIC=unwind \
             cargo test --release -p machine --lib
 
-  # The `.coil` harness binaries, built once per OS and build: `debug` and
-  # `release` (the same corpus must pass in both, so a build-mode difference
-  # such as an optimizer or overflow-check bug shows up) and `rc-check`, the
-  # release `coil-test` that runs the cycle collector and a check of every
-  # count at each safepoint. Each build is
-  # cached by rust-cache, and every `harness` cell downloads one instead of
-  # building its own.
-  #
-  # On Linux each build is its own job and each group of cells waits only
-  # for its own build (a `needs:` on a matrix job waits for every cell), so
-  # the debug cells start after the short debug build instead of after the
-  # release and GC-stress builds. macOS runs the same steps in stage 2.
+
+  # The `.coil` harness binaries, built once per build mode
+  # (scripts/ci_harness_build.sh) and handed to every cell as an artifact.
+  # `debug` is the `ci-debug` profile: debug assertions, overflow checks and
+  # the MIR verifier after every pass, at opt-level 1. `release` is the
+  # shipped profile; the same corpus must pass in both, so a build-mode
+  # difference such as an optimizer or overflow-check bug shows up. Each
+  # mode is its own job, so the cells of one wait only for their own build.
   harness-build-debug:
-    name: harness build (${{ matrix.mode }}, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: harness build (debug, ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
-      matrix:
-        os: [ubuntu-latest]
-        mode: [debug]
+    env:
+      MODE: debug
     steps: &harness-build-steps
       - uses: actions/checkout@v4
 
-      - name: Install system deps (Ubuntu)
-        if: runner.os == 'Linux'
+      - name: Install system deps
         run: |
           sudo apt-get update
           sudo apt-get install -y libffi-dev build-essential
-
-      - *deps-macos
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -336,92 +286,47 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: harness-build-${{ matrix.mode }}
-          cache-directories: ${{ matrix.mode == 'rc-check' && 'target/rc-check' || '' }}
+          key: harness-build-${{ env.MODE }}
 
-      - name: Build coil and coil-test
-        if: matrix.mode != 'rc-check'
-        run: cargo build ${{ matrix.mode == 'release' && '--release' || '' }} --bin coil --bin coil-test
-
-      # The runtime `coil package` links native executables with: the
-      # native cell packages one for the inventory (interpreter symbols).
-      - name: Build the native runtime
-        if: matrix.mode == 'release'
-        # As the release ships it: std trimmed for size.
-        run: |
-          rustup component add rust-src
-          scripts/build_runtime.sh
-
-      # `coil test` re-execs `coil-test`; the GC-stress cells run this
-      # harness directly. Release only: the debug GC-stress cells are off
-      # (#2131).
-      - name: Build coil-test with the count check
-        if: matrix.mode == 'rc-check'
-        run: cargo build --release -p coil-test --features rc-check --target-dir target/rc-check
-
-      - name: Collect binaries
-        run: |
-          mkdir -p harness-bin
-          if [ "${{ matrix.mode }}" = rc-check ]; then
-            mkdir -p harness-bin/rc-check
-            cp target/rc-check/release/coil-test harness-bin/rc-check/
-          else
-            cp target/${{ matrix.mode }}/coil target/${{ matrix.mode }}/coil-test harness-bin/
-            if [ "${{ matrix.mode }}" = release ]; then
-              cp target/release/libcoil.a harness-bin/
-            fi
-          fi
+      - name: Build
+        run: scripts/ci_harness_build.sh "$MODE"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: harness-bin-${{ matrix.os }}-${{ matrix.mode }}
+          name: harness-bin-${{ env.MODE }}
           path: harness-bin
           retention-days: 1
 
   harness-build-release:
-    name: harness build (${{ matrix.mode }}, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: harness build (release, ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
-      matrix:
-        os: [ubuntu-latest]
-        mode: [release]
-    steps: *harness-build-steps
-
-  harness-build-rc-check:
-    name: harness build (${{ matrix.mode }}, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      matrix:
-        os: [ubuntu-latest]
-        mode: [rc-check]
+    env:
+      MODE: release
     steps: *harness-build-steps
 
 
-  # The `.coil` corpora under each compiler / engine setting and build mode, one
-  # cell each so debug and release run side by side.
+  # The `.coil` corpora under each compiler / engine setting and build mode,
+  # one cell each (scripts/ci_harness.sh says what each cell runs).
   # `scripts/test_corpora.py` runs each `tests/<corpus>` as its own process,
-  # in parallel. An rc-check cell is named `(release, …)` and runs the
-  # `rc-check` build.
+  # in parallel.
   harness-debug:
-    name: harness ${{ matrix.variant }} (${{ matrix.mode }}, ${{ matrix.os }})
+    name: harness ${{ matrix.variant }} (debug, ubuntu-latest)
     needs: harness-build-debug
-    runs-on: ${{ matrix.os }}
-    # The last resort for a hang: `coil test --wall-timeout` (600 s; 1200 s
-    # in the GC-stress cells, see below) ends a run whose case never
-    # returns, naming the case and the seed, and
+    runs-on: ubuntu-latest
+    # The last resort for a hang: `coil test --wall-timeout` (600 s) ends a
+    # run whose case never returns, naming the case and the seed, and
     # `test_corpora.py --timeout` (1800 s) kills a corpus process that
     # wedges outside a case. A job that still reaches this limit is a
     # harness bug; its logs are uploaded all the same (`cancelled()` below).
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
         mode: [debug]
-        variant: [default, O0, leak-smoke]
+        variant: [default]
     env: &harness-env
+      MODE: ${{ matrix.mode }}
       # A worker abort (coil-lang#804) prints where it happened.
       RUST_BACKTRACE: "1"
       FLAGS: --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src
@@ -430,120 +335,18 @@ jobs:
       - *pick-stdlib
       - *checkout-stdlib
 
-      - name: Install system deps (Ubuntu)
-        if: runner.os == 'Linux'
+      - name: Install system deps
         run: |
           sudo apt-get update
           sudo apt-get install -y libffi-dev
 
-      - *deps-macos
-
       - uses: actions/download-artifact@v4
         with:
-          name: harness-bin-${{ matrix.os }}-${{ matrix.variant == 'rc-check' && 'rc-check' || matrix.mode }}
+          name: harness-bin-${{ env.MODE }}
           path: harness-bin
 
-      - name: Language harness (${{ matrix.variant }}, ${{ matrix.mode }})
-        run: |
-          find harness-bin -type f -exec chmod +x {} +
-          run="python3 scripts/test_corpora.py --bin harness-bin"
-          case "${{ matrix.variant }}" in
-            default) $run -- --engine native $FLAGS ;;
-            # Optimizations hide codegen bugs (LICM materializes invariants,
-            # inlining drops CALL targets); run the unoptimized pipeline too.
-            O0) $run -- --engine native -O 0 $FLAGS ;;
-            leak-smoke)
-              # Each corpus process gets 256 MiB of address space above the
-              # harness's own code, one job and one malloc arena: a thread's
-              # own arena reserves 64 MiB of address space, so whether a deep
-              # test fits would depend on the order of the files. A leak
-              # grows far past this; a million-frame recursion on the
-              # interpreter takes about 128 MiB.
-              # Parked frames, because a fiber's reserved stack counts as
-              # address space with nothing behind it.
-              code_kb=$(( $(size -d harness-bin/coil-test | awk 'NR==2 {print $4}') / 1024 ))
-              MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1 $run -j 1 --limit-as-kb $(( code_kb + 262144 )) -- --engine mir --cell leak-smoke $FLAGS ;;
-            # The cycle collector at every safepoint, after a check that
-            # no heap word names a freed object and no count is below the
-            # heap words that own it (`Heap::rc_check`). The memory corpus
-            # also at -O0: without inlining, a call's result reaches its
-            # consumer as a call result instead of a local, so the counts
-            # rc_insert places differ from the default level. Generics too:
-            # uninlined calls through `forall` parameters pass dictionaries
-            # the default level folds away. A walk of the heap per safepoint
-            # costs time quadratic in what a case keeps live, so a case holds
-            # thousands of objects, not hundreds of thousands. The per-case
-            # wall limit is wider than the default 600 s for slow runners.
-            # `--cell rc-check` keeps out files whose `// @skip rc-check`
-            # says why they cannot run there.
-            rc-check)
-              $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --cell rc-check $FLAGS
-              $run --harness harness-bin/rc-check/coil-test memory generics -- --engine native -O 0 --wall-timeout 1200 --cell rc-check $FLAGS
-              COIL_CODE_IMAGE_CHECK=1 $run --harness harness-bin/rc-check/coil-test memory -- --engine native --wall-timeout 1200 --cell rc-check $FLAGS
-              $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --cell rc-check $FLAGS
-              # And the frames parked on the heap, as on wasm.
-              COIL_NO_FIBERS=1 $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --cell rc-check $FLAGS ;;
-            # Every corpus on native code (`docs/internals/native.md`). Each
-            # run also records the bodies native code refused
-            # (`scripts/native_inventory.py`, next step). Every program goes
-            # through a code image and runs from the copy, as a code cache
-            # hit would: the `default` cells run compiled code as it is.
-            native) mkdir -p target && COIL_CODE_IMAGE_CHECK=1 COIL_NATIVE_INVENTORY="$PWD/target/native-inventory.tsv" $run -- --engine native $FLAGS ;;
-            # Every corpus on the MIR interpreter: raw MIR at `-O 0`, the
-            # reference the optimized engines are compared against
-            # (`docs/internals/mir-interp.md`).
-            # Every body also goes through the MIR archive format and must
-            # come back equal: the run uses the copy.
-            mir) COIL_MIR_ARCHIVE_CHECK=1 $run -- --engine mir $FLAGS ;;
-            # And each level above it, on the MIR native code compiles: a
-            # failure here and not in `mir` is a pass's.
-            # With the MIR verifier on after every pass (see `mir-verify`):
-            # it costs about 1% and names the pass.
-            mir-opt) for level in 1 2 3 s g; do COIL_MIR_VERIFY=1 $run -- --engine mir -O $level --cell mir-verify $FLAGS; done ;;
-            # Generators and tasks parked on the heap instead of on fibers:
-            # what wasm runs, where a failure is harder to read.
-            mir-parked) COIL_NO_FIBERS=1 $run -- --engine mir $FLAGS ;;
-            # No per-type clones: every generic call takes its shared body
-            # (dictionaries, boxed words), which the default cells reach
-            # only past the clone budget. A file's own
-            # `// @flags --clone-budget N` still wins. `--cell` names the
-            # run for the `// @xfail clone-budget-0 #issue` header lines:
-            # those files must fail, and one that passes fails the cell.
-            # The MIR verifier (`MirFunc::verify`, `verify_dominance`) on every
-            # body as lowered and after each MIR pass, which only debug
-            # builds run otherwise: a pass that breaks SSA is a hang or a
-            # wrong value in a release build (#2422). A violation panics,
-            # naming the pass, the function and the file, and ends that
-            # corpus's process, so a file with a filed violation is kept out
-            # with `// @skip mir-verify #issue`. `mir-opt` runs the other
-            # levels this way.
-            mir-verify)
-              for engine in native mir; do
-                COIL_MIR_VERIFY=1 $run -- --engine $engine --cell mir-verify $FLAGS
-              done ;;
-            # Every program with a `main` (corpus, examples, perf benches)
-            # as its own process with `--auto-par on` and `--auto-par off`,
-            # on 8 workers and both engines: stdout, stderr and the exit
-            # code must be the same. `// @skip auto-par <why>` keeps out a
-            # program whose output depends on time or scheduling, and
-            # `// @xfail auto-par #issue` lists a known difference.
-            auto-par) python3 scripts/auto_par_diff.py --bin harness-bin -- $FLAGS ;;
-            clone-budget-0)
-              for engine in native mir; do
-                $run -- --engine $engine --clone-budget 0 --cell clone-budget-0 $FLAGS
-              done ;;
-          esac
-
-      # Native code takes every body, and a packaged program builds.
-      - name: Native inventory
-        if: matrix.variant == 'native' && always()
-        run: |
-          mkdir -p target/native-hello
-          printf 'use io::sync::println;\nfn main() {\n    let _ = println("hello");\n}\n' > target/native-hello/hello.coil
-          COIL_RT_LIB=harness-bin/libcoil.a harness-bin/coil package --root .deps/coil-stdlib/src \
-            target/native-hello/hello.coil -o target/native-hello/hello
-          ls -l target/native-hello/hello
-          python3 scripts/native_inventory.py target/native-inventory.tsv --max refused=0 --max failed=0
+      - name: Language harness (${{ matrix.variant }}, ${{ env.MODE }})
+        run: scripts/ci_harness.sh ${{ matrix.variant }}
 
       - uses: actions/upload-artifact@v4
         if: matrix.variant == 'native' && always()
@@ -552,67 +355,40 @@ jobs:
           path: target/native-inventory.tsv
           retention-days: 14
 
-      # The examples in the builtin doc stubs (compiler/src/builtin_docs/)
-      # and the embedded modules (compiler/src/prelude/, such as `task`),
-      # which no test file imports. `-A`: they show exit and FFI too.
-      - name: Builtin doc-tests (${{ matrix.variant }}, ${{ matrix.mode }})
-        if: matrix.variant == 'default' || matrix.variant == 'O0'
-        run: |
-          for docs in compiler/src/builtin_docs compiler/src/prelude; do
-            harness-bin/coil test --doc-tests-only -A ${{ matrix.variant == 'O0' && '-O 0' || '' }} \
-              --root examples/src --root .deps/coil-stdlib/src "$docs" || exit 1
-          done
-
       - uses: actions/upload-artifact@v4
         # `cancelled()`: a job cut off by `timeout-minutes` still uploads
         # the per-corpus logs (which corpus hung, and the seed).
         if: failure() || cancelled()
         with:
-          name: harness-logs-${{ matrix.os }}-${{ matrix.mode }}-${{ matrix.variant }}
+          name: harness-logs-${{ env.MODE }}-${{ matrix.variant }}
           path: target/corpora
           retention-days: 7
 
   harness-release:
-    name: harness ${{ matrix.variant }} (${{ matrix.mode }}, ${{ matrix.os }})
+    name: harness ${{ matrix.variant }} (release, ubuntu-latest)
     needs: harness-build-release
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
         mode: [release]
         # Native code runs in release only: a debug cell would test the
         # same Cranelift output at a fraction of the speed.
-        variant: [default, O0, leak-smoke, native, mir, mir-opt, mir-parked, mir-verify, clone-budget-0, auto-par]
-    env: *harness-env
-    steps: *harness-steps
-
-  # The count check runs in release only, as GC stress did: its debug
-  # cells took over 30 minutes even split in three (#2131).
-  harness-rc-check:
-    name: harness ${{ matrix.variant }} (${{ matrix.mode }}, ${{ matrix.os }})
-    needs: harness-build-rc-check
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        mode: [release]
-        variant: [rc-check]
+        variant: [default, O0, leak-smoke, native, mir]
     env: *harness-env
     steps: *harness-steps
 
 
   # coil for wasm32-wasip1, the build the website playground runs in the
-  # browser: clippy for that target, then every corpus under Node's WASI,
-  # then programs packaged for it (`coil package --target wasm32-wasip1`).
-  # Files that need sockets or symlinks say so (`// @needs`) and are skipped.
+  # browser: clippy for that target, then every corpus under Node's WASI
+  # (generators and tasks on parked frames), then programs packaged for it
+  # (`coil package --target wasm32-wasip1`). Files that need sockets or
+  # symlinks say so (`// @needs`) and are skipped.
   wasm:
     name: wasm (wasm32-wasip1)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - *pick-stdlib
@@ -675,8 +451,7 @@ jobs:
           retention-days: 7
 
 
-  # Every Linux job green. Stage 2 waits on this one job instead of listing
-  # all of stage 1 in each `needs:`.
+  # Every Linux job green.
   linux-ok:
     name: linux ok
     if: always()
@@ -688,10 +463,8 @@ jobs:
       - test-release
       - harness-build-debug
       - harness-build-release
-      - harness-build-rc-check
       - harness-debug
       - harness-release
-      - harness-rc-check
       - wasm
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -708,16 +481,19 @@ jobs:
           fi
 
 
-  # ──────────────────────── stage 2: Windows and macOS ────────────────────────
+  # ────────────────────────────────── Windows ──────────────────────────────────
   #
-  # Each job needs `linux-ok` (it is skipped when Linux fails) and, on a pull
-  # request, runs only once the PR is out of draft.
+  # Each job needs clippy and fmt (a change that does not build or lint is
+  # not worth a Windows runner) and, on a pull request, runs only once the PR
+  # is out of draft. MinGW host matches release-binaries (COI-100/102): MSVC
+  # cannot link the MSYS2 libffi package. The corpus-wide tests run on
+  # Windows in ci-extended.yml.
 
   # `cfg(windows)` host code (machine io / fs / reactor / threads) is only
   # linted here.
   clippy-windows-gnu:
     name: clippy (windows-gnu)
-    needs: linux-ok
+    needs: [clippy, fmt]
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-latest
     timeout-minutes: 45
@@ -766,21 +542,17 @@ jobs:
           cargo clippy --workspace --lib --tests --bins -- -D warnings
 
 
-  # MinGW host matches release-binaries (COI-100/102): MSVC cannot link the
-  # MSYS2 libffi package. Keep this on PRs so Unix-only host APIs fail
-  # here instead of only on the main-only zip cell.
-  #
-  # Windows is split three ways (the workspace suite, the two corpus-wide
-  # tests, the `.coil` harness), each with its own runner and time limit:
-  # in one job they took 37 minutes, most of it the suite and the harness
-  # one after the other. All three restore the `test` job's cargo cache;
-  # only `test` saves it.
+  # The workspace suite in the same two halves as on Linux.
   test-windows-gnu:
-    name: test (windows-gnu, default)
-    needs: linux-ok
+    name: test (windows-gnu, ${{ matrix.shard }}/2)
+    needs: [clippy, fmt]
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - *pick-stdlib
@@ -809,70 +581,40 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-windows-ucrt-default
+          save-if: ${{ matrix.shard == 2 }}
 
-      - &build-windows-gnu
-        name: Build all CLI binaries
+      - name: Build all CLI binaries
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          rustc -vV
-          command -v make
-          command -v cmp
           cargo build
 
-      - name: Workspace tests (default)
+      - name: Workspace tests (${{ matrix.shard }}/2)
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           # shellcheck disable=SC2086 # CORPUS_TESTS_SKIP is a word list
-          cargo test --workspace --lib --tests --bins -- $CORPUS_TESTS_SKIP
+          scripts/ci_test.sh ${{ matrix.shard }} $CORPUS_TESTS_SKIP
 
       - name: Showcase project tests
+        if: matrix.shard == 2
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           BIN=./target/debug/coil.exe bash ./examples/projects/run-tests.sh
 
-  test-corpus-windows-gnu:
-    name: test corpus (windows-gnu)
-    needs: linux-ok
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: windows-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - *pick-stdlib
-      - *checkout-stdlib
-      - *msys2
-      - *msys2-pkgconfig
-      - *rust-windows-gnu
-      - *verify-host-triple
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci-windows-ucrt-default
-          save-if: false
-
-      - name: HIR and coil fmt round trip over the corpus
-        shell: msys2 {0}
-        run: |
-          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
-          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          cargo test -p compiler --test hir_corpus
-          cargo test -p parser --test fmt_round_trip
-
+  # Every corpus through `coil test`, built with the `ci-debug` profile
+  # (debug assertions at opt-level 1, as the Linux debug cell).
   harness-windows-gnu:
     name: harness default (debug, windows-gnu)
-    needs: linux-ok
+    needs: [clippy, fmt]
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - *pick-stdlib
@@ -885,8 +627,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-windows-ucrt-default
-          save-if: false
+          shared-key: ci-windows-ucrt-harness
 
       - name: Build coil and coil-test
         shell: msys2 {0}
@@ -894,65 +635,19 @@ jobs:
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          cargo build --bin coil --bin coil-test
+          cargo build --profile ci-debug --bin coil --bin coil-test
 
       - name: Language harness (`coil test`)
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          ./target/debug/coil.exe test --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src
-
-
-  test-macos:
-    name: test (${{ matrix.os }})
-    needs: linux-ok
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest]
-    steps: *test-steps
-
-  harness-build-macos:
-    name: harness build (${{ matrix.mode }}, ${{ matrix.os }})
-    needs: linux-ok
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      # macOS runners are capped: with `test` this holds three at a time.
-      max-parallel: 2
-      matrix:
-        os: [macos-latest]
-        mode: [debug, release, rc-check]
-    steps: *harness-build-steps
-
-  # macOS (aarch64): the native code and its runtime calls are per
-  # target, the compiler settings are not.
-  harness-macos:
-    name: harness ${{ matrix.variant }} (${{ matrix.mode }}, ${{ matrix.os }})
-    needs: harness-build-macos
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest]
-        mode: [debug, release]
-        variant: [default, rc-check]
-        exclude:
-          - { mode: debug, variant: rc-check }
-    env: *harness-env
-    steps: *harness-steps
+          ./target/ci-debug/coil.exe test --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src
 
 
   # The one check for branch protection to require. Green when Linux is
   # green and either every Windows job is green or, on a draft PR, they were
-  # skipped. macOS is left out (see the top of this file).
+  # skipped.
   ci-ok:
     name: ci ok
     if: always()
@@ -960,7 +655,6 @@ jobs:
       - linux-ok
       - clippy-windows-gnu
       - test-windows-gnu
-      - test-corpus-windows-gnu
       - harness-windows-gnu
     runs-on: ubuntu-latest
     timeout-minutes: 5

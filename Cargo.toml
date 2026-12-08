@@ -67,6 +67,13 @@ panic = "abort"
 strip = true
 # debug = 1
 
+# CI's debug harness cells (scripts/ci_harness_build.sh debug): what a debug
+# build checks (debug assertions, overflow checks, the MIR verifier after every
+# pass) at opt-level 1, so the corpus runs several times faster.
+[profile.ci-debug]
+inherits = "dev"
+opt-level = 1
+
 [profile.branch_misses]
 inherits="release"
 debug = 2
