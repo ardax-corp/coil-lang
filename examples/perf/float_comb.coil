@@ -21,7 +21,16 @@ fn zeros(int n) -> Vec<float> {
     return v;
 }
 
-fn comb(St st, int at, int len, int idx0, int frames, float undamp, float damp1, float feedback) -> int {
+fn comb(
+    St st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float undamp,
+    float damp1,
+    float feedback,
+) -> int {
     let buf = mut st.buf;
     let xs = mut st.xs;
     let acc = mut st.acc;

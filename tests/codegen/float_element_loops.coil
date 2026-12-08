@@ -44,7 +44,16 @@ fn zeros64(int n) -> Vec<float> {
 
 // A Freeverb comb filter: a loop-carried `store`, two reads and a write of
 // the delay line, a read-modify-write of the output, a denormal flush.
-fn comb32(Delay32 st, int at, int len, int idx0, int frames, float32 undamp, float32 damp1, float32 feedback) -> int {
+fn comb32(
+    Delay32 st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float32 undamp,
+    float32 damp1,
+    float32 feedback,
+) -> int {
     let buf = mut st.buf;
     let xs = mut st.xs;
     let acc = mut st.acc;
@@ -70,7 +79,16 @@ fn comb32(Delay32 st, int at, int len, int idx0, int frames, float32 undamp, flo
     return idx;
 }
 
-fn comb32_ref(Delay32 st, int at, int len, int idx0, int frames, float32 undamp, float32 damp1, float32 feedback) -> int {
+fn comb32_ref(
+    Delay32 st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float32 undamp,
+    float32 damp1,
+    float32 feedback,
+) -> int {
     let buf = mut st.buf;
     let xs = mut st.xs;
     let acc = mut st.acc;
@@ -96,7 +114,16 @@ fn comb32_ref(Delay32 st, int at, int len, int idx0, int frames, float32 undamp,
     return idx;
 }
 
-fn comb64(Delay64 st, int at, int len, int idx0, int frames, float undamp, float damp1, float feedback) -> int {
+fn comb64(
+    Delay64 st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float undamp,
+    float damp1,
+    float feedback,
+) -> int {
     let buf = mut st.buf;
     let xs = mut st.xs;
     let acc = mut st.acc;
@@ -122,7 +149,16 @@ fn comb64(Delay64 st, int at, int len, int idx0, int frames, float undamp, float
     return idx;
 }
 
-fn comb64_ref(Delay64 st, int at, int len, int idx0, int frames, float undamp, float damp1, float feedback) -> int {
+fn comb64_ref(
+    Delay64 st,
+    int at,
+    int len,
+    int idx0,
+    int frames,
+    float undamp,
+    float damp1,
+    float feedback,
+) -> int {
     let buf = mut st.buf;
     let xs = mut st.xs;
     let acc = mut st.acc;
@@ -263,7 +299,10 @@ test("float32 parameters round as C float") {
     let v: Vec<float32> = [0.1, 0.2, 0.3];
     let k: float32 = 0.7;
     assert!(scaled_sum(v, k).show() == "0.42000002");
-    assert!((scaled_sum(v, k) as float) == ((((0.1 as float32) * k + (0.2 as float32) * k) + (0.3 as float32) * k) as float));
+    assert!(
+        (scaled_sum(v, k) as float) ==
+        ((((0.1 as float32) * k + (0.2 as float32) * k) + (0.3 as float32) * k) as float),
+    );
 }
 
 fn scaled_sum(Vec<float32> v, float32 k) -> float32 {

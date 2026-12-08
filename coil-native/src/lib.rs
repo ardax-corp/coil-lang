@@ -1159,7 +1159,7 @@ fn define_all<M: Module>(
     }
     // Last, so the program's functions keep the addresses (and alignment)
     // they have without the wrappers.
-    define_quiet_helpers(module, &ids, recorder.as_deref_mut())?;
+    define_quiet_helpers(module, &ids, recorder)?;
     Ok(Ok((ids, defined, sites)))
 }
 
