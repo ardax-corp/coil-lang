@@ -157,6 +157,7 @@ fn request_stop(stop: Stop) {
 /// End the process as `stop` says.
 fn end(stop: Stop) -> ! {
     use std::io::Write;
+    crate::process::stop_tied_children();
     crate::io::flush_open_captures();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
