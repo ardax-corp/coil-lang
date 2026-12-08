@@ -11,6 +11,7 @@ pub const MODULE_SOURCES: &[(&str, &str)] = &[
     ("prelude::math", include_str!("builtin_docs/prelude/math.coil")),
     ("prelude::task", include_str!("builtin_docs/prelude/task.coil")),
     ("prelude::process", include_str!("builtin_docs/prelude/process.coil")),
+    ("prelude::signal", include_str!("builtin_docs/prelude/signal.coil")),
     ("prelude::thread", include_str!("builtin_docs/prelude/thread.coil")),
     ("prelude::ffi", include_str!("builtin_docs/prelude/ffi.coil")),
     ("prelude::hash", include_str!("builtin_docs/prelude/hash.coil")),

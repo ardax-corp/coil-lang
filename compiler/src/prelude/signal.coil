@@ -1,0 +1,191 @@
+// Process signals: run a handler when the program gets Ctrl+C, `SIGTERM`
+// or another signal, and stop it cleanly, its `defer`s run. Embedded in
+// the compiler as module `signal`; the natives are in
+// `machine/src/signals.rs` (docs/internals/signals.md).
+use prelude::signal::{signal_on, signal_remove, signal_stopping, signal_number};
+
+/// A signal a handler can be registered for. Windows has only
+/// `Interrupt` (Ctrl+C), `Quit` (Ctrl+Break), `Hangup` (the console
+/// closing) and `Terminate` (logoff or shutdown).
+#[derive(Show, Eq)]
+enum Signal {
+    /// `SIGINT`: Ctrl+C in a terminal.
+    Interrupt,
+    /// `SIGTERM`: a polite request to end (`kill`, a service manager).
+    Terminate,
+    /// `SIGHUP`: the terminal went away.
+    Hangup,
+    /// `SIGQUIT`: Ctrl+\ in a terminal (Ctrl+Break on Windows).
+    Quit,
+    /// `SIGUSR1`: means what the program says it means.
+    User1,
+    /// `SIGUSR2`: means what the program says it means.
+    User2,
+    /// `SIGWINCH`: the terminal changed size.
+    WindowChange,
+    /// `SIGCHLD`: a child process ended or stopped.
+    Child,
+    /// `SIGPIPE`: a write to a pipe nobody reads.
+    Pipe,
+    /// `SIGALRM`: a timer expired.
+    Alarm,
+    /// `SIGCONT`: the process was continued after a stop.
+    Continue,
+    /// Any other signal, by this platform's number.
+    Other(int),
+}
+
+impl Signal {
+    /// This platform's number for the signal (`2` for `Interrupt`), or
+    /// `-1` when it has no such signal.
+    pub fn number() -> int {
+        return match self {
+            Interrupt => signal_number(0),
+            Terminate => signal_number(1),
+            Hangup => signal_number(2),
+            Quit => signal_number(3),
+            User1 => signal_number(4),
+            User2 => signal_number(5),
+            WindowChange => signal_number(6),
+            Child => signal_number(7),
+            Pipe => signal_number(8),
+            Alarm => signal_number(9),
+            Continue => signal_number(10),
+            Other(n) => n,
+        };
+    }
+}
+
+/// The signal this platform numbers `n`: a named variant when there is
+/// one, otherwise `Other(n)`.
+fn from_number(int n) -> Signal {
+    let named = [
+        Signal::Interrupt,
+        Signal::Terminate,
+        Signal::Hangup,
+        Signal::Quit,
+        Signal::User1,
+        Signal::User2,
+        Signal::WindowChange,
+        Signal::Child,
+        Signal::Pipe,
+        Signal::Alarm,
+        Signal::Continue,
+    ];
+    let i = 0;
+    while i < named.len() {
+        if signal_number(i) == n {
+            return named[i];
+        }
+        i += 1;
+    }
+    return Signal::Other(n);
+}
+
+/// What the program does after a handler ran.
+#[derive(Show, Eq)]
+enum Action {
+    /// Keep running, as if the signal had not come.
+    Continue,
+    /// Stop: every running function returns early, its `defer`s run, and
+    /// the process exits with this code once `main` has unwound.
+    Exit(int),
+    /// Stop as `Exit` does, then end the process the way the signal ends
+    /// it without a handler (a shell sees `130` for Ctrl+C).
+    Default,
+}
+
+/// Why a handler could not be registered.
+#[derive(Show, Eq)]
+enum SignalError {
+    /// The signal cannot be handled: `SIGKILL`, `SIGSTOP`, or a fault
+    /// (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`).
+    Forbidden,
+    /// This platform has no such signal, or no signals at all (wasm).
+    Unsupported,
+    /// Something other than Coil handles the signal (the program that
+    /// embeds Coil installed its own handler).
+    InUse,
+}
+
+/// A registered handler; `remove` unregisters it. Dropping it does not.
+class Handler {
+    __token: int,
+}
+
+impl Handler {
+    /// Stop running the handler. When it was the signal's last, the signal
+    /// gets back the behaviour it had before the first handler.
+    pub fn remove() {
+        signal_remove(self.__token);
+    }
+}
+
+fn __action_code(Action a) -> int {
+    return match a {
+        Action::Continue => -1,
+        Action::Default => -2,
+        // An exit code is 0..255 everywhere a shell reads it.
+        Action::Exit(code) => code & 255,
+    };
+}
+
+/// Run `handler` each time `sig` arrives, until `Handler::remove`.
+///
+/// The handler runs on a runtime thread of its own, never inside the
+/// interrupted code, so it may allocate, print, take locks and send on
+/// channels. Like a `thread::spawn` body it sees copies of what it captures
+/// and of the module's `let` values as they were at registration. Its result
+/// says what happens next: `Action::Continue` keeps the program running;
+/// `Action::Exit(code)` and `Action::Default` stop it: every running
+/// function returns early at its next call or loop iteration, each runs its
+/// `defer`s, and once `main` has unwound the process ends. A second signal
+/// while it unwinds ends the process at once.
+///
+/// More than one handler may be registered for a signal: they run in
+/// registration order.
+///
+/// # Errors
+///
+/// `Err(SignalError::Forbidden)` for a signal that cannot be handled,
+/// `Unsupported` for one this platform does not have, `InUse` when
+/// something else installed a handler for it.
+///
+/// # Examples
+///
+/// ```no_run
+/// use signal::{Signal, Action};
+/// use io::sync::println;
+/// fn main() {
+///     signal::on(Signal::Interrupt, fn (Signal s) => Action::Default)?;
+///     defer { println("cleaned up"); }
+///     // ... work that Ctrl+C may interrupt ...
+/// }
+/// ```
+fn on(Signal sig, fn(Signal) -> Action handler) -> Result<Handler, SignalError> {
+    let n = sig.number();
+    if n < 0 {
+        return Result::Err(SignalError::Unsupported);
+    }
+    let token = signal_on(
+        n,
+        fn (int got) use (handler) => __action_code(handler(from_number(got))),
+    );
+    if token == -1 {
+        return Result::Err(SignalError::Forbidden);
+    }
+    if token == -3 {
+        return Result::Err(SignalError::InUse);
+    }
+    if token < 0 {
+        return Result::Err(SignalError::Unsupported);
+    }
+    return Result::Ok(new Handler(token));
+}
+
+/// Whether a handler stopped the program and it is unwinding: a long
+/// computation may check it to end early. Calls and loops return early by
+/// themselves; this is for code that wants to say why.
+fn stopping() -> bool {
+    return signal_stopping();
+}
