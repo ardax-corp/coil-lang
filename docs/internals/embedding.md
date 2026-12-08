@@ -349,6 +349,13 @@ coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects
   `<optimized out>`: at `-O2` that is common, and a function inlined into
   another has no frame of its own (its locals are not described); `-Og`
   keeps more.
+- **Signals.** The runtime installs no signal handler a program did not
+  ask for. A host that owns a signal and wants Coil handlers to see it
+  calls `coil_signal_forward(sig)`, then `coil_signal_deliver(sig)` from
+  its own handler (async-signal-safe). A Coil handler's stop unwinds the
+  running calls, `defer`s included, and leaves the process to the host:
+  `coil_signal_stop_status()` is the exit status it asked for, or -1
+  (docs/internals/signals.md, "Embedding hosts").
 - **Not yet.** Object fields and string contents (the layouts are the
   runtime's; a pretty-printer could read them), the locals of inlined
   calls, and `coil debug` attached to a host's runtime.
