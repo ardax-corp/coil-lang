@@ -5864,6 +5864,17 @@ impl Lower<'_> {
     /// A plain call: `CALL` of the entry label HIR emission used, with the
     /// word ABI of the argument and result types (a pair as two words).
     fn call(&mut self, id: HirId, args: &[HirId]) -> Result<Val, Refusal> {
+        // A `panic` (never type) argument fits any parameter: the
+        // arguments before it run for their effects, it panics, and the
+        // call is never made (#3098).
+        if args.iter().any(|&a| self.expr_ty(a).is_some_and(|t| matches!(strip_readonly(t), Ty::Never))) {
+            for &arg in args {
+                if !self.effect(arg)? {
+                    return Ok(Val::Never);
+                }
+            }
+            return Err("call argument type".into());
+        }
         if let Some(lane_call) = self.lane_call_of(id)
             && lane_call != HirLaneCall::Thunk
         {
