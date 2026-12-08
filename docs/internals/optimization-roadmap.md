@@ -33,9 +33,10 @@ listed under the prove rule below.
 ## MIR passes
 
 `specialize::optimize_mir` (`compiler/src/mir/specialize.rs`) runs these in
-order on each body native code takes (`native_capture`). A generator, a body
-with a cleanup pad, a debugger's or a coverage build's body keeps its MIR as
-lowered, and the MIR interpreter's reference capture runs no pass.
+order on each body native code takes (`native_capture`). A generator, a
+debugger's or a coverage build's body keeps its MIR as lowered, and the MIR
+interpreter's reference capture runs no pass. A body with a `defer` takes them
+(#3201).
 
 | Pass | Module | Runs when |
 |------|--------|-----------|

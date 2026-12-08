@@ -38,8 +38,8 @@ each engine and level says something different:
 | `-O1` | HIR small inlining; SCCP, InstCombine, DestProp, `sroa`, `phi_sroa` |
 | `-O2`, `-O3`, `-Os` | The HIR passes of the level; every MIR pass |
 
-Generators, bodies with a cleanup pad and debugger or coverage builds keep their
-MIR as lowered at every level, as for native code.
+Generators and debugger or coverage builds keep their MIR as lowered at every
+level, as for native code.
 
 What still happens to any body is lowering, not optimization: `native_expand`
 writes some host calls out as MIR in every capture.

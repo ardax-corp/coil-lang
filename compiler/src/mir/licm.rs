@@ -619,6 +619,10 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool) -> usize {
     let fx = loop_effects(func, lp);
     let guard = guard_shape(func, lp);
     let every = guard.as_ref().map(|g| every_iteration(func, lp, g.body)).unwrap_or_default();
+    // A cleanup pad reads the homes the loop stores (a `defer` armed in
+    // it): what may panic stays behind those stores, in the loop.
+    let pad_stores = func.cleanup.is_some()
+        && func.blocks.iter().filter(|b| lp.blocks.contains(&b.id)).flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::HomeStore { .. }));
     let consts: std::collections::HashMap<ValueId, i64> = func
         .blocks
         .iter()
@@ -703,7 +707,7 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool) -> usize {
                     // In the header, ahead of anything observable: the loop
                     // computes it whenever it is entered.
                     Motion::Traps if !behind && b.id == lp.header && nothing_observable_before(func, &b.insts[..idx]) => Some(false),
-                    Motion::Traps if numeric && guard.is_some() && every.contains(&b.id) => Some(true),
+                    Motion::Traps if numeric && guard.is_some() && every.contains(&b.id) && !pad_stores => Some(true),
                     Motion::Traps => None,
                     Motion::Free if behind => numeric.then_some(true),
                     Motion::Free => Some(false),
@@ -1532,6 +1536,23 @@ bb3:
         let Some(Terminator::Br { cond, taken, .. }) = f.block(*pre).term else { panic!("guarded: {f}") };
         assert_eq!(taken, at);
         assert!(f.block(*pre).insts.iter().any(|i| matches!(i, MirInst::Cmp { dest, lhs, rhs, .. } if *dest == cond && *lhs == ValueId(2) && *rhs == ValueId(0))));
+    }
+
+    #[test]
+    fn trap_stays_behind_a_home_store_a_pad_reads() {
+        // A `defer` armed in the loop stores its flag's home; a panic after
+        // it runs the `defer` through the cleanup pad (#3201).
+        let mut f = counted("v0: i64, v1: i64", "    v10 = bconst true\n    v6 = call.i64 7 v1");
+        f.pure_calls.insert(ValueId(6));
+        f.homes.push(MirTy::Bool);
+        let token = ValueId(f.types.len() as u32);
+        f.types.push(MirTy::Bool);
+        let body = f.blocks.iter_mut().find(|b| b.id == BlockId(2)).expect("the loop body");
+        body.insts.insert(1, MirInst::HomeStore { dest: token, home: 0, value: ValueId(10) });
+        f.cleanup = Some(Box::new(f.clone()));
+        licm(&mut f, false);
+        f.verify().unwrap();
+        assert_eq!(in_loop(&f, |i| matches!(i, MirInst::Call { .. })), 1, "the call stays in the loop: {f}");
     }
 
     #[test]

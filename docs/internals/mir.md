@@ -18,8 +18,10 @@ here serves both. A body MIR cannot take is an internal error (`finalize_bodies`
    writes some host calls out as MIR
    ([native.md](native.md#vec-natives-written-out-as-mir)).
 
-Generators, bodies with a cleanup pad, and debugger or coverage builds keep their
-MIR as lowered (`optimizable`). A coverage build's bodies get a `Probe` per source
+Generators and debugger or coverage builds keep their MIR as lowered
+(`optimizable`). A body with a `defer` takes the passes: its cleanup pad reads only
+the homes the body stores, a `HomeStore` is a barrier no pass moves code across, and
+LICM leaves code that may panic in a loop that stores a home (#3201). A coverage build's bodies get a `Probe` per source
 location (`mir::coverage`).
 
 | Piece | Role |
