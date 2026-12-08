@@ -380,3 +380,61 @@ fn main() {{
         assert!(free_alive, "a child without stop_with_parent was ended");
     }
 }
+
+/// `ignore` makes the OS discard a signal; `reset` gives it its default
+/// action back, which ends the program by the signal.
+#[test]
+fn ignore_discards_a_signal_and_reset_restores_its_default() {
+    let dir = scratch("ignore_reset");
+    let src = r#"use signal::{Signal, Action};
+use io::sync::println;
+use clock::sleep_ms;
+
+fn main() {
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(3));
+    signal::ignore(Signal::Interrupt)?;
+    let _ = println("ready");
+    sleep_ms(600);
+    let _ = println("still running");
+    signal::reset(Signal::Interrupt)?;
+    sleep_ms(30000);
+    let _ = println("not reached");
+}
+"#;
+    // The first INT lands while it is ignored, the second after the reset.
+    let (out, status) = run(&dir, src, &["INT", "INT"], Duration::from_millis(1200));
+    assert_eq!(out, "still running\n");
+    assert_eq!(status.signal(), Some(SIGINT), "{status:?}");
+}
+
+/// `on_each` registers one handler for several signals; `exit_code` is the
+/// status a shell reports.
+#[test]
+fn on_each_handles_every_listed_signal() {
+    let dir = scratch("on_each");
+    let src = r#"use signal::{Signal, Action};
+use io::sync::println;
+use clock::sleep_ms;
+use string::format;
+
+fn main() {
+    let hs = signal::on_each(
+        [Signal::Interrupt, Signal::Terminate],
+        fn (Signal s) => Action::Exit(s.exit_code() - 100),
+    )?;
+    let refused = match signal::on_each([Signal::Hangup, Signal::Other(9)], fn (Signal s) => Action::Continue) {
+        Result::Ok(_) => "registered",
+        Result::Err(e) => format("%v", e),
+    };
+    let info = format("%i %v %i", hs.len(), refused, Signal::Interrupt.exit_code());
+    defer use (info) {
+        let _ = println(info);
+    }
+    let _ = println("ready");
+    sleep_ms(30000);
+}
+"#;
+    let (out, status) = run(&dir, src, &["TERM"], Duration::ZERO);
+    assert_eq!(out, "2 SignalError::Forbidden 130\n");
+    assert_eq!(status.code(), Some(128 + 15 - 100), "{status:?}");
+}
