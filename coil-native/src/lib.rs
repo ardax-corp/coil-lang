@@ -1070,7 +1070,6 @@ fn define_all<M: Module>(
         define_callbacks(module, cb, recorder.as_deref_mut())?;
     }
     define_rc_last(module, &ids, recorder.as_deref_mut())?;
-    define_quiet_helpers(module, &ids, recorder.as_deref_mut())?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -1158,6 +1157,9 @@ fn define_all<M: Module>(
             r.add(func);
         }
     }
+    // Last, so the program's functions keep the addresses (and alignment)
+    // they have without the wrappers.
+    define_quiet_helpers(module, &ids, recorder.as_deref_mut())?;
     Ok(Ok((ids, defined, sites)))
 }
 
