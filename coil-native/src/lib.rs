@@ -12115,6 +12115,55 @@ mod tests {
         assert!(check_target_cpu(&TargetCpu::Baseline, Some("sparc-sun-solaris")).is_err());
     }
 
+    /// An object of functions returning `0..n` (code of a few bytes each,
+    /// so at the least alignment they would pack at odd offsets), from `isa`.
+    fn tiny_functions_object(isa: cranelift_codegen::isa::OwnedTargetIsa, n: i64) -> Vec<u8> {
+        let builder = cranelift_object::ObjectBuilder::new(isa, "align", default_libcall_names()).unwrap();
+        let mut module = cranelift_object::ObjectModule::new(builder);
+        let mut fbc = FunctionBuilderContext::new();
+        for i in 0..n {
+            let mut ctx = module.make_context();
+            ctx.func.signature.returns.push(AbiParam::new(types::I64));
+            let id = module.declare_function(&format!("tiny_{i}"), Linkage::Export, &ctx.func.signature).unwrap();
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            let v = b.ins().iconst(types::I64, i);
+            b.ins().return_(&[v]);
+            b.seal_all_blocks();
+            b.finalize(module.isa().frontend_config());
+            module.define_function(id, &mut ctx).unwrap();
+        }
+        module.finish().emit().unwrap()
+    }
+
+    #[test]
+    fn functions_start_on_a_cache_line() {
+        use cranelift_object::object::{Object, ObjectSymbol};
+        // #3182: functions were placed at the least alignment their code
+        // needs (one byte on x64), so a change to one moved the loops of
+        // every function after it within the cache lines.
+        let isas = [
+            aot_isa(&TargetCpu::Baseline, None).unwrap(),
+            aot_isa(&TargetCpu::Baseline, Some("x86_64-unknown-linux-gnu")).unwrap(),
+            aot_isa(&TargetCpu::Baseline, Some("aarch64-unknown-linux-gnu")).unwrap(),
+            aot_isa(&TargetCpu::Baseline, Some("x86_64-pc-windows-gnu")).unwrap(),
+            aot_isa(&TargetCpu::Baseline, Some("aarch64-apple-darwin")).unwrap(),
+        ];
+        assert!(1u64 << jit_isa().unwrap().flags().log2_min_function_alignment() >= 64, "JIT functions start on a cache line");
+        for isa in isas {
+            let name = isa.triple().to_string();
+            let align = u64::from(isa.function_alignment().preferred).max(64);
+            let bytes = tiny_functions_object(isa, 5);
+            let obj = cranelift_object::object::File::parse(&*bytes).unwrap();
+            let tiny: Vec<_> = obj.symbols().filter(|s| s.name().is_ok_and(|n| n.trim_start_matches('_').starts_with("tiny_"))).collect();
+            assert_eq!(tiny.len(), 5, "{name}");
+            for s in tiny {
+                assert_eq!(s.address() % align, 0, "{name}: {} at {:#x}", s.name().unwrap(), s.address());
+            }
+        }
+    }
+
     #[test]
     fn target_cpu_names_a_cpu_or_feature_level() {
         if cfg!(target_arch = "x86_64") {
