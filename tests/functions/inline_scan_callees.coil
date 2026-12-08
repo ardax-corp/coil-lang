@@ -1,0 +1,113 @@
+// Scans (one read-only loop that stops on what it reads, or at a bound
+// the caller gives) splice at any call, in a loop or not, and a call in an
+// `else if` condition splices under the outer `else`. Each keeps its
+// callee's outcome: where the scan stopped, the fields it wrote, and which
+// branch ran.
+use tests::assert;
+use string::to_bytes;
+
+class Cursor {
+    pub src: Vec<byte>,
+    pub pos: int,
+    pub lines: int,
+}
+
+impl Cursor {
+    pub fn skip_spaces() {
+        while self.pos < self.src.len() && self.src[self.pos] == " " {
+            self.pos = self.pos + 1;
+        }
+    }
+
+    pub fn advance_to(int j) {
+        let i = self.pos;
+        while i < j {
+            if self.src[i] == "\n" {
+                self.lines = self.lines + 1;
+            }
+            i = i + 1;
+        }
+        self.pos = j;
+    }
+}
+
+fn digits_end(Vec<byte> b, int i) -> int {
+    while i < b.len() {
+        let c = b[i];
+        if c < "0" || c > "9" {
+            break;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn is_digit(byte c) -> bool {
+    return c >= "0" && c <= "9";
+}
+
+fn classify(Vec<byte> b) -> int {
+    let i = 0;
+    let n = 0;
+    while i < b.len() {
+        if b[i] == "." {
+            n = n + 100;
+        } else if is_digit(b[i]) {
+            n = n + 1;
+        } else if b[i] == "-" {
+            n = n + 10;
+        } else {
+            break;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+test("a scan outside a loop stops where it read") {
+    let c = new Cursor(to_bytes("   x  "), 0, 0);
+    c.skip_spaces();
+    assert!(c.pos == 3);
+    c.skip_spaces();
+    assert!(c.pos == 3);
+    c.pos = 4;
+    c.skip_spaces();
+    assert!(c.pos == 6);
+    c.skip_spaces();
+    assert!(c.pos == 6);
+}
+
+test("a scan to a given bound writes its fields") {
+    let c = new Cursor(to_bytes("a\nb\n\nc"), 0, 0);
+    c.advance_to(2);
+    assert!(c.lines == 1 && c.pos == 2);
+    c.advance_to(c.src.len());
+    assert!(c.lines == 3 && c.pos == 6);
+    c.advance_to(6);
+    assert!(c.lines == 3 && c.pos == 6);
+}
+
+test("a scan with a break, in and out of a loop") {
+    let b = to_bytes("12a345b");
+    assert!(digits_end(b, 0) == 2);
+    assert!(digits_end(b, 3) == 6);
+    assert!(digits_end(b, 7) == 7);
+    let i = 0;
+    let runs = 0;
+    while i < b.len() {
+        let e = digits_end(b, i);
+        if e > i {
+            runs = runs + 1;
+            i = e;
+        } else {
+            i = i + 1;
+        }
+    }
+    assert!(runs == 2);
+}
+
+test("an else-if condition call in a loop") {
+    assert!(classify(to_bytes("1.2-3x9")) == 113);
+    assert!(classify(to_bytes("")) == 0);
+    assert!(classify(to_bytes("x1")) == 0);
+}

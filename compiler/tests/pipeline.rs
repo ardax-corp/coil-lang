@@ -5356,6 +5356,114 @@ fn main() {
     assert_eq!(run_example_src(src), "1.75 4.0");
 }
 
+/// The MIR calls `caller` still makes to bodies whose name ends in `callee`.
+fn calls_left(pipeline: &Pipeline, compiled: &Compiled, caller: &str, callee: &str) -> usize {
+    let ids = body_ids(pipeline);
+    let targets: Vec<u32> = ids.iter().filter(|(n, _)| n.rsplit("::").next() == Some(callee)).map(|(_, &id)| id).collect();
+    compiled.insts(caller).filter(|i| matches!(i, MirInst::Call { target, .. } if targets.contains(&target.0))).count()
+}
+
+/// A call in an `else if` condition inside a loop splices like one in an
+/// `else { if .. }`: its arguments run under the outer `else` (`parse_float`'s
+/// `else if is_digit(b[i])`).
+#[test]
+fn else_if_condition_calls_splice_in_loops() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+fn is_d(byte c) -> bool {
+    return c >= "0" && c <= "9";
+}
+fn count(Vec<byte> b) -> int {
+    let i = 0;
+    let n = 0;
+    while i < b.len() {
+        if b[i] == "." {
+            n = n + 10;
+        } else if is_d(b[i]) {
+            n = n + 1;
+        } else {
+            break;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+fn main() {
+    let _ = write(stdout(), to_bytes(format("%i", count(to_bytes("12.34x5")))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    assert_eq!(calls_left(&pipeline, &compiled, "count", "is_d"), 0, "the `else if` call should splice");
+    assert_eq!(run_example_src(src), "14");
+}
+
+/// A small scan (one read-only loop that stops on what it reads, or at a
+/// bound it is given) splices at any call, in a loop or not; a loop over a
+/// whole collection keeps its call.
+#[test]
+fn scan_loop_callees_splice_anywhere() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+class P {
+    pub src: Vec<byte>,
+    pub pos: int,
+    pub lines: int,
+}
+impl P {
+    pub fn skip() {
+        while self.pos < self.src.len() && self.src[self.pos] == " " {
+            self.pos = self.pos + 1;
+        }
+    }
+    pub fn count_to(int j) {
+        let i = self.pos;
+        while i < j {
+            if self.src[i] == "\n" {
+                self.lines = self.lines + 1;
+            }
+            i = i + 1;
+        }
+        self.pos = j;
+    }
+}
+fn total(Vec<byte> b) -> int {
+    let s = 0;
+    let i = 0;
+    while i < b.len() {
+        s = s + (b[i] as int);
+        i = i + 1;
+    }
+    return s;
+}
+fn word(P p) -> int {
+    p.skip();
+    let start = p.pos;
+    while p.pos < p.src.len() && p.src[p.pos] != " " {
+        p.pos = p.pos + 1;
+    }
+    return p.pos - start;
+}
+fn main() {
+    let p = new P(to_bytes("  ab   c\n  def "), 0, 0);
+    let a = word(p);
+    let b = word(p);
+    p.pos = 0;
+    p.count_to(p.src.len());
+    let t = total(to_bytes("ab"));
+    let _ = write(stdout(), to_bytes(format("%i %i %i %i %i", a, b, p.lines, p.pos, t)));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    assert_eq!(calls_left(&pipeline, &compiled, "word", "skip"), 0, "a scan outside a loop should splice");
+    assert_eq!(calls_left(&pipeline, &compiled, "main", "count_to"), 0, "a loop to a given bound should splice");
+    assert!(calls_left(&pipeline, &compiled, "main", "total") > 0, "a walk over a whole vector keeps its call");
+    assert_eq!(run_example_src(src), "2 2 1 15 195");
+}
+
 /// A `#[realtime]` body inlines like any other: its entry `defer`
 /// (`realtime_exit`) reads only its token, so the calls in its loop still
 /// splice (#3186).

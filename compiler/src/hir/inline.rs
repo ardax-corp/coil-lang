@@ -48,12 +48,26 @@ pub struct Shape {
     /// where the call is paid per trip. Elsewhere the call runs once and
     /// the loop keeps its own body (and tier).
     looping: bool,
+    /// The callee is a scan ([`Shape::small_loop`]).
+    scan: bool,
 }
 
 impl Shape {
     /// The callee has a loop.
     pub fn looping(&self) -> bool {
         self.looping
+    }
+
+    /// The callee has a loop but is a scan: no bigger than
+    /// [`SMALL_LOOP_COST`], calling nothing but `len`, its one loop storing
+    /// into no array and stopping on what it reads or at a bound it is given
+    /// (`while i < b.len() && b[i] == " " { i = i + 1; }`, `while i < j`).
+    /// It typically runs a few trips, which cost less than its call, so it
+    /// inlines at any site, in a loop or not. A loop that calls more (a
+    /// lookup that compares keys) or walks a whole collection (a sum, a map)
+    /// keeps its frame.
+    pub fn small_loop(&self) -> bool {
+        self.looping && self.scan
     }
 
     pub fn with_foreign(mut self, foreign: bool) -> Self {
@@ -93,6 +107,10 @@ const CALL_COST: usize = 25;
 /// HIR loop weight in [`inlinable`]'s cost.
 const LOOP_COST: usize = 4;
 
+/// The most a looping callee may cost to inline whatever its trip count
+/// and wherever it is called ([`Shape::small_loop`]).
+pub const SMALL_LOOP_COST: usize = 50;
+
 /// Whether `callee` can be inlined within `budget`, and how.
 pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str> {
     if !matches!(callee.kind, BodyKind::Function | BodyKind::Method | BodyKind::Lambda) {
@@ -115,7 +133,16 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
     let mut cost = 0;
     let mut returns = 0;
     let mut looping = false;
+    let mut calls_len_only = true;
     for e in &callee.exprs {
+        if let HirKind::Call { callee: c, args } = &e.kind {
+            let name = match c {
+                Callee::Method { name } | Callee::Named { name, .. } => name.as_str(),
+                Callee::Resolved(r) => r.key.as_str(),
+                Callee::Value(_) => "",
+            };
+            calls_len_only &= args.len() == 1 && name.rsplit("::").next() == Some("len");
+        }
         looping |= matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. });
         cost += match &e.kind {
             HirKind::Lambda { .. }
@@ -168,7 +195,38 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
         frame: None,
         looping,
         loop_inert: false,
+        scan: cost <= SMALL_LOOP_COST && calls_len_only && exits_early(callee),
     })
+}
+
+/// `b` has one loop, which stores into no array and does not walk a whole
+/// collection: it can exit before its bound (a `break` besides the one a
+/// `while` ends with, or a `while` test that is an `&&` / `||`), or its
+/// bound is a parameter (`while i < j`), the end of a range the caller picked.
+fn exits_early(b: &HirBody) -> bool {
+    let whiles = b.exprs.iter().filter(|e| matches!(e.kind, HirKind::Loop { .. })).count();
+    let loops = whiles + b.exprs.iter().filter(|e| matches!(e.kind, HirKind::ForIn { .. })).count();
+    let stores = b.exprs.iter().any(|e| match e.kind {
+        HirKind::Assign { place, .. } => matches!(b.expr(place).kind, HirKind::Index { .. }),
+        HirKind::Append { .. } => true,
+        _ => false,
+    });
+    if loops != 1 || stores {
+        return false;
+    }
+    let breaks = b.exprs.iter().filter(|e| matches!(e.kind, HirKind::Break)).count();
+    let param = |e: HirId| matches!(b.expr(e).kind, HirKind::Local(l) if b.params.contains(&l) && !rebinds(b, l));
+    let to_param = |cond: HirId| match b.expr(cond).kind {
+        HirKind::Bin { lhs, rhs, .. } => param(lhs) || param(rhs),
+        _ => false,
+    };
+    breaks > whiles
+        || b.exprs.iter().any(|e| match e.kind {
+            HirKind::If { cond, els: Some(els), .. } if matches!(b.expr(els).kind, HirKind::Break) => {
+                matches!(b.expr(cond).kind, HirKind::Logic { .. }) || to_param(cond)
+            }
+            _ => false,
+        })
 }
 
 /// `body` with one exit, as another module splices it: as it is when it
@@ -334,8 +392,28 @@ fn has_return(b: &HirBody, e: HirId) -> bool {
 /// A match arm whose body is a bare expression with a call in it gets a
 /// block around it, so its calls have a statement to hoist into, as an
 /// arm written `{ ... }` does (`Bin(op, l, r) => apply(op, eval(l), eval(r))`).
+/// So does an `else if`: its condition's calls hoist ahead of the inner
+/// `if`, under the outer one's `else`, as they do in `else { if .. }`.
 fn wrap_arms(b: &mut HirBody) {
+    let has_call = |b: &HirBody, e: HirId| {
+        let mut call = false;
+        b.visit(e, &mut |x| call |= matches!(x.kind, HirKind::Call { .. }));
+        call
+    };
     for i in 0..b.exprs.len() {
+        if let HirKind::If { els: Some(els), .. } = b.exprs[i].kind
+            && matches!(b.expr(els).kind, HirKind::If { .. })
+            && has_call(b, els)
+        {
+            let e = b.expr(els);
+            let block = HirExpr { kind: HirKind::Block { stmts: Vec::new(), tail: Some(els) }, node: None, flags: HirFlags::default(), src: None, ..e.clone() };
+            let id = b.push(block);
+            let HirKind::If { els, .. } = &mut b.exprs[i].kind else {
+                unreachable!()
+            };
+            *els = Some(id);
+            continue;
+        }
         let HirKind::Match { arms, .. } = &b.exprs[i].kind else {
             continue;
         };
@@ -343,11 +421,7 @@ fn wrap_arms(b: &mut HirBody) {
             .iter()
             .enumerate()
             .filter(|(_, a)| !matches!(b.expr(a.body).kind, HirKind::Block { .. }))
-            .filter(|(_, a)| {
-                let mut call = false;
-                b.visit(a.body, &mut |x| call |= matches!(x.kind, HirKind::Call { .. }));
-                call
-            })
+            .filter(|(_, a)| has_call(b, a.body))
             .map(|(k, a)| (k, a.body))
             .collect();
         for (k, body) in bare {
@@ -426,7 +500,7 @@ pub fn inline_calls<'a>(
         };
         let mut out = Vec::with_capacity(stmts.len());
         let here = looped[i];
-        let callee_here = |id: HirId| callee_of(id).filter(|(_, shape)| here || !shape.looping);
+        let callee_here = |id: HirId| callee_of(id).filter(|(_, shape)| here || !shape.looping || shape.small_loop());
         for s in stmts {
             let s = b.statement(s, &callee_here, growth, &mut out);
             if let Some(s) = s {
