@@ -30,11 +30,6 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
             loop_opts(func, true);
         }
     }
-    // A range check a dominating loop test decides (`for i in 0..b.len()`
-    // around `b.get(i)`): a constant, and the check's branch a jump.
-    if opts.mir_loop && crate::mir::range_fold(func) > 0 {
-        check_after(func, "range_fold");
-    }
     if opts.mir_fold {
         crate::mir::instcombine(func);
         check_after(func, "instcombine");
@@ -55,6 +50,13 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
             check_after(func, "cse");
         } else {
             check_after(func, "gvn");
+        }
+        // A range check a dominating test decides (`for i in 0..b.len()`
+        // around `b.get(i)`, `if j + 2 < len` around `get(j)` and
+        // `get(j + 2)`): its branch a jump. After CSE / GVN, which make the
+        // test's `j + 2` and `len` the check's.
+        if crate::mir::range_fold(func) > 0 {
+            check_after(func, "range_fold");
         }
     }
     // A fresh tuple read item by item (a flat wide field's) is its items.

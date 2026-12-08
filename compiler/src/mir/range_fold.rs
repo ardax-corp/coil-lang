@@ -13,9 +13,12 @@
 //!
 //! `x` is non-negative when it is a constant `>= 0`, an array length, the
 //! sum of two non-negative values (an `int` add traps on overflow, so its
-//! result is the true sum), or a φ all of whose inputs are such values or
+//! result is the true sum), a φ all of whose inputs are such values or
 //! the φ itself plus a positive constant (a counter stepping up from a
-//! non-negative start).
+//! non-negative start), or a value a dominating edge bounds below
+//! (`x >= 0`, as the check of an inlined `ensures result >= 0` leaves).
+//! A bound on `x + k` (`k >= 0`) bounds `x`: `j + 2 < len` decides the
+//! checks of both `j` and `j + 2`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -67,12 +70,15 @@ pub fn range_fold(f: &mut MirFunc) -> usize {
         return 0;
     }
     let dom = Dominators::new(f, &preds);
-    let mut nonneg = NonNeg { defs: &defs, memo: HashMap::new() };
+    let mut nonneg = NonNeg { defs: &defs, facts: &facts, dom: &dom, memo: HashMap::new() };
     let mut folded: HashMap<ValueId, bool> = HashMap::new();
     for (at, dest, op, x, n) in checks {
-        // `x <u n` when `x < n`; `x <=u n` when `x <= n`.
+        // `x <u n` when `x < n`; `x <=u n` when `x <= n`. A bound on
+        // `x + k` (`k >= 0`) bounds `x` too: an `int` add is exact.
         let below = |strict_needed: bool| {
-            facts.iter().any(|&(from, a, b, strict)| a == x && b == n && (strict || !strict_needed) && dom.dominates(from, at))
+            facts.iter().any(|&(from, a, b, strict)| {
+                b == n && (strict || !strict_needed) && (a == x || plus_const(&defs, a) == Some(x)) && dom.dominates(from, at)
+            })
         };
         let value = match op {
             MirCmpOp::ULt if below(true) => true,
@@ -81,7 +87,7 @@ pub fn range_fold(f: &mut MirFunc) -> usize {
             MirCmpOp::UGt if below(false) => false,
             _ => continue,
         };
-        if nonneg.of(x) {
+        if nonneg.of(x, at) {
             folded.insert(dest, value);
         }
     }
@@ -144,38 +150,74 @@ fn fold_branches(f: &mut MirFunc, folded: &HashMap<ValueId, bool>) {
     super::cse::dce(f);
 }
 
-/// Which values are known `>= 0`.
+/// The constant `v` is, if any.
+fn const_of(defs: &HashMap<ValueId, (BlockId, MirInst)>, v: ValueId) -> Option<i64> {
+    match defs.get(&v) {
+        Some((_, MirInst::Const { c: MirConst::I64(k), .. })) => Some(*k),
+        _ => None,
+    }
+}
+
+/// `x` when `a` is `x + k` with a constant `k >= 0`.
+fn plus_const(defs: &HashMap<ValueId, (BlockId, MirInst)>, a: ValueId) -> Option<ValueId> {
+    let Some((_, MirInst::Bin { op: MirBinOp::Add, ty: MirTy::I64, lhs, rhs, .. })) = defs.get(&a) else { return None };
+    match (const_of(defs, *lhs), const_of(defs, *rhs)) {
+        (_, Some(k)) if k >= 0 => Some(*lhs),
+        (Some(k), _) if k >= 0 => Some(*rhs),
+        _ => None,
+    }
+}
+
+/// Which values are known `>= 0` where they are used.
 struct NonNeg<'a> {
     defs: &'a HashMap<ValueId, (BlockId, MirInst)>,
-    memo: HashMap<ValueId, bool>,
+    /// The edge facts `a < b` / `a <= b` ([`range_fold`]): with a constant
+    /// `a`, a lower bound on `b` in the blocks the edge dominates.
+    facts: &'a [(BlockId, ValueId, ValueId, bool)],
+    dom: &'a Dominators,
+    memo: HashMap<(ValueId, BlockId), bool>,
 }
 
 impl NonNeg<'_> {
-    fn of(&mut self, v: ValueId) -> bool {
+    /// `v >= 0` wherever block `at` uses it.
+    fn of(&mut self, v: ValueId, at: BlockId) -> bool {
         let mut seen = HashSet::new();
-        self.walk(v, &mut seen)
+        self.walk(v, at, &mut seen)
     }
 
     /// `seen`: the φs being proved; a φ reached again through its own
-    /// step is assumed non-negative (the induction hypothesis).
-    fn walk(&mut self, v: ValueId, seen: &mut HashSet<ValueId>) -> bool {
-        if let Some(&known) = self.memo.get(&v) {
+    /// step is assumed non-negative (the induction hypothesis). A φ input is
+    /// used at the end of its predecessor, an add's operand at the add.
+    fn walk(&mut self, v: ValueId, at: BlockId, seen: &mut HashSet<ValueId>) -> bool {
+        if let Some(&known) = self.memo.get(&(v, at)) {
             return known;
         }
-        let Some((_, inst)) = self.defs.get(&v) else { return false };
+        // A dominating edge `k < v` (`k >= -1`) or `k <= v` (`k >= 0`):
+        // the check a checked `ensures result >= 0` leaves behind, say.
+        let bounded = self.facts.iter().any(|&(from, a, b, strict)| {
+            b == v
+                && const_of(self.defs, a).is_some_and(|k| if strict { k >= -1 } else { k >= 0 })
+                && self.dom.dominates(from, at)
+        });
+        if bounded {
+            return true;
+        }
+        // A parameter: only an edge bounds it.
+        let Some((def_at, inst)) = self.defs.get(&v) else { return false };
+        let def_at = *def_at;
         let out = match inst {
             MirInst::Const { c: MirConst::I64(k), .. } => *k >= 0,
             MirInst::ArrayLen { .. } => true,
             MirInst::Bin { op: MirBinOp::Add, ty: MirTy::I64, lhs, rhs, .. } => {
                 let (lhs, rhs) = (*lhs, *rhs);
-                self.walk(lhs, seen) && self.walk(rhs, seen)
+                self.walk(lhs, def_at, seen) && self.walk(rhs, def_at, seen)
             }
             MirInst::Phi { args, .. } => {
                 if !seen.insert(v) {
                     return true;
                 }
-                let args: Vec<ValueId> = args.iter().map(|(_, a)| *a).collect();
-                let ok = args.into_iter().all(|a| self.walk(a, seen));
+                let args: Vec<(BlockId, ValueId)> = args.clone();
+                let ok = args.into_iter().all(|(pred, a)| self.walk(a, pred, seen));
                 seen.remove(&v);
                 ok
             }
@@ -183,7 +225,7 @@ impl NonNeg<'_> {
         };
         // A φ's answer under an assumption is only final at its root.
         if seen.is_empty() {
-            self.memo.insert(v, out);
+            self.memo.insert((v, at), out);
         }
         out
     }

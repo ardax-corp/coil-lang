@@ -60,7 +60,7 @@ a negative value is above every non-negative one. Lowering (`range_test` in
 `from_hir.rs`) writes a range check as one of them: `x < 0 || x >= n` is
 `x >=u n` and `x >= 0 && x < n` is `x <u n`, when `x` is a local and `n` is
 known non-negative (a literal, a structural length or a value flagged
-`NONNEG`). The `range_fold` pass (`mir_loop`, before instcombine) then folds
+`NONNEG`). The `range_fold` pass (`mir_loop`, after CSE and GVN) then folds
 an unsigned check a dominating signed edge decides: in a block that the edge
 `x < n` dominates, with `x` non-negative (a constant, an array length, a sum of
 such values or a φ counting up from one), `x >=u n` is `false` and `x <u n`

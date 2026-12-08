@@ -914,7 +914,16 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             .iter()
             .filter(|c| c.kind == ContractKind::Ensures && level.checks_ensures() && !is_coro)
             .collect();
-        if level.checks_ensures() && !is_coro && !is_static {
+        // A readonly class whose clauses every `new` checks ([`Self::checked_new`])
+        // holds them for good: its fields never change, so a method's return
+        // has nothing to re-check (and the check would keep `len` / `get`
+        // from inlining at `--contracts=all`).
+        // The class's key is module-qualified once its module is checked
+        // (`thread_locks::SharedBuffer`, the method's path less its name).
+        let qualified = full.rsplit_once("::").map(|(class, _)| class);
+        let checked_at_new = owner.is_some()
+            && [owner, qualified].into_iter().flatten().any(|k| self.checker.class_facts(k).is_some());
+        if level.checks_ensures() && !is_coro && !is_static && !checked_at_new {
             ensures.extend(invariants.iter().copied());
             b.body.contract_spans.extend(invariants.iter().map(|c| (c.span.start, c.span.end)));
         }

@@ -159,6 +159,9 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
             // Copy-on-write ops splice with the body: they act on the
             // places they name, which the splice keeps (see `cow`).
             HirKind::Builtin { op: Builtin::Cow { .. } | Builtin::CowPin | Builtin::CowUnpin, .. } => 1,
+            // A panic (`panic(msg)`, a failed `ensures` check) splices like
+            // a call: its message is its argument, and it keeps its span.
+            HirKind::Builtin { op: Builtin::Panic { .. }, .. } => 1,
             HirKind::Builtin { .. } => return Err("construct"),
             HirKind::Call { .. } => CALL_COST,
             // A loop's body splices whole (its `break` / `continue` still
