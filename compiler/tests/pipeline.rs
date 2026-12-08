@@ -25,7 +25,7 @@ fn workspace_stdlib() -> PathBuf {
     workspace.join(".deps/coil-stdlib/src")
 }
 
-use compiler::native_mir::{MirAllocKind, MirCmpOp, MirFfiOp, MirFunc, MirInst, NativeBody};
+use compiler::native_mir::{MirAllocKind, MirCmpOp, MirFfiOp, MirFunc, MirInst, NativeBody, Terminator};
 use compiler::{CompileFail, Pipeline};
 use machine::native::NativeCode;
 use machine::reactor::{Reactor, TestCase, TestReport};
@@ -5839,4 +5839,51 @@ fn main() {
         .filter(|i| matches!(i, MirInst::Cmp { op, .. } if op.is_unsigned()))
         .count();
     assert_eq!((calls, unsigned), (0, 0), "{body}");
+}
+
+/// A call to a function that never returns ends its block in
+/// `unreachable`, so a loop whose only call sits on its out-of-range path
+/// does not rejoin from it: no value lives across that call, and the loop
+/// has no call on a path back to its header (which made the native backend
+/// poll for a safepoint each trip).
+#[test]
+fn a_never_returning_call_ends_its_block() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+fn fail(int i) {
+    panic format("bad %i", i);
+}
+#[inline(never)]
+fn sum(SharedBuffer<float32> b, Vec<int> v, int n) -> float {
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        if i >= v.len() {
+            fail(i);
+        }
+        s = s + (b.get(i) as float) + (v[i] as float);
+        i += 1;
+    }
+    return s;
+}
+fn main() {
+    let b: SharedBuffer<float32> = SharedBuffer::new(4);
+    let v: Vec<int> = Vec::from([1, 2, 3, 4]);
+    let _ = write(stdout(), to_bytes(format("%f", sum(b, v, 4))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let body = compiled.body("sum");
+    let mut calls = 0;
+    for blk in &body.blocks {
+        if blk.insts.iter().any(|i| matches!(i, MirInst::Call { .. })) {
+            calls += 1;
+            assert!(matches!(blk.term, Some(Terminator::Unreachable)), "{body}");
+        }
+    }
+    // `fail` and `SharedBuffer::get`'s out-of-range panic.
+    assert_eq!(calls, 2, "{body}");
 }

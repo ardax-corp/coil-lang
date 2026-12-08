@@ -1,0 +1,93 @@
+// A call to a function that never returns ends its block: the loop around
+// it does not rejoin from there. The loop still sums every element when the
+// call is not taken, panics when it is, and a value live across the call
+// (`s`) is right after the call site in the other iterations.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+use string::format;
+use thread::SharedBuffer;
+
+fn fail(int i, int n) {
+    panic format("index %i out of range for %i", i, n);
+}
+
+// Never returns either: every path calls `fail`.
+fn fail_twice(int i) {
+    fail(i, 0);
+}
+
+fn sum(Vec<int> v, int n) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        if i >= v.len() {
+            fail(i, v.len());
+        }
+        s = s + v[i];
+        i += 1;
+    }
+    return s;
+}
+
+fn sum_nested(Vec<int> v, int n) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        if i >= v.len() {
+            fail_twice(i);
+        }
+        s = s + v[i] * 2;
+        i += 1;
+    }
+    return s;
+}
+
+fn sum_shared(SharedBuffer<float32> b, int n) -> float {
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        s = s + (b.get(i) as float);
+        i += 1;
+    }
+    return s;
+}
+
+fn panicked(Result<int, TaskError> r) -> bool {
+    return match r {
+        Result::Err(TaskError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+// Run `body` as a child task; whether it panicked.
+fn panics(unit -> int body) -> bool {
+    return panicked(
+        scope(fn (Scope s) use (body) {
+            let _ = s.spawn(body);
+            0
+        }),
+    );
+}
+
+test("a loop with a never-returning call on its cold path sums every element") {
+    let v: Vec<int> = Vec::from([1, 2, 3, 4]);
+    assert!(sum(v, black_box(4)) == 10);
+    assert!(sum_nested(v, black_box(3)) == 12);
+}
+
+test("the never-returning call panics when taken") {
+    let v: Vec<int> = Vec::from([1, 2, 3]);
+    assert!(panics(fn () use (v) => sum(v, black_box(4))));
+    assert!(panics(fn () use (v) => sum_nested(v, black_box(5))));
+}
+
+test("a SharedBuffer read in a loop panics out of range and sums in range") {
+    let b: SharedBuffer<float32> = SharedBuffer::new(4);
+    let i = 0;
+    while i < 4 {
+        b.set(i, (i + 1) as float32);
+        i += 1;
+    }
+    assert!(sum_shared(b, black_box(4)) == 10.0);
+    assert!(panics(fn () use (b) => (sum_shared(b, black_box(5)) as int)));
+}
