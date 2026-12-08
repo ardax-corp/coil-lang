@@ -1847,7 +1847,12 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     };
     lower.unit_ret = unit_ret;
     lower.ret_hir = ret.clone();
-    lower.b.set_ret_ty(ret_ty);
+    match lower.ret_pair {
+        // Its two words from the type, not from a return: a body that only
+        // panics has none (#3179).
+        Some((lo, hi)) if !unit_ret => lower.b.set_ret_pair(lo, hi),
+        _ => lower.b.set_ret_ty(ret_ty),
+    }
     // The entry words, in slot order: each parameter's (a lambda's
     // captures first), and each dictionary's when the body takes them.
     let entry = cx.frame();
