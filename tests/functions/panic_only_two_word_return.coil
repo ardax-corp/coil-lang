@@ -1,0 +1,43 @@
+// A body that only panics satisfies any return shape: one whose type is
+// two words (an enum with payloads) still compiles natively, called
+// directly and through a function value (#3179).
+use tests::assert;
+
+enum V {
+    Nil,
+    Int(int),
+    Str(string),
+}
+
+shared class T {
+    pub f: fn(int) -> V,
+}
+
+fn stub(int x) -> V {
+    panic "not yet";
+}
+
+fn real(int x) -> V {
+    return V::Int(x);
+}
+
+fn pick(int x) -> V {
+    if x < 0 {
+        return stub(x);
+    }
+    return real(x);
+}
+
+fn num(V v) -> int {
+    return match v {
+        V::Int(n) => n,
+        default => -1,
+    };
+}
+
+test("a table of function values holds a panic-only stub") {
+    let t = new T(stub);
+    let u = new T(real);
+    assert!(num(u.f(3)) == 3);
+    assert!(num(pick(4)) == 4);
+}
