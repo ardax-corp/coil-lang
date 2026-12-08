@@ -6,6 +6,7 @@
 use tests::assert;
 use process::{Command, ProcessError};
 use io::IoError;
+use signal::Signal;
 
 fn out_of(Command c) -> string {
     return match c.output() {
@@ -29,16 +30,16 @@ test("signal and kill report 128 plus the signal") {
     let c = Command::new("sleep");
     c.arg("5");
     let child = c.spawn()?;
-    child.signal(15)?;
-    assert!(child.wait()? == 128 + 15);
-    let bad = match child.signal(15) {
+    child.signal(Signal::Terminate)?;
+    assert!(child.wait()? == Signal::Terminate.exit_code());
+    let bad = match child.signal(Signal::Other(15)) {
         Result::Err(ProcessError::Io(IoError::InvalidInput)) => true,
         default => false,
     };
     assert!(bad);
     let other = c.spawn()?;
     other.kill()?;
-    assert!(other.wait()? == 128 + 9);
+    assert!(other.wait()? == Signal::Other(9).exit_code());
 }
 
 test("terminate and interrupt send SIGTERM and SIGINT") {
