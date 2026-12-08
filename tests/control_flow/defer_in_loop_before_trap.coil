@@ -1,0 +1,72 @@
+// A `defer` armed in a loop runs when code after it in the same iteration
+// panics, also once the loop's invariant code moves ahead of the loop: a
+// division by a loop-invariant zero stays behind the `defer` (#3201).
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+static let LOG: string = "";
+
+fn say(string s) {
+    LOG = LOG + s;
+}
+
+fn message(Result<int, TaskError> r) -> string {
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+// Run `body` as a child task; its panic message, or "ok".
+fn outcome(unit -> int body) -> string {
+    return message(scope(fn (Scope s) use (body) {
+        let _ = s.spawn(body);
+        0
+    }));
+}
+
+fn shares(int n, int d) -> int {
+    let t = 0;
+    let i = 0;
+    while i < n {
+        defer {
+            say("d");
+        }
+        t = t + 100 / d;
+        i += 1;
+    }
+    return t;
+}
+
+#[realtime]
+fn shares_rt(int n, int d) -> int {
+    let t = 0;
+    let i = 0;
+    while i < n {
+        defer {
+            say("r");
+        }
+        t = t + 100 / d;
+        i += 1;
+    }
+    return t;
+}
+
+test("a defer armed in a loop runs when its iteration panics") {
+    LOG = "";
+    assert!(shares(3, 10) == 30);
+    assert!(LOG == "ddd", LOG);
+    LOG = "";
+    assert!(outcome(fn () => shares(3, 0)) != "ok");
+    assert!(LOG == "d", LOG);
+}
+
+test("a realtime loop's defer runs when its iteration panics") {
+    LOG = "";
+    assert!(shares_rt(2, 5) == 40);
+    assert!(LOG == "rr", LOG);
+    LOG = "";
+    assert!(outcome(fn () => shares_rt(3, 0)) != "ok");
+    assert!(LOG == "r", LOG);
+}

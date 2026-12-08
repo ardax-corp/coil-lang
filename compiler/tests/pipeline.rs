@@ -5397,3 +5397,51 @@ fn main() {
     assert!(called.is_empty(), "total keeps calls: {called:?}\n{}", compiled.body("total"));
     assert_eq!(run_example_src(src), "20.0");
 }
+
+/// A `#[realtime]` body's loop compiles as the unmarked one does: its entry
+/// `defer` gives it a cleanup pad, and the MIR passes still run on it, so
+/// what the loop does not change is no loop-carried value (#3201).
+#[test]
+fn a_realtime_loop_compiles_like_an_unmarked_one() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+#[inline(never)]
+fn mix(Vec<float> src, Vec<float> out, int n, float g) -> Vec<float> {
+    let o = mut out;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] + src[i] * g;
+        i += 1;
+    }
+    return o;
+}
+#[realtime]
+fn mix_rt(Vec<float> src, Vec<float> out, int n, float g) -> Vec<float> {
+    let o = mut out;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] + src[i] * g;
+        i += 1;
+    }
+    return o;
+}
+fn main() {
+    let src: Vec<float> = [1.0, 2.0, 3.0, 4.0];
+    let a = mix(src, [0.0, 0.0, 0.0, 0.0], 4, 0.5);
+    let b = mix_rt(src, [0.0, 0.0, 0.0, 0.0], 4, 0.5);
+    write(stdout(), to_bytes(format("%f %f", a[3], b[3])));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let phis = |name: &str| compiled.insts(name).filter(|i| matches!(i, MirInst::Phi { .. })).count();
+    // The realtime body adds its armed flag's φ at most.
+    assert!(
+        phis("mix_rt") <= phis("mix") + 1,
+        "mix_rt carries more through its loop:\n{}\n{}",
+        compiled.body("mix_rt"),
+        compiled.body("mix")
+    );
+    assert_eq!(run_example_src(src), "2.0 2.0");
+}
