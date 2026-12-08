@@ -9618,8 +9618,12 @@ impl<'a> Lower<'a> {
         if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && machine::native::array_slots().inline_view {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);
-            let (st, p, n) = self.inline_view(a);
-            self.def_view_state(vars, st, p, n);
+            let [st, p, words, bytes, singles] = self.inline_view(a);
+            self.b.def_var(vars.ok, st);
+            self.b.def_var(vars.ptr, p);
+            self.b.def_var(vars.words, words);
+            self.b.def_var(vars.bytes, bytes);
+            self.b.def_var(vars.singles, singles);
             return;
         }
         let a = self.get(f, v);
@@ -9685,19 +9689,20 @@ impl<'a> Lower<'a> {
     }
 
     /// Array `a`'s load view in place, as `coil_native_view` takes it:
-    /// `(state, pointer, length)` of its words ([`machine::VIEW_PLAIN`]),
-    /// its packed bytes ([`machine::VIEW_BYTES`]) or its singles
-    /// ([`machine::VIEW_SINGLES`]), else state `0`.
-    fn inline_view(&mut self, a: cranelift_codegen::ir::Value) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    /// `[state, pointer, words, bytes, singles]` for its words
+    /// ([`machine::VIEW_PLAIN`]), its packed bytes ([`machine::VIEW_BYTES`])
+    /// or its singles ([`machine::VIEW_SINGLES`]), with the length in its
+    /// kind's slot and `0` in the others; else state `0` and no length.
+    fn inline_view(&mut self, a: cranelift_codegen::ir::Value) -> [cranelift_codegen::ir::Value; 5] {
         let l = machine::native::array_slots();
         let t = MemFlagsData::trusted();
         let (kind_b, tag_b, words_b, bytes_test, bytes_b, join) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
-        for _ in 0..3 {
+        for _ in 0..5 {
             self.b.append_block_param(join, types::I64);
         }
         let zero = self.b.ins().iconst(types::I64, 0);
-        let none = [zero.into(), zero.into(), zero.into()];
+        let none = [zero.into(); 5];
         self.b.ins().brif(a, kind_b, &[], join, &none);
         self.b.switch_to_block(kind_b);
         let k = self.b.ins().uload8(types::I64, t, a, l.kind_at as i32);
@@ -9711,7 +9716,7 @@ impl<'a> Lower<'a> {
         let p = self.b.ins().load(types::I64, t, a, l.ptr_at as i32);
         let n = self.b.ins().load(types::I64, t, a, l.len_at as i32);
         let plain = self.b.ins().iconst(types::I64, machine::VIEW_PLAIN as i64);
-        self.b.ins().jump(join, &[plain.into(), p.into(), n.into()]);
+        self.b.ins().jump(join, &[plain.into(), p.into(), n.into(), zero.into(), zero.into()]);
         self.b.switch_to_block(bytes_test);
         let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.bytes_tag));
         let (singles_test, singles_b) = (self.b.create_block(), self.b.create_block());
@@ -9720,7 +9725,7 @@ impl<'a> Lower<'a> {
         let p = self.b.ins().load(types::I64, t, a, l.bytes_ptr_at as i32);
         let n = self.b.ins().load(types::I64, t, a, l.bytes_len_at as i32);
         let bytes = self.b.ins().iconst(types::I64, machine::VIEW_BYTES as i64);
-        self.b.ins().jump(join, &[bytes.into(), p.into(), n.into()]);
+        self.b.ins().jump(join, &[bytes.into(), p.into(), zero.into(), n.into(), zero.into()]);
         self.b.switch_to_block(singles_test);
         let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.singles_tag));
         self.b.ins().brif(is, singles_b, &[], join, &none);
@@ -9728,10 +9733,10 @@ impl<'a> Lower<'a> {
         let p = self.b.ins().load(types::I64, t, a, l.singles_ptr_at as i32);
         let n = self.b.ins().load(types::I64, t, a, l.singles_len_at as i32);
         let singles = self.b.ins().iconst(types::I64, machine::VIEW_SINGLES as i64);
-        self.b.ins().jump(join, &[singles.into(), p.into(), n.into()]);
+        self.b.ins().jump(join, &[singles.into(), p.into(), zero.into(), zero.into(), n.into()]);
         self.b.switch_to_block(join);
         let ps = self.b.block_params(join);
-        (ps[0], ps[1], ps[2])
+        [ps[0], ps[1], ps[2], ps[3], ps[4]]
     }
 
     /// After a helper stored into an array: a byte array's storage may have
