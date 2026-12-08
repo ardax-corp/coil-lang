@@ -236,8 +236,8 @@ The `region` hooks (host ids 177/178) are no-ops kept so later ids do not move.
 
 ## Checks
 
-- **rc-check build** (`coil-test` built with `--features rc-check`, CI's `harness rc-check` cell,
-  `--cell rc-check`): the cycle collector runs at every safepoint, and before each run
+- **rc-check build** (`coil-test` built with `--features rc-check`, CI's opt-in `harness rc-check` cell
+  (label `ci:extended`, or nightly), `--cell rc-check`): the cycle collector runs at every safepoint, and before each run
   `Heap::rc_check` verifies that no pointer word names a freed slot and that each object's count is
   at least the number of heap words that own it. A failure names the object and its holders.
 - **`COIL_RC_LEAKS=1`**: at exit the heap prints what is still allocated that no static reaches

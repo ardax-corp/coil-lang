@@ -276,17 +276,25 @@ as timed out: the backstop behind `coil test --wall-timeout` for a wedge
 outside a case. Logs land in `target/corpora/<corpus>.log`; CI uploads them
 when a cell fails or is cut off by its job limit.
 
-CI builds the binaries once per OS and build (`harness-build-debug`,
-`harness-build-release`, `harness-build-rc-check`: the rc-check
-`coil-test` is release only, #2131) and runs every setting (default, `-O 0`,
-leak smoke in debug and release, the count check in release, the
-[configuration cells](#configuration-cells-and-known-failures) in release)
-as separate `harness` cells, side by side. Each group of Linux cells waits only for its own build.
-macOS (`harness-build-macos`, `harness-macos`) and Windows run in CI's second
-stage, after every Linux job is green and, on a pull request, once it is out
-of draft (`.github/workflows/ci.yml` header). The same corpus must pass in both
-modes, so a build-mode difference (optimizer, overflow checks, debug
-assertions) fails one of them.
+CI builds the binaries once per build (`scripts/ci_harness_build.sh debug|release|rc-check`)
+and runs each setting as its own `harness` cell (`scripts/ci_harness.sh VARIANT`, which
+also says what each cell runs; both scripts work locally once `harness-bin/` holds a build).
+The `debug` build is the `ci-debug` profile (`Cargo.toml`): debug assertions, overflow
+checks and the per-pass MIR verifier of a debug build, at opt-level 1, so the corpus runs
+in a fraction of an unoptimized build's time. The same corpus must pass in debug and
+release, so a build-mode difference (optimizer, overflow checks, debug assertions) fails
+one of them.
+
+Every pull request runs `.github/workflows/ci.yml`: on Linux the `default` cell in debug
+and the `default`, `O0`, `leak-smoke`, `native` and `mir` cells in release; on Windows the
+`default` cell (once the PR is out of draft). The specialised cells run from
+`.github/workflows/ci-extended.yml`, only when asked: the label `ci:extended` on a pull
+request, Actions > CI extended > Run workflow on any branch, or nightly on main. That is
+`rc-check` (Linux, and macOS with `ci:macos` too), `auto-par`, `mir-opt`, `mir-verify`,
+`mir-parked`, `clone-budget-0`, debug `O0` and `leak-smoke`, and the corpus-wide Rust
+tests on Windows. macOS (the workspace suite and the `default` cell in debug and release)
+runs there too, only when asked: the label `ci:macos` or the `macos` input of Run workflow
+(macOS runners are capped, and queued jobs held runs for hours).
 
 ### Configuration cells and known failures
 
