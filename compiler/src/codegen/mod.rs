@@ -274,6 +274,10 @@ pub struct Compiler {
     /// imported names (e.g. `spawn(run_jobs, …)` after `use pool::worker::run_jobs`)
     /// still packs the real arity.
     fn_arities: HashMap<String, (u32, bool)>,
+    /// Fixed arity + rest flag of each top-level `fn` of the program being
+    /// compiled, from its declaration, known before its body is: a value of
+    /// one named above its definition packs it (#3183).
+    declared_fn_arities: HashMap<String, (u32, bool)>,
     native: HashMap<String, usize>,
     /// Let-slot holding each extern library handle (now a static slot index).
     extern_runtime_libs: HashMap<String, u32>,
@@ -805,6 +809,7 @@ impl Default for Compiler {
             synth_eq_dicts: HashMap::new(),
             eq_dict_glue: HashMap::new(),
             fn_arities: HashMap::with_capacity(32),
+            declared_fn_arities: HashMap::new(),
             native: HashMap::default(),
             extern_runtime_libs: HashMap::with_capacity(4),
             extern_runtime_functions: HashMap::with_capacity(16),

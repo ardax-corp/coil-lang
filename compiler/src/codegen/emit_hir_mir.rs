@@ -504,8 +504,12 @@ impl Compiler {
             HirKind::Global { .. } if let Some((name, params, ret)) = emit.plan.coro_values.get(&id.0).cloned() => {
                 t.fn_value = Some(self.hir_mir_ground_value(&name, &params, &ret));
             }
-            HirKind::Global { .. } if let Some((entry, arity, rest, name)) = emit.plan.fn_refs.get(&id.0).cloned() => {
-                if let Some(target) = self.bodies.entry_label_for_offset(entry) {
+            HirKind::Global { .. } if let Some((target, arity, rest, name)) = emit.plan.fn_refs.get(&id.0).cloned() => {
+                let target = match target {
+                    super::emit_hir::FnRefEntry::Offset(offset) => self.bodies.entry_label_for_offset(offset),
+                    super::emit_hir::FnRefEntry::Label(label) => Some(label),
+                };
+                if let Some(target) = target {
                     let target = self.fn_value_target(&name, target);
                     let operand = make_fn_operand(0, 0, arity, rest);
                     t.fn_value = Some(crate::mir::HirFnValue { kind: crate::mir::MirAllocKind::Fn { target, operand, mask: 0 }, captures: Vec::new(), pairs: Vec::new(), dicts: Vec::new(), remade: Vec::new() });

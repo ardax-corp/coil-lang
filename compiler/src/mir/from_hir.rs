@@ -1847,7 +1847,12 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     };
     lower.unit_ret = unit_ret;
     lower.ret_hir = ret.clone();
-    lower.b.set_ret_ty(ret_ty);
+    match lower.ret_pair {
+        // Its two words from the type, not from a return: a body that only
+        // panics has none (#3179).
+        Some((lo, hi)) if !unit_ret => lower.b.set_ret_pair(lo, hi),
+        _ => lower.b.set_ret_ty(ret_ty),
+    }
     // The entry words, in slot order: each parameter's (a lambda's
     // captures first), and each dictionary's when the body takes them.
     let entry = cx.frame();
@@ -5002,8 +5007,21 @@ impl Lower<'_> {
         }
         let x = self.slot(local)?;
         if !float && let Some((start, trips)) = query::unrolled_range(self.hir, iterable, body, inclusive) {
-            // Unrolled: each value into `x`, then the body.
+            // Unrolled: each value into `x`, then the body. A class local
+            // or stack array the body binds starts each trip as its slots:
+            // the box an earlier trip's escape made is that trip's (#3185).
+            let bound = std::cell::RefCell::new(Vec::new());
+            self.hir.any(body, &|k| {
+                if let HirKind::Let { local, .. } = self.hir.expr(k).kind {
+                    bound.borrow_mut().push(local.0);
+                }
+                false
+            });
+            let bound = bound.into_inner();
             for k in 0..trips {
+                for l in &bound {
+                    self.boxes.remove(l);
+                }
                 let v = self.b.ins_const(MirConst::I64(start + i64::from(k))).map_err(mir)?;
                 self.b.def_local(x, v).map_err(mir)?;
                 if !self.effect(body)? {
@@ -5846,6 +5864,17 @@ impl Lower<'_> {
     /// A plain call: `CALL` of the entry label HIR emission used, with the
     /// word ABI of the argument and result types (a pair as two words).
     fn call(&mut self, id: HirId, args: &[HirId]) -> Result<Val, Refusal> {
+        // A `panic` (never type) argument fits any parameter: the
+        // arguments before it run for their effects, it panics, and the
+        // call is never made (#3098).
+        if args.iter().any(|&a| self.expr_ty(a).is_some_and(|t| matches!(strip_readonly(t), Ty::Never))) {
+            for &arg in args {
+                if !self.effect(arg)? {
+                    return Ok(Val::Never);
+                }
+            }
+            return Err("call argument type".into());
+        }
         if let Some(lane_call) = self.lane_call_of(id)
             && lane_call != HirLaneCall::Thunk
         {

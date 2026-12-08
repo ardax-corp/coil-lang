@@ -666,6 +666,10 @@ pub struct Checker {
     /// Function bodies being checked: a mixed literal outside one (a type
     /// alias's right-hand side) is reported where it stands.
     fn_body_depth: usize,
+    /// Inside an annotated `static let`'s initializer: an open goal there
+    /// waits for the annotation, as one in a body waits for a later
+    /// statement (#3168).
+    static_init_defers: bool,
 
     /// Operands that must have a property (`gc::weak`'s argument is
     /// weakable, a value handed to another thread is `Send`), declared
@@ -722,6 +726,10 @@ pub struct Checker {
     /// index per name: each takes a named top-level function, whose entry
     /// C calls.
     extern_callbacks: HashMap<String, Vec<usize>>,
+    /// [`Self::extern_callbacks`] by the FQN of each extern (`m::apply_cb`),
+    /// kept across files: a module that imports one checks its callback
+    /// arguments too (#3171).
+    module_extern_callbacks: HashMap<String, Vec<usize>>,
 
     /// Per-call-site FFI type tags for variadic FFI invokes (keyed by call span).
     /// Used by codegen because runtime `Value`s are untagged.

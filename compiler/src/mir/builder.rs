@@ -167,6 +167,14 @@ impl MirBuilder {
         self.func.ret_ty = Some(ty);
     }
 
+    /// A two-word result's words, before any return: a body that never
+    /// returns still has its callers' shape.
+    pub fn set_ret_pair(&mut self, lo: MirTy, hi: MirTy) {
+        self.func.ret_ty = Some(lo);
+        self.func.ret_hi_ty = Some(hi);
+        self.func.ret_layout = crate::layout::MirLayout::TwoSlot;
+    }
+
     pub fn add_param(&mut self, ty: MirTy) -> Result<ValueId, MirError> {
         if !ty.is_specialized() {
             return Err(MirError::msg("param must be a specialized SSA type"));

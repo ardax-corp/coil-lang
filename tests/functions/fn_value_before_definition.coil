@@ -1,0 +1,35 @@
+// #3183: a top-level function named as a value before its definition
+// resolves, as a call before it does.
+use tests::assert;
+
+shared class S {
+    pub cb: fn(int) -> int,
+}
+
+fn set(S s) {
+    s.cb = later;
+}
+
+fn pick(bool twice) -> fn(int) -> int {
+    if twice {
+        return doubled;
+    }
+    return later;
+}
+
+fn later(int x) -> int {
+    return x + 1;
+}
+
+fn doubled(int x) -> int {
+    return x * 2;
+}
+
+test("a function value named before its definition") {
+    let s = new S(doubled);
+    assert!(s.cb(5) == 10);
+    set(s);
+    assert!(s.cb(5) == 6);
+    assert!(pick(true)(4) == 8);
+    assert!(pick(false)(4) == 5);
+}
