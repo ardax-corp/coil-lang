@@ -4215,7 +4215,7 @@ impl Checker {
     /// (#3171).
     fn imported_extern_callback_param(&self, name: Option<&str>, index: usize) -> bool {
         let Some(name) = name else { return false };
-        if self.extern_fns.contains(name) || self.local_defs.contains_key(name) {
+        if self.extern_fns.contains(name) {
             return false;
         }
         let fqn = self.import_locals.get(name).map_or(name, String::as_str);
