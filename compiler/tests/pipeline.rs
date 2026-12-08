@@ -5140,7 +5140,10 @@ fn main() {
     // The impl's own `ensures` is checked too.
     let out = run_contracts_src(&src.replace("CASE", "show(11);"), All);
     assert!(out.contains("contract violated: ensures result < 100 in Area for int::area"), "got {out:?}");
-    assert_eq!(run_contracts_src(&src.replace("CASE", "show(2);"), Requires), "");
+    // At `requires` an `ensures` is not checked, but for a floor on `result`.
+    assert_eq!(run_contracts_src(&src.replace("CASE", "show(11);"), Requires), "");
+    let out = run_contracts_src(&src.replace("CASE", "show(2);"), Requires);
+    assert!(out.contains("contract violated: ensures result >= 0 in Area for int::area"), "got {out:?}");
     // An impl cannot strengthen the precondition.
     assert_compile_fails(
         "trait Area<T> {\n    fn area(T x) -> int requires x > 0 {}\n}\n\nimpl Area for int {\n    pub fn area(int n) -> int requires n < 10 { return n; }\n}\n\nfn main() {\n    let _ = area(2);\n}\n",
@@ -5775,8 +5778,10 @@ fn main() {
 #[test]
 fn a_checked_ensures_bound_makes_a_range_check_one_compare() {
     assert_eq!(ensures_fact_cmps(compiler::ContractLevel::All), [MirCmpOp::UGe]);
+    // A floor on `result` stays checked at `requires` (`-O2`).
+    assert_eq!(ensures_fact_cmps(compiler::ContractLevel::Requires), [MirCmpOp::UGe]);
     // Not checked: `count` may return anything, so both compares stay.
-    assert_eq!(ensures_fact_cmps(compiler::ContractLevel::Requires).len(), 2);
+    assert_eq!(ensures_fact_cmps(compiler::ContractLevel::Off).len(), 2);
 }
 
 /// At `--contracts all`, a readonly class's methods do not re-check its
