@@ -1,5 +1,6 @@
 // #3184: the expected type of an `if` expression flows into its branches,
-// so a list literal in one is a `Vec` when a `Vec` is expected.
+// so a list literal in one is a `Vec` when a `Vec` is expected; a `match`
+// arm's too.
 use tests::assert;
 
 fn pick(bool c, Vec<int> other, int x) -> Vec<int> {
@@ -14,6 +15,23 @@ fn pick_empty(bool c, Vec<int> other) -> Vec<int> {
 
 fn ret_branch(bool c, int x) -> Vec<int> {
     return if c { [x, x] } else { [x] };
+}
+
+fn by_match(int n, int x) -> Vec<int> {
+    let v: Vec<int> = match n {
+        0 => [],
+        1 => [x],
+        default => [x, x, x],
+    };
+    return v;
+}
+
+test("a list literal in a match arm is a Vec where one is expected") {
+    let a = by_match(0, 5);
+    a.push(1);
+    assert!(a.len() == 1);
+    assert!(by_match(1, 5)[0] == 5);
+    assert!(by_match(2, 5).len() == 3);
 }
 
 test("a list literal in an if branch is a Vec where one is expected") {

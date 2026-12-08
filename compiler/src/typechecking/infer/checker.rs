@@ -8375,6 +8375,9 @@ impl Checker {
     }
 
     fn infer_if(&mut self, branches: &[Output]) -> Ty {
+        // The `if`'s expected type is its branches' (`let v: Vec<int> = if c
+        // { other } else { [x] };`, #3184); the conditions are operands.
+        let expected = self.expected_here.clone();
         let mut result_ty = Ty::Var(self.counter.fresh());
         let mut first = true;
         for branch in branches {
@@ -8389,7 +8392,10 @@ impl Checker {
                         "if condition",
                     );
                 }
+                let prev_expected = std::mem::replace(&mut self.current_expected, expected.clone());
                 let body_ty = self.infer(body);
+                self.current_expected = prev_expected;
+                let body_ty = self.coerce_branch_literal(expected.as_ref(), body_ty, body, "if branch");
                 if first {
                     result_ty = body_ty;
                     first = false;
@@ -8400,6 +8406,39 @@ impl Checker {
             }
         }
         result_ty
+    }
+
+    /// A branch (an `if` branch, a `match` arm) whose value is an array
+    /// literal takes the expected type of the whole expression, as the
+    /// literal would on its own: `[x]` where a `Vec<int>` is expected is a
+    /// `Vec` (#3184). Any other branch keeps its type for the join.
+    pub(super) fn coerce_branch_literal(&mut self, expected: Option<&Ty>, body_ty: Ty, body: &Output, ctx: &str) -> Ty {
+        let Some(expected) = expected.map(|e| apply_ty_prune(&self.subst, e)) else {
+            return body_ty;
+        };
+        if matches!(expected, Ty::Var(_)) {
+            return body_ty;
+        }
+        let tail = Self::branch_value_tail(body);
+        if !matches!(tail.1.as_ref(), Expression::Array(_)) {
+            return body_ty;
+        }
+        self.coerce_or_unify(&expected, &body_ty, Some(tail), &tail.0.into_range(), ctx)
+    }
+
+    /// The expression a branch body's value is: the last item of a block
+    /// (when it is not a statement), through groups.
+    fn branch_value_tail<'a>(node: &'a Output<'a>) -> &'a Output<'a> {
+        match node.1.as_ref() {
+            Expression::Block(items) | Expression::Fragment(items) => match items.last() {
+                Some(last) if !matches!(last.1.as_ref(), Expression::Statement(_) | Expression::ExprStatement(_)) => {
+                    Self::branch_value_tail(last)
+                }
+                _ => node,
+            },
+            Expression::Expr(e) | Expression::Group(e) => Self::branch_value_tail(e),
+            _ => node,
+        }
     }
 
     fn is_structural_len_ty(ty: &Ty) -> bool {
