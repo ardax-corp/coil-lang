@@ -298,6 +298,10 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 46 (`signal::ignore` / `reset`, [signals.md](signals.md)) appends
+HostInvoke native **254** (`signal_disposition`). An 8.45 archive loads
+unchanged: it never names it.
+
 Minor 45 (signal handlers, [signals.md](signals.md)) appends HostInvoke
 natives **250** (`signal_on`), **251** (`signal_remove`), **252**
 (`signal_stopping`) and **253** (`signal_number`), which the embedded

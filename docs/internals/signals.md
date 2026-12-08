@@ -50,8 +50,8 @@ Test: `tests/package_cli.rs`, `a_host_forwards_its_signals_to_coil_handlers`.
 
 ## The `signal` module
 
-`compiler/src/prelude/signal.coil` (embedded as module `signal`) wraps four
-HostInvoke natives (archive 8.45):
+`compiler/src/prelude/signal.coil` (embedded as module `signal`) wraps five
+HostInvoke natives (archive 8.45, `signal_disposition` 8.46):
 
 | Native | What it does |
 |--------|--------------|
@@ -59,6 +59,11 @@ HostInvoke natives (archive 8.45):
 | `signal_remove(token)` (251) | Unregisters. |
 | `signal_stopping()` (252) | Whether a stop was requested. |
 | `signal_number(kind)` (253) | This platform's number for the `Signal` variant at index `kind`, or -1. |
+| `signal_disposition(sig, ignore)` (254) | `signal::ignore` / `reset`: drops every registration of `sig`, then sets `SIG_IGN` or `SIG_DFL` (Unix) or marks the console event swallowed or not (Windows). `InUse` over a handler the runtime does not own; `io::tty`'s raw-mode restore stays on `reset`; a forwarded signal keeps the host's disposition. |
+
+`signal::on_each` registers one `on` per signal and removes them again when
+one fails. `Signal::exit_code()` is `128 + number()`. `Child::signal` takes
+a `Signal` (its `number()`; a signal the platform lacks is `InvalidInput`).
 
 `signal::on` turns the user's `fn(Signal) -> Action` into the native's
 `fn(int) -> int`: `Action::Continue` is `SIGNAL_ACTION_CONTINUE` (-1),
