@@ -5,6 +5,7 @@
 
 pub mod aggregate_arith;
 pub mod bare_cases;
+pub mod class_facts;
 pub mod const_eval;
 pub mod control_flow;
 pub mod def_id;

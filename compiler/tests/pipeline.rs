@@ -5675,3 +5675,34 @@ fn main() {
     assert_eq!(cmps("get"), [MirCmpOp::UGe], "{}", compiled.body("get"));
     assert_eq!(cmps("outside"), [MirCmpOp::Lt, MirCmpOp::Ge], "{}", compiled.body("outside"));
 }
+
+/// A readonly class's `invariant self.size >= 0` is a fact about every
+/// instance, so `SharedBuffer::get`'s `i < 0 || i >= self.size` inlines as
+/// one unsigned compare.
+#[test]
+fn a_readonly_invariant_makes_a_range_check_one_compare() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+#[inline(never)]
+fn read(SharedBuffer<int> b, int i) -> int {
+    return b.get(i);
+}
+fn main() {
+    let b: SharedBuffer<int> = SharedBuffer::new(4);
+    b.set(2, 7);
+    write(stdout(), to_bytes(format("%i", read(b, 2))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let cmps: Vec<MirCmpOp> = compiled
+        .insts("read")
+        .filter_map(|i| match i {
+            MirInst::Cmp { op, .. } => Some(*op),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cmps, [MirCmpOp::UGe], "{}", compiled.body("read"));
+}

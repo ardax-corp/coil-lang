@@ -139,7 +139,9 @@ fn out_of_range(string op, int i, int n) {
 /// once leave one of the two values, and a reader sees an old or a new
 /// value, never a mix. Use `join` or an `Atomic` to order the threads.
 /// An index out of range panics.
-readonly class SharedBuffer<T> {
+readonly class SharedBuffer<T>
+    invariant self.size >= 0
+{
     cells: Mutex<int>,
     size: int,
 }
