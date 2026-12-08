@@ -46,6 +46,7 @@ mod runtime_ffi;
 mod foreign;
 mod format;
 pub mod process;
+pub mod signals;
 pub mod str_bytes;
 mod task;
 pub mod thread;

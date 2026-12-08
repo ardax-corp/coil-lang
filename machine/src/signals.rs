@@ -1,0 +1,456 @@
+//! Process signals for Coil code: the runtime core under the `signal`
+//! module.
+//!
+//! No Coil code ever runs in signal context. On Unix the installed handler
+//! only bumps a per-signal counter and writes the signal number to a
+//! non-blocking, close-on-exec self-pipe; one runtime thread (the *signal
+//! thread*, started by the first [`register`]) reads the pipe and runs the
+//! registered callbacks for each signal, in registration order, one signal
+//! at a time. On Windows the console control handler already runs on a
+//! thread of its own; it hands the event to the same signal thread.
+//!
+//! A signal with no registration keeps (or gets back) the disposition it
+//! had before the first registration, so a program that registers nothing
+//! behaves as if this module did not exist. `io::tty`'s own handlers (raw
+//! mode restore, `SIGWINCH`) count as the runtime's: a registration
+//! replaces them while it lasts and puts them back after. A handler that
+//! anything else installed (a host embedding Coil) is left alone:
+//! [`register`] fails with [`SignalFail::InUse`].
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The callback a registration runs on the signal thread, with the signal
+/// number.
+pub type Callback = Arc<dyn Fn(i32) + Send + Sync>;
+
+/// Why a signal cannot be registered.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SignalFail {
+    /// `SIGKILL`, `SIGSTOP`, or a fault signal the runtime itself needs.
+    Forbidden,
+    /// The platform has no such signal (or none at all).
+    Unsupported,
+    /// Another handler (not the runtime's) owns it.
+    InUse,
+}
+
+/// A registration, as [`register`] returns it; [`unregister`] takes it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Token(u64);
+
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+struct Registry {
+    /// Callbacks per signal, in registration order.
+    by_signal: BTreeMap<i32, Vec<(Token, Callback)>>,
+}
+
+fn registry() -> &'static Mutex<Registry> {
+    static REG: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(Registry { by_signal: BTreeMap::new() }))
+}
+
+/// Run `callback` on the signal thread each time `sig` arrives. The first
+/// registration of a signal installs the runtime's handler for it.
+pub fn register(sig: i32, callback: Callback) -> Result<Token, SignalFail> {
+    os::check(sig)?;
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let first = !reg.by_signal.contains_key(&sig);
+    if first {
+        os::start_thread();
+        os::install(sig)?;
+    }
+    let token = Token(NEXT_TOKEN.fetch_add(1, Ordering::Relaxed));
+    reg.by_signal.entry(sig).or_default().push((token, callback));
+    Ok(token)
+}
+
+/// Drop a registration. The last one for its signal gives the signal back
+/// the disposition it had before. An unknown token is ignored.
+pub fn unregister(token: Token) {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut emptied = None;
+    for (sig, list) in reg.by_signal.iter_mut() {
+        if let Some(i) = list.iter().position(|(t, _)| *t == token) {
+            list.remove(i);
+            if list.is_empty() {
+                emptied = Some(*sig);
+            }
+            break;
+        }
+    }
+    if let Some(sig) = emptied {
+        reg.by_signal.remove(&sig);
+        os::uninstall(sig);
+    }
+}
+
+/// Whether any registration exists for `sig`.
+pub fn is_registered(sig: i32) -> bool {
+    registry().lock().unwrap_or_else(|e| e.into_inner()).by_signal.contains_key(&sig)
+}
+
+/// How many times `sig` has arrived while the runtime's handler was
+/// installed (deliveries the OS merged count once).
+pub fn count(sig: i32) -> u64 {
+    os::count(sig)
+}
+
+/// Run the callbacks registered for `sig` (on the signal thread). The list
+/// is copied first, so a callback may register or unregister.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+fn dispatch(sig: i32) {
+    let callbacks: Vec<Callback> = {
+        let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.by_signal.get(&sig).map(|l| l.iter().map(|(_, c)| c.clone()).collect()).unwrap_or_default()
+    };
+    for cb in callbacks {
+        // A panicking callback must not take the signal thread down.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(sig)));
+    }
+}
+
+/// Spawn the signal thread running `next` until it returns `None`.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+fn spawn_signal_thread(next: impl FnMut() -> Option<i32> + Send + 'static) {
+    let mut next = next;
+    let _ = std::thread::Builder::new().name("coil-signals".into()).spawn(move || {
+        while let Some(sig) = next() {
+            dispatch(sig);
+        }
+    });
+}
+
+#[cfg(unix)]
+mod os {
+    use super::SignalFail;
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+
+    /// Highest signal number tracked (Linux real-time signals end at 64).
+    const MAX_SIG: usize = 65;
+
+    static COUNTS: [AtomicU64; MAX_SIG] = [const { AtomicU64::new(0) }; MAX_SIG];
+    static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+    static READ_FD: AtomicI32 = AtomicI32::new(-1);
+    static START: Once = Once::new();
+
+    /// The action each signal had before the first registration, kept
+    /// until the last one is dropped. Guarded by the registry lock.
+    struct Saved(std::cell::UnsafeCell<[Option<libc::sigaction>; MAX_SIG]>);
+    // SAFETY: only read and written under the registry mutex.
+    unsafe impl Sync for Saved {}
+    static SAVED: Saved = Saved(std::cell::UnsafeCell::new([None; MAX_SIG]));
+
+    pub fn check(sig: i32) -> Result<(), SignalFail> {
+        if sig <= 0 || sig as usize >= MAX_SIG {
+            return Err(SignalFail::Unsupported);
+        }
+        let forbidden =
+            [libc::SIGKILL, libc::SIGSTOP, libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL, libc::SIGTRAP];
+        if forbidden.contains(&sig) {
+            return Err(SignalFail::Forbidden);
+        }
+        // SAFETY: querying the current action changes nothing.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0 {
+            return Err(SignalFail::Unsupported);
+        }
+        Ok(())
+    }
+
+    extern "C" fn on_signal(sig: libc::c_int) {
+        // Async-signal-safe only: atomics and `write`.
+        let saved_errno = errno();
+        if let Some(c) = COUNTS.get(sig as usize) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        if sig == libc::SIGWINCH {
+            crate::tty::note_resize();
+        }
+        let fd = WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b = sig as u8;
+            // SAFETY: one byte from a stack local; a full pipe drops it,
+            // and the counter still has it.
+            unsafe { libc::write(fd, (&b as *const u8).cast(), 1) };
+        }
+        set_errno(saved_errno);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn errno_ptr() -> *mut libc::c_int {
+        unsafe { libc::__errno_location() }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    fn errno_ptr() -> *mut libc::c_int {
+        unsafe { libc::__error() }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    fn errno_ptr() -> *mut libc::c_int {
+        std::ptr::null_mut()
+    }
+
+    fn errno() -> libc::c_int {
+        let p = errno_ptr();
+        if p.is_null() { 0 } else { unsafe { *p } }
+    }
+
+    fn set_errno(v: libc::c_int) {
+        let p = errno_ptr();
+        if !p.is_null() {
+            unsafe { *p = v };
+        }
+    }
+
+    fn set_cloexec_nonblock(fd: libc::c_int, nonblock: bool) {
+        // SAFETY: plain fcntl on a descriptor this module owns.
+        unsafe {
+            let fdf = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, fdf | libc::FD_CLOEXEC);
+            if nonblock {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+        }
+    }
+
+    pub fn start_thread() {
+        START.call_once(|| {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` has room for both ends.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return;
+            }
+            // The read end blocks (the signal thread sleeps in `read`); the
+            // write end never blocks the handler.
+            set_cloexec_nonblock(fds[0], false);
+            set_cloexec_nonblock(fds[1], true);
+            READ_FD.store(fds[0], Ordering::Relaxed);
+            WRITE_FD.store(fds[1], Ordering::Relaxed);
+            super::spawn_signal_thread(move || loop {
+                let mut b = 0u8;
+                // SAFETY: one byte into a stack local.
+                let n = unsafe { libc::read(fds[0], (&mut b as *mut u8).cast(), 1) };
+                if n == 1 {
+                    return Some(b as i32);
+                }
+                if n == 0 {
+                    return None;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return None;
+                }
+            });
+        });
+    }
+
+    pub fn install(sig: i32) -> Result<(), SignalFail> {
+        // SAFETY: sigaction with zeroed structs filled below; SAVED is only
+        // touched under the registry lock, which the caller holds.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+                return Err(SignalFail::Unsupported);
+            }
+            let h = old.sa_sigaction;
+            if h != libc::SIG_DFL && h != libc::SIG_IGN && !crate::tty::owns_signal_handler(h) {
+                return Err(SignalFail::InUse);
+            }
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = on_signal as *const () as usize;
+            libc::sigemptyset(&mut act.sa_mask);
+            // SA_RESTART: a registered signal must not fail the program's
+            // own reads with EINTR; waits that must notice it are woken by
+            // the stop request instead.
+            act.sa_flags = libc::SA_RESTART;
+            if libc::sigaction(sig, &act, std::ptr::null_mut()) != 0 {
+                return Err(SignalFail::Unsupported);
+            }
+            (*SAVED.0.get())[sig as usize] = Some(old);
+        }
+        Ok(())
+    }
+
+    pub fn uninstall(sig: i32) {
+        // SAFETY: under the registry lock (see `install`).
+        unsafe {
+            if let Some(old) = (*SAVED.0.get())[sig as usize].take() {
+                libc::sigaction(sig, &old, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub fn count(sig: i32) -> u64 {
+        COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use super::SignalFail;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Mutex, Once, OnceLock};
+
+    /// The POSIX numbers the console events map to: Ctrl+C is `SIGINT`,
+    /// Ctrl+Break `SIGQUIT`, close `SIGHUP`, logoff / shutdown `SIGTERM`.
+    pub const SIGINT: i32 = 2;
+    pub const SIGHUP: i32 = 1;
+    pub const SIGQUIT: i32 = 3;
+    pub const SIGTERM: i32 = 15;
+
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+    static COUNTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+    static START: Once = Once::new();
+    static SENDER: OnceLock<Mutex<Sender<i32>>> = OnceLock::new();
+
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    fn event_signal(event: u32) -> Option<i32> {
+        match event {
+            CTRL_C_EVENT => Some(SIGINT),
+            CTRL_BREAK_EVENT => Some(SIGQUIT),
+            CTRL_CLOSE_EVENT => Some(SIGHUP),
+            CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => Some(SIGTERM),
+            _ => None,
+        }
+    }
+
+    unsafe extern "system" fn on_ctrl(event: u32) -> i32 {
+        let Some(sig) = event_signal(event) else {
+            return 0;
+        };
+        if !super::is_registered(sig) {
+            return 0; // the next handler (the default: exit) runs
+        }
+        COUNTS[sig as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(tx) = SENDER.get() {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(sig);
+        }
+        1
+    }
+
+    pub fn check(sig: i32) -> Result<(), SignalFail> {
+        match sig {
+            SIGINT | SIGHUP | SIGQUIT | SIGTERM => Ok(()),
+            _ => Err(SignalFail::Unsupported),
+        }
+    }
+
+    pub fn start_thread() {
+        START.call_once(|| {
+            let (tx, rx): (Sender<i32>, Receiver<i32>) = channel();
+            let _ = SENDER.set(Mutex::new(tx));
+            super::spawn_signal_thread(move || rx.recv().ok());
+            // SAFETY: registers a plain function; it stays for the process.
+            unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+        });
+    }
+
+    pub fn install(_sig: i32) -> Result<(), SignalFail> {
+        Ok(())
+    }
+
+    pub fn uninstall(_sig: i32) {}
+
+    pub fn count(sig: i32) -> u64 {
+        COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod os {
+    use super::SignalFail;
+
+    pub fn check(_sig: i32) -> Result<(), SignalFail> {
+        Err(SignalFail::Unsupported)
+    }
+    pub fn start_thread() {}
+    pub fn install(_sig: i32) -> Result<(), SignalFail> {
+        Err(SignalFail::Unsupported)
+    }
+    pub fn uninstall(_sig: i32) {}
+    pub fn count(_sig: i32) -> u64 {
+        0
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// Signals are process-wide: the tests that raise one hold this.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_registered_signal_runs_its_callbacks_in_order_on_another_thread() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = channel();
+        let tx2 = tx.clone();
+        let main = std::thread::current().id();
+        let a = register(libc::SIGUSR1, Arc::new(move |s| tx.send(("a", s, std::thread::current().id())).unwrap()))
+            .unwrap();
+        let b = register(libc::SIGUSR1, Arc::new(move |s| tx2.send(("b", s, std::thread::current().id())).unwrap()))
+            .unwrap();
+        let before = count(libc::SIGUSR1);
+        unsafe { libc::raise(libc::SIGUSR1) };
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((first.0, first.1), ("a", libc::SIGUSR1));
+        assert_eq!((second.0, second.1), ("b", libc::SIGUSR1));
+        assert_ne!(first.2, main);
+        assert_eq!(count(libc::SIGUSR1), before + 1);
+        unregister(a);
+        unregister(b);
+        assert!(!is_registered(libc::SIGUSR1));
+    }
+
+    #[test]
+    fn the_last_unregister_restores_the_previous_action() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_IGN) };
+        let t = register(libc::SIGUSR2, Arc::new(|_| {})).unwrap();
+        let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigaction(libc::SIGUSR2, std::ptr::null(), &mut now) };
+        assert_ne!(now.sa_sigaction, libc::SIG_IGN);
+        unregister(t);
+        unsafe { libc::sigaction(libc::SIGUSR2, std::ptr::null(), &mut now) };
+        assert_eq!(now.sa_sigaction, libc::SIG_IGN);
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_DFL) };
+    }
+
+    #[test]
+    fn kill_stop_and_faults_are_forbidden() {
+        for sig in [libc::SIGKILL, libc::SIGSTOP, libc::SIGSEGV, libc::SIGBUS] {
+            assert_eq!(register(sig, Arc::new(|_| {})).err(), Some(SignalFail::Forbidden));
+        }
+        assert_eq!(register(0, Arc::new(|_| {})).err(), Some(SignalFail::Unsupported));
+    }
+
+    #[test]
+    fn a_foreign_handler_is_in_use() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        extern "C" fn host(_: libc::c_int) {}
+        unsafe { libc::signal(libc::SIGALRM, host as *const () as libc::sighandler_t) };
+        assert_eq!(register(libc::SIGALRM, Arc::new(|_| {})).err(), Some(SignalFail::InUse));
+        unsafe { libc::signal(libc::SIGALRM, libc::SIG_DFL) };
+    }
+}

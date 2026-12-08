@@ -177,6 +177,20 @@ pub fn tty_enable_vt(heap: &mut Heap, stream: Value) -> bool {
 }
 
 /// Restore every terminal still in raw mode (the runtime's exit path and tests).
+/// Record a window resize for [`tty_resized`]; async-signal-safe (the
+/// `signal` core's `SIGWINCH` handler calls it while it owns the signal).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn note_resize() {
+    os::note_resize();
+}
+
+/// Whether `handler` (a `sigaction` handler address) is one this module
+/// installs, so the `signal` core may replace it and put it back.
+#[cfg(unix)]
+pub(crate) fn owns_signal_handler(handler: libc::sighandler_t) -> bool {
+    os::owns_signal_handler(handler)
+}
+
 pub fn restore_all() {
     os::restore_all();
 }
@@ -469,6 +483,14 @@ mod os {
         });
     }
 
+    pub fn note_resize() {
+        RESIZED.store(true, Ordering::Relaxed);
+    }
+
+    pub fn owns_signal_handler(handler: libc::sighandler_t) -> bool {
+        handler == restore_on_signal as *const () as usize || handler == on_winch as *const () as usize
+    }
+
     pub fn resized() -> bool {
         install_winch();
         RESIZED.swap(false, Ordering::Relaxed)
@@ -736,6 +758,9 @@ mod os {
         ((size.0 as u64) << 32) | (size.1 as u64 & 0xFFFF_FFFF)
     }
 
+    #[allow(dead_code)]
+    pub fn note_resize() {}
+
     pub fn resized() -> bool {
         let Some(now) = std_size().map(pack) else {
             return false;
@@ -879,6 +904,9 @@ mod os {
     }
 
     pub fn restore_all() {}
+
+    #[allow(dead_code)]
+    pub fn note_resize() {}
 
     pub fn resized() -> bool {
         false
