@@ -119,7 +119,10 @@ whose operands are `RoundF32` results, single constants or φs of only
 those is that operation on `F32` registers, and each such value keeps an
 `F32` variable beside its double (a φ's moves along each edge). It gives
 the same bits as the double operation rounded once, for the reason above,
-so the MIR interpreter (which rounds the double) agrees. A `StoreIndex` of
+so the MIR interpreter (which rounds the double) agrees. Such a value's
+double is its single promoted where something reads it (`Lower::get`), so
+a loop-carried `float32` φ carries one register, not a double copy nothing
+in the loop reads. A `StoreIndex` of
 such a value into a singles view stores the single without the fit check.
 The double forms nothing reads are dead code. The hit bench goes from
 0.35 s to 0.28 s (a `Vec<float>` runs it in 0.17 s; what is left is the

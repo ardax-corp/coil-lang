@@ -4590,6 +4590,16 @@ impl<'a> Lower<'a> {
     }
 
     fn get(&mut self, f: &MirFunc, v: ValueId) -> cranelift_codegen::ir::Value {
+        // A `float32` value's double is its single, promoted (exact) where
+        // something reads it: a loop-carried φ then carries only the single,
+        // not a double copy that nothing in the loop reads but that takes a
+        // register, or a stack slot, every trip.
+        if self.singles.vars.contains(&v)
+            && let Some(var) = self.single_var(v)
+        {
+            let s = self.b.use_var(var);
+            return self.b.ins().fpromote(types::F64, s);
+        }
         let var = self.var(f, v);
         self.b.use_var(var)
     }
@@ -7695,19 +7705,38 @@ impl<'a> Lower<'a> {
                 let v = self.get(f, *value);
                 let v = self.coerce(v, types::I64);
                 let vt = ty_of(f, *value);
+                // A number element's old and new words are numbers.
+                let number = !counted_inline(vt) && (*scalar || matches!(vt, MirTy::F64 | MirTy::Bool));
+                if number {
+                    // Stored here, before the view branch: into the element
+                    // in view, into scratch otherwise (the paths below then
+                    // store it). Cranelift computes a pure value where it is
+                    // first used, and again in each later block that use's
+                    // block does not dominate: stored in the in-view arm, the
+                    // arithmetic of `v` ran again for the next store and the
+                    // loop's back edge (see `single_store_index`).
+                    let c = self.view_has(*array, i, true);
+                    let at = self.element(*array, i);
+                    let scratch = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
+                    let at = self.b.ins().select(c, at, scratch);
+                    self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
+                }
                 let (fast, slow, join) = self.in_view_as(f, *array, i, false, true);
                 self.b.switch_to_block(fast);
                 let at = self.element(*array, i);
-                if counted_inline(vt) {
+                if number {
+                    // In view: stored above, unless the view was taken again
+                    // on the way here.
+                    if self.maybe_dropped.contains(array) {
+                        self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
+                    }
+                    self.b.ins().jump(join, &[]);
+                } else if counted_inline(vt) {
                     let old = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                     self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                     // An owned store moves the frame's owner in.
                     self.owned_moves_in(f, v, *value, *owned);
                     self.emit_rc(old, true);
-                    self.b.ins().jump(join, &[]);
-                } else if *scalar || matches!(vt, MirTy::F64 | MirTy::Bool) {
-                    // A number element's old and new words are numbers.
-                    self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                     self.b.ins().jump(join, &[]);
                 } else {
                     let (obj, plain) = self.maybe_object(v);
@@ -9884,21 +9913,26 @@ impl<'a> Lower<'a> {
         let i = self.get(f, index);
         let var = self.b.declare_var(types::F32);
         self.singles.loads.insert(dest, Some(var));
+        // Nothing reads the word: the `RoundF32`s read the single, so no
+        // path carries a word to the join (a zero there was an instruction
+        // after every load).
+        let word = !self.singles.only_rounded.contains(&dest);
         let join = self.b.create_block();
-        self.b.append_block_param(join, types::I64);
+        if word {
+            self.b.append_block_param(join, types::I64);
+        }
         let (sfast, words) = self.in_singles_view(array, i);
         self.b.switch_to_block(sfast);
         let at = self.b.block_params(sfast)[0];
         let s = self.b.ins().load(types::F32, MemFlagsData::trusted(), at, 0);
         self.b.def_var(var, s);
-        let w = if self.singles.only_rounded.contains(&dest) {
-            // Nothing reads the word: the `RoundF32`s read the single.
-            self.b.ins().iconst(types::I64, 0)
-        } else {
+        if word {
             let d = self.b.ins().fpromote(types::F64, s);
-            self.b.ins().bitcast(types::I64, MemFlagsData::new(), d)
-        };
-        self.b.ins().jump(join, &[w.into()]);
+            let w = self.b.ins().bitcast(types::I64, MemFlagsData::new(), d);
+            self.b.ins().jump(join, &[w.into()]);
+        } else {
+            self.b.ins().jump(join, &[]);
+        }
         self.b.switch_to_block(words);
         let (fast, slow, wjoin) = self.in_view(f, array, i, true);
         self.b.switch_to_block(fast);
@@ -9913,9 +9947,13 @@ impl<'a> Lower<'a> {
         let d = self.b.ins().bitcast(types::F64, MemFlagsData::new(), w);
         let s = self.b.ins().fdemote(types::F32, d);
         self.b.def_var(var, s);
-        self.b.ins().jump(join, &[w.into()]);
+        if word {
+            self.b.ins().jump(join, &[w.into()]);
+        } else {
+            self.b.ins().jump(join, &[]);
+        }
         self.b.switch_to_block(join);
-        let w = self.b.block_params(join)[0];
+        let w = if word { self.b.block_params(join)[0] } else { self.b.ins().iconst(types::I64, 0) };
         self.set_word(f, dest, w);
         self.view_of(f, dest);
     }
@@ -10701,8 +10739,13 @@ impl<'a> Lower<'a> {
                         self.b.ins().store(t, v, at, 0);
                     }
                     CellKind::Single => {
-                        let d = self.coerce(v, types::F64);
-                        let s = self.b.ins().fdemote(types::F32, d);
+                        // A `float32` value stores its single as it is.
+                        let s = if self.singles.vars.contains(&args[2]) || self.singles.consts.contains_key(&args[2]) {
+                            self.single_of(f, args[2])
+                        } else {
+                            let d = self.coerce(v, types::F64);
+                            self.b.ins().fdemote(types::F32, d)
+                        };
                         self.b.ins().store(t, s, at, 0);
                     }
                 }
