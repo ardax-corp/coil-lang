@@ -30,6 +30,11 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
             loop_opts(func, true);
         }
     }
+    // A range check a dominating loop test decides (`for i in 0..b.len()`
+    // around `b.get(i)`): a constant, which InstCombine branches on.
+    if opts.mir_loop && crate::mir::range_fold(func) > 0 {
+        check_after(func, "range_fold");
+    }
     if opts.mir_fold {
         crate::mir::instcombine(func);
         check_after(func, "instcombine");

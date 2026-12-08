@@ -1,0 +1,30 @@
+// CPU: a counted loop over a `SharedBuffer`, `for i in 0..b.len()` reading
+// `b.get(i)`. The loop test `i < len` decides `get`'s range check, so the
+// body keeps no check of its own.
+use io::sync::println;
+use string::format;
+use thread::SharedBuffer;
+
+#[inline(never)]
+fn sum(SharedBuffer<int> b) -> int {
+    let s = 0;
+    for i in 0..b.len() {
+        s = s + b.get(i);
+    }
+    return s;
+}
+
+fn main() {
+    let n = 4096;
+    let b: SharedBuffer<int> = SharedBuffer::new(n);
+    for i in 0..n {
+        b.set(i, i * 7 % 13);
+    }
+    let total = 0;
+    let r = 0;
+    while r < 2000 {
+        total = total + sum(b);
+        r += 1;
+    }
+    let _ = println(format("%i", total));
+}

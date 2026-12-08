@@ -63,6 +63,8 @@ pub mod archive;
 mod frame_words;
 mod int_range;
 pub use int_range::in_range_steps;
+mod range_fold;
+pub use range_fold::range_fold;
 mod native_alloc;
 pub use native_alloc::{AllocCall, alloc_call};
 mod native_capture;
