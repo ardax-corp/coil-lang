@@ -5464,6 +5464,88 @@ fn main() {
     assert_eq!(run_example_src(src), "2 2 1 15 195");
 }
 
+/// Callees with more than one exit splice: a guard nested in an `if`, `?`
+/// and `raise` in a match arm. A `return` in a long loop keeps its call.
+#[test]
+fn multi_exit_callees_splice() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+enum Err {
+    Empty,
+    Bad(int),
+}
+fn sign(int x) -> int {
+    if x != 0 {
+        if x < 0 {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+fn digit(byte c) -> Result<int, Err> {
+    if c < "0" || c > "9" {
+        raise Err::Bad(c as int);
+    }
+    return Result::Ok((c as int) - 48);
+}
+fn two(Vec<byte> b, int at) -> Result<int, Err> {
+    if at + 1 >= b.len() {
+        raise Err::Empty;
+    }
+    let hi = digit(b[at])?;
+    let lo = match digit(b[at + 1]) {
+        Result::Ok(v) => v,
+        Result::Err(e) => raise e,
+    };
+    return Result::Ok(hi * 10 + lo);
+}
+fn first_over(Vec<int> v, int limit) -> int {
+    let i = 0;
+    while i < v.len() {
+        if v[i] > limit {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+fn main() {
+    let n = 0;
+    for x in [-5, 0, 7, -1, 3] {
+        n = n * 3 + sign(x) + 1;
+    }
+    let b = to_bytes("42x7");
+    let ok = 0;
+    let i = 0;
+    while i < b.len() {
+        match two(b, i) {
+            Result::Ok(v) => ok = ok + v,
+            Result::Err(_) => ok = ok + 1000,
+        }
+        i = i + 1;
+    }
+    let v: Vec<int> = [3, 2, 1, 9, b.len()];
+    let f = first_over(v, ok % 7);
+    let _ = write(stdout(), to_bytes(format("%i %i %i", n, ok, f)));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let called: Vec<&str> = compiled
+        .insts("main")
+        .filter_map(|i| match i {
+            MirInst::Call { target, .. } => compiled.bodies.iter().find(|b| b.entry == Some(*target)),
+            _ => None,
+        })
+        .map(|b| b.name.as_str())
+        .collect();
+    assert!(!called.iter().any(|n| *n == "sign" || *n == "two" || *n == "digit"), "multi-exit callees should splice: {called:?}");
+    assert!(called.contains(&"first_over"), "a return in a long loop keeps its call: {called:?}");
+    assert_eq!(run_example_src(src), "47 3042 3");
+}
+
 /// A `#[realtime]` body inlines like any other: its entry `defer`
 /// (`realtime_exit`) reads only its token, so the calls in its loop still
 /// splice (#3186).

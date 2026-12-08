@@ -1,0 +1,173 @@
+// Callees with more than one way out splice at their calls: a guard
+// nested in an `if`, a `return` before more statements, `?` and `raise`
+// in a match arm, a `return` inside a loop (with the loop's own `break`
+// and `continue`), and a path that panics. Each call keeps the value and
+// the side effects of the path it took.
+use tests::assert;
+use string::to_bytes;
+
+enum Err {
+    Empty,
+    Bad(int),
+}
+
+fn sign(int x) -> int {
+    if x != 0 {
+        if x < 0 {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+fn clamp_step(int x, int lo, int hi) -> int {
+    let y = x * 2;
+    if y < lo {
+        return lo;
+    }
+    let z = y + 1;
+    if z > hi {
+        return hi;
+    }
+    return z;
+}
+
+fn digit(byte c) -> Result<int, Err> {
+    if c < "0" || c > "9" {
+        raise Err::Bad(c as int);
+    }
+    return Result::Ok((c as int) - 48);
+}
+
+fn two_digits(Vec<byte> b, int at) -> Result<int, Err> {
+    if at + 1 >= b.len() {
+        raise Err::Empty;
+    }
+    let hi = digit(b[at])?;
+    let lo = match digit(b[at + 1]) {
+        Result::Ok(v) => v,
+        Result::Err(e) => raise e,
+    };
+    return Result::Ok(hi * 10 + lo);
+}
+
+fn first_over(Vec<int> v, int limit) -> int {
+    let i = 0;
+    while i < v.len() {
+        if v[i] > limit {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sum_until_neg(Vec<int> v) -> int {
+    let s = 0;
+    for x in v {
+        if x == 0 {
+            continue;
+        }
+        if x < 0 {
+            return s;
+        }
+        s = s + x;
+    }
+    return s * 100;
+}
+
+fn find_pair(Vec<int> v, int want) -> int {
+    let i = 0;
+    while i < v.len() {
+        let j = i + 1;
+        while j < v.len() {
+            if v[i] + v[j] == want {
+                return i * 10 + j;
+            }
+            if v[j] < 0 {
+                break;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn checked_div(int a, int b) -> int {
+    if b == 0 {
+        panic "divide by zero";
+    }
+    if a < 0 {
+        return -(-a / b);
+    }
+    return a / b;
+}
+
+test("a guard nested in an if keeps each path's value") {
+    let n = 0;
+    for x in [-5, 0, 7, -1, 3] {
+        n = n * 3 + sign(x) + 1;
+    }
+    assert!(sign(-9) == -1);
+    assert!(sign(0) == 0);
+    assert!(sign(4) == 1);
+    assert!(n == 47);
+}
+
+test("a return before more statements skips them") {
+    assert!(clamp_step(-3, 0, 100) == 0);
+    assert!(clamp_step(10, 0, 15) == 15);
+    assert!(clamp_step(5, 0, 100) == 11);
+    let t = 0;
+    let i = -2;
+    while i < 8 {
+        t = t + clamp_step(i, 0, 9);
+        i = i + 1;
+    }
+    assert!(t == 52);
+}
+
+test("? and raise in a match arm return the error") {
+    let b = to_bytes("42x7");
+    assert!(two_digits(b, 0) == Result::Ok(42));
+    assert!(two_digits(b, 1) == Result::Err(Err::Bad(120)));
+    assert!(two_digits(b, 2) == Result::Err(Err::Bad(120)));
+    assert!(two_digits(b, 3) == Result::Err(Err::Empty));
+    let ok = 0;
+    let bad = 0;
+    let i = 0;
+    while i < b.len() {
+        match two_digits(b, i) {
+            Result::Ok(v) => ok = ok + v,
+            Result::Err(Err::Bad(c)) => bad = bad + c,
+            Result::Err(Err::Empty) => bad = bad + 1,
+        }
+        i = i + 1;
+    }
+    assert!(ok == 42);
+    assert!(bad == 241);
+}
+
+test("a return in a loop leaves the loop and the call") {
+    let v: Vec<int> = [3, 8, 1, 9, 4];
+    assert!(first_over(v, 5) == 1);
+    assert!(first_over(v, 8) == 3);
+    assert!(first_over(v, 9) == -1);
+    assert!(sum_until_neg([1, 0, 2, -1, 5]) == 3);
+    assert!(sum_until_neg([1, 0, 2]) == 300);
+    assert!(find_pair([1, 2, 3, 4], 7) == 23);
+    assert!(find_pair([1, -2, 3, 4], 7) == 23);
+    assert!(find_pair([5, -1, 6], 11) == -1);
+}
+
+test("a path that panics still splices the others") {
+    assert!(checked_div(9, 2) == 4);
+    assert!(checked_div(-9, 2) == -4);
+    let t = 0;
+    for b in [1, 2, 3] {
+        t = t + checked_div(12, b);
+    }
+    assert!(t == 22);
+}
