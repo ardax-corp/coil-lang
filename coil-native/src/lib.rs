@@ -1070,6 +1070,7 @@ fn define_all<M: Module>(
         define_callbacks(module, cb, recorder.as_deref_mut())?;
     }
     define_rc_last(module, &ids, recorder.as_deref_mut())?;
+    define_quiet_helpers(module, &ids, recorder.as_deref_mut())?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -1727,6 +1728,13 @@ struct SingleValues {
     bins: HashMap<ValueId, (MirBinOp, ValueId, ValueId)>,
     /// The variables declared so far.
     declared: HashMap<ValueId, Variable>,
+    /// `Index` reads of a number that a `RoundF32` rounds (a `float32`
+    /// element): the read keeps the rounded single in an `F32` variable,
+    /// the element itself when it comes from a singles view.
+    loads: HashMap<ValueId, Option<Variable>>,
+    /// Values only `RoundF32`s read: of a [`Self::loads`] read, the word
+    /// of a single read is not needed.
+    only_rounded: HashSet<ValueId>,
 }
 
 fn single_values(f: &MirFunc) -> SingleValues {
@@ -1784,7 +1792,21 @@ fn single_values(f: &MirFunc) -> SingleValues {
             _ => None,
         })
         .collect();
-    SingleValues { vars, consts, bins, declared: HashMap::new() }
+    let loads = insts()
+        .filter_map(|i| match i {
+            MirInst::Index { dest, .. } if rounded.contains(dest) && ty_of(f, *dest) == MirTy::F64 => Some((*dest, None)),
+            _ => None,
+        })
+        .collect();
+    // Values something other than a `RoundF32` reads.
+    let mut read: HashSet<ValueId> = insts()
+        .filter(|i| !matches!(i, MirInst::Cast { kind: MirCastKind::RoundF32, .. }))
+        .flat_map(|i| i.operands())
+        .collect();
+    read.extend(f.blocks.iter().filter_map(|b| b.term.as_ref()).flat_map(|t| t.uses().collect::<Vec<_>>()));
+    read.extend(f.debug_slots.values().copied());
+    let only_rounded = rounded.difference(&read).copied().collect();
+    SingleValues { vars, consts, bins, declared: HashMap::new(), loads, only_rounded }
 }
 
 /// The viewed arrays whose byte view ([`machine::VIEW_BYTES`]) the body
@@ -1855,11 +1877,60 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
     }
 }
 
+/// The blocks of `f`'s loops (of each edge back in block order).
+fn loop_blocks(f: &MirFunc) -> HashSet<BlockId> {
+    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut out = HashSet::new();
+    for (i, blk) in f.blocks.iter().enumerate() {
+        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
+            out.extend(loop_body(f, t, blk.id));
+        }
+    }
+    out
+}
+
+/// By loop header: the loop's blocks, and the viewed arrays defined
+/// outside it whose elements or length it reads or writes.
+type LoopRefills = HashMap<BlockId, (HashSet<BlockId>, HashSet<ValueId>)>;
+
+/// The arrays each loop takes its views of on entry ([`Lower::edge_refills`]):
+/// those it accesses that are defined outside it and are not lazy. A view
+/// an op before the loop dropped (a call, a copy) is then taken again on
+/// the edge into the loop, not by a refill in the loop: a call there, even
+/// on a path that runs once, has every value the loop keeps in a register
+/// spilled around it, so the whole loop reads them from the stack (#3177).
+fn loop_refills(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> LoopRefills {
+    let mut out: LoopRefills = HashMap::new();
+    if viewed.is_empty() {
+        return out;
+    }
+    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    for (i, blk) in f.blocks.iter().enumerate() {
+        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
+            let body = loop_body(f, t, blk.id);
+            let entry = out.entry(t).or_default();
+            entry.0.extend(body.iter().copied());
+        }
+    }
+    for (body, arrays) in out.values_mut() {
+        let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
+        let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
+        arrays.extend(insts().filter_map(|inst| match inst {
+            MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } | MirInst::CowIndex { array, .. } | MirInst::StoreIndex { array, .. } => {
+                Some(*array).filter(|a| !made.contains(a) && viewed.contains(a) && !lazy.contains(a))
+            }
+            _ => None,
+        }));
+    }
+    out.retain(|_, (_, arrays)| !arrays.is_empty());
+    out
+}
+
 /// For each block, the viewed arrays whose view some path into it may have
 /// dropped since it was taken (a forward union to a fixed point). An access
 /// to any other array reads through its view as it is, or through the
 /// helpers when it is not one.
-fn views_dropped_in(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> HashMap<BlockId, HashSet<ValueId>> {
+fn views_dropped_in(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>, refills: &LoopRefills) -> HashMap<BlockId, HashSet<ValueId>> {
     let mut ins: HashMap<BlockId, HashSet<ValueId>> = HashMap::new();
     if viewed.is_empty() {
         return ins;
@@ -1875,9 +1946,12 @@ fn views_dropped_in(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
                 drop_transfer(inst, viewed, lazy, &mut set);
             }
             for s in blk.term.as_ref().map(|t| t.succs()).unwrap_or_default() {
+                // An edge into a loop takes the views the loop reads again
+                // ([`loop_refills`]).
+                let taken = refills.get(&s).filter(|(body, _)| !body.contains(&blk.id)).map(|(_, arrays)| arrays);
                 let into = ins.entry(s).or_default();
                 let n = into.len();
-                into.extend(set.iter().copied());
+                into.extend(set.iter().copied().filter(|a| !taken.is_some_and(|t| t.contains(a))));
                 changed |= into.len() != n;
             }
         }
@@ -2585,6 +2659,10 @@ struct Ids {
     rc: FuncId,
     /// A decrement's last owner ([`define_rc_last`]), generated per module.
     rc_last: FuncId,
+    /// `coil_native_index` and `coil_native_store_index` behind calls that
+    /// clobber no register ([`define_quiet_helpers`]), generated per module.
+    quiet_index: FuncId,
+    quiet_store_index: FuncId,
     /// Reuse in place (`coil_native_rc_reuse`, `coil_native_rc_take`,
     /// `coil_native_offer_slot`).
     rc_reuse: FuncId,
@@ -3349,6 +3427,13 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let cow_index = module.declare_function("coil_native_cow_index", Linkage::Import, &s3).map_err(e)?;
     let rc = module.declare_function("coil_native_rc", Linkage::Import, &s3).map_err(e)?;
     let rc_last = module.declare_function("coil_rc_last", Linkage::Local, &s2).map_err(e)?;
+    let quiet = |n: usize| {
+        let mut sig = Signature::new(CallConv::PreserveAll);
+        sig.params.extend((0..n).map(|_| AbiParam::new(types::I64)));
+        sig
+    };
+    let quiet_index = module.declare_function("coil_quiet_index", Linkage::Local, &quiet(4)).map_err(e)?;
+    let quiet_store_index = module.declare_function("coil_quiet_store_index", Linkage::Local, &quiet(4)).map_err(e)?;
     let rc_reuse = module.declare_function("coil_native_rc_reuse", Linkage::Import, &s3).map_err(e)?;
     let rc_take = module.declare_function("coil_native_rc_take", Linkage::Import, &s3).map_err(e)?;
     let offer_slot = module.declare_function("coil_native_offer_slot", Linkage::Import, &s2).map_err(e)?;
@@ -3425,6 +3510,8 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         cow_index,
         rc,
         rc_last,
+        quiet_index,
+        quiet_store_index,
         rc_reuse,
         rc_take,
         offer_slot,
@@ -3732,6 +3819,47 @@ fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, recorder: Option<&mut im
     Ok(())
 }
 
+/// Define the module's `coil_quiet_index(ctx, array, index, out)` and
+/// `coil_quiet_store_index(ctx, array, index, word)`: the element helpers
+/// behind a call that clobbers no register (`CallConv::PreserveAll`, the
+/// callee saves what the helper's call clobbers). An element access in a
+/// loop takes its helper through them: a call that clobbers registers,
+/// even on a path that never runs, has the register allocator keep every
+/// value the loop holds across it on the stack (#3177). The index helper's
+/// word goes to `out`; the store helper's is not read.
+fn define_quiet_helpers<M: Module>(module: &mut M, ids: &Ids, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    for (id, helper, store_out) in [(ids.quiet_index, ids.index, true), (ids.quiet_store_index, ids.store_index, false)] {
+        let mut ctx = module.make_context();
+        let mut sig = Signature::new(CallConv::PreserveAll);
+        sig.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
+        ctx.func.signature = sig;
+        let h = module.declare_func_in_func(helper, &mut ctx.func);
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let p = b.block_params(entry).to_vec();
+        if store_out {
+            let call = b.ins().call(h, &[p[0], p[1], p[2]]);
+            let w = b.inst_results(call)[0];
+            b.ins().store(MemFlagsData::trusted(), w, p[3], 0);
+        } else {
+            b.ins().call(h, &[p[0], p[1], p[2], p[3]]);
+        }
+        b.ins().return_(&[]);
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(id, &mut ctx).map_err(|e| format!("cranelift quiet helper: {e:?}"))?;
+        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
+            r.add(func);
+        }
+        module.clear_context(&mut ctx);
+    }
+    Ok(())
+}
+
 /// Define [`CbIds`]' trampolines and thunks.
 fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
@@ -3896,6 +4024,9 @@ struct Lower<'a> {
     cow_index: FuncRef,
     rc: FuncRef,
     rc_last: FuncRef,
+    /// [`Ids::quiet_index`] and [`Ids::quiet_store_index`].
+    quiet_index: FuncRef,
+    quiet_store_index: FuncRef,
     rc_reuse: FuncRef,
     rc_take: FuncRef,
     offer_slot: FuncRef,
@@ -3963,6 +4094,12 @@ struct Lower<'a> {
     /// ([`views_dropped_in`]): only their element accesses take a dropped
     /// view again.
     maybe_dropped: HashSet<ValueId>,
+    /// The arrays each loop takes its views of on entry ([`loop_refills`]).
+    loop_refills: LoopRefills,
+    /// The blocks of the body's loops, and whether the block being lowered
+    /// is one.
+    loop_blocks: HashSet<BlockId>,
+    in_loop: bool,
     /// Where the homes live: this frame's slot (`[next, n, words...]` is
     /// not needed: they are copied out at a panic), or the pad's pointer.
     homes_slot: Option<cranelift_codegen::ir::StackSlot>,
@@ -3991,10 +4128,10 @@ struct Lower<'a> {
     /// path named it.
     cur_loc: Option<common::DebugLoc>,
     cur_site: Option<i64>,
-    /// Arrays this body indexes: `(ok, pointer, length)` of their element
-    /// words in place, set where the array value is defined (see
-    /// `machine::native::coil_native_view`).
-    views: HashMap<ValueId, (Variable, Variable, Variable)>,
+    /// Arrays this body indexes: the state, pointer and lengths of their
+    /// elements in place ([`ViewVars`]), set where the array value is
+    /// defined (see `machine::native::coil_native_view`).
+    views: HashMap<ValueId, ViewVars>,
     /// Strings this body reads `s[i]` of: `(known, pointer, length)` of
     /// their bytes, filled at the first read after the string value is
     /// defined or the views were dropped (`machine::native::coil_native_str_view`;
@@ -4132,6 +4269,8 @@ impl<'a> Lower<'a> {
         let cow_index = module.declare_func_in_func(ids.cow_index, func);
         let rc = module.declare_func_in_func(ids.rc, func);
         let rc_last = module.declare_func_in_func(ids.rc_last, func);
+        let quiet_index = module.declare_func_in_func(ids.quiet_index, func);
+        let quiet_store_index = module.declare_func_in_func(ids.quiet_store_index, func);
         let rc_reuse = module.declare_func_in_func(ids.rc_reuse, func);
         let rc_take = module.declare_func_in_func(ids.rc_take, func);
         let offer_slot = module.declare_func_in_func(ids.offer_slot, func);
@@ -4245,6 +4384,8 @@ impl<'a> Lower<'a> {
             rc,
             rc_last,
             rc_reuse,
+            quiet_index,
+            quiet_store_index,
             rc_take,
             offer_slot,
             alloc,
@@ -4291,6 +4432,9 @@ impl<'a> Lower<'a> {
             vec_bytes: HashMap::new(),
             lane_singles: HashMap::new(),
             maybe_dropped: HashSet::new(),
+            loop_refills: HashMap::new(),
+            loop_blocks: HashSet::new(),
+            in_loop: false,
             homes_slot: None,
             homes_ptr: None,
             root_handles: Vec::new(),
@@ -4479,11 +4623,12 @@ impl<'a> Lower<'a> {
         }
         // A word view is taken again at its next element access
         // ([`Self::ensure_view`]), not read through the helpers from here on.
-        let words: Vec<_> = self.views.values().map(|v| v.0).collect();
+        let words: Vec<_> = self.views.values().copied().collect();
         if !words.is_empty() {
             let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
-            for ok in words {
-                self.b.def_var(ok, unknown);
+            let zero = self.b.ins().iconst(types::I64, 0);
+            for v in words {
+                self.def_view_state(v, unknown, zero, zero);
             }
         }
     }
@@ -5684,9 +5829,9 @@ impl<'a> Lower<'a> {
         }
         let mut all = self.b.ins().iconst(types::I8, 1);
         for &(array, off, store) in refs {
-            let (ok, _, len) = self.views[&array];
+            let ViewVars { ok, words, .. } = self.views[&array];
             let ok = self.b.use_var(ok);
-            let len = self.b.use_var(len);
+            let len = self.b.use_var(words);
             let has = if store {
                 self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_PLAIN as i64)
             } else {
@@ -5762,9 +5907,9 @@ impl<'a> Lower<'a> {
         }
         let mut all = self.b.ins().iconst(types::I8, 1);
         for &(array, off, store) in refs {
-            let (ok, _, len) = self.views[&array];
-            let ok = self.b.use_var(ok);
-            let len = self.b.use_var(len);
+            let v = self.views[&array];
+            let ok = self.b.use_var(v.ok);
+            let len = self.b.use_var(if singles.contains(&array) { v.singles } else { v.words });
             let has = if singles.contains(&array) {
                 self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_SINGLES as i64)
             } else if store {
@@ -5792,7 +5937,7 @@ impl<'a> Lower<'a> {
         let mut arrays: Vec<_> = seen.into_iter().filter(|a| singles.contains(a)).collect();
         arrays.sort_unstable();
         for array in arrays {
-            let ptr = self.views[&array].1;
+            let ptr = self.views[&array].ptr;
             let p = self.b.use_var(ptr);
             self.lane_singles.insert(array, p);
         }
@@ -5933,6 +6078,10 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+            }
+            // A single read from packed storage is already rounded.
+            VecExpr::Unary { kind: simd::ROUND32, src } if self.lanes_checked && matches!(src.as_ref(), VecExpr::Load { array, .. } if self.lane_singles.contains_key(array)) => {
+                self.lane(f, src, p, slow)
             }
             VecExpr::Unary { kind, src } => {
                 let a = self.lane(f, src, p, slow);
@@ -6298,6 +6447,10 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+            }
+            // A single read from packed storage is already rounded.
+            VecExpr::Unary { kind: simd::ROUND32, src } if matches!(src.as_ref(), VecExpr::Load { array, .. } if self.lane_singles.contains_key(array)) => {
+                self.vlane(f, src, at, bad)
             }
             VecExpr::Unary { kind, src } => {
                 let a = self.vlane(f, src, at, bad);
@@ -6687,7 +6840,7 @@ impl<'a> Lower<'a> {
                             self.stored.insert(array);
                         }
                         if !self.views.contains_key(&array) {
-                            let vars = (self.b.declare_var(types::I64), self.b.declare_var(types::I64), self.b.declare_var(types::I64));
+                            let vars = self.declare_view();
                             self.views.insert(array, vars);
                         }
                     }
@@ -6701,11 +6854,7 @@ impl<'a> Lower<'a> {
                     _ => continue,
                 };
                 if !self.views.contains_key(&array) {
-                    let vars = (
-                        self.b.declare_var(types::I64),
-                        self.b.declare_var(types::I64),
-                        self.b.declare_var(types::I64),
-                    );
+                    let vars = self.declare_view();
                     self.views.insert(array, vars);
                 }
             }
@@ -6806,11 +6955,14 @@ impl<'a> Lower<'a> {
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
         self.singles = single_values(f);
-        let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views);
+        self.loop_refills = loop_refills(f, &viewed, &self.lazy_views);
+        self.loop_blocks = loop_blocks(f);
+        let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views, &self.loop_refills);
 
         for blk in &f.blocks {
             let cl = self.blocks[&blk.id];
             self.b.switch_to_block(cl);
+            self.in_loop = self.loop_blocks.contains(&blk.id);
             self.block_views.clear();
             self.maybe_dropped = dropped_in.get(&blk.id).cloned().unwrap_or_default();
             if spins.contains(&blk.id) {
@@ -7349,6 +7501,9 @@ impl<'a> Lower<'a> {
                 let w = self.b.inst_results(call)[0];
                 self.set_word(f, *dest, w);
             }
+            MirInst::Index { dest, array, index, .. } if self.singles.loads.contains_key(dest) && machine::native::array_slots().inline_view => {
+                self.single_index(f, *dest, *array, *index);
+            }
             MirInst::Index { dest, array, index, .. } => {
                 let a = self.get(f, *array);
                 let i = self.get(f, *index);
@@ -7362,7 +7517,7 @@ impl<'a> Lower<'a> {
                 if f.byte_loads.contains(dest) {
                     let (bfast, helper) = self.in_byte_view(*array, i);
                     self.b.switch_to_block(bfast);
-                    let (_, ptr, _) = self.views[array];
+                    let ptr = self.views[array].ptr;
                     let p = self.b.use_var(ptr);
                     let at = self.b.ins().iadd(p, i);
                     let w = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), at, 0);
@@ -7380,9 +7535,7 @@ impl<'a> Lower<'a> {
                     self.b.ins().jump(join, &[w.into()]);
                     self.b.switch_to_block(helper);
                 }
-                let cx = self.cx();
-                let call = self.call_checked(self.index, &[cx, a, i]);
-                let w = self.b.inst_results(call)[0];
+                let w = self.index_helper(a, i);
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
                 let w = self.b.block_params(join)[0];
@@ -7391,11 +7544,12 @@ impl<'a> Lower<'a> {
             }
             MirInst::ArrayLen { dest, array } => {
                 let a = self.get(f, *array);
-                let (ok_var, _, len) = self.views[array];
+                let view = self.views[array];
+                let ok_var = view.ok;
                 let ok = self.b.use_var(ok_var);
                 let ok = self.view_has_len(ok);
                 let mut ok = self.b.ins().uextend(types::I64, ok);
-                let mut n = self.b.use_var(len);
+                let mut n = self.view_len(view);
                 // A lane array's element count, from its lane view.
                 if let Some(&(lane_ok, _, lane_len)) = self.lane_views.get(array) {
                     let lane_ok = self.b.use_var(lane_ok);
@@ -7428,7 +7582,7 @@ impl<'a> Lower<'a> {
                 self.fill_view(f, *array, false);
                 let state = self.b.use_var(ok_var);
                 let known = self.view_has_len(state);
-                let n = self.b.use_var(len);
+                let n = self.view_len(view);
                 self.b.ins().brif(known, join, &[n.into()], helper, &[]);
                 }
                 self.b.switch_to_block(helper);
@@ -7451,6 +7605,13 @@ impl<'a> Lower<'a> {
                 let w = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                 self.set_word(f, *dest, w);
                 self.view_of(f, *dest);
+            }
+            MirInst::StoreIndex { dest, array, index, value, .. }
+                if (self.singles.vars.contains(value) || self.singles.consts.contains_key(value))
+                    && ty_of(f, *value) == MirTy::F64
+                    && machine::native::array_slots().inline_view =>
+            {
+                self.single_store_index(f, *dest, *array, *index, *value);
             }
             MirInst::StoreIndex { dest, array, index, value, scalar, owned, .. } => {
                 // A store goes in place in a plain view
@@ -7526,7 +7687,7 @@ impl<'a> Lower<'a> {
                     let small = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, v, 255);
                     self.b.ins().brif(small, bstore, &[], helper, &[]);
                     self.b.switch_to_block(bstore);
-                    let (_, ptr, _) = self.views[array];
+                    let ptr = self.views[array].ptr;
                     let p = self.b.use_var(ptr);
                     let at = self.b.ins().iadd(p, i);
                     self.b.ins().istore8(MemFlagsData::trusted(), v, at, 0);
@@ -7536,8 +7697,7 @@ impl<'a> Lower<'a> {
                     slow
                 };
                 self.b.switch_to_block(helper);
-                let cx = self.cx();
-                self.call_checked(self.store_index, &[cx, a, i, v]);
+                self.store_helper(a, i, v);
                 // The helper counted the word: the frame's owner goes.
                 if counted_inline(vt) {
                     self.owned_released(f, *owned);
@@ -7855,21 +8015,21 @@ impl<'a> Lower<'a> {
                         // singles view with the old length) takes its view
                         // again; this array's is in hand.
                         let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
-                        for (ok, vp, _) in others {
-                            let p = self.b.use_var(vp);
-                            let st = self.b.use_var(ok);
+                        for v in others {
+                            let p = self.b.use_var(v.ptr);
                             let same = self.b.ins().icmp(IntCC::Equal, p, sptr);
-                            let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
-                            let st = self.b.ins().select(same, unknown, st);
-                            self.b.def_var(ok, st);
+                            self.drop_view_if(v, v.singles, same);
                         }
                         self.set(f, *dest, a);
                         for id in [*array, *dest] {
-                            if let Some(&(ok, vp, vl)) = self.views.get(&id) {
+                            if let Some(&v) = self.views.get(&id) {
                                 let singles = self.b.ins().iconst(types::I64, machine::VIEW_SINGLES as i64);
-                                self.b.def_var(ok, singles);
-                                self.b.def_var(vp, sptr);
-                                self.b.def_var(vl, sn);
+                                let zero = self.b.ins().iconst(types::I64, 0);
+                                self.b.def_var(v.ok, singles);
+                                self.b.def_var(v.ptr, sptr);
+                                self.b.def_var(v.words, zero);
+                                self.b.def_var(v.bytes, zero);
+                                self.b.def_var(v.singles, sn);
                             }
                         }
                         self.b.ins().jump(join, &[]);
@@ -7889,21 +8049,21 @@ impl<'a> Lower<'a> {
                     // view with the old length) takes its view again; this
                     // array's is in hand.
                     let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
-                    for (ok, vp, _) in others {
-                        let p = self.b.use_var(vp);
-                        let st = self.b.use_var(ok);
+                    for v in others {
+                        let p = self.b.use_var(v.ptr);
                         let same = self.b.ins().icmp(IntCC::Equal, p, bptr);
-                        let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
-                        let st = self.b.ins().select(same, unknown, st);
-                        self.b.def_var(ok, st);
+                        self.drop_view_if(v, v.bytes, same);
                     }
                     self.set(f, *dest, a);
                     for id in [*array, *dest] {
-                        if let Some(&(ok, vp, vl)) = self.views.get(&id) {
+                        if let Some(&v) = self.views.get(&id) {
                             let bytes = self.b.ins().iconst(types::I64, machine::VIEW_BYTES as i64);
-                            self.b.def_var(ok, bytes);
-                            self.b.def_var(vp, bptr);
-                            self.b.def_var(vl, bn);
+                            let zero = self.b.ins().iconst(types::I64, 0);
+                            self.b.def_var(v.ok, bytes);
+                            self.b.def_var(v.ptr, bptr);
+                            self.b.def_var(v.words, zero);
+                            self.b.def_var(v.bytes, bn);
+                            self.b.def_var(v.singles, zero);
                         }
                     }
                     self.b.ins().jump(join, &[]);
@@ -7943,22 +8103,30 @@ impl<'a> Lower<'a> {
                     // with the old length) is taken again at its next access.
                     // Its own view is in hand.
                     let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
-                    let lanes: Vec<_> = self.lane_views.values().map(|v| (v.0, v.1, 0)).collect();
-                    for (ok, vp, gone) in others.into_iter().map(|(o, p, _)| (o, p, VIEW_UNKNOWN)).chain(lanes) {
+                    let lanes: Vec<_> = self.lane_views.values().map(|v| (v.0, v.1)).collect();
+                    for v in others {
+                        let p = self.b.use_var(v.ptr);
+                        let same = self.b.ins().icmp(IntCC::Equal, p, ptr);
+                        self.drop_view_if(v, v.words, same);
+                    }
+                    for (ok, vp) in lanes {
                         let p = self.b.use_var(vp);
                         let st = self.b.use_var(ok);
                         let same = self.b.ins().icmp(IntCC::Equal, p, ptr);
-                        let unknown = self.b.ins().iconst(types::I64, gone);
-                        let st = self.b.ins().select(same, unknown, st);
+                        let zero = self.b.ins().iconst(types::I64, 0);
+                        let st = self.b.ins().select(same, zero, st);
                         self.b.def_var(ok, st);
                     }
                     self.set(f, *dest, a);
                     for id in [*array, *dest] {
-                        if let Some(&(ok, vp, vl)) = self.views.get(&id) {
+                        if let Some(&v) = self.views.get(&id) {
                             let plain = self.b.ins().iconst(types::I64, machine::VIEW_PLAIN as i64);
-                            self.b.def_var(ok, plain);
-                            self.b.def_var(vp, ptr);
-                            self.b.def_var(vl, n);
+                            let zero = self.b.ins().iconst(types::I64, 0);
+                            self.b.def_var(v.ok, plain);
+                            self.b.def_var(v.ptr, ptr);
+                            self.b.def_var(v.words, n);
+                            self.b.def_var(v.bytes, zero);
+                            self.b.def_var(v.singles, zero);
                         }
                     }
                     self.b.ins().jump(join, &[]);
@@ -9409,13 +9577,11 @@ impl<'a> Lower<'a> {
     /// Fill `v`'s view right after `v` is defined, when the body indexes it.
     fn view_of(&mut self, f: &MirFunc, v: ValueId) {
         self.lane_view_of(f, v);
-        if let Some(&(ok, ptr, len)) = self.views.get(&v)
+        if let Some(&vars) = self.views.get(&v)
             && self.lazy_views.contains(&v)
         {
             let (unknown, zero) = (self.b.ins().iconst(types::I64, VIEW_UNKNOWN), self.b.ins().iconst(types::I64, 0));
-            self.b.def_var(ok, unknown);
-            self.b.def_var(ptr, zero);
-            self.b.def_var(len, zero);
+            self.def_view_state(vars, unknown, zero, zero);
             return;
         }
         self.fill_view(f, v, true);
@@ -9425,7 +9591,7 @@ impl<'a> Lower<'a> {
     /// move its storage ran since it was taken), in a cold block, so the
     /// element accesses after a call or a push stay in place.
     fn ensure_view(&mut self, f: &MirFunc, array: ValueId) {
-        let (ok, _, _) = self.views[&array];
+        let ok = self.views[&array].ok;
         let state = self.b.use_var(ok);
         let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, state, VIEW_UNKNOWN);
         let (fill, have) = (self.b.create_block(), self.b.create_block());
@@ -9444,16 +9610,14 @@ impl<'a> Lower<'a> {
     /// the loop cost the loop registers (#3115). A view taken again after
     /// it was dropped, or a lazy or byte read's, is read in place.
     fn fill_view(&mut self, f: &MirFunc, v: ValueId, at_def: bool) {
-        let Some(&(ok, ptr, len)) = self.views.get(&v) else {
+        let Some(&vars) = self.views.get(&v) else {
             return;
         };
         if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && machine::native::array_slots().inline_view {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);
             let (st, p, n) = self.inline_view(a);
-            self.b.def_var(ok, st);
-            self.b.def_var(ptr, p);
-            self.b.def_var(len, n);
+            self.def_view_state(vars, st, p, n);
             return;
         }
         let a = self.get(f, v);
@@ -9463,9 +9627,59 @@ impl<'a> Lower<'a> {
         let r = self.b.inst_results(call)[0];
         let p = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0);
         let n = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8);
-        self.b.def_var(ok, r);
-        self.b.def_var(ptr, p);
+        self.def_view_state(vars, r, p, n);
+    }
+
+    /// Fresh variables for an array's view.
+    fn declare_view(&mut self) -> ViewVars {
+        ViewVars {
+            ok: self.b.declare_var(types::I64),
+            ptr: self.b.declare_var(types::I64),
+            words: self.b.declare_var(types::I64),
+            bytes: self.b.declare_var(types::I64),
+            singles: self.b.declare_var(types::I64),
+        }
+    }
+
+    /// Define view `v` as state `st` with pointer `p` and length `n`: `n`
+    /// goes in the length of `st`'s kind, `0` in the others.
+    fn def_view_state(&mut self, v: ViewVars, st: cranelift_codegen::ir::Value, p: cranelift_codegen::ir::Value, n: cranelift_codegen::ir::Value) {
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let plain = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_PLAIN as i64);
+        let words = self.b.ins().select(plain, n, zero);
+        let is_bytes = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_BYTES as i64);
+        let bytes = self.b.ins().select(is_bytes, n, zero);
+        let is_singles = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_SINGLES as i64);
+        let singles = self.b.ins().select(is_singles, n, zero);
+        self.b.def_var(v.ok, st);
+        self.b.def_var(v.ptr, p);
+        self.b.def_var(v.words, words);
+        self.b.def_var(v.bytes, bytes);
+        self.b.def_var(v.singles, singles);
+    }
+
+    /// Drop view `v` when `cond` holds: state [`VIEW_UNKNOWN`] (taken
+    /// again at its next access) and no length. `len` is the one length
+    /// it can have then: a view whose pointer is a push's storage is of
+    /// that storage's kind, and the other two lengths are `0` already.
+    fn drop_view_if(&mut self, v: ViewVars, len: Variable, cond: cranelift_codegen::ir::Value) {
+        let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let st = self.b.use_var(v.ok);
+        let st = self.b.ins().select(cond, unknown, st);
+        self.b.def_var(v.ok, st);
+        let n = self.b.use_var(len);
+        let n = self.b.ins().select(cond, zero, n);
         self.b.def_var(len, n);
+    }
+
+    /// The length of view `v`: the one of its kind (the others are `0`).
+    fn view_len(&mut self, v: ViewVars) -> cranelift_codegen::ir::Value {
+        let w = self.b.use_var(v.words);
+        let b = self.b.use_var(v.bytes);
+        let s = self.b.use_var(v.singles);
+        let n = self.b.ins().bor(w, b);
+        self.b.ins().bor(n, s)
     }
 
     /// Array `a`'s load view in place, as `coil_native_view` takes it:
@@ -9522,16 +9736,19 @@ impl<'a> Lower<'a> {
     /// moved to words (a word that is not a byte), so each byte view is
     /// taken again at its next access.
     fn drop_byte_views(&mut self) {
-        let oks: Vec<_> = self.views.iter().filter(|(id, _)| self.byte_views.contains(id)).map(|(_, v)| v.0).collect();
-        if oks.is_empty() {
+        let views: Vec<_> = self.views.iter().filter(|(id, _)| self.byte_views.contains(id)).map(|(_, v)| *v).collect();
+        if views.is_empty() {
             return;
         }
         let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
-        for ok in oks {
-            let st = self.b.use_var(ok);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        for v in views {
+            let st = self.b.use_var(v.ok);
             let bytes = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_BYTES as i64);
             let st = self.b.ins().select(bytes, unknown, st);
-            self.b.def_var(ok, st);
+            self.b.def_var(v.ok, st);
+            // Only a byte view has a byte length.
+            self.b.def_var(v.bytes, zero);
         }
     }
 
@@ -9567,6 +9784,9 @@ impl<'a> Lower<'a> {
     /// rounded once does (a double has more than `2 * 24 + 2` significand
     /// bits); anything else is demoted.
     fn round_single(&mut self, f: &MirFunc, src: ValueId, a: cranelift_codegen::ir::Value) -> Result<cranelift_codegen::ir::Value, String> {
+        if let Some(&Some(var)) = self.singles.loads.get(&src) {
+            return Ok(self.b.use_var(var));
+        }
         if let Some(&(op, lhs, rhs)) = self.singles.bins.get(&src) {
             let (x, y) = (self.single_of(f, lhs), self.single_of(f, rhs));
             return Ok(match op {
@@ -9579,20 +9799,124 @@ impl<'a> Lower<'a> {
         Ok(self.b.ins().fdemote(types::F32, a))
     }
 
+    /// An `Index` read of a `float32` element ([`SingleValues::loads`]):
+    /// its singles view first, then its word view, then the helper. Each
+    /// path leaves the rounded single in the read's `F32` variable as well
+    /// as the word: a single read as it is, a word demoted.
+    fn single_index(&mut self, f: &MirFunc, dest: ValueId, array: ValueId, index: ValueId) {
+        let a = self.get(f, array);
+        let i = self.get(f, index);
+        let var = self.b.declare_var(types::F32);
+        self.singles.loads.insert(dest, Some(var));
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        let (sfast, words) = self.in_singles_view(array, i);
+        self.b.switch_to_block(sfast);
+        let at = self.b.block_params(sfast)[0];
+        let s = self.b.ins().load(types::F32, MemFlagsData::trusted(), at, 0);
+        self.b.def_var(var, s);
+        let w = if self.singles.only_rounded.contains(&dest) {
+            // Nothing reads the word: the `RoundF32`s read the single.
+            self.b.ins().iconst(types::I64, 0)
+        } else {
+            let d = self.b.ins().fpromote(types::F64, s);
+            self.b.ins().bitcast(types::I64, MemFlagsData::new(), d)
+        };
+        self.b.ins().jump(join, &[w.into()]);
+        self.b.switch_to_block(words);
+        let (fast, slow, wjoin) = self.in_view(f, array, i, true);
+        self.b.switch_to_block(fast);
+        let at = self.element(array, i);
+        let w = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
+        self.b.ins().jump(wjoin, &[w.into()]);
+        self.b.switch_to_block(slow);
+        let w = self.index_helper(a, i);
+        self.b.ins().jump(wjoin, &[w.into()]);
+        self.b.switch_to_block(wjoin);
+        let w = self.b.block_params(wjoin)[0];
+        let d = self.b.ins().bitcast(types::F64, MemFlagsData::new(), w);
+        let s = self.b.ins().fdemote(types::F32, d);
+        self.b.def_var(var, s);
+        self.b.ins().jump(join, &[w.into()]);
+        self.b.switch_to_block(join);
+        let w = self.b.block_params(join)[0];
+        self.set_word(f, dest, w);
+        self.view_of(f, dest);
+    }
+
+    /// A `StoreIndex` of a `float32` value ([`SingleValues::vars`]): its
+    /// single into the array's singles view first (it fits), then its word
+    /// into the word view, then the helper.
+    fn single_store_index(&mut self, f: &MirFunc, dest: ValueId, array: ValueId, index: ValueId, value: ValueId) {
+        let a = self.get(f, array);
+        let i = self.get(f, index);
+        let v = self.get(f, value);
+        let v = self.coerce(v, types::I64);
+        let join = self.b.create_block();
+        let (sfast, words) = self.in_singles_view(array, i);
+        self.b.switch_to_block(sfast);
+        let at = self.b.block_params(sfast)[0];
+        let s = self.single_of(f, value);
+        self.b.ins().store(MemFlagsData::trusted(), s, at, 0);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(words);
+        let (fast, slow, wjoin) = self.in_view_as(f, array, i, false, true);
+        self.b.switch_to_block(fast);
+        let at = self.element(array, i);
+        self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
+        self.b.ins().jump(wjoin, &[]);
+        self.b.switch_to_block(slow);
+        self.store_helper(a, i, v);
+        // Any word may move `f32` storage to words.
+        self.drop_singles_views();
+        self.b.ins().jump(wjoin, &[]);
+        self.b.switch_to_block(wjoin);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        let v = self.get(f, value);
+        self.set(f, dest, v);
+    }
+
+    /// `array[i]` through the runtime's helper (`coil_native_index`); in a
+    /// loop through [`define_quiet_helpers`]' wrapper, which clobbers no
+    /// register.
+    fn index_helper(&mut self, a: cranelift_codegen::ir::Value, i: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let cx = self.cx();
+        if !self.in_loop {
+            let call = self.call_checked(self.index, &[cx, a, i]);
+            return self.b.inst_results(call)[0];
+        }
+        let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
+        self.b.ins().call(self.quiet_index, &[cx, a, i, out]);
+        self.bail_on_helper();
+        self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0)
+    }
+
+    /// `array[i] = v` through the runtime's helper
+    /// (`coil_native_store_index`), in a loop as [`Self::index_helper`].
+    fn store_helper(&mut self, a: cranelift_codegen::ir::Value, i: cranelift_codegen::ir::Value, v: cranelift_codegen::ir::Value) {
+        let cx = self.cx();
+        let f = if self.in_loop { self.quiet_store_index } else { self.store_index };
+        self.call_checked(f, &[cx, a, i, v]);
+    }
+
     /// After a helper stored into an array: an `f32` array's storage may
     /// have moved to words (a word that is not a single), so each singles
     /// view is taken again at its next access.
     fn drop_singles_views(&mut self) {
-        let oks: Vec<_> = self.views.values().map(|v| v.0).collect();
-        if oks.is_empty() {
+        let views: Vec<_> = self.views.values().copied().collect();
+        if views.is_empty() {
             return;
         }
         let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
-        for ok in oks {
-            let st = self.b.use_var(ok);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        for v in views {
+            let st = self.b.use_var(v.ok);
             let singles = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_SINGLES as i64);
             let st = self.b.ins().select(singles, unknown, st);
-            self.b.def_var(ok, st);
+            self.b.def_var(v.ok, st);
+            // Only a singles view has a singles length.
+            self.b.def_var(v.singles, zero);
         }
     }
 
@@ -9600,15 +9924,12 @@ impl<'a> Lower<'a> {
     /// ([`machine::VIEW_SINGLES`]): `(in view, otherwise)`, with the
     /// single's address as the first block's parameter.
     fn in_singles_view(&mut self, array: ValueId, i: cranelift_codegen::ir::Value) -> (Block, Block) {
-        let (ok, ptr, len) = self.views[&array];
-        let st = self.b.use_var(ok);
-        let n = self.b.use_var(len);
-        let is = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_SINGLES as i64);
-        let inb = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
-        let c = self.b.ins().band(is, inb);
+        let v = self.views[&array];
+        let n = self.b.use_var(v.singles);
+        let c = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
         let (fast, slow) = (self.b.create_block(), self.b.create_block());
         self.b.append_block_param(fast, types::I64);
-        let p = self.b.use_var(ptr);
+        let p = self.b.use_var(v.ptr);
         let off = self.b.ins().ishl_imm_u(i, 2);
         let at = self.b.ins().iadd(p, off);
         self.b.ins().brif(c, fast, &[at.into()], slow, &[]);
@@ -9618,12 +9939,8 @@ impl<'a> Lower<'a> {
     /// Branch on whether byte `i` of `array` is in its byte view
     /// ([`machine::VIEW_BYTES`]): `(in view, otherwise)`.
     fn in_byte_view(&mut self, array: ValueId, i: cranelift_codegen::ir::Value) -> (Block, Block) {
-        let (ok, _, len) = self.views[&array];
-        let st = self.b.use_var(ok);
-        let n = self.b.use_var(len);
-        let is = self.b.ins().icmp_imm_s(IntCC::Equal, st, machine::VIEW_BYTES as i64);
-        let inb = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
-        let c = self.b.ins().band(is, inb);
+        let n = self.b.use_var(self.views[&array].bytes);
+        let c = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
         let (fast, slow) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(c, fast, &[], slow, &[]);
         (fast, slow)
@@ -10829,7 +11146,7 @@ impl<'a> Lower<'a> {
         // Not in the view: a view dropped since it was taken (a call or a
         // push ran) is taken again, in a cold block, and checked once more.
         self.b.switch_to_block(miss);
-        let (ok, _, _) = self.views[&array];
+        let ok = self.views[&array].ok;
         let state = self.b.use_var(ok);
         let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, state, VIEW_UNKNOWN);
         self.b.ins().brif(unknown, refill, &[], slow, &[]);
@@ -10841,19 +11158,13 @@ impl<'a> Lower<'a> {
         (fast, slow, join)
     }
 
-    /// Whether element `i` of `array` is in its word view (for a store:
-    /// a plain view's).
-    fn view_has(&mut self, array: ValueId, i: cranelift_codegen::ir::Value, store: bool) -> cranelift_codegen::ir::Value {
-        let (ok, _, len) = self.views[&array];
-        let ok = self.b.use_var(ok);
-        let len = self.b.use_var(len);
-        let inb = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
-        let has = if store {
-            self.b.ins().icmp_imm_s(IntCC::Equal, ok, machine::VIEW_PLAIN as i64)
-        } else {
-            self.view_known(ok)
-        };
-        self.b.ins().band(inb, has)
+    /// Whether element `i` of `array` is in its word view: below its
+    /// word length, which is `0` unless the view is plain
+    /// (`machine::VIEW_PLAIN`, the only word view, whose stores go in
+    /// place too).
+    fn view_has(&mut self, array: ValueId, i: cranelift_codegen::ir::Value, _store: bool) -> cranelift_codegen::ir::Value {
+        let len = self.b.use_var(self.views[&array].words);
+        self.b.ins().icmp(IntCC::UnsignedLessThan, i, len)
     }
 
     /// Whether word-view state `ok` is a view ([`machine::VIEW_PLAIN`]):
@@ -11129,7 +11440,7 @@ impl<'a> Lower<'a> {
 
     /// Address of `array[i]` in its view.
     fn element(&mut self, array: ValueId, i: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
-        let (_, ptr, _) = self.views[&array];
+        let ptr = self.views[&array].ptr;
         let p = self.b.use_var(ptr);
         let off = self.b.ins().ishl_imm_u(i, 3);
         self.b.ins().iadd(p, off)
@@ -11225,8 +11536,76 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// On an edge from outside a loop into it, take again each view the
+    /// loop reads that an op before it may have dropped ([`loop_refills`]).
+    fn edge_refills(&mut self, f: &MirFunc, from: BlockId, to: BlockId) {
+        let Some((body, arrays)) = self.loop_refills.get(&to) else {
+            return;
+        };
+        if body.contains(&from) {
+            return;
+        }
+        let mut arrays: Vec<ValueId> = arrays.iter().copied().filter(|a| self.maybe_dropped.contains(a)).collect();
+        arrays.sort_unstable();
+        for array in arrays {
+            self.ensure_view(f, array);
+        }
+    }
+
+    /// A branch that only picks values for a join's φs: each successor is
+    /// the join or an empty block that `here` alone jumps to and that jumps
+    /// to the join, and the join's φs are numbers (no view, nor a loop's
+    /// entry to take views on). Then the φs take a select of the two
+    /// values and `here` jumps to the join (#3099): `if v < x { x = v; }`
+    /// has no branch around a move. A select waits for its condition where
+    /// a predicted branch does not, so a double φ only takes one that picks
+    /// one of the two values the condition compares (a min or a max, as C
+    /// compilers make one); an int or bool φ takes any (a `cmov`). Returns
+    /// the join and its predecessor on the taken and on the other path.
+    fn pick(&self, f: &MirFunc, here: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
+        let block = |id: BlockId| f.blocks.iter().find(|b| b.id == id);
+        // An empty block only `here` enters, and where it goes.
+        let arm = |id: BlockId| {
+            let b = block(id)?;
+            let Some(Terminator::Jump { dest }) = b.term else { return None };
+            let only_here = f.blocks.iter().filter(|p| block_targets(p).contains(&id)).all(|p| p.id == here)
+                && block(here).is_some_and(|h| block_targets(h).iter().filter(|t| **t == id).count() == 1);
+            (b.insts.is_empty() && only_here && dest != id).then_some(dest)
+        };
+        let (join, from_t, from_n) = match (arm(taken), arm(not_taken)) {
+            (Some(j), _) if j == not_taken => (j, taken, here),
+            (_, Some(j)) if j == taken => (j, here, not_taken),
+            (Some(a), Some(b)) if a == b => (a, taken, not_taken),
+            _ => return None,
+        };
+        if join == here || self.loop_refills.contains_key(&join) {
+            return None;
+        }
+        let jb = block(join)?;
+        let compared = block(here)?.insts.iter().find_map(|i| match i {
+            MirInst::Cmp { dest, lhs, rhs, .. } if *dest == cond => Some((*lhs, *rhs)),
+            _ => None,
+        });
+        let picks = |args: &[(BlockId, ValueId)]| {
+            let arg = |p: BlockId| args.iter().find(|(q, _)| *q == p).map(|(_, v)| *v);
+            match (arg(from_t), arg(from_n), compared) {
+                (Some(t), Some(n), _) if t == n => true,
+                (Some(t), Some(n), Some((a, b))) => (t, n) == (a, b) || (t, n) == (b, a),
+                _ => false,
+            }
+        };
+        let numbers = jb.insts.iter().filter(|i| i.is_phi()).all(|i| match i {
+            MirInst::Phi { dest, .. } if self.views.contains_key(dest) || self.lane_views.contains_key(dest) => false,
+            MirInst::Phi { ty: MirTy::I64 | MirTy::Bool, .. } => true,
+            MirInst::Phi { ty: MirTy::F64, args, .. } => picks(args),
+            _ => false,
+        });
+        numbers.then_some((join, from_t, from_n))
+    }
+
     /// Assign the φs of `to` for the edge from `from`.
     fn edge_phis(&mut self, f: &MirFunc, from: BlockId, to: BlockId) -> Result<(), String> {
+        self.edge_refills(f, from, to);
         let blk = f.blocks.iter().find(|b| b.id == to).ok_or("missing block")?;
         let mut moves = Vec::new();
         for inst in &blk.insts {
@@ -11242,19 +11621,16 @@ impl<'a> Lower<'a> {
         // first access ([`drop_transfer`] marks it maybe dropped).
         let mut view_moves = Vec::new();
         for &(dest, v) in &moves {
-            let Some(&(ok, ptr, len)) = self.views.get(&dest) else { continue };
+            let Some(&to) = self.views.get(&dest) else { continue };
             let from = match self.views.get(&v) {
-                Some(&(o, p, l)) => {
-                    let (o, p, l) = (self.b.use_var(o), self.b.use_var(p), self.b.use_var(l));
-                    (o, p, l)
-                }
+                Some(&s) => [s.ok, s.ptr, s.words, s.bytes, s.singles].map(|x| self.b.use_var(x)),
                 None => {
                     let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
                     let zero = self.b.ins().iconst(types::I64, 0);
-                    (unknown, zero, zero)
+                    [unknown, zero, zero, zero, zero]
                 }
             };
-            view_moves.push(((ok, ptr, len), from));
+            view_moves.push((to, from));
         }
         // A `float32` φ takes its source's single along the edge.
         let single_moves: Vec<_> = moves
@@ -11270,10 +11646,10 @@ impl<'a> Lower<'a> {
         for (var, s) in single_moves {
             self.b.def_var(var, s);
         }
-        for ((ok, ptr, len), (o, p, l)) in view_moves {
-            self.b.def_var(ok, o);
-            self.b.def_var(ptr, p);
-            self.b.def_var(len, l);
+        for (to, from) in view_moves {
+            for (var, x) in [to.ok, to.ptr, to.words, to.bytes, to.singles].into_iter().zip(from) {
+                self.b.def_var(var, x);
+            }
         }
         Ok(())
     }
@@ -11283,6 +11659,44 @@ impl<'a> Lower<'a> {
             Terminator::Jump { dest } => {
                 self.edge_phis(f, here, *dest)?;
                 let to = self.blocks[dest];
+                self.b.ins().jump(to, &[]);
+            }
+            Terminator::Br { cond, taken, not_taken } if self.pick(f, here, *cond, *taken, *not_taken).is_some() => {
+                let (join, from_t, from_n) = self.pick(f, here, *cond, *taken, *not_taken).expect("pick");
+                let c = self.get(f, *cond);
+                let blk = f.blocks.iter().find(|b| b.id == join).ok_or("missing block")?;
+                let mut moves = Vec::new();
+                for inst in &blk.insts {
+                    if let MirInst::Phi { dest, args, .. } = inst {
+                        let arg = |p: BlockId| args.iter().find(|(q, _)| *q == p).map(|(_, v)| *v).ok_or("φ without this edge");
+                        moves.push((*dest, arg(from_t)?, arg(from_n)?));
+                    }
+                }
+                // Read every source first: one φ may read another φ of the join.
+                let mut vals = Vec::new();
+                for &(dest, t, n) in &moves {
+                    let x = if t == n {
+                        self.get(f, t)
+                    } else {
+                        let (a, b) = (self.get(f, t), self.get(f, n));
+                        self.b.ins().select(c, a, b)
+                    };
+                    let single = match self.single_var(dest) {
+                        Some(var) => {
+                            let (a, b) = (self.single_of(f, t), self.single_of(f, n));
+                            Some((var, if t == n { a } else { self.b.ins().select(c, a, b) }))
+                        }
+                        None => None,
+                    };
+                    vals.push((dest, x, single));
+                }
+                for (dest, x, single) in vals {
+                    self.set(f, dest, x);
+                    if let Some((var, s)) = single {
+                        self.b.def_var(var, s);
+                    }
+                }
+                let to = self.blocks[&join];
                 self.b.ins().jump(to, &[]);
             }
             Terminator::Br { cond, taken, not_taken } => {
@@ -11401,6 +11815,21 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+/// The variables of an array's view ([`Lower::views`]): its state
+/// (`machine::VIEW_*`, `0` for none, [`VIEW_UNKNOWN`] when dropped), the
+/// pointer, and one length per kind of view. Only the length of the
+/// state's kind is nonzero, so an element access checks its index against
+/// one length, a single compare (#3177): `words` in a plain view, `bytes`
+/// in a byte view, `singles` in a singles view.
+#[derive(Clone, Copy)]
+struct ViewVars {
+    ok: Variable,
+    ptr: Variable,
+    words: Variable,
+    bytes: Variable,
+    singles: Variable,
 }
 
 /// A [`Lower::tag_views`] word no tag test has taken yet: no enum's tag
