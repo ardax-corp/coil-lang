@@ -34,7 +34,16 @@ fn run(dir: &Path, src: &str, signals: &[&str], pause: Duration) -> (String, Exi
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    let mut child = cmd.arg(&path).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("coil run");
+    // stdin stays an open pipe nobody writes: a read of it blocks.
+    let mut child = cmd
+        .arg("--allow-exec")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("coil run");
+    let _stdin = child.stdin.take();
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let mut first = String::new();
     out.read_line(&mut first).unwrap();
@@ -232,4 +241,88 @@ fn main() {
     let (out, status) = run(&dir, src, &[], Duration::ZERO);
     assert_eq!(out, "forbidden\ntrue\n");
     assert!(status.success(), "{status:?}");
+}
+
+/// Each program blocks in one wait that only a stop can end: a read of
+/// stdin, a channel `recv`, `Child::wait`, and sleeping tasks in a scope.
+#[test]
+fn a_stop_wakes_reads_receives_child_waits_and_tasks() {
+    let dir = scratch("waits");
+    let head = "use signal::{Signal, Action};\nuse io::sync::println;\n";
+    let cases = [
+        (
+            "use io::{stdin};\nuse io::sync::{read_line};\n\nfn main() {
+    let h = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(5));
+    defer {
+        let _ = println(\"defer\");
+    }
+    let _ = println(\"ready\");
+    let l = read_line(stdin());
+    let _ = println(\"returned\");
+}
+",
+            "INT",
+            5,
+        ),
+        (
+            "use thread::{channel, recv};\n\nfn main() {
+    let h = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(6));
+    defer {
+        let _ = println(\"defer\");
+    }
+    let (tx, rx) = channel()?;
+    let _ = println(\"ready\");
+    let v: int = recv(rx)?;
+    let _ = println(\"returned\");
+}
+",
+            "INT",
+            6,
+        ),
+        (
+            "use process::{Command, Stdio};\n\nfn main() {
+    let h = signal::on(Signal::Terminate, fn (Signal s) => Action::Exit(8));
+    defer {
+        let _ = println(\"defer\");
+    }
+    let c = Command::new(\"sleep\");
+    c.arg(\"30\");
+    // Not this test's pipe: the child outlives the program.
+    c.stdout(Stdio::Null);
+    let child = c.spawn()?;
+    let _ = println(\"ready\");
+    let code = child.wait();
+    let _ = println(\"returned\");
+}
+",
+            "TERM",
+            8,
+        ),
+        (
+            "use task::{scope, Scope};\nuse clock::sleep_ms;\n\nfn main() {
+    let h = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(9));
+    let r = scope(fn (Scope s) {
+        let _ = s.spawn(fn () {
+            defer {
+                let _ = println(\"defer\");
+            }
+            sleep_ms(30000);
+            1
+        });
+        let _ = println(\"ready\");
+        sleep_ms(30000);
+        0
+    });
+    let _ = println(\"returned\");
+}
+",
+            "INT",
+            9,
+        ),
+    ];
+    for (body, sig, code) in cases {
+        let (out, status) = run(&dir, &format!("{head}{body}"), &[sig], Duration::ZERO);
+        assert_eq!(out, "defer\n", "{body}");
+        assert_eq!(status.code(), Some(code), "{body}: {status:?}");
+    }
 }

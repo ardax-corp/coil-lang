@@ -158,6 +158,11 @@ impl Drop for NativeHandle {
 
 impl Read for NativeHandle {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // A blocking read must not sleep through a `signal` stop.
+        #[cfg(unix)]
+        if !matches!(self, Self::Listener(_)) {
+            crate::thread::wait_readable_unless_stopped(self.as_raw_fd())?;
+        }
         match self {
             Self::File(f) => f.read(buf),
             Self::Tcp(s) => s.read(buf),

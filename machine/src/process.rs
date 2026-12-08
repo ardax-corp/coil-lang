@@ -175,10 +175,32 @@ fn pipe_handle<P>(_pipe: P) -> Result<NativeHandle, IoErrorTag> {
 
 /// Wait for the child to end (closing a stdin pipe still held here first).
 pub fn wait(id: i64) -> Result<i64, IoErrorTag> {
+    if crate::thread::stop_armed() {
+        return wait_unless_stopped(id);
+    }
     with_child(id, |child| {
         child.stdin = None;
         child.wait().map(exit_code).map_err(io_tag)
     })
+}
+
+/// [`wait`] in a program with signal handlers: looks every few
+/// milliseconds, so a `signal` stop ends the wait (the child goes on and
+/// is reaped once released).
+fn wait_unless_stopped(id: i64) -> Result<i64, IoErrorTag> {
+    with_child(id, |child| {
+        child.stdin = None;
+        Ok(())
+    })?;
+    loop {
+        if let Some(code) = try_wait(id)? {
+            return Ok(code);
+        }
+        if crate::thread::stopping() {
+            return Err(IoErrorTag::Other);
+        }
+        crate::thread::sleep_unless_stopped(std::time::Duration::from_millis(10));
+    }
 }
 
 /// The exit code if the child has ended, without waiting.

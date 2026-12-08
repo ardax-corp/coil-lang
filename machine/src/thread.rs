@@ -582,8 +582,12 @@ impl Drop for CallGuard {
 /// where [`stop_calls`] can reach them. Until then a call costs a push and
 /// a pop on a thread-local list.
 static STOP_ARMED: AtomicBool = AtomicBool::new(false);
-/// Set by [`stop_calls`].
+/// Set by [`stop_calls`] before it poisons any call: a call entered from
+/// then on is poisoned as it starts.
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Set by [`stop_calls`] once every listed call is poisoned: a wait that
+/// returns early on it ([`stopping`]) returns into a poisoned call.
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// The native calls in progress on one thread, as [`stop_calls`] sees
 /// them.
@@ -676,8 +680,15 @@ pub(crate) fn arm_stop() {
     THREAD_CALLS.with_borrow_mut(|calls| calls.share());
 }
 
-/// Whether [`stop_calls`] ran.
+/// Whether [`stop_calls`] ran: every Coil call is poisoned, and a wait
+/// may return early.
 pub(crate) fn stopping() -> bool {
+    STOPPED.load(Ordering::SeqCst)
+}
+
+/// Whether [`stop_calls`] started: a stack trap from here on is the stop,
+/// not an overflow.
+pub(crate) fn stop_requested() -> bool {
     STOPPING.load(Ordering::SeqCst)
 }
 
@@ -686,16 +697,16 @@ pub(crate) fn stopping() -> bool {
 /// later on a thread not stopped yet is poisoned as it starts.
 pub(crate) fn stop_calls() {
     STOPPING.store(true, Ordering::SeqCst);
-    {
-        let (lock, wake) = stop_wake();
-        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        wake.notify_all();
-    }
     let all: Vec<_> = all_thread_calls().lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
     for shared in all {
         let limits = shared.limits.lock().unwrap_or_else(|e| e.into_inner());
         shared.stop(&limits);
     }
+    // Only now may waits return early: what they return into is poisoned.
+    STOPPED.store(true, Ordering::SeqCst);
+    let (lock, wake) = stop_wake();
+    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    wake.notify_all();
 }
 
 fn stop_wake() -> &'static (Mutex<()>, Condvar) {
@@ -1299,11 +1310,71 @@ pub(crate) fn host_io_wait(
             None => (None, None),
         }
     });
-    match (io, cpu) {
+    let wait = |timeout| match (&io, &cpu) {
         (Some(io), Some(cpu)) => io.wait_fd_helping(handle, interest, timeout, || cpu.help_off_stack()),
         (Some(io), None) => io.wait_fd(handle, interest, timeout),
         (None, _) => IoReactor::new().wait_fd(handle, interest, timeout),
+    };
+    io_wait_unless_stopped(timeout, wait)
+}
+
+/// How long a wait that a `signal` stop must reach sleeps between looks.
+const STOP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Run `wait(timeout)`, in slices of [`STOP_SLICE`] once a program has
+/// signal handlers, so a stop ends it early ([`stop_calls`]).
+fn io_wait_unless_stopped(
+    timeout: Option<std::time::Duration>,
+    wait: impl Fn(Option<std::time::Duration>) -> Result<(), crate::io::IoErrorTag>,
+) -> Result<(), crate::io::IoErrorTag> {
+    use crate::io::IoErrorTag;
+    if !STOP_ARMED.load(Ordering::SeqCst) {
+        return wait(timeout);
     }
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    loop {
+        if stopping() {
+            return Err(IoErrorTag::Other);
+        }
+        let left = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        let step = left.map_or(STOP_SLICE, |l| l.min(STOP_SLICE));
+        match wait(Some(step)) {
+            Err(IoErrorTag::TimedOut) if left.is_none_or(|l| l > step) => {}
+            r => return r,
+        }
+    }
+}
+
+/// Wait until `fd` has input, or a `signal` stop: a blocking read of a
+/// terminal or pipe would sleep through the stop (`SA_RESTART`). Only once
+/// a program has signal handlers, and only for a descriptor in blocking
+/// mode (a non-blocking one returns at once and parks the task instead).
+#[cfg(unix)]
+pub(crate) fn wait_readable_unless_stopped(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    if !STOP_ARMED.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    // SAFETY: F_GETFL on a descriptor this handle owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_NONBLOCK != 0 {
+        return Ok(());
+    }
+    loop {
+        if stopping() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd on the stack.
+        let r = unsafe { libc::poll(&mut p, 1, STOP_SLICE.as_millis() as libc::c_int) };
+        if r > 0 || (r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether a program registered a `signal` handler ([`arm_stop`]).
+pub(crate) fn stop_armed() -> bool {
+    STOP_ARMED.load(Ordering::SeqCst)
 }
 
 /// Block on IO readiness without CPU help-steal.
@@ -2216,6 +2287,10 @@ fn try_host_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag> {
             return portable_to_value(heap, pv);
         }
         if inner.is_closed() {
+            return Err(ThreadErrorTag::Disconnected);
+        }
+        if stopping() {
+            // A `signal` stop: the call unwinds as `recv` returns.
             return Err(ThreadErrorTag::Disconnected);
         }
         if inner.waiters.park_current() {
