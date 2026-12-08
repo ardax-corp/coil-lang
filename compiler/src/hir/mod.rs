@@ -500,6 +500,10 @@ impl HirFlags {
     /// weighs its callee as `#[inline]` and lets it splice its loop, so the
     /// iterator's state and its items can be split (string-slices step 4).
     pub const FOR_NEXT: Self = Self(256);
+    /// A loop that runs once: the inliner's wrapper around a callee whose
+    /// exits it turned into `break`s ([`inline::single_exit`](crate::hir::inline::single_exit)). Not a loop
+    /// for the inliner's loop rules: it repeats nothing.
+    pub const ONCE: Self = Self(512);
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

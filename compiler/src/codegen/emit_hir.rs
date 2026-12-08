@@ -2731,6 +2731,39 @@ impl Compiler {
                 todo.extend(hir.children(id).map(|c| (c, in_par)));
             }
         }
+        // A callee's loop inlines only when it is short: a long one pays
+        // for its call many times over and keeps its own body. A small one
+        // (a scan, [`inline::Shape::small_loop`]) typically runs a few
+        // trips, which cost less than its call.
+        let long_loop = |id: HirId, callee: &HirBody, shape: &inline::Shape| -> Result<(), String> {
+            if !shape.looping() || callee.hints.always {
+                return Ok(());
+            }
+            let HirKind::Call { args, .. } = &hir.expr(id).kind else {
+                return Err("not-call".to_string());
+            };
+            let short = inline::short_loops(callee).is_some_and(|ps| {
+                ps.iter().all(|&p| {
+                    matches!(args.get(p).map(|&a| &hir.expr(a).kind),
+                        Some(HirKind::Lit(crate::hir::Lit::Int(k))) if *k <= inline::SHORT_TRIPS)
+                })
+            });
+            if short {
+                return Ok(());
+            }
+            // Unless it only reads a slice the call passes: spliced, the
+            // slice is never built (string-slices step 3).
+            if !shape.small_loop() && !reads_slice(id, callee) {
+                return Err("long loop".to_string());
+            }
+            // Nor a scan into a loop auto-par splits, or one auto-par
+            // splits itself, which runs better as its own call.
+            let par_loop = |e: &crate::hir::HirExpr| matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. }) && self.loop_par_sites.contains_key(&e.span);
+            if shape.small_loop() && (par_calls.contains(&id.0) || callee.exprs.iter().any(par_loop)) {
+                return Err("loop in an auto-par loop".to_string());
+            }
+            Ok(())
+        };
         let callee_for = |id: HirId| -> Result<(&crate::hir::HirBody, inline::Shape), String> {
             if let Some(lambda) = lambda_calls.get(&id.0) {
                 return self.hir_lambda_shape(hir, id, lambda, budget).map(|shape| (lambda, shape));
@@ -2803,6 +2836,11 @@ impl Compiler {
                 };
                 match kept {
                     Ok((callee, shape)) => {
+                        // A clone whose `return` sits in a loop splices
+                        // where a loop callee of this module would.
+                        if inline::loop_returns(callee) {
+                            long_loop(id, callee, &shape)?;
+                        }
                         let shape = shape.with_foreign(true).with_file(self.hir_splice_files.get(&call.key).copied()).with_frame(&call.key);
                         self.hir_kept_offered.set(true);
                         return Ok((callee, shape));
@@ -2993,31 +3031,10 @@ impl Compiler {
                 .with_heap_locals(heap)
                 .with_loop_inert(inert)
                 .with_foreign(core.is_some());
+            long_loop(id, callee, &shape)?;
             // A pure callee with a loop, called on values that do not change
             // in the caller: LICM hoists the call out of the caller's loop,
             // which its spliced loop would not be.
-            // A callee's loop inlines only when it is short: a long one
-            // pays for its call many times over and keeps its own body. A
-            // small one (a scan, [`inline::Shape::small_loop`]) typically
-            // runs a few trips, which cost less than its call.
-            if shape.looping() {
-                let short = inline::short_loops(callee).is_some_and(|ps| {
-                    ps.iter().all(|&p| {
-                        matches!(args.get(p).map(|&a| &hir.expr(a).kind),
-                            Some(HirKind::Lit(crate::hir::Lit::Int(k))) if *k <= inline::SHORT_TRIPS)
-                    })
-                });
-                // Unless it only reads a slice the call passes: spliced,
-                // the slice is never built (string-slices step 3).
-                if !short && !shape.small_loop() && !callee.hints.always && !reads_slice(id, callee) {
-                    return Err("long loop".to_string());
-                }
-                // Nor one auto-par splits, which runs better as its own call.
-                let par_loop = |e: &crate::hir::HirExpr| matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. }) && self.loop_par_sites.contains_key(&e.span);
-                if !short && shape.small_loop() && !callee.hints.always && (par_calls.contains(&id.0) || callee.exprs.iter().any(par_loop)) {
-                    return Err("loop in an auto-par loop".to_string());
-                }
-            }
             if shape.looping()
                 && !callee.hints.always
                 && crate::pure_call::name_in(&self.pure_fns, &callee.name)
