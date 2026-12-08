@@ -362,6 +362,14 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
                                                   size_t stack, void *user), void *user);\n\
          /* Worker threads per runtime, 0 for none. Before the first runtime. */\n\
          int coil_set_worker_threads(unsigned n);\n\n\
+         /* Signals the host owns: coil_signal_forward(sig) before Coil code\n\
+          * registers a handler for sig, then coil_signal_deliver(sig) from the\n\
+          * host's handler (async-signal-safe; 1 if a Coil handler runs). A\n\
+          * handler's stop unwinds the Coil calls but never ends the process:\n\
+          * coil_signal_stop_status() is -1, or the exit status it asked for. */\n\
+         int coil_signal_forward(int sig);\n\
+         int coil_signal_deliver(int sig);\n\
+         int coil_signal_stop_status(void);\n\n\
          /* A Coil object an extern fn returned: the host holds it until it\n\
           * releases the handle (any thread may). 0 is no handle. */\n\
          typedef uint64_t coil_handle;\n\
