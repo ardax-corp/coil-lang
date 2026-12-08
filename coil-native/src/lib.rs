@@ -338,6 +338,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         define_entry_points(&mut module, entry, body_ids)?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
+        pad_text(&mut product.object);
         if let Some(debug) = &entry.debug {
             let names = debug_names(bodies, &ids);
             let mut funcs: Vec<dwarf::DebugFunc<_>> = ids
@@ -352,6 +353,20 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         let bytes = product.emit().map_err(|e| e.to_string())?;
         return Ok(AotObject { bytes, compiled, refused });
     }
+}
+
+/// The cache line: what functions start on, and what a program's code
+/// section starts on and is rounded up to.
+const TEXT_LINE: u64 = 64;
+
+/// Start the program's code section on a cache line and round its size up
+/// to one. The runtime (`libcoil.a`) links after it, so the runtime's hot
+/// functions (allocation, frees, hashing) then keep their place in the cache
+/// lines whatever size the program's code is: a program that grows by a
+/// few functions does not move them across a line (#3182).
+fn pad_text(object: &mut cranelift_object::object::write::Object<'_>) {
+    let text = object.section_id(cranelift_object::object::write::StandardSection::Text);
+    object.append_section_data(text, &[], TEXT_LINE);
 }
 
 /// The named locals of function `id` (a body's own code; none for its pad
@@ -765,7 +780,7 @@ fn aot_isa(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_codegen::i
     flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
     wide_returns(&mut flags)?;
-    aot_isa_builder(cpu, target)?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+    aligned_isa(&aot_isa_builder(cpu, target)?, flags)
 }
 
 /// `Err` when `cpu` names no CPU or feature level of `target` (a triple;
@@ -851,8 +866,23 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
     wide_returns(&mut flags)?;
-    let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
-    isa_builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+    aligned_isa(&cranelift_native::builder().map_err(|e| e.to_string())?, flags)
+}
+
+/// The ISA `builder` makes with `flags`, which starts every function on a
+/// cache line ([`TEXT_LINE`], or the ISA's preferred function alignment if
+/// that is larger) rather than at the least its code needs (1 byte on x64;
+/// more only with constants in it). Then a function's loops keep their
+/// place in the cache lines and fetch blocks whatever comes before it, so a
+/// change that resizes another function does not move a hot loop across a
+/// line and swing a benchmark's time with the same instructions (#3182).
+/// Cranelift's preferred 32 bytes is not enough: on x86 a hot loop's time
+/// still changes with its function's place modulo 64.
+fn aligned_isa(builder: &cranelift_codegen::isa::Builder, mut flags: settings::Builder) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    let probe = builder.finish(settings::Flags::new(flags.clone())).map_err(|e| e.to_string())?;
+    let align = u64::from(probe.function_alignment().preferred).max(TEXT_LINE);
+    flags.set("log2_min_function_alignment", &align.trailing_zeros().to_string()).map_err(|e| e.to_string())?;
+    builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
 }
 
 /// Probe each page of a frame larger than one: Windows commits a thread's
@@ -12113,6 +12143,62 @@ mod tests {
         let foreign = if cfg!(target_arch = "aarch64") { "x86_64-unknown-linux-musl" } else { "aarch64-unknown-linux-musl" };
         assert!(check_target_cpu(&TargetCpu::Native, Some(foreign)).unwrap_err().contains("--target-cpu native"));
         assert!(check_target_cpu(&TargetCpu::Baseline, Some("sparc-sun-solaris")).is_err());
+    }
+
+    /// An object of functions returning `0..n` (code of a few bytes each,
+    /// so at the least alignment they would pack at odd offsets), from `isa`.
+    fn tiny_functions_object(isa: cranelift_codegen::isa::OwnedTargetIsa, n: i64) -> Vec<u8> {
+        let builder = cranelift_object::ObjectBuilder::new(isa, "align", default_libcall_names()).unwrap();
+        let mut module = cranelift_object::ObjectModule::new(builder);
+        let mut fbc = FunctionBuilderContext::new();
+        for i in 0..n {
+            let mut ctx = module.make_context();
+            ctx.func.signature.returns.push(AbiParam::new(types::I64));
+            let id = module.declare_function(&format!("tiny_{i}"), Linkage::Export, &ctx.func.signature).unwrap();
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            let v = b.ins().iconst(types::I64, i);
+            b.ins().return_(&[v]);
+            b.seal_all_blocks();
+            b.finalize(module.isa().frontend_config());
+            module.define_function(id, &mut ctx).unwrap();
+        }
+        let mut product = module.finish();
+        pad_text(&mut product.object);
+        product.emit().unwrap()
+    }
+
+    #[test]
+    fn functions_start_on_a_cache_line() {
+        use cranelift_object::object::{Object, ObjectSection, ObjectSymbol, SectionKind};
+        // #3182: functions were placed at the least alignment their code
+        // needs (one byte on x64), so a change to one moved the loops of
+        // every function after it within the cache lines.
+        let isas = [
+            aot_isa(&TargetCpu::Baseline, None).unwrap(),
+            aot_isa(&TargetCpu::Baseline, Some("x86_64-unknown-linux-gnu")).unwrap(),
+            aot_isa(&TargetCpu::Baseline, Some("aarch64-unknown-linux-gnu")).unwrap(),
+            aot_isa(&TargetCpu::Baseline, Some("x86_64-pc-windows-gnu")).unwrap(),
+            aot_isa(&TargetCpu::Baseline, Some("aarch64-apple-darwin")).unwrap(),
+        ];
+        assert!(1u64 << jit_isa().unwrap().flags().log2_min_function_alignment() >= TEXT_LINE, "JIT functions start on a cache line");
+        for isa in isas {
+            let name = isa.triple().to_string();
+            let align = u64::from(isa.function_alignment().preferred).max(TEXT_LINE);
+            let bytes = tiny_functions_object(isa, 5);
+            let obj = cranelift_object::object::File::parse(&*bytes).unwrap();
+            let tiny: Vec<_> = obj.symbols().filter(|s| s.name().is_ok_and(|n| n.trim_start_matches('_').starts_with("tiny_"))).collect();
+            assert_eq!(tiny.len(), 5, "{name}");
+            for s in tiny {
+                assert_eq!(s.address() % align, 0, "{name}: {} at {:#x}", s.name().unwrap(), s.address());
+            }
+            // The code section ends on a cache line, so the runtime linked
+            // after it keeps its place whatever the program's code size.
+            let text = obj.sections().find(|s| s.kind() == SectionKind::Text).unwrap();
+            assert_eq!(text.size() % TEXT_LINE, 0, "{name}: code section of {} bytes", text.size());
+            assert!(text.align() >= TEXT_LINE, "{name}: code section aligned {}", text.align());
+        }
     }
 
     #[test]
