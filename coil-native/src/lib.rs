@@ -1783,8 +1783,9 @@ struct SingleValues {
     /// The variables declared so far.
     declared: HashMap<ValueId, Variable>,
     /// `Index` reads of a number that a `RoundF32` rounds (a `float32`
-    /// element): the read keeps the rounded single in an `F32` variable,
-    /// the element itself when it comes from a singles view.
+    /// element), and `SharedBuffer<float32>` element reads: the read keeps
+    /// the rounded single in an `F32` variable, the element itself when it
+    /// comes from a singles view or the buffer's cells.
     loads: HashMap<ValueId, Option<Variable>>,
     /// Values only `RoundF32`s read: of a [`Self::loads`] read, the word
     /// of a single read is not needed.
@@ -1849,6 +1850,12 @@ fn single_values(f: &MirFunc) -> SingleValues {
     let loads = insts()
         .filter_map(|i| match i {
             MirInst::Index { dest, .. } if rounded.contains(dest) && ty_of(f, *dest) == MirTy::F64 => Some((*dest, None)),
+            // A `SharedBuffer<float32>` element read in place (#3204).
+            MirInst::HostInvoke { dest, native_id, args, .. }
+                if rounded.contains(dest) && matches!(cells_op(f, *native_id, args), Some(CellsOp::Get(CellKind::Single))) =>
+            {
+                Some((*dest, None))
+            }
             _ => None,
         })
         .collect();
@@ -3338,12 +3345,12 @@ fn const_i64(f: &MirFunc, v: ValueId) -> Option<i64> {
 
 /// A `thread::Atomic` or `thread::SharedBuffer` host call that native code
 /// runs in place on the lock object's cells ([`machine::native::MUTEX_CELLS`]):
-/// an element read or write with its kind a constant (`byte` packed, else a
-/// word), or an atomic operation on the one cell.
+/// an element read or write with its kind a constant, or an atomic
+/// operation on the one cell.
 #[derive(Clone, Copy)]
 enum CellsOp {
-    Get { byte: bool },
-    Set { byte: bool },
+    Get(CellKind),
+    Set(CellKind),
     Load,
     Store,
     Add,
@@ -3351,11 +3358,25 @@ enum CellsOp {
     Cas,
 }
 
+/// How a `SharedBuffer` holds its elements, by `BufferElement::element_kind`:
+/// a word (`int`, `float`), a packed byte, or a packed `float32`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    Word,
+    Byte,
+    Single,
+}
+
 fn cells_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<CellsOp> {
-    let byte = |at: usize| args.get(at).and_then(|&k| const_i64(f, k)).map(|k| k == 2);
+    let kind = |at: usize| match args.get(at).and_then(|&k| const_i64(f, k))? {
+        0 | 1 => Some(CellKind::Word),
+        2 => Some(CellKind::Byte),
+        3 => Some(CellKind::Single),
+        _ => None,
+    };
     match (native_id, args.len()) {
-        (common::THREAD_BUFFER_GET_ID, 3) => byte(2).map(|byte| CellsOp::Get { byte }),
-        (common::THREAD_BUFFER_SET_ID, 4) => byte(3).map(|byte| CellsOp::Set { byte }),
+        (common::THREAD_BUFFER_GET_ID, 3) => kind(2).map(CellsOp::Get),
+        (common::THREAD_BUFFER_SET_ID, 4) => kind(3).map(CellsOp::Set),
         (common::THREAD_ATOMIC_LOAD_ID, 1) => Some(CellsOp::Load),
         (common::THREAD_ATOMIC_STORE_ID, 2) => Some(CellsOp::Store),
         (common::THREAD_ATOMIC_ADD_ID, 2) => Some(CellsOp::Add),
@@ -10619,7 +10640,10 @@ impl<'a> Lower<'a> {
     /// [`CellsOp`] in place: the lock object's cells address, then a plain
     /// load or store of the element (a relaxed access: the prelude checked
     /// the index), or a sequentially consistent atomic on the cell. Nothing
-    /// here reaches the runtime, so views and counts are untouched.
+    /// here reaches the runtime, so views and counts are untouched. The
+    /// cells address never changes while the object lives, so its load may
+    /// move out of a loop (#3204). A `float32` element is its `f32` in the
+    /// cells and its `f64` word in a register.
     fn lower_cells_op(&mut self, f: &MirFunc, op: CellsOp, dest: ValueId, args: &[ValueId]) {
         let t = MemFlagsData::trusted();
         let arg = |this: &mut Self, i: usize| {
@@ -10627,24 +10651,60 @@ impl<'a> Lower<'a> {
             this.coerce(v, types::I64)
         };
         let obj = arg(self, 0);
-        let cells = self.b.ins().load(types::I64, t, obj, machine::native::MUTEX_CELLS);
-        let element = |this: &mut Self, byte: bool| {
+        let fixed = t.with_readonly(true).with_can_move(true);
+        let cells = self.b.ins().load(types::I64, fixed, obj, machine::native::MUTEX_CELLS);
+        let element = |this: &mut Self, kind: CellKind| {
             let i = arg(this, 1);
-            let off = if byte { i } else { this.b.ins().ishl_imm_u(i, 3) };
+            let off = match kind {
+                CellKind::Byte => i,
+                CellKind::Single => this.b.ins().ishl_imm_u(i, 2),
+                CellKind::Word => this.b.ins().ishl_imm_u(i, 3),
+            };
             this.b.ins().iadd(cells, off)
         };
         let w = match op {
-            CellsOp::Get { byte } => {
-                let at = element(self, byte);
-                if byte { self.b.ins().uload8(types::I64, t, at, 0) } else { self.b.ins().load(types::I64, t, at, 0) }
+            // A `float` or `float32` element loads straight into a float
+            // register, where the MIR value lives.
+            CellsOp::Get(kind) => {
+                let at = element(self, kind);
+                let float = ty_of(f, dest) == MirTy::F64;
+                match kind {
+                    CellKind::Byte => self.b.ins().uload8(types::I64, t, at, 0),
+                    CellKind::Word => self.b.ins().load(if float { types::F64 } else { types::I64 }, t, at, 0),
+                    CellKind::Single => {
+                        let s = self.b.ins().load(types::F32, t, at, 0);
+                        // A read a `RoundF32` rounds keeps the single in an
+                        // `F32` variable too ([`SingleValues::loads`]).
+                        if self.singles.loads.contains_key(&dest) {
+                            let var = self.b.declare_var(types::F32);
+                            self.b.def_var(var, s);
+                            self.singles.loads.insert(dest, Some(var));
+                            if self.singles.only_rounded.contains(&dest) {
+                                let w = self.b.ins().iconst(types::I64, 0);
+                                self.set(f, dest, w);
+                                return;
+                            }
+                        }
+                        self.b.ins().fpromote(types::F64, s)
+                    }
+                }
             }
-            CellsOp::Set { byte } => {
-                let at = element(self, byte);
-                let v = arg(self, 2);
-                if byte {
-                    self.b.ins().istore8(t, v, at, 0);
-                } else {
-                    self.b.ins().store(t, v, at, 0);
+            CellsOp::Set(kind) => {
+                let at = element(self, kind);
+                let v = self.get(f, args[2]);
+                match kind {
+                    CellKind::Byte => {
+                        let v = self.coerce(v, types::I64);
+                        self.b.ins().istore8(t, v, at, 0);
+                    }
+                    CellKind::Word => {
+                        self.b.ins().store(t, v, at, 0);
+                    }
+                    CellKind::Single => {
+                        let d = self.coerce(v, types::F64);
+                        let s = self.b.ins().fdemote(types::F32, d);
+                        self.b.ins().store(t, s, at, 0);
+                    }
                 }
                 self.b.ins().iconst(types::I64, 0)
             }

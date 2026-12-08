@@ -1,4 +1,4 @@
-// @expected E0119 — a `SharedBuffer` holds `int`, `float` or `byte` elements only.
+// @expected E0119 — a `SharedBuffer` holds `int`, `float`, `float32` or `byte` elements only.
 use thread::SharedBuffer;
 
 fn main() {

@@ -90,10 +90,11 @@ impl Atomic {
     }
 }
 
-/// An element type of a `SharedBuffer`: `int`, `float` or `byte`.
+/// An element type of a `SharedBuffer`: `int`, `float`, `float32` or
+/// `byte`.
 trait BufferElement<T> {
     /// How the runtime stores it: `0` an `int` word, `1` a `float` word,
-    /// `2` a byte.
+    /// `2` a byte, `3` a `float32` in four bytes.
     static fn element_kind() -> int {}
 }
 
@@ -115,14 +116,20 @@ impl BufferElement for byte {
     }
 }
 
+impl BufferElement for float32 {
+    pub static fn element_kind() -> int {
+        return 3;
+    }
+}
+
 /// The panic of a `SharedBuffer` index out of range, out of line.
 #[cold]
 fn out_of_range(string op, int i, int n) {
     panic format("SharedBuffer::%s: index %i out of range for length %i", op, i, n);
 }
 
-/// A fixed number of `int`, `float` or `byte` elements that any number of
-/// threads read and write in place.
+/// A fixed number of `int`, `float`, `float32` or `byte` elements that any
+/// number of threads read and write in place.
 ///
 /// The handle crosses `spawn` (as an argument or a `use` capture) and
 /// channels as one word, and every thread sees the same elements, so

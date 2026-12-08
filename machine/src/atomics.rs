@@ -11,7 +11,7 @@
 //! and arm64, yet a race is never undefined behaviour.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use common::Value;
 
@@ -20,8 +20,10 @@ use crate::thread::MutexInner;
 
 /// A buffer element kind, as the prelude's `BufferElement::element_kind`
 /// gives it: `int` and `float` are one word each (a `float` by its bits),
-/// `byte` one byte, packed eight to a word.
+/// `byte` one byte, packed eight to a word, and `float32` its `f32` bits,
+/// two to a word. A `float32` crosses here as its `f64` word.
 const KIND_BYTE: i64 = 2;
+const KIND_FLOAT32: i64 = 3;
 
 /// The words under `cell`'s handle. Only the prelude's classes make these
 /// calls, always with their own handle.
@@ -39,6 +41,24 @@ fn as_bytes(words: &[AtomicU64]) -> &[AtomicU8] {
     // SAFETY: `AtomicU8` has the size and alignment of `u8`, and the bytes
     // of the words stay inside their allocation.
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU8>(), words.len() * 8) }
+}
+
+/// The words of a `float32` buffer as `f32` bits.
+fn as_singles(words: &[AtomicU64]) -> &[AtomicU32] {
+    // SAFETY: `AtomicU32` has the size of `u32` and an alignment the
+    // words' meets, and the halves of the words stay inside their
+    // allocation.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU32>(), words.len() * 2) }
+}
+
+/// The `f32` bits of a `float32`'s `f64` word.
+fn single_bits(word: u64) -> u32 {
+    (f64::from_bits(word) as f32).to_bits()
+}
+
+/// The `f64` word of a `float32` from its `f32` bits.
+fn single_word(bits: u32) -> Value {
+    Value::from(f64::from(f32::from_bits(bits)))
 }
 
 fn new_cells(heap: &mut Heap, words: usize) -> Value {
@@ -89,26 +109,31 @@ pub fn host_atomic_cas(heap: &mut Heap, args: &[Value]) -> Value {
 /// checks `n >= 0`.
 pub fn host_buffer_new(heap: &mut Heap, args: &[Value]) -> Value {
     let n = usize::try_from(args[0].as_int()).unwrap_or(0);
-    let words = if args[1].as_int() == KIND_BYTE { n.div_ceil(8) } else { n };
+    let words = match args[1].as_int() {
+        KIND_BYTE => n.div_ceil(8),
+        KIND_FLOAT32 => n.div_ceil(2),
+        _ => n,
+    };
     new_cells(heap, words)
 }
 
 /// `buffer_get(b, i, kind)`: element `i`, a relaxed load.
 pub fn host_buffer_get(heap: &mut Heap, args: &[Value]) -> Value {
     let (words, i) = (cells(heap, args[0]), args[1].as_int() as usize);
-    if args[2].as_int() == KIND_BYTE {
-        return Value::from(i64::from(as_bytes(words)[i].load(Ordering::Relaxed)));
+    match args[2].as_int() {
+        KIND_BYTE => Value::from(i64::from(as_bytes(words)[i].load(Ordering::Relaxed))),
+        KIND_FLOAT32 => single_word(as_singles(words)[i].load(Ordering::Relaxed)),
+        _ => Value::from(words[i].load(Ordering::Relaxed)),
     }
-    Value::from(words[i].load(Ordering::Relaxed))
 }
 
 /// `buffer_set(b, i, v, kind)`: a relaxed store of `v` at element `i`.
 pub fn host_buffer_set(heap: &mut Heap, args: &[Value]) -> Value {
     let (words, i, v) = (cells(heap, args[0]), args[1].as_int() as usize, args[2].bits());
-    if args[3].as_int() == KIND_BYTE {
-        as_bytes(words)[i].store(v as u8, Ordering::Relaxed);
-    } else {
-        words[i].store(v, Ordering::Relaxed);
+    match args[3].as_int() {
+        KIND_BYTE => as_bytes(words)[i].store(v as u8, Ordering::Relaxed),
+        KIND_FLOAT32 => as_singles(words)[i].store(single_bits(v), Ordering::Relaxed),
+        _ => words[i].store(v, Ordering::Relaxed),
     }
     Value::from(0i64)
 }
@@ -116,10 +141,13 @@ pub fn host_buffer_set(heap: &mut Heap, args: &[Value]) -> Value {
 /// `buffer_fill(b, n, v, kind)`: `v` in each of the `n` elements.
 pub fn host_buffer_fill(heap: &mut Heap, args: &[Value]) -> Value {
     let (words, n, v) = (cells(heap, args[0]), args[1].as_int() as usize, args[2].bits());
-    if args[3].as_int() == KIND_BYTE {
-        as_bytes(words)[..n].iter().for_each(|b| b.store(v as u8, Ordering::Relaxed));
-    } else {
-        words[..n].iter().for_each(|w| w.store(v, Ordering::Relaxed));
+    match args[3].as_int() {
+        KIND_BYTE => as_bytes(words)[..n].iter().for_each(|b| b.store(v as u8, Ordering::Relaxed)),
+        KIND_FLOAT32 => {
+            let bits = single_bits(v);
+            as_singles(words)[..n].iter().for_each(|s| s.store(bits, Ordering::Relaxed));
+        }
+        _ => words[..n].iter().for_each(|w| w.store(v, Ordering::Relaxed)),
     }
     Value::from(0i64)
 }
@@ -131,6 +159,8 @@ pub fn host_buffer_to_vec(heap: &mut Heap, args: &[Value]) -> Value {
         let words = cells(heap, args[0]);
         if kind == KIND_BYTE {
             ObjArray::from_bytes(as_bytes(words)[..n].iter().map(|b| b.load(Ordering::Relaxed)).collect())
+        } else if kind == KIND_FLOAT32 {
+            ObjArray::from_singles(as_singles(words)[..n].iter().map(|s| f32::from_bits(s.load(Ordering::Relaxed))).collect())
         } else {
             let elements = words[..n].iter().map(|w| Value::from(w.load(Ordering::Relaxed))).collect();
             ObjArray::new(elements).of_kind(common::WORD_SCALAR)
@@ -156,6 +186,12 @@ pub fn host_buffer_copy_from(heap: &mut Heap, args: &[Value]) -> Value {
             None => src.words().unwrap_or_default().iter().enumerate().for_each(|(k, v)| {
                 bytes[at + k].store(v.as_int() as u8, Ordering::Relaxed);
             }),
+        }
+    } else if kind == KIND_FLOAT32 {
+        let singles = as_singles(words);
+        match src.singles() {
+            Some(s) => s.iter().enumerate().for_each(|(k, &x)| singles[at + k].store(x.to_bits(), Ordering::Relaxed)),
+            None => src.iter().enumerate().for_each(|(k, v)| singles[at + k].store(single_bits(v.bits()), Ordering::Relaxed)),
         }
     } else {
         if src.lanes() != 1 {
