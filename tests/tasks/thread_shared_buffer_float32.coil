@@ -1,0 +1,74 @@
+// `thread::SharedBuffer<float32>`: four bytes per element, read and written
+// as the `float32` it holds, and a `Vec<float32>` in and out (#3204).
+use tests::assert;
+use thread::{spawn, join, SharedBuffer, Thread};
+
+test("get, set, len, fill and to_vec") {
+    let b: SharedBuffer<float32> = SharedBuffer::new(5);
+    assert!(b.len() == 5);
+    assert!(b.get(4) == 0.0);
+    b.set(2, -7.5);
+    assert!(b.get(2) == -7.5);
+    // An odd element is the second half of a word.
+    b.set(3, 0.1);
+    assert!(b.get(3) == 0.1);
+    assert!(b.get(2) == -7.5);
+    b.fill(3.25);
+    let want: Vec<float32> = [3.25, 3.25, 3.25, 3.25, 3.25];
+    assert!(b.to_vec() == want);
+    let e: SharedBuffer<float32> = SharedBuffer::new(0);
+    assert!(e.to_vec().len() == 0);
+}
+
+test("a float32 keeps its value, not a double's") {
+    let x: float32 = 0.1;
+    let b: SharedBuffer<float32> = SharedBuffer::new(1);
+    b.set(0, x);
+    assert!(b.get(0) == x);
+    assert!((b.get(0) as float) == (x as float));
+    assert!((b.get(0) as float) != 0.1);
+}
+
+test("from and copy_from take a Vec<float32>") {
+    let src: Vec<float32> = [0.5, 1.5, 2.5];
+    let b = SharedBuffer::from(src);
+    assert!(b.len() == 3);
+    assert!(b.get(1) == 1.5);
+    let c: SharedBuffer<float32> = SharedBuffer::new(6);
+    c.copy_from(src, 2);
+    let want: Vec<float32> = [0.0, 0.0, 0.5, 1.5, 2.5, 0.0];
+    assert!(c.to_vec() == want);
+}
+
+fn fill_part(SharedBuffer<float32> out, int w, int chunk) -> int {
+    let i = w * chunk;
+    while i < (w + 1) * chunk {
+        out.set(i, (i as float32) * 0.5);
+        i += 1;
+    }
+    return chunk;
+}
+
+test("workers fill disjoint parts, the spawner reads after join") {
+    let chunk = 999;
+    let out: SharedBuffer<float32> = SharedBuffer::new(4 * chunk);
+    let ts: Vec<Thread<int>> = [];
+    let w = 0;
+    while w < 4 {
+        match spawn(fn (int k) use (out, chunk) => fill_part(out, k, chunk), w) {
+            Result::Ok(t) => ts.push(t),
+            Result::Err(_) => panic "spawn failed",
+        }
+        w += 1;
+    }
+    for t in ts {
+        let _ = join(t);
+    }
+    let i = 0;
+    let ok = true;
+    while i < 4 * chunk {
+        ok = ok && out.get(i) == (i as float32) * 0.5;
+        i += 1;
+    }
+    assert!(ok);
+}
