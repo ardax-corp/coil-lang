@@ -1,0 +1,5 @@
+// A C callback extern for tests/host/compile_fail/extern_callback_param_from_module.coil:
+// a module that calls it is another one (#3171).
+extern "sum" {
+    fn apply_cb(fn(int x) -> int cb, int x) -> int;
+}
