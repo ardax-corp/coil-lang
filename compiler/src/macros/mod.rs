@@ -45,6 +45,12 @@ pub const PROCESS_MODULE: &str = "process";
 /// Source of the embedded `process` module.
 pub const PROCESS_SOURCE: &str = include_str!("../prelude/process.coil");
 
+/// Module path of the embedded signal API (`use signal::{Signal, Action}`).
+pub const SIGNAL_MODULE: &str = "signal";
+
+/// Source of the embedded `signal` module.
+pub const SIGNAL_SOURCE: &str = include_str!("../prelude/signal.coil");
+
 /// Module path of the embedded property-test values (`use arbitrary::{Arbitrary, Gen}`).
 pub const ARBITRARY_MODULE: &str = "arbitrary";
 
@@ -214,6 +220,11 @@ pub fn process_module_path() -> PathBuf {
     PathBuf::from("<coil>/process.coil")
 }
 
+/// Pseudo path of the embedded `signal` module.
+pub fn signal_module_path() -> PathBuf {
+    PathBuf::from("<coil>/signal.coil")
+}
+
 /// Pseudo path of the embedded `arbitrary` module.
 pub fn arbitrary_module_path() -> PathBuf {
     PathBuf::from("<coil>/arbitrary.coil")
@@ -249,6 +260,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(TASK_SOURCE)
     } else if path == process_module_path() {
         Some(PROCESS_SOURCE)
+    } else if path == signal_module_path() {
+        Some(SIGNAL_SOURCE)
     } else if path == arbitrary_module_path() {
         Some(ARBITRARY_SOURCE)
     } else if path == core_module_path() {
@@ -274,6 +287,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(TASK_MODULE)
     } else if path == process_module_path() {
         Some(PROCESS_MODULE)
+    } else if path == signal_module_path() {
+        Some(SIGNAL_MODULE)
     } else if path == arbitrary_module_path() {
         Some(ARBITRARY_MODULE)
     } else if path == core_module_path() {
@@ -300,6 +315,9 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == PROCESS_MODULE {
         return Some((process_module_path(), PROCESS_MODULE));
+    }
+    if head == SIGNAL_MODULE {
+        return Some((signal_module_path(), SIGNAL_MODULE));
     }
     if head == ARBITRARY_MODULE {
         return Some((arbitrary_module_path(), ARBITRARY_MODULE));

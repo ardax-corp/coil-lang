@@ -37,7 +37,10 @@ pub fn sleep_ms(ms: i64) {
                 if left.is_zero() {
                     break;
                 }
-                std::thread::sleep(left);
+                crate::thread::sleep_unless_stopped(left);
+                if crate::thread::stopping() {
+                    break;
+                }
             }
         }
 }

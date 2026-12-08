@@ -536,17 +536,21 @@ impl Drop for JobScope {
 }
 
 /// A native call of the job this thread runs, listed so a cancel can
-/// poison its stack limit ([`JoinState::cancel`]).
-pub(crate) struct CallGuard(Option<(Arc<JoinState>, *mut u64)>);
+/// poison its stack limit ([`JoinState::cancel`]), and on this thread's
+/// call list so a stop request can ([`stop_calls`]).
+pub(crate) struct CallGuard {
+    job: Option<(Arc<JoinState>, *mut u64)>,
+    limit: *mut u64,
+}
 
 impl CallGuard {
     /// List the call whose context's stack limit is at `limit`, for as
-    /// long as the guard lives; a job cancelled already gets it poisoned
-    /// now.
+    /// long as the guard lives; a job cancelled already, or a stop
+    /// requested already, gets it poisoned now.
     pub(crate) fn enter(limit: *mut u64) -> Self {
-        CURRENT_JOB.with(|c| {
+        let job = CURRENT_JOB.with(|c| {
             let c = c.borrow();
-            let Some(job) = c.as_ref().filter(|j| j.cancel.is_some()) else { return Self(None) };
+            let job = c.as_ref().filter(|j| j.cancel.is_some())?;
             let cancel = job.cancel.as_deref().expect("filtered");
             let mut inner = cancel.inner.lock().unwrap_or_else(|e| e.into_inner());
             if cancel.flag.load(Ordering::SeqCst) {
@@ -554,19 +558,167 @@ impl CallGuard {
                 unsafe { *limit = CANCELLED_STACK_LIMIT };
             }
             inner.limits.push(StackLimit(limit));
-            Self(Some((Arc::clone(job), limit)))
-        })
+            Some((Arc::clone(job), limit))
+        });
+        THREAD_CALLS.with_borrow_mut(|calls| calls.enter(limit));
+        Self { job, limit }
     }
 }
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
-        let Some((job, limit)) = self.0.take() else { return };
+        let limit = self.limit;
+        let _ = THREAD_CALLS.try_with(|calls| calls.borrow_mut().leave(limit));
+        let Some((job, limit)) = self.job.take() else { return };
         let Some(cancel) = job.cancel.as_deref() else { return };
         let mut inner = cancel.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = inner.limits.iter().rposition(|l| l.0 == limit) {
             inner.limits.swap_remove(i);
         }
+    }
+}
+
+/// Set by [`arm_stop`]: from then on every thread lists its native calls
+/// where [`stop_calls`] can reach them. Until then a call costs a push and
+/// a pop on a thread-local list.
+static STOP_ARMED: AtomicBool = AtomicBool::new(false);
+/// Set by [`stop_calls`].
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// The native calls in progress on one thread, as [`stop_calls`] sees
+/// them.
+struct SharedCalls {
+    limits: Mutex<Vec<StackLimit>>,
+    /// This thread was stopped once: the calls it makes while it unwinds
+    /// (its `defer`s) run.
+    stopped: AtomicBool,
+}
+
+impl SharedCalls {
+    /// Poison every listed call, once per thread. A thread with no call
+    /// in progress is stopped at its next one.
+    fn stop(&self, limits: &[StackLimit]) {
+        if limits.is_empty() || self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        for l in limits {
+            // SAFETY: a listed call's context is alive (its guard removes
+            // it under the same lock); code only reads the limit.
+            unsafe { AtomicU64::from_ptr(l.0) }.store(CANCELLED_STACK_LIMIT, Ordering::Relaxed);
+        }
+    }
+}
+
+fn all_thread_calls() -> &'static Mutex<Vec<std::sync::Weak<SharedCalls>>> {
+    static ALL: OnceLock<Mutex<Vec<std::sync::Weak<SharedCalls>>>> = OnceLock::new();
+    ALL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// This thread's native calls in progress, innermost last.
+#[derive(Default)]
+struct ThreadCalls {
+    local: Vec<*mut u64>,
+    shared: Option<Arc<SharedCalls>>,
+}
+
+impl ThreadCalls {
+    fn enter(&mut self, limit: *mut u64) {
+        self.local.push(limit);
+        if STOP_ARMED.load(Ordering::Relaxed) {
+            self.share();
+            let shared = self.shared.as_ref().expect("shared above");
+            let mut limits = shared.limits.lock().unwrap_or_else(|e| e.into_inner());
+            limits.push(StackLimit(limit));
+            if STOPPING.load(Ordering::SeqCst) {
+                shared.stop(&limits);
+            }
+        }
+    }
+
+    fn leave(&mut self, limit: *mut u64) {
+        if let Some(i) = self.local.iter().rposition(|&l| l == limit) {
+            self.local.remove(i);
+        }
+        if let Some(shared) = &self.shared {
+            let mut limits = shared.limits.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = limits.iter().rposition(|l| l.0 == limit) {
+                limits.remove(i);
+            }
+        }
+    }
+
+    /// List this thread where [`stop_calls`] sees it, with the calls it
+    /// has in progress.
+    fn share(&mut self) {
+        if self.shared.is_some() {
+            return;
+        }
+        let shared = Arc::new(SharedCalls {
+            limits: Mutex::new(self.local.iter().map(|&l| StackLimit(l)).collect()),
+            stopped: AtomicBool::new(false),
+        });
+        let mut all = all_thread_calls().lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&shared));
+        self.shared = Some(shared);
+    }
+}
+
+thread_local! {
+    static THREAD_CALLS: RefCell<ThreadCalls> = RefCell::new(ThreadCalls::default());
+}
+
+/// From now on, list native calls where [`stop_calls`] reaches them; the
+/// calling thread's calls in progress are listed now. Another thread's
+/// calls already running are listed at its next call.
+pub(crate) fn arm_stop() {
+    STOP_ARMED.store(true, Ordering::SeqCst);
+    THREAD_CALLS.with_borrow_mut(|calls| calls.share());
+}
+
+/// Whether [`stop_calls`] ran.
+pub(crate) fn stopping() -> bool {
+    STOPPING.load(Ordering::SeqCst)
+}
+
+/// Stop every listed native call: each traps at its next function entry
+/// or polled loop header and unwinds, running its `defer`s. A call made
+/// later on a thread not stopped yet is poisoned as it starts.
+pub(crate) fn stop_calls() {
+    STOPPING.store(true, Ordering::SeqCst);
+    {
+        let (lock, wake) = stop_wake();
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        wake.notify_all();
+    }
+    let all: Vec<_> = all_thread_calls().lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
+    for shared in all {
+        let limits = shared.limits.lock().unwrap_or_else(|e| e.into_inner());
+        shared.stop(&limits);
+    }
+}
+
+fn stop_wake() -> &'static (Mutex<()>, Condvar) {
+    static WAKE: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+    WAKE.get_or_init(|| (Mutex::new(()), Condvar::new()))
+}
+
+/// Sleep for `d`, or until [`stop_calls`] runs: a sleeping call returns
+/// early so the stop reaches it at its caller's next call or loop header.
+pub(crate) fn sleep_unless_stopped(d: std::time::Duration) {
+    if !STOP_ARMED.load(Ordering::SeqCst) {
+        std::thread::sleep(d);
+        return;
+    }
+    let deadline = std::time::Instant::now() + d;
+    let (lock, wake) = stop_wake();
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !stopping() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        g = wake.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -1888,6 +2040,41 @@ fn try_host_spawn(heap: &mut Heap, args: &[Value], speculative: bool) -> Result<
     Ok(Value::from(obj.addr()))
 }
 
+/// A Coil `fn(int) -> int` that a runtime thread can call, each call a
+/// job the calling thread runs itself ([`crate::reactor::Reactor::run_now`]): what the `signal`
+/// module's handlers run as ([`crate::signals`]). Its captures and the
+/// statics are taken now, as `spawn` takes them, and copied to each call.
+/// The result is `None` when the call panicked.
+pub(crate) fn callback_from_value(
+    heap: &mut Heap,
+    f: Value,
+) -> Result<impl Fn(i64) -> Option<i64> + Send + Sync + 'static, ThreadErrorTag> {
+    heap.publish_for_threads();
+    let (entry, arity, captures) = spawn_fn_from_value(heap, f)?;
+    if arity != 1 {
+        return Err(ThreadErrorTag::Other);
+    }
+    let ctx = host_spawn_context()?;
+    let statics = copy_statics_out(heap, &ctx.statics, &ctx.program.static_word_kinds, false);
+    let parts = Mutex::new((ctx, captures, statics));
+    Ok(move |arg: i64| {
+        let (ctx, mut args, statics) = {
+            let p = parts.lock().unwrap_or_else(|e| e.into_inner());
+            (p.0.clone(), p.1.clone(), p.2.clone())
+        };
+        args.push(SpawnArg::Value(PortableValue::Immediate(Value::from(arg).bits())));
+        let reactor = Arc::clone(&ctx.reactor);
+        let state = Arc::new(JoinState::new());
+        let mut job = crate::reactor::job_from_spawn_context(ctx, entry, args, Arc::clone(&state));
+        job.statics = Some(statics);
+        reactor.run_now(job);
+        match state.wait_result() {
+            Ok(PortableValue::Immediate(bits)) => Some(Value::from(bits).as_int()),
+            _ => None,
+        }
+    })
+}
+
 /// Spawn an auto-par chunk or arm. Only compiler-made fork-joins call this,
 /// and each runs the same code itself when the join fails, so the job is
 /// speculative: its panic is the join's failure and is not reported. It
@@ -2552,6 +2739,20 @@ mod tests {
         assert_eq!(late, CANCELLED_STACK_LIMIT, "a call entered after the cancel is poisoned");
         let mut fuel = 0u64;
         assert!(!refuel(&raw mut fuel), "outside a job, a zero stops the run");
+    }
+
+    /// A stop poisons a thread's calls in progress once; a thread with
+    /// none is stopped at its next call instead.
+    #[test]
+    fn a_stop_poisons_a_threads_calls_once() {
+        let (mut outer, mut inner, mut later) = (7u64, 8u64, 9u64);
+        let shared = SharedCalls { limits: Mutex::new(Vec::new()), stopped: AtomicBool::new(false) };
+        shared.stop(&[]);
+        assert!(!shared.stopped.load(Ordering::SeqCst), "nothing to stop yet");
+        shared.stop(&[StackLimit(&raw mut outer), StackLimit(&raw mut inner)]);
+        assert_eq!((outer, inner), (CANCELLED_STACK_LIMIT, CANCELLED_STACK_LIMIT));
+        shared.stop(&[StackLimit(&raw mut later)]);
+        assert_eq!(later, 9, "calls made while unwinding (defers) run");
     }
 
     /// A failed job cancels what its spawner added after it, and what it

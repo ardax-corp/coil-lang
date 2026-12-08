@@ -1,0 +1,22 @@
+// Doc stubs for the builtin `prelude::signal` module (hover docs; never compiled).
+//
+// These are the natives the `signal` module is written with. User code
+// should not call them: use `signal::on`, `Handler::remove` and
+// `signal::stopping` instead.
+
+/// Runs `handler(sig)` on the runtime's signal thread each time signal
+/// number `sig` arrives; its result is `-1` (continue), `-2` (stop, then
+/// the signal's default) or an exit code (stop, then exit). Returns the
+/// handler's token, or `-1` (forbidden), `-2` (unsupported), `-3` (in use).
+/// Low-level: use `signal::on`.
+fn signal_on(int sig, fn(int) -> int handler) -> int {}
+
+/// Drops the handler `token` names. Low-level: use `Handler::remove`.
+fn signal_remove(int token) -> unit {}
+
+/// Whether a handler stopped the program. Low-level: use `signal::stopping`.
+fn signal_stopping() -> bool {}
+
+/// This platform's number for the `Signal` variant at index `kind`, or
+/// `-1`. Low-level: use `Signal::number`.
+fn signal_number(int kind) -> int {}

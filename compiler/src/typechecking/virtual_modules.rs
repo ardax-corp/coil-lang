@@ -71,6 +71,9 @@ pub const PRELUDE_TASK_MODULE: &str = "prelude::task";
 /// Child-process natives behind the embedded `process` module.
 pub const PRELUDE_PROCESS_MODULE: &str = "prelude::process";
 
+/// Signal-handler natives behind the embedded `signal` module.
+pub const PRELUDE_SIGNAL_MODULE: &str = "prelude::signal";
+
 /// Lock primitives the embedded `thread_locks` module (`thread::with_lock`
 /// and kin, in Coil) builds on: raw holds and value loads / stores.
 pub const PRELUDE_THREAD_MODULE: &str = "prelude::thread";
@@ -994,6 +997,16 @@ impl VirtualModules {
                 ("process_signal", common::PROCESS_SIGNAL_NATIVE),
                 ("process_pid", common::PROCESS_PID_NATIVE),
                 ("process_release", common::PROCESS_RELEASE_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            PRELUDE_SIGNAL_MODULE,
+            host_exports(&[
+                ("signal_on", common::SIGNAL_ON_NATIVE),
+                ("signal_remove", common::SIGNAL_REMOVE_NATIVE),
+                ("signal_stopping", common::SIGNAL_STOPPING_NATIVE),
+                ("signal_number", common::SIGNAL_NUMBER_NATIVE),
             ]),
         );
 

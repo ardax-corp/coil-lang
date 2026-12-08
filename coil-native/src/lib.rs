@@ -1041,7 +1041,8 @@ struct Plan {
     /// or call such a body): they have safepoints, and
     /// their callers root the heap words they hold across the call.
     may_gc: HashSet<usize>,
-    /// Bodies a speculative auto-par job may run ([`speculative_reach`]):
+    /// Bodies a speculative auto-par job may run ([`speculative_reach`]),
+    /// every body when the program handles signals ([`handles_signals`]):
     /// their loops that may run forever with no call poll the stack limit.
     speculative: HashSet<usize>,
     /// Entry PCs of the bodies by label, for function values.
@@ -1536,13 +1537,24 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             _ => None,
         }));
     }
-    let speculative = speculative_reach(bodies, &by_label);
+    let speculative = if handles_signals(bodies) { (0..bodies.len()).collect() } else { speculative_reach(bodies, &by_label) };
     let mut compile: Vec<usize> = ok.into_keys().collect();
     compile.sort_unstable();
     let pins = pin_reach(bodies, &by_label);
     let ffi_callbacks = may_call_back(bodies);
     let shares = may_share(bodies);
     Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, ffi_callbacks, shares }
+}
+
+/// Whether the program registers a `signal` handler: then a handler's stop
+/// request must reach every loop, as a cancel reaches a speculative job's,
+/// so every body polls at the headers of loops with no call in them
+/// (docs/internals/signals.md). A program that registers none pays nothing.
+fn handles_signals(bodies: &[NativeBody]) -> bool {
+    bodies
+        .iter()
+        .flat_map(|b| b.mir.blocks.iter().flat_map(|bb| &bb.insts))
+        .any(|x| matches!(x, MirInst::HostInvoke { native_id, .. } if *native_id == common::SIGNAL_ON_ID))
 }
 
 /// Whether any body of the program, compiled or left to the runtime, starts

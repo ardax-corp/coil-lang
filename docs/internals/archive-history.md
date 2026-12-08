@@ -14,8 +14,8 @@ Major 8 minor 0 drops what no engine reads or makes any more. It is the one
 format break of the 2026-11 cleanup: feature/native is not merged to `main`
 (#2265), so no 8.x archive has shipped, and later PRs of the same wave that
 change the format again stay on major 8 and list their change here: those that
-only add something to the format raise the minor (minor 44, below, is the
-current version, 8.44 with MIR section `FORMAT` 31). A runtime refuses a major
+only add something to the format raise the minor (minor 45, below, is the
+current version, 8.45 with MIR section `FORMAT` 31). A runtime refuses a major
 7 archive with its version error, as any other major.
 
 - MIR section `FORMAT` 14: a body no longer writes `deopt_sites` (always
@@ -297,6 +297,11 @@ element tag in its low 5 bits and the length above them
 (`common::encode_array_aux`, at most 2047 elements), so `tag::LAST` stays
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
+
+Minor 45 (signal handlers, [signals.md](signals.md)) appends HostInvoke
+natives **250** (`signal_on`), **251** (`signal_remove`), **252**
+(`signal_stopping`) and **253** (`signal_number`), which the embedded
+`signal` module calls. An 8.44 archive loads unchanged: it never names them.
 
 Minor 44 (range checks, [mir.md](mir.md)) adds unsigned `int` compares
 to the MIR section: compare ops **6** to **9** (`ULt`, `ULe`, `UGt`, `UGe`,

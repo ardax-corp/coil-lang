@@ -316,6 +316,15 @@ impl Reactor {
         self.notify();
     }
 
+    /// Run `job` on this thread now, counted as a submitted job: a
+    /// `signal` handler runs this way on the signal thread, so it needs no
+    /// worker free (every one may be busy in a loop the handler is to stop).
+    pub(crate) fn run_now(self: &Arc<Self>, job: Job) {
+        self.submitted.fetch_add(1, Ordering::Relaxed);
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        run_help_job(self, job);
+    }
+
     fn register_stealer(&self, stealer: Stealer<Job>) {
         self.stealers
             .write()

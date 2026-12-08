@@ -71,6 +71,8 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
         }
     }
     finish(&mut rt);
+    // A `signal` handler stopped the program: it ends as the handler said.
+    crate::signals::finish_stop();
     Some(panicked)
 }
 

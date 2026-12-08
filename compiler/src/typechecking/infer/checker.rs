@@ -1292,6 +1292,13 @@ impl Checker {
             "process_signal" => Ty::fun(&[int(), int()], res_unit_io.clone()),
             "process_release" => Ty::fun(&[int()], unit_ty()),
 
+            // `handler(sig)` runs on the signal thread: its result is
+            // `common::SIGNAL_ACTION_*` or an exit code.
+            "signal_on" => Ty::fun(&[int(), Ty::fun(&[int()], int())], int()),
+            "signal_remove" => Ty::fun(&[int()], unit_ty()),
+            "signal_number" => Ty::fun(&[int()], int()),
+            "signal_stopping" => Ty::fun(&[], boolean()),
+
             "task_scope_open" => Ty::fun(&[], int()),
             "task_scope_close" | "task_join" => Ty::fun(&[int()], int()),
             "task_scope_error" | "task_error" => Ty::fun(&[int()], string()),
