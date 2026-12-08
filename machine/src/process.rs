@@ -390,6 +390,24 @@ mod tests {
         release(id);
     }
 
+    /// Whether `pid` names a process at all, a zombie included.
+    fn exists(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the pid can be signalled.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn a_released_child_is_reaped_when_it_ends() {
+        let id = spawn(&spec("sh", &["-c", "sleep 0.2"], 0)).unwrap();
+        let pid = pid(id).unwrap() as libc::pid_t;
+        release(id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while exists(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!exists(pid), "released child {pid} was left a zombie");
+    }
+
     #[test]
     fn a_missing_program_is_not_found() {
         assert_eq!(spawn(&spec("/nonexistent/coil-no-such-program", &[], 0)), Err(IoErrorTag::NotFound));
