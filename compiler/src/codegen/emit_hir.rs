@@ -40,6 +40,16 @@ const HIR_INLINE_ROUNDS: usize = 3;
 
 /// The entry of a lambda whose plan may still be thrown away.
 const UNLABELLED: IlLabel = crate::bodies::Label(u32::MAX);
+
+/// Where a named function's value points ([`HirPlan::fn_refs`]): the
+/// offset of a body already emitted (or being emitted: a worker binds its
+/// entry once it plans), its label read when the value is made; or the
+/// reserved entry of a top-level `fn` defined further down (#3183).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FnRefEntry {
+    Offset(usize),
+    Label(IlLabel),
+}
 /// A helper partial inlining cut out of a callee ([`crate::hir::outline`]):
 /// its body, and the word layouts its calls pass and take.
 #[derive(Debug, Clone)]
@@ -391,7 +401,7 @@ struct HirPlan {
     consts: HashMap<u32, crate::const_fold::ConstValue>,
     /// Each named function read as a value, by node: its entry offset,
     /// arity and rest flag for `MakeFn`.
-    fn_refs: HashMap<u32, (Option<IlLabel>, u32, bool, String)>,
+    fn_refs: HashMap<u32, (FnRefEntry, u32, bool, String)>,
     /// Each generic function read as a `PolyFn` value, by node: its
     /// resolved name (`MakePolyFn` / `MakePolyFnCapture`).
     polyfns: HashMap<u32, String>,
@@ -9813,7 +9823,7 @@ impl Compiler {
     /// A monomorphic, non-overloaded function already emitted, read as a
     /// value, for `MakeFn` (`None` for a later function: it has no entry
     /// offset yet).
-    fn hir_global_fn(&self, hir: &HirBody, id: HirId, name: &str) -> Option<(Option<IlLabel>, u32, bool, String)> {
+    fn hir_global_fn(&self, hir: &HirBody, id: HirId, name: &str) -> Option<(FnRefEntry, u32, bool, String)> {
         let method = self.hir_static_method_value(hir, id, name);
         if name.contains("::") && method.as_ref().is_none_or(|&(_, shared)| shared) {
             return None;
@@ -9850,8 +9860,8 @@ impl Compiler {
         // A `fn` defined further down has its entry reserved and its arity
         // declared, not yet its body (#3183).
         let (entry, (arity, rest)) = match self.functions.get(&resolved) {
-            Some(&offset) => (self.bodies.entry_label_for_offset(offset), *self.fn_arities.get(&resolved)?),
-            None => (Some(*self.fn_entry_labels.get(&resolved)?), *self.declared_fn_arities.get(&resolved)?),
+            Some(&offset) => (FnRefEntry::Offset(offset), *self.fn_arities.get(&resolved)?),
+            None => (FnRefEntry::Label(*self.fn_entry_labels.get(&resolved)?), *self.declared_fn_arities.get(&resolved)?),
         };
         Some((entry, arity, rest, resolved))
     }
