@@ -57,10 +57,24 @@ pub fn host_may_hoist(id: u16) -> bool {
 /// header, which no load reads). Impure all the same (what it answers
 /// depends on what the table holds), so it stays where it is; only the
 /// reads around it may move past it or merge across it.
+///
+/// A `SharedBuffer` element read, write or fill and an `Atomic` load touch
+/// only the lock object's cells, which no MIR load reads (only these
+/// natives do), so a field read of the frame's own objects moves past them:
+/// no other thread reaches those objects.
 pub fn host_writes_nothing(id: u16) -> bool {
     matches!(
         id,
-        common::HASH_STRING_ID | common::KEY_INDEX_FIND_ID | common::MAP_FIND_ID | common::MAP_PROBE_ID | common::MAP_LIVE_ID | common::MAP_LEN_ID
+        common::HASH_STRING_ID
+            | common::KEY_INDEX_FIND_ID
+            | common::MAP_FIND_ID
+            | common::MAP_PROBE_ID
+            | common::MAP_LIVE_ID
+            | common::MAP_LEN_ID
+            | common::THREAD_BUFFER_GET_ID
+            | common::THREAD_BUFFER_SET_ID
+            | common::THREAD_BUFFER_FILL_ID
+            | common::THREAD_ATOMIC_LOAD_ID
     )
 }
 
