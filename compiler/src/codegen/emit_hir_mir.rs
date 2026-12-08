@@ -505,9 +505,11 @@ impl Compiler {
                 t.fn_value = Some(self.hir_mir_ground_value(&name, &params, &ret));
             }
             HirKind::Global { .. } if let Some((target, arity, rest, name)) = emit.plan.fn_refs.get(&id.0).cloned() => {
-                let target = self.fn_value_target(&name, target);
-                let operand = make_fn_operand(0, 0, arity, rest);
-                t.fn_value = Some(crate::mir::HirFnValue { kind: crate::mir::MirAllocKind::Fn { target, operand, mask: 0 }, captures: Vec::new(), pairs: Vec::new(), dicts: Vec::new(), remade: Vec::new() });
+                if let Some(target) = target {
+                    let target = self.fn_value_target(&name, target);
+                    let operand = make_fn_operand(0, 0, arity, rest);
+                    t.fn_value = Some(crate::mir::HirFnValue { kind: crate::mir::MirAllocKind::Fn { target, operand, mask: 0 }, captures: Vec::new(), pairs: Vec::new(), dicts: Vec::new(), remade: Vec::new() });
+                }
             }
             HirKind::Global { .. } => {
                 if let Some(crate::const_fold::ConstValue::Str(text)) = emit.plan.consts.get(&id.0) {

@@ -391,7 +391,7 @@ struct HirPlan {
     consts: HashMap<u32, crate::const_fold::ConstValue>,
     /// Each named function read as a value, by node: its entry offset,
     /// arity and rest flag for `MakeFn`.
-    fn_refs: HashMap<u32, (IlLabel, u32, bool, String)>,
+    fn_refs: HashMap<u32, (Option<IlLabel>, u32, bool, String)>,
     /// Each generic function read as a `PolyFn` value, by node: its
     /// resolved name (`MakePolyFn` / `MakePolyFnCapture`).
     polyfns: HashMap<u32, String>,
@@ -9813,7 +9813,7 @@ impl Compiler {
     /// A monomorphic, non-overloaded function already emitted, read as a
     /// value, for `MakeFn` (`None` for a later function: it has no entry
     /// offset yet).
-    fn hir_global_fn(&self, hir: &HirBody, id: HirId, name: &str) -> Option<(IlLabel, u32, bool, String)> {
+    fn hir_global_fn(&self, hir: &HirBody, id: HirId, name: &str) -> Option<(Option<IlLabel>, u32, bool, String)> {
         let method = self.hir_static_method_value(hir, id, name);
         if name.contains("::") && method.as_ref().is_none_or(|&(_, shared)| shared) {
             return None;
@@ -9849,15 +9849,10 @@ impl Compiler {
         }
         // A `fn` defined further down has its entry reserved and its arity
         // declared, not yet its body (#3183).
-        let entry = match self.functions.get(&resolved) {
-            Some(&offset) => self.bodies.entry_label_for_offset(offset)?,
-            None => *self.fn_entry_labels.get(&resolved)?,
+        let (entry, (arity, rest)) = match self.functions.get(&resolved) {
+            Some(&offset) => (self.bodies.entry_label_for_offset(offset), *self.fn_arities.get(&resolved)?),
+            None => (Some(*self.fn_entry_labels.get(&resolved)?), *self.declared_fn_arities.get(&resolved)?),
         };
-        let (arity, rest) = self
-            .fn_arities
-            .get(&resolved)
-            .or_else(|| self.declared_fn_arities.get(&resolved))
-            .copied()?;
         Some((entry, arity, rest, resolved))
     }
 
