@@ -144,3 +144,39 @@ bb2:
 }";
     assert!(safe(f).is_empty());
 }
+
+/// `a[q]` then `q + 1`: past the read, `q` is below an object's length.
+#[test]
+fn an_index_past_an_element_access_steps_in_range() {
+    let text = |read_first: bool| {
+        let (before, after) = if read_first { ("v3 = index v0, v1\n    ", "") } else { ("", "\n    v3 = index v0, v1") };
+        format!(
+            "func @f(v0: heapref, v1: i64) -> i64 {{
+bb0:
+    v2 = iconst.i64 1
+    {before}v4 = iadd v1, v2
+    v5 = isub v1, v2{after}
+    return v4
+}}"
+        )
+    };
+    assert_eq!(safe(&text(true)), vec![4, 5]);
+    assert_eq!(safe(&text(false)), Vec::<u32>::new());
+}
+
+/// A store in a dominating block bounds its index in the blocks after.
+#[test]
+fn a_store_bounds_its_index_in_the_blocks_it_dominates() {
+    let text = "func @f(v0: heapref, v1: i64, v2: f64, v3: bool) -> i64 {
+bb0:
+    v4 = iconst.i64 1
+    v5 = storeindex.num v0, v1, v2
+    brif v3, bb1, bb2
+bb1:
+    v6 = iadd v1, v4
+    return v6
+bb2:
+    return v1
+}";
+    assert_eq!(safe(text), vec![6]);
+}

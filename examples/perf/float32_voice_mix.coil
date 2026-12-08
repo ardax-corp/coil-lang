@@ -1,0 +1,77 @@
+// CPU: one mono voice mixed into an interleaved stereo block, the shape of a
+// sampler's inner loop: two `SharedBuffer<float32>` reads (each with a cold
+// out-of-range panic), linear interpolation, two one-pole filter stages
+// carried in `float32` locals seeded from fields, and the result added to
+// both channels of a `Vec<float32>`. It runs with no safepoint poll, the
+// filter math once per frame on single registers, and `q + 1` without an
+// overflow check past `o[q]`.
+use io::sync::println;
+use string::format;
+use thread::SharedBuffer;
+
+class Voice {
+    pub pos: float,
+    pub step: float,
+    pub gain: float32,
+    pub lp00: float32,
+    pub lp01: float32,
+}
+
+/// Mix one mono voice into an interleaved stereo block.
+fn mix_voice(SharedBuffer<float32> src, Voice v, Vec<float32> out, int frames) -> Vec<float32> {
+    let o = mut out;
+    let len = src.len();
+    let pos = v.pos;
+    let gl = v.gain;
+    let a: float32 = 0.25;
+    let lp00 = v.lp00;
+    let lp01 = v.lp01;
+    let f = 0;
+    while f < frames {
+        let i = pos as int;
+        if i + 1 >= len {
+            break;
+        }
+        let t = (pos - (i as float)) as float32;
+        let s0 = src.get(i);
+        let s1 = src.get(i + 1);
+        let x: float32 = s0 + (s1 - s0) * t;
+        lp00 = lp00 + a * (x - lp00);
+        lp01 = lp01 + a * (lp00 - lp01);
+        let q = f * 2;
+        o[q] = o[q] + lp01 * gl;
+        o[q + 1] = o[q + 1] + lp01 * gl;
+        pos = pos + v.step;
+        f += 1;
+    }
+    v.pos = pos;
+    v.lp00 = lp00;
+    v.lp01 = lp01;
+    return o;
+}
+
+fn main() {
+    let len = 1 << 16;
+    let src: SharedBuffer<float32> = SharedBuffer::new(len);
+    let k = 0;
+    while k < len {
+        src.set(k, (((k % 13) as float) * 0.01) as float32);
+        k += 1;
+    }
+    let frames = 256;
+    let out: Vec<float32> = Vec::with_capacity(frames * 2);
+    let i = 0;
+    while i < frames * 2 {
+        out.push(0.0 as float32);
+        i += 1;
+    }
+    let r = 0;
+    let check = 0.0;
+    while r < 20000 {
+        let v = new Voice(0.0, 1.37, 0.5, 0.0, 0.0);
+        out = mix_voice(src, v, out, frames);
+        check = check + (v.lp01 as float);
+        r += 1;
+    }
+    let _ = println(format("check %f %f", out[5] as float, check));
+}
