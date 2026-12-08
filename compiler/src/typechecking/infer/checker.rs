@@ -192,6 +192,7 @@ impl Checker {
             fn_codegen_baselines: Vec::new(),
             fn_param_names: std::collections::HashMap::new(),
             forward_free_fn_schemes: HashMap::new(),
+            adopted_fn_schemes: HashMap::new(),
             module_frame: 0,
             fn_has_rest: std::collections::HashMap::new(),
             fn_tuple_rest: std::collections::HashMap::new(),
@@ -5563,7 +5564,7 @@ impl Checker {
         {
             return Some(def_scheme.clone());
         }
-        env_scheme
+        env_scheme.or_else(|| self.adopted_fn_schemes.get(ident).cloned())
     }
 
     fn is_static_array_ty(ty: &Ty) -> bool {
@@ -20685,6 +20686,106 @@ impl Checker {
             self.ensure_structural_instance(class, &lookup);
         }
         self.generics.instances().len() != before
+    }
+
+    /// Take from `other` (the checker of a later module) the classes and
+    /// enums this checker does not know, with their methods and trait
+    /// instances: a clone of one of this module's generic methods at such
+    /// a type (`HashMap<Tag, V>::get`, `Tag` declared after `HashMap`'s
+    /// module) then compiles from its body here, as at a type this module
+    /// knows, rather than calling its shared body (#3207). Only names this
+    /// checker lacks are added, so its own types keep their meaning.
+    pub fn adopt_later_types(&mut self, other: &Checker) {
+        let mut names: HashSet<String> = HashSet::new();
+        for name in other.classes.keys() {
+            if !self.classes.contains_key(name) {
+                names.insert(name.clone());
+            }
+        }
+        for name in other.enums.keys() {
+            if !self.enums.contains_key(name) {
+                names.insert(name.clone());
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        for name in &names {
+            if let Some(v) = other.classes.get(name) {
+                self.classes.insert(name.clone(), v.clone());
+            }
+            if let Some(&v) = other.class_type_ids.get(name) {
+                self.class_type_ids.insert(name.clone(), v);
+            }
+            if other.classes_with_drop.contains(name) {
+                self.classes_with_drop.insert(name.clone());
+            }
+            if other.enums_with_drop.contains(name) {
+                self.enums_with_drop.insert(name.clone());
+            }
+            if let Some(v) = other.methods.get(name) {
+                self.methods.insert(name.clone(), v.clone());
+            }
+            if let Some(v) = other.static_methods.get(name) {
+                self.static_methods.insert(name.clone(), v.clone());
+            }
+            for (have, want) in [
+                (&other.readonly_classes, &mut self.readonly_classes),
+                (&other.shared_classes, &mut self.shared_classes),
+                (&other.view_classes, &mut self.view_classes),
+            ] {
+                if have.contains(name) {
+                    want.insert(name.clone());
+                }
+            }
+            if let Some(v) = other.borrow_fields.get(name) {
+                self.borrow_fields.insert(name.clone(), v.clone());
+            }
+            if let Some(v) = other.const_class_fields.get(name) {
+                self.const_class_fields.insert(name.clone(), v.clone());
+            }
+            if let Some(v) = other.class_marker_bounds.get(name) {
+                self.class_marker_bounds.insert(name.clone(), v.clone());
+            }
+            if let Some(v) = other.class_param_bounds.get(name) {
+                self.class_param_bounds.insert(name.clone(), v.clone());
+            }
+            if let Some(v) = other.enums.get(name) {
+                self.enums.insert(name.clone(), v.clone());
+            }
+            if let Some(v) = other.enum_tags.get(name) {
+                self.insert_enum_tags(name.clone(), v.clone());
+            }
+            if let Some(v) = other.enum_payloads.get(name) {
+                self.enum_payloads.insert(name.clone(), v.clone());
+            }
+            if let Some(v) = other.enum_arities.get(name) {
+                self.enum_arities.insert(name.clone(), v.clone());
+            }
+            if let Some(v) = other.enum_scalar.get(name) {
+                self.enum_scalar.insert(name.clone(), v.clone());
+            }
+        }
+        for (shape, &id) in &other.record_type_ids {
+            self.record_type_ids.entry(shape.clone()).or_insert(id);
+        }
+        self.next_class_type_id = self.next_class_type_id.max(other.next_class_type_id);
+        let before = self.generics.instances().len();
+        self.generics.adopt_instances_naming(&other.generics, &names);
+        // The methods' signatures: the types' own, and their instances'.
+        let mut fqns: Vec<String> = names
+            .iter()
+            .filter_map(|name| other.methods.get(name).map(|ms| (name, ms)))
+            .flat_map(|(name, ms)| ms.keys().map(move |m| format!("{name}::{m}")))
+            .collect();
+        fqns.extend(self.generics.instances()[before..].iter().flat_map(|inst| inst.method_fqns.values().cloned()));
+        for fqn in fqns {
+            if self.lookup_fn_scheme(&fqn).is_none()
+                && let Some(scheme) = other.lookup_fn_scheme(&fqn)
+            {
+                self.adopted_fn_schemes.insert(fqn, scheme);
+            }
+        }
     }
 
     /// Take the ground structural instances `other` registered that this

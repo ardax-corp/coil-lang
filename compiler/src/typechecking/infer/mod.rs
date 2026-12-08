@@ -416,6 +416,10 @@ pub struct Checker {
     /// bodies (COI-109). Kept out of `env` so stubbing cannot perturb
     /// unrelated programs' codegen.
     forward_free_fn_schemes: std::collections::HashMap<String, Scheme>,
+    /// Schemes of a later module's methods and instance methods this
+    /// checker took with that module's types ([`Checker::adopt_later_types`],
+    /// #3207): the last place [`Checker::lookup_fn_scheme`] looks.
+    adopted_fn_schemes: std::collections::HashMap<String, Scheme>,
     /// Env index of the frame `check_program` pushed for this module. The
     /// frames between the natives (0) and it are earlier modules' leftovers.
     module_frame: usize,
