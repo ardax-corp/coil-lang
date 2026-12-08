@@ -735,6 +735,11 @@ pub struct Compiler {
     cold_fns: HashSet<String>,
     /// Entry labels of [`Self::cold_fns`] calls resolved to.
     cold_labels: HashSet<crate::bodies::Label>,
+    /// The functions of [`Self::cold_fns`] that never return (a `#[cold]`
+    /// one may), by table key: a call to one ends its block.
+    diverging_fns: HashSet<String>,
+    /// Entry labels of [`Self::diverging_fns`] calls resolved to.
+    diverging_labels: HashSet<crate::bodies::Label>,
     /// `#[inline(always)]` functions already reported as not inlined (E0807).
     inline_refused: HashSet<String>,
     /// Hot functions of the program by table key: `#[hot]`, and those a
@@ -959,6 +964,8 @@ impl Default for Compiler {
             synth_kinds: false,
             cold_fns: HashSet::new(),
             cold_labels: HashSet::new(),
+            diverging_fns: HashSet::new(),
+            diverging_labels: HashSet::new(),
             inline_refused: HashSet::new(),
             hot_fns: HashSet::new(),
             outlined: Default::default(),

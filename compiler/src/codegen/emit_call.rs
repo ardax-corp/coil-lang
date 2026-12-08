@@ -62,6 +62,9 @@ impl Compiler {
             && self.is_cold_fn(name)
         {
             self.cold_labels.insert(label);
+            if self.is_diverging_fn(name) {
+                self.diverging_labels.insert(label);
+            }
         }
         label
     }

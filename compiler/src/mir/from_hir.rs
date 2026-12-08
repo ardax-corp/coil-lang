@@ -871,6 +871,9 @@ pub trait LowerCx {
     /// Whether `target` is the entry of a cold function (`#[cold]`, or
     /// never returning), as the site of a call to it found.
     fn cold_target(&self, target: Label) -> bool;
+    /// Whether `target` is the entry of a function that never returns
+    /// ([`crate::hir::cold::diverges`]): a call to it ends its block.
+    fn diverging_target(&self, target: Label) -> bool;
     /// No finalizer resizes an array ([`MirFunc::lengths_steady`]).
     fn alloc_steady(&self) -> bool;
     /// A function-local `const` table of literals (#1561): the static slot
@@ -6118,6 +6121,12 @@ impl Lower<'_> {
             ret_hi,
         };
         let (dest, dest_hi) = self.at_expr(id, |l| l.b.ins_call(site.target, words, &abi).map_err(mir))?;
+        // A function that never returns: nothing after the call runs, so
+        // no value lives across it and a loop it sits in does not rejoin.
+        if self.cx.diverging_target(site.target) {
+            self.b.unreachable().map_err(mir)?;
+            return Ok(Val::Never);
+        }
         // A planned tail call: its callee may take this frame when the
         // call's result is what the body returns.
         if self.cx.tail_call(id) && !site.word_ret && niche.is_none() && site.ret_items.is_none() {

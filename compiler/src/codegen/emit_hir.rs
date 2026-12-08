@@ -581,23 +581,40 @@ impl Compiler {
         use crate::hir::BodyKind;
         let checker = &self.checker;
         let earlier = &self.cold_fns;
-        let known = |name: &str| earlier.contains(name) || checker.host_fn_in_scope(name) == Some("env_exit");
+        let exit = |name: &str| checker.host_fn_in_scope(name) == Some("env_exit");
+        let known = |name: &str| earlier.contains(name) || exit(name);
         let diverging = crate::hir::cold::diverging_bodies(hir, &known);
-        let mut cold = Vec::new();
-        for (i, body) in hir.bodies.iter().enumerate() {
-            if !matches!(body.kind, BodyKind::Function | BodyKind::Method) || !(body.hints.cold || diverging.contains(&i)) {
-                continue;
-            }
-            cold.push(body.name.clone());
+        // Never returning for certain: a `#[cold]` function may return,
+        // so only earlier functions that never return count here.
+        let earlier_never = &self.diverging_fns;
+        let never = crate::hir::cold::diverging_bodies(hir, &|name: &str| earlier_never.contains(name) || exit(name));
+        let keys = |i: usize, body: &HirBody| {
+            let mut keys = vec![body.name.clone()];
             if body.kind == BodyKind::Function
                 && self.checker.is_overloaded(&body.name)
                 && let Some((id, fixed, rest)) = self.checker.overload_decl_at(body.span.0, body.span.1)
             {
-                cold.push(overload_fn_key(&body.name, fixed, rest, id));
+                keys.push(overload_fn_key(&body.name, fixed, rest, id));
+            }
+            keys.extend(hir.instance_fns.iter().filter(|&(_, &j)| j == i).map(|(k, _)| k.clone()));
+            keys
+        };
+        let mut cold = Vec::new();
+        let mut never_keys = Vec::new();
+        for (i, body) in hir.bodies.iter().enumerate() {
+            let named = matches!(body.kind, BodyKind::Function | BodyKind::Method);
+            if named && (body.hints.cold || diverging.contains(&i)) {
+                cold.extend(keys(i, body));
+            } else {
+                cold.extend(hir.instance_fns.iter().filter(|&(_, &j)| j == i && (body.hints.cold || diverging.contains(&i))).map(|(k, _)| k.clone()));
+            }
+            if never.contains(&i) {
+                never_keys.extend(keys(i, body));
             }
         }
-        cold.extend(hir.instance_fns.iter().filter(|&(_, &i)| hir.bodies[i].hints.cold || diverging.contains(&i)).map(|(k, _)| k.clone()));
         self.cold_fns.extend(cold);
+        self.cold_fns.extend(never_keys.iter().cloned());
+        self.diverging_fns.extend(never_keys);
     }
 
     /// Add `hir`'s hot functions to [`Self::hot_fns`]: `#[hot]` ones, the
@@ -670,6 +687,12 @@ impl Compiler {
     }
 
     /// Whether `key` is a cold function, or a clone of one.
+    /// Whether `key` is a function that never returns, or a clone of one.
+    pub(super) fn is_diverging_fn(&self, key: &str) -> bool {
+        !self.diverging_fns.is_empty()
+            && (self.diverging_fns.contains(key) || key.split_once("$inst$").is_some_and(|(base, _)| self.diverging_fns.contains(base)))
+    }
+
     pub(super) fn is_cold_fn(&self, key: &str) -> bool {
         !self.cold_fns.is_empty()
             && (self.cold_fns.contains(key) || key.split_once("$inst$").is_some_and(|(base, _)| self.cold_fns.contains(base)))
@@ -13500,6 +13523,10 @@ impl crate::mir::LowerCx for HirLowerCx<'_> {
 
     fn cold_target(&self, target: crate::bodies::Label) -> bool {
         self.c().cold_labels.contains(&target)
+    }
+
+    fn diverging_target(&self, target: crate::bodies::Label) -> bool {
+        self.c().diverging_labels.contains(&target)
     }
 
     fn alloc_steady(&self) -> bool {
