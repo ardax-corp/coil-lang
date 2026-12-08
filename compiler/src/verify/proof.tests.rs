@@ -33,6 +33,7 @@ fn the_proof_sits_next_to_the_file() {
 }
 
 const SRC: &str = "fn clamp(int x) -> int ensures result >= 0 { if x < 0 { return 0; } return x; }
+fn cap(int x) -> int ensures result <= 100 { if x > 100 { return 100; } return x; }
 fn last(Vec<int> v) -> int requires v.len() > 0 { return v[v.len() - 1]; }";
 
 /// The entry module's HIR, built with `proof` applied.
@@ -69,7 +70,10 @@ fn in_bounds(module: &crate::hir::HirModule, name: &str) -> bool {
 #[test]
 fn a_build_drops_the_proved_checks_and_keeps_requires() {
     let module = build(|checks| Proof::from_outcomes(checks, |_, _| Outcome::Proved));
-    assert!(texts(&module, "clamp").iter().all(|t| !t.contains("ensures")), "{:?}", texts(&module, "clamp"));
+    assert!(texts(&module, "cap").iter().all(|t| !t.contains("ensures")), "{:?}", texts(&module, "cap"));
+    // A floor on `result` stays checked even when proved: the optimizer
+    // takes it as a fact at every level (`class_facts::is_result_floor`).
+    assert!(texts(&module, "clamp").iter().any(|t| t.contains("ensures result >= 0")), "{:?}", texts(&module, "clamp"));
     assert!(texts(&module, "last").iter().any(|t| t.contains("requires v.len() > 0")));
     assert!(in_bounds(&module, "last"));
 }

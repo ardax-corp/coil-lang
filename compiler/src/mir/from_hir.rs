@@ -871,6 +871,9 @@ pub trait LowerCx {
     /// Whether `target` is the entry of a cold function (`#[cold]`, or
     /// never returning), as the site of a call to it found.
     fn cold_target(&self, target: Label) -> bool;
+    /// Whether `target` is the entry of a function that never returns
+    /// ([`crate::hir::cold::diverges`]): a call to it ends its block.
+    fn diverging_target(&self, target: Label) -> bool;
     /// No finalizer resizes an array ([`MirFunc::lengths_steady`]).
     fn alloc_steady(&self) -> bool;
     /// A function-local `const` table of literals (#1561): the static slot
@@ -3837,6 +3840,17 @@ impl Lower<'_> {
         {
             self.b.mark_scalar_word(v);
         }
+        // A `float32` field or call result is a single already: as for an
+        // element read, rounding it changes nothing and tells native code
+        // it fits a single register, so a loop value it seeds stays a
+        // single (`docs/internals/float32.md`, "Single registers").
+        if let Val::V(v) = val
+            && self.b.value_ty(v) == MirTy::F64
+            && matches!(self.hir.expr(id).kind, HirKind::Field { .. } | HirKind::Call { .. })
+            && self.expr_ty(id).is_some_and(is_float32)
+        {
+            val = Val::V(self.b.ins_cast(MirCastKind::RoundF32, MirTy::F64, v).map_err(mir)?);
+        }
         // A `string` word: a store that keeps it may copy it (`string_keep`).
         if let Val::V(v) = val
             && self.b.value_ty(v) == MirTy::HeapRef
@@ -6118,6 +6132,12 @@ impl Lower<'_> {
             ret_hi,
         };
         let (dest, dest_hi) = self.at_expr(id, |l| l.b.ins_call(site.target, words, &abi).map_err(mir))?;
+        // A function that never returns: nothing after the call runs, so
+        // no value lives across it and a loop it sits in does not rejoin.
+        if self.cx.diverging_target(site.target) {
+            self.b.unreachable().map_err(mir)?;
+            return Ok(Val::Never);
+        }
         // A planned tail call: its callee may take this frame when the
         // call's result is what the body returns.
         if self.cx.tail_call(id) && !site.word_ret && niche.is_none() && site.ret_items.is_none() {

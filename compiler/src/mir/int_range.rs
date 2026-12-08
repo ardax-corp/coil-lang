@@ -11,16 +11,27 @@
 //! not a constant; `x <= y` by `y`, or `int` max. A step by `c > 0` is safe
 //! when the bound plus `c` is an `int`. The mirrored compares bound `x`
 //! below for a step by `c < 0` (`i - 1` under `i > 0`).
+//!
+//! An element access bounds its index too: past an `Index` or a
+//! `StoreIndex` (each panics out of range), the index is at least `0` and
+//! below the length of an object in memory, which is below [`MAX_LEN`]. So
+//! `a[q]` then `a[q + 1]` checks `q + 1` for overflow no more.
 
 use std::collections::{HashMap, HashSet};
 
 use super::licm::Dominators;
 use super::{BlockId, MirBinOp, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, Terminator, ValueId};
 
+/// Above every index an element access passes: an array, tuple or
+/// string in memory has fewer elements than the address space has bytes.
+pub const MAX_LEN: i64 = 1 << 48;
+
 /// A bound one branch edge proves on `var`: `var <= at_most` (`upper`) or
-/// `var >= at_least` (otherwise), in the blocks `from` dominates.
+/// `var >= at_least` (otherwise), in the blocks `from` dominates; with
+/// `after`, from that instruction of `from` on (an element access).
 struct Fact {
     from: BlockId,
+    after: Option<usize>,
     upper: bool,
     bound: i64,
 }
@@ -30,7 +41,8 @@ struct Fact {
 pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
     let mut consts: HashMap<ValueId, i64> = HashMap::new();
     let mut cmps: HashMap<ValueId, (MirCmpOp, ValueId, ValueId)> = HashMap::new();
-    let mut steps: Vec<(BlockId, ValueId, ValueId, i64)> = Vec::new();
+    let mut steps: Vec<(BlockId, usize, ValueId, ValueId, i64)> = Vec::new();
+    let mut facts: HashMap<ValueId, Vec<Fact>> = HashMap::new();
     for b in &f.blocks {
         for inst in &b.insts {
             match inst {
@@ -45,7 +57,13 @@ pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
         }
     }
     for b in &f.blocks {
-        for inst in &b.insts {
+        for (at, inst) in b.insts.iter().enumerate() {
+            if let MirInst::Index { index, .. } | MirInst::StoreIndex { index, .. } = inst {
+                let facts = facts.entry(*index).or_default();
+                facts.push(Fact { from: b.id, after: Some(at), upper: true, bound: MAX_LEN });
+                facts.push(Fact { from: b.id, after: Some(at), upper: false, bound: 0 });
+                continue;
+            }
             let MirInst::Bin { dest, op, ty: MirTy::I64, lhs, rhs } = inst else { continue };
             let step = match op {
                 MirBinOp::Add => match (consts.get(lhs), consts.get(rhs)) {
@@ -58,7 +76,7 @@ pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
             };
             // `x + 0` is instcombine's.
             if let Some((var, c)) = step.filter(|&(_, c)| c != 0) {
-                steps.push((b.id, *dest, var, c));
+                steps.push((b.id, at, *dest, var, c));
             }
         }
     }
@@ -67,7 +85,6 @@ pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
     }
 
     let preds = f.preds();
-    let mut facts: HashMap<ValueId, Vec<Fact>> = HashMap::new();
     for b in &f.blocks {
         let Some(Terminator::Br { cond, taken, not_taken }) = &b.term else { continue };
         let Some(&(op, lhs, rhs)) = cmps.get(cond) else { continue };
@@ -91,12 +108,12 @@ pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
             // `a` from above.
             let upper = consts.get(&bb).copied().unwrap_or(i64::MAX).checked_sub(gap);
             if let Some(bound) = upper {
-                facts.entry(a).or_default().push(Fact { from: to, upper: true, bound });
+                facts.entry(a).or_default().push(Fact { from: to, after: None, upper: true, bound });
             }
             // `bb` from below.
             let lower = consts.get(&a).copied().unwrap_or(i64::MIN).checked_add(gap);
             if let Some(bound) = lower {
-                facts.entry(bb).or_default().push(Fact { from: to, upper: false, bound });
+                facts.entry(bb).or_default().push(Fact { from: to, after: None, upper: false, bound });
             }
         }
     }
@@ -107,12 +124,18 @@ pub fn in_range_steps(f: &MirFunc) -> HashSet<ValueId> {
     let dom = Dominators::new(f, &preds);
     steps
         .into_iter()
-        .filter(|&(at, _, var, c)| {
+        .filter(|&(at, pos, _, var, c)| {
             facts.get(&var).is_some_and(|fs| {
-                fs.iter().any(|fact| fact.upper == (c > 0) && fact.bound.checked_add(c).is_some() && dom.dominates(fact.from, at))
+                fs.iter().any(|fact| {
+                    let holds = match fact.after {
+                        Some(i) if fact.from == at => i < pos,
+                        _ => dom.dominates(fact.from, at),
+                    };
+                    fact.upper == (c > 0) && fact.bound.checked_add(c).is_some() && holds
+                })
             })
         })
-        .map(|(_, dest, _, _)| dest)
+        .map(|(_, _, dest, _, _)| dest)
         .collect()
 }
 

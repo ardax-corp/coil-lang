@@ -1,0 +1,67 @@
+// A `float32` loop value seeded from a field (`let lp = v.lp`) runs on
+// single registers, and an element update that stores one result into two
+// elements of a `Vec<float32>` (an interleaved stereo frame) computes it
+// once. Each step must round as `float32` arithmetic does, the same as
+// the step done one value at a time.
+use tests::assert;
+
+class Filter {
+    pub lp0: float32,
+    pub lp1: float32,
+    pub gain: float32,
+}
+
+fn run(Filter s, Vec<float32> input, Vec<float32> out) -> Vec<float32> {
+    let o = mut out;
+    let lp0 = s.lp0;
+    let lp1 = s.lp1;
+    let g = s.gain;
+    let f = 0;
+    while f < input.len() {
+        lp0 = lp0 + 0.25 * (input[f] - lp0);
+        lp1 = lp1 + 0.25 * (lp0 - lp1);
+        let q = f * 2;
+        o[q] = o[q] + lp1 * g;
+        o[q + 1] = o[q + 1] + lp1 * g;
+        f += 1;
+    }
+    s.lp0 = lp0;
+    s.lp1 = lp1;
+    return o;
+}
+
+// The same steps, one rounded value at a time.
+fn step(float32 lp, float32 x) -> float32 {
+    let d: float32 = x - lp;
+    let k: float32 = 0.25 * d;
+    return lp + k;
+}
+
+test("a field-seeded float32 filter rounds each step and fills both channels") {
+    let input: Vec<float32> = [];
+    let i = 0;
+    while i < 64 {
+        input.push(((i % 7) as float32) * 0.3 - 0.7);
+        i += 1;
+    }
+    let out: Vec<float32> = [];
+    while out.len() < 128 {
+        out.push(0.125);
+    }
+    let s = new Filter(0.1, -0.2, 0.7);
+    out = run(s, input, out);
+    let lp0: float32 = 0.1;
+    let lp1: float32 = -0.2;
+    let ok = true;
+    let f = 0;
+    while f < 64 {
+        lp0 = step(lp0, input[f]);
+        lp1 = step(lp1, lp0);
+        let m: float32 = lp1 * 0.7;
+        let want: float32 = 0.125 + m;
+        ok = ok && out[f * 2] == want && out[f * 2 + 1] == want;
+        f += 1;
+    }
+    assert!(ok);
+    assert!(s.lp0 == lp0 && s.lp1 == lp1);
+}

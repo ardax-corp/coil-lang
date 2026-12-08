@@ -25,7 +25,7 @@ fn workspace_stdlib() -> PathBuf {
     workspace.join(".deps/coil-stdlib/src")
 }
 
-use compiler::native_mir::{MirAllocKind, MirCmpOp, MirFfiOp, MirFunc, MirInst, NativeBody};
+use compiler::native_mir::{MirAllocKind, MirCmpOp, MirFfiOp, MirFunc, MirInst, NativeBody, Terminator};
 use compiler::{CompileFail, Pipeline};
 use machine::native::NativeCode;
 use machine::reactor::{Reactor, TestCase, TestReport};
@@ -5140,7 +5140,10 @@ fn main() {
     // The impl's own `ensures` is checked too.
     let out = run_contracts_src(&src.replace("CASE", "show(11);"), All);
     assert!(out.contains("contract violated: ensures result < 100 in Area for int::area"), "got {out:?}");
-    assert_eq!(run_contracts_src(&src.replace("CASE", "show(2);"), Requires), "");
+    // At `requires` an `ensures` is not checked, but for a floor on `result`.
+    assert_eq!(run_contracts_src(&src.replace("CASE", "show(11);"), Requires), "");
+    let out = run_contracts_src(&src.replace("CASE", "show(2);"), Requires);
+    assert!(out.contains("contract violated: ensures result >= 0 in Area for int::area"), "got {out:?}");
     // An impl cannot strengthen the precondition.
     assert_compile_fails(
         "trait Area<T> {\n    fn area(T x) -> int requires x > 0 {}\n}\n\nimpl Area for int {\n    pub fn area(int n) -> int requires n < 10 { return n; }\n}\n\nfn main() {\n    let _ = area(2);\n}\n",
@@ -5705,4 +5708,182 @@ fn main() {
         })
         .collect();
     assert_eq!(cmps, [MirCmpOp::UGe], "{}", compiled.body("read"));
+}
+
+#[test]
+fn a_loop_bounded_by_the_length_drops_the_range_check() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+#[inline(never)]
+fn sum(SharedBuffer<int> b) -> int {
+    let s = 0;
+    for i in 0..b.len() {
+        s = s + b.get(i);
+    }
+    return s;
+}
+fn main() {
+    let b: SharedBuffer<int> = SharedBuffer::new(4);
+    b.set(2, 7);
+    write(stdout(), to_bytes(format("%i", sum(b))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let unsigned = compiled
+        .insts("sum")
+        .filter(|i| matches!(i, MirInst::Cmp { op, .. } if op.is_unsigned()))
+        .count();
+    assert_eq!(unsigned, 0, "{}", compiled.body("sum"));
+}
+
+/// The range check of `at` against a length `count` returns, whose
+/// `ensures result >= 0` is checked at `level`.
+fn ensures_fact_cmps(level: compiler::ContractLevel) -> Vec<MirCmpOp> {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+#[inline(never)]
+fn count(Vec<int> v) -> int
+    ensures result >= 0
+{
+    return v.len();
+}
+#[inline(never)]
+fn at(Vec<int> v, int i) -> int {
+    let n = count(v);
+    if i < 0 || i >= n {
+        return -1;
+    }
+    return n;
+}
+fn main() {
+    write(stdout(), to_bytes(format("%i", at(Vec::from([1, 2]), 1))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_contracts(level);
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    compiled
+        .insts("at")
+        .filter_map(|i| match i {
+            MirInst::Cmp { op, .. } => Some(*op),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_checked_ensures_bound_makes_a_range_check_one_compare() {
+    assert_eq!(ensures_fact_cmps(compiler::ContractLevel::All), [MirCmpOp::UGe]);
+    // A floor on `result` stays checked at `requires` (`-O2`).
+    assert_eq!(ensures_fact_cmps(compiler::ContractLevel::Requires), [MirCmpOp::UGe]);
+    // Not checked: `count` may return anything, so both compares stay.
+    assert_eq!(ensures_fact_cmps(compiler::ContractLevel::Off).len(), 2);
+}
+
+/// At `--contracts all`, a readonly class's methods do not re-check its
+/// invariant (every `new` did), and a checked `ensures` does not keep its
+/// function from inlining: `len`, `get` and `frame_at` all splice, and the
+/// two reads' range checks fold against `j + 2 < len` and the inlined
+/// `result >= 0` check (#3204).
+#[test]
+fn checked_contracts_keep_inlining_and_fold_both_reads() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+fn frame_at(float pos) -> int
+    ensures result >= 0
+{
+    if pos < 0.0 {
+        return 0;
+    }
+    return pos as int;
+}
+#[inline(never)]
+fn mix(SharedBuffer<float32> src, int n, float step) -> float {
+    let len = src.len();
+    let pos = 0.0;
+    let acc = 0.0;
+    let f = 0;
+    while f < n {
+        let i = frame_at(pos);
+        let j = i + i;
+        let a: float32 = 0.0;
+        let b: float32 = 0.0;
+        if j + 2 < len {
+            a = src.get(j);
+            b = src.get(j + 2);
+        }
+        acc = acc + ((a + b) as float);
+        pos = pos + step;
+        f += 1;
+    }
+    return acc;
+}
+fn main() {
+    let b: SharedBuffer<float32> = SharedBuffer::new(64);
+    let _ = write(stdout(), to_bytes(format("%f", mix(b, 8, 1.5))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_contracts(compiler::ContractLevel::All);
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let body = compiled.body("mix");
+    let calls = compiled.insts("mix").filter(|i| matches!(i, MirInst::Call { .. })).count();
+    let unsigned = compiled
+        .insts("mix")
+        .filter(|i| matches!(i, MirInst::Cmp { op, .. } if op.is_unsigned()))
+        .count();
+    assert_eq!((calls, unsigned), (0, 0), "{body}");
+}
+
+/// A call to a function that never returns ends its block in
+/// `unreachable`, so a loop whose only call sits on its out-of-range path
+/// does not rejoin from it: no value lives across that call, and the loop
+/// has no call on a path back to its header (which made the native backend
+/// poll for a safepoint each trip).
+#[test]
+fn a_never_returning_call_ends_its_block() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+fn fail(int i) {
+    panic format("bad %i", i);
+}
+#[inline(never)]
+fn sum(SharedBuffer<float32> b, Vec<int> v, int n) -> float {
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        if i >= v.len() {
+            fail(i);
+        }
+        s = s + (b.get(i) as float) + (v[i] as float);
+        i += 1;
+    }
+    return s;
+}
+fn main() {
+    let b: SharedBuffer<float32> = SharedBuffer::new(4);
+    let v: Vec<int> = Vec::from([1, 2, 3, 4]);
+    let _ = write(stdout(), to_bytes(format("%f", sum(b, v, 4))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let body = compiled.body("sum");
+    let mut calls = 0;
+    for blk in &body.blocks {
+        if blk.insts.iter().any(|i| matches!(i, MirInst::Call { .. })) {
+            calls += 1;
+            assert!(matches!(blk.term, Some(Terminator::Unreachable)), "{body}");
+        }
+    }
+    // `fail` and `SharedBuffer::get`'s out-of-range panic.
+    assert_eq!(calls, 2, "{body}");
 }

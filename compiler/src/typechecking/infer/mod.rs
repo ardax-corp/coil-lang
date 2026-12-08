@@ -282,6 +282,10 @@ pub struct Checker {
     pub(crate) in_bounds_index: HashSet<NodeId>,
     /// Expressions proven `>= 0` at the use site (Q4 skip Euclidean rem).
     pub(crate) nonneg_expr: HashSet<NodeId>,
+    /// Free functions of the module being walked whose `ensures` bounds
+    /// the result `>= 0` and holds at run time
+    /// ([`crate::typechecking::index_facts`]).
+    pub(crate) nonneg_result_fns: HashSet<String>,
     /// `(fn_name, param_name)` for helper pins (survives mono AST clones).
     pub(crate) pin_params: HashSet<(String, String)>,
     /// `for x in arr` loops whose synthetic index is in-bounds (length stable).

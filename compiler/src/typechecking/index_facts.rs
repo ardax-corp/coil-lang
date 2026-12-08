@@ -142,6 +142,7 @@ pub fn analyze_index_facts(checker: &mut Checker, ast: &Output<'_>) {
     checker.pin_params.clear();
     checker.for_in_pin.clear();
     checker.for_in_pin_spans.clear();
+    checker.nonneg_result_fns = nonneg_result_fns(checker, ast);
 
     // A call only poisons lengths when it can change one; pure is too strict.
     let pure = checker.length_stability.fns.clone();
@@ -325,6 +326,86 @@ fn strict_lt_len(expr: &Output<'_>) -> Option<(String, String)> {
         }
         _ => None,
     }
+}
+
+/// `init` calls a free function of this module whose `ensures` bounds its
+/// result `>= 0` ([`nonneg_result_fns`]), by its own name (not a function
+/// value the caller binds under it).
+fn nonneg_call(checker: &Checker, env: &Env, init: &Output<'_>) -> bool {
+    match peel(init).1.as_ref() {
+        Expression::Call { name, .. } => match peel(name).1.as_ref() {
+            Expression::Identifier(f) => !env.bound.contains(*f) && checker.nonneg_result_fns.contains(*f),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The free functions of `ast` whose `ensures` bounds the result `>= 0`,
+/// when that clause holds at run time: checked (`--contracts all`), or
+/// proved by a complete `coil verify` proof of the entry module while
+/// `requires` (which the proof assumes) are checked. A name defined more
+/// than once in the module (a nested module's function, a method) is left
+/// out: a bare call of it may mean another.
+fn nonneg_result_fns(checker: &Checker, ast: &Output<'_>) -> HashSet<String> {
+    let level = crate::hir::contract_level();
+    if !level.checks_requires() {
+        return HashSet::new();
+    }
+    let entry = checker.current_module().is_empty();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut found: HashSet<String> = HashSet::new();
+    fn walk<'a>(
+        ast: &'a Output<'a>,
+        top: bool,
+        seen: &mut HashMap<String, usize>,
+        hit: &mut dyn FnMut(&str, &[parser::ast::Contract<'a>]) -> bool,
+        found: &mut HashSet<String>,
+    ) {
+        match ast.1.as_ref() {
+            Expression::Program(items) | Expression::Block(items) | Expression::Fragment(items) => {
+                for item in items {
+                    walk(item, top, seen, hit, found);
+                }
+            }
+            Expression::Module(_, body) => walk(body, false, seen, hit, found),
+            Expression::Function { name, is_coro, contracts, body, .. } => {
+                *seen.entry((*name).to_string()).or_default() += 1;
+                if top && !*is_coro && body.is_some() && hit(name, contracts) {
+                    found.insert((*name).to_string());
+                }
+                if let Some(body) = body {
+                    walk(body, false, seen, hit, found);
+                }
+            }
+            Expression::Implementation { methods, .. } => {
+                for m in methods {
+                    walk(m, false, seen, hit, found);
+                }
+            }
+            Expression::Method(_, inner) | Expression::Member(inner) => walk(inner, false, seen, hit, found),
+            _ => {}
+        }
+    }
+    let mut hit = |name: &str, contracts: &[parser::ast::Contract<'_>]| {
+        contracts.iter().any(|c| {
+            c.kind == parser::ast::ContractKind::Ensures
+                && super::class_facts::bounds_result_nonneg(&c.expr)
+                && (level.checks_ensures() || super::class_facts::is_result_floor(&c.expr) || entry && proved(name, c))
+        })
+    };
+    walk(ast, true, &mut seen, &mut hit, &mut found);
+    found.retain(|f| seen.get(f) == Some(&1));
+    found
+}
+
+/// A complete `coil verify` proof of the entry module covers `c`.
+fn proved(name: &str, c: &parser::ast::Contract<'_>) -> bool {
+    crate::verify::proof::with_proof(|proof| {
+        proof.is_some_and(|p| {
+            p.complete && p.checks.iter().any(|(f, start, end, _)| f == name && *start == c.span.start && *end == c.span.end)
+        })
+    })
 }
 
 fn is_nonneg_const(expr: &Output<'_>) -> bool {
@@ -562,6 +643,9 @@ fn walk_tree_level(
                 }
             }
             note_call(checker, env, calls, name, args.as_deref(), pure);
+            if !env.dry && nonneg_call(checker, env, ast) {
+                mark_nonneg_node(checker, ast);
+            }
         }
         Expression::Identifier(name) => {
             if env.nonneg.contains(*name) && !env.dry {
@@ -653,7 +737,7 @@ fn bind_name(checker: &Checker, env: &mut Env, name: &str, init: &Output<'_>) {
     // an index or as an array.
     env.kill_index(name);
     env.lt_len.retain(|(_, a)| a != name);
-    if is_nonneg_const(init) {
+    if is_nonneg_const(init) || nonneg_call(checker, env, init) {
         env.nonneg.insert(name.to_string());
     } else if let Some(src) = ident_name(init) {
         if env.nonneg.contains(&src) {

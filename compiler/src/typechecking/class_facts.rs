@@ -166,6 +166,68 @@ fn nonneg_conjuncts(e: &InvExpr, out: &mut HashSet<String>) {
     }
 }
 
+/// An `ensures` clause one of whose top-level conjuncts bounds `result`
+/// below by a non-negative int (`result >= 0`, `result > -1`, `0 <= result`,
+/// `result == 3`).
+pub fn bounds_result_nonneg(clause: &Output<'_>) -> bool {
+    use Expression as E;
+    let result = |e: &Output<'_>| matches!(peel(e), E::Identifier("result"));
+    let int = |e: &Output<'_>| match peel(e) {
+        E::Integer(k) => Some(*k),
+        E::Negate(inner) => match peel(inner) {
+            E::Integer(k) => k.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    };
+    // `result op k`, the result on the left.
+    let bound = |op: InvCmp, l: &Output<'_>, r: &Output<'_>| {
+        let (op, k) = if result(l) {
+            (op, int(r))
+        } else if result(r) {
+            let mirrored = match op {
+                InvCmp::Lt => InvCmp::Gt,
+                InvCmp::Le => InvCmp::Ge,
+                InvCmp::Gt => InvCmp::Lt,
+                InvCmp::Ge => InvCmp::Le,
+                o => o,
+            };
+            (mirrored, int(l))
+        } else {
+            return false;
+        };
+        match (op, k) {
+            (InvCmp::Ge | InvCmp::Eq, Some(k)) => k >= 0,
+            (InvCmp::Gt, Some(k)) => k >= -1,
+            _ => false,
+        }
+    };
+    match peel(clause) {
+        E::And(l, r) => bounds_result_nonneg(l) || bounds_result_nonneg(r),
+        E::Leq(l, r) => bound(InvCmp::Le, l, r),
+        E::Le(l, r) => bound(InvCmp::Lt, l, r),
+        E::Gt(l, r) => bound(InvCmp::Gt, l, r),
+        E::Geq(l, r) => bound(InvCmp::Ge, l, r),
+        E::Eq(l, r) => bound(InvCmp::Eq, l, r),
+        _ => false,
+    }
+}
+
+/// An `ensures` clause that is one lower bound on `result` by a literal
+/// `>= 0` and nothing else (`result >= 0`, `result > -1`, `0 <= result`).
+/// Such a clause is checked at every contract level but `off`, so the
+/// optimizer can build on it at `-O2` as well.
+pub fn is_result_floor(clause: &Output<'_>) -> bool {
+    !matches!(peel(clause), Expression::And(..) | Expression::Eq(..)) && bounds_result_nonneg(clause)
+}
+
+fn peel<'a>(e: &'a Output<'a>) -> &'a Expression<'a> {
+    match e.1.as_ref() {
+        Expression::Group(inner) | Expression::Expr(inner) => peel(inner),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 #[path = "class_facts.tests.rs"]
 mod tests;

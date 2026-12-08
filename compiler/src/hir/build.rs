@@ -912,9 +912,22 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             .collect();
         let mut ensures: Vec<&Contract<'_>> = contracts
             .iter()
-            .filter(|c| c.kind == ContractKind::Ensures && level.checks_ensures() && !is_coro)
+            .filter(|c| {
+                c.kind == ContractKind::Ensures
+                    && !is_coro
+                    && (level.checks_ensures() || level.checks_requires() && crate::typechecking::class_facts::is_result_floor(&c.expr))
+            })
             .collect();
-        if level.checks_ensures() && !is_coro && !is_static {
+        // A readonly class whose clauses every `new` checks ([`Self::checked_new`])
+        // holds them for good: its fields never change, so a method's return
+        // has nothing to re-check (and the check would keep `len` / `get`
+        // from inlining at `--contracts=all`).
+        // The class's key is module-qualified once its module is checked
+        // (`thread_locks::SharedBuffer`, the method's path less its name).
+        let qualified = full.rsplit_once("::").map(|(class, _)| class);
+        let checked_at_new = owner.is_some()
+            && [owner, qualified].into_iter().flatten().any(|k| self.checker.class_facts(k).is_some());
+        if level.checks_ensures() && !is_coro && !is_static && !checked_at_new {
             ensures.extend(invariants.iter().copied());
             b.body.contract_spans.extend(invariants.iter().map(|c| (c.span.start, c.span.end)));
         }
@@ -1016,7 +1029,10 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
     /// `ensures` panic is reported at its clause.
     fn contract_check(&mut self, b: &mut BodyBuilder, c: &Contract<'_>, fname: &str) -> HirId {
         let span = (c.span.start, c.span.end);
-        if self.proved(b, c, fname) {
+        // A `result` floor stays checked even when proved: its check is
+        // the fact later passes fold range checks with.
+        let floor = c.kind == ContractKind::Ensures && crate::typechecking::class_facts::is_result_floor(&c.expr);
+        if !floor && self.proved(b, c, fname) {
             return self.synth(b, span, HirKind::Block { stmts: Vec::new(), tail: None }, Some(coil_ty::unit()));
         }
         let cond = self.expr(b, &c.expr);
