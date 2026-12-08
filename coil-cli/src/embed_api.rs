@@ -213,5 +213,37 @@ macro_rules! embed_api {
             }
             1
         }
+
+        /// Coil handlers for signal `sig` are fed by the host, which calls
+        /// `coil_signal_deliver` for each arrival: registering one installs no
+        /// OS handler, so the host's own handler stays. 1, or 0 for a signal
+        /// no handler may take (`SIGKILL`, a fault) or the platform lacks.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn coil_signal_forward(sig: i32) -> i32 {
+            match ::machine::signals::forward(sig) {
+                Ok(()) => 1,
+                Err(_) => {
+                    ::machine::embed::set_last_error("coil_signal_forward: no handler may take this signal here");
+                    0
+                }
+            }
+        }
+
+        /// Run the Coil handlers registered for `sig`, on the runtime's signal
+        /// thread, as if it had arrived: 1, or 0 when Coil code registered
+        /// none. Safe to call from a signal handler.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn coil_signal_deliver(sig: i32) -> i32 {
+            i32::from(::machine::signals::deliver(sig))
+        }
+
+        /// -1 while no Coil handler asked the program to stop; once one did
+        /// (and the running calls unwound, their defers run), the exit status
+        /// it asked for: its `Action::Exit` code, or `128 + n` for
+        /// `Action::Default` on signal `n`. Ending the process is the host's.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn coil_signal_stop_status() -> i32 {
+            ::machine::signals::stop_status().unwrap_or(-1)
+        }
     };
 }

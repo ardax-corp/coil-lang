@@ -1603,6 +1603,83 @@ mod linked {
         assert_eq!(out, "starter 1\nworkers 1\nlate 0\ntwice 42\nstarts 0\n");
     }
 
+    /// A host that owns `SIGUSR1` forwards it to Coil: the program's handler
+    /// stops the running call with its defer run, the host's own handler
+    /// stays, and the process goes on, reading the status the handler asked
+    /// for. Without the forward, a signal the host owns is `InUse`.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_forwards_its_signals_to_coil_handlers() {
+        let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+        let load = build_matching_coil_load(Path::new(&bin));
+        let dir = temp_dir("embed_signals");
+        let entry = dir.join("sig.coil");
+        std::fs::write(
+            &entry,
+            "use signal::{Signal, Action, SignalError};\nuse io::sync::println;\nuse clock::sleep_ms;\n\n\
+             fn code(Result<signal::Handler, SignalError> r) -> int {\n    return match r {\n        Result::Ok(_) => 0,\n        Result::Err(SignalError::InUse) => 3,\n        Result::Err(_) => 1,\n    };\n}\n\n\
+             extern fn arm_usr1() -> int {\n    return code(signal::on(Signal::User1, fn (Signal s) => Action::Exit(7)));\n}\n\n\
+             extern fn arm_usr2() -> int {\n    return code(signal::on(Signal::User2, fn (Signal s) => Action::Exit(9)));\n}\n\n\
+             extern fn wait_stop() -> int {\n    defer {\n        let _ = println(\"defer\");\n    }\n    sleep_ms(30000);\n    return 1;\n}\n",
+        )
+        .unwrap();
+        let mut compile = Command::new(&bin);
+        compile.arg("compile");
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            compile.arg("--root").arg(root);
+        }
+        let o = compile.arg(&entry).arg("-o").arg(dir.join("sig.ccoil")).output().expect("spawn coil compile");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include <stdint.h>\n#include <signal.h>\n#include <unistd.h>\n#include <pthread.h>\n\
+             typedef struct coil_runtime coil_runtime;\n\
+             coil_runtime *coil_runtime_load(const char *path);\n\
+             const void *coil_runtime_lookup(coil_runtime *rt, const char *name);\n\
+             const char *coil_last_error(void);\n\
+             int coil_signal_forward(int sig);\n\
+             int coil_signal_deliver(int sig);\n\
+             int coil_signal_stop_status(void);\n\
+             static volatile sig_atomic_t seen, delivered;\n\
+             static void on_usr(int sig) { seen++; if (coil_signal_deliver(sig)) delivered++; }\n\
+             static void *poke(void *p) { (void)p; usleep(300000); kill(getpid(), SIGUSR1); return NULL; }\n\
+             typedef int64_t (*fn0)(void);\n\
+             int main(int argc, char **argv) {\n    (void)argc;\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 struct sigaction sa = {0};\n    sa.sa_handler = on_usr;\n    sigemptyset(&sa.sa_mask);\n\
+                 sigaction(SIGUSR1, &sa, NULL);\n    sigaction(SIGUSR2, &sa, NULL);\n\
+                 printf(\"forward %d\\n\", coil_signal_forward(SIGUSR1));\n\
+                 printf(\"forward kill %d\\n\", coil_signal_forward(SIGKILL));\n\
+                 coil_runtime *rt = coil_runtime_load(argv[1]);\n    if (!rt) { printf(\"load: %s\\n\", coil_last_error()); return 1; }\n\
+                 printf(\"usr1 %ld\\n\", (long)((fn0)coil_runtime_lookup(rt, \"arm_usr1\"))());\n\
+                 printf(\"usr2 %ld\\n\", (long)((fn0)coil_runtime_lookup(rt, \"arm_usr2\"))());\n\
+                 printf(\"status %d\\n\", coil_signal_stop_status());\n\
+                 pthread_t t;\n    pthread_create(&t, NULL, poke, NULL);\n\
+                 long r = (long)((fn0)coil_runtime_lookup(rt, \"wait_stop\"))();\n    pthread_join(t, NULL);\n\
+                 printf(\"returned %ld\\n\", r);\n\
+                 printf(\"status %d\\n\", coil_signal_stop_status());\n\
+                 printf(\"host saw %d delivered %d\\n\", (int)seen, (int)delivered);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &load], &exe);
+        let started = std::time::Instant::now();
+        let run = Command::new(&exe).arg(dir.join("sig.ccoil")).output().expect("run host");
+        let out = c_stdout(&run);
+        assert!(run.status.success(), "stdout: {out}\nstderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(
+            out,
+            "forward 1\nforward kill 0\nusr1 0\nusr2 3\nstatus -1\ndefer\nreturned 0\nstatus 7\nhost saw 1 delivered 1\n",
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the stop did not wake the sleep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A host maps the heap's chunks with its own allocator, reads a
     /// runtime's numbers, and runs the cycle collector itself between frames
     /// (docs/internals/embedding.md, phase 5).

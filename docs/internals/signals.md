@@ -24,6 +24,30 @@ handler). `io::tty`'s raw-mode restore and `SIGWINCH` handlers count as
 the runtime's. While a registration owns `SIGWINCH`, the handler still
 feeds `io::tty::resized()`.
 
+## Embedding hosts
+
+A process that embeds Coil (`machine::Embedded::start` / `load` call
+`signals::set_hosted`) keeps its own signal handling:
+
+- The runtime installs a handler only for a signal Coil code registered,
+  and never over one the host installed (`InUse`).
+- `coil_signal_forward(sig)` (`signals::forward`) marks a signal the host
+  feeds itself: a registration for it installs no OS handler (on Windows
+  the console handler passes it on), and one already installed gives it
+  back. The host's handler then calls `coil_signal_deliver(sig)`
+  (`signals::deliver`): async-signal-safe (a lock-free registered flag, the
+  counter and the pipe write the runtime's own handler does), 1 when a Coil
+  handler will run.
+- A handler's stop unwinds the running Coil calls with their `defer`s, as
+  in a program, but never ends the process: `request_stop` and the second
+  signal skip `end`, and `finish_stop` only runs in `run_natively`. The call
+  returns as a panicked one does (`coil_runtime_panicked`), and
+  `coil_signal_stop_status()` (`signals::stop_status`) gives the status the
+  handler asked for (its `Exit` code, or `128 + n` for `Default`), -1 when
+  none did. Calls made after it are stopped as they start.
+
+Test: `tests/package_cli.rs`, `a_host_forwards_its_signals_to_coil_handlers`.
+
 ## The `signal` module
 
 `compiler/src/prelude/signal.coil` (embedded as module `signal`) wraps four

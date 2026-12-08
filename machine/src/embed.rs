@@ -222,6 +222,7 @@ impl Embedded {
         {
             crate::native::install_shared_for_next_run(Arc::clone(code));
         }
+        crate::signals::set_hosted();
         let (rt, program) = crate::start::prepare(program, start)?;
         let _ = LINKED_CODE.set(Arc::clone(&program.native));
         let id = new_runtime_id()?;
@@ -235,6 +236,7 @@ impl Embedded {
     /// runtime, with its `extern fn`s' C entries `exports`.
     pub fn load(program: Arc<ThreadProgram>, start: NativeStart, code: Arc<crate::native::NativeCode>, exports: Vec<(String, usize)>) -> Option<Box<Self>> {
         crate::native::install_shared_for_next_run(code);
+        crate::signals::set_hosted();
         let (rt, program) = crate::start::prepare(program, start)?;
         let id = new_runtime_id()?;
         let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, exports });
