@@ -3418,6 +3418,12 @@ unsafe fn host_invoke(
     // SAFETY: `machine` is the live machine `host` was made for.
     let out = unsafe { invoke(machine, ctx, id, layout, words) };
     let c = unsafe { &mut *ctx };
+    // A `signal` stop poisoned this call while the host ran (a wait it woke
+    // returns early): unwind here, before the caller sees what it returned.
+    if crate::thread::stopping() && c.stack_limit == crate::thread::CANCELLED_STACK_LIMIT && !matches!(out, Some(Invoked::Panic(_))) {
+        c.trap = TRAP_STACK;
+        return Some(unsafe { bail(ctx) });
+    }
     match out {
         None => {
             None

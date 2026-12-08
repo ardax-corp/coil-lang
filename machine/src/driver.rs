@@ -540,7 +540,7 @@ impl<'a> Driver<'a> {
     fn native_panic(&mut self, p: NativePanic) {
         // A stop request poisons the stack limit: the unwind is the
         // program stopping, not an overflow to report.
-        let stopped = p.code == crate::native::TRAP_STACK && crate::thread::stopping();
+        let stopped = p.code == crate::native::TRAP_STACK && crate::thread::stop_requested();
         if p.code != crate::native::TRAP_PANICKED && !stopped {
             let code = Arc::clone(&self.program.native);
             let locator = self.locator();
