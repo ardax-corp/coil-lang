@@ -5427,7 +5427,13 @@ impl Checker {
             return ty;
         }
         self.record_ident_binding(name, &range);
-        let scheme = self.env.lookup(name).cloned();
+        // A top-level `fn` declared further down is a value here too, as a
+        // call of it is (#3183).
+        let scheme = self
+            .env
+            .lookup(name)
+            .cloned()
+            .or_else(|| self.forward_free_fn_schemes.get(name).cloned());
         match scheme {
             Some(s) => {
                 self.instantiate_ty(&s)
