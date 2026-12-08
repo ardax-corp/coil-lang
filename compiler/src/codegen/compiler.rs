@@ -779,6 +779,32 @@ impl Compiler {
         }
     }
 
+    /// Before [`Self::queue_early_foreign_clones`]: the entries of this
+    /// module's trait instance methods, as
+    /// [`Self::reserve_program_callable_entries`] reserves them, so another
+    /// module's method cloned early at one of this module's types (`HashMap<
+    /// Tag, V>::get`) calls `Tag`'s `hash` and `eq` in their conventions
+    /// (#3207). Their clone sources are noted with the rest of the module.
+    fn reserve_instance_entries_early(&mut self, children: &[Output]) {
+        for child in children {
+            let Expression::TypeClassImpl { class, args, methods, .. } = child.1.as_ref() else {
+                continue;
+            };
+            let class = self.checker.impl_trait_key(class);
+            let arg_tys: Vec<Ty> = args.iter().map(|arg| self.codegen_instance_head_ty(arg)).collect();
+            let ty_part = arg_tys.iter().map(|ty| ty.to_string()).collect::<Vec<_>>().join("_");
+            for method in methods {
+                if let Some(method_name) = Self::impl_method_name(method) {
+                    let fqn = format!("{}__{}__{}", class, ty_part, method_name);
+                    let is_coro = Self::is_coro_with_body(method);
+                    self.note_raw_instance_method(class, method_name, &arg_tys, &fqn, is_coro);
+                    self.pin_trait_method_pair_return(class, method_name, &arg_tys, &fqn);
+                    self.reserve_function_entry(fqn);
+                }
+            }
+        }
+    }
+
     /// Each `extern` function's library (as its block names it) and C
     /// symbol.
     pub fn extern_symbols(&self) -> &[(String, String)] {
@@ -1939,7 +1965,7 @@ impl Compiler {
         };
         src.program == self.program_seq
             || self.module_ctxs.get(&src.program).is_some_and(|ctx| {
-                ctx.knows_tys(lookup)
+                self.ctx_knows_tys(ctx, lookup)
                     && (ctx.layout_safe(src.span)
                         || self.inst_clone_over_enum(src)
                         || self.fn_sig_split(fqn)
@@ -1958,7 +1984,8 @@ impl Compiler {
 
     /// Whether another module's class `class` at ground `args` is one whose
     /// methods all run as that module's shared bodies: the module does not
-    /// know those types (`knows_tys`: one declared after it, a tuple), so
+    /// know those types (`ctx_knows_tys`: a tuple; a type declared after it
+    /// is ported into its context, #3207), so
     /// no clone of its methods compiles from its body there. Its values
     /// then hold every open `Option` / `Result` below a top as the enum's
     /// object, which the shared bodies agree on, but ground code here,
@@ -1972,7 +1999,7 @@ impl Compiler {
         if module == self.checker.current_module() {
             return false;
         }
-        !self.module_ctxs.values().any(|ctx| ctx.namespace == module && ctx.knows_tys(args))
+        !self.module_ctxs.values().any(|ctx| ctx.namespace == module && self.ctx_knows_tys(ctx, args))
     }
 
     /// [`Checker::class_instance_tails`] where every body that reads the
@@ -2136,7 +2163,7 @@ impl Compiler {
                     // A clone-only signature (a nested open enum, #2547) has
                     // no use for the shared body either.
                     .is_some_and(|ctx| {
-                        ctx.knows_tys(&req.lookup)
+                        self.ctx_knows_tys(ctx, &req.lookup)
                             && (ctx.layout_safe(src.span)
                                 || self.inst_clone_over_enum(&src)
                                 || self.fn_sig_split(&req.src)
@@ -2348,6 +2375,15 @@ impl Compiler {
         }
     }
 
+    /// Whether a clone compiled in module context `ctx` can mean `tys` as
+    /// the program does: `ctx` knew them as its module was compiled, or
+    /// they are types the program knows now (a class or enum declared in
+    /// a later module), which [`Self::swap_module_ctx`] hands the
+    /// context's checker before the clone compiles (#3207).
+    fn ctx_knows_tys(&self, ctx: &ModuleCtx, tys: &[Ty]) -> bool {
+        ctx.knows_tys(tys) || Self::knows_tys_in(&self.checker, tys)
+    }
+
     /// Whether every type in `tys` means the same in this module as where
     /// it is used: built from scalars and types this module already knew
     /// (a type declared in a later module is not in its checker).
@@ -2530,7 +2566,7 @@ impl Compiler {
             let src = &self.inst_clone_srcs[&req.src];
             let foreign = src.method_of.is_some()
                 && self.module_ctxs.get(&src.program).is_some_and(|ctx| {
-                    ctx.knows_tys(&req.lookup)
+                    self.ctx_knows_tys(ctx, &req.lookup)
                         && (ctx.layout_safe(src.span) || self.fn_sig_split(&req.src) || self.fn_flat_split(&req.src, &req.lookup))
                 });
             if foreign {
@@ -2593,6 +2629,7 @@ impl Compiler {
         if enter {
             ctx.checker.swap_program_state(&mut self.checker);
             ctx.checker.adopt_structural_instances(&self.checker);
+            ctx.checker.adopt_later_types(&self.checker);
         }
         std::mem::swap(&mut self.checker, &mut *ctx.checker);
         std::mem::swap(&mut self.program_seq, &mut ctx.program_seq);
@@ -8989,6 +9026,9 @@ impl Compiler {
     ) -> bool {
         let ok = self.check_module_hir(module, ast, prepared);
         if ok {
+            if let Expression::Program(children) = ast.1.as_ref() {
+                self.reserve_instance_entries_early(children);
+            }
             self.queue_early_foreign_clones();
         }
         ok

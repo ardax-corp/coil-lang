@@ -80,6 +80,29 @@ test("a Bag of a class the module knows") {
     assert!(count_some(b.xs) == 2);
 }
 
+/// A class declared in this module, after `nested_open_fields`: its
+/// `Bag`'s methods still clone from that module's body (#3207).
+class Late {
+    pub n: int,
+}
+
+test("a Bag of a class declared after the module") {
+    let b: Bag<Late> = new Bag(Vec::new());
+    b.xs.push(Option::Some(new Late(1)));
+    b.put(new Late(2));
+    assert!(b.count() == 2);
+    assert!((b.last() ?? new Late(0)).n == 2);
+    match b.xs[0] {
+        Some(l) => {
+            assert!(l.n == 1);
+        },
+        None => {
+            assert!(false);
+        },
+    }
+    assert!(count_some(b.xs) == 2);
+}
+
 test("a Bag<int> and a Bag<float>") {
     let b: Bag<int> = new Bag(Vec::new());
     b.xs.push(Option::Some(7));
