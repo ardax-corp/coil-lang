@@ -1,0 +1,15 @@
+// #3168: a `static let`'s annotation types a generic constructor call in its
+// initializer, as a local `let`'s annotation does.
+use tests::assert;
+use thread::SharedBuffer;
+
+static let buf: SharedBuffer<float> = SharedBuffer::new(4);
+
+static let counts: SharedBuffer<int> = SharedBuffer::new(2);
+
+test("a static SharedBuffer typed by its annotation") {
+    buf.set(0, 1.5);
+    assert!(buf.get(0) == 1.5);
+    counts.set(1, 7);
+    assert!(counts.get(1) == 7);
+}
