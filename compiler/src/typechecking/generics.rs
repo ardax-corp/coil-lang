@@ -989,6 +989,44 @@ impl Generics {
         }
     }
 
+    /// Add `other`'s instances whose head names one of `names` (types a
+    /// later module declared, which this registry does not know), and the
+    /// traits, type constructors and owners they need that this one lacks:
+    /// a clone compiled in an earlier module's context at such a type
+    /// (`HashMap<Tag, V>::get`) meets its bounds with them (#3207).
+    pub fn adopt_instances_naming(&mut self, other: &Generics, names: &std::collections::HashSet<String>) {
+        if names.is_empty() {
+            return;
+        }
+        for (name, def) in &other.typeclasses {
+            if !self.typeclasses.contains_key(name) {
+                self.typeclasses.insert(name.clone(), def.clone());
+            }
+        }
+        for (name, params) in &other.generic_type_ctors {
+            self.generic_type_ctors.entry(name.clone()).or_insert_with(|| params.clone());
+        }
+        for (name, module) in &other.nominal_type_modules {
+            self.nominal_type_modules.entry(name.clone()).or_insert_with(|| module.clone());
+        }
+        for inst in &other.instances {
+            let names_one = inst.args.iter().any(|a| {
+                let mut hit = false;
+                a.walk(|t| {
+                    if let Ty::Con(n) = t
+                        && names.contains(n)
+                    {
+                        hit = true;
+                    }
+                });
+                hit
+            });
+            if names_one && self.find_instance(&inst.class, &inst.args).is_none() {
+                self.push_instance(inst.clone());
+            }
+        }
+    }
+
     /// The method of `class`'s structural instance for tuples of `arity`
     /// with open items (#1479): `Show__(_, _)__show`.
     pub fn structural_tuple_fqn(class: &str, arity: usize, method: &str) -> String {

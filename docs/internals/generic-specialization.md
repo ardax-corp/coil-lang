@@ -116,26 +116,34 @@ their own layout and bounds resolve statically.
   "Flat instances") is cloned too. A class whose module does not know the
   types has no flat instance there, so its shared bodies agree with the
   instance's one-word field.
-- **Cloning in the caller's module.** A clone whose types the old module
-  does not know (a user class of the entry module passed to
-  `num::min`, `KeyIndex<Shape>`, `Result<T, task::TaskError>` seen from
-  `core`) is still a thunk. Compiling it in the caller's module, which
-  knows the types, needs the generic's body in a form that does not depend
-  on the old module's checker: the HIR body is lowered against that
-  checker's type, trait-impl and field tables, and the old module's private
-  names resolve only there. Either the HIR would carry its types and
-  resolved impls in a module-independent form, or the later module's
-  class, enum and impl facts would be ported into the old checker before
-  the clone lowers. Neither is done yet. A tuple or array over known types
+- **Types declared in a later module.** A clone at a class or enum the
+  old module never saw (a user class of the entry module passed to
+  `num::min`, `HashMap<Tag, V>::get`, `KeyIndex<Shape>`) compiles from the
+  old module's body too (#3207). Entering the old module's context
+  (`swap_module_ctx`), its checker takes the later module's class, enum
+  and impl facts it lacks (`Checker::adopt_later_types`: fields, variants,
+  methods, the instances naming those types and their methods' schemes),
+  so the HIR body lowers against them as at a type the module knew;
+  only names it lacks are added, so its own types keep their meaning.
+  `Compiler::ctx_knows_tys` is the test: the context knew the types, or
+  the program knows them now. Such a clone compiles ahead of the module
+  that asks for it (`queue_early_foreign_clones`), so that module's
+  bodies can splice it; the module's trait instance methods have their
+  entries and conventions noted first (`reserve_instance_entries_early`),
+  so the clone calls `Tag`'s `hash` and `eq` directly. Their bodies are
+  that module's HIR, which the old context does not hold, so the clone
+  calls them rather than splicing them. A tuple or array over known types
   would mean the same in the old module, but a clone there at one does not
   lower natively yet: a bound's operator (`<` in `insertion_range` at
   `(int, int)`, E0801 `operator`) and a bound method call on the class's
   parameter (`k.hash()` in `HashMap<(int, int), V>::insert`, E0801
-  `callee-trait`) are refused, though the MIR interpreter runs both.
+  `callee-trait`) are refused, though the MIR interpreter runs both; at a
+  tuple the clone is still a thunk.
 
 Tests: `namespace::foreign_option_result_method_clone_compiles_from_its_body`,
 `namespace::foreign_for_in_next_takes_its_clone`,
-`namespace::foreign_clone_holding_a_nested_open_enum_compiles_from_its_body`; benches
+`namespace::foreign_clone_holding_a_nested_open_enum_compiles_from_its_body`,
+`namespace::a_foreign_method_clones_at_a_later_modules_types`; benches
 `examples/perf/map_get_hot.coil`, `examples/perf/map_walk_hot.coil`.
 
 ## A `for` loop's `next` with an open enum in the trait's signature

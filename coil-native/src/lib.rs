@@ -3337,6 +3337,10 @@ enum MapOp {
     Len,
     /// `map_live`.
     Live,
+    /// `map_probe` from the key's home (`after < 0`): the first live
+    /// cell with the key's tag, for keys the probe cannot compare itself
+    /// (an enum, a class), whose candidates the caller compares with `==`.
+    Probe,
     /// `map_find` with keys compared as words, or as strings.
     Find { string: bool },
     /// `map_upsert`, likewise.
@@ -3412,6 +3416,7 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
         (common::HASH_STRING_ID, 1) => Some(MapOp::StrHash),
         (common::MAP_LEN_ID, 1) => Some(MapOp::Len),
         (common::MAP_LIVE_ID, 2) => Some(MapOp::Live),
+        (common::MAP_PROBE_ID, 3) => Some(MapOp::Probe),
         (common::MAP_FIND_ID, 5) => mode(4).map(|string| MapOp::Find { string }),
         (common::MAP_UPSERT_ID, 5) if machine::native::array_slots().inline_push => mode(4).map(|string| MapOp::Upsert { string }),
         (common::MAP_PUT_ID, 7) if machine::native::array_slots().inline_push => {
@@ -10792,6 +10797,60 @@ impl<'a> Lower<'a> {
                 let live = self.b.ins().icmp(IntCC::UnsignedLessThan, c, cells);
                 let live = self.b.ins().uextend(types::I64, live);
                 self.b.ins().jump(join, &[live.into()]);
+            }
+            MapOp::Probe => {
+                // A probe resuming past a candidate (`after >= 0`, a tag
+                // shared by two keys) is the native's.
+                let (ix, h, after) = (arg(self, 0), arg(self, 1), arg(self, 2));
+                let first = self.b.create_block();
+                let fresh = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, after, 0);
+                self.b.ins().brif(fresh, first, &[], slow, &[]);
+                self.b.switch_to_block(first);
+                let [p, _, _, mask] = self.map_table_words(ix, slow);
+                let (tag, start) = self.map_home(p, h, mask);
+                // `(cell, cells seen)`, as `host_map_probe` walks them.
+                let (head, body, live, next, empty) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+                for blk in [head, next] {
+                    for _ in 0..2 {
+                        self.b.append_block_param(blk, types::I64);
+                    }
+                }
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.ins().jump(head, &[start.into(), zero.into()]);
+                self.b.switch_to_block(head);
+                let [i, seen] = [0, 1].map(|n| self.b.block_params(head)[n]);
+                let cells = self.b.ins().iadd_imm_s(mask, 1);
+                // Every cell seen: the native's answer (`-1`).
+                let full = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, seen, cells);
+                self.b.ins().brif(full, slow, &[], body, &[]);
+                self.b.switch_to_block(body);
+                let off = self.b.ins().ishl_imm_u(i, 3);
+                let cell = self.b.ins().iadd(p, off);
+                let c = self.b.ins().load(types::I64, t, cell, hdr);
+                self.b.ins().brif(c, live, &[], empty, &[]);
+                self.b.switch_to_block(live);
+                // A live cell (not a tombstone) with the key's tag: its slot.
+                let r = self.b.ins().band_imm_u(c, machine::map_table::TOMB_REF as i64);
+                let not_tomb = self.b.ins().icmp_imm_s(IntCC::NotEqual, r, machine::map_table::TOMB_REF as i64);
+                let ct = self.b.ins().ushr_imm_u(c, 32);
+                let same = self.b.ins().icmp(IntCC::Equal, ct, tag);
+                let hit = self.b.ins().band(not_tomb, same);
+                let (found, skip) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(hit, found, &[], skip, &[]);
+                self.b.switch_to_block(found);
+                let s = self.b.ins().iadd_imm_s(r, -1);
+                self.b.ins().jump(join, &[s.into()]);
+                self.b.switch_to_block(skip);
+                self.b.ins().jump(next, &[i.into(), seen.into()]);
+                self.b.switch_to_block(next);
+                let [ni, nseen] = [0, 1].map(|n| self.b.block_params(next)[n]);
+                let ni = self.b.ins().iadd_imm_s(ni, 1);
+                let ni = self.b.ins().band(ni, mask);
+                let nseen = self.b.ins().iadd_imm_s(nseen, 1);
+                self.b.ins().jump(head, &[ni.into(), nseen.into()]);
+                self.b.switch_to_block(empty);
+                let none = self.b.ins().iconst(types::I64, -1);
+                self.b.ins().jump(join, &[none.into()]);
             }
             MapOp::Find { string } | MapOp::Upsert { string } | MapOp::Put { string, .. } => {
                 let upsert = !matches!(op, MapOp::Find { .. });
