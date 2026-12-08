@@ -3840,6 +3840,17 @@ impl Lower<'_> {
         {
             self.b.mark_scalar_word(v);
         }
+        // A `float32` field or call result is a single already: as for an
+        // element read, rounding it changes nothing and tells native code
+        // it fits a single register, so a loop value it seeds stays a
+        // single (`docs/internals/float32.md`, "Single registers").
+        if let Val::V(v) = val
+            && self.b.value_ty(v) == MirTy::F64
+            && matches!(self.hir.expr(id).kind, HirKind::Field { .. } | HirKind::Call { .. })
+            && self.expr_ty(id).is_some_and(is_float32)
+        {
+            val = Val::V(self.b.ins_cast(MirCastKind::RoundF32, MirTy::F64, v).map_err(mir)?);
+        }
         // A `string` word: a store that keeps it may copy it (`string_keep`).
         if let Val::V(v) = val
             && self.b.value_ty(v) == MirTy::HeapRef
