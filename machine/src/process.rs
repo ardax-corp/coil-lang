@@ -24,11 +24,23 @@ use crate::memory::{Heap, ObjEnum, Object, StreamKind};
 
 /// `process::Stdio` tags, as the embedded module packs them into the flags
 /// word: two bits per stream, stdin in bits 0–1, stdout in 2–3, stderr in
-/// 4–5. Bit 6 ([`FLAG_ENV_CLEAR`]) starts from an empty environment.
+/// 4–5. Bit 6 ([`FLAG_ENV_CLEAR`]) starts from an empty environment; bits
+/// 7 and 8 are [`FLAG_PROCESS_GROUP`] and [`FLAG_STOP_WITH_PARENT`].
 const STDIO_INHERIT: i64 = 0;
 const STDIO_PIPE: i64 = 1;
 const STDIO_NULL: i64 = 2;
 const FLAG_ENV_CLEAR: i64 = 1 << 6;
+/// Bit 7: a process group of its own (`Command::process_group`).
+const FLAG_PROCESS_GROUP: i64 = 1 << 7;
+/// Bit 8: ended when this program ends (`Command::stop_with_parent`).
+const FLAG_STOP_WITH_PARENT: i64 = 1 << 8;
+
+/// The pids of children started with [`FLAG_STOP_WITH_PARENT`], ended by
+/// [`stop_tied_children`].
+fn tied() -> &'static Mutex<std::collections::HashSet<u32>> {
+    static TIED: OnceLock<Mutex<std::collections::HashSet<u32>>> = OnceLock::new();
+    TIED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
 
 /// Which pipe `process_take_pipe` takes.
 const PIPE_STDIN: i64 = 0;
@@ -135,7 +147,19 @@ pub fn spawn(spec: &SpawnSpec) -> Result<i64, IoErrorTag> {
     cmd.stdin(stdio(spec.flags & 3)?);
     cmd.stdout(stdio((spec.flags >> 2) & 3)?);
     cmd.stderr(stdio((spec.flags >> 4) & 3)?);
+    if spec.flags & FLAG_PROCESS_GROUP != 0 {
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        #[cfg(windows)]
+        {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP);
+        }
+    }
     let child = cmd.spawn().map_err(io_tag)?;
+    if spec.flags & FLAG_STOP_WITH_PARENT != 0 {
+        tied().lock().unwrap_or_else(|e| e.into_inner()).insert(child.id());
+    }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     children()
         .lock()
@@ -263,12 +287,74 @@ pub fn signal(id: i64, sig: i64) -> Result<(), IoErrorTag> {
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if child.try_wait().map_err(io_tag)?.is_some() {
+                return Err(IoErrorTag::InvalidInput);
+            }
+            match sig {
+                9 | 15 => child.kill().map_err(io_tag),
+                2 | 3 => {
+                    const CTRL_BREAK_EVENT: u32 = 1;
+                    unsafe extern "system" {
+                        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+                    }
+                    // SAFETY: a plain kernel32 call; a child started in a
+                    // group of its own leads it, so its pid names the group.
+                    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) } == 0 {
+                        return Err(IoErrorTag::InvalidInput);
+                    }
+                    Ok(())
+                }
+                _ => Err(IoErrorTag::InvalidInput),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (child, sig);
             Err(IoErrorTag::InvalidInput)
         }
     })
+}
+
+/// Ask `child` to end, if it has not: `SIGTERM`, or `TerminateProcess`.
+fn terminate_running(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    #[cfg(unix)]
+    // SAFETY: the child is not reaped (checked above): its pid is ours.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = child.kill();
+}
+
+/// End every child started with `Command::stop_with_parent` that is still
+/// running: the program is ending (`main` returned, `env::exit`, a
+/// `signal` stop). Each is asked once; the reaper waits for those released.
+pub(crate) fn stop_tied_children() {
+    let pids = std::mem::take(&mut *tied().lock().unwrap_or_else(|e| e.into_inner()));
+    if pids.is_empty() {
+        return;
+    }
+    let entries: Vec<Entry> = children().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    for entry in entries {
+        // A child another thread is waiting on is left to that wait.
+        if let Ok(mut child) = entry.try_lock()
+            && pids.contains(&child.id())
+        {
+            terminate_running(&mut child);
+        }
+    }
+    if let Some(reaper) = REAPER.get() {
+        for child in reaper.queue.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            if pids.contains(&child.id()) {
+                terminate_running(child);
+            }
+        }
+    }
 }
 
 /// The OS process id.

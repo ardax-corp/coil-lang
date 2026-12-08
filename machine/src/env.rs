@@ -214,6 +214,7 @@ fn try_host_set_cwd(heap: &mut Heap, args: &[Value]) -> Result<(), EnvErrorTag> 
 /// instead, which does return.
 pub fn host_exit(_heap: &mut Heap, args: &[Value]) -> Value {
     let code = if args.is_empty() { 0 } else { args[0].as_int() };
+    crate::process::stop_tied_children();
     std::process::exit(code as i32);
 }
 

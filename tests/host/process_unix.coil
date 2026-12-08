@@ -40,3 +40,25 @@ test("signal and kill report 128 plus the signal") {
     other.kill()?;
     assert!(other.wait()? == 128 + 9);
 }
+
+test("terminate and interrupt send SIGTERM and SIGINT") {
+    let c = Command::new("sleep");
+    c.arg("5");
+    let t = c.spawn()?;
+    t.terminate()?;
+    assert!(t.wait()? == 128 + 15);
+    let i = c.spawn()?;
+    i.interrupt()?;
+    assert!(i.wait()? == 128 + 2);
+}
+
+test("process_group starts the child in a group of its own") {
+    // `kill -0 -PID` finds a process group only when the shell leads one.
+    let own = Command::new("/bin/sh");
+    own.args(["-c", "kill -0 -$$ 2>/dev/null && echo own || echo shared"]);
+    own.process_group(true);
+    assert!(out_of(own) == "own\n");
+    let shared = Command::new("/bin/sh");
+    shared.args(["-c", "kill -0 -$$ 2>/dev/null && echo own || echo shared"]);
+    assert!(out_of(shared) == "shared\n");
+}
