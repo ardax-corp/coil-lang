@@ -378,8 +378,11 @@ pub fn inline_calls<'a>(
     in_place: bool,
     opaque: impl Fn(HirId) -> bool,
 ) -> Option<(HirBody, Vec<(String, super::Span)>)> {
-    // Defer thunks are planned against the caller's own statements.
-    if caller.exprs.iter().any(|e| matches!(e.kind, HirKind::Defer { .. })) {
+    // Defer thunks are planned against the caller's own statements. A
+    // `#[realtime]` body's own entry defer (`realtime_exit(token)`, first
+    // in its root) reads only its token, which no splice touches (#3186).
+    let defers = caller.exprs.iter().filter(|e| matches!(e.kind, HirKind::Defer { .. })).count();
+    if defers > usize::from(caller.realtime) {
         return None;
     }
     let mut body = caller.clone();
