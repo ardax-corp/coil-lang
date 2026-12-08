@@ -167,6 +167,13 @@ pub enum MirCmpOp {
     Ge,
     Eq,
     Ne,
+    /// `int` operands compared as unsigned 64-bit words: a negative value
+    /// is above every non-negative one. `x <u n` with `n >= 0` is
+    /// `0 <= x && x < n` in one compare (a range check). Never on floats.
+    ULt,
+    ULe,
+    UGt,
+    UGe,
 }
 
 impl MirCmpOp {
@@ -178,6 +185,10 @@ impl MirCmpOp {
             (Self::Ge, false) => "icmp.sge",
             (Self::Eq, false) => "icmp.eq",
             (Self::Ne, false) => "icmp.ne",
+            (Self::ULt, _) => "icmp.ult",
+            (Self::ULe, _) => "icmp.ule",
+            (Self::UGt, _) => "icmp.ugt",
+            (Self::UGe, _) => "icmp.uge",
             (Self::Lt, true) => "fcmp.olt",
             (Self::Le, true) => "fcmp.ole",
             (Self::Gt, true) => "fcmp.ogt",
@@ -196,6 +207,10 @@ impl MirCmpOp {
             "icmp.sge" => (Self::Ge, false),
             "icmp.eq" => (Self::Eq, false),
             "icmp.ne" => (Self::Ne, false),
+            "icmp.ult" => (Self::ULt, false),
+            "icmp.ule" => (Self::ULe, false),
+            "icmp.ugt" => (Self::UGt, false),
+            "icmp.uge" => (Self::UGe, false),
             "fcmp.olt" => (Self::Lt, true),
             "fcmp.ole" => (Self::Le, true),
             "fcmp.ogt" => (Self::Gt, true),
@@ -204,6 +219,43 @@ impl MirCmpOp {
             "fcmp.une" => (Self::Ne, true),
             _ => return None,
         })
+    }
+
+    /// An unsigned compare (`int` operands only).
+    pub fn is_unsigned(self) -> bool {
+        matches!(self, Self::ULt | Self::ULe | Self::UGt | Self::UGe)
+    }
+
+    /// The compare that holds exactly when `self` fails (on `int`s; a float
+    /// compare with a NaN operand fails both ways).
+    pub fn negate(self) -> Self {
+        match self {
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::ULt => Self::UGe,
+            Self::ULe => Self::UGt,
+            Self::UGt => Self::ULe,
+            Self::UGe => Self::ULt,
+        }
+    }
+
+    /// The compare with its operands swapped: `a op b` is `b op.swap() a`.
+    pub fn swap(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            Self::ULt => Self::UGt,
+            Self::ULe => Self::UGe,
+            Self::UGt => Self::ULt,
+            Self::UGe => Self::ULe,
+            Self::Eq | Self::Ne => self,
+        }
     }
 }
 
@@ -316,17 +368,7 @@ impl LaneExpr {
         match a {
             Self::Const(b) => Self::Const(!b),
             Self::Not(x) => *x,
-            Self::Cmp { op, lhs, rhs } => {
-                let op = match op {
-                    MirCmpOp::Lt => MirCmpOp::Ge,
-                    MirCmpOp::Le => MirCmpOp::Gt,
-                    MirCmpOp::Gt => MirCmpOp::Le,
-                    MirCmpOp::Ge => MirCmpOp::Lt,
-                    MirCmpOp::Eq => MirCmpOp::Ne,
-                    MirCmpOp::Ne => MirCmpOp::Eq,
-                };
-                Self::Cmp { op, lhs, rhs }
-            }
+            Self::Cmp { op, lhs, rhs } => Self::Cmp { op: op.negate(), lhs, rhs },
             // De Morgan when it costs no nodes: `!(a | b)` with compares
             // on both sides is `!a & !b`, the shape the runtime's fast scans
             // match (a threaded `&&` chain's mask, #1976).

@@ -263,6 +263,9 @@ impl Walk<'_> {
                 _ => None,
             },
             MirInst::Cmp { op, ty: MirTy::I64, lhs, rhs, .. } => match (self.lane(*lhs), self.lane(*rhs)) {
+                // Lanes compare signed; an unsigned compare of a scalar is
+                // unchanged across them.
+                (Some(_), Some(_)) if op.is_unsigned() => return Err(()),
                 (Some(l), Some(r)) => self.cmp(*op, l, r),
                 _ => None,
             },
@@ -290,14 +293,7 @@ impl Walk<'_> {
                 (val(&l)?, LaneVal::Scalar(0))
             }
             (Lane::Scalar(s), Lane::Bytes(_)) => {
-                let flipped = match op {
-                    MirCmpOp::Lt => MirCmpOp::Gt,
-                    MirCmpOp::Le => MirCmpOp::Ge,
-                    MirCmpOp::Gt => MirCmpOp::Lt,
-                    MirCmpOp::Ge => MirCmpOp::Le,
-                    o => o,
-                };
-                return self.cmp(flipped, Lane::Bytes(match r {
+                return self.cmp(op.swap(), Lane::Bytes(match r {
                     Lane::Bytes(k) => k,
                     _ => return None,
                 }), Lane::Scalar(*s));

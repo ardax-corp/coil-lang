@@ -35,7 +35,7 @@ const MAGIC: &[u8; 5] = common::MIR_SECTION_MAGIC;
 /// takes this format only: older sections' `kinds` words have one bit per
 /// type parameter. The older formats remain for tests of what their
 /// sections hold.
-const FORMAT: u8 = common::MIR_SECTION_PANIC_CHECK_FORMAT;
+const FORMAT: u8 = common::MIR_SECTION_UNSIGNED_CMP_FORMAT;
 /// The format before two-bit `kinds` words (archive 8.4): `ExternCall`
 /// signatures carry struct layouts from it on.
 const FORMAT_STRUCTS: u8 = common::MIR_SECTION_EXTERN_STRUCT_FORMAT;
@@ -146,7 +146,18 @@ const BIN_OPS: [MirBinOp; 11] = [
     MirBinOp::Shr,
     MirBinOp::Pow,
 ];
-const CMP_OPS: [MirCmpOp; 6] = [MirCmpOp::Lt, MirCmpOp::Le, MirCmpOp::Gt, MirCmpOp::Ge, MirCmpOp::Eq, MirCmpOp::Ne];
+const CMP_OPS: [MirCmpOp; 10] = [
+    MirCmpOp::Lt,
+    MirCmpOp::Le,
+    MirCmpOp::Gt,
+    MirCmpOp::Ge,
+    MirCmpOp::Eq,
+    MirCmpOp::Ne,
+    MirCmpOp::ULt,
+    MirCmpOp::ULe,
+    MirCmpOp::UGt,
+    MirCmpOp::UGe,
+];
 const UNARY_OPS: [MirUnaryOp; 2] = [MirUnaryOp::Neg, MirUnaryOp::Not];
 const CASTS: [MirCastKind; 4] = [MirCastKind::IntToFloat, MirCastKind::FloatToInt, MirCastKind::Word, MirCastKind::RoundF32];
 

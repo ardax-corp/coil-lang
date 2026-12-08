@@ -390,6 +390,9 @@ impl MirBuilder {
         } else if lt != rt || !lt.is_numeric() || lt == MirTy::Bool {
             return Err(MirError::msg(format!("cmp types {lt} vs {rt}")));
         }
+        if op.is_unsigned() && (heap_cmp || lt != MirTy::I64) {
+            return Err(MirError::msg(format!("unsigned cmp of {lt}")));
+        }
         let cmp_ty = if heap_cmp {
             if lt.is_heap_word() {
                 lt

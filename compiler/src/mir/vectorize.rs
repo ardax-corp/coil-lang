@@ -967,7 +967,7 @@ fn classify_with(
             let l = classify_with(func, *lhs, iv, loop_blocks, sel)?;
             let r = classify_with(func, *rhs, iv, loop_blocks, sel)?;
             Some(VOp::Bin {
-                kind: base + cmp_pred(*op),
+                kind: base + cmp_pred(*op)?,
                 lhs: Box::new(l),
                 rhs: Box::new(r),
             })
@@ -984,15 +984,17 @@ fn classify_with(
     }
 }
 
-fn cmp_pred(op: MirCmpOp) -> u8 {
-    match op {
+/// The dense lane predicate of `op`; lanes have no unsigned compare.
+fn cmp_pred(op: MirCmpOp) -> Option<u8> {
+    Some(match op {
         MirCmpOp::Lt => dense::CMP_LT,
         MirCmpOp::Le => dense::CMP_LE,
         MirCmpOp::Gt => dense::CMP_GT,
         MirCmpOp::Ge => dense::CMP_GE,
         MirCmpOp::Eq => dense::CMP_EQ,
         MirCmpOp::Ne => dense::CMP_NE,
-    }
+        MirCmpOp::ULt | MirCmpOp::ULe | MirCmpOp::UGt | MirCmpOp::UGe => return None,
+    })
 }
 
 fn vbin_kind(op: MirBinOp, ty: MirTy) -> Option<u8> {
@@ -1129,37 +1131,16 @@ pub(super) fn match_cond_reduce_on(func: &MirFunc, lp: &super::licm::LoopInfo) -
         return None;
     };
     let ty = store_ty(func, acc)?;
-    let flip = |op: MirCmpOp| match op {
-        MirCmpOp::Lt => MirCmpOp::Gt,
-        MirCmpOp::Le => MirCmpOp::Ge,
-        MirCmpOp::Gt => MirCmpOp::Lt,
-        MirCmpOp::Ge => MirCmpOp::Le,
-        o => o,
-    };
-    let negate = |op: MirCmpOp| match op {
-        MirCmpOp::Lt => MirCmpOp::Ge,
-        MirCmpOp::Le => MirCmpOp::Gt,
-        MirCmpOp::Gt => MirCmpOp::Le,
-        MirCmpOp::Ge => MirCmpOp::Lt,
-        MirCmpOp::Eq => MirCmpOp::Ne,
-        MirCmpOp::Ne => MirCmpOp::Eq,
-    };
+    let flip = MirCmpOp::swap;
     // The compare as the `then` block's condition.
     let op = if on_true {
         *op
     } else if *cmp_ty == MirTy::I64 {
-        negate(*op)
+        op.negate()
     } else {
         return None;
     };
-    let pred = |op: MirCmpOp| match op {
-        MirCmpOp::Lt => dense::CMP_LT,
-        MirCmpOp::Le => dense::CMP_LE,
-        MirCmpOp::Gt => dense::CMP_GT,
-        MirCmpOp::Ge => dense::CMP_GE,
-        MirCmpOp::Eq => dense::CMP_EQ,
-        MirCmpOp::Ne => dense::CMP_NE,
-    };
+    let pred = cmp_pred;
     // Select: `then` takes `x`, compared with the accumulator.
     let same = |a: ValueId, b: ValueId| same_value(func, a, b, 6);
     let select = if *cmp_ty != acc_ty {
@@ -1177,7 +1158,7 @@ pub(super) fn match_cond_reduce_on(func: &MirFunc, lp: &super::licm::LoopInfo) -
         }
         // The value the body compared, not the `then` block's copy.
         let term = classify(func, x, iv, &lp.blocks)?;
-        return Some(ReduceLoop { iv, iv_init, acc, n, term, ty, fold: simd::REDUCE_TAKE + pred(op), stores: Vec::new() });
+        return Some(ReduceLoop { iv, iv_init, acc, n, term, ty, fold: simd::REDUCE_TAKE + pred(op)?, stores: Vec::new() });
     }
     // Conditional add: `then` adds `t` to the accumulator.
     if acc_ty != MirTy::I64 {
@@ -1193,7 +1174,7 @@ pub(super) fn match_cond_reduce_on(func: &MirFunc, lp: &super::licm::LoopInfo) -
     }
     let base = if *cmp_ty == MirTy::F64 { simd::FCMP } else { simd::ICMP };
     let mask = VOp::Bin {
-        kind: base + pred(op),
+        kind: base + pred(op)?,
         lhs: Box::new(classify(func, *lhs, iv, &lp.blocks)?),
         rhs: Box::new(classify(func, *rhs, iv, &lp.blocks)?),
     };

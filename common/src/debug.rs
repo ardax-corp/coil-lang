@@ -412,6 +412,11 @@ pub const MIR_SECTION_NESTED_LANES_FORMAT: u8 = 29;
 /// runtime error. A reader refuses format 29, which has no such tag.
 pub const MIR_SECTION_PANIC_CHECK_FORMAT: u8 = 30;
 
+/// The first MIR section format with unsigned `int` compares (archive
+/// 8.44): compare ops **6**..**9** (`ULt`, `ULe`, `UGt`, `UGe`) after the
+/// six signed ones. A reader refuses format 30, which has none.
+pub const MIR_SECTION_UNSIGNED_CMP_FORMAT: u8 = 31;
+
 /// Append `scopes` as a MIR section stores them: a count, then per scope
 /// the callee's name (length, UTF-8), the call's file, start, end and
 /// scope and an `at_call` byte; little-endian `u32`s.
