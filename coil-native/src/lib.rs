@@ -338,6 +338,7 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
         define_entry_points(&mut module, entry, body_ids)?;
         let cie = module.isa().create_systemv_cie();
         let mut product = module.finish();
+        pad_text(&mut product.object);
         if let Some(debug) = &entry.debug {
             let names = debug_names(bodies, &ids);
             let mut funcs: Vec<dwarf::DebugFunc<_>> = ids
@@ -354,8 +355,19 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
     }
 }
 
-/// The cache line, what functions start on.
+/// The cache line: what functions start on, and what a program's code
+/// section starts on and is rounded up to.
 const TEXT_LINE: u64 = 64;
+
+/// Start the program's code section on a cache line and round its size up
+/// to one. The runtime (`libcoil.a`) links after it, so the runtime's hot
+/// functions (allocation, frees, hashing) then keep their place in the cache
+/// lines whatever size the program's code is: a program that grows by a
+/// few functions does not move them across a line (#3182).
+fn pad_text(object: &mut cranelift_object::object::write::Object<'_>) {
+    let text = object.section_id(cranelift_object::object::write::StandardSection::Text);
+    object.append_section_data(text, &[], TEXT_LINE);
+}
 
 /// The named locals of function `id` (a body's own code; none for its pad
 /// or entry), each with where its labelled values are.
@@ -12152,12 +12164,14 @@ mod tests {
             b.finalize(module.isa().frontend_config());
             module.define_function(id, &mut ctx).unwrap();
         }
-        module.finish().emit().unwrap()
+        let mut product = module.finish();
+        pad_text(&mut product.object);
+        product.emit().unwrap()
     }
 
     #[test]
     fn functions_start_on_a_cache_line() {
-        use cranelift_object::object::{Object, ObjectSymbol};
+        use cranelift_object::object::{Object, ObjectSection, ObjectSymbol, SectionKind};
         // #3182: functions were placed at the least alignment their code
         // needs (one byte on x64), so a change to one moved the loops of
         // every function after it within the cache lines.
@@ -12179,6 +12193,11 @@ mod tests {
             for s in tiny {
                 assert_eq!(s.address() % align, 0, "{name}: {} at {:#x}", s.name().unwrap(), s.address());
             }
+            // The code section ends on a cache line, so the runtime linked
+            // after it keeps its place whatever the program's code size.
+            let text = obj.sections().find(|s| s.kind() == SectionKind::Text).unwrap();
+            assert_eq!(text.size() % TEXT_LINE, 0, "{name}: code section of {} bytes", text.size());
+            assert!(text.align() >= TEXT_LINE, "{name}: code section aligned {}", text.align());
         }
     }
 
