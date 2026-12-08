@@ -977,6 +977,33 @@ all`. Two changes take it to 675 KB (-39%) with the same instruction counts:
   macOS and Windows keep a plain build until it is measured there. `COIL_RT_PLAIN=1`
   skips it.
 
+### Code alignment
+
+Every native function, AOT or JIT, starts on a 64-byte cache line (`aligned_isa`:
+Cranelift's `log2_min_function_alignment`, the larger of `TEXT_LINE` and the ISA's
+preferred function alignment), and the AOT object's code section starts on one and is
+rounded up to one (`pad_text`). Before #3182 functions took the least alignment their
+code needed (one byte on x64), so a change that resized one function moved the loops of
+every function after it within the cache lines and fetch blocks, and the runtime linked
+after the program's code moved with the program's size. Benches then swung 10-30% with
+the same instructions.
+
+Measured on main c5e153b (2026-12-08, 4-core Xeon, x86_64 Linux): 86 `examples/perf`
+benches of 40 ms to 1.5 s, each packaged with 0, 8, 24, 40 and 56 bytes of dead code
+before the program's functions and run 7 times. The spread of the fastest run between
+those builds fell from a median of 7.2% to 2.1%; 33 benches spread over 10% before,
+and the ones over 10% after were those with a run-to-run spread as large.
+`result_try_churn`: 25% -> 0.9%; `inherent_pair_param`: 17% -> 2.5%;
+`generic_field_pair_store`: 44% -> 11%. Cranelift's preferred 32 bytes took the median
+to 4.2% only: on x86 a hot loop's time still changed with its function's place modulo
+64. The padding is about 32 bytes a function: a program's code grew 0.2% (median); 63 of the
+86 executables kept their size and 23 grew by one 4 KB page.
+
+What alignment does not fix: a loop's place inside its own function. Cranelift aligns
+no block, so a change inside a function, or one that inlines into it, still moves its
+loops, and one function can sit in a slow place for good. Compare instruction counts
+(callgrind) when a change moves the function being measured.
+
 ### Per-program host natives
 
 `machine::host_natives` builds the host table from groups (`STANDARD_HOST_GROUPS`, in id
