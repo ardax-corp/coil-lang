@@ -2026,6 +2026,31 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         }
     }
     let by_id: HashMap<BlockId, &compiler::native_mir::MirBlock> = f.blocks.iter().map(|b| (b.id, b)).collect();
+    // Where vector loops stop: a loop that starts there runs their last
+    // few lanes, too few trips to pay for a guard and a second copy.
+    let stops: HashSet<ValueId> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            MirInst::VecLoop { stop, .. } => *stop,
+            _ => None,
+        })
+        .collect();
+    let from_stop = |v: ValueId| {
+        let mut work = vec![(v, 0)];
+        while let Some((v, depth)) = work.pop() {
+            if stops.contains(&v) {
+                return true;
+            }
+            if let Some(MirInst::Phi { args, .. }) = defs.get(&v).copied()
+                && depth < 4
+            {
+                work.extend(args.iter().map(|(_, a)| (*a, depth + 1)));
+            }
+        }
+        false
+    };
     let mut out = Vec::new();
     for (&header, srcs) in &back {
         let [latch] = srcs.as_slice() else { continue };
@@ -2052,6 +2077,9 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
                 if (lhs == iv && const_i64(f, *rhs) == Some(1)) || (rhs == iv && const_i64(f, *lhs) == Some(1)))
         });
         if !steps_by_one || args.iter().any(|(from, _)| from != latch && body.contains(from)) {
+            continue;
+        }
+        if args.iter().any(|(from, v)| from != latch && from_stop(*v)) {
             continue;
         }
         // `c * iv + k` of an index, by its value.
@@ -7306,7 +7334,8 @@ impl<'a> Lower<'a> {
         for (k, g) in guards.iter().enumerate() {
             self.b.switch_to_block(dispatch[k]);
             self.at(None);
-            let ok = self.guard_check(f, g);
+            let dropped = dropped_in.get(&g.header).cloned().unwrap_or_default();
+            let ok = self.guard_check(f, g, &dropped);
             let fast: HashMap<BlockId, Block> = g.body.iter().map(|&b| (b, self.b.create_block())).collect();
             self.b.ins().brif(ok, fast[&g.header], &[], slow_headers[k], &[]);
             let saved = self.blocks.clone();
@@ -7350,7 +7379,11 @@ impl<'a> Lower<'a> {
     /// counter holds its first value: every access of every trip is in
     /// its array's view. The trip count is capped so `c * iv + k` cannot
     /// overflow; an empty loop takes the loop as it is.
-    fn guard_check(&mut self, f: &MirFunc, g: &GuardLoop) -> cranelift_codegen::ir::Value {
+    /// A view the loop's entry may have dropped (`dropped`) is taken
+    /// again here; any other stays as its definition took it, so the guard
+    /// adds no definition of its variables (one would make them φs of
+    /// every loop around this one).
+    fn guard_check(&mut self, f: &MirFunc, g: &GuardLoop, dropped: &HashSet<ValueId>) -> cranelift_codegen::ir::Value {
         const MAX_TRIPS: i64 = 1 << 40;
         let s = self.get(f, g.iv);
         let s = self.coerce(s, types::I64);
@@ -7363,7 +7396,9 @@ impl<'a> Lower<'a> {
         all = self.b.ins().band(all, n_ok);
         let last_iv = self.b.ins().iadd_imm_s(n, -1);
         for (array, view, cks) in &g.arrays {
-            self.ensure_view(f, *array);
+            if dropped.contains(array) {
+                self.ensure_view(f, *array);
+            }
             let vars = self.views[array];
             let len = match view {
                 GuardView::Singles => self.b.use_var(vars.singles),

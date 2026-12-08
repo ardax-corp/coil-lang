@@ -605,7 +605,11 @@ the test passes, a copy of the loop runs where a covered access takes its view w
 check (`guarded_now` makes `view_has` / `singles_has` a constant true). Otherwise the
 loop runs as written, checking each access and panicking where the program would. Code
 outside the loop that jumps to the header goes to the dispatch block instead; the
-loop's own back edge stays in its copy. The MIR interpreter is unchanged.
+loop's own back edge stays in its copy. The dispatch block takes a view again only
+when the loop's entry may have dropped it; a definition of the view's variables there
+would make them φs of every loop around this one, and cost those loops registers. A
+loop that starts where a vector loop stopped runs its last few lanes and gets no
+guard. The MIR interpreter is unchanged.
 
 ## The driver
 
