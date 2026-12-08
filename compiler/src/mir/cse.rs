@@ -40,7 +40,7 @@ fn cse_with(func: &mut MirFunc, literals: bool) -> usize {
     let calls = super::effects::CallFacts { pure: &pure_calls, steady: &steady_calls, lengths_steady: func.lengths_steady };
     let types = std::mem::take(&mut func.types);
     let preds = func.preds();
-    // The reads each block ends with, for a successor it is the one
+    // The scalar reads each block ends with, for a successor it is the one
     // predecessor of (that block dominates it, and nothing runs between).
     let mut reads_out: HashMap<BlockId, HashMap<ReadKey, ValueId>> = HashMap::new();
     for block in &mut func.blocks {
@@ -88,6 +88,11 @@ fn cse_with(func: &mut MirFunc, literals: bool) -> usize {
         if let Some(term) = &mut block.term {
             term.rewrite_values(|v| resolve(&subst, v));
         }
+        // Only a number carries on: a heap word read again in the next
+        // block is a fresh borrow there, and reusing the first one keeps
+        // it live (and counted) across the edge.
+        let ty = |v: ValueId| types.get(v.index()).copied().unwrap_or(MirTy::Value);
+        reads.retain(|_, v| matches!(ty(*v), MirTy::I64 | MirTy::F64 | MirTy::Bool));
         reads_out.insert(block.id, reads);
     }
     func.pure_calls = pure_calls;
@@ -949,20 +954,24 @@ mod tests {
     /// `a[i]` read before an `if` and again in its arm: the arm's only
     /// predecessor ends with the read, so the arm reuses it (#3099).
     fn read_across_branch(store_first: bool) -> MirFunc {
+        read_across_branch_of(store_first, MirTy::I64)
+    }
+
+    fn read_across_branch_of(store_first: bool, elem: MirTy) -> MirFunc {
         let mut b = MirBuilder::new("across");
         let a = b.add_param(MirTy::HeapRef).unwrap();
         let i = b.add_param(MirTy::I64).unwrap();
+        let c = b.add_param(MirTy::Bool).unwrap();
         let t = b.create_block();
         let e = b.create_block();
-        let x = b.ins_index(a, i, MirTy::I64, true).unwrap();
-        let c = b.ins_cmp(crate::mir::MirCmpOp::Gt, x, i).unwrap();
+        let x = b.ins_index(a, i, elem, true).unwrap();
         b.branch(c, t, e).unwrap();
         b.switch_to_block(t);
         if store_first {
             b.ins_store_index(a, i, i, true).unwrap();
         }
-        let y = b.ins_index(a, i, MirTy::I64, true).unwrap();
-        b.set_ret_ty(MirTy::I64);
+        let y = b.ins_index(a, i, elem, true).unwrap();
+        b.set_ret_ty(elem);
         b.ret(Some(y)).unwrap();
         b.switch_to_block(e);
         b.ret(Some(x)).unwrap();
@@ -981,6 +990,16 @@ mod tests {
     #[test]
     fn cse_carried_read_is_killed_by_a_store() {
         let mut f = read_across_branch(true);
+        cse(&mut f);
+        f.verify().unwrap();
+        assert_eq!(count_index(&f), 2, "{f}");
+    }
+
+    /// A heap word is not carried: reading it again is a fresh borrow, and
+    /// reusing the first one would keep it live across the edge.
+    #[test]
+    fn cse_does_not_carry_a_heap_word_read() {
+        let mut f = read_across_branch_of(false, MirTy::HeapRef);
         cse(&mut f);
         f.verify().unwrap();
         assert_eq!(count_index(&f), 2, "{f}");
