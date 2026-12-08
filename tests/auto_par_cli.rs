@@ -1247,3 +1247,69 @@ fn main() {
 "#;
     same_as_sequential("cancel-not-a-thread", program, "");
 }
+
+/// `coil dissect --fn NAME` of `program`; stdout on success.
+fn dissect_fn(name: &str, program: &str, function: &str) -> String {
+    let coil = PathBuf::from(coil_bin());
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    BUILT.call_once(|| {
+        let release: &[&str] = match coil.parent().and_then(std::path::Path::file_name) {
+            Some(dir) if dir == "release" => &["--release"],
+            _ => &[],
+        };
+        let status = Command::new("cargo")
+            .args(["build", "-q", "-p", "coil-dissect"])
+            .args(release)
+            .status()
+            .expect("spawn cargo build -p coil-dissect");
+        assert!(status.success(), "cargo build -p coil-dissect failed");
+    });
+    let dir = std::env::temp_dir().join(format!("coil-auto-par-dissect-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let src = dir.join("main.coil");
+    std::fs::write(&src, program).expect("write program");
+    let mut cmd = Command::new(&coil);
+    cmd.arg("dissect").args(["--fn", function]);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let out = cmd.arg(&src).output().expect("spawn coil dissect");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "dissect failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A fork function makes its worker's function value only where it spawns:
+/// a call that runs the range on this thread (too few trips, no room in
+/// the pool) allocates nothing (#3170).
+#[test]
+fn a_fork_makes_its_function_value_only_to_spawn() {
+    let program = r#"
+fn sum_to(int n) -> int {
+    let i = 0;
+    let s = 0;
+    while i < n {
+        s += i;
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    let k = 0;
+    let t = 0;
+    while k < 1000 {
+        t += sum_to(1000);
+        k += 1;
+    }
+    if t != 1000 * 499500 {
+        panic "wrong";
+    }
+}
+"#;
+    let mir = dissect_fn("fork-fn-value", program, "__coil_par_loop_fork_0");
+    let at = |needle: &str| mir.lines().position(|l| l.contains(needle));
+    let room = at("thread_par_room").unwrap_or_else(|| panic!("the fork asks for room:\n{mir}"));
+    let alloc = at("alloc.fn").unwrap_or_else(|| panic!("the fork spawns its worker:\n{mir}"));
+    assert!(alloc > room, "the worker's function value is made before the fork knows it spawns:\n{mir}");
+}

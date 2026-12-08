@@ -261,6 +261,7 @@ impl Checker {
             defer_empty_array: false,
             mixed_literals: Vec::new(),
             fn_body_depth: 0,
+            static_init_defers: false,
             param_reqs: Default::default(),
             open_structural_goals: Vec::new(),
             async_depth: 0,
@@ -275,6 +276,7 @@ impl Checker {
             extern_variadic_nfixed: HashMap::new(),
             extern_const_bytes: HashMap::new(),
             extern_callbacks: HashMap::new(),
+            module_extern_callbacks: HashMap::new(),
             variadic_call_arg_tags: HashMap::new(),
             fn_result_mode: None,
             in_test_case: false,
@@ -3931,7 +3933,13 @@ impl Checker {
                 // (`static let seen: Vec<int> = [];`, #3148).
                 let prev_expected = self.current_expected.take();
                 self.current_expected = declared.clone();
+                // A goal the initializer leaves open (`SharedBuffer::new(4)`'s
+                // `BufferElement<a>`) is settled once the annotation types
+                // it, as a local `let`'s is (#3168).
+                let goals_mark = self.deferred_goals.len();
+                let prev_defers = std::mem::replace(&mut self.static_init_defers, declared.is_some());
                 let init_ty = self.infer(init);
+                self.static_init_defers = prev_defers;
                 self.current_expected = prev_expected;
                 let slot_ty = if let Some(d) = declared {
                     // A `forall` static takes its value as a `forall`
@@ -3942,6 +3950,7 @@ impl Checker {
                     } else {
                         self.coerce_or_unify(&d, &init_ty, Some(init), &range, "static initializer");
                     }
+                    self.check_deferred_goals(goals_mark);
                     apply_ty_prune(&self.subst, &d)
                 } else {
                     apply_ty_prune(&self.subst, &init_ty)
@@ -4209,6 +4218,18 @@ impl Checker {
         name.and_then(|n| self.extern_callbacks.get(n)).is_some_and(|ps| ps.contains(&index))
     }
 
+    /// Whether parameter `index` of `name`, an `extern` another module
+    /// declares (`use m::apply_cb`, or `m::apply_cb` itself), is a callback
+    /// (#3171).
+    fn imported_extern_callback_param(&self, name: Option<&str>, index: usize) -> bool {
+        let Some(name) = name else { return false };
+        if self.extern_fns.contains(name) {
+            return false;
+        }
+        let fqn = self.import_locals.get(name).map_or(name, String::as_str);
+        self.module_extern_callbacks.get(fqn).is_some_and(|ps| ps.contains(&index))
+    }
+
     /// A callback argument names a top-level function: C calls its entry,
     /// and a closure or a local has none it could keep.
     fn check_extern_callback_arg(&mut self, arg: Option<&Output>, range: &Range<usize>) {
@@ -4288,6 +4309,7 @@ impl Checker {
                     .map(|(i, _)| i)
                     .collect();
                 if !callbacks.is_empty() {
+                    self.module_extern_callbacks.insert(self.qualify_module_name(decl.name), callbacks.clone());
                     self.extern_callbacks.insert(decl.name.to_string(), callbacks);
                 }
             }
@@ -5427,7 +5449,13 @@ impl Checker {
             return ty;
         }
         self.record_ident_binding(name, &range);
-        let scheme = self.env.lookup(name).cloned();
+        // A top-level `fn` declared further down is a value here too, as a
+        // call of it is (#3183).
+        let scheme = self
+            .env
+            .lookup(name)
+            .cloned()
+            .or_else(|| self.forward_free_fn_schemes.get(name).cloned());
         match scheme {
             Some(s) => {
                 self.instantiate_ty(&s)
@@ -8375,6 +8403,9 @@ impl Checker {
     }
 
     fn infer_if(&mut self, branches: &[Output]) -> Ty {
+        // The `if`'s expected type is its branches' (`let v: Vec<int> = if c
+        // { other } else { [x] };`, #3184); the conditions are operands.
+        let expected = self.expected_here.clone();
         let mut result_ty = Ty::Var(self.counter.fresh());
         let mut first = true;
         for branch in branches {
@@ -8389,7 +8420,10 @@ impl Checker {
                         "if condition",
                     );
                 }
+                let prev_expected = std::mem::replace(&mut self.current_expected, expected.clone());
                 let body_ty = self.infer(body);
+                self.current_expected = prev_expected;
+                let body_ty = self.coerce_branch_literal(expected.as_ref(), body_ty, body, "if branch");
                 if first {
                     result_ty = body_ty;
                     first = false;
@@ -8400,6 +8434,39 @@ impl Checker {
             }
         }
         result_ty
+    }
+
+    /// A branch (an `if` branch, a `match` arm) whose value is an array
+    /// literal takes the expected type of the whole expression, as the
+    /// literal would on its own: `[x]` where a `Vec<int>` is expected is a
+    /// `Vec` (#3184). Any other branch keeps its type for the join.
+    pub(super) fn coerce_branch_literal(&mut self, expected: Option<&Ty>, body_ty: Ty, body: &Output, ctx: &str) -> Ty {
+        let Some(expected) = expected.map(|e| apply_ty_prune(&self.subst, e)) else {
+            return body_ty;
+        };
+        if matches!(expected, Ty::Var(_)) {
+            return body_ty;
+        }
+        let tail = Self::branch_value_tail(body);
+        if !matches!(tail.1.as_ref(), Expression::Array(_)) {
+            return body_ty;
+        }
+        self.coerce_or_unify(&expected, &body_ty, Some(tail), &tail.0.into_range(), ctx)
+    }
+
+    /// The expression a branch body's value is: the last item of a block
+    /// (when it is not a statement), through groups.
+    fn branch_value_tail<'a>(node: &'a Output<'a>) -> &'a Output<'a> {
+        match node.1.as_ref() {
+            Expression::Block(items) | Expression::Fragment(items) => match items.last() {
+                Some(last) if !matches!(last.1.as_ref(), Expression::Statement(_) | Expression::ExprStatement(_)) => {
+                    Self::branch_value_tail(last)
+                }
+                _ => node,
+            },
+            Expression::Expr(e) | Expression::Group(e) => Self::branch_value_tail(e),
+            _ => node,
+        }
     }
 
     fn is_structural_len_ty(ty: &Ty) -> bool {
@@ -9386,7 +9453,9 @@ impl Checker {
                                 arg_exprs.and_then(|args| args.get(i)),
                                 &range,
                             );
-                        } else if extern_call && self.extern_callback_param(name, i) {
+                        } else if (extern_call && self.extern_callback_param(name, i))
+                            || self.imported_extern_callback_param(name, i)
+                        {
                             self.check_extern_callback_arg(arg_exprs.and_then(|args| args.get(i)), &range);
                             self.coerce_or_unify(param.as_ref(), arg, arg_exprs.and_then(|args| args.get(i)), &range, "function argument");
                         } else if extern_call && self.extern_const_bytes_string(name, arg_tys.len(), i, arg) {
@@ -11048,7 +11117,7 @@ impl Checker {
                 // statement may still pin `a`, so the enclosing body retries
                 // this goal and the ones after it (their dictionaries stay
                 // in call order) before searching would report (#2085).
-                if self.fn_body_depth > 0
+                if (self.fn_body_depth > 0 || self.static_init_defers)
                     && !self.retrying_deferred_goals
                     && resolved_args.iter().all(|a| matches!(a, Ty::Var(_)))
                     && self.matching_instances(&c.class, &resolved_args).len() > 1

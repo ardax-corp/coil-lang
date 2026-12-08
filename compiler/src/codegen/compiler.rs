@@ -683,6 +683,7 @@ impl Compiler {
                 Expression::Function {
                     name,
                     type_params,
+                    args,
                     body,
                     ..
                 } => {
@@ -696,6 +697,8 @@ impl Compiler {
                     }
                     let key = self.overload_entry_key(name, &qualified, child);
                     self.reserve_function_entry(key.clone());
+                    let (fixed, rest) = fn_arity_from_args(args);
+                    self.declared_fn_arities.insert(key.clone(), (fixed as u32, rest));
                     if body.is_some() {
                         self.note_kinds_entry(key, &qualified);
                         self.reserve_mono_entries(&qualified, type_params, name);

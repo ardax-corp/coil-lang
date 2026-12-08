@@ -1,0 +1,51 @@
+// `panic` written as a call argument has the never type, which fits any
+// parameter: the arguments before it run, then it panics and the call is
+// never made (#3098). Arguments are evaluated eagerly, so
+// `o.unwrap_or(panic "none")` panics whatever `o` holds; here those calls
+// sit on paths the tests do not take.
+use tests::assert;
+
+#[inline(never)]
+fn take(int a, int b) -> int {
+    return a * 10 + b;
+}
+
+#[inline(never)]
+fn get(int k) -> int {
+    if k > 0 {
+        return take(k, k);
+    }
+    return take(panic "neg", k);
+}
+
+#[inline(never)]
+fn fallback(Option<int> o, bool strict) -> int {
+    if strict {
+        return o.unwrap_or(panic "none");
+    }
+    return o.unwrap_or(-1);
+}
+
+#[inline(never)]
+fn fallback_str(Option<string> o, bool strict) -> string {
+    if strict {
+        return o.unwrap_or(panic "none");
+    }
+    return o.unwrap_or("-");
+}
+
+#[inline(never)]
+fn nested(Option<Option<string>> o, bool strict) -> Option<string> {
+    if strict {
+        return o.unwrap_or(panic "none");
+    }
+    return o.unwrap_or(Option::None);
+}
+
+test("a call with a panicking argument that is not taken") {
+    assert!(get(2) == 22);
+    assert!(fallback(Option::Some(3), false) == 3);
+    assert!(fallback(Option::None, false) == -1);
+    assert!(fallback_str(Option::Some("x"), false) == "x");
+    assert!(nested(Option::Some(Option::Some("y")), false) == Option::Some("y"));
+}
