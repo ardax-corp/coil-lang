@@ -24,57 +24,79 @@ handler). `io::tty`'s raw-mode restore and `SIGWINCH` handlers count as
 the runtime's. While a registration owns `SIGWINCH`, the handler still
 feeds `io::tty::resized()`.
 
+## The `signal` module
+
+`compiler/src/prelude/signal.coil` (embedded as module `signal`) wraps four
+HostInvoke natives (archive 8.45):
+
+| Native | What it does |
+|--------|--------------|
+| `signal_on(sig, handler)` (250) | Registers `handler: fn(int) -> int` for signal number `sig`; returns a token or `common::SIGNAL_FAIL_*`. Arms the stop registry ([`crate::thread::arm_stop`]). |
+| `signal_remove(token)` (251) | Unregisters. |
+| `signal_stopping()` (252) | Whether a stop was requested. |
+| `signal_number(kind)` (253) | This platform's number for the `Signal` variant at index `kind`, or -1. |
+
+`signal::on` turns the user's `fn(Signal) -> Action` into the native's
+`fn(int) -> int`: `Action::Continue` is `SIGNAL_ACTION_CONTINUE` (-1),
+`Action::Default` `SIGNAL_ACTION_DEFAULT` (-2), `Action::Exit(code)` the
+code (0 to 255).
+
+The handler is a closure job ([`crate::thread::callback_from_value`]): its
+captures and the statics are copied at registration, as `thread::spawn`
+copies them, and each delivery runs a fresh job **on the signal thread
+itself** ([`crate::reactor::Reactor::run_now`]), so a handler runs even
+when every reactor worker is busy in the loop it is meant to stop. The
+signal thread has an 8 MiB stack. A handler that panics counts as
+`Default`.
+
 ## Stopping: unwinding every thread
 
-A callback that returns `Exit` or `Default` sets the process-wide stop
-request. The stop reuses machinery that already exists for cancelling
-speculative auto-par jobs (#2442) and for task cancellation:
+A handler that returns `Exit` or `Default` records the stop
+(`signals::request_stop`) and calls [`crate::thread::stop_calls`]:
 
-1. **Running native code.** Each OS thread that runs Coil has one *call
-   slot*, listed in a global registry the first time the thread enters a
-   native call. The slot holds the stack-limit word of the thread's
-   innermost native call ([`crate::thread::CallGuard`] sets it on entry
-   and puts the previous one back on exit). The stop poisons each slot's
-   word with `CANCELLED_STACK_LIMIT`. The thread then traps at its next
-   function entry, or at the next loop header that polls the limit, with
-   `TRAP_STACK`. Its pads, which run the `defer`s, unwind it as a panic
-   would. Only the innermost call needs poisoning: the outer native calls
-   see the inner panic when the host call returns, and unwind in turn. A
-   call entered after the stop is poisoned on entry.
+1. **Running native code.** Once a program registered a handler, every
+   native call a thread enters is listed with its stack-limit word
+   ([`crate::thread::CallGuard`], `THREAD_CALLS`, `SharedCalls`). The stop
+   poisons every listed word of every thread with `CANCELLED_STACK_LIMIT`,
+   the word a cancelled speculative auto-par job sees (#2442), and a call
+   entered after the stop is poisoned as it starts. The thread traps at its
+   next function entry or polled loop header with `TRAP_STACK`, and its
+   pads run the `defer`s as a panic's would. Every call is poisoned, not
+   only the innermost, since a task scope or a join may catch the inner
+   panic. A call already running on another thread when the first handler
+   was registered is listed at that thread's next call.
 
-   The slot swap and the poison write cannot race with the end of a call:
-   the poisoner swaps the slot to a busy marker, writes, and swaps the
-   pointer back. A thread leaving its call waits while the slot is busy.
-   Without a stop, entering and leaving a call costs two uncontended
-   atomic swaps.
+2. **Loops with no calls.** Native code polls the stack limit at the
+   headers of loops with no call in them only in speculative bodies
+   (`compiler::native_mir::spin_headers`). A program whose MIR makes the
+   `signal_on` host call has every body compiled that way
+   (`handles_signals` in `coil-native`); other programs compile exactly as
+   before.
 
-2. **Loops with no calls.** Native code polls the stack limit at loop
-   headers only in speculative bodies (`spin_headers`). A program that
-   registers a signal handler has every body compiled that way (the
-   program plan's `stoppable` flag, set when any body makes the
-   `signal_on` host call). Other programs compile exactly as before.
+3. **Sleeps.** `clock::sleep_ms` waits on a condvar the stop notifies
+   ([`crate::thread::sleep_unless_stopped`]), returns early, and the caller
+   stops at its next call or loop header.
 
-3. **The MIR interpreter** checks the stop request where it checks
-   `gc_due`: at function entries and loop headers.
+4. **Reporting and exit.** The driver does not report a `TRAP_STACK` taken
+   while stopping. After `main` has unwound and the threads it left have
+   been joined, `run_natively` calls `signals::finish_stop`: stdout and
+   stderr are flushed and the process exits with the code, or, for
+   `Default`, the signal is re-raised with its default action (Windows:
+   `STATUS_CONTROL_C_EXIT` for Ctrl+C and Ctrl+Break, 1 otherwise). A
+   signal that arrives while the program unwinds ends the process at once
+   the same way.
 
-4. **Blocked threads.** Waits that sleep in the runtime (`clock::sleep_ms`,
-   stream and socket waits, `thread` joins, channels and locks,
-   `Child::wait`) wake when the stop is requested and return as panics from
-   the host call. The native frame then unwinds.
-
-5. **Tasks.** A scope's scheduler cancels every task it runs. Cancellation
-   already unwinds a task at its suspension point and runs its `defer`s.
-   `task::shield` sections finish first.
-
-6. **Reporting and exit.** A trap during a stop is not reported as a stack
-   overflow or a panic. When `main` has unwound and the threads it left
-   have ended, the process exits with the requested code. For `Default`,
-   the runtime restores the signal's previous action and re-raises it, so
-   the parent sees the process killed by the signal. A second terminating
-   signal during the unwind exits at once with `128 + n`.
+Not yet: stream, socket, join, channel, lock and `Child::wait` waits are not
+woken (a second signal ends such a program), task scopes do not cancel
+their tasks on a stop, and the MIR interpreter (`coil debug`) does not
+check the stop at loop headers. The typechecker does not check a handler's
+captures for `Send` as it does a `spawn` closure's.
 
 Foreign code (an `extern` call into C) is not interrupted. The stop lands
 when the call returns to Coil.
+
+Tests: `tests/signal_handlers_cli.rs` runs programs in a process of their
+own (a stop ends the whole process, so no in-process harness can run one).
 
 ## Child processes
 
