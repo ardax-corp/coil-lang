@@ -161,7 +161,9 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
             HirKind::Builtin { op: Builtin::Cow { .. } | Builtin::CowPin | Builtin::CowUnpin, .. } => 1,
             // A panic (`panic(msg)`, a failed `ensures` check) splices like
             // a call: its message is its argument, and it keeps its span.
-            HirKind::Builtin { op: Builtin::Panic { .. }, .. } => 1,
+            // A failed `requires` (a second argument) blames the callee's
+            // caller, which needs the callee's own frame.
+            HirKind::Builtin { op: Builtin::Panic { .. }, args } if args.len() == 1 => 1,
             HirKind::Builtin { .. } => return Err("construct"),
             HirKind::Call { .. } => CALL_COST,
             // A loop's body splices whole (its `break` / `continue` still
