@@ -12454,6 +12454,55 @@ mod tests {
         assert_eq!(run(&p.entries[0], &[7]), (0, 7));
     }
 
+    /// A body that passes `plan` but has no lowering (`!` of a float).
+    fn unlowerable(name: &str) -> MirFunc {
+        let mut g = MirFunc::new(name);
+        g.blocks.clear();
+        g.types = vec![MirTy::F64, MirTy::Bool];
+        g.params = vec![ValueId(0)];
+        g.ret_ty = Some(MirTy::Bool);
+        let mut b = MirBlock::new(BlockId(0));
+        b.insts.push(MirInst::Unary { dest: ValueId(1), op: MirUnaryOp::Not, src: ValueId(0) });
+        b.term = Some(Terminator::Return { lo: Some(ValueId(1)), hi: None, more: Vec::new() });
+        g.blocks.push(b);
+        g
+    }
+
+    /// How many times [`jit_with`] would build the module for `bodies`.
+    fn attempts(bodies: &[NativeBody], pcs: &HashMap<String, u32>) -> usize {
+        let mut excluded = HashMap::new();
+        let mut n = 0;
+        loop {
+            n += 1;
+            match jit_once(bodies, pcs, &excluded, &[], false, None).expect("jit") {
+                Attempt::Done(p, _) => {
+                    assert_eq!(p.refused.len(), 4, "refused: {:?}", p.refused);
+                    return n;
+                }
+                Attempt::Without(i, why) => {
+                    excluded.insert(i, why);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bodies_that_fail_to_lower_leave_in_one_attempt() {
+        // #3180: the module was built again per body that failed to lower,
+        // so compile time grew with the square of such bodies.
+        let mut bodies = Vec::new();
+        let mut pcs = HashMap::new();
+        for i in 0..4u32 {
+            let name = format!("bad{i}");
+            bodies.push(NativeBody { name: name.clone(), entry: Some(Label(2 * i)), mir: unlowerable(&name) });
+            pcs.insert(name, 2 * i);
+            let name = format!("ok{i}");
+            bodies.push(NativeBody { name: name.clone(), entry: Some(Label(2 * i + 1)), mir: ident(&name, MirTy::I64, MirTy::I64) });
+            pcs.insert(name, 2 * i + 1);
+        }
+        assert_eq!(attempts(&bodies, &pcs), 2);
+    }
+
     /// Bodies that return three and four words to direct calls
     /// (`MirFunc::ret_more_tys`) and callers that fold the words in order:
     /// `sum3` (label 0) calls `wide3` (1); `sum4` (4) calls `pass4` (3),
