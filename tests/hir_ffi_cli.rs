@@ -702,6 +702,82 @@ fn main() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A top-level function passed as a C callback from a module other than
+/// the main file: the call site finds it by its full name (#3176).
+#[test]
+fn extern_callback_named_in_a_module() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil")
+        .expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("coil_callback_module_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("lib/cbmod")).unwrap();
+
+    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let mut cc = Command::new("cc");
+    #[cfg(target_os = "macos")]
+    {
+        cc.arg("-dynamiclib");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cc.arg("-shared").arg("-fPIC");
+    }
+    let status = cc
+        .args([
+            "-O2",
+            "-o",
+            so.to_str().unwrap(),
+            manifest_dir.join("examples/sum.c").to_str().unwrap(),
+        ])
+        .status()
+        .expect("cc");
+    assert!(status.success(), "failed to build {}", so.display());
+
+    std::fs::write(
+        tmp.join("lib/cbmod/twice.coil"),
+        r#"
+extern "sum" {
+    fn apply_cb(fn(int x) -> int cb, int x) -> int;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn run(int x) -> int {
+    return apply_cb(double, x);
+}
+"#,
+    )
+    .unwrap();
+    let src = tmp.join("main.coil");
+    std::fs::write(
+        &src,
+        r#"
+use cbmod::twice::run;
+
+fn main() {
+    if run(21) != 42 {
+        panic "callback through a module failed";
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(&bin)
+        .arg("--root")
+        .arg(tmp.join("lib"))
+        .args(["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"])
+        .arg(&tmp)
+        .arg(&src)
+        .output()
+        .expect("coil");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "a callback named in a module: {err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// A program whose C code calls back passes buffers and structs too: a
 /// `Bytes` buffer C fills after a callback that makes extern calls with
 /// buffers of its own, a C `double *` array, and a struct too large for

@@ -7352,7 +7352,14 @@ impl Compiler {
                 if self.kinds_scheme(name).is_some() {
                     return Some(None);
                 }
-                Some(self.functions.get(name.as_str()).map(|&offset| offset as u32))
+                // A callback defined in a module is keyed by its full name.
+                let key = self.resolve_free_fn(name);
+                Some(
+                    self.functions
+                        .get(key.as_str())
+                        .or_else(|| self.functions.get(name.as_str()))
+                        .map(|&offset| offset as u32),
+                )
             }
             _ => None,
         }
