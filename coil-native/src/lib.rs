@@ -354,6 +354,9 @@ pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(S
     }
 }
 
+/// The cache line, what functions start on.
+const TEXT_LINE: u64 = 64;
+
 /// The named locals of function `id` (a body's own code; none for its pad
 /// or entry), each with where its labelled values are.
 fn debug_func_locals(bodies: &[NativeBody], ids: &Ids, id: FuncId, labels: dwarf::LabelRanges, debug: &common::ProgramDebug) -> Vec<(common::DebugLocal, dwarf::VarRanges)> {
@@ -765,7 +768,7 @@ fn aot_isa(cpu: &TargetCpu, target: Option<&str>) -> Result<cranelift_codegen::i
     flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
     wide_returns(&mut flags)?;
-    aot_isa_builder(cpu, target)?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+    aligned_isa(&aot_isa_builder(cpu, target)?, flags)
 }
 
 /// `Err` when `cpu` names no CPU or feature level of `target` (a triple;
@@ -851,8 +854,23 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     flags.set("enable_pinned_reg", "true").map_err(|e| e.to_string())?;
     stack_probes(&mut flags)?;
     wide_returns(&mut flags)?;
-    let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
-    isa_builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+    aligned_isa(&cranelift_native::builder().map_err(|e| e.to_string())?, flags)
+}
+
+/// The ISA `builder` makes with `flags`, which starts every function on a
+/// cache line ([`TEXT_LINE`], or the ISA's preferred function alignment if
+/// that is larger) rather than at the least its code needs (1 byte on x64;
+/// more only with constants in it). Then a function's loops keep their
+/// place in the cache lines and fetch blocks whatever comes before it, so a
+/// change that resizes another function does not move a hot loop across a
+/// line and swing a benchmark's time with the same instructions (#3182).
+/// Cranelift's preferred 32 bytes is not enough: on x86 a hot loop's time
+/// still changes with its function's place modulo 64.
+fn aligned_isa(builder: &cranelift_codegen::isa::Builder, mut flags: settings::Builder) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    let probe = builder.finish(settings::Flags::new(flags.clone())).map_err(|e| e.to_string())?;
+    let align = u64::from(probe.function_alignment().preferred).max(TEXT_LINE);
+    flags.set("log2_min_function_alignment", &align.trailing_zeros().to_string()).map_err(|e| e.to_string())?;
+    builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
 }
 
 /// Probe each page of a frame larger than one: Windows commits a thread's
@@ -12150,10 +12168,10 @@ mod tests {
             aot_isa(&TargetCpu::Baseline, Some("x86_64-pc-windows-gnu")).unwrap(),
             aot_isa(&TargetCpu::Baseline, Some("aarch64-apple-darwin")).unwrap(),
         ];
-        assert!(1u64 << jit_isa().unwrap().flags().log2_min_function_alignment() >= 64, "JIT functions start on a cache line");
+        assert!(1u64 << jit_isa().unwrap().flags().log2_min_function_alignment() >= TEXT_LINE, "JIT functions start on a cache line");
         for isa in isas {
             let name = isa.triple().to_string();
-            let align = u64::from(isa.function_alignment().preferred).max(64);
+            let align = u64::from(isa.function_alignment().preferred).max(TEXT_LINE);
             let bytes = tiny_functions_object(isa, 5);
             let obj = cranelift_object::object::File::parse(&*bytes).unwrap();
             let tiny: Vec<_> = obj.symbols().filter(|s| s.name().is_ok_and(|n| n.trim_start_matches('_').starts_with("tiny_"))).collect();
