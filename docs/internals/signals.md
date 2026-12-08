@@ -120,3 +120,18 @@ own (a stop ends the whole process, so no in-process harness can run one).
 `process::release` (the `Child` finalizer) hands a child that is still
 running to a reaper thread, which waits for it so it does not stay a zombie
 (#3210).
+
+`Child::terminate` and `Child::interrupt` send `SIGTERM` and `SIGINT`
+through `process_signal`. On Windows that native knows 15 and 9 (end the
+child, as `kill`) and 2 and 3 (`GenerateConsoleCtrlEvent` with Ctrl+Break,
+which reaches only a child in a console process group of its own).
+
+`Command` packs two more spawn flags (`machine/src/process.rs`): bit 7
+starts the child in a process group of its own (`process_group(0)` on Unix,
+`CREATE_NEW_PROCESS_GROUP` on Windows), so a terminal's Ctrl+C reaches only
+the parent; bit 8 lists its pid for `stop_tied_children`, which asks every
+listed child still running to end (`SIGTERM` / `TerminateProcess`) when
+`run_natively` finishes, in `env::exit` and in `signals::end`. A parent
+killed outright cannot do that. `PR_SET_PDEATHSIG` would cover it on Linux,
+but it fires when the spawning *thread* ends, and Coil's reactor threads
+come and go.
