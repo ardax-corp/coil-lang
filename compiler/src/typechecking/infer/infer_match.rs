@@ -29,6 +29,7 @@ impl Checker {
     ) -> Ty {
         // The match's expected type is its arms'; the scrutinee is an operand.
         let arm_expected = self.current_expected.take();
+        let arm_expected_ty = arm_expected.clone();
         let scrutinee_ty = self.infer(scrutinee);
         self.current_expected = arm_expected;
         let resolved_scrutinee = apply_ty_prune(&self.subst, &scrutinee_ty);
@@ -140,6 +141,7 @@ impl Checker {
             coverage.push(arm_cov);
 
             let body_ty = self.infer(&arm.body);
+            let body_ty = self.coerce_branch_literal(arm_expected_ty.as_ref(), body_ty, &arm.body, "match arm body");
             if let Some((name, prev_cg)) = refined_scrut {
                 match prev_cg {
                     Some(ty) => {
