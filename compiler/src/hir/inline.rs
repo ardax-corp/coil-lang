@@ -15,7 +15,7 @@
 //! runs in place as a block value. Calls inside inlined code inline in the
 //! next round (`Compiler::hir_inline_round`).
 
-use super::{Callee, HirArm, HirBody, HirExpr, HirFlags, HirId, HirInlineScope, HirKind, HirLocal, HirPat, HirPatFields, LocalId, LocalKind};
+use super::{Callee, HirArm, HirBody, HirExpr, HirFlags, HirId, HirInlineScope, HirKind, IndexKind, HirLocal, HirPat, HirPatFields, LocalId, LocalKind};
 use super::{BinOp, BodyKind, Builtin, Lit};
 use crate::typechecking::ty;
 
@@ -577,6 +577,17 @@ impl Inliner<'_> {
                     {
                         *value
                     }
+                    // `a[i] = v` stores the value first, then checks the
+                    // index (`stack_store`, `heap_store`): with a local
+                    // array and a local or literal index nothing in the
+                    // place runs ahead of `v`'s calls (#3186).
+                    HirKind::Index { base, index, kind: IndexKind::Array }
+                        if !compound
+                            && matches!(b.expr(*base).kind, HirKind::Local(_))
+                            && matches!(b.expr(*index).kind, HirKind::Local(_) | HirKind::Lit(_)) =>
+                    {
+                        *value
+                    }
                     _ => return None,
                 }
             }
@@ -839,6 +850,13 @@ impl Inliner<'_> {
                 !matches!(op, BinOp::Overloaded(_)) && self.spillable(*lhs) && self.spillable(*rhs)
             }
             HirKind::Un { operand, .. } => self.spillable(*operand),
+            // A scalar element of a local array: read into a temp, its
+            // bounds check still runs before the call (#3186).
+            HirKind::Index { base, index, kind: IndexKind::Array } => {
+                matches!(self.body.expr(*base).kind, HirKind::Local(_))
+                    && self.body.expr(e).ty.as_ref().and_then(super::classify::primitive).is_some()
+                    && self.spillable(*index)
+            }
             _ => false,
         }
     }
