@@ -5778,3 +5778,60 @@ fn a_checked_ensures_bound_makes_a_range_check_one_compare() {
     // Not checked: `count` may return anything, so both compares stay.
     assert_eq!(ensures_fact_cmps(compiler::ContractLevel::Requires).len(), 2);
 }
+
+/// At `--contracts all`, a readonly class's methods do not re-check its
+/// invariant (every `new` did), and a checked `ensures` does not keep its
+/// function from inlining: `len`, `get` and `frame_at` all splice, and the
+/// two reads' range checks fold against `j + 2 < len` and the inlined
+/// `result >= 0` check (#3204).
+#[test]
+fn checked_contracts_keep_inlining_and_fold_both_reads() {
+    let src = r#"
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+fn frame_at(float pos) -> int
+    ensures result >= 0
+{
+    if pos < 0.0 {
+        return 0;
+    }
+    return pos as int;
+}
+#[inline(never)]
+fn mix(SharedBuffer<float32> src, int n, float step) -> float {
+    let len = src.len();
+    let pos = 0.0;
+    let acc = 0.0;
+    let f = 0;
+    while f < n {
+        let i = frame_at(pos);
+        let j = i + i;
+        let a: float32 = 0.0;
+        let b: float32 = 0.0;
+        if j + 2 < len {
+            a = src.get(j);
+            b = src.get(j + 2);
+        }
+        acc = acc + ((a + b) as float);
+        pos = pos + step;
+        f += 1;
+    }
+    return acc;
+}
+fn main() {
+    let b: SharedBuffer<float32> = SharedBuffer::new(64);
+    let _ = write(stdout(), to_bytes(format("%f", mix(b, 8, 1.5))));
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_contracts(compiler::ContractLevel::All);
+    let compiled = compile(&mut pipeline, src).expect("compile");
+    let body = compiled.body("mix");
+    let calls = compiled.insts("mix").filter(|i| matches!(i, MirInst::Call { .. })).count();
+    let unsigned = compiled
+        .insts("mix")
+        .filter(|i| matches!(i, MirInst::Cmp { op, .. } if op.is_unsigned()))
+        .count();
+    assert_eq!((calls, unsigned), (0, 0), "{body}");
+}

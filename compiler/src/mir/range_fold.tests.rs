@@ -64,3 +64,46 @@ fn a_check_the_loop_test_does_not_decide_stays() {
     // Another bound.
     assert_eq!(folded(&counted("icmp.slt v3, v2", "icmp.uge v3, v0", "0", "1")), (0, false));
 }
+
+/// `if i >= 0 { if i + 2 < n { check i; check i + 2 } }`, the first test
+/// `lower` (or none).
+fn guarded(lower: &str) -> String {
+    format!(
+        "func @g(v0: i64, v1: i64) -> i64 {{
+bb0:
+    v2 = iconst.i64 0
+    v3 = iconst.i64 2
+    v4 = {lower}
+    brif v4, bb1, bb4
+bb1:
+    v5 = iadd v1, v3
+    v6 = icmp.slt v5, v0
+    brif v6, bb2, bb5
+bb2:
+    v7 = icmp.uge v1, v0
+    brif v7, bb6, bb3
+bb3:
+    v8 = icmp.uge v5, v0
+    brif v8, bb6, bb7
+bb4:
+    return v2
+bb5:
+    return v3
+bb6:
+    return v0
+bb7:
+    return v1
+}}"
+    )
+}
+
+#[test]
+fn a_bound_on_i_plus_k_and_a_lower_bound_decide_both_checks() {
+    assert_eq!(folded(&guarded("icmp.sge v1, v2")), (2, true));
+    assert_eq!(folded(&guarded("icmp.sgt v1, v2")), (2, true));
+    // `i > -2` lets `i` be -1.
+    let minus_two = guarded("icmp.sgt v1, v9").replace("v3 = iconst.i64 2\n", "v3 = iconst.i64 2\n    v9 = iconst.i64 -2\n");
+    assert_eq!(folded(&minus_two), (0, false));
+    // No lower bound.
+    assert_eq!(folded(&guarded("icmp.slt v1, v0")), (0, false));
+}
