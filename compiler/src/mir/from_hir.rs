@@ -5002,8 +5002,21 @@ impl Lower<'_> {
         }
         let x = self.slot(local)?;
         if !float && let Some((start, trips)) = query::unrolled_range(self.hir, iterable, body, inclusive) {
-            // Unrolled: each value into `x`, then the body.
+            // Unrolled: each value into `x`, then the body. A class local
+            // or stack array the body binds starts each trip as its slots:
+            // the box an earlier trip's escape made is that trip's (#3185).
+            let bound = std::cell::RefCell::new(Vec::new());
+            self.hir.any(body, &|k| {
+                if let HirKind::Let { local, .. } = self.hir.expr(k).kind {
+                    bound.borrow_mut().push(local.0);
+                }
+                false
+            });
+            let bound = bound.into_inner();
             for k in 0..trips {
+                for l in &bound {
+                    self.boxes.remove(l);
+                }
                 let v = self.b.ins_const(MirConst::I64(start + i64::from(k))).map_err(mir)?;
                 self.b.def_local(x, v).map_err(mir)?;
                 if !self.effect(body)? {

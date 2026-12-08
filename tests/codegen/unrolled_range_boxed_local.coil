@@ -1,0 +1,62 @@
+// A `for` over a literal range of a few trips is lowered once per trip.
+// A class local the body declares and then stores whole (boxed into one
+// object from there on) starts each trip as its own slots again (#3185).
+use tests::assert;
+
+class P {
+    pub x: int,
+    pub y: int,
+}
+
+shared class D {
+    pub id: int,
+    pub at: P,
+}
+
+fn find(P t, int n) -> Option<D> {
+    for r in 0..3 {
+        for dx in (0 - r)..(r + 1) {
+            let at = new P(t.x + dx, t.y);
+            if at.x != n {
+                continue;
+            }
+            let d = new D(0, new P(0, 0));
+            d.at = at;
+            return Option::Some(d);
+        }
+    }
+    return Option::None;
+}
+
+fn last(int n) -> D {
+    let d = new D(0, new P(0, 0));
+    for r in 0..3 {
+        let at = new P(r + n, r);
+        let e = new D(r, new P(0, 0));
+        e.at = at;
+        d = e;
+    }
+    return d;
+}
+
+test("a boxed class local in an unrolled outer loop") {
+    let o = find(new P(1, 1), 3);
+    assert!(o.is_some());
+    match o {
+        Option::Some(d) => {
+            assert!(d.at.x == 3);
+            assert!(d.at.y == 1);
+        },
+        Option::None => {
+            assert!(false);
+        },
+    }
+    assert!(find(new P(1, 1), 9).is_none());
+}
+
+test("each trip boxes its own object") {
+    let d = last(10);
+    assert!(d.id == 2);
+    assert!(d.at.x == 12);
+    assert!(d.at.y == 2);
+}
