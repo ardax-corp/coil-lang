@@ -275,6 +275,7 @@ impl Checker {
             extern_variadic_nfixed: HashMap::new(),
             extern_const_bytes: HashMap::new(),
             extern_callbacks: HashMap::new(),
+            module_extern_callbacks: HashMap::new(),
             variadic_call_arg_tags: HashMap::new(),
             fn_result_mode: None,
             in_test_case: false,
@@ -4209,6 +4210,18 @@ impl Checker {
         name.and_then(|n| self.extern_callbacks.get(n)).is_some_and(|ps| ps.contains(&index))
     }
 
+    /// Whether parameter `index` of `name`, an `extern` another module
+    /// declares (`use m::apply_cb`, or `m::apply_cb` itself), is a callback
+    /// (#3171).
+    fn imported_extern_callback_param(&self, name: Option<&str>, index: usize) -> bool {
+        let Some(name) = name else { return false };
+        if self.extern_fns.contains(name) || self.local_defs.contains_key(name) {
+            return false;
+        }
+        let fqn = self.import_locals.get(name).map_or(name, String::as_str);
+        self.module_extern_callbacks.get(fqn).is_some_and(|ps| ps.contains(&index))
+    }
+
     /// A callback argument names a top-level function: C calls its entry,
     /// and a closure or a local has none it could keep.
     fn check_extern_callback_arg(&mut self, arg: Option<&Output>, range: &Range<usize>) {
@@ -4288,6 +4301,7 @@ impl Checker {
                     .map(|(i, _)| i)
                     .collect();
                 if !callbacks.is_empty() {
+                    self.module_extern_callbacks.insert(self.qualify_module_name(decl.name), callbacks.clone());
                     self.extern_callbacks.insert(decl.name.to_string(), callbacks);
                 }
             }
@@ -9386,7 +9400,9 @@ impl Checker {
                                 arg_exprs.and_then(|args| args.get(i)),
                                 &range,
                             );
-                        } else if extern_call && self.extern_callback_param(name, i) {
+                        } else if (extern_call && self.extern_callback_param(name, i))
+                            || self.imported_extern_callback_param(name, i)
+                        {
                             self.check_extern_callback_arg(arg_exprs.and_then(|args| args.get(i)), &range);
                             self.coerce_or_unify(param.as_ref(), arg, arg_exprs.and_then(|args| args.get(i)), &range, "function argument");
                         } else if extern_call && self.extern_const_bytes_string(name, arg_tys.len(), i, arg) {
