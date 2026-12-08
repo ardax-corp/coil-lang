@@ -2707,6 +2707,20 @@ impl Compiler {
             }
             Ok((cut, inline::inlinable(cut, weigh(cut))?))
         });
+        // Calls in a loop auto-par lists: a chunk worker runs the loop's
+        // body, which cannot hold a loop of its own.
+        let mut par_calls = HashSet::new();
+        if !self.loop_par_sites.is_empty() {
+            let mut todo: Vec<(HirId, bool)> = hir.root.map(|r| (r, false)).into_iter().collect();
+            while let Some((id, in_par)) = todo.pop() {
+                let e = hir.expr(id);
+                let in_par = in_par || (matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. }) && self.loop_par_sites.contains_key(&e.span));
+                if in_par && matches!(e.kind, HirKind::Call { .. }) {
+                    par_calls.insert(id.0);
+                }
+                todo.extend(hir.children(id).map(|c| (c, in_par)));
+            }
+        }
         let callee_for = |id: HirId| -> Result<(&crate::hir::HirBody, inline::Shape), String> {
             if let Some(lambda) = lambda_calls.get(&id.0) {
                 return self.hir_lambda_shape(hir, id, lambda, budget).map(|shape| (lambda, shape));
@@ -2987,6 +3001,11 @@ impl Compiler {
                 // the slice is never built (string-slices step 3).
                 if !short && !shape.small_loop() && !callee.hints.always && !reads_slice(id, callee) {
                     return Err("long loop".to_string());
+                }
+                // Nor one auto-par splits, which runs better as its own call.
+                let par_loop = |e: &crate::hir::HirExpr| matches!(e.kind, HirKind::Loop { .. } | HirKind::ForIn { .. }) && self.loop_par_sites.contains_key(&e.span);
+                if !short && shape.small_loop() && !callee.hints.always && (par_calls.contains(&id.0) || callee.exprs.iter().any(par_loop)) {
+                    return Err("loop in an auto-par loop".to_string());
                 }
             }
             if shape.looping()
