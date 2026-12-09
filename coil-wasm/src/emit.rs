@@ -48,6 +48,22 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_offer_slot", &[P, W], &[W]),
         ("coil_native_defer_pc", &[P, W, P, W], &[]),
         ("coil_native_interp_pc", &[P, W, P, W], &[W]),
+        ("coil_native_cow", &[P, W, W], &[W]),
+        ("coil_native_cow_field", &[P, W, W], &[W]),
+        ("coil_native_cow_index", &[P, W, W], &[W]),
+        ("coil_native_cow_pin", &[P, W], &[W]),
+        ("coil_native_cow_unpin", &[P, W, W], &[W]),
+        ("coil_native_cow_mark", &[P], &[W]),
+        ("coil_native_cow_note", &[P, W, W], &[W]),
+        ("coil_native_rc_reuse", &[P, W, W], &[W]),
+        ("coil_native_call_value", &[P, W, P, W, W], &[W]),
+        ("coil_native_vector", &[P, W, W, P, W, P, W, W, W], &[W]),
+        ("coil_native_resume", &[P, W, W, W], &[W]),
+        ("coil_native_coro_done", &[P, W], &[W]),
+        ("coil_native_lane_index", &[P, W, W], &[W]),
+        ("coil_native_lane_store", &[P, W, W, W, W, W, W, W], &[W]),
+        ("coil_native_lane_push", &[P, W, W, W, W, W, W], &[W]),
+        ("coil_native_lanes_to_words", &[P, W, W, W, W], &[W]),
     ]
 };
 
@@ -61,6 +77,8 @@ pub struct Env {
     pub ctx_statics_len: u32,
     pub depth: u32,
     pub sp: u32,
+    /// Where the code table's data is in memory (`crate::TABLE_DATA`).
+    pub data_at: u32,
 }
 
 /// What a body's callers need of it.
@@ -151,9 +169,25 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
         | MirInst::Alloc { .. }
         | MirInst::AllocAt { .. }
         | MirInst::HomeLoad { .. }
-        | MirInst::HomeStore { .. } => return None,
-        MirInst::Bin { ty, .. } => {
-            return (!matches!(ty.word_class(), MirTy::I64 | MirTy::F64 | MirTy::Bool)).then(|| format!("a `{ty:?}` operation"));
+        | MirInst::HomeStore { .. }
+        | MirInst::Bin { .. }
+        | MirInst::CodePtr { .. }
+        | MirInst::Cow { .. }
+        | MirInst::CowIndex { .. }
+        | MirInst::CowPin { .. }
+        | MirInst::CowUnpin { .. }
+        | MirInst::RcReuse { .. }
+        | MirInst::ResumeCoro { .. }
+        | MirInst::DoneCoro { .. }
+        | MirInst::LanesToWords { .. } => return None,
+        MirInst::ByteScan { .. } | MirInst::VecLoop { .. } => {
+            return compiler::native_mir::vector_op(i).is_none().then(|| "a vector op the runtime's encoding cannot hold".to_string());
+        }
+        MirInst::CallIndirect { args, .. } => {
+            return (args.len() > 64).then(|| "an indirect call of more than 64 words".to_string());
+        }
+        MirInst::LaneIndex { dest_more: more, .. } | MirInst::LaneStore { more, .. } | MirInst::LanePush { more, .. } => {
+            return (!more.is_empty()).then(|| "a lane element of more than two words (not compiled yet)".to_string());
         }
         MirInst::Call { dest_more, .. } => {
             return (!dest_more.is_empty()).then(|| "a call of more than two result words".to_string());
@@ -176,8 +210,9 @@ pub struct Lower<'a> {
     cfg: Cfg,
     /// Each value's local.
     loc: Vec<u32>,
-    /// A scratch `i64` local.
+    /// Scratch `i64` locals.
     t0: u32,
+    t1: u32,
     /// The words of a helper call.
     spt: u32,
     /// Temporaries of φ copies.
@@ -190,11 +225,19 @@ pub struct Lower<'a> {
     /// stack, and their bytes there, when it has any.
     homes: Option<(u32, u32)>,
     pub sites: &'a mut Vec<NativeSite>,
+    /// The code table's data (`crate::TABLE_DATA`).
+    data: &'a mut Vec<u64>,
     c: Code,
     /// The structured context: each open `block` / `loop` / `if`, innermost last.
     ctx: Vec<Frame>,
     /// Locals past the parameters, by type.
     locals: Vec<u8>,
+}
+
+/// A call's argument word.
+enum Word {
+    Value(ValueId),
+    Local(u32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -206,7 +249,7 @@ enum Frame {
 
 impl<'a> Lower<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(env: &'a Env, f: &'a MirFunc, callees: &'a [Callee], by_label: &'a HashMap<Label, usize>, pc: Option<u32>, site_pc: Option<u32>, sites: &'a mut Vec<NativeSite>) -> Result<Self, String> {
+    pub fn new(env: &'a Env, f: &'a MirFunc, callees: &'a [Callee], by_label: &'a HashMap<Label, usize>, pc: Option<u32>, site_pc: Option<u32>, sites: &'a mut Vec<NativeSite>, data: &'a mut Vec<u64>) -> Result<Self, String> {
         let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
         let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
         for (i, b) in f.blocks.iter().enumerate() {
@@ -236,11 +279,12 @@ impl<'a> Lower<'a> {
             i
         };
         let t0 = alloc(enc::I64, &mut locals);
+        let t1 = alloc(enc::I64, &mut locals);
         let spt = alloc(enc::I32, &mut locals);
         let phis = f.blocks.iter().map(|b| b.insts.iter().filter(|i| matches!(i, MirInst::Phi { .. })).count()).max().unwrap_or(0);
         let phi_tmp = (0..phis).map(|_| alloc(enc::I64, &mut locals)).collect();
         let homes = (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32));
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, spt, phi_tmp, words: ret_words(f), site_pc, pc, homes, sites, c: Code::default(), ctx: Vec::new(), locals })
+        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, phi_tmp, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), locals })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -910,10 +954,226 @@ impl<'a> Lower<'a> {
                 self.c.i64_store(u32::from(*home) * 8);
                 self.zero(*dest);
             }
+            MirInst::CodePtr { dest, target } => {
+                let pc = self.by_label.get(target).and_then(|&i| self.callees[i].pc).ok_or("a code pointer to a body with no entry")?;
+                self.c.i64_const(i64::from(pc));
+                self.set(*dest);
+            }
+            MirInst::Cow { dest, src, unique, field } => {
+                let site = self.site(loc);
+                self.cow_mark();
+                self.ctx();
+                self.get(*src);
+                match field {
+                    Some(i) => {
+                        self.c.i64_const(i64::from(*i));
+                        self.call_helper("coil_native_cow_field");
+                    }
+                    None => {
+                        self.c.i64_const(i64::from(*unique));
+                        self.call_helper("coil_native_cow");
+                    }
+                }
+                self.c.local_set(self.t0);
+                self.check(site);
+                self.cow_note(site);
+                self.c.local_get(self.t0);
+                self.set_word(*dest);
+            }
+            MirInst::CowIndex { dest, array, index } => {
+                let site = self.site(loc);
+                self.cow_mark();
+                self.ctx();
+                self.get(*array);
+                self.get(*index);
+                self.call_helper("coil_native_cow_index");
+                self.c.local_set(self.t0);
+                self.check(site);
+                self.cow_note(site);
+                self.c.local_get(self.t0);
+                self.set_word(*dest);
+            }
+            MirInst::CowPin { dest, src } => {
+                self.ctx();
+                self.get(*src);
+                self.call_helper("coil_native_cow_pin");
+                self.set(*dest);
+            }
+            MirInst::CowUnpin { dest, src, saved } => {
+                self.ctx();
+                self.get(*src);
+                self.get(*saved);
+                self.call_helper("coil_native_cow_unpin");
+                self.c.drop_();
+                self.zero(*dest);
+            }
+            MirInst::RcReuse { dest, src, moved } => {
+                self.ctx();
+                self.get(*src);
+                self.c.i64_const(i64::from(*moved));
+                self.call_helper("coil_native_rc_reuse");
+                self.set(*dest);
+            }
+            MirInst::ResumeCoro { dest, handle, send } => {
+                let site = self.site(loc);
+                self.ctx();
+                self.get(*handle);
+                match send {
+                    Some(v) => {
+                        self.get(*v);
+                        self.c.i64_const(1);
+                    }
+                    None => {
+                        self.c.i64_const(0).i64_const(0);
+                    }
+                }
+                self.call_helper("coil_native_resume");
+                self.c.local_set(self.t0);
+                self.check(site);
+                self.c.local_get(self.t0);
+                self.set_word(*dest);
+            }
+            MirInst::DoneCoro { dest, handle } => {
+                self.ctx();
+                self.get(*handle);
+                self.call_helper("coil_native_coro_done");
+                self.set_word(*dest);
+            }
+            MirInst::LaneIndex { dest, dest_hi, array, index, .. } => {
+                let site = self.site(loc);
+                self.ctx();
+                self.get(*array);
+                self.get(*index);
+                self.call_helper("coil_native_lane_index");
+                self.c.local_set(self.t0);
+                self.check(site);
+                self.c.local_get(self.t0);
+                self.set_word(*dest);
+                self.ctx();
+                self.c.i64_load(self.env.ctx_ret_hi);
+                self.set_word(*dest_hi);
+            }
+            MirInst::LaneStore { dest, array, index, lo, hi, shape, .. } => {
+                let site = self.site(loc);
+                self.ctx();
+                for v in [array, index, lo, hi] {
+                    self.get(*v);
+                }
+                self.shape(shape);
+                self.call_helper("coil_native_lane_store");
+                self.c.drop_();
+                self.check(site);
+                self.c.i64_const(1);
+                self.set(*dest);
+            }
+            MirInst::LanePush { dest, array, lo, hi, shape, .. } => {
+                let site = self.site(loc);
+                self.ctx();
+                for v in [array, lo, hi] {
+                    self.get(*v);
+                }
+                self.shape(shape);
+                self.call_helper("coil_native_lane_push");
+                self.c.local_set(self.t0);
+                self.check(site);
+                self.c.local_get(self.t0);
+                self.set(*dest);
+            }
+            MirInst::LanesToWords { dest, array, shape } => {
+                let site = self.site(loc);
+                self.ctx();
+                self.get(*array);
+                self.shape(shape);
+                self.call_helper("coil_native_lanes_to_words");
+                self.c.local_set(self.t0);
+                self.check(site);
+                self.c.local_get(self.t0);
+                self.set(*dest);
+            }
+            MirInst::ByteScan { from, bound, .. } | MirInst::VecLoop { from, to: bound, .. } => {
+                let op = compiler::native_mir::vector_op(inst).ok_or("a vector op the runtime's encoding cannot hold")?;
+                let site = self.site(loc);
+                let at = self.env.data_at + 8 * self.data.len() as u32;
+                self.data.extend_from_slice(&op.body);
+                // The frame: the start value, the position, then the inputs.
+                let mut frame = vec![op.start, None];
+                frame.extend(op.inputs.iter().map(|v| Some(*v)));
+                self.ctx();
+                self.c.i64_const(op.kind as i64).i64_const(i64::from(op.flags)).i32_const(at as i32).i64_const(op.body.len() as i64);
+                let bytes = self.words(&frame, &[]);
+                self.c.i64_const(frame.len() as i64);
+                self.get(*from);
+                self.get(*bound);
+                self.call_helper("coil_native_vector");
+                self.c.local_set(self.t0);
+                match inst {
+                    MirInst::ByteScan { dest, .. } => {
+                        self.c.local_get(self.t0);
+                        self.set(*dest);
+                    }
+                    MirInst::VecLoop { dest, pos, stop, .. } => {
+                        self.c.local_get(self.spt).i64_load(0);
+                        self.set(*dest);
+                        if let Some(p) = pos {
+                            self.c.local_get(self.spt).i64_load(8);
+                            self.set(*p);
+                        }
+                        if let Some(st) = stop {
+                            self.c.local_get(self.t0);
+                            self.set(*st);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                self.release(bytes);
+                self.check(site);
+            }
+            MirInst::CallIndirect { dest, callee, args, dicts, pair } => {
+                let site = self.site(loc);
+                let ws: Vec<_> = args.iter().map(|a| Some(*a)).collect();
+                self.ctx();
+                self.get(*callee);
+                let bytes = self.words(&ws, &[]);
+                self.c.i64_const(args.len() as i64).i64_const(i64::from(*dicts));
+                self.call_helper("coil_native_call_value");
+                self.c.local_set(self.t0);
+                self.release(bytes);
+                self.check(site);
+                match pair {
+                    // A two-word result: `unpair` on the one word.
+                    Some((hi, unpair)) => {
+                        let tmp = self.t0;
+                        self.call_words(*unpair, &[Word::Local(tmp)], *dest, Some(*hi), site, false)?;
+                    }
+                    None => {
+                        self.c.local_get(self.t0);
+                        self.set_word(*dest);
+                    }
+                }
+            }
             MirInst::Call { dest, dest_hi, target, args, .. } => self.call(block, inst, *dest, *dest_hi, *target, args, loc)?,
             other => return Err(format!("{other:?} is not compiled")),
         }
         Ok(())
+    }
+
+    /// Before a copy-on-write op: the copy report's mark, in `t1`.
+    fn cow_mark(&mut self) {
+        self.ctx();
+        self.call_helper("coil_native_cow_mark");
+        self.c.local_set(self.t1);
+    }
+
+    /// After it: the copies it made, noted at `site`.
+    fn cow_note(&mut self, site: u64) {
+        self.ctx();
+        self.c.local_get(self.t1).i64_const(site as i64);
+        self.call_helper("coil_native_cow_note");
+        self.c.drop_();
+    }
+
+    fn shape(&mut self, shape: &compiler::native_mir::MirLaneShape) {
+        self.c.i64_const(shape.tag_mask as i64).i64_const(shape.payload_mask as i64).i64_const(shape.unit_mask as i64);
     }
 
     fn statics_bound(&mut self, slot: u32, site: u64) {
@@ -1031,24 +1291,37 @@ impl<'a> Lower<'a> {
     #[allow(clippy::too_many_arguments)]
     fn call(&mut self, block: usize, inst: &MirInst, dest: ValueId, dest_hi: Option<ValueId>, target: Label, args: &[ValueId], loc: Option<common::DebugLoc>) -> Result<(), String> {
         let f = self.f;
+        let site = self.site(loc);
+        let words: Vec<Word> = args.iter().map(|a| Word::Value(*a)).collect();
+        let tail = is_tail_call_inst(f, &f.blocks[block], inst);
+        self.call_words(target, &words, dest, dest_hi, site, tail)
+    }
+
+    /// A direct call of `target` on `args`, its words to `dest` and
+    /// `dest_hi`. `tail`: the call is the body's result, which a callee
+    /// with code returns in its place (`return_call`).
+    fn call_words(&mut self, target: Label, args: &[Word], dest: ValueId, dest_hi: Option<ValueId>, site: u64, tail: bool) -> Result<(), String> {
         let &ci = self.by_label.get(&target).ok_or("a call of a body with no code")?;
         let callee = self.callees[ci].clone();
-        let site = self.site(loc);
         if callee.is_drop {
             return Err("a call of a `drop` (not compiled yet)".to_string());
         }
+        let push = |s: &mut Self, w: Option<&Word>| match w {
+            Some(Word::Value(v)) => s.get(*v),
+            Some(Word::Local(l)) => {
+                s.c.local_get(*l);
+            }
+            None => {
+                s.c.i64_const(0);
+            }
+        };
         match callee.func {
             Some(func) => {
                 // A frame with homes stays for its cleanup pad.
-                let tail = is_tail_call_inst(f, &f.blocks[block], inst) && callee.words == self.words && self.homes.is_none();
+                let tail = tail && callee.words == self.words && self.homes.is_none();
                 self.ctx();
                 for i in 0..callee.params {
-                    match args.get(i) {
-                        Some(a) => self.get(*a),
-                        None => {
-                            self.c.i64_const(0);
-                        }
-                    }
+                    push(self, args.get(i));
                 }
                 if tail {
                     self.leave();
@@ -1070,14 +1343,21 @@ impl<'a> Lower<'a> {
             }
             None => {
                 let pc = callee.pc.ok_or("a call of a body with no entry")?;
-                let ws: Vec<_> = (0..callee.params.max(args.len())).map(|i| args.get(i).copied()).collect();
+                let n = callee.params.max(args.len());
                 self.ctx();
                 self.c.i64_const(i64::from(pc));
-                let bytes = self.words(&ws, &[]);
-                self.c.i64_const(ws.len() as i64);
+                let bytes = (n * 8).next_multiple_of(16) as i32;
+                let sp = self.env.sp;
+                self.c.global_get(sp).i32_const(bytes).i32_sub().local_tee(self.spt).global_set(sp);
+                for i in 0..n {
+                    self.c.local_get(self.spt);
+                    push(self, args.get(i));
+                    self.c.i64_store((i * 8) as u32);
+                }
+                self.c.local_get(self.spt).i64_const(n as i64);
                 self.call_helper("coil_native_call_pc");
                 self.set_word(dest);
-                self.release(bytes);
+                self.release(bytes as u32);
                 self.check(site);
                 if let Some(h) = dest_hi {
                     self.ctx();
