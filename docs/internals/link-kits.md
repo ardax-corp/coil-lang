@@ -16,7 +16,16 @@ lookup, the link).
 | `aarch64-unknown-linux-musl` | `elf` | `ubuntu-24.04-arm`, in Alpine |
 | `x86_64-pc-windows-gnu` | `mingw` | `windows-latest`, MSYS2 UCRT64 |
 | `aarch64-apple-darwin` | `macho` | `macos-latest` |
+| `x86_64-apple-darwin` | `macho` | `macos-latest`, x86_64 toolchain under Rosetta 2 |
 | `wasm32-wasip1` | `none` | `ubuntu-latest` (the `wasm` job) |
+
+Intel Macs have no GitHub runner that starts in reasonable time (macos-13
+queued for hours and held the whole matrix), so the `x86_64-apple-darwin` row
+runs on the arm64 runner with rustup's `stable-x86_64-apple-darwin`
+toolchain: rustc, cargo and every build script run as x86_64 under Rosetta 2,
+so the row needs no cross flags, and the kit check and the toolkit's
+binaries run as x86_64 too. Its lld (`lld-x86_64-macos`) is built on the
+same runner with `CMAKE_OSX_ARCHITECTURES=x86_64`.
 
 The wasm32-wasip1 kit is only `coil-embed.wasm` and its `kit.toml`: nothing
 is linked, the program is appended to that runner (`wasm.md`).
@@ -77,7 +86,8 @@ on `PATH` also serve). `.github/workflows/lld.yml` builds it from the LLVM
 release source (`scripts/build_lld.sh`, `LLD_VERSION`), X86 and AArch64
 only, and caches it by version: static in Alpine for Linux (one binary per
 arch for the glibc and the musl toolkit), static with MinGW for Windows,
-system libraries only on macOS.
+system libraries only on macOS (x86_64 and arm64, both built on the arm64
+runner).
 
 ## Release flow
 
@@ -92,7 +102,7 @@ A kit that cannot link hello world fails its job. The toolkit archive gets
 x86_64-linux-gnu toolkit, unpack every kit into its `targets/`, `coil
 package --target` hello world for each triple, run the musl ones (aarch64
 under `qemu-aarch64`) and windows-gnu under wine (advisory), then run
-the Mach-O on a macOS runner and the `.exe` on a Windows runner. `edge.yml`
+the Mach-O ones on a macOS runner (x86_64 under Rosetta 2) and the `.exe` on a Windows runner. `edge.yml`
 publishes only when it passes, and checks that every toolkit has lld and
 every kit is there. `cross-platform.yml` runs the build and `cross.yml` for
 pull requests that touch the kit scripts, the release workflows or

@@ -88,8 +88,18 @@ jobs:
             libc: ""
             lld: aarch64-macos
             kit: true
-          # x86_64-apple-darwin / macos-13: GitHub Intel runners stay queued
-          # for hours and pin the whole matrix (COI-100). Restore in COI-101.
+          # Intel Macs: GitHub's Intel runners (macos-13) stay queued for
+          # hours and pinned the whole matrix (COI-100), so this row builds on
+          # the arm64 runner with the x86_64 toolchain under Rosetta 2. Every
+          # build step, the kit check and the toolkit's own binaries then run
+          # as x86_64, as on an Intel Mac.
+          - os: macos-latest
+            triple: x86_64-apple-darwin
+            rust_toolchain: stable-x86_64-apple-darwin
+            libc: ""
+            lld: x86_64-macos
+            kit: true
+            rosetta: true
           - os: windows-latest
             # MinGW host so we can link the MSYS2 libffi packages
             # (MSVC + MinGW libs is an ABI mismatch).
@@ -169,12 +179,26 @@ jobs:
           pkgconf --exists libffi
 
       - name: Install Rust toolchain
-        if: matrix.libc != 'musl'
+        if: matrix.libc != 'musl' && !matrix.rosetta
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ matrix.rust_toolchain }}
           # scripts/build_runtime.sh rebuilds std for the AOT runtime.
           components: rust-src
+
+      # The x86_64 toolchain on the arm64 runner: rustc, cargo and the
+      # build scripts they start (cc, libffi's configure) run as x86_64.
+      - name: Install Rust toolchain (x86_64 under Rosetta 2)
+        if: matrix.rosetta
+        run: |
+          arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+          rustup toolchain install "${{ matrix.rust_toolchain }}" --profile minimal \
+            --component rust-src --force-non-host
+          # `rustup default` refuses a non-host toolchain; the variable does not.
+          echo "RUSTUP_TOOLCHAIN=${{ matrix.rust_toolchain }}" >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN="${{ matrix.rust_toolchain }}"
+          file "$(rustup which rustc)"
+          rustc -vV
 
       - name: Verify host triple
         if: matrix.libc != 'musl'
@@ -355,6 +379,9 @@ jobs:
               echo "::error::${archive} is not a zip archive"
               exit 1
             fi
+            # The same toolkit as .tar.gz: what spool's setup and bootstrap.sh
+            # unpack on every host (Windows' own tar reads it too).
+            tar -C staging -czf "dist/coil-${triple}.tar.gz" "coil-${triple}"
           else
             archive="dist/coil-${triple}.tar.gz"
             tar -C staging -czf "${archive}" "coil-${triple}"
