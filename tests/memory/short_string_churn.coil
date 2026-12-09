@@ -7,7 +7,7 @@
 use tests::assert;
 use string::format;
 use gc::{collect, upgrade, weak};
-use text::Joined;
+use text::{Joined, Searchable};
 use collections::map::HashMap;
 
 // A string of `n` bytes: `c` repeated, then the length.
