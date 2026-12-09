@@ -240,6 +240,10 @@ enum RawCommand {
         roots: RootFlags,
         #[command(flatten)]
         entry_flag: EntryFlag,
+        /// Compile the file's `test` cases into the package, run by its
+        /// generated `main` when it has none (as `coil test` runs them)
+        #[arg(long)]
+        include_tests: bool,
         /// Packaged binary path (default: entry file stem)
         #[arg(short = 'o', long = "output", value_name = "PATH")]
         output: Option<String>,
@@ -720,6 +724,7 @@ impl RawCli {
                 grants,
                 roots,
                 entry_flag,
+                include_tests,
                 output,
                 runner,
                 ffi_native,
@@ -761,7 +766,7 @@ impl RawCli {
                             strip_debug: debug.strip_debug,
                         },
                         log,
-                        false,
+                        include_tests,
                         opt,
                         profile,
                         grants,
