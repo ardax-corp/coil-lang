@@ -28,6 +28,11 @@ fn scratch(name: &str) -> PathBuf {
 /// Run `src`; once it printed `ready`, send it each of `signals` in turn
 /// (by name, `pause` apart). Its whole stdout after `ready` and how it ended.
 fn run(dir: &Path, src: &str, signals: &[&str], pause: Duration) -> (String, ExitStatus) {
+    run_with(dir, src, &[], signals, pause)
+}
+
+/// [`run`] with `flags` before the file (`--mir`: on the MIR interpreter).
+fn run_with(dir: &Path, src: &str, flags: &[&str], signals: &[&str], pause: Duration) -> (String, ExitStatus) {
     let path = dir.join("main.coil");
     std::fs::write(&path, src).unwrap();
     let mut cmd = Command::new(bin());
@@ -37,6 +42,7 @@ fn run(dir: &Path, src: &str, signals: &[&str], pause: Duration) -> (String, Exi
     // stdin stays an open pipe nobody writes: a read of it blocks.
     let mut child = cmd
         .arg("--allow-exec")
+        .args(flags)
         .arg(&path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -124,6 +130,52 @@ fn main() {
 "#;
     let (out, status) = run(&dir, src, &["TERM"], Duration::ZERO);
     assert_eq!(out, "inner defer\nouter defer\n");
+    assert_eq!(status.code(), Some(7), "{status:?}");
+}
+
+#[test]
+fn the_mir_interpreter_unwinds_loops_and_calls_on_a_stop() {
+    let dir = scratch("mir");
+    let src = r#"use signal::{Signal, Action};
+use io::sync::println;
+
+fn step(int x) -> int {
+    return x + 1;
+}
+
+fn spin() {
+    defer {
+        let _ = println("spin defer");
+    }
+    let i = 0;
+    while i >= 0 {
+        i += 1;
+    }
+}
+
+fn work() {
+    defer {
+        let _ = println("work defer");
+    }
+    let i = 0;
+    while i < 3 {
+        i = step(i);
+    }
+    spin();
+}
+
+fn main() {
+    let h = signal::on(Signal::Terminate, fn (Signal s) => Action::Exit(7));
+    defer {
+        let _ = println("outer defer");
+    }
+    let _ = println("ready");
+    work();
+    let _ = println("not reached");
+}
+"#;
+    let (out, status) = run_with(&dir, src, &["--mir"], &["TERM"], Duration::ZERO);
+    assert_eq!(out, "spin defer\nwork defer\nouter defer\n");
     assert_eq!(status.code(), Some(7), "{status:?}");
 }
 

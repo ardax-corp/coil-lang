@@ -5,7 +5,7 @@ use compiler::native_mir::{
     AllocCall, MirBinOp, alloc_call, MirCastKind, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp, Terminator, ValueId, ty_of, vector_op, word_kind,
 };
 use machine::native::{
-    self as rt, Applied, NOT_AN_ENUM, NativeCtx,
+    self as rt, Applied, CANCELLED_STACK_LIMIT, NOT_AN_ENUM, NativeCtx,
     TRAP_BUDGET, TRAP_DIV_ZERO, TRAP_HELPER, TRAP_NEGATIVE_EXPONENT, TRAP_OVERFLOW, TRAP_SHIFT, TRAP_STACK,
 };
 
@@ -349,6 +349,16 @@ unsafe fn charge(ctx: *mut NativeCtx) -> bool {
     }
 }
 
+/// Whether another thread cancelled the call (a stop, or a cancelled
+/// speculative job): its stack limit is poisoned. Frames cost no thread
+/// stack, so the entry's stack check alone would not see it in a loop or a
+/// call made inside the activation.
+#[inline(always)]
+unsafe fn cancelled(ctx: *mut NativeCtx) -> bool {
+    // SAFETY: a live context; another thread may store the word.
+    unsafe { std::sync::atomic::AtomicU64::from_ptr(&raw mut (*ctx).stack_limit).load(std::sync::atomic::Ordering::Relaxed) == CANCELLED_STACK_LIMIT }
+}
+
 /// Run the activation's top frame until the activation ends.
 unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
     // SAFETY: `act` is the running activation; `Frame::body` a body of the
@@ -372,6 +382,9 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                 }
                 if !charge(ctx) && !rt::coil_native_refuel(ctx) {
                     return unwind(act, TRAP_BUDGET);
+                }
+                if cancelled(ctx) {
+                    return unwind(act, TRAP_STACK);
                 }
                 if (*ctx).gc_due != 0 {
                     rt::coil_native_collect(ctx);
@@ -490,8 +503,13 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                 let Some(e) = &exec.blocks[block].edges[edge] else {
                     return unwind(act, TRAP_HELPER);
                 };
-                if e.back && !charge(ctx) && !rt::coil_native_refuel(ctx) {
-                    return unwind(act, TRAP_BUDGET);
+                if e.back {
+                    if !charge(ctx) && !rt::coil_native_refuel(ctx) {
+                        return unwind(act, TRAP_BUDGET);
+                    }
+                    if cancelled(ctx) {
+                        return unwind(act, TRAP_STACK);
+                    }
                 }
                 match e.moves.as_slice() {
                     [] => {}
