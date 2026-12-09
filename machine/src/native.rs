@@ -455,6 +455,31 @@ pub const NATIVE_CTX_RET_HI: i32 = std::mem::offset_of!(NativeCtx, ret_hi) as i3
 
 /// Byte offset of [`NativeCtx::bail`].
 pub const NATIVE_CTX_BAIL: i32 = 0;
+
+/// What wasm code compiled for this runtime reads at fixed places, as this
+/// build lays them out: the version of the layout, then the [`NativeCtx`]
+/// offsets of `bail`, `ret_hi`, `gc_due`, `statics` and `statics_len`.
+/// `coil package --target wasm32-wasip1` reads it from the runner, so
+/// the offsets are the wasm32 build's, not the packaging host's
+/// (`docs/internals/wasm.md`, "Compiled code").
+pub const WASM_ABI: [u32; 6] = [
+    WASM_ABI_VERSION,
+    NATIVE_CTX_BAIL as u32,
+    NATIVE_CTX_RET_HI as u32,
+    NATIVE_CTX_GC_DUE as u32,
+    NATIVE_CTX_STATICS as u32,
+    std::mem::offset_of!(NativeCtx, statics_len) as u32,
+];
+
+/// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
+/// runtime stop agreeing on anything it does not list.
+pub const WASM_ABI_VERSION: u32 = 1;
+
+/// [`WASM_ABI`] in the wasm runtime's data, at the address this export
+/// names.
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub static COIL_WASM_ABI: [u32; 6] = WASM_ABI;
 /// Byte offset of [`NativeCtx::stack_limit`].
 pub const NATIVE_CTX_STACK_LIMIT: i32 = 8;
 
@@ -2645,6 +2670,88 @@ pub unsafe extern "C" fn coil_native_call_value(ctx: *mut NativeCtx, callee: u64
     }
     out
 }
+
+/// A direct call from wasm code to the body with entry id `pc` that has no
+/// wasm code of its own: its entry (the interpreter's) on the `n` words at
+/// `args`. Returns its first word; a second is in [`NativeCtx::ret_hi`] as
+/// for any entry. Bails when there is no such body.
+///
+/// # Safety
+/// `ctx` is the call's live context and `args` holds `n` words
+/// (`docs/internals/wasm.md`, "Compiled code").
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_call_pc(ctx: *mut NativeCtx, pc: u64, args: *const u64, n: u64) -> u64 {
+    // SAFETY: as the caller promises.
+    unsafe { call_pc(ctx, pc, std::slice::from_raw_parts(args, n as usize)) }
+}
+
+/// The entry of the body with entry id `pc` in the code `ctx` runs.
+///
+/// # Safety
+/// `ctx` is a live context.
+pub unsafe fn entry_of(ctx: *const NativeCtx, pc: u64) -> Option<NativeEntry> {
+    let c = unsafe { &*ctx };
+    if c.code.is_null() { None } else { unsafe { &*c.code }.lookup(pc as usize) }
+}
+
+/// [`coil_native_call_pc`] on `words`.
+///
+/// # Safety
+/// `ctx` is the call's live context.
+pub unsafe fn call_pc(ctx: *mut NativeCtx, pc: u64, words: &[u64]) -> u64 {
+    let Some(e) = (unsafe { entry_of(ctx, pc) }) else {
+        return unsafe { bail(ctx) };
+    };
+    let c = unsafe { &mut *ctx };
+    let saved = c.entry_data;
+    c.entry_data = e.data as u64;
+    // SAFETY: the entry runs a body of at most `words.len()` read words.
+    let out = unsafe { (e.entry)(ctx, words.as_ptr()) };
+    unsafe { (*ctx).entry_data = saved };
+    out
+}
+
+/// An `int` operation wasm code leaves to the runtime (`op`: [`WASM_INT_MUL`],
+/// ...), with the trap its overflow or bad operand gives, as
+/// `common::int_arith` makes them on every engine.
+///
+/// # Safety
+/// `ctx` is the call's live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_int_op(ctx: *mut NativeCtx, op: u64, a: i64, b: i64) -> u64 {
+    use common::int_arith::{self as ia, IntTrap};
+    let r = match op {
+        WASM_INT_MUL => ia::mul(a, b),
+        WASM_INT_DIV => ia::div(a, b),
+        WASM_INT_REM => ia::rem(a, b),
+        WASM_INT_SHL => ia::shl(a, b),
+        WASM_INT_SHR => ia::shr(a, b),
+        WASM_INT_POW => ia::pow(a, b),
+        _ => return unsafe { bail(ctx) },
+    };
+    match r {
+        Ok(v) => v as u64,
+        Err(t) => {
+            let code = match t {
+                IntTrap::Overflow => TRAP_OVERFLOW,
+                IntTrap::DivByZero => TRAP_DIV_ZERO,
+                IntTrap::NegativeExponent => TRAP_NEGATIVE_EXPONENT,
+                IntTrap::ShiftOutOfRange => TRAP_SHIFT,
+            };
+            // SAFETY: as the caller promises.
+            unsafe { coil_native_unwind(ctx, code, NO_SITE) };
+            0
+        }
+    }
+}
+
+/// [`coil_native_int_op`]'s operations.
+pub const WASM_INT_MUL: u64 = 0;
+pub const WASM_INT_DIV: u64 = 1;
+pub const WASM_INT_REM: u64 = 2;
+pub const WASM_INT_SHL: u64 = 3;
+pub const WASM_INT_SHR: u64 = 4;
+pub const WASM_INT_POW: u64 = 5;
 
 /// `CallIndirect` of a plain function value, entered by native code
 /// itself as a direct `CALL` is: a code offset, or a function object with
