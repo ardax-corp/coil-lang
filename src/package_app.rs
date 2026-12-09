@@ -1421,6 +1421,17 @@ mod tests {
         assert!(parse_static_link("libsum.so").is_err());
     }
 
+    /// The path `cc` gets for the runtime has no `\\?\` verbatim prefix
+    /// (what `fs::canonicalize` returns on Windows): GNU ld and lld behind
+    /// MinGW gcc cannot open one (#3250). UNC shares keep theirs.
+    #[test]
+    fn runtime_path_for_cc_drops_the_verbatim_prefix() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\D:\a\bin\libcoil.a")), PathBuf::from(r"D:\a\bin\libcoil.a"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\c:\x")), PathBuf::from(r"c:\x"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\host\share\x")), PathBuf::from(r"\\?\UNC\host\share\x"));
+        assert_eq!(plain_path(PathBuf::from("/usr/lib/libcoil.a")), PathBuf::from("/usr/lib/libcoil.a"));
+    }
+
     /// A runtime appended to `coil` (`scripts/embed_runtime.py`'s layout) is
     /// written to the cache once and found there after; a binary without
     /// one has none, and a cut-off one is an error.
