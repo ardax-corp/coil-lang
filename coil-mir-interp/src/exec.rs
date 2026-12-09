@@ -441,7 +441,14 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                         for (w, v) in words.iter_mut().zip(more) {
                             *w = *regs.add(reg(*v));
                         }
-                        let base = (*frame).base;
+                        // A `drop` this body's last owners left due runs
+                        // before it returns, at the end of its scope (#3209).
+                        if (*ctx).gc_due != 0 {
+                            (*frame).ip = AT_BLOCK_START;
+                            rt::coil_native_collect(ctx);
+                        }
+                        let frame = (&(*act).frames).last().expect("the returning frame");
+                        let base = frame.base;
                         (&mut (*act).frames).pop();
                         (*act).regs.truncate(base);
                         let Some(caller) = (&(*act).frames).last() else {
