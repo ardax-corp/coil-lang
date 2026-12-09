@@ -1,0 +1,97 @@
+// A spliced callee's `Result<int, E>` pair: the Ok index is stored as a
+// number, the error object is returned through `?`. The error must
+// reach the caller alive (#3240: native code freed it at the join).
+use tests::assert;
+
+enum E {
+    Invalid { offset: int },
+    Utf8 { offset: int },
+}
+
+class V {
+    pub ints: Vec<int>,
+    pub idx: int,
+    pub n: int,
+}
+
+class P {
+    bytes: Vec<byte>,
+    i: int,
+    ints: Vec<int>,
+}
+
+impl P {
+    fn read_u8(int at) -> Result<int, E> {
+        if self.bytes.len() - self.i < 1 {
+            raise E::Invalid { offset: at + self.i };
+        }
+        let b = self.bytes[self.i] as int;
+        self.i = self.i + 1;
+        return b;
+    }
+
+    fn branch(int b, int at) -> Result<int, E> {
+        if b < 100 {
+            self.ints.push(b);
+            return self.ints.len() - 1;
+        }
+        if b > 200 {
+            raise E::Utf8 { offset: at };
+        }
+        return self.branch(b - 100, at)?;
+    }
+
+    pub fn parse_value() -> Result<int, E> {
+        let at = self.i;
+        let b = self.read_u8(at)?;
+        return self.branch(b, at)?;
+    }
+
+    fn rethrow(E err) -> Result<V, E> {
+        return Result::Err(err);
+    }
+
+    pub fn finish() -> Result<V, E> {
+        match self.parse_value() {
+            Result::Ok(root) => {
+                if self.i < self.bytes.len() {
+                    raise E::Invalid { offset: self.i };
+                }
+                return new V(self.ints, root, self.ints[root]);
+            },
+            Result::Err(err) => {
+                return self.rethrow(err)?;
+            },
+        }
+    }
+}
+
+fn decode(Vec<byte> bytes) -> Result<V, E> {
+    let p = new P(bytes, 0, Vec::new());
+    return p.finish()?;
+}
+
+fn offset_of(Vec<byte> bytes) -> int {
+    return match decode(bytes) {
+        Result::Ok(_) => -1,
+        Result::Err(e) => match e {
+            E::Invalid { offset } => offset,
+            default => -2,
+        },
+    };
+}
+
+test("an error from an inlined callee survives to the caller") {
+    let empty: Vec<byte> = Vec::new();
+    assert!(offset_of(empty) == 0);
+    let two: Vec<byte> = Vec::new();
+    two.push(5 as byte);
+    two.push(6 as byte);
+    assert!(offset_of(two) == 1);
+    let big: Vec<byte> = Vec::new();
+    big.push(250 as byte);
+    assert!(offset_of(big) == -2);
+    let one: Vec<byte> = Vec::new();
+    one.push(5 as byte);
+    assert!(offset_of(one) == -1);
+}

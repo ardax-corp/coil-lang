@@ -86,6 +86,9 @@ enum GroundMethod {
     Several(Vec<String>),
     /// No trait method applies (or the receiver is open and several might).
     None,
+    /// Only traits this module does not import have the method with an
+    /// instance for the receiver, by name (#3220).
+    NotImported(Vec<String>),
 }
 
 /// Result of resolving a bare constructor name (`Some`, `Ok`, `Red`).
@@ -5847,7 +5850,7 @@ impl Checker {
         let trait_method = match &ground {
             GroundMethod::None => false,
             GroundMethod::One(class, scheme) => !field || self.trait_has_instance_for_receiver(&class.clone(), &scheme.clone(), &resolved),
-            GroundMethod::Several(_) => true,
+            GroundMethod::Several(_) | GroundMethod::NotImported(_) => true,
         };
         if trait_method {
             return self.infer_method_trait_call(recv, &recv_ty, method, method_args, id, range);
@@ -12347,7 +12350,7 @@ impl Checker {
     ) -> Option<(String, Scheme)> {
         match self.ground_trait_methods_for_receiver(method, recv_ty) {
             GroundMethod::One(class, scheme) => Some((class, scheme)),
-            GroundMethod::Several(_) | GroundMethod::None => None,
+            GroundMethod::Several(_) | GroundMethod::None | GroundMethod::NotImported(_) => None,
         }
     }
 
@@ -12367,6 +12370,18 @@ impl Checker {
             .filter(|((_, mname), _)| mname.as_str() == method)
             .map(|((class, _), scheme)| (class.clone(), scheme.clone()))
             .collect();
+        // A trait another module declares answers `x.m()` only where this
+        // module imports it: whether some other module loaded it first is
+        // no part of the program's meaning (#3220).
+        let (schemes, hidden): (Vec<_>, Vec<_>) = schemes.into_iter().partition(|(class, _)| self.trait_in_scope(class));
+        if !matches!(recv, Ty::Var(_)) && !schemes.iter().any(|(class, scheme)| self.trait_has_instance_for_receiver(class, scheme, &recv)) {
+            let mut missing: Vec<String> =
+                hidden.iter().filter(|(class, scheme)| self.trait_has_instance_for_receiver(class, scheme, &recv)).map(|(class, _)| class.clone()).collect();
+            if !missing.is_empty() {
+                missing.sort();
+                return GroundMethod::NotImported(missing);
+            }
+        }
         let mut matches: Vec<(String, Scheme)> = Vec::new();
         for (class, scheme) in schemes {
             // Freshen to probe the first parameter; trial unify does not
@@ -12394,6 +12409,27 @@ impl Checker {
             n if narrowed && n > 1 => GroundMethod::Several(matches.into_iter().map(|(class, _)| class).collect()),
             _ => GroundMethod::None,
         }
+    }
+
+    /// Whether a method call here may go to trait `class` without naming
+    /// it: a builtin or prelude trait, one of the modules the compiler
+    /// embeds (a `Stream`'s `Read` / `Write` / `Close`), one this module
+    /// declares, or one it imports (directly or through a `pub use`).
+    fn trait_in_scope(&self, class: &str) -> bool {
+        let Some(def) = self.generics.typeclass(class) else {
+            return true;
+        };
+        let module = def.defined_module.as_str();
+        if module.is_empty()
+            || module == self.current_module
+            || module == crate::typechecking::virtual_modules::PRELUDE_MODULE
+            || module.starts_with("prelude::")
+            || crate::macros::EMBEDDED_MODULES.contains(&module)
+        {
+            return true;
+        }
+        let tail = format!("::{}", def.name);
+        self.import_locals.values().any(|fqn| fqn.ends_with(&tail))
     }
 
     /// Whether trait `class` has an instance for a receiver of type `recv`,
@@ -22198,6 +22234,25 @@ impl Checker {
                 .map(|scheme| (class.to_string(), scheme)),
             None => match first.as_ref().map(|first| self.ground_trait_methods_for_receiver(method, first)) {
                 Some(GroundMethod::One(class, scheme)) => Some((class, scheme)),
+                Some(GroundMethod::NotImported(traits)) => {
+                    let uses = traits
+                        .iter()
+                        .map(|class| {
+                            let path = self.generics.typeclass(class).map_or_else(|| class.clone(), |def| format!("{}::{}", def.defined_module, def.name));
+                            format!("`use {path};`")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" or ");
+                    let names = traits.iter().map(|class| format!("`{class}`")).collect::<Vec<_>>().join(" or ");
+                    let recv = first.as_ref().map(|ty| self.diag_ty(ty)).unwrap_or_default();
+                    let ty = self.error_with_help(
+                        ErrorCode::UnknownFunction,
+                        format!("Method `{method}` on `{recv}` comes from {names}, which this module does not import"),
+                        range.clone(),
+                        Some(format!("add {uses}")),
+                    );
+                    return Some((traits[0].clone(), ty));
+                }
                 // Several traits have an instance for the receiver: only
                 // the trait's name says which.
                 Some(GroundMethod::Several(traits)) => {

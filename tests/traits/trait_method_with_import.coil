@@ -1,0 +1,15 @@
+// A trait method call resolves where its module imports the trait (#3220).
+// `io_stream_methods_no_import.coil` covers the embedded traits, which need
+// no import.
+use tests::assert;
+use collections::vec::{VecOps, VecEq};
+
+fn has(Vec<int> xs, int x) -> bool {
+    return xs.contains(x);
+}
+
+test("an imported trait's method resolves") {
+    let xs: Vec<int> = [1, 2, 3];
+    assert!(has(xs.map(fn (int x) => x * 2), 4));
+    assert!(!has(xs, 9));
+}

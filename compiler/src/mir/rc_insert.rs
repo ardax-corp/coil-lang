@@ -913,16 +913,41 @@ impl Pass {
         counted.extend(opaque_words(func).into_iter().filter(|v| !number_calls.contains(v) && !number_hosts.contains(v)));
         counted.extend(maybe_obj_words(func));
         // A φ that merges an object word: on that way in it holds the
-        // object, whatever a number store does with it on another way.
-        let merges_object: HashSet<ValueId> = func
+        // object, whatever a number store does with it on another way. The
+        // word may reach it through a cast of a heap value to an `int`
+        // word, a maybe-object word or another such φ (#3240: a spliced
+        // callee's `Result<int, E>` pair, the Ok index stored as a number,
+        // the error object returned).
+        let object_casts: HashSet<ValueId> = func
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
             .filter_map(|i| match i {
-                MirInst::Phi { dest, args, .. } if args.iter().any(|(_, a)| pointers.contains(a) || heap_word(ty_of(func, *a))) => Some(*dest),
+                MirInst::Cast { dest, kind: MirCastKind::Word, src, .. } if heap_word(ty_of(func, *src)) => Some(*dest),
                 _ => None,
             })
             .collect();
+        let mut merges_object: HashSet<ValueId> = HashSet::new();
+        loop {
+            let before = merges_object.len();
+            for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+                if let MirInst::Phi { dest, args, .. } = inst
+                    && !merges_object.contains(dest)
+                    && args.iter().any(|(_, a)| {
+                        pointers.contains(a)
+                            || heap_word(ty_of(func, *a))
+                            || ty_of(func, *a) == MirTy::MaybeObj
+                            || object_casts.contains(a)
+                            || merges_object.contains(a)
+                    })
+                {
+                    merges_object.insert(*dest);
+                }
+            }
+            if merges_object.len() == before {
+                break;
+            }
+        }
         counted.extend(pointers);
         // An `int` word read from an object or handed back by a call may
         // be a pointer the types do not say (a pair's low word, a payload

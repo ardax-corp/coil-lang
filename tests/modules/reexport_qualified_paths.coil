@@ -3,6 +3,7 @@
 // path may stand: calls, values, `new`, types, enum constructors and
 // patterns, contract clauses, a re-export's alias and a chain of two.
 use tests::assert;
+use reexport_facade::Score;
 
 mod reexport_facade;
 
