@@ -1,0 +1,186 @@
+//! Coil's MIR as WebAssembly, for `coil package --target wasm32-wasip1`
+//! (`docs/internals/wasm.md`, "Compiled code").
+//!
+//! [`compile`] turns each body of a program's MIR section into a wasm
+//! function and merges the functions into the runner, a `coil-embed` built
+//! for `wasm32-wasip1`: no linker, no index of the runner moves. Compiled
+//! code is one more backend of the native ABI: it calls the runtime's
+//! `coil_native_*` helpers, which the runner exports, and stops through
+//! `NativeCtx::bail` as native code does. A body the emitter refuses runs on
+//! the MIR interpreter, which the runner still has; a call between the two
+//! goes through the body's entry.
+
+use std::collections::HashMap;
+
+use compiler::native_mir::Label;
+use machine::native::NativeSite;
+
+mod cfg;
+mod emit;
+mod enc;
+mod module;
+
+pub use module::{FuncType, Runner};
+
+/// The engine stack compiled code may take, in bytes as each function's
+/// frame is estimated: a call past it runs on the interpreter instead, whose
+/// frames are on the heap, as an engine's stack overflow cannot be caught.
+/// Below wasmtime's default 512 KiB and Node's about 1 MiB, with room for
+/// the runtime's own frames.
+pub const STACK_BUDGET: i32 = 256 * 1024;
+
+/// What [`compile`] made.
+pub struct Compiled {
+    /// The runner with the compiled functions merged in.
+    pub module: Vec<u8>,
+    /// The table the runner reads at start (`coil-embed`'s code slot); empty
+    /// when no body compiled.
+    pub table: Vec<u8>,
+    /// Bodies compiled.
+    pub compiled: usize,
+    /// Bodies left to the interpreter, with why.
+    pub refused: Vec<(String, String)>,
+}
+
+/// The code table's magic and version.
+const TABLE_MAGIC: &[u8; 4] = b"CWC1";
+const TABLE_VERSION: u32 = 1;
+
+/// Compile the bodies of MIR section `section` and merge them into
+/// `runner`.
+pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
+    let (bodies, pcs) = compiler::native_mir::archive::decode(section)?;
+    let r = Runner::parse(runner)?;
+    let env = env_of(&r)?;
+    let callees: Vec<emit::Callee> = bodies
+        .iter()
+        .map(|b| emit::Callee {
+            pc: pcs.get(&b.name).copied(),
+            func: None,
+            params: b.mir.params.len(),
+            words: emit::ret_words(&b.mir),
+            is_drop: b.name.ends_with("::drop") && b.mir.params.len() == 1,
+        })
+        .collect();
+    let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| b.entry.map(|l| (l, i))).collect();
+    // Which bodies get code: those the emitter takes whole that have an
+    // entry the runtime can name.
+    let mut refused: Vec<Option<String>> = bodies.iter().zip(&callees).map(|(b, c)| if c.pc.is_none() { Some("no entry id".to_string()) } else { emit::refusal(&b.mir) }).collect();
+    // A body refused while lowering changes what its callers call, so
+    // lower again until nothing more is refused.
+    loop {
+        let mut callees = callees.clone();
+        let mut next = r.next_func();
+        for (c, why) in callees.iter_mut().zip(&refused) {
+            if why.is_none() {
+                c.func = Some(next);
+                next += 2;
+            }
+        }
+        let mut sites = Vec::new();
+        let mut funcs = Vec::new();
+        let mut changed = false;
+        for (i, b) in bodies.iter().enumerate() {
+            if refused[i].is_some() {
+                continue;
+            }
+            let site_pc = common::site_body_id(&pcs, &b.name);
+            let mark = sites.len();
+            let lowered = emit::Lower::new(&env, &b.mir, &callees, &by_label, callees[i].pc, site_pc, &mut sites).and_then(emit::Lower::lower);
+            match lowered {
+                Ok(code) => funcs.push((i, code)),
+                Err(why) => {
+                    sites.truncate(mark);
+                    refused[i] = Some(why);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            continue;
+        }
+        return Ok(finish(&r, &env, &bodies, &callees, funcs, sites, refused));
+    }
+}
+
+fn finish(r: &Runner, env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], callees: &[emit::Callee], funcs: Vec<(usize, Vec<u8>)>, sites: Vec<NativeSite>, refused: Vec<Option<String>>) -> Compiled {
+    let mut types: Vec<FuncType> = Vec::new();
+    let mut type_of = |t: FuncType| -> u32 {
+        match types.iter().position(|x| *x == t) {
+            Some(i) => i as u32,
+            None => {
+                types.push(t);
+                (types.len() - 1) as u32
+            }
+        }
+    };
+    let entry_ty = type_of(FuncType { params: vec![enc::I32, enc::I32], results: vec![enc::I64] });
+    let mut out_funcs = Vec::new();
+    let mut table_funcs = Vec::new();
+    let mut entries = Vec::new();
+    let table_base = r.table_base();
+    for (i, code) in funcs {
+        let b = &bodies[i];
+        let c = &callees[i];
+        let func = c.func.expect("a compiled body has a function");
+        out_funcs.push((type_of(emit::body_type(c.params, c.words)), code));
+        out_funcs.push((entry_ty, emit::entry_body(env, &b.mir, func)));
+        entries.push((c.pc.expect("a compiled body has an entry id"), table_base + table_funcs.len() as u32));
+        table_funcs.push(func + 1);
+    }
+    let compiled = entries.len();
+    let module = r.merge(&types, &out_funcs, &table_funcs, &[STACK_BUDGET]).expect("the runner merges");
+    let table = if compiled == 0 { Vec::new() } else { code_table(&entries, &sites) };
+    let refused = bodies.iter().zip(refused).filter_map(|(b, why)| why.map(|w| (b.name.clone(), w))).collect();
+    Compiled { module, table, compiled, refused }
+}
+
+/// The code table `coil-embed` reads: magic, version, entry and site counts,
+/// each entry's `(entry id, function table index)`, then each site's
+/// `(body id, file, start byte, end byte, scope)`, all `u32` LE.
+pub fn code_table(entries: &[(u32, u32)], sites: &[NativeSite]) -> Vec<u8> {
+    let mut out = TABLE_MAGIC.to_vec();
+    let mut w = |v: u32| out.extend_from_slice(&v.to_le_bytes());
+    w(TABLE_VERSION);
+    w(entries.len() as u32);
+    w(sites.len() as u32);
+    for &(pc, index) in entries {
+        w(pc);
+        w(index);
+    }
+    for s in sites {
+        for v in [s.body_id, s.loc.file, s.loc.start_byte, s.loc.end_byte, s.loc.scope] {
+            w(v);
+        }
+    }
+    out
+}
+
+/// The runner's helpers, globals and context layout.
+fn env_of(r: &Runner) -> Result<emit::Env, String> {
+    let mut helpers = HashMap::new();
+    for &(name, params, results) in emit::HELPERS {
+        let (idx, ty) = r.func(name)?;
+        if ty.params != params || ty.results != results {
+            return Err(format!("the runner's `{name}` has another type than this coil's (build the runner from the same sources)"));
+        }
+        helpers.insert(name, idx);
+    }
+    let abi_global = r.global("COIL_WASM_ABI")?;
+    let abi_at = r.global_i32.get(abi_global as usize).copied().flatten().ok_or("the runner's `COIL_WASM_ABI` has no address")?;
+    let abi = r.memory_at(abi_at as u32, 4 * machine::native::WASM_ABI.len())?;
+    let word = |i: usize| u32::from_le_bytes(abi[i * 4..i * 4 + 4].try_into().expect("four bytes"));
+    if word(0) != machine::native::WASM_ABI_VERSION {
+        return Err(format!("the runner's compiled-code ABI is version {}, this coil's {}", word(0), machine::native::WASM_ABI_VERSION));
+    }
+    Ok(emit::Env {
+        helpers,
+        ctx_bail: word(1),
+        ctx_ret_hi: word(2),
+        ctx_gc_due: word(3),
+        ctx_statics: word(4),
+        ctx_statics_len: word(5),
+        depth: r.n_globals,
+        sp: r.global("__stack_pointer")?,
+    })
+}

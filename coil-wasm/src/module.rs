@@ -1,0 +1,408 @@
+//! Reading the runner module and merging compiled functions into it.
+//!
+//! The runner is a `coil-embed` built for `wasm32-wasip1`. Merging keeps
+//! every section and index it has and appends: function types, functions
+//! (after its own, so no index moves), entries in its function table (which
+//! grows to hold them), and one global, the call-depth budget.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use crate::enc::{self, uleb};
+
+const MAGIC: &[u8; 8] = b"\0asm\x01\0\0\0";
+const SEC_TYPE: u8 = 1;
+const SEC_IMPORT: u8 = 2;
+const SEC_FUNCTION: u8 = 3;
+const SEC_TABLE: u8 = 4;
+const SEC_GLOBAL: u8 = 6;
+const SEC_EXPORT: u8 = 7;
+const SEC_ELEMENT: u8 = 9;
+const SEC_CODE: u8 = 10;
+const SEC_DATA: u8 = 11;
+
+/// A function type: parameter and result value types.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FuncType {
+    pub params: Vec<u8>,
+    pub results: Vec<u8>,
+}
+
+pub struct Runner<'a> {
+    bytes: &'a [u8],
+    sections: Vec<(u8, Range<usize>)>,
+    pub types: Vec<FuncType>,
+    /// Each function's type index, imports first.
+    pub func_types: Vec<u32>,
+    pub n_func_imports: u32,
+    pub n_globals: u32,
+    /// Exported functions and globals by name: (kind, index).
+    pub exports: HashMap<String, (u8, u32)>,
+    /// Each global's `i32.const` initial value, where it has one.
+    pub global_i32: Vec<Option<i32>>,
+    pub table: (u64, Option<u64>),
+}
+
+pub struct Reader<'a> {
+    pub b: &'a [u8],
+    pub at: usize,
+}
+
+impl Reader<'_> {
+    pub fn byte(&mut self) -> Result<u8, String> {
+        let b = *self.b.get(self.at).ok_or("truncated module")?;
+        self.at += 1;
+        Ok(b)
+    }
+
+    pub fn u(&mut self) -> Result<u64, String> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("bad LEB128".to_string())
+    }
+
+    pub fn u32(&mut self) -> Result<u32, String> {
+        u32::try_from(self.u()?).map_err(|_| "bad LEB128".to_string())
+    }
+
+    pub fn s(&mut self) -> Result<i64, String> {
+        let mut v = 0i64;
+        let mut shift = 0;
+        loop {
+            let b = self.byte()?;
+            v |= i64::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                if shift < 64 && b & 0x40 != 0 {
+                    v |= -1 << shift;
+                }
+                return Ok(v);
+            }
+            if shift >= 64 {
+                return Err("bad LEB128".to_string());
+            }
+        }
+    }
+
+    fn name(&mut self) -> Result<String, String> {
+        let n = self.u()? as usize;
+        let s = self.b.get(self.at..self.at + n).ok_or("truncated module")?;
+        self.at += n;
+        Ok(String::from_utf8_lossy(s).into_owned())
+    }
+
+    fn limits(&mut self) -> Result<(u64, Option<u64>), String> {
+        let flags = self.byte()?;
+        let min = self.u()?;
+        let max = if flags & 1 != 0 { Some(self.u()?) } else { None };
+        Ok((min, max))
+    }
+
+    /// A constant expression, up to and with its `end`: its `i32.const`
+    /// value when that is all it is.
+    fn const_expr(&mut self) -> Result<Option<i32>, String> {
+        let op = self.byte()?;
+        let v = match op {
+            0x41 => Some(self.s()? as i32),
+            0x42 => {
+                self.s()?;
+                None
+            }
+            0x43 => {
+                self.at += 4;
+                None
+            }
+            0x44 => {
+                self.at += 8;
+                None
+            }
+            0x23 | 0xd2 => {
+                self.u()?;
+                None
+            }
+            0xd0 => {
+                self.byte()?;
+                None
+            }
+            _ => return Err(format!("unsupported constant expression {op:#x}")),
+        };
+        if self.byte()? != 0x0b {
+            return Err("unsupported constant expression".to_string());
+        }
+        Ok(v)
+    }
+}
+
+impl<'a> Runner<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+        if !bytes.starts_with(MAGIC) {
+            return Err("not a WebAssembly module (version 1)".to_string());
+        }
+        let mut r = Reader { b: bytes, at: MAGIC.len() };
+        let mut sections = Vec::new();
+        while r.at < bytes.len() {
+            let id = r.byte()?;
+            let size = r.u()? as usize;
+            let end = r.at.checked_add(size).filter(|&e| e <= bytes.len()).ok_or("truncated module")?;
+            sections.push((id, r.at..end));
+            r.at = end;
+        }
+        let mut m = Runner {
+            bytes,
+            sections,
+            types: Vec::new(),
+            func_types: Vec::new(),
+            n_func_imports: 0,
+            n_globals: 0,
+            exports: HashMap::new(),
+            global_i32: Vec::new(),
+            table: (0, None),
+        };
+        let mut tables = 0;
+        for (id, range) in m.sections.clone() {
+            let mut r = Reader { b: &bytes[range.clone()], at: 0 };
+            match id {
+                SEC_TYPE => {
+                    for _ in 0..r.u()? {
+                        if r.byte()? != 0x60 {
+                            return Err("unsupported type form".to_string());
+                        }
+                        let params = (0..r.u()?).map(|_| r.byte()).collect::<Result<_, _>>()?;
+                        let results = (0..r.u()?).map(|_| r.byte()).collect::<Result<_, _>>()?;
+                        m.types.push(FuncType { params, results });
+                    }
+                }
+                SEC_IMPORT => {
+                    for _ in 0..r.u()? {
+                        r.name()?;
+                        r.name()?;
+                        match r.byte()? {
+                            0 => {
+                                m.func_types.push(r.u32()?);
+                                m.n_func_imports += 1;
+                            }
+                            1 => {
+                                r.byte()?;
+                                r.limits()?;
+                                tables += 1;
+                            }
+                            2 => {
+                                r.limits()?;
+                            }
+                            3 => {
+                                r.byte()?;
+                                r.byte()?;
+                                m.n_globals += 1;
+                                m.global_i32.push(None);
+                            }
+                            k => return Err(format!("unsupported import kind {k}")),
+                        }
+                    }
+                }
+                SEC_FUNCTION => {
+                    for _ in 0..r.u()? {
+                        m.func_types.push(r.u32()?);
+                    }
+                }
+                SEC_TABLE => {
+                    let n = r.u()?;
+                    if n != 1 || tables != 0 {
+                        return Err("the runner does not have exactly one function table".to_string());
+                    }
+                    if r.byte()? != 0x70 {
+                        return Err("the runner's table is not a function table".to_string());
+                    }
+                    m.table = r.limits()?;
+                    tables += 1;
+                }
+                SEC_GLOBAL => {
+                    for _ in 0..r.u()? {
+                        r.byte()?;
+                        r.byte()?;
+                        let v = r.const_expr()?;
+                        m.global_i32.push(v);
+                        m.n_globals += 1;
+                    }
+                }
+                SEC_EXPORT => {
+                    for _ in 0..r.u()? {
+                        let name = r.name()?;
+                        let kind = r.byte()?;
+                        let idx = r.u32()?;
+                        m.exports.insert(name, (kind, idx));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if tables != 1 {
+            return Err("the runner has no function table".to_string());
+        }
+        Ok(m)
+    }
+
+    /// The index of exported function `name` and its type.
+    pub fn func(&self, name: &str) -> Result<(u32, &FuncType), String> {
+        match self.exports.get(name) {
+            Some(&(0, idx)) => {
+                let ty = self.func_types.get(idx as usize).and_then(|&t| self.types.get(t as usize)).ok_or("bad function index")?;
+                Ok((idx, ty))
+            }
+            _ => Err(format!("the runner does not export `{name}` (build it again from this coil's sources)")),
+        }
+    }
+
+    /// The index of exported global `name`.
+    pub fn global(&self, name: &str) -> Result<u32, String> {
+        match self.exports.get(name) {
+            Some(&(3, idx)) => Ok(idx),
+            _ => Err(format!("the runner does not export `{name}` (build it again from this coil's sources)")),
+        }
+    }
+
+    /// `len` bytes of the module's initial memory at `addr`, from its
+    /// active data segments.
+    pub fn memory_at(&self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+        let (_, range) = self.sections.iter().find(|(id, _)| *id == SEC_DATA).ok_or("the runner has no data")?;
+        let mut r = Reader { b: &self.bytes[range.clone()], at: 0 };
+        for _ in 0..r.u()? {
+            let flags = r.u()?;
+            let at = match flags {
+                0 => r.const_expr()?,
+                1 => None,
+                2 => {
+                    r.u()?;
+                    r.const_expr()?
+                }
+                _ => return Err("unsupported data segment".to_string()),
+            };
+            let n = r.u()? as usize;
+            let bytes = r.b.get(r.at..r.at + n).ok_or("truncated module")?;
+            r.at += n;
+            if let Some(at) = at {
+                let start = at as u32;
+                if addr >= start && (addr - start) as usize + len <= n {
+                    let off = (addr - start) as usize;
+                    return Ok(bytes[off..off + len].to_vec());
+                }
+            }
+        }
+        Err(format!("no data at {addr:#x}"))
+    }
+
+    /// The runner with `funcs` appended (each `(type, body)`), `table_funcs`
+    /// (indices) appended to its function table, and `globals` (`i32`,
+    /// mutable, with these initial values) appended to its globals.
+    pub fn merge(&self, new_types: &[FuncType], funcs: &[(u32, Vec<u8>)], table_funcs: &[u32], globals: &[i32]) -> Result<Vec<u8>, String> {
+        let mut out = MAGIC.to_vec();
+        let n_types = self.types.len() as u64;
+        let table_base = self.table.0;
+        for (id, range) in &self.sections {
+            let body = &self.bytes[range.clone()];
+            let mut r = Reader { b: body, at: 0 };
+            match *id {
+                SEC_TYPE => {
+                    let n = r.u()?;
+                    let mut b = Vec::new();
+                    uleb(&mut b, n + new_types.len() as u64);
+                    b.extend_from_slice(&body[r.at..]);
+                    for t in new_types {
+                        b.push(0x60);
+                        uleb(&mut b, t.params.len() as u64);
+                        b.extend_from_slice(&t.params);
+                        uleb(&mut b, t.results.len() as u64);
+                        b.extend_from_slice(&t.results);
+                    }
+                    enc::section(&mut out, SEC_TYPE, &b);
+                }
+                SEC_FUNCTION => {
+                    let n = r.u()?;
+                    let mut b = Vec::new();
+                    uleb(&mut b, n + funcs.len() as u64);
+                    b.extend_from_slice(&body[r.at..]);
+                    for (t, _) in funcs {
+                        uleb(&mut b, n_types + u64::from(*t));
+                    }
+                    enc::section(&mut out, SEC_FUNCTION, &b);
+                }
+                SEC_TABLE => {
+                    let (min, max) = self.table;
+                    let grown = min + table_funcs.len() as u64;
+                    let mut b = vec![1, 0x70];
+                    match max {
+                        Some(max) => {
+                            b.push(1);
+                            uleb(&mut b, grown);
+                            uleb(&mut b, max.max(grown));
+                        }
+                        None => {
+                            b.push(0);
+                            uleb(&mut b, grown);
+                        }
+                    }
+                    enc::section(&mut out, SEC_TABLE, &b);
+                }
+                SEC_GLOBAL => {
+                    let n = r.u()?;
+                    let mut b = Vec::new();
+                    uleb(&mut b, n + globals.len() as u64);
+                    b.extend_from_slice(&body[r.at..]);
+                    for &g in globals {
+                        b.extend_from_slice(&[enc::I32, 1, 0x41]);
+                        enc::sleb(&mut b, i64::from(g));
+                        b.push(0x0b);
+                    }
+                    enc::section(&mut out, SEC_GLOBAL, &b);
+                }
+                SEC_ELEMENT => {
+                    let n = r.u()?;
+                    let mut b = Vec::new();
+                    uleb(&mut b, n + 1);
+                    b.extend_from_slice(&body[r.at..]);
+                    // Active, table 0, at the old end of the table.
+                    b.push(0);
+                    b.push(0x41);
+                    enc::sleb(&mut b, table_base as i64);
+                    b.push(0x0b);
+                    uleb(&mut b, table_funcs.len() as u64);
+                    for &f in table_funcs {
+                        uleb(&mut b, u64::from(f));
+                    }
+                    enc::section(&mut out, SEC_ELEMENT, &b);
+                }
+                SEC_CODE => {
+                    let n = r.u()?;
+                    let mut b = Vec::new();
+                    uleb(&mut b, n + funcs.len() as u64);
+                    b.extend_from_slice(&body[r.at..]);
+                    for (_, code) in funcs {
+                        uleb(&mut b, code.len() as u64);
+                        b.extend_from_slice(code);
+                    }
+                    enc::section(&mut out, SEC_CODE, &b);
+                }
+                id => enc::section(&mut out, id, body),
+            }
+        }
+        if !self.sections.iter().any(|(id, _)| *id == SEC_ELEMENT) || !self.sections.iter().any(|(id, _)| *id == SEC_GLOBAL) {
+            return Err("the runner has no element or global section".to_string());
+        }
+        Ok(out)
+    }
+
+    /// The index the next appended function gets.
+    pub fn next_func(&self) -> u32 {
+        self.func_types.len() as u32
+    }
+
+    /// Where the function table's appended entries start.
+    pub fn table_base(&self) -> u32 {
+        self.table.0 as u32
+    }
+}
