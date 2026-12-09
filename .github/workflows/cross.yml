@@ -4,7 +4,8 @@ name: cross
 # every link kit under its targets/ (where `spool target add` puts them),
 # `coil package --target` a hello world for each kit's triple, and run every
 # executable: the musl ones on the runner (aarch64 under qemu), windows-gnu
-# under wine and on a Windows runner, the Mach-O on a macOS runner.
+# under wine and on a Windows runner, the Mach-O ones on a macOS runner
+# (x86_64 under Rosetta 2).
 #
 # Called after release-binaries in the same run (edge.yml gates the edge
 # release on it; cross-platform.yml runs both for pull requests that change
@@ -127,6 +128,11 @@ jobs:
           - os: macos-latest
             triple: aarch64-apple-darwin
             exe: hello-aarch64-apple-darwin
+          # Under Rosetta 2 on the arm64 runner (Intel runners queue for
+          # hours).
+          - os: macos-latest
+            triple: x86_64-apple-darwin
+            exe: hello-x86_64-apple-darwin
           - os: windows-latest
             triple: x86_64-pc-windows-gnu
             exe: hello-x86_64-pc-windows-gnu.exe
