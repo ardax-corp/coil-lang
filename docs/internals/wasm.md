@@ -94,8 +94,15 @@ processes or OS threads; files only where the host preopens them).
 
 `COIL_WASM_CODEGEN=1 coil package --target wasm32-wasip1` compiles the
 program's MIR to wasm (`coil-wasm`, #3167): one wasm function per body,
-merged into the runner. It is opt-in until a parity cell runs the corpus on
-it; `COIL_WASM_REFUSALS=1` lists the bodies left to the interpreter, and why.
+merged into the runner. It is opt-in for now; `COIL_WASM_REFUSALS=1` lists
+the bodies left to the interpreter, and why.
+
+- **Parity.** CI's `wasm codegen parity` job
+  (`scripts/wasm_codegen_parity.py`) packages every corpus file with
+  `coil package --include-tests` (its generated `main` runs its `test`
+  cases) once interpreted and once compiled, runs both under Node and
+  compares stdout and the exit code. `// @skip wasm-codegen <why>` skips a
+  file; `// @xfail wasm-codegen #issue` marks a filed difference.
 
 - **One more backend of the native ABI.** Compiled code calls the runtime's
   `coil_native_*` helpers, which the runner exports, with the call's
@@ -129,6 +136,12 @@ it; `COIL_WASM_REFUSALS=1` lists the bodies left to the interpreter, and why.
   interpreted body through `coil_native_call_pc`. A panic in a compiled body
   with `defer`s hands its homes to the body's cleanup pad, which runs on the
   interpreter (`coil_native_defer_pc`).
+- **Child tasks run interpreted.** A child task's wait parks its frames
+  (`machine::native::parks`), which compiled frames cannot do until compiled
+  parking: while the scheduler runs a child task
+  (`machine::native::in_child_task`), the interpreter's entry and its direct
+  calls keep to the interpreter. The root task, which never parks, runs
+  compiled code.
 - **Stack.** An engine's stack overflow cannot be caught by the program, so
   compiled code keeps a budget, `coil_wasm::STACK_BUDGET` (256 KiB, under
   wasmtime's default 512 KiB), from which each call takes an estimate of its
