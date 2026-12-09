@@ -85,3 +85,29 @@ test("updates of two elements of one array") {
     assert!(v[0] == 12 && v[1] == 11);
     assert!(panics(fn () use (v) => swap_add(v, black_box(0), black_box(2)).len()));
 }
+
+// Math the updates share with the rest of the loop (`lp`, `lp * g`).
+fn mix(Vec<float32> out0, Vec<float32> src, int n) -> Vec<float32> {
+    let out = mut out0;
+    let lp: float32 = 0.0;
+    let g: float32 = 0.5;
+    let f = 0;
+    while f < n {
+        lp = lp + (src[f] - lp) * 0.5;
+        g = g + 0.25;
+        out[2 * f] = out[2 * f] + lp * g;
+        out[2 * f + 1] = out[2 * f + 1] + lp * g;
+        f += 1;
+    }
+    out[0] = out[0] + lp;
+    return out;
+}
+
+test("updates that share math with the loop around them") {
+    let src: Vec<float32> = [2.0, 4.0];
+    let out: Vec<float32> = [1.0, 1.0, 1.0, 1.0];
+    out = mix(out, src, black_box(2));
+    // lp: 1.0 then 2.5; g: 0.75 then 1.0.
+    assert!(out[0] == 4.25 && out[1] == 1.75 && out[2] == 3.5 && out[3] == 3.5);
+    assert!(panics(fn () use (out, src) => mix(out, src, black_box(3)).len()));
+}
