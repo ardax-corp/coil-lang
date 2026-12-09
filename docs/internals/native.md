@@ -631,6 +631,18 @@ ops from the read to the store runs with neither access checked; otherwise the
 copy as written runs, the slow path (cold) checking, refilling a view and
 panicking as each op would. Both copies join after the store.
 
+Copies cost when the segment reads math from outside it (a `Bin`, `Cmp`, `Unary`
+or `Cast` result, other than its own index, which the test computes in front of
+the copies, and a float32 rounding of something that is not math) that something
+outside it reads too (`segment_shares_math`):
+Cranelift's egraph places a pure value where it is used, so it computes that
+value in the copy that ran and again after the join (a float32 mixer's shared
+`lp * g` three times a trip). Such a segment is lowered once instead: the read
+and the store each branch on the one in-view test (`rmw_check`, used by
+`view_has` and `singles_has` for exactly that access), so the element is still
+checked once, and out of view the store takes the helper even if the read
+refilled the view.
+
 ## Constant branches and one-value parameters
 
 Before Cranelift's own pipeline, `compile_job` folds every `brif` on a
