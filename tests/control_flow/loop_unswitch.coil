@@ -1,0 +1,117 @@
+// A branch on a flag the loop does not change runs as one of two copies
+// of the loop, picked ahead of it: each copy knows the flag. What the
+// loop computes, and reads after it, is the same either way.
+use tests::assert;
+
+fn sends(Vec<int> out, int n, bool a, bool b) -> Vec<int> {
+    let o = out;
+    let f = 0;
+    while f < n {
+        if a {
+            o[f] = o[f] + 1;
+        }
+        if b {
+            o[n + f] = o[n + f] + 2;
+        }
+        f += 1;
+    }
+    return o;
+}
+
+// Values the loop carries are read after it.
+fn sum_or_count(Vec<int> v, bool sum) -> int {
+    let acc = 0;
+    let last = -1;
+    let i = 0;
+    while i < v.len() {
+        if sum {
+            acc = acc + v[i];
+        } else {
+            acc = acc + 1;
+        }
+        last = v[i];
+        i += 1;
+    }
+    return acc * 1000 + last;
+}
+
+// Two ways out: a `return` and the loop's own test.
+fn find(Vec<int> v, int x, bool from_end) -> int {
+    let i = 0;
+    while i < v.len() {
+        let k = if from_end { v.len() - 1 - i } else { i };
+        if v[k] == x {
+            return k;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// The flag decides a `break`.
+fn until_neg(Vec<int> v, bool stop) -> int {
+    let s = 0;
+    for x in v {
+        if stop && x < 0 {
+            break;
+        }
+        s = s + x;
+    }
+    return s;
+}
+
+// A flag computed before the loop, in a nest.
+fn grid(int w, int h, int mode) -> int {
+    let odd = mode % 2 == 1;
+    let t = 0;
+    let y = 0;
+    while y < h {
+        let x = 0;
+        while x < w {
+            if odd {
+                t = t + x * y;
+            } else {
+                t = t - x;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return t;
+}
+
+test("flags that pick stores") {
+    let o: Vec<int> = [0, 0, 0, 0];
+    let want_ab: Vec<int> = [1, 1, 2, 2];
+    let want_b: Vec<int> = [0, 0, 2, 2];
+    let want_none: Vec<int> = [0, 0, 0, 0];
+    assert!(sends(o, black_box(2), black_box(true), black_box(true)) == want_ab);
+    assert!(sends(o, black_box(2), black_box(false), black_box(true)) == want_b);
+    assert!(sends(o, black_box(2), black_box(false), black_box(false)) == want_none);
+}
+
+test("values read after the loop") {
+    let v: Vec<int> = [3, 4, 5];
+    assert!(sum_or_count(v, black_box(true)) == 12005);
+    assert!(sum_or_count(v, black_box(false)) == 3005);
+    let e: Vec<int> = [];
+    assert!(sum_or_count(e, black_box(true)) == -1);
+}
+
+test("a return in the loop") {
+    let v: Vec<int> = [7, 8, 7, 9];
+    assert!(find(v, black_box(7), black_box(false)) == 0);
+    assert!(find(v, black_box(7), black_box(true)) == 2);
+    assert!(find(v, black_box(1), black_box(true)) == -1);
+}
+
+test("a break the flag decides") {
+    let v: Vec<int> = [1, 2, -1, 10];
+    assert!(until_neg(v, black_box(true)) == 3);
+    assert!(until_neg(v, black_box(false)) == 12);
+}
+
+test("a flag in a nest") {
+    assert!(grid(black_box(3), black_box(2), black_box(1)) == 3);
+    assert!(grid(black_box(3), black_box(2), black_box(2)) == -6);
+}
