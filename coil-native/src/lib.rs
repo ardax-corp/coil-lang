@@ -7883,8 +7883,8 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(to);
                     self.block_views = views.clone();
                     self.maybe_dropped = dropped.clone();
-                    for k in ii..=jj {
-                        self.lower_inst(f, &blk.insts[k], covered, unchecked, viewed, edge_bound)?;
+                    for inst in &blk.insts[ii..=jj] {
+                        self.lower_inst(f, inst, covered, unchecked, viewed, edge_bound)?;
                     }
                     self.b.ins().jump(cont, &[]);
                 }
