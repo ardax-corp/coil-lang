@@ -1,0 +1,9 @@
+// @expected E0119 — a signal handler runs on the runtime's signal thread, so
+// a `gc::Root` it captures is not sendable, as for a spawned closure.
+use signal::{Signal, Action};
+use gc::{root, Root};
+
+fn main() {
+    let r = root("x");
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) use (r) => Action::Continue);
+}
