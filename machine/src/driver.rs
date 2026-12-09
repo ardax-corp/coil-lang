@@ -1638,8 +1638,6 @@ impl Driver<'_> {
         };
         let base = std::mem::replace(&mut self.task_base, self.depth);
         let env = self.env();
-        // A child task's calls may park, which only interpreted frames can.
-        let _child = crate::native::ChildTask::enter(id != crate::task::ROOT);
         let out = match parked {
             Some(t) => {
                 let (word, how) = match input {
