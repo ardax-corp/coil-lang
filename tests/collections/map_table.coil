@@ -5,7 +5,7 @@
 // renumbering `compact`, insertion order, copy-on-write separation and
 // values of one, two and three words.
 use tests::assert;
-use text::Text;
+use text::{Searchable, Text};
 use key_index::{eq_mode, word_mode, map_table, map_find, map_upsert, map_put, map_probe, map_add, map_live, map_len, map_remove, map_compact, map_clear};
 
 class Map<K, V> {
