@@ -12369,16 +12369,19 @@ impl<'a> Lower<'a> {
         let heap = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
         self.b.ins().brif(heap, has_heap, &[], join, &[]);
         self.b.switch_to_block(has_heap);
-        let o = self.b.ins().band_imm_u(s, !1i64);
+        // The span's bounds are chunk starts, 8-aligned, and `s` is 8-aligned
+        // but for the `Err` bit, so `s` lies inside exactly when its object
+        // does. It is compared unmasked: Cranelift would recompute a mask in
+        // every block that reads it.
         // Outside this heap's span: another thread's heap's object, in a
         // program that starts threads ([`Plan::shares`]), else none.
         let outside = if self.plan.shares { self.b.create_block() } else { join };
         let lo = self.b.ins().load(types::I64, t, heap, machine::HEAP_SLAB_LO_OFFSET);
-        let below = self.b.ins().icmp(IntCC::UnsignedLessThan, o, lo);
+        let below = self.b.ins().icmp(IntCC::UnsignedLessThan, s, lo);
         self.b.ins().brif(below, outside, &[], low, &[]);
         self.b.switch_to_block(low);
         let hi = self.b.ins().load(types::I64, t, heap, machine::HEAP_SLAB_HI_OFFSET);
-        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, o, hi);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, s, hi);
         self.b.ins().brif(inside, call, &[], outside, &[]);
         if self.plan.shares {
             let high = self.b.create_block();
@@ -12386,11 +12389,11 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(outside);
             let span = self.b.ins().load(types::I64, t, heap, machine::HEAP_PUBLISHED_SPAN_OFFSET);
             let lo = self.b.ins().load(types::I64, t, span, 0);
-            let below = self.b.ins().icmp(IntCC::UnsignedLessThan, o, lo);
+            let below = self.b.ins().icmp(IntCC::UnsignedLessThan, s, lo);
             self.b.ins().brif(below, join, &[], high, &[]);
             self.b.switch_to_block(high);
             let hi = self.b.ins().load(types::I64, t, span, 8);
-            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, o, hi);
+            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, s, hi);
             self.b.ins().brif(inside, call, &[], join, &[]);
         }
         (call, join)
