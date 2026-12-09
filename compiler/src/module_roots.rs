@@ -243,6 +243,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A name that differs only in case is another module, also on a
+    /// case-insensitive file system (macOS, Windows): `deflate::Deflate` must
+    /// not open `deflate.coil` through `<root>/deflate/Deflate.coil` when
+    /// `<root>/deflate` is the package's own `src` (#3243).
+    #[test]
+    fn resolve_use_matches_file_names_case_exactly() {
+        let tmp = std::env::temp_dir().join("coil_module_roots_test_case");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("deflate.coil"), "class Deflate {}\n").unwrap();
+
+        let roots = default_module_roots();
+        assert_eq!(resolve_use_in_roots(&roots, &tmp, &[], "Deflate"), None);
+        assert_eq!(resolve_mod_in_roots(&roots, &tmp, "Deflate"), None);
+        assert!(resolve_use_in_roots(&roots, &tmp, &[], "deflate").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn resolve_use_returns_none_when_missing() {
         let tmp = std::env::temp_dir().join("coil_module_roots_test_3");
