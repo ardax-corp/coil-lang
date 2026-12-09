@@ -52,6 +52,9 @@ pub(in crate::typechecking::infer) enum UseKind {
     SpawnResult,
     /// A spawned closure's `use` capture.
     SpawnCapture(String),
+    /// A `signal::on` / `on_each` handler's `use` capture: the handler runs
+    /// on the runtime's signal thread.
+    SignalCapture(String),
     /// A value `send` / `try_send` puts on a channel (the function's name).
     Sent(String),
     /// A value `mutex` / `rwlock` puts in a lock (the function's name).
@@ -65,7 +68,7 @@ impl UseKind {
     pub(super) fn generic_does(&self) -> &'static str {
         match self {
             Self::Weak => "calls `weak()` on it",
-            Self::SpawnArg | Self::SpawnCapture(_) => "hands it to another thread",
+            Self::SpawnArg | Self::SpawnCapture(_) | Self::SignalCapture(_) => "hands it to another thread",
             Self::SpawnResult => "returns it from another thread",
             Self::Sent(_) => "sends it on a channel",
             Self::Locked(_) => "puts it in a lock",

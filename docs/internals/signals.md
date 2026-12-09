@@ -133,10 +133,25 @@ A handler that returns `Exit` or `Default` records the stop
    signal that arrives while the program unwinds ends the process at once
    the same way.
 
-Not yet: a blocking console read on Windows is not woken, the MIR
-interpreter (`coil debug`) does not check the stop at loop headers, and
-the typechecker does not check a handler's captures for `Send` as it does
-a `spawn` closure's.
+The MIR interpreter (`coil --mir`, `coil debug`) runs a program's Coil
+calls as frames of one activation, so the stack check at its entry does not
+see a stop that comes while it runs. It looks at the call's stack limit at
+each frame start and each taken back-edge, where it also charges fuel
+(`cancelled` in `coil-mir-interp/src/exec.rs`), and unwinds with
+`TRAP_STACK` as native code does.
+
+Not yet: a blocking console read on Windows is not woken.
+
+A handler's `use` captures are checked for `Send` as a `spawn` closure's
+are (E0119): the typechecker treats a call to `signal::on` or
+`signal::on_each` (by path or a `use` of it) as handing its handler
+argument to another thread (`UseKind::SignalCapture`).
+
+E0123 ("defer will never run", a `defer` before an endless loop) is not
+reported in a program where any module names `signal::on` or
+`signal::on_each`: a handler's stop unwinds the loop and runs the defer.
+`Pipeline` scans every module's AST before checking
+(`control_flow::registers_signal_handlers`, `Checker::program_signal_handlers`).
 
 Foreign code (an `extern` call into C) is not interrupted. The stop lands
 when the call returns to Coil.

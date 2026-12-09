@@ -25,7 +25,11 @@ An object is freed when its count reaches zero (`machine/src/memory/rc.rs`): its
 decremented in turn by the same rules (`rc_dec_children`, which reads each word's kind; a scalar
 word or a leaf object is skipped), its weak handles clear, and its slot goes back to its size
 class. A class with `fn drop()` or a suspended closeable generator is not freed on the spot: it goes
-on `rc_due` and the next safepoint runs the `drop` (or the close) and then frees it.
+on `rc_due` and the next safepoint runs the `drop` (or the close) and then frees it. In a program
+with a `drop`, a body that decrements a frame's word (`RcDec`) also polls before it returns
+(`drop_polls` in `coil-native`, the MIR interpreter's `Return`), so a frame's last owner runs the
+`drop` at the end of its function, not at whatever safepoint comes next (#3209). Those bodies count
+as moving arrays and collecting; a program without a `drop` polls nowhere.
 
 ## Who owns what: the insertion pass
 

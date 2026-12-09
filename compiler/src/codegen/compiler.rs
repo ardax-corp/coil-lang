@@ -5813,6 +5813,11 @@ impl Compiler {
         self.checker.program_finalizers_resize = resize;
     }
 
+    /// Some module of the program registers a signal handler: no E0123.
+    pub fn set_program_signal_handlers(&mut self, on: bool) {
+        self.checker.program_signal_handlers = on;
+    }
+
     pub fn set_written_names_program(&mut self, names: Option<HashSet<String>>) {
         self.written_names_program = names;
     }

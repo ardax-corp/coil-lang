@@ -162,6 +162,7 @@ impl Checker {
             program_method_effects: HashMap::new(),
             length_stability: Default::default(),
             program_finalizers_resize: None,
+            program_signal_handlers: false,
             current_module_id,
             host_grants: crate::HostGrants::deny_all(),
             dload_host_stems: Vec::new(),
@@ -1411,6 +1412,17 @@ impl Checker {
     /// A spawned closure's `use` captures are copied to the thread like its
     /// argument, so each must be `Send` too.
     fn check_spawn_captures_sendable(&mut self, work: Option<&Output>, range: &Range<usize>) {
+        self.check_captures_sendable(work, range, requirements::UseKind::SpawnCapture);
+    }
+
+    /// Each `use` capture of the closure `work` is copied to another
+    /// thread, so it must be `Send`; `kind` names the operation.
+    fn check_captures_sendable(
+        &mut self,
+        work: Option<&Output>,
+        range: &Range<usize>,
+        kind: fn(String) -> requirements::UseKind,
+    ) {
         let Some(Expression::Lambda { captures, .. }) = work.map(|w| w.1.as_ref()) else {
             return;
         };
@@ -1419,8 +1431,20 @@ impl Checker {
                 continue;
             };
             let ty = if scheme.bounds.is_empty() { scheme.ty.clone() } else { self.instantiate_ty(&scheme) };
-            self.require_sendable(requirements::UseKind::SpawnCapture(cap.to_string()), ty, range);
+            self.require_sendable(kind(cap.to_string()), ty, range);
         }
+    }
+
+    /// Whether `ident` calls `signal::on` or `signal::on_each` (by path or
+    /// by a `use` of it): its handler is copied to the signal thread.
+    fn is_signal_handler_call(&self, ident: &str) -> bool {
+        let module = crate::macros::SIGNAL_MODULE;
+        let targets = [self.interned_def(module, "on"), self.interned_def(module, "on_each")];
+        let id = match ident.rsplit_once("::") {
+            Some((m, name)) => self.interned_def(m, name),
+            None => self.local_defs.get(ident).copied(),
+        };
+        id.is_some_and(|id| targets.contains(&Some(id)))
     }
 
     /// `send` / `try_send` copy their value to the channel and `mutex` /
@@ -6395,6 +6419,10 @@ impl Checker {
             range.clone(),
         );
         self.check_thread_value_sendable(&ident, &arg_tys, &range);
+        if self.is_signal_handler_call(&ident) {
+            let handler = flat_args.get(1);
+            self.check_captures_sendable(handler, &range, requirements::UseKind::SignalCapture);
+        }
         // Discharge instantiated trait constraints (or propagate if caller shares the bound).
         self.discharge_call_bounds("", &result, &fresh_constraints, original_scheme.as_ref(), &fresh_mapping, id, &range);
         result
@@ -6773,66 +6801,71 @@ impl Checker {
                         }
                         None => Ty::Var(self.counter.fresh()),
                     };
-                    self.env
-                        .insert_top(name.to_string(), Scheme::mono(var_ty.clone()));
-                    self.record_codegen_var_type(name.to_string(), var_ty.clone());
                     last_ty = unit_ty();
+                    let init = children.get(i + 1).filter(|next| !is_declaration_like(next));
+                    // The local is in scope after its initializer, not in it:
+                    // `let total = total(3);` calls the function (#3188).
+                    let bind = |this: &mut Self| {
+                        this.env.insert_top(name.to_string(), Scheme::mono(var_ty.clone()));
+                        this.record_codegen_var_type(name.to_string(), var_ty.clone());
+                    };
+                    if init.is_none() {
+                        bind(self);
+                    }
 
                     // Try to consume the next sibling as the initializer.
-                    if i + 1 < children.len() {
-                        let next = &children[i + 1];
-                        if !is_declaration_like(next) {
-                            if is_yield_expression(next) {
-                                self.yield_receives_used = true;
-                            }
-                            // A polymorphic `let` of a generic function's
-                            // name keeps its scheme, unannotated or annotated
-                            // `forall`. A ground annotation fixes the local's
-                            // type: the init is the function at that type
-                            // (#2760).
-                            if (ty_opt.is_none() || matches!(var_ty, Ty::Forall { .. }))
-                                && let Expression::Identifier(source) =
-                                unwrap_expr_wrappers(next).1.as_ref()
-                                && let Some(source_scheme) = self.env.lookup(source).cloned()
-                                && !source_scheme.bounds.is_empty()
-                            {
-                                let _ = self.infer(next);
-                                self.env.insert_top(name.to_string(), source_scheme.clone());
-                                self.record_codegen_var_type(
-                                    name.to_string(),
-                                    source_scheme.ty.clone(),
-                                );
-                                self.maybe_record_polyfn_binding(
-                                    (child.0.start, child.0.end),
-                                    &source_scheme.ty,
-                                );
-                                last_ty = source_scheme.ty;
-                                i += 2;
-                                continue;
-                            }
-                            // Annotated lets push an expected type so ground
-                            // trait calls (`x.into()`) can pin conversion targets.
-                            let prev_expected = self.current_expected.take();
-                            if ty_opt.is_some() {
-                                self.current_expected = Some(var_ty.clone());
-                            }
-                            let val_ty = self.infer(next);
-                            self.current_expected = prev_expected;
-                            self.coerce_or_unify(
-                                &var_ty,
-                                &val_ty,
-                                Some(next),
-                                &child.0.into_range(),
-                                "let binding",
-                            );
-                            // Keep the side-table in sync with the unified type
-                            // so Access codegen sees Record/enum types, not the
-                            // pre-unify fresh variable.
-                            let pruned = apply_ty_prune(&self.subst, &var_ty);
-                            self.record_codegen_var_type(name.to_string(), pruned.clone());
-                            self.maybe_record_polyfn_binding((child.0.start, child.0.end), &pruned);
-                            i += 1;
+                    if let Some(next) = init {
+                        if is_yield_expression(next) {
+                            self.yield_receives_used = true;
                         }
+                        // A polymorphic `let` of a generic function's
+                        // name keeps its scheme, unannotated or annotated
+                        // `forall`. A ground annotation fixes the local's
+                        // type: the init is the function at that type
+                        // (#2760).
+                        if (ty_opt.is_none() || matches!(var_ty, Ty::Forall { .. }))
+                            && let Expression::Identifier(source) =
+                            unwrap_expr_wrappers(next).1.as_ref()
+                            && let Some(source_scheme) = self.env.lookup(source).cloned()
+                            && !source_scheme.bounds.is_empty()
+                        {
+                            let _ = self.infer(next);
+                            self.env.insert_top(name.to_string(), source_scheme.clone());
+                            self.record_codegen_var_type(
+                                name.to_string(),
+                                source_scheme.ty.clone(),
+                            );
+                            self.maybe_record_polyfn_binding(
+                                (child.0.start, child.0.end),
+                                &source_scheme.ty,
+                            );
+                            last_ty = source_scheme.ty;
+                            i += 2;
+                            continue;
+                        }
+                        // Annotated lets push an expected type so ground
+                        // trait calls (`x.into()`) can pin conversion targets.
+                        let prev_expected = self.current_expected.take();
+                        if ty_opt.is_some() {
+                            self.current_expected = Some(var_ty.clone());
+                        }
+                        let val_ty = self.infer(next);
+                        self.current_expected = prev_expected;
+                        bind(self);
+                        self.coerce_or_unify(
+                            &var_ty,
+                            &val_ty,
+                            Some(next),
+                            &child.0.into_range(),
+                            "let binding",
+                        );
+                        // Keep the side-table in sync with the unified type
+                        // so Access codegen sees Record/enum types, not the
+                        // pre-unify fresh variable.
+                        let pruned = apply_ty_prune(&self.subst, &var_ty);
+                        self.record_codegen_var_type(name.to_string(), pruned.clone());
+                        self.maybe_record_polyfn_binding((child.0.start, child.0.end), &pruned);
+                        i += 1;
                     }
                 }
                 Expression::Constant(name, ty_opt, ..) => {

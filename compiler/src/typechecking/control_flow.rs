@@ -327,6 +327,32 @@ fn warn_unreachable(messages: &mut Vec<Message>, dead: Range<usize>, cause: Rang
     messages.push(msg);
 }
 
+/// Whether `ast` registers a signal handler: it names `signal::on` or
+/// `signal::on_each`, by path or through a `use`. A handler's stop unwinds
+/// even an endless loop and runs the defers before it, so a program where
+/// any module does this gets no E0123 (`Checker::program_signal_handlers`).
+pub fn registers_signal_handlers(ast: &Output<'_>) -> bool {
+    fn handler_fn(name: &str) -> bool {
+        name == "on" || name == "on_each"
+    }
+    fn found(e: &Output<'_>) -> bool {
+        let module = crate::macros::SIGNAL_MODULE;
+        let hit = match e.1.as_ref() {
+            Expression::Use { path, name, .. } => path.first().map(String::as_str) == Some(module) && handler_fn(name),
+            Expression::QualifiedAccess { owner, member } => *owner == module && handler_fn(member),
+            Expression::Identifier(id) => id.rsplit_once("::").is_some_and(|(m, f)| m == module && handler_fn(f)),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        let mut any = false;
+        e.1.for_each_child(&mut |c| any = any || found(c));
+        any
+    }
+    found(ast)
+}
+
 fn warn_defer_never(messages: &mut Vec<Message>, defer_span: Range<usize>, loop_span: Range<usize>) {
     let mut msg = Message::warn(
         ErrorCode::DeferNeverRuns,

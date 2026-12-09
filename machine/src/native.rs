@@ -421,6 +421,11 @@ pub const TRAP_NEGATIVE_EXPONENT: u64 = 3;
 pub const TRAP_SHIFT: u64 = 4;
 pub const TRAP_OUT_OF_BOUNDS: u64 = 5;
 pub const TRAP_STACK: u64 = 6;
+/// The stack limit of a call another thread cancelled: a stop
+/// ([`crate::thread::stop_calls`]) or a cancelled speculative job. Native
+/// code traps on it at function entry and polled loop headers; the MIR
+/// interpreter looks for it at each frame start and taken back-edge.
+pub const CANCELLED_STACK_LIMIT: u64 = crate::thread::CANCELLED_STACK_LIMIT;
 /// A panic with the message in [`NativeCtx::message`].
 pub const TRAP_MESSAGE: u64 = 7;
 /// A runtime call native code made panicked; the runtime already reported it.
@@ -1934,7 +1939,10 @@ pub unsafe extern "C" fn coil_native_rc(ctx: *mut NativeCtx, word: u64, dec: u64
     };
     let w = common::Value::from(word);
     match dec {
-        0 => heap.rc_retain(w),
+        0 => {
+            heap.rc_retain(w);
+            return 0;
+        }
         // An inline decrement found the last owner of a typed object word:
         // no slot search.
         3 => {
@@ -1943,6 +1951,12 @@ pub unsafe extern "C" fn coil_native_rc(ctx: *mut NativeCtx, word: u64, dec: u64
         _ => {
             heap.rc_drop(w);
         }
+    }
+    // A last owner that owed a `drop` left it due: the body's next poll
+    // (its return, #3209) or safepoint runs it.
+    if heap.drops_due() {
+        // SAFETY: `ctx` is the call's live context.
+        unsafe { (*ctx).gc_due = 1 };
     }
     0
 }
