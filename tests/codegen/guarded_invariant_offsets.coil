@@ -83,7 +83,18 @@ test("offsets the loop computes under a flag") {
     let r3 = sends(short, black_box(2), black_box(2), black_box(true), black_box(false));
     let want3: Vec<int> = [1, 1, 2, 2];
     assert!(r3 == want3);
-    assert!(panics(fn () use (short) => sends(short, black_box(2), black_box(2), black_box(true), black_box(true)).len()));
+    assert!(
+        panics(
+            fn () use (short) => sends(
+                short,
+                black_box(2),
+                black_box(2),
+                black_box(true),
+                black_box(true),
+            )
+                .len(),
+        ),
+    );
 }
 
 test("an offset too big for the guard") {
@@ -93,7 +104,12 @@ test("an offset too big for the guard") {
     let r = sends(o, big, black_box(2), black_box(false), black_box(false));
     let want: Vec<int> = [1, 1];
     assert!(r == want);
-    assert!(panics(fn () use (o, big) => sends(o, big, black_box(2), black_box(false), black_box(true)).len()));
+    assert!(
+        panics(
+            fn () use (o, big) => sends(o, big, black_box(2), black_box(false), black_box(true))
+                .len(),
+        ),
+    );
     let v: Vec<int> = [7, 8, 9];
     assert!(back_from(v, black_box(2), black_box(3)) == 24);
     assert!(back_from(v, black_box(1), black_box(2)) == 17);
