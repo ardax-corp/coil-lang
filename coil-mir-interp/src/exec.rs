@@ -33,6 +33,12 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
             rt::coil_native_unwind(ctx, TRAP_HELPER, u64::from(body.entry_site));
             return 0;
         }
+        // Compiled code (a wasm package's) runs the body where it can.
+        if let Some(native) = body.native
+            && native_ok()
+        {
+            return native(ctx, args);
+        }
         // Frames cost no thread stack, but a callback nests an activation.
         let marker = 0u8;
         // Another thread may poison the limit to cancel the call.
@@ -178,6 +184,14 @@ thread_local! {
     /// Set while compiled code that ran out of engine stack runs a call
     /// here: its calls stay here too.
     static NO_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether compiled code may run a call here: not past its stack budget
+/// ([`coil_native_interp_pc`]) and not in a child task, whose calls may
+/// park, which compiled code cannot (until compiled parking).
+#[inline(always)]
+fn native_ok() -> bool {
+    !NO_NATIVE.get() && !rt::in_child_task()
 }
 
 /// From compiled code (a wasm package's) past its stack budget: run the body
@@ -753,7 +767,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 };
                 // A body with compiled code runs there, nested.
                 if let Some(entry) = callee.native
-                && !NO_NATIVE.get()
+                && native_ok()
             {
                     let mut words = held.to_vec();
                     words.resize(cf.params.len().max(words.len()), 0);

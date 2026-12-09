@@ -843,6 +843,32 @@ pub fn parks() -> bool {
     cfg!(target_family = "wasm") || *ON.get_or_init(|| std::env::var_os("COIL_NO_FIBERS").is_some())
 }
 
+thread_local! {
+    static IN_CHILD_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread runs a child task's call, which may park
+/// ([`parks`]): compiled wasm code, which cannot park, stays out of it and
+/// the interpreter runs the task (`docs/internals/wasm.md`, "Compiled code").
+pub fn in_child_task() -> bool {
+    IN_CHILD_TASK.with(std::cell::Cell::get)
+}
+
+/// [`in_child_task`] while it lives.
+pub(crate) struct ChildTask(bool);
+
+impl ChildTask {
+    pub(crate) fn enter(child: bool) -> Self {
+        Self(IN_CHILD_TASK.with(|c| c.replace(child)))
+    }
+}
+
+impl Drop for ChildTask {
+    fn drop(&mut self) {
+        IN_CHILD_TASK.with(|c| c.set(self.0));
+    }
+}
+
 /// [`NativeCtx::park`]: the call yielded.
 pub const PARK_YIELD: u64 = 1;
 /// The call's task waits, at this op.

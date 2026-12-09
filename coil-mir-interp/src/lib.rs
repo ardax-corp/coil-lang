@@ -316,14 +316,10 @@ pub fn install_section_mixed(bytes: &[u8], compiled: &HashMap<u32, machine::nati
 
 /// [`prepare`] for [`install_section_mixed`].
 pub fn prepare_mixed(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>, compiled: &HashMap<u32, machine::native::NativeEntryFn>, sites: Vec<NativeSite>) -> InterpProgram {
+    // The entries stay the interpreter's, which enters a body's compiled
+    // code where compiled code may run (`exec::native_ok`); `data` is the
+    // body, where `coil_native_defer_pc` finds its cleanup pad.
     let mut p = prepare_from(bodies, body_ids, None, compiled, sites);
-    for e in &mut p.entries {
-        // `data` stays the body: compiled code ignores it, and
-        // `coil_native_defer_pc` finds the body's cleanup pad there.
-        if let Some(&entry) = compiled.get(&e.pc) {
-            e.entry = entry;
-        }
-    }
     // A body only the interpreter refuses runs compiled.
     let missing: Vec<NativeEntry> = p
         .keep
