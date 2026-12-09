@@ -138,6 +138,12 @@ interpreter (`coil debug`) does not check the stop at loop headers, and
 the typechecker does not check a handler's captures for `Send` as it does
 a `spawn` closure's.
 
+E0123 ("defer will never run", a `defer` before an endless loop) is not
+reported in a program where any module names `signal::on` or
+`signal::on_each`: a handler's stop unwinds the loop and runs the defer.
+`Pipeline` scans every module's AST before checking
+(`control_flow::registers_signal_handlers`, `Checker::program_signal_handlers`).
+
 Foreign code (an `extern` call into C) is not interrupted. The stop lands
 when the call returns to Coil.
 
