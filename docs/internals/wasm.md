@@ -53,9 +53,11 @@ Known features: `sockets`, `symlinks`, `ffi`, `processes`, `threads` (threads th
 
 `coil package --target wasm32-wasip1 app.coil` writes `app.wasm`: one
 module that runs the program under any WASI preview 1 host
-(`wasmtime app.wasm`, `node` with `node:wasi`, a browser shim). There is no
-wasm code generator: the module is `coil-embed` built for `wasm32-wasip1`,
-which runs the program's MIR on the interpreter, with the program inside it.
+(`wasmtime app.wasm`, `node` with `node:wasi`, a browser shim). The module
+is `coil-embed` built for `wasm32-wasip1`, which runs the program's MIR on
+the interpreter, with the program inside it; with `COIL_WASM_CODEGEN=1` the
+program's bodies are also compiled to wasm functions ("Compiled code"
+below).
 What differs from a native build is the table above (no FFI, sockets, child
 processes or OS threads; files only where the host preopens them).
 
@@ -85,5 +87,55 @@ processes or OS threads; files only where the host preopens them).
   refused for this target; a program that makes FFI calls packages with a note
   and fails at the call.
 - CI's `wasm` job packages a cross-section of `examples/` and compares each
-  module's output under Node with native `coil`
-  (`scripts/wasm_package_smoke.sh`).
+  module's output under Node with native `coil`, once interpreted and once
+  compiled (`scripts/wasm_package_smoke.sh`).
+
+## Compiled code
+
+`COIL_WASM_CODEGEN=1 coil package --target wasm32-wasip1` compiles the
+program's MIR to wasm (`coil-wasm`, #3167): one wasm function per body,
+merged into the runner. It is opt-in until a parity cell runs the corpus on
+it; `COIL_WASM_REFUSALS=1` lists the bodies left to the interpreter, and why.
+
+- **One more backend of the native ABI.** Compiled code calls the runtime's
+  `coil_native_*` helpers, which the runner exports, with the call's
+  `NativeCtx` as the first argument; a helper that stops the call sets
+  `NativeCtx::bail`, which the code checks after the call and leaves through
+  its bail exit (`coil_native_unwind` with the op's site, then zeros), as
+  native code does. No wasm exception handling. Words are `i64` locals, a
+  `float` on its bits; a body that returns two words returns two values
+  (multi-value), and a tail call is `return_call`. The words a helper takes
+  through a pointer go on the runner's shadow stack (`__stack_pointer`,
+  exported by `coil-embed/build.rs`), as do a body's `defer` homes.
+- **Control flow** is structured from the CFG as Ramsey's "Beyond Relooper":
+  reverse postorder, dominator tree, loop headers and merge nodes, φ copies
+  on each edge through temporaries. A body with irreducible flow runs on the
+  interpreter.
+- **Merging, not linking.** `coil_wasm::compile` reads the runner (its
+  types, imports, function table, globals and exports) and appends the
+  functions after its own, so no index moves: per body its function and an
+  entry wrapper of the runtime's `NativeEntryFn` type `(ctx, *const u64) ->
+  u64`, which goes in the function table (grown to hold it), plus one global,
+  the stack budget. Context offsets come from the runner itself:
+  `machine::native::WASM_ABI`, exported as `COIL_WASM_ABI`, which packaging
+  reads from the runner's data, so they are the wasm32 build's.
+- **Mixed with the interpreter.** A body the emitter refuses runs on the
+  interpreter. Packaging writes a code table after the package (magic
+  `CWC1`: each compiled body's entry id and table index, then the panic sites
+  the code names) and its address in the runner's code slot
+  (`coil-wasm-cod:v1`). `coil_mir_interp::install_section_mixed` installs
+  those entries in place of the interpreter's, and the interpreter's direct
+  `Call` of a compiled body enters its code. Compiled code calls an
+  interpreted body through `coil_native_call_pc`. A panic in a compiled body
+  with `defer`s hands its homes to the body's cleanup pad, which runs on the
+  interpreter (`coil_native_defer_pc`).
+- **Stack.** An engine's stack overflow cannot be caught by the program, so
+  compiled code keeps a budget, `coil_wasm::STACK_BUDGET` (256 KiB, under
+  wasmtime's default 512 KiB), from which each call takes an estimate of its
+  frame. A call past it runs on the interpreter with every call it makes
+  (`coil_native_interp_pc`), whose frames are on the heap: a wasm package
+  recurses as deep as the interpreter does.
+- **Not compiled yet** (they run on the interpreter): generators and task
+  waits (compiled parking, a later step), vector loops and byte scans,
+  copy-on-write pins, code pointers and indirect calls, and other ops the
+  emitter does not have yet; `COIL_WASM_REFUSALS=1` names them.
