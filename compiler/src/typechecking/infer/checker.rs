@@ -162,6 +162,7 @@ impl Checker {
             program_method_effects: HashMap::new(),
             length_stability: Default::default(),
             program_finalizers_resize: None,
+            program_signal_handlers: false,
             current_module_id,
             host_grants: crate::HostGrants::deny_all(),
             dload_host_stems: Vec::new(),

@@ -313,6 +313,10 @@ pub struct Checker {
     /// Whole-compile "some `fn drop()` may resize an array" from the pipeline
     /// (every file in the use graph). `None` = this file is the program.
     pub(crate) program_finalizers_resize: Option<bool>,
+    /// Some module of the program registers a signal handler
+    /// ([`crate::typechecking::control_flow::registers_signal_handlers`]):
+    /// E0123 is not reported, since a stop runs those defers.
+    pub(crate) program_signal_handlers: bool,
     /// [`ModuleId`] for [`Self::current_module`].
     current_module_id: ModuleId,
 

@@ -141,6 +141,12 @@ are (E0119): the typechecker treats a call to `signal::on` or
 `signal::on_each` (by path or a `use` of it) as handing its handler
 argument to another thread (`UseKind::SignalCapture`).
 
+E0123 ("defer will never run", a `defer` before an endless loop) is not
+reported in a program where any module names `signal::on` or
+`signal::on_each`: a handler's stop unwinds the loop and runs the defer.
+`Pipeline` scans every module's AST before checking
+(`control_flow::registers_signal_handlers`, `Checker::program_signal_handlers`).
+
 Foreign code (an `extern` call into C) is not interrupted. The stop lands
 when the call returns to Coil.
 
