@@ -1,0 +1,44 @@
+// A `let` is in scope after its initializer, not in it: a local named after
+// a function can be initialized by calling that function (#3188).
+use tests::assert;
+
+fn total(int n) -> int {
+    return n * 2;
+}
+
+fn pair(int n) -> (int, int) {
+    return (n, n + 1);
+}
+
+test("let named after a function calls the function") {
+    let total = total(3);
+    assert!(total == 6);
+}
+
+test("the shadowing local is the value afterwards") {
+    let total = total(4) + total(1);
+    let t = total + 1;
+    assert!(t == 11);
+}
+
+test("a pair-returning function shadowed by its result") {
+    let pair = pair(5);
+    let (a, b) = pair;
+    assert!(a == 5);
+    assert!(b == 6);
+}
+
+test("let x = x + 1 reads the outer x") {
+    let x = 3;
+    let x = x + 1;
+    assert!(x == 4);
+}
+
+test("an inner block shadows with the outer value") {
+    let n = 10;
+    {
+        let n = n * 2;
+        assert!(n == 20);
+    }
+    assert!(n == 10);
+}
