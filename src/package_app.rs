@@ -1127,11 +1127,33 @@ fn package_wasm(
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
     add_native_mir(pipeline, &mut program, bodies);
+    let runner_bytes = match crate::package_wasm::read_runner(&runner_path) {
+        Ok(r) => r,
+        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+    };
+    // Compiled code (`docs/internals/wasm.md`, "Compiled code"): opt-in
+    // until the wasm parity cell runs the corpus on it.
+    let (runner_bytes, code) = if std::env::var_os("COIL_WASM_CODEGEN").is_some_and(|v| v == "1") {
+        match coil_wasm::compile(&runner_bytes, &program.native_mir) {
+            Ok(c) => {
+                if std::env::var_os("COIL_WASM_REFUSALS").is_some() {
+                    for (name, why) in &c.refused {
+                        eprintln!("note: `{name}` runs on the interpreter: {why}");
+                    }
+                }
+                eprintln!("compiled {} bodies to wasm; {} run on the interpreter", c.compiled, c.refused.len());
+                (c.module, c.table)
+            }
+            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("wasm code for the package failed ({e})")),
+        }
+    } else {
+        (runner_bytes, Vec::new())
+    };
     let archive = payload_bytes(pipeline, &program);
     let package = append_package_payload_with_natives(&[], &archive, None, flags, ARCHIVE_VERSION);
-    let module = match crate::package_wasm::package_module(&runner_path, &package) {
+    let module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code) {
         Ok(m) => m,
-        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display())),
     };
     if let Err(e) = fs::write(output, &module) {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
