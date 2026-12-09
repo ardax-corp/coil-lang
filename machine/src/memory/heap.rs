@@ -1290,6 +1290,12 @@ impl Heap {
         self.slab.remote_frees_due()
     }
 
+    /// A `drop` (or a generator's close) waits for the next safepoint.
+    #[inline]
+    pub fn drops_due(&self) -> bool {
+        !self.rc_due.is_empty()
+    }
+
     pub fn safepoint_due(&self) -> bool {
         !self.rc_due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
     }

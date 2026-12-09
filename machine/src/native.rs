@@ -1934,7 +1934,10 @@ pub unsafe extern "C" fn coil_native_rc(ctx: *mut NativeCtx, word: u64, dec: u64
     };
     let w = common::Value::from(word);
     match dec {
-        0 => heap.rc_retain(w),
+        0 => {
+            heap.rc_retain(w);
+            return 0;
+        }
         // An inline decrement found the last owner of a typed object word:
         // no slot search.
         3 => {
@@ -1943,6 +1946,12 @@ pub unsafe extern "C" fn coil_native_rc(ctx: *mut NativeCtx, word: u64, dec: u64
         _ => {
             heap.rc_drop(w);
         }
+    }
+    // A last owner that owed a `drop` left it due: the body's next poll
+    // (its return, #3209) or safepoint runs it.
+    if heap.drops_due() {
+        // SAFETY: `ctx` is the call's live context.
+        unsafe { (*ctx).gc_due = 1 };
     }
     0
 }
