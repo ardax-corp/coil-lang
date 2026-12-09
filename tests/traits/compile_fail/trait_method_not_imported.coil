@@ -1,0 +1,14 @@
+// @expected E0101 — `contains` on a `Vec<int>` comes from
+// `collections::vec::VecEq`. Importing `VecOps` from the same module loads
+// `VecEq` too, but a method call still needs its own trait imported, so
+// whether it resolves does not depend on what else the program loads (#3220).
+use collections::vec::VecOps;
+
+fn has_one(Vec<int> xs) -> bool {
+    return xs.contains(1);
+}
+
+fn main() {
+    let xs: Vec<int> = [1, 2];
+    let _ = has_one(xs.map(fn (int x) => x));
+}
