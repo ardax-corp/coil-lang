@@ -2,6 +2,8 @@
 // run on the interpreter (docs/internals/wasm.md, "Compiled code"), so a
 // wasm package reaches the depth native code does. A `defer` runs on the
 // way out of a panic in compiled code.
+//
+// @output (not checked: panics with an integer overflow after printing 200000)
 use io::sync::print;
 use string::format;
 
