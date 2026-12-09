@@ -42,13 +42,48 @@ const PAYLOAD_NONE: (u32, u32) = (u32::from_le_bytes(*b"LIOC"), u32::MAX);
 #[cfg(target_family = "wasm")]
 static PAYLOAD: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-pkg:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
 
+/// Where the program's compiled code is described (`coil_wasm::CodeTable`):
+/// packaging writes its address and length here when it compiled any body,
+/// and leaves [`PAYLOAD_NONE`] when every body runs on the interpreter.
+#[cfg(target_family = "wasm")]
+static CODE: PayloadSlot = PayloadSlot { magic: *b"coil-wasm-cod:v1", at: PAYLOAD_NONE.0, len: PAYLOAD_NONE.1 };
+
+/// The compiled bodies' entries by entry id, and their panic sites, from the
+/// table at `table` (`coil_wasm::CodeTable`'s layout).
+#[cfg(target_family = "wasm")]
+fn compiled_code(table: &[u8]) -> Option<(std::collections::HashMap<u32, machine::native::NativeEntryFn>, Vec<machine::native::NativeSite>)> {
+    let word = |i: usize| table.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")));
+    if table.get(..4)? != b"CWC1" || word(1)? != 1 {
+        return None;
+    }
+    let (n, n_sites) = (word(2)? as usize, word(3)? as usize);
+    let mut entries = std::collections::HashMap::with_capacity(n);
+    for i in 0..n {
+        let (pc, index) = (word(4 + 2 * i)?, word(5 + 2 * i)?);
+        // SAFETY: packaging put a function of the entry's type at this index
+        // of the function table, and a wasm function pointer is its index.
+        let entry = unsafe { std::mem::transmute::<usize, machine::native::NativeEntryFn>(index as usize) };
+        entries.insert(pc, entry);
+    }
+    let base = 4 + 2 * n;
+    let mut sites = Vec::with_capacity(n_sites);
+    for i in 0..n_sites {
+        let w = |k: usize| word(base + 5 * i + k);
+        sites.push(machine::native::NativeSite { body_id: w(0)?, loc: common::DebugLoc { file: w(1)?, start_byte: w(2)?, end_byte: w(3)?, scope: w(4)? } });
+    }
+    Some((entries, sites))
+}
+
 #[cfg(target_family = "wasm")]
 fn main() {
     std::hint::black_box(RUNNER_MARKER);
     std::hint::black_box(&PAYLOAD.magic);
+    std::hint::black_box(&CODE.magic);
     // Packaging changes these after the build: never fold them.
     let at = unsafe { std::ptr::read_volatile(&PAYLOAD.at) };
     let len = unsafe { std::ptr::read_volatile(&PAYLOAD.len) };
+    let code_at = unsafe { std::ptr::read_volatile(&CODE.at) };
+    let code_len = unsafe { std::ptr::read_volatile(&CODE.len) };
     if (at, len) == PAYLOAD_NONE {
         eprintln!("coil-embed: not a packaged program (use `coil package --target wasm32-wasip1` to build one)");
         exit(1);
@@ -57,7 +92,24 @@ fn main() {
     // the initial heap, which nothing else uses.
     let data = unsafe { std::slice::from_raw_parts(at as usize as *const u8, len as usize) };
     let exe = std::env::args().next().unwrap_or_else(|| "program.wasm".to_string());
-    match coil_cli::run_package_in_memory(data, exe.into(), coil_mir_interp::install_section) {
+    let compiled = if (code_at, code_len) == PAYLOAD_NONE {
+        None
+    } else {
+        // SAFETY: as for the package, which this table follows.
+        let table = unsafe { std::slice::from_raw_parts(code_at as usize as *const u8, code_len as usize) };
+        match compiled_code(table) {
+            Some(c) => Some(c),
+            None => {
+                eprintln!("coil-embed: the packaged program's code table is corrupt");
+                exit(1);
+            }
+        }
+    };
+    let install = move |bytes: &[u8]| match compiled {
+        Some((entries, sites)) => coil_mir_interp::install_section_mixed(bytes, &entries, sites),
+        None => coil_mir_interp::install_section(bytes),
+    };
+    match coil_cli::run_package_in_memory(data, exe.into(), install) {
         Some(panicked) => exit(if panicked { 1 } else { 0 }),
         None => {
             eprintln!("coil-embed: the packaged program is corrupt");
