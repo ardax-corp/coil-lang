@@ -2745,6 +2745,48 @@ pub unsafe extern "C" fn coil_native_int_op(ctx: *mut NativeCtx, op: u64, a: i64
     }
 }
 
+/// `CowPin` for compiled wasm code: [`cow_pin`].
+///
+/// # Safety
+/// As [`cow_pin`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_cow_pin(ctx: *mut NativeCtx, word: u64) -> u64 {
+    unsafe { cow_pin(ctx, word) }
+}
+
+/// `CowUnpin` for compiled wasm code: [`cow_unpin`]. Returns `0`.
+///
+/// # Safety
+/// As [`cow_unpin`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_cow_unpin(ctx: *mut NativeCtx, word: u64, saved: u64) -> u64 {
+    unsafe { cow_unpin(ctx, word, saved) };
+    0
+}
+
+/// [`cow_report_mark`] for compiled wasm code: `u64::MAX` when no copy
+/// report is on.
+///
+/// # Safety
+/// As [`cow_report_mark`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_cow_mark(ctx: *mut NativeCtx) -> u64 {
+    unsafe { cow_report_mark(ctx) }.unwrap_or(u64::MAX)
+}
+
+/// [`cow_report_note`] for compiled wasm code, after a copy-on-write op
+/// at `site`, of a `mark` that [`coil_native_cow_mark`] gave. Returns `0`.
+///
+/// # Safety
+/// As [`cow_report_note`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_cow_note(ctx: *mut NativeCtx, mark: u64, site: u64) -> u64 {
+    if mark != u64::MAX {
+        unsafe { cow_report_note(ctx, mark, site as u32) };
+    }
+    0
+}
+
 /// [`coil_native_int_op`]'s operations.
 pub const WASM_INT_MUL: u64 = 0;
 pub const WASM_INT_DIV: u64 = 1;
