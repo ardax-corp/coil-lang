@@ -163,6 +163,12 @@ impl Code {
     pub fn raw(&mut self, op: u8) -> &mut Self {
         self.op(op)
     }
+    /// `memory.copy` in memory 0: `(dest, src, bytes)`.
+    pub fn memory_copy(&mut self) -> &mut Self {
+        self.fc(10);
+        self.b.extend_from_slice(&[0, 0]);
+        self
+    }
     /// A `0xfc`-prefixed instruction ([`TRUNC_SAT_F64_S_I64`] is one).
     pub fn fc(&mut self, sub: u32) -> &mut Self {
         self.b.push(0xfc);
@@ -180,6 +186,7 @@ pub const I32_GE_U: u8 = 0x4f;
 pub const I32_LE_U: u8 = 0x4d;
 pub const I32_AND: u8 = 0x71;
 pub const I32_OR: u8 = 0x72;
+pub const I32_MUL: u8 = 0x6c;
 pub const I32_SHL: u8 = 0x74;
 pub const I64_EQ: u8 = 0x51;
 pub const I64_NE: u8 = 0x52;

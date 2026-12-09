@@ -41,6 +41,7 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_free_early", &[P, W, W], &[W]),
         ("coil_native_index", &[P, W, W], &[W]),
         ("coil_native_view", &[W, W, P], &[W]),
+        ("coil_native_inline_image", &[W, W, W, W, P], &[W]),
         ("coil_native_store_index", &[P, W, W, W], &[W]),
         ("coil_native_len", &[W], &[W]),
         ("coil_native_set_field", &[P, W, W, W], &[W]),
@@ -68,6 +69,10 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
     ]
 };
 
+/// The most code one body may have: V8 refuses a function of more than
+/// 7,654,321 bytes.
+const MAX_BODY_BYTES: usize = 6_000_000;
+
 /// What every body's code may refer to.
 pub struct Env {
     pub helpers: HashMap<&'static str, u32>,
@@ -85,6 +90,9 @@ pub struct Env {
     pub unit_enums: u32,
     /// A header's flags byte (`HEADER_FLAGS_OFFSET`).
     pub header_flags: u32,
+    /// What inline allocation reads ([`alloc_at`]): the context's counts
+    /// and cursors, then `HeapCounts` and `Bump` offsets.
+    pub alloc: [u32; 12],
     /// The runner's `machine::native::WASM32_LAYOUT`.
     pub layout: [u32; machine::native::WASM_LAYOUT_LEN],
     pub depth: u32,
@@ -241,6 +249,9 @@ pub struct Lower<'a> {
     /// dropped when the value is set again or after any call, which may
     /// move the array's storage.
     views: HashMap<ValueId, View>,
+    /// An `i32` local counting the calls made, when the body has views:
+    /// one add per call drops every view.
+    calls: Option<u32>,
     words: usize,
     site_pc: Option<u32>,
     /// The body's entry id.
@@ -281,6 +292,22 @@ mod lay {
     pub const P_SPILL_LEN_AT: usize = 18;
 }
 
+/// Indexes in [`Env::alloc`].
+mod alloc_at {
+    pub const CTX_COUNTS: usize = 0;
+    pub const CTX_BUMPS: usize = 1;
+    pub const GATE: usize = 2;
+    pub const FIN_WORDS: usize = 3;
+    pub const FIN_LEN: usize = 4;
+    pub const ALLOC_BYTES: usize = 5;
+    pub const LIVE_COUNT: usize = 6;
+    pub const BUMP_NEXT: usize = 7;
+    pub const BUMP_END: usize = 8;
+    pub const BUMP_FREE: usize = 9;
+    pub const FREE_LINK: usize = 10;
+    pub const BUMP_BYTES: usize = 11;
+}
+
 /// Which products [`Lower::product_view`] reads in place.
 #[derive(Clone, Copy, PartialEq)]
 enum Products {
@@ -295,6 +322,8 @@ struct View {
     state: u32,
     ptr: u32,
     len: u32,
+    /// [`Lower::calls`] when it was taken: a call since drops it.
+    taken: u32,
 }
 
 /// [`View::state`]: not taken (a local's zero).
@@ -366,13 +395,14 @@ impl<'a> Lower<'a> {
                 if let MirInst::Index { array, .. } | MirInst::StoreIndex { array, .. } | MirInst::ArrayLen { array, .. } = i
                     && !views.contains_key(array)
                 {
-                    let v = View { state: alloc(enc::I32, &mut locals), ptr: alloc(enc::I32, &mut locals), len: alloc(enc::I64, &mut locals) };
+                    let v = View { state: alloc(enc::I32, &mut locals), ptr: alloc(enc::I32, &mut locals), len: alloc(enc::I64, &mut locals), taken: alloc(enc::I32, &mut locals) };
                     views.insert(*array, v);
                 }
             }
         }
+        let calls = (!views.is_empty()).then(|| alloc(enc::I32, &mut locals));
         let homes = (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32));
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), locals })
+        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), locals })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -395,8 +425,8 @@ impl<'a> Lower<'a> {
 
     /// Drop every view: a call may have moved an array's storage.
     fn drop_views(&mut self) {
-        for view in self.views.values() {
-            self.c.i32_const(VIEW_NONE).local_set(view.state);
+        if let Some(n) = self.calls {
+            self.c.local_get(n).i32_const(1).i32_add().local_set(n);
         }
     }
 
@@ -406,7 +436,10 @@ impl<'a> Lower<'a> {
     fn take_view(&mut self, array: ValueId, store: bool) {
         let view = self.views[&array];
         let want = if store { VIEW_STORE } else { VIEW_LOAD };
-        self.c.local_get(view.state).i32_const(want).raw(enc::I32_LT_U).if_();
+        let calls = self.calls.expect("a body with views counts its calls");
+        self.c.local_get(view.state).i32_const(want).raw(enc::I32_LT_U);
+        self.c.local_get(view.taken).local_get(calls).raw(enc::I32_NE).raw(enc::I32_OR).if_();
+        self.c.local_get(calls).local_set(view.taken);
         let sp = self.env.sp;
         self.c.global_get(sp).i32_const(16).i32_sub().local_tee(self.spt).global_set(sp);
         self.get(array);
@@ -623,6 +656,110 @@ impl<'a> Lower<'a> {
         self.c.end();
     }
 
+    /// Allocate a nursery object of one fixed shape in place: an enum
+    /// variant with `n` payload words `elems` (`instance` false, `id` its
+    /// tag) or an instance of class `id` with `n` fields, `kinds` their
+    /// packed kinds. Leaves `1` in `u1` and the object in `t0` when it did,
+    /// `0` in `u1` when the helper must (no inline layout for the shape,
+    /// the nursery gate closed, a class with a `drop`, a spent chunk with
+    /// no freed slot). The shape's layout comes from the runtime at the
+    /// site's first run (`coil_native_inline_image`) and stays in the
+    /// code table's data: `[state, class, slot, size, words_at, image..]`,
+    /// state `1` inline, `2` not.
+    fn inline_alloc(&mut self, instance: bool, id: u32, kinds: u32, n: usize, elems: &[ValueId], owned: u32) {
+        use alloc_at as a;
+        let e = self.env;
+        let rec = e.data_at + 8 * self.data.len() as u32;
+        self.data.extend(std::iter::repeat_n(0, 5 + machine::native::WASM_IMAGE_WORDS));
+        let (at, ok, cnt, cur) = (self.u0, self.u1, self.u2, self.u3);
+        // The site's first run asks the runtime.
+        self.c.i32_const(rec as i32).i64_load(0).i64_eqz().if_();
+        self.c.i32_const(rec as i32).i64_const(2);
+        self.c.i64_const(i64::from(instance)).i64_const(i64::from(id)).i64_const(i64::from(kinds)).i64_const(n as i64).i32_const(rec as i32 + 8);
+        self.c.call(e.helpers["coil_native_inline_image"]);
+        self.c.raw(enc::I64_SUB).i64_store(0);
+        self.c.end();
+        self.c.i32_const(0).local_set(ok);
+        self.c.block();
+        self.c.i32_const(rec as i32).i64_load(0).i64_const(1).raw(enc::I64_NE).br_if(0);
+        self.ctx();
+        self.c.i32_load(e.alloc[a::CTX_COUNTS]).local_tee(cnt).i32_eqz().br_if(0);
+        self.c.local_get(cnt).i64_load(e.alloc[a::GATE]).i64_eqz().br_if(0);
+        // A class with a `drop` stays out of the nursery: the helper
+        // allocates it old and lists it.
+        if instance {
+            let word = i64::from(id / 64);
+            self.c.local_get(cnt).i64_load(e.alloc[a::FIN_LEN]).i64_const(word).raw(enc::I64_GT_U).if_();
+            self.c.local_get(cnt).i64_load(e.alloc[a::FIN_WORDS]).raw(enc::I32_WRAP_I64).i64_load((word * 8) as u32);
+            self.c.i64_const(1_i64 << (id % 64)).raw(enc::I64_AND).i64_eqz().i32_eqz().br_if(1);
+            self.c.end();
+        }
+        self.ctx();
+        self.c.i32_load(e.alloc[a::CTX_BUMPS]);
+        self.c.i32_const(rec as i32).i32_load(8).i32_const(e.alloc[a::BUMP_BYTES] as i32).raw(enc::I32_MUL).i32_add().local_set(cur);
+        // The bump pointer first; when its chunk is spent, a slot freed
+        // early since the last minor, else the helper.
+        self.c.local_get(cur).i64_load(e.alloc[a::BUMP_NEXT]).local_tee(self.t0);
+        self.c.i32_const(rec as i32).i64_load(16).raw(enc::I64_ADD).local_tee(self.t1);
+        self.c.local_get(cur).i64_load(e.alloc[a::BUMP_END]).raw(enc::I64_LE_U).if_();
+        self.c.local_get(cur).local_get(self.t1).i64_store(e.alloc[a::BUMP_NEXT]);
+        self.c.else_();
+        self.c.local_get(cur).i64_load(e.alloc[a::BUMP_FREE]).local_tee(self.t0).i64_eqz().br_if(1);
+        self.c.local_get(cur).local_get(self.t0).raw(enc::I32_WRAP_I64).i64_load(e.alloc[a::FREE_LINK]).i64_store(e.alloc[a::BUMP_FREE]);
+        self.c.end();
+        self.c.local_get(self.t0).raw(enc::I32_WRAP_I64).local_tee(at);
+        self.c.i32_const(rec as i32 + 40).i32_const(rec as i32).i32_load(16).memory_copy();
+        // The payload words, after the image's first payload word.
+        self.c.local_get(at).i32_const(rec as i32).i32_load(32).i32_const(3).raw(enc::I32_SHL).i32_add().local_set(at);
+        for (k, v) in elems.iter().enumerate() {
+            self.c.local_get(at);
+            self.get(*v);
+            self.c.i64_store(8 * k as u32);
+        }
+        for (off, by) in [(a::ALLOC_BYTES, None), (a::LIVE_COUNT, Some(1))] {
+            self.c.local_get(cnt).local_get(cnt).i32_load(e.alloc[off]);
+            match by {
+                Some(b) => {
+                    self.c.i32_const(b);
+                }
+                None => {
+                    self.c.i32_const(rec as i32).i32_load(24);
+                }
+            }
+            self.c.i32_add().i32_store(e.alloc[off]);
+        }
+        self.c.i32_const(1).local_set(ok);
+        self.c.end();
+        // Each payload word that names an object gains an owner, as the
+        // runtime's allocation counts them, but for one the frame's owner
+        // moves into.
+        if !instance && !elems.is_empty() {
+            self.c.local_get(ok).if_();
+            for (k, v) in elems.iter().enumerate() {
+                let word_kind = if k < 16 { ((kinds >> (2 * k)) & 3) as u8 } else { common::WORD_UNKNOWN };
+                let vt = ty_of(self.f, *v);
+                if matches!(word_kind, common::WORD_SCALAR | common::WORD_BYTE) || matches!(vt, MirTy::F64 | MirTy::Bool) || (k < 32 && owned & (1 << k) != 0) {
+                    continue;
+                }
+                let l = self.l(*v);
+                if counted_inline(vt) {
+                    self.rc_inline(l, false);
+                } else {
+                    let scratch = self.u3;
+                    self.in_span(l, scratch);
+                    self.c.if_();
+                    self.ctx();
+                    self.c.local_get(l).i64_const(0);
+                    self.call_helper("coil_native_rc");
+                    self.c.drop_().end();
+                }
+            }
+            // `rc_inline` used `u1`: the allocation went inline here.
+            self.c.i32_const(1).local_set(ok);
+            self.c.end();
+        }
+    }
+
     /// Push whether slot `index` is in the [`Self::product_view`] taken.
     fn has_slot(&mut self, index: u32) {
         self.c.i32_const(index as i32).local_get(self.u1).raw(enc::I32_LT_U);
@@ -710,6 +847,9 @@ impl<'a> Lower<'a> {
             out.push(t);
         }
         out.extend_from_slice(&self.c.b);
+        if out.len() > MAX_BODY_BYTES {
+            return Err(format!("a body of {} bytes of wasm code (engines take at most about 7 MB)", out.len()));
+        }
         Ok(out)
     }
 
@@ -1339,6 +1479,25 @@ impl<'a> Lower<'a> {
                     MirAllocKind::Enum { tag } if elems.is_empty() && (*tag as usize) < machine::UNIT_ENUM_FAST && !matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => Some(*tag),
                     _ => None,
                 };
+                // A fixed-size nursery object: bumped from its class's
+                // cursor and filled from its image, as native code does.
+                let shape = match kind {
+                    _ if matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => None,
+                    MirAllocKind::Enum { tag } if (1..=4).contains(&elems.len()) => Some((false, *tag, elems.len())),
+                    MirAllocKind::Object { type_id, nfields } if elems.is_empty() && *type_id != 0 && (1..=4).contains(nfields) => Some((true, *type_id, *nfields as usize)),
+                    _ => None,
+                };
+                if let Some((instance, id, n)) = shape {
+                    let owned = match inst {
+                        MirInst::AllocAt { owned, .. } => *owned,
+                        _ => 0,
+                    };
+                    self.inline_alloc(instance, id, (extra >> 32) as u32, n, elems, owned);
+                    self.c.local_get(self.u1).if_();
+                    self.c.local_get(self.t0);
+                    self.set(*dest);
+                    self.c.else_();
+                }
                 if let Some(tag) = unit {
                     self.c.i64_const(0).local_set(self.t0);
                     self.ctx();
@@ -1360,6 +1519,7 @@ impl<'a> Lower<'a> {
                     self.set(*dest);
                     self.c.end();
                 }
+                let inline = shape.is_some();
                 if let MirInst::AllocAt { owned, .. } = inst {
                     for (i, e) in elems.iter().enumerate() {
                         if i < 32 && owned & (1 << i) != 0 {
@@ -1370,6 +1530,9 @@ impl<'a> Lower<'a> {
                             self.c.drop_();
                         }
                     }
+                }
+                if inline {
+                    self.c.end();
                 }
             }
             MirInst::HomeLoad { dest, home } => {
