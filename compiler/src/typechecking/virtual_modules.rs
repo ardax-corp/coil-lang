@@ -1007,6 +1007,7 @@ impl VirtualModules {
                 ("signal_remove", common::SIGNAL_REMOVE_NATIVE),
                 ("signal_stopping", common::SIGNAL_STOPPING_NATIVE),
                 ("signal_number", common::SIGNAL_NUMBER_NATIVE),
+                ("signal_disposition", common::SIGNAL_DISPOSITION_NATIVE),
             ]),
         );
 

@@ -4,6 +4,7 @@
 // `machine/src/process.rs`. Starting a program needs `--allow-exec`.
 use prelude::process::{process_spawn, process_take_pipe, process_wait, process_try_wait, process_output, process_kill, process_signal, process_pid, process_release};
 use io::{IoError, Stream};
+use signal::Signal;
 
 /// Where a child's standard stream goes.
 #[repr(int)]
@@ -390,7 +391,7 @@ impl Child {
     /// `Err(ProcessError::Io(IoError::InvalidInput))` for a child that was
     /// already waited for.
     pub fn terminate() -> Result<unit, ProcessError> {
-        return self.signal(15);
+        return self.signal(Signal::Terminate);
     }
 
     /// Interrupts the child as Ctrl+C would: `SIGINT` on Unix; on Windows a
@@ -403,19 +404,23 @@ impl Child {
     /// already waited for, and on Windows for a child in this program's own
     /// console process group.
     pub fn interrupt() -> Result<unit, ProcessError> {
-        return self.signal(2);
+        return self.signal(Signal::Interrupt);
     }
 
-    /// Sends POSIX signal `sig` (15 is `SIGTERM`, 2 `SIGINT`) to the child.
-    /// On Windows only 15 and 9 (end it, as `kill`) and 2 and 3 (Ctrl+Break,
-    /// as `interrupt`) are known.
+    /// Sends `sig` to the child (`Signal::Other(n)` for any other number).
+    /// On Windows only `Terminate` and `Other(9)` (end it, as `kill`) and
+    /// `Interrupt` and `Quit` (Ctrl+Break, as `interrupt`) are known.
     ///
     /// # Errors
     ///
     /// `Err(ProcessError::Io(IoError::InvalidInput))` for a child that was
-    /// already waited for and for an unknown signal.
-    pub fn signal(int sig) -> Result<unit, ProcessError> {
-        return match process_signal(self.__id, sig) {
+    /// already waited for and for a signal this platform does not have.
+    pub fn signal(Signal sig) -> Result<unit, ProcessError> {
+        let n = sig.number();
+        if n < 0 {
+            raise ProcessError::Io(IoError::InvalidInput);
+        }
+        return match process_signal(self.__id, n) {
             Result::Ok(_) => (),
             Result::Err(e) => raise ProcessError::Io(e),
         };

@@ -2,7 +2,7 @@
 // or another signal, and stop it cleanly, its `defer`s run. Embedded in
 // the compiler as module `signal`; the natives are in
 // `machine/src/signals.rs` (docs/internals/signals.md).
-use prelude::signal::{signal_on, signal_remove, signal_stopping, signal_number};
+use prelude::signal::{signal_on, signal_remove, signal_stopping, signal_number, signal_disposition};
 
 /// A signal a handler can be registered for. Windows has only
 /// `Interrupt` (Ctrl+C), `Quit` (Ctrl+Break), `Hangup` (the console
@@ -53,6 +53,17 @@ impl Signal {
             Continue => signal_number(10),
             Other(n) => n,
         };
+    }
+
+    /// The exit status a shell reports for a process this signal ended:
+    /// `128 + number()` (`130` for `Interrupt`), or `-1` when this platform
+    /// has no such signal.
+    pub fn exit_code() -> int {
+        let n = self.number();
+        if n < 0 {
+            return -1;
+        }
+        return 128 + n;
     }
 }
 
@@ -171,16 +182,86 @@ fn on(Signal sig, fn(Signal) -> Action handler) -> Result<Handler, SignalError> 
         n,
         fn (int got) use (handler) => __action_code(handler(from_number(got))),
     );
-    if token == -1 {
-        return Result::Err(SignalError::Forbidden);
-    }
-    if token == -3 {
-        return Result::Err(SignalError::InUse);
-    }
     if token < 0 {
-        return Result::Err(SignalError::Unsupported);
+        return Result::Err(__error(token));
     }
     return Result::Ok(new Handler(token));
+}
+
+/// Run `handler` for each of `sigs`, as `on` does for one: the handlers,
+/// in the order of `sigs`. When one cannot be registered, the ones before
+/// it are removed again and its error is returned.
+///
+/// # Errors
+///
+/// As `on`, for the first signal that fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// use signal::{Signal, Action};
+/// fn main() {
+///     signal::on_each([Signal::Interrupt, Signal::Terminate], fn (Signal s) => Action::Exit(0))?;
+/// }
+/// ```
+fn on_each(Vec<Signal> sigs, fn(Signal) -> Action handler) -> Result<Vec<Handler>, SignalError> {
+    let out: Vec<Handler> = Vec::new();
+    for sig in sigs {
+        match on(sig, handler) {
+            Result::Ok(h) => out.push(h),
+            Result::Err(e) => {
+                for h in out {
+                    h.remove();
+                }
+                return Result::Err(e);
+            },
+        }
+    }
+    return Result::Ok(out);
+}
+
+/// Remove every handler of `sig`, then let the OS discard it: the program
+/// goes on as if it never came. `Signal::Child` ignored on Unix also means
+/// ended children are not kept for `Child::wait`.
+///
+/// # Errors
+///
+/// As `on`: `Forbidden`, `Unsupported`, or `InUse` when something other
+/// than Coil handles the signal.
+fn ignore(Signal sig) -> Result<unit, SignalError> {
+    return __set(sig, true);
+}
+
+/// Remove every handler of `sig` and give it its default action back (for
+/// `Interrupt` and `Terminate`, ending the program at once).
+///
+/// # Errors
+///
+/// As `ignore`.
+fn reset(Signal sig) -> Result<unit, SignalError> {
+    return __set(sig, false);
+}
+
+fn __set(Signal sig, bool ignore) -> Result<unit, SignalError> {
+    let n = sig.number();
+    if n < 0 {
+        return Result::Err(SignalError::Unsupported);
+    }
+    let code = signal_disposition(n, ignore);
+    if code < 0 {
+        return Result::Err(__error(code));
+    }
+    return Result::Ok(());
+}
+
+fn __error(int code) -> SignalError {
+    if code == -1 {
+        return SignalError::Forbidden;
+    }
+    if code == -3 {
+        return SignalError::InUse;
+    }
+    return SignalError::Unsupported;
 }
 
 /// Whether a handler stopped the program and it is unwinding: a long

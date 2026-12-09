@@ -20,3 +20,9 @@ fn signal_stopping() -> bool {}
 /// This platform's number for the `Signal` variant at index `kind`, or
 /// `-1`. Low-level: use `Signal::number`.
 fn signal_number(int kind) -> int {}
+
+/// Drops every handler of signal number `sig`, then has the OS ignore it
+/// (`ignore` true) or give it its default action. `0`, or `-1`
+/// (forbidden), `-2` (unsupported), `-3` (in use). Low-level: use
+/// `signal::ignore` and `signal::reset`.
+fn signal_disposition(int sig, bool ignore) -> int {}

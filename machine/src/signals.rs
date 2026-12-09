@@ -148,6 +148,25 @@ pub fn deliver(sig: i32) -> bool {
     true
 }
 
+/// Drop every registration of `sig`, then have the OS ignore it (`ignore`)
+/// or give it its default action. A signal the host forwards keeps the
+/// disposition the host gave it; one the host installed a handler for is
+/// `InUse`. `io::tty`'s raw-mode restore counts as the default.
+pub fn set_disposition(sig: i32, ignore: bool) -> Result<(), SignalFail> {
+    os::check(sig)?;
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if reg.by_signal.remove(&sig).is_some() {
+        if let Some(i) = slot(sig) {
+            REGISTERED[i].store(false, Ordering::SeqCst);
+        }
+        os::uninstall(sig);
+    }
+    if forwarded(sig) {
+        return Ok(());
+    }
+    os::set_disposition(sig, ignore)
+}
+
 /// A host embeds the runtime (`machine::Embedded`): from now on a stop
 /// unwinds the Coil calls and leaves ending the process to the host.
 pub fn set_hosted() {
@@ -314,6 +333,20 @@ pub fn host_signal_remove(_heap: &mut crate::memory::Heap, args: &[common::Value
     common::Value::default()
 }
 
+/// `signal_disposition(sig, ignore) -> int`: [`set_disposition`]; 0 or a
+/// negative `common::SIGNAL_FAIL_*`.
+pub fn host_signal_disposition(_heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
+    let sig = args.first().and_then(|v| i32::try_from(v.as_int()).ok());
+    let ignore = args.get(1).is_some_and(|v| v.as_bool());
+    let out = match sig.map_or(Err(SignalFail::Unsupported), |s| set_disposition(s, ignore)) {
+        Ok(()) => 0,
+        Err(SignalFail::Forbidden) => common::SIGNAL_FAIL_FORBIDDEN,
+        Err(SignalFail::Unsupported) => common::SIGNAL_FAIL_UNSUPPORTED,
+        Err(SignalFail::InUse) => common::SIGNAL_FAIL_IN_USE,
+    };
+    common::Value::from(out)
+}
+
 /// `signal_stopping() -> bool`: whether a handler asked the program to stop.
 pub fn host_signal_stopping(_heap: &mut crate::memory::Heap, _args: &[common::Value]) -> common::Value {
     common::Value::from(crate::thread::stopping())
@@ -333,6 +366,7 @@ pub const SIGNAL_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::SIGNAL_REMOVE_NATIVE, 1, host_signal_remove),
     (common::SIGNAL_STOPPING_NATIVE, 0, host_signal_stopping),
     (common::SIGNAL_NUMBER_NATIVE, 1, host_signal_number),
+    (common::SIGNAL_DISPOSITION_NATIVE, 2, host_signal_disposition),
 ];
 
 #[cfg(unix)]
@@ -519,6 +553,34 @@ mod os {
         COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
+    pub fn set_disposition(sig: i32, ignore: bool) -> Result<(), SignalFail> {
+        // SAFETY: plain sigaction calls on a checked signal number, under the
+        // registry lock.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+                return Err(SignalFail::Unsupported);
+            }
+            let h = old.sa_sigaction;
+            let tty = crate::tty::owns_signal_handler(h);
+            if h != libc::SIG_DFL && h != libc::SIG_IGN && !tty {
+                return Err(SignalFail::InUse);
+            }
+            // `io::tty`'s handler restores the terminal, then acts as the
+            // default does: keep it.
+            if !ignore && tty {
+                return Ok(());
+            }
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
+            libc::sigemptyset(&mut act.sa_mask);
+            if libc::sigaction(sig, &act, std::ptr::null_mut()) != 0 {
+                return Err(SignalFail::Unsupported);
+            }
+        }
+        Ok(())
+    }
+
     /// What the runtime's handler does, for a signal the host forwards.
     pub fn deliver(sig: i32) {
         on_signal(sig);
@@ -586,8 +648,12 @@ mod os {
         let Some(sig) = event_signal(event) else {
             return 0;
         };
-        if !super::is_registered(sig) || super::forwarded(sig) {
-            return 0; // the next handler (the host's, or the default: exit) runs
+        if super::forwarded(sig) {
+            return 0; // the host's handler runs
+        }
+        if !super::is_registered(sig) {
+            // Swallowed when ignored; else the next handler (the default: exit).
+            return i32::from(IGNORED[sig as usize].load(Ordering::SeqCst));
         }
         COUNTS[sig as usize].fetch_add(1, Ordering::Relaxed);
         if let Some(tx) = SENDER.get() {
@@ -621,6 +687,18 @@ mod os {
 
     pub fn count(sig: i32) -> u64 {
         COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    /// Console events the program ignores: the console handler swallows
+    /// them when no registration takes them.
+    static IGNORED: [std::sync::atomic::AtomicBool; 32] = [const { std::sync::atomic::AtomicBool::new(false) }; 32];
+
+    pub fn set_disposition(sig: i32, ignore: bool) -> Result<(), SignalFail> {
+        if ignore {
+            start_thread(); // installs the console handler
+        }
+        IGNORED[sig as usize].store(ignore, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Hand a signal the host forwards to the signal thread.
@@ -660,6 +738,9 @@ mod os {
         0
     }
     pub fn deliver(_sig: i32) {}
+    pub fn set_disposition(_sig: i32, _ignore: bool) -> Result<(), SignalFail> {
+        Err(SignalFail::Unsupported)
+    }
     pub fn reraise(_sig: i32) {}
 }
 
