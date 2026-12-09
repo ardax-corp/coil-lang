@@ -1066,6 +1066,10 @@ struct Plan {
     /// archive 8.2, [`pin_reach`]). The inline share of any other body leaves
     /// out its pinned path and the copy helper call that path makes.
     pins: HashSet<usize>,
+    /// Bodies that run the due `drop`s before they return
+    /// ([`drop_polls`]): a frame's last owner of a `drop` object runs it at
+    /// the end of its scope, not at whatever safepoint comes next (#3209).
+    drop_polls: HashSet<usize>,
     /// The program may make a C callback into coil ([`may_call_back`]):
     /// every extern call goes through the runtime, which roots the caller's
     /// words and reports a panic in the callback.
@@ -1459,9 +1463,10 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             refused.push((bodies[i].name.clone(), "calls a body native code cannot call".to_string()));
         }
     }
+    let drop_polls = drop_polls(bodies, &ok);
     let mut moves: HashSet<usize> = ok
         .iter()
-        .filter(|(i, _)| {
+        .filter(|(i, _)| drop_polls.contains(i) || {
                 bodies[**i].mir.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
                     matches!(
                         inst,
@@ -1484,7 +1489,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     }
     let mut may_gc: HashSet<usize> = ok
         .iter()
-        .filter(|(i, _)| bodies[**i].mir.blocks.iter().flat_map(|b| &b.insts).any(allocates))
+        .filter(|(i, _)| drop_polls.contains(i) || bodies[**i].mir.blocks.iter().flat_map(|b| &b.insts).any(allocates))
         .map(|(&i, _)| i)
         .collect();
     loop {
@@ -1513,7 +1518,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     let has_drops = bodies.iter().any(|b| b.name.ends_with("::drop") && b.mir.params.len() == 1);
     let mut runtime_reach: HashSet<usize> = ok
         .iter()
-        .filter(|(i, _)| bodies[**i].mir.blocks.iter().flat_map(|b| &b.insts).any(|inst| reaches_runtime(inst, has_drops)))
+        .filter(|(i, _)| drop_polls.contains(i) || bodies[**i].mir.blocks.iter().flat_map(|b| &b.insts).any(|inst| reaches_runtime(inst, has_drops)))
         .map(|(&i, _)| i)
         .collect();
     loop {
@@ -1546,7 +1551,22 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     let pins = pin_reach(bodies, &by_label);
     let ffi_callbacks = may_call_back(bodies);
     let shares = may_share(bodies);
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, ffi_callbacks, shares }
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares }
+}
+
+/// With a `drop` in the program, the bodies that decrement a frame's word
+/// (`RcDec`): a last owner there puts a `drop` object on the heap's due
+/// list, and the body runs it before it returns. They may run code, so
+/// they count as moving arrays and collecting. A program without a `drop`
+/// polls nowhere.
+fn drop_polls(bodies: &[NativeBody], ok: &HashMap<usize, Vec<usize>>) -> HashSet<usize> {
+    if !bodies.iter().any(|b| b.name.ends_with("::drop") && b.mir.params.len() == 1) {
+        return HashSet::new();
+    }
+    ok.keys()
+        .copied()
+        .filter(|&i| bodies[i].mir.blocks.iter().flat_map(|b| &b.insts).any(|inst| matches!(inst, MirInst::RcDec { .. })))
+        .collect()
 }
 
 /// Whether the program registers a `signal` handler: then a handler's stop
@@ -4965,6 +4985,25 @@ impl<'a> Lower<'a> {
         // Its `drop`s may resize an array.
         self.drop_views();
         // A heap still over its cap after a full collection stops the call.
+        self.bail_on_helper();
+        self.b.ins().jump(go, &[]);
+        self.b.switch_to_block(go);
+    }
+
+    /// Before a return ([`Plan::drop_polls`]): when a `drop` is due (or a
+    /// collection), run it here, with this call named for a backtrace.
+    fn drop_poll(&mut self) {
+        let cx = self.cx();
+        let due = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_GC_DUE);
+        let cold = self.b.create_block();
+        let go = self.b.create_block();
+        self.b.ins().brif(due, cold, &[], go, &[]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
+        let prev = self.push_call();
+        let cx = self.cx();
+        self.b.ins().call(self.collect, &[cx]);
+        self.pop_call(prev);
         self.bail_on_helper();
         self.b.ins().jump(go, &[]);
         self.b.switch_to_block(go);
@@ -12300,6 +12339,10 @@ impl<'a> Lower<'a> {
             }
             Terminator::Return { lo, hi, more } => {
                 self.keep_roots(f);
+                if self.body_index.is_some_and(|i| self.plan.drop_polls.contains(&i)) {
+                    self.at(None);
+                    self.drop_poll();
+                }
                 let x = match lo {
                     Some(v) => self.get(f, *v),
                     None => self.b.ins().iconst(types::I64, 0),
