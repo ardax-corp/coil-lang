@@ -106,7 +106,7 @@ jobs:
           for a in coil-*.zip; do
             unzip -l "$a" | grep -q '/targets/lld/lld\.exe$' || { echo "::error::$a has no targets/lld/lld.exe"; exit 1; }
           done
-          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu aarch64-apple-darwin wasm32-wasip1; do
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu aarch64-apple-darwin x86_64-apple-darwin wasm32-wasip1; do
             k="coil-target-$t.tar.gz"
             tar -tzf "$k" | grep -qx "$t/kit.toml" || { echo "::error::$k is missing or has no $t/kit.toml"; exit 1; }
           done
