@@ -713,6 +713,15 @@ pub fn cmd_targets(json: bool, build_id: bool) -> i32 {
 mod tests {
     use super::*;
 
+    /// A host link on windows-gnu names what the link kits import: a static
+    /// native built with Rust's `ring` (coil-tls's libtls.a) calls
+    /// `BCryptGenRandom`, and its `.a` does not carry the import library.
+    #[test]
+    fn windows_host_link_names_bcrypt() {
+        let win = Target::parse("x86_64-pc-windows-gnu").unwrap();
+        assert!(win.cc_system_libs().contains(&"-lbcrypt"));
+    }
+
     #[test]
     fn every_target_parses_and_host_is_known() {
         for t in TARGETS {
