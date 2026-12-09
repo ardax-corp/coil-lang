@@ -458,28 +458,95 @@ pub const NATIVE_CTX_BAIL: i32 = 0;
 
 /// What wasm code compiled for this runtime reads at fixed places, as this
 /// build lays them out: the version of the layout, then the [`NativeCtx`]
-/// offsets of `bail`, `ret_hi`, `gc_due`, `statics` and `statics_len`.
+/// offsets of `bail`, `ret_hi`, `gc_due`, `statics` and `statics_len`,
+/// then what inline count updates read: the context's `heap`, the heap's
+/// span `[lo, hi)` and an object header's count; the heap's unit enums;
+/// a header's flags; then [`WASM32_LAYOUT`].
 /// `coil package --target wasm32-wasip1` reads it from the runner, so
 /// the offsets are the wasm32 build's, not the packaging host's
 /// (`docs/internals/wasm.md`, "Compiled code").
-pub const WASM_ABI: [u32; 6] = [
-    WASM_ABI_VERSION,
-    NATIVE_CTX_BAIL as u32,
-    NATIVE_CTX_RET_HI as u32,
-    NATIVE_CTX_GC_DUE as u32,
-    NATIVE_CTX_STATICS as u32,
-    std::mem::offset_of!(NativeCtx, statics_len) as u32,
-];
+pub const WASM_ABI: [u32; 12 + WASM_LAYOUT_LEN] = {
+    let head = [
+        WASM_ABI_VERSION,
+        NATIVE_CTX_BAIL as u32,
+        NATIVE_CTX_RET_HI as u32,
+        NATIVE_CTX_GC_DUE as u32,
+        NATIVE_CTX_STATICS as u32,
+        std::mem::offset_of!(NativeCtx, statics_len) as u32,
+        NATIVE_CTX_HEAP as u32,
+        crate::HEAP_SLAB_LO_OFFSET as u32,
+        crate::HEAP_SLAB_HI_OFFSET as u32,
+        crate::HEADER_COUNT_OFFSET as u32,
+        crate::HEAP_UNIT_ENUMS_OFFSET as u32,
+        crate::HEADER_FLAGS_OFFSET as u32,
+    ];
+    let mut out = [0; 12 + WASM_LAYOUT_LEN];
+    let mut i = 0;
+    while i < head.len() {
+        out[i] = head[i];
+        i += 1;
+    }
+    while i < out.len() {
+        out[i] = WASM32_LAYOUT[i - head.len()];
+        i += 1;
+    }
+    out
+};
+
+/// What wasm code reads in place of the runtime's objects, probed from
+/// real objects as native code's offsets are ([`array_slots`],
+/// [`product_slots`]): an array's kind byte and kind, its storage's
+/// discriminant byte and word storage's, that `Vec`'s pointer, length and
+/// capacity, its `may_hold_refs` byte; a product's kind byte, an
+/// instance's and an enum's kind, an enum's tag, the storage's
+/// discriminant byte, inline storage's discriminant, length byte and
+/// slots, spilled storage's discriminant, pointer and length.
+#[must_use]
+pub fn wasm_layout() -> [u32; WASM_LAYOUT_LEN] {
+    let a = array_slots();
+    let p = product_slots();
+    [
+        a.kind_at,
+        u32::from(a.kind),
+        a.data_at,
+        u32::from(a.words_tag),
+        a.ptr_at,
+        a.len_at,
+        a.cap_at,
+        a.refs_at,
+        p.kind_at,
+        u32::from(p.kind),
+        u32::from(p.enum_kind),
+        p.enum_tag_at,
+        p.storage_at,
+        u32::from(p.inline_tag),
+        p.inline_len_at,
+        p.inline_slots_at,
+        u32::from(p.spill_tag),
+        p.spill_ptr_at,
+        p.spill_len_at,
+    ]
+}
+
+/// Words of [`wasm_layout`].
+pub const WASM_LAYOUT_LEN: usize = 19;
+
+/// [`wasm_layout`] as the wasm32 runtime probes it. Compiled wasm code is
+/// built against these (they are in [`WASM_ABI`], which packaging reads
+/// from the runner); the runner checks them against its own probe before
+/// it runs compiled code, and names the probed values when they differ:
+/// a change to an array's or a product's layout updates them.
+pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 16, 20, 12, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 24, 28];
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
-pub const WASM_ABI_VERSION: u32 = 1;
+pub const WASM_ABI_VERSION: u32 = 2;
 
 /// [`WASM_ABI`] in the wasm runtime's data, at the address this export
 /// names.
 #[cfg(target_family = "wasm")]
 #[unsafe(no_mangle)]
-pub static COIL_WASM_ABI: [u32; 6] = WASM_ABI;
+pub static COIL_WASM_ABI: [u32; WASM_ABI.len()] = WASM_ABI;
 /// Byte offset of [`NativeCtx::stack_limit`].
 pub const NATIVE_CTX_STACK_LIMIT: i32 = 8;
 

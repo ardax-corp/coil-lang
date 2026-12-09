@@ -76,6 +76,9 @@ impl Code {
     pub fn br(&mut self, depth: u32) -> &mut Self {
         self.op_u(0x0c, u64::from(depth))
     }
+    pub fn br_if(&mut self, depth: u32) -> &mut Self {
+        self.op_u(0x0d, u64::from(depth))
+    }
     pub fn ret(&mut self) -> &mut Self {
         self.op(0x0f)
     }
@@ -106,6 +109,27 @@ impl Code {
     /// `i64.load` with alignment 8 at `offset`.
     pub fn i64_load(&mut self, offset: u32) -> &mut Self {
         self.op(0x29).op(3);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    /// `i32.load` with alignment 4 at `offset`.
+    pub fn i32_load(&mut self, offset: u32) -> &mut Self {
+        self.op(0x28).op(2);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    pub fn i32_load8_u(&mut self, offset: u32) -> &mut Self {
+        self.op(0x2d).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    pub fn i32_store8(&mut self, offset: u32) -> &mut Self {
+        self.op(0x3a).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    pub fn i32_store(&mut self, offset: u32) -> &mut Self {
+        self.op(0x36).op(2);
         uleb(&mut self.b, u64::from(offset));
         self
     }
@@ -148,7 +172,15 @@ impl Code {
 }
 
 // Opcodes used through `Code::raw`.
+pub const I32_EQ: u8 = 0x46;
+pub const I32_NE: u8 = 0x47;
 pub const I32_LT_S: u8 = 0x48;
+pub const I32_LT_U: u8 = 0x49;
+pub const I32_GE_U: u8 = 0x4f;
+pub const I32_LE_U: u8 = 0x4d;
+pub const I32_AND: u8 = 0x71;
+pub const I32_OR: u8 = 0x72;
+pub const I32_SHL: u8 = 0x74;
 pub const I64_EQ: u8 = 0x51;
 pub const I64_NE: u8 = 0x52;
 pub const I64_LT_S: u8 = 0x53;
@@ -177,6 +209,7 @@ pub const F64_MUL: u8 = 0xa2;
 pub const F64_DIV: u8 = 0xa3;
 pub const I32_WRAP_I64: u8 = 0xa7;
 pub const I64_EXTEND_I32_U: u8 = 0xad;
+pub const I64_SHL: u8 = 0x86;
 pub const F32_DEMOTE_F64: u8 = 0xb6;
 pub const F64_CONVERT_I64_S: u8 = 0xb9;
 pub const F64_PROMOTE_F32: u8 = 0xbb;

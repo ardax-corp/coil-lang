@@ -40,6 +40,7 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_enum_tag", &[W], &[W]),
         ("coil_native_free_early", &[P, W, W], &[W]),
         ("coil_native_index", &[P, W, W], &[W]),
+        ("coil_native_view", &[W, W, P], &[W]),
         ("coil_native_store_index", &[P, W, W, W], &[W]),
         ("coil_native_len", &[W], &[W]),
         ("coil_native_set_field", &[P, W, W, W], &[W]),
@@ -75,6 +76,17 @@ pub struct Env {
     pub ctx_gc_due: u32,
     pub ctx_statics: u32,
     pub ctx_statics_len: u32,
+    /// `NativeCtx::heap`, the heap's span `[lo, hi)` and a header's count.
+    pub ctx_heap: u32,
+    pub heap_lo: u32,
+    pub heap_hi: u32,
+    pub header_count: u32,
+    /// The heap's table of unit enums (`HEAP_UNIT_ENUMS_OFFSET`).
+    pub unit_enums: u32,
+    /// A header's flags byte (`HEADER_FLAGS_OFFSET`).
+    pub header_flags: u32,
+    /// The runner's `machine::native::WASM32_LAYOUT`.
+    pub layout: [u32; machine::native::WASM_LAYOUT_LEN],
     pub depth: u32,
     pub sp: u32,
     /// Where the code table's data is in memory (`crate::TABLE_DATA`).
@@ -215,8 +227,20 @@ pub struct Lower<'a> {
     t1: u32,
     /// The words of a helper call.
     spt: u32,
+    /// Scratch `i32` locals of inline fast paths.
+    u0: u32,
+    u1: u32,
+    u2: u32,
+    u3: u32,
     /// Temporaries of φ copies.
     phi_tmp: Vec<u32>,
+    /// The word views of the arrays the body indexes, by array value:
+    /// locals of the view's state ([`VIEW_NONE`], [`VIEW_LOAD`],
+    /// [`VIEW_STORE`], [`VIEW_OTHER`]), its `i32` element pointer and its
+    /// length. A view is taken at the first access that needs it and
+    /// dropped when the value is set again or after any call, which may
+    /// move the array's storage.
+    views: HashMap<ValueId, View>,
     words: usize,
     site_pc: Option<u32>,
     /// The body's entry id.
@@ -233,6 +257,55 @@ pub struct Lower<'a> {
     /// Locals past the parameters, by type.
     locals: Vec<u8>,
 }
+
+/// Indexes in [`Env::layout`] (`machine::native::wasm_layout`).
+mod lay {
+    pub const A_KIND_AT: usize = 0;
+    pub const A_KIND: usize = 1;
+    pub const A_DATA_AT: usize = 2;
+    pub const A_WORDS_TAG: usize = 3;
+    pub const A_PTR_AT: usize = 4;
+    pub const A_LEN_AT: usize = 5;
+    pub const A_CAP_AT: usize = 6;
+    pub const A_REFS_AT: usize = 7;
+    pub const P_KIND_AT: usize = 8;
+    pub const P_KIND: usize = 9;
+    pub const P_ENUM_KIND: usize = 10;
+    pub const P_ENUM_TAG_AT: usize = 11;
+    pub const P_STORAGE_AT: usize = 12;
+    pub const P_INLINE_TAG: usize = 13;
+    pub const P_INLINE_LEN_AT: usize = 14;
+    pub const P_INLINE_SLOTS_AT: usize = 15;
+    pub const P_SPILL_TAG: usize = 16;
+    pub const P_SPILL_PTR_AT: usize = 17;
+    pub const P_SPILL_LEN_AT: usize = 18;
+}
+
+/// Which products [`Lower::product_view`] reads in place.
+#[derive(Clone, Copy, PartialEq)]
+enum Products {
+    Instances,
+    Enums,
+    Either,
+}
+
+/// An array value's word view, as locals.
+#[derive(Clone, Copy)]
+struct View {
+    state: u32,
+    ptr: u32,
+    len: u32,
+}
+
+/// [`View::state`]: not taken (a local's zero).
+const VIEW_NONE: i32 = 0;
+/// A load's view.
+const VIEW_LOAD: i32 = 1;
+/// A store's view (a load's too): the runtime marked the array as a store
+/// does.
+const VIEW_STORE: i32 = 2;
+/// Not an array of words: every access takes the helper.
+const VIEW_OTHER: i32 = 3;
 
 /// A call's argument word.
 enum Word {
@@ -281,10 +354,25 @@ impl<'a> Lower<'a> {
         let t0 = alloc(enc::I64, &mut locals);
         let t1 = alloc(enc::I64, &mut locals);
         let spt = alloc(enc::I32, &mut locals);
+        let u0 = alloc(enc::I32, &mut locals);
+        let u1 = alloc(enc::I32, &mut locals);
+        let u2 = alloc(enc::I32, &mut locals);
+        let u3 = alloc(enc::I32, &mut locals);
         let phis = f.blocks.iter().map(|b| b.insts.iter().filter(|i| matches!(i, MirInst::Phi { .. })).count()).max().unwrap_or(0);
         let phi_tmp = (0..phis).map(|_| alloc(enc::I64, &mut locals)).collect();
+        let mut views = HashMap::new();
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let MirInst::Index { array, .. } | MirInst::StoreIndex { array, .. } | MirInst::ArrayLen { array, .. } = i
+                    && !views.contains_key(array)
+                {
+                    let v = View { state: alloc(enc::I32, &mut locals), ptr: alloc(enc::I32, &mut locals), len: alloc(enc::I64, &mut locals) };
+                    views.insert(*array, v);
+                }
+            }
+        }
         let homes = (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32));
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, phi_tmp, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), locals })
+        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), locals })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -299,6 +387,60 @@ impl<'a> Lower<'a> {
     fn set(&mut self, v: ValueId) {
         let l = self.l(v);
         self.c.local_set(l);
+        // Another array: its view is taken again.
+        if let Some(view) = self.views.get(&v) {
+            self.c.i32_const(VIEW_NONE).local_set(view.state);
+        }
+    }
+
+    /// Drop every view: a call may have moved an array's storage.
+    fn drop_views(&mut self) {
+        for view in self.views.values() {
+            self.c.i32_const(VIEW_NONE).local_set(view.state);
+        }
+    }
+
+    /// Take `array`'s view for a load (or a store) unless it has one: from
+    /// `coil_native_view`, which marks the array for a store as the
+    /// runtime's own stores do.
+    fn take_view(&mut self, array: ValueId, store: bool) {
+        let view = self.views[&array];
+        let want = if store { VIEW_STORE } else { VIEW_LOAD };
+        self.c.local_get(view.state).i32_const(want).raw(enc::I32_LT_U).if_();
+        let sp = self.env.sp;
+        self.c.global_get(sp).i32_const(16).i32_sub().local_tee(self.spt).global_set(sp);
+        self.get(array);
+        self.c.i64_const(i64::from(store)).local_get(self.spt);
+        self.c.call(self.env.helpers["coil_native_view"]);
+        self.c.i64_const(machine::VIEW_PLAIN as i64).raw(enc::I64_EQ).if_();
+        self.c.local_get(self.spt).i64_load(0).raw(enc::I32_WRAP_I64).local_set(view.ptr);
+        self.c.local_get(self.spt).i64_load(8).local_set(view.len);
+        self.c.i32_const(want).local_set(view.state);
+        self.c.else_().i32_const(VIEW_OTHER).local_set(view.state).end();
+        self.release(16);
+        self.c.end();
+    }
+
+    /// Push whether `index` is in `array`'s view (of words, for a load or
+    /// a store as `store` says), after [`Self::take_view`].
+    fn in_view(&mut self, array: ValueId, index: ValueId, store: bool) {
+        let view = self.views[&array];
+        self.c.local_get(view.state);
+        if store {
+            self.c.i32_const(VIEW_STORE).raw(enc::I32_EQ);
+        } else {
+            self.c.i32_const(VIEW_LOAD).i32_sub().i32_const(1).raw(enc::I32_LE_U);
+        }
+        self.get(index);
+        self.c.local_get(view.len).raw(enc::I64_LT_U).raw(enc::I32_AND);
+    }
+
+    /// Push the address of element `index` of `array`'s view.
+    fn element(&mut self, array: ValueId, index: ValueId) {
+        let view = self.views[&array];
+        self.c.local_get(view.ptr);
+        self.get(index);
+        self.c.raw(enc::I32_WRAP_I64).i32_const(3).raw(enc::I32_SHL).i32_add();
     }
 
     /// Set `v` from the word on the stack, as the interpreter's `set_word`:
@@ -371,8 +513,124 @@ impl<'a> Lower<'a> {
         self.c.end();
     }
 
+    /// An inline `RcInc` / `RcDec` of the word in `w`, an object or null
+    /// (a tag bit allowed): the count of an object of this heap is read and
+    /// written here, an immortal object's never; the runtime counts a word
+    /// outside the heap's span (another thread's heap's object, or no
+    /// object), an object another heap may name (`FLAG_XHEAP`, counted
+    /// atomically), and a decrement that may release the object
+    /// (`coil_native_rc`, typed last owner).
+    fn rc_inline(&mut self, w: u32, dec: bool) {
+        let (hp, o) = (self.u0, self.u1);
+        let e = self.env;
+        let runtime = |this: &mut Self, how: i64| {
+            this.ctx();
+            this.c.local_get(w).i64_const(how);
+            this.call_helper("coil_native_rc");
+            this.c.drop_();
+        };
+        // No alignment test, as native code's: a wasm32 object may be
+        // 4-aligned. A word of an object type that names none (a function
+        // value's table index, a static's address) is outside the span.
+        self.c.block();
+        self.c.local_get(w).i64_eqz().br_if(0);
+        self.ctx();
+        self.c.i32_load(e.ctx_heap).local_tee(hp).i32_eqz().br_if(0);
+        self.c.local_get(w).local_get(hp).i64_load(e.heap_lo).raw(enc::I64_LT_U);
+        self.c.local_get(w).local_get(hp).i64_load(e.heap_hi).raw(enc::I64_GE_U).raw(enc::I32_OR).if_();
+        runtime(self, i64::from(dec));
+        self.c.br(1).end();
+        // `hp` is free again: it holds the count from here.
+        let c = hp;
+        self.c.local_get(w).raw(enc::I32_WRAP_I64).i32_const(-2).raw(enc::I32_AND).local_tee(o);
+        self.c.i32_load8_u(e.header_flags).i32_const(i32::from(machine::FLAG_XHEAP)).raw(enc::I32_AND).if_();
+        runtime(self, i64::from(dec));
+        self.c.br(1).end();
+        self.c.local_get(o).i32_load(e.header_count).local_tee(c).i32_const(-1).raw(enc::I32_EQ).br_if(0);
+        if dec {
+            self.c.local_get(c).i32_const(1).raw(enc::I32_LE_U).if_();
+            runtime(self, 3);
+            self.c.else_();
+            self.c.local_get(o).local_get(c).i32_const(1).i32_sub().i32_store(e.header_count);
+            self.c.end();
+        } else {
+            self.c.local_get(o).local_get(c).i32_const(1).i32_add().i32_store(e.header_count);
+        }
+        self.c.end();
+    }
+
+    /// Push whether the word in `w` lies in this heap's span `[lo, hi)`
+    /// (its object is this heap's); `scratch`, an `i32` local, holds the
+    /// heap. With no heap, its bounds are read at address 0 and ignored.
+    fn in_span(&mut self, w: u32, scratch: u32) {
+        let e = self.env;
+        self.ctx();
+        self.c.i32_load(e.ctx_heap).local_tee(scratch).i32_eqz().i32_eqz();
+        self.c.local_get(w).local_get(scratch).i64_load(e.heap_lo).raw(enc::I64_GE_U).raw(enc::I32_AND);
+        self.c.local_get(w).local_get(scratch).i64_load(e.heap_hi).raw(enc::I64_LT_U).raw(enc::I32_AND);
+    }
+
+    /// The slots of the product the word in `w` names, in place: their
+    /// address in `u0` and their count in `u1`, the object's address in
+    /// `u2`; both `0` when it is not this heap's object of the kinds
+    /// `which` asks for (the helper reads it then).
+    fn product_view(&mut self, w: u32, which: Products) {
+        let (ptr, len, o, k) = (self.u0, self.u1, self.u2, self.u3);
+        let e = self.env;
+        let l = |i: usize| e.layout[i];
+        self.c.i32_const(0).local_set(ptr).i32_const(0).local_set(len);
+        self.c.block();
+        self.c.local_get(w).i64_eqz().br_if(0);
+        self.ctx();
+        self.c.i32_load(e.ctx_heap).local_tee(o).i32_eqz().br_if(0);
+        self.c.local_get(w).local_get(o).i64_load(e.heap_lo).raw(enc::I64_LT_U).br_if(0);
+        self.c.local_get(w).local_get(o).i64_load(e.heap_hi).raw(enc::I64_GE_U).br_if(0);
+        self.c.local_get(w).raw(enc::I32_WRAP_I64).i32_const(-2).raw(enc::I32_AND).local_tee(o);
+        self.c.i32_load8_u(l(lay::P_KIND_AT)).local_set(k);
+        match which {
+            Products::Instances => {
+                self.c.local_get(k).i32_const(l(lay::P_KIND) as i32).raw(enc::I32_NE).br_if(0);
+            }
+            Products::Enums => {
+                self.c.local_get(k).i32_const(l(lay::P_ENUM_KIND) as i32).raw(enc::I32_NE).br_if(0);
+            }
+            Products::Either => {
+                self.c.local_get(k).i32_const(l(lay::P_KIND) as i32).raw(enc::I32_NE);
+                self.c.local_get(k).i32_const(l(lay::P_ENUM_KIND) as i32).raw(enc::I32_NE).raw(enc::I32_AND).br_if(0);
+            }
+        }
+        self.c.local_get(o).i32_load8_u(l(lay::P_STORAGE_AT)).local_tee(k).i32_const(l(lay::P_INLINE_TAG) as i32).raw(enc::I32_EQ).if_();
+        self.c.local_get(o).i32_load8_u(l(lay::P_INLINE_LEN_AT)).local_set(len);
+        self.c.local_get(o).i32_const(l(lay::P_INLINE_SLOTS_AT) as i32).i32_add().local_set(ptr);
+        self.c.else_();
+        self.c.local_get(k).i32_const(l(lay::P_SPILL_TAG) as i32).raw(enc::I32_EQ).if_();
+        self.c.local_get(o).i32_load(l(lay::P_SPILL_LEN_AT)).local_set(len);
+        self.c.local_get(o).i32_load(l(lay::P_SPILL_PTR_AT)).local_set(ptr);
+        self.c.end().end();
+        self.c.end();
+    }
+
+    /// `dest = object.slot`: in place, else through the helper.
+    fn product_load(&mut self, dest: ValueId, object: ValueId, slot: u32, loc: Option<common::DebugLoc>) {
+        let w = self.l(object);
+        self.product_view(w, Products::Either);
+        self.has_slot(slot);
+        self.c.if_();
+        self.c.local_get(self.u0).i64_load(8 * slot);
+        self.set_word(dest);
+        self.c.else_();
+        self.helper1(dest, "coil_native_product_load", &[object], &[u64::from(slot)], loc);
+        self.c.end();
+    }
+
+    /// Push whether slot `index` is in the [`Self::product_view`] taken.
+    fn has_slot(&mut self, index: u32) {
+        self.c.i32_const(index as i32).local_get(self.u1).raw(enc::I32_LT_U);
+    }
+
     fn call_helper(&mut self, name: &str) {
         self.c.call(self.env.helpers[name]);
+        self.drop_views();
     }
 
     /// Put `words` on the shadow stack and push its address; `release`
@@ -522,10 +780,18 @@ impl<'a> Lower<'a> {
                         }
                     }
                     _ => {
-                        // A boxed enum: `tag | payload length << 32`.
+                        // A boxed enum: `tag | payload length << 32`, read in
+                        // place from one of this heap's.
+                        self.product_view(s, Products::Enums);
+                        self.c.local_get(self.u0).if_();
+                        self.c.local_get(self.u2).i32_load(self.env.layout[lay::P_ENUM_TAG_AT]).raw(enc::I64_EXTEND_I32_U);
+                        self.c.local_get(self.u1).raw(enc::I64_EXTEND_I32_U).i64_const(32).raw(enc::I64_SHL).raw(enc::I64_OR).local_set(self.t0);
+                        self.c.else_();
                         self.c.local_get(s);
                         self.call_helper("coil_native_enum_tag");
-                        self.c.local_tee(self.t0).i64_const(NOT_AN_ENUM as i64).raw(enc::I64_EQ).if_();
+                        self.c.local_set(self.t0);
+                        self.c.end();
+                        self.c.local_get(self.t0).i64_const(NOT_AN_ENUM as i64).raw(enc::I64_EQ).if_();
                         self.bail(TRAP_HELPER, site);
                         self.c.end();
                         // hit = low word == tag
@@ -542,14 +808,19 @@ impl<'a> Lower<'a> {
                 for (i, p) in payloads.iter().enumerate() {
                     if niche {
                         self.c.local_get(s);
+                        self.set_word(*p);
                     } else {
+                        // In the enum's view when the tag was read in place.
+                        self.c.local_get(self.u0).if_();
+                        self.c.local_get(self.u0).i64_load(8 * i as u32);
+                        self.set_word(*p);
+                        self.c.else_();
                         self.ctx();
                         self.c.local_get(s).i64_const(i as i64);
                         self.call_helper("coil_native_product_load");
-                    }
-                    self.set_word(*p);
-                    if !niche {
+                        self.set_word(*p);
                         self.check(site);
+                        self.c.end();
                     }
                 }
                 self.branch(x, *taken)?;
@@ -732,6 +1003,14 @@ impl<'a> Lower<'a> {
                 self.c.drop_();
                 self.zero(*dest);
             }
+            // A word that is an object or null by its type: the count is
+            // read and written inline, as native code does.
+            MirInst::RcInc { dest, src, guard: None } | MirInst::RcDec { dest, src, guard: None } if counted_inline(ty_of(f, *src)) => {
+                self.get(*src);
+                self.c.local_set(self.t0);
+                self.rc_inline(self.t0, matches!(inst, MirInst::RcDec { .. }));
+                self.zero(*dest);
+            }
             MirInst::RcInc { dest, src, guard } | MirInst::RcDec { dest, src, guard } => {
                 let dec = matches!(inst, MirInst::RcDec { .. });
                 if let Some(g) = guard {
@@ -807,7 +1086,8 @@ impl<'a> Lower<'a> {
                     self.set(*h);
                 }
             }
-            MirInst::ProductLoad { dest, object, slot } => self.helper1(*dest, "coil_native_product_load", &[*object], &[u64::from(*slot)], loc),
+            // An instance's field or an enum's payload word, in place.
+            MirInst::ProductLoad { dest, object, slot } => self.product_load(*dest, *object, *slot, loc),
             MirInst::MatchPayload { dest, scrutinee, index } => {
                 // One the block's `JumpIfMatch` binds belongs to the taken edge.
                 if matches!(&f.blocks[block].term, Some(Terminator::JumpIfMatch { payloads, .. }) if payloads.contains(dest)) {
@@ -817,7 +1097,7 @@ impl<'a> Lower<'a> {
                     self.get(*scrutinee);
                     self.set_word(*dest);
                 } else {
-                    self.helper1(*dest, "coil_native_product_load", &[*scrutinee], &[u64::from(*index)], loc);
+                    self.product_load(*dest, *scrutinee, *index, loc);
                 }
             }
             MirInst::LoadStatic { dest, slot } => {
@@ -849,22 +1129,70 @@ impl<'a> Lower<'a> {
                 self.check(site);
                 self.zero(*dest);
             }
+            // In the array's word view when it has one and the index is in
+            // it; the helper otherwise (bytes, singles, lanes, a bad index).
             MirInst::Index { dest, array, index, .. } => {
                 let site = self.site(loc);
+                self.take_view(*array, false);
+                self.in_view(*array, *index, false);
+                self.c.if_();
+                self.element(*array, *index);
+                self.c.i64_load(0);
+                self.set_word(*dest);
+                self.c.else_();
                 self.ctx();
                 self.get(*array);
                 self.get(*index);
                 self.call_helper("coil_native_index");
                 self.set_word(*dest);
                 self.check(site);
+                self.c.end();
             }
             MirInst::ArrayLen { dest, array } => {
+                let view = self.views[array];
+                self.take_view(*array, false);
+                self.c.local_get(view.state).i32_const(VIEW_LOAD).i32_sub().i32_const(1).raw(enc::I32_LE_U).if_();
+                self.c.local_get(view.len);
+                self.set(*dest);
+                self.c.else_();
                 self.get(*array);
                 self.call_helper("coil_native_len");
                 self.set(*dest);
+                self.c.end();
             }
-            MirInst::StoreIndex { dest, array, index, value, owned, .. } => {
+            MirInst::StoreIndex { dest, array, index, value, owned, scalar, .. } => {
                 let site = self.site(loc);
+                let vt = ty_of(f, *value);
+                // A number's old and new words are numbers; an object's
+                // (or null's) are counted here: the new one gains an owner
+                // (the frame's moves in when it is owned) and the old one
+                // loses one. Anything else may or may not be an object:
+                // the helper counts it.
+                let number = !counted_inline(vt) && (*scalar || matches!(vt, MirTy::F64 | MirTy::Bool));
+                let inline = number || counted_inline(vt);
+                if inline {
+                    self.take_view(*array, true);
+                    self.in_view(*array, *index, true);
+                    self.c.if_();
+                    if number {
+                        self.element(*array, *index);
+                        self.get(*value);
+                        self.c.i64_store(0);
+                    } else {
+                        self.element(*array, *index);
+                        self.c.local_tee(self.spt).i64_load(0).local_set(self.t1);
+                        self.c.local_get(self.spt);
+                        self.get(*value);
+                        self.c.i64_store(0);
+                        if *owned != Some(*value) {
+                            let l = self.l(*value);
+                            self.rc_inline(l, false);
+                            self.release_owned(*owned);
+                        }
+                        self.rc_inline(self.t1, true);
+                    }
+                    self.c.else_();
+                }
                 self.ctx();
                 self.get(*array);
                 self.get(*index);
@@ -873,24 +1201,106 @@ impl<'a> Lower<'a> {
                 self.c.drop_();
                 self.check(site);
                 self.release_owned(*owned);
+                if inline {
+                    self.c.end();
+                }
                 self.get(*value);
                 self.set(*dest);
             }
-            MirInst::HeapFieldStore { dest, object, value, index, owned, .. } => {
+            MirInst::HeapFieldStore { dest, object, value, index, owned, scalar } => {
                 let site = self.site(loc);
+                let vt = ty_of(f, *value);
+                // In place into an instance when the word's type says
+                // whether it is an object: an object's (or null's) new word
+                // gains an owner (the frame's moves in when it is owned) and
+                // the old one loses one; a number's are numbers.
+                let inline = counted_inline(vt) || *scalar || matches!(vt, MirTy::F64 | MirTy::Bool);
+                if inline {
+                    let w = self.l(*object);
+                    self.product_view(w, Products::Instances);
+                    self.has_slot(*index);
+                    self.c.if_();
+                    if counted_inline(vt) {
+                        self.c.local_get(self.u0).i64_load(8 * index).local_set(self.t1);
+                        self.c.local_get(self.u0);
+                        self.get(*value);
+                        self.c.i64_store(8 * index);
+                        if *owned != Some(*value) {
+                            let l = self.l(*value);
+                            self.rc_inline(l, false);
+                            self.release_owned(*owned);
+                        }
+                        self.rc_inline(self.t1, true);
+                    } else {
+                        self.c.local_get(self.u0);
+                        self.get(*value);
+                        self.c.i64_store(8 * index);
+                    }
+                    self.c.else_();
+                }
                 self.ctx();
                 self.get(*object);
                 self.c.i64_const(i64::from(*index));
                 self.get(*value);
                 self.call_helper("coil_native_set_field");
-                self.c.local_set(self.t0);
+                self.c.drop_();
                 self.check(site);
                 self.release_owned(*owned);
-                self.c.local_get(self.t0);
+                if inline {
+                    self.c.end();
+                }
+                self.get(*value);
                 self.set(*dest);
             }
+            // In place when the array holds words and has room: the
+            // element goes after the last, the length grows by one and the
+            // element gains an owner, as the helper does. Otherwise (bytes,
+            // lanes, a full `Vec`) the helper, which may move the storage.
             MirInst::ArrayPush { dest, array, value, owned } => {
                 let site = self.site(loc);
+                let (len, ok, o) = (self.u0, self.u1, self.u2);
+                let e = self.env;
+                let l = |i: usize| e.layout[i];
+                let a = self.l(*array);
+                self.c.i32_const(0).local_set(ok);
+                self.c.block();
+                self.c.local_get(a).i64_eqz().br_if(0);
+                self.in_span(a, o);
+                self.c.i32_eqz().br_if(0);
+                self.c.local_get(a).raw(enc::I32_WRAP_I64).local_tee(o).i32_load8_u(l(lay::A_KIND_AT)).i32_const(l(lay::A_KIND) as i32).raw(enc::I32_NE).br_if(0);
+                self.c.local_get(o).i32_load8_u(l(lay::A_DATA_AT)).i32_const(l(lay::A_WORDS_TAG) as i32).raw(enc::I32_NE).br_if(0);
+                self.c.local_get(o).i32_load(l(lay::A_LEN_AT)).local_tee(len).local_get(o).i32_load(l(lay::A_CAP_AT)).raw(enc::I32_GE_U).br_if(0);
+                self.c.i32_const(1).local_set(ok);
+                self.c.end();
+                self.c.local_get(ok).if_();
+                self.c.local_get(o).i32_load(l(lay::A_PTR_AT)).local_get(len).i32_const(3).raw(enc::I32_SHL).i32_add();
+                self.get(*value);
+                self.c.i64_store(0);
+                self.c.local_get(o).local_get(len).i32_const(1).i32_add().i32_store(l(lay::A_LEN_AT));
+                self.c.local_get(o).i32_const(1).i32_store8(l(lay::A_REFS_AT));
+                let vt = ty_of(f, *value);
+                if *owned != Some(*value) {
+                    let v = self.l(*value);
+                    if counted_inline(vt) {
+                        self.rc_inline(v, false);
+                    } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
+                        // A word that may name an object: the runtime counts
+                        // one in the heap's span.
+                        let scratch = self.u3;
+                        self.in_span(v, scratch);
+                        self.c.if_();
+                        self.ctx();
+                        self.c.local_get(v).i64_const(0);
+                        self.call_helper("coil_native_rc");
+                        self.c.drop_().end();
+                    }
+                    self.release_owned(*owned);
+                }
+                // Another name of this storage has its old length.
+                self.drop_views();
+                self.get(*array);
+                self.set(*dest);
+                self.c.else_();
                 self.ctx();
                 self.get(*array);
                 self.get(*value);
@@ -900,6 +1310,7 @@ impl<'a> Lower<'a> {
                 self.release_owned(*owned);
                 self.c.local_get(self.t0);
                 self.set(*dest);
+                self.c.end();
             }
             MirInst::Alloc { dest, kind, elems, kinds } | MirInst::AllocAt { dest, kind, elems, kinds, .. } => {
                 let site = self.site(loc);
@@ -922,6 +1333,20 @@ impl<'a> Lower<'a> {
                 let _: &MirAllocKind = kind;
                 let ws: Vec<_> = elems.iter().map(|e| Some(*e)).collect();
                 let extra_words: Vec<u64> = last.into_iter().collect();
+                // A unit variant is one shared immortal object per tag: read
+                // from the heap's table once it is there, without a call.
+                let unit = match kind {
+                    MirAllocKind::Enum { tag } if elems.is_empty() && (*tag as usize) < machine::UNIT_ENUM_FAST && !matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => Some(*tag),
+                    _ => None,
+                };
+                if let Some(tag) = unit {
+                    self.c.i64_const(0).local_set(self.t0);
+                    self.ctx();
+                    self.c.i32_load(self.env.ctx_heap).local_tee(self.u0).if_();
+                    self.c.local_get(self.u0).i64_load(self.env.unit_enums + 8 * tag).local_set(self.t0);
+                    self.c.end();
+                    self.c.local_get(self.t0).i64_eqz().if_();
+                }
                 self.ctx();
                 self.c.i64_const(code as i64);
                 let bytes = self.words(&ws, &extra_words);
@@ -930,6 +1355,11 @@ impl<'a> Lower<'a> {
                 self.set(*dest);
                 self.release(bytes);
                 self.check(site);
+                if unit.is_some() {
+                    self.c.else_().local_get(self.t0);
+                    self.set(*dest);
+                    self.c.end();
+                }
                 if let MirInst::AllocAt { owned, .. } = inst {
                     for (i, e) in elems.iter().enumerate() {
                         if i < 32 && owned & (1 << i) != 0 {
@@ -1330,6 +1760,7 @@ impl<'a> Lower<'a> {
                     return Ok(());
                 }
                 self.c.call(func);
+                self.drop_views();
                 if callee.words == 2 {
                     match dest_hi {
                         Some(h) => self.set(h),
@@ -1396,4 +1827,9 @@ pub fn entry_body(env: &Env, f: &MirFunc, func: u32) -> Vec<u8> {
     c.end();
     out.extend_from_slice(&c.b);
     out
+}
+
+/// A word type whose count native code updates inline: an object or null.
+fn counted_inline(t: MirTy) -> bool {
+    matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
 }
