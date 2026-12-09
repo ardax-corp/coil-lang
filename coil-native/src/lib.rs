@@ -2216,6 +2216,29 @@ struct GuardLoop {
     arrays: Vec<(ValueId, GuardView, Vec<Affine>)>,
     /// The `(array, index)` pairs the guard covers.
     covered: HashSet<(ValueId, ValueId)>,
+    /// Range checks of the body the guard decides: a block ending in a
+    /// branch on `c * iv + k < x` (or `>=`, signed or unsigned, `x` from
+    /// outside) one of whose arms never returns (a bounds check's panic).
+    /// Each maps to the arm it takes on every trip; `(c, k, x)` go in the
+    /// guard.
+    checks: HashMap<BlockId, BlockId>,
+    bounds: Vec<(Affine, ValueId)>,
+}
+
+/// Whether block `id` never comes back: it, or the blocks it jumps on
+/// to (a few), end in `unreachable` (a panic's path).
+fn never_returns(f: &MirFunc, by_id: &HashMap<BlockId, &compiler::native_mir::MirBlock>, id: BlockId) -> bool {
+    let mut at = id;
+    for _ in 0..4 {
+        let Some(b) = by_id.get(&at) else { return false };
+        match &b.term {
+            Some(Terminator::Unreachable) => return true,
+            Some(Terminator::Jump { dest }) => at = *dest,
+            _ => return false,
+        }
+    }
+    let _ = f;
+    false
 }
 
 /// The loops of `f` native code guards ([`GuardLoop`]): innermost loops
@@ -2388,11 +2411,35 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
             covered.extend(indexes.into_iter().map(|i| (array, i)));
             list.push((array, view, cks));
         }
-        if list.is_empty() {
+        // Range checks a guard decides: `c * iv + k` against a value from
+        // outside, with an arm that never returns.
+        let mut checks = HashMap::new();
+        let mut bounds = Vec::new();
+        for b in body.iter().filter(|b| **b != header).map(|b| by_id[b]) {
+            let Some(Terminator::Br { cond, taken, not_taken }) = &b.term else { continue };
+            let Some(MirInst::Cmp { op, ty: MirTy::I64, lhs, rhs, .. }) = defs.get(cond).copied() else { continue };
+            if !outside(rhs) {
+                continue;
+            }
+            let Some(ck) = affine(*lhs) else { continue };
+            let (inside, out_arm) = match op {
+                MirCmpOp::Lt | MirCmpOp::ULt => (*taken, *not_taken),
+                MirCmpOp::Ge | MirCmpOp::UGe => (*not_taken, *taken),
+                _ => continue,
+            };
+            if body.contains(&out_arm) || !never_returns(f, &by_id, out_arm) {
+                continue;
+            }
+            checks.insert(b.id, inside);
+            bounds.push((ck, *rhs));
+        }
+        if list.is_empty() && checks.is_empty() {
             continue;
         }
         list.sort_by_key(|(a, _, _)| *a);
-        out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered });
+        bounds.sort_by_key(|&((c, k), x)| (x, c, k));
+        bounds.dedup();
+        out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds });
     }
     out.sort_by_key(|g| order[&g.header]);
     out
@@ -4631,6 +4678,9 @@ struct Lower<'a> {
     /// The array of the element access being lowered when a loop's guard
     /// checked it in its view ([`GuardLoop`]): its view tests are true.
     guarded_now: Option<ValueId>,
+    /// In a guarded loop's copy: the range checks its guard decided, and
+    /// the arm each takes ([`GuardLoop::checks`]).
+    known_arms: HashMap<BlockId, BlockId>,
     /// Where the homes live: this frame's slot (`[next, n, words...]` is
     /// not needed: they are copied out at a panic), or the pad's pointer.
     homes_slot: Option<cranelift_codegen::ir::StackSlot>,
@@ -4966,6 +5016,7 @@ impl<'a> Lower<'a> {
             loop_refills: HashMap::new(),
             loop_blocks: HashSet::new(),
             guarded_now: None,
+            known_arms: HashMap::new(),
             in_loop: false,
             homes_slot: None,
             homes_ptr: None,
@@ -7529,9 +7580,11 @@ impl<'a> Lower<'a> {
                 }
             }
             self.blocks.extend(fast.iter().map(|(&b, &c)| (b, c)));
+            self.known_arms = g.checks.clone();
             for blk in f.blocks.iter().filter(|b| g.body.contains(&b.id)) {
                 self.lower_block(f, blk, &cx_blocks, Some(&g.covered))?;
             }
+            self.known_arms.clear();
             self.blocks = saved;
         }
 
@@ -7579,6 +7632,18 @@ impl<'a> Lower<'a> {
         let mut all = self.b.ins().band(s_ok, runs);
         all = self.b.ins().band(all, n_ok);
         let last_iv = self.b.ins().iadd_imm_s(n, -1);
+        for &((c, k), x) in &g.bounds {
+            let x = self.get(f, x);
+            let x = self.coerce(x, types::I64);
+            let first = self.b.ins().imul_imm_s(s, c);
+            let first = self.b.ins().iadd_imm_s(first, k);
+            let last = self.b.ins().imul_imm_s(last_iv, c);
+            let last = self.b.ins().iadd_imm_s(last, k);
+            let ge = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0);
+            let lt = self.b.ins().icmp(IntCC::SignedLessThan, last, x);
+            all = self.b.ins().band(all, ge);
+            all = self.b.ins().band(all, lt);
+        }
         for (array, view, cks) in &g.arrays {
             if dropped.contains(array) {
                 self.ensure_view(f, *array);
@@ -7689,7 +7754,10 @@ impl<'a> Lower<'a> {
         // A terminator has no site of its own, but its code is its line.
         self.src_at(f.term_loc(blk.id));
         if !tail {
-            self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?;
+            match self.known_arms.get(&blk.id) {
+                Some(&dest) => self.term(f, blk.id, &Terminator::Jump { dest })?,
+                None => self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?,
+            }
         }
         Ok(())
     }

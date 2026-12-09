@@ -611,6 +611,14 @@ would make them φs of every loop around this one, and cost those loops register
 loop that starts where a vector loop stopped runs its last few lanes and gets no
 guard. The MIR interpreter is unchanged.
 
+The guard also decides a range check of the body (`GuardLoop::checks`): a block
+ending in a branch on `c * iv + k < x` or `>= x` (signed or unsigned, `x` from
+outside the loop) whose out-of-range arm never returns, as a `SharedBuffer`'s
+`get` and `set` check their index before the panic. The dispatch block tests
+`c * start + k >= 0 && c * (n - 1) + k < x`, and in the copy the block jumps to
+its in-range arm (`known_arms`). A check whose arm does return is the
+program's own logic and stays.
+
 ## Element updates checked once
 
 `o[i] = o[i] + x` outside a guarded loop reads `o[i]` and then stores to it: one
