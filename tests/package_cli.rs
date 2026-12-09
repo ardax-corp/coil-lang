@@ -705,6 +705,36 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Fresh compiles of one program with one `coil` give the same
+/// executable: nothing between MIR and the object file follows a map's
+/// random order (#3189: instruction counts swung by 2% between compiles).
+#[test]
+fn aot_package_is_the_same_on_every_compile() {
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let rt = build_matching_coil_rt(Path::new(&bin));
+    let dir = std::env::temp_dir().join(format!("coil_aot_same_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/perf/elem_grid_hot.coil");
+    let build = |k: usize| {
+        let out = dir.join(format!("app-{k}"));
+        let mut cmd = Command::new(&bin);
+        cmd.arg("package").arg("--no-build-cache").args(["--fold-calls", "off", "--auto-par", "off"]);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        cmd.arg(&entry).arg("-o").arg(&out).env("COIL_RT_LIB", &rt);
+        let o = cmd.output().expect("spawn coil package");
+        assert_linked_native_code(&o);
+        std::fs::read(&out).unwrap()
+    };
+    let first = build(0);
+    for k in 1..4 {
+        assert!(build(k) == first, "compile {k} differs from the first");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An AOT executable starts in its own `__start`: statics, consts restored
 /// from a snapshot and module setup run in order before `main`, as on the
 /// JIT runner, and a panic's backtrace (in `main` or in a static's
