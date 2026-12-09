@@ -66,6 +66,13 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_lane_store", &[P, W, W, W, W, W, W, W], &[W]),
         ("coil_native_lane_push", &[P, W, W, W, W, W, W], &[W]),
         ("coil_native_lanes_to_words", &[P, W, W, W, W], &[W]),
+        ("coil_native_call_apply", &[P, W, P, W, W], &[W]),
+        ("coil_native_yield", &[P, W], &[W]),
+        ("coil_native_park_new", &[W], &[W]),
+        ("coil_native_park_frame", &[P, W, W, W, W], &[W]),
+        ("coil_native_park_take", &[P, W], &[W]),
+        ("coil_native_park_drop", &[W], &[]),
+        ("coil_native_park_how", &[P], &[W]),
     ]
 };
 
@@ -96,6 +103,10 @@ pub struct Env {
     /// What inline allocation reads ([`alloc_at`]): the context's counts
     /// and cursors, then `HeapCounts` and `Bump` offsets.
     pub alloc: [u32; 12],
+    /// What compiled parking reads ([`park_at`]): the context's `park`,
+    /// `parked`, `resume`, `resume_word`, `resume_how`, `gen_homes` and
+    /// `gen_mask`.
+    pub park: [u32; 7],
     /// The runner's `machine::native::WASM32_LAYOUT`.
     pub layout: [u32; machine::native::WASM_LAYOUT_LEN],
     pub depth: u32,
@@ -113,6 +124,8 @@ pub struct Callee {
     pub params: usize,
     pub words: usize,
     pub is_drop: bool,
+    /// A call of it may park ([`crate::park::may_park`]).
+    pub may_park: bool,
 }
 
 /// A body's wasm type: `ctx`, then its parameters; one result per word.
@@ -132,8 +145,8 @@ pub fn refusal(f: &MirFunc) -> Option<String> {
     if let Some(why) = f.emit_refusal {
         return Some(why.to_string());
     }
-    if is_generator(f) {
-        return Some("a generator (runs on the interpreter until compiled parking)".to_string());
+    if is_generator(f) && f.ret_hi_ty.is_some() {
+        return Some("a generator returning two words".to_string());
     }
     if f.home_base.is_some() {
         return Some("a cleanup pad (runs on the interpreter)".to_string());
@@ -201,6 +214,7 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
         | MirInst::CowUnpin { .. }
         | MirInst::RcReuse { .. }
         | MirInst::ResumeCoro { .. }
+        | MirInst::Yield { .. }
         | MirInst::DoneCoro { .. }
         | MirInst::LanesToWords { .. } => return None,
         MirInst::ByteScan { .. } | MirInst::VecLoop { .. } => {
@@ -268,6 +282,9 @@ pub struct Lower<'a> {
     c: Code,
     /// The structured context: each open `block` / `loop` / `if`, innermost last.
     ctx: Vec<Frame>,
+    park: Option<Park>,
+    /// The park site of the op being lowered: a bail there may be a park.
+    park_site: Option<u32>,
     /// Locals past the parameters, by type.
     locals: Vec<u8>,
 }
@@ -293,6 +310,35 @@ mod lay {
     pub const P_SPILL_TAG: usize = 16;
     pub const P_SPILL_PTR_AT: usize = 17;
     pub const P_SPILL_LEN_AT: usize = 18;
+}
+
+/// Indexes in [`Env::park`].
+mod park_at {
+    pub const PARK: usize = 0;
+    pub const PARKED: usize = 1;
+    pub const RESUME: usize = 2;
+    pub const RESUME_WORD: usize = 3;
+    // 4: `resume_how`, which `coil_native_park_how` reads.
+    pub const GEN_HOMES: usize = 5;
+    pub const GEN_MASK: usize = 6;
+}
+
+/// The locals and routes of a body that may park ([`crate::park`]).
+struct Park {
+    /// `i32` locals: the park site a resume goes to (`0`: none), the park
+    /// record, the site parking now and a record made before a yield.
+    rp: u32,
+    rec: u32,
+    ps: u32,
+    prec: u32,
+    /// An `i64` local: what `yield from` sends.
+    send: u32,
+    sites: u32,
+    /// Block position → its park site.
+    site_of: HashMap<usize, u32>,
+    /// Block position → the blocks a resume goes on to from there, with
+    /// the sites each leads to.
+    routes: HashMap<usize, Vec<(usize, Vec<u32>)>>,
 }
 
 /// Indexes in [`Env::alloc`].
@@ -350,17 +396,49 @@ enum Frame {
     If,
     Loop(usize),
     BlockBefore(usize),
+    /// The block a parking frame leaves to save its words.
+    Park,
 }
 
 impl<'a> Lower<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(env: &'a Env, f: &'a MirFunc, callees: &'a [Callee], by_label: &'a HashMap<Label, usize>, pc: Option<u32>, site_pc: Option<u32>, sites: &'a mut Vec<NativeSite>, data: &'a mut Vec<u64>) -> Result<Self, String> {
+    pub fn new(env: &'a Env, f: &'a MirFunc, park_sites: Option<&[BlockId]>, callees: &'a [Callee], by_label: &'a HashMap<Label, usize>, pc: Option<u32>, site_pc: Option<u32>, sites: &'a mut Vec<NativeSite>, data: &'a mut Vec<u64>) -> Result<Self, String> {
         let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
         let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
         for (i, b) in f.blocks.iter().enumerate() {
             pos_of[b.id.0 as usize] = i;
         }
-        let cfg = cfg::analyze(f, &pos_of)?;
+        let mut cfg = cfg::analyze(f, &pos_of, &[])?;
+        // A resume's way to each park site: from the entry through the
+        // header of each loop the site is in, outermost first, so each loop
+        // is entered at its header and the flow stays reducible.
+        let mut site_of = HashMap::new();
+        let mut routes: HashMap<usize, Vec<(usize, Vec<u32>)>> = HashMap::new();
+        if let Some(ps) = park_sites {
+            let entry = pos_of[f.entry.0 as usize];
+            for (j, b) in ps.iter().enumerate() {
+                let j = j as u32 + 1;
+                let t = pos_of[b.0 as usize];
+                site_of.insert(t, j);
+                let mut from = entry;
+                for &to in cfg.loops_in[t].iter().chain(std::iter::once(&t)) {
+                    if to == from {
+                        continue;
+                    }
+                    let r = routes.entry(from).or_default();
+                    match r.iter_mut().find(|(x, _)| *x == to) {
+                        Some((_, js)) => js.push(j),
+                        None => r.push((to, vec![j])),
+                    }
+                    from = to;
+                }
+            }
+            let mut extra = vec![Vec::new(); f.blocks.len()];
+            for (&from, r) in &routes {
+                extra[from] = r.iter().map(|(to, _)| *to).collect();
+            }
+            cfg = cfg::analyze(f, &pos_of, &extra)?;
+        }
         let nparams = f.params.len() as u32;
         let mut loc = vec![u32::MAX; f.types.len()];
         for (i, p) in f.params.iter().enumerate() {
@@ -408,7 +486,17 @@ impl<'a> Lower<'a> {
         // grow by their product.
         let calls = (views.len() > FEW_VIEWS).then(|| alloc(enc::I32, &mut locals));
         let homes = (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32));
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), locals })
+        let park = park_sites.map(|ps| Park {
+            rp: alloc(enc::I32, &mut locals),
+            rec: alloc(enc::I32, &mut locals),
+            ps: alloc(enc::I32, &mut locals),
+            prec: alloc(enc::I32, &mut locals),
+            send: alloc(enc::I64, &mut locals),
+            sites: ps.len() as u32,
+            site_of,
+            routes,
+        });
+        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -555,10 +643,23 @@ impl<'a> Lower<'a> {
         self.c.ret();
     }
 
-    /// Bail when the last helper set the context's flag.
+    /// Bail when the last helper set the context's flag; at a park site,
+    /// park when the flag says the call parked.
     fn check(&mut self, site: u64) {
         self.ctx();
         self.c.i64_load(self.env.ctx_bail).i64_eqz().i32_eqz().if_();
+        if let (Some(j), Some(p)) = (self.park_site, &self.park) {
+            let ps = p.ps;
+            let e = self.env;
+            self.ctx();
+            self.c.i64_load(e.park[park_at::PARK]).i64_eqz().i32_eqz();
+            self.ctx();
+            self.c.i32_load(e.park[park_at::PARKED]).i32_const(0).raw(enc::I32_NE).raw(enc::I32_OR).if_();
+            self.c.i32_const(j as i32).local_set(ps);
+            // Past the two `if`s.
+            let depth = self.ctx.iter().rev().position(|&fr| fr == Frame::Park).expect("a park site's body has its park exit") + 2;
+            self.c.br(depth as u32).end();
+        }
         self.bail(TRAP_HELPER, site);
         self.c.end();
     }
@@ -816,14 +917,67 @@ impl<'a> Lower<'a> {
         self.c.global_get(sp).i32_const(bytes as i32).i32_add().global_set(sp);
     }
 
-    /// The whole function body: locals, then code.
-    pub fn lower(mut self) -> Result<Vec<u8>, String> {
-        // The stack check: past the budget, this call and every call it
-        // makes run on the interpreter, whose frames are on the heap.
-        let d = self.env.depth;
-        let cost = self.frame_cost() as i32;
-        self.c.global_get(d).i32_const(cost).raw(enc::I32_LT_S).if_();
-        let pc = self.pc.ok_or("a body with no entry id")?;
+    /// Words of this body's park record past its head: every value, then
+    /// the homes.
+    fn park_words(&self) -> usize {
+        self.f.types.len() + self.f.homes.len()
+    }
+
+    /// Byte offset of value `i` in the park record.
+    fn park_off(i: usize) -> u32 {
+        (8 * (machine::native::PARK_HEAD + i)) as u32
+    }
+
+    /// A resumed frame (its record in [`Park::rec`]) takes its words and
+    /// the site it goes to back, and frees the record.
+    fn restore(&mut self) {
+        let Some(p) = &self.park else { return };
+        let (rec, rp) = (p.rec, p.rp);
+        self.c.local_get(rec).if_();
+        self.c.local_get(rec).i64_load((8 * machine::native::PARK_SITE) as u32).raw(enc::I32_WRAP_I64).local_set(rp);
+        for i in 0..self.f.types.len() {
+            let l = self.loc[i];
+            self.c.local_get(rec).i64_load(Self::park_off(i)).local_set(l);
+        }
+        if let Some((hp, _)) = self.homes {
+            self.c.local_get(hp).local_get(rec).i32_const(Self::park_off(self.f.types.len()) as i32).i32_add();
+            self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
+        }
+        self.c.local_get(rec).raw(enc::I64_EXTEND_I32_U);
+        self.c.call(self.env.helpers["coil_native_park_drop"]);
+        self.c.end();
+    }
+
+    /// Where a parking frame goes ([`Frame::Park`]): its words and homes
+    /// into a park record that takes its callee's state, then out with the
+    /// flag still set, so its caller parks too.
+    fn park_exit(&mut self, pc: u32) {
+        let Some(p) = &self.park else { return };
+        let (rec, ps, prec) = (p.rec, p.ps, p.prec);
+        let words = self.park_words();
+        self.ctx();
+        self.c.local_get(prec).raw(enc::I64_EXTEND_I32_U).i64_const(words as i64);
+        self.c.local_get(ps).raw(enc::I64_EXTEND_I32_U).i64_const(i64::from(pc));
+        self.c.call(self.env.helpers["coil_native_park_frame"]);
+        self.c.raw(enc::I32_WRAP_I64).local_set(rec);
+        for i in 0..self.f.types.len() {
+            let l = self.loc[i];
+            self.c.local_get(rec).local_get(l).i64_store(Self::park_off(i));
+        }
+        if let Some((hp, _)) = self.homes {
+            self.c.local_get(rec).i32_const(Self::park_off(self.f.types.len()) as i32).i32_add().local_get(hp);
+            self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
+        }
+        self.leave();
+        for _ in 0..self.words {
+            self.c.i64_const(0);
+        }
+        self.c.ret();
+    }
+
+    /// Run this call on the interpreter (with every call it makes) and
+    /// return what it returns.
+    fn interp_fallback(&mut self, pc: u32) {
         let params: Vec<_> = self.f.params.iter().map(|p| Some(*p)).collect();
         self.ctx();
         self.c.i64_const(i64::from(pc));
@@ -835,7 +989,42 @@ impl<'a> Lower<'a> {
             self.ctx();
             self.c.i64_load(self.env.ctx_ret_hi);
         }
-        self.c.ret().end();
+        self.c.ret();
+    }
+
+    /// The whole function body: locals, then code.
+    pub fn lower(mut self) -> Result<Vec<u8>, String> {
+        let pc = self.pc.ok_or("a body with no entry id")?;
+        let d = self.env.depth;
+        let cost = self.frame_cost() as i32;
+        if let Some(rec) = self.park.as_ref().map(|p| p.rec) {
+            // A resume: this frame's park record, unless the call parked
+            // on the interpreter (past the stack budget), which goes on
+            // there. A resumed frame takes no budget test: its callers
+            // already stand where they stood when it parked.
+            self.ctx();
+            self.c.i32_load(self.env.park[park_at::RESUME]).if_();
+            self.ctx();
+            self.c.i64_const(i64::from(pc));
+            self.call_helper("coil_native_park_take");
+            self.c.raw(enc::I32_WRAP_I64).local_tee(rec).i32_eqz().if_();
+            self.ctx();
+            self.c.i64_load(self.env.ctx_bail).i64_eqz().i32_eqz().if_();
+            for _ in 0..self.words {
+                self.c.i64_const(0);
+            }
+            self.c.ret().end();
+            self.interp_fallback(pc);
+            self.c.end().else_();
+        }
+        // The stack check: past the budget, this call and every call it
+        // makes run on the interpreter, whose frames are on the heap.
+        self.c.global_get(d).i32_const(cost).raw(enc::I32_LT_S).if_();
+        self.interp_fallback(pc);
+        self.c.end();
+        if self.park.is_some() {
+            self.c.end();
+        }
         self.c.global_get(d).i32_const(cost).i32_sub().global_set(d);
         // The homes, zeroed: every `defer` starts disarmed.
         if let Some((hp, bytes)) = self.homes {
@@ -846,9 +1035,21 @@ impl<'a> Lower<'a> {
             }
         }
         let entry = self.pos_of[self.f.entry.0 as usize];
-        self.do_tree(entry)?;
-        // Every path ended in a return or a branch.
-        self.c.unreachable().end();
+        if self.park.is_some() {
+            self.restore();
+            self.c.block();
+            self.ctx.push(Frame::Park);
+            self.do_tree(entry)?;
+            self.c.unreachable();
+            self.ctx.pop();
+            self.c.end();
+            self.park_exit(pc);
+            self.c.end();
+        } else {
+            self.do_tree(entry)?;
+            // Every path ended in a return or a branch.
+            self.c.unreachable().end();
+        }
         let mut out = Vec::new();
         // Locals, one run per type change.
         let mut runs: Vec<(u32, u8)> = Vec::new();
@@ -899,6 +1100,7 @@ impl<'a> Lower<'a> {
             self.c.end();
             return self.do_tree(y0);
         }
+        self.dispatch(x)?;
         let f = self.f;
         let blk = &f.blocks[x];
         for (k, inst) in blk.insts.iter().enumerate() {
@@ -999,6 +1201,32 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// On a resume's way through block `x` ([`Park::routes`]): go on to the
+    /// block that leads to the site it goes to. The values are the ones
+    /// the frame parked with, so the edge copies no φ.
+    fn dispatch(&mut self, x: usize) -> Result<(), String> {
+        let Some(p) = &self.park else { return Ok(()) };
+        let Some(routes) = p.routes.get(&x).cloned() else { return Ok(()) };
+        let (rp, n) = (p.rp, p.sites as usize);
+        self.c.local_get(rp).if_();
+        self.ctx.push(Frame::If);
+        self.c.block();
+        self.ctx.push(Frame::If);
+        let mut table = vec![0u32; n + 1];
+        for (to, js) in &routes {
+            let depth = self.ctx.iter().rev().position(|&fr| fr == Frame::BlockBefore(*to)).ok_or("a resume's way with no enclosing label")?;
+            for &j in js {
+                table[j as usize] = depth as u32;
+            }
+        }
+        self.c.local_get(rp).br_table(&table, 0);
+        self.ctx.pop();
+        self.c.end();
+        self.ctx.pop();
+        self.c.end();
+        Ok(())
+    }
+
     fn ret_tail(&mut self, lo: Option<ValueId>, hi: Option<ValueId>) {
         // A `drop` this body's last owners left due runs before it returns.
         self.ctx();
@@ -1057,6 +1285,122 @@ impl<'a> Lower<'a> {
     }
 
     fn inst(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
+        let j = if k == 0 { self.park.as_ref().and_then(|p| p.site_of.get(&block).copied()) } else { None };
+        let Some(j) = j else { return self.inst_op(block, k, inst) };
+        self.park_site = Some(j);
+        let out = self.parked_op(block, k, inst);
+        self.park_site = None;
+        out
+    }
+
+    /// An op a frame may park at ([`crate::park::parks_at`]). A resume
+    /// comes here with [`Park::rp`] set: a call runs again, and its callee
+    /// goes on with the state it parked with; the op that parked itself
+    /// takes how the resume goes on ([`machine::native::coil_native_park_how`]):
+    /// a word in its place, its run again, or the unwind of a close or a
+    /// cancel.
+    fn parked_op(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
+        let Some(p) = &self.park else { return self.inst_op(block, k, inst) };
+        let (rp, send) = (p.rp, p.send);
+        let f = self.f;
+        match inst {
+            MirInst::Call { .. } | MirInst::CallIndirect { .. } => {
+                self.c.i32_const(0).local_set(rp);
+                self.inst_op(block, k, inst)
+            }
+            MirInst::Yield { from: true, .. } => {
+                self.c.i64_const(0).local_set(send);
+                self.resume_how(|s| {
+                    s.ctx();
+                    s.c.i64_load(s.env.park[park_at::RESUME_WORD]).local_set(send);
+                    false
+                }, inst);
+                self.inst_op(block, k, inst)
+            }
+            _ => {
+                self.c.block();
+                self.ctx.push(Frame::If);
+                self.resume_how(|s| {
+                    let (dest, hi) = match inst {
+                        MirInst::HostInvoke { dest, dest_hi, .. } => (*dest, *dest_hi),
+                        other => (other.dest(), None),
+                    };
+                    s.ctx();
+                    s.c.i64_load(s.env.park[park_at::RESUME_WORD]);
+                    s.set_word(dest);
+                    if let Some(h) = hi {
+                        s.zero(h);
+                    }
+                    let _ = f;
+                    true
+                }, inst);
+                let out = self.inst_op(block, k, inst);
+                self.ctx.pop();
+                self.c.end();
+                out
+            }
+        }
+    }
+
+    /// At the op a frame parked at, resumed: how it goes on. `value` puts
+    /// the resume's word in place; `true` from it leaves the op (the
+    /// enclosing `block`), which does not run.
+    fn resume_how(&mut self, value: impl FnOnce(&mut Self) -> bool, inst: &MirInst) {
+        let Some(p) = &self.park else { return };
+        let rp = p.rp;
+        let site = self.site(Some(self.f.op_loc(inst.dest())));
+        self.c.local_get(rp).if_();
+        self.ctx.push(Frame::If);
+        self.c.i32_const(0).local_set(rp);
+        self.ctx();
+        self.call_helper("coil_native_park_how");
+        self.c.local_set(self.t0);
+        // A close or a cancel unwinds from here.
+        self.check(site);
+        self.c.local_get(self.t0).i64_const(machine::native::RESUME_VALUE as i64).raw(enc::I64_EQ).if_();
+        self.ctx.push(Frame::If);
+        if value(self) {
+            // Past this `if`, the resume's, to the op's `block`'s end.
+            self.c.br(2);
+        }
+        self.ctx.pop();
+        self.c.end();
+        self.ctx.pop();
+        self.c.end();
+    }
+
+    /// Before a yield: name the frame's counted homes to the runtime
+    /// ([`machine::native::NativeCtx::gen_homes`]), so the cycle collector
+    /// sees what the generator owns while it is suspended. They are copied
+    /// into the park record the yield parks with, which outlives this
+    /// frame's shadow stack.
+    fn note_gen_frame(&mut self) {
+        let Some(mask) = self.f.counted_homes() else { return };
+        let Some(p) = &self.park else { return };
+        let prec = p.prec;
+        let e = self.env;
+        match self.homes {
+            Some((hp, _)) => {
+                let at = Self::park_off(self.f.types.len()) as i32;
+                self.c.i64_const(self.park_words() as i64).call(e.helpers["coil_native_park_new"]);
+                self.c.raw(enc::I32_WRAP_I64).local_set(prec);
+                self.c.local_get(prec).i32_const(at).i32_add().local_get(hp);
+                self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
+                self.ctx();
+                self.c.local_get(prec).i32_const(at).i32_add().raw(enc::I64_EXTEND_I32_U).i64_store(e.park[park_at::GEN_HOMES]);
+            }
+            None if mask == 0 => {
+                self.ctx();
+                self.c.i64_const(machine::native::GEN_FRAME_EMPTY as i64).i64_store(e.park[park_at::GEN_HOMES]);
+            }
+            None => return,
+        }
+        self.ctx();
+        self.c.i64_const(mask as i64).i64_store(e.park[park_at::GEN_MASK]);
+    }
+
+    fn inst_op(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
+        let _ = k;
         let f = self.f;
         let loc = Some(f.op_loc(inst.dest()));
         match inst {
@@ -1745,13 +2089,16 @@ impl<'a> Lower<'a> {
                 self.get(*callee);
                 let bytes = self.words(&ws, &[]);
                 self.c.i64_const(args.len() as i64).i64_const(i64::from(*dicts));
-                self.call_helper("coil_native_call_value");
+                self.call_helper("coil_native_call_apply");
                 self.c.local_set(self.t0);
                 self.release(bytes);
                 self.check(site);
                 match pair {
                     // A two-word result: `unpair` on the one word.
                     Some((hi, unpair)) => {
+                        if self.by_label.get(unpair).is_some_and(|&ci| self.callees[ci].may_park) {
+                            return Err("an indirect call whose `unpair` may park".to_string());
+                        }
                         let tmp = self.t0;
                         self.call_words(*unpair, &[Word::Local(tmp)], *dest, Some(*hi), site, false)?;
                     }
@@ -1762,6 +2109,50 @@ impl<'a> Lower<'a> {
                 }
             }
             MirInst::Call { dest, dest_hi, target, args, .. } => self.call(block, inst, *dest, *dest_hi, *target, args, loc)?,
+            MirInst::Yield { dest, value, from: false, .. } => {
+                let site = self.site(loc);
+                self.note_gen_frame();
+                self.ctx();
+                self.get(*value);
+                self.call_helper("coil_native_yield");
+                self.c.local_set(self.t0);
+                // Parks: a yield always does here.
+                self.check(site);
+                self.c.local_get(self.t0);
+                self.set_word(*dest);
+            }
+            MirInst::Yield { dest, value, from: true, .. } => {
+                // `yield from h`: resume `h` (sending what this generator's
+                // resumer sent) and yield what it yields until it is done.
+                let site = self.site(loc);
+                let send = self.park.as_ref().ok_or("a yield outside a body that parks")?.send;
+                self.c.block();
+                self.ctx.push(Frame::If);
+                self.c.loop_();
+                self.ctx.push(Frame::If);
+                self.ctx();
+                self.get(*value);
+                self.c.local_get(send).i64_const(1);
+                self.call_helper("coil_native_resume");
+                self.c.local_set(self.t0);
+                self.check(site);
+                self.ctx();
+                self.get(*value);
+                self.call_helper("coil_native_coro_done");
+                self.c.raw(enc::I32_WRAP_I64).br_if(1);
+                self.note_gen_frame();
+                self.ctx();
+                self.c.local_get(self.t0);
+                self.call_helper("coil_native_yield");
+                self.c.local_set(send);
+                self.check(site);
+                self.c.br(0);
+                self.ctx.pop();
+                self.c.end();
+                self.ctx.pop();
+                self.c.end();
+                self.zero(*dest);
+            }
             other => return Err(format!("{other:?} is not compiled")),
         }
         Ok(())
@@ -1928,7 +2319,9 @@ impl<'a> Lower<'a> {
         match callee.func {
             Some(func) => {
                 // A frame with homes stays for its cleanup pad.
-                let tail = tail && callee.words == self.words && self.homes.is_none();
+                // A callee that may park returns here: its park record
+                // follows this frame's.
+                let tail = tail && callee.words == self.words && self.homes.is_none() && !callee.may_park;
                 self.ctx();
                 for i in 0..callee.params {
                     push(self, args.get(i));

@@ -19,6 +19,7 @@ mod cfg;
 mod emit;
 mod enc;
 mod module;
+mod park;
 
 pub use module::{FuncType, Runner};
 
@@ -60,6 +61,7 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
             params: b.mir.params.len(),
             words: emit::ret_words(&b.mir),
             is_drop: b.name.ends_with("::drop") && b.mir.params.len() == 1,
+            may_park: false,
         })
         .collect();
     let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| b.entry.map(|l| (l, i))).collect();
@@ -77,6 +79,8 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
                 next += 2;
             }
         }
+        let mirs: Vec<&compiler::native_mir::MirFunc> = bodies.iter().map(|b| &b.mir).collect();
+        park::may_park(&mirs, &mut callees, &by_label);
         let mut sites = Vec::new();
         let mut data = Vec::new();
         let mut funcs = Vec::new();
@@ -87,7 +91,13 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
             }
             let site_pc = common::site_body_id(&pcs, &b.name);
             let (mark, data_mark) = (sites.len(), data.len());
-            let lowered = emit::Lower::new(&env, &b.mir, &callees, &by_label, callees[i].pc, site_pc, &mut sites, &mut data).and_then(emit::Lower::lower);
+            // A body that may park starts a block at each op it may park at.
+            let plan = park::plan(&b.mir, &callees, &by_label);
+            let (f, park_sites) = match &plan {
+                Some(p) => (&p.f, Some(&p.sites[..])),
+                None => (&b.mir, None),
+            };
+            let lowered = emit::Lower::new(&env, f, park_sites, &callees, &by_label, callees[i].pc, site_pc, &mut sites, &mut data).and_then(emit::Lower::lower);
             match lowered {
                 Ok(code) => funcs.push((i, code)),
                 Err(why) => {
@@ -202,6 +212,7 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
         unit_enums: word(10),
         header_flags: word(11),
         alloc: std::array::from_fn(|i| word(12 + i)),
+        park: std::array::from_fn(|i| word(24 + i)),
         layout: std::array::from_fn(|i| word(machine::native::WASM_ABI_HEAD + i)),
         depth: r.n_globals,
         data_at: u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?,
