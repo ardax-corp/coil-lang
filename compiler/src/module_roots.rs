@@ -77,7 +77,22 @@ fn source_file(dir: &Path, stem: &str) -> Option<PathBuf> {
     common::ext::SOURCE_EXTS
         .iter()
         .map(|ext| dir.join(format!("{stem}.{ext}")))
-        .find(|candidate| candidate.exists())
+        .find(|candidate| candidate.exists() && name_case_matches(candidate))
+}
+
+/// Whether `path`'s directory lists its file name with exactly this case.
+/// On a case-insensitive file system (macOS, Windows) `exists()` also finds
+/// `Foo.coil` for `foo.coil`, and `use m::Foo` would load module `m` a second
+/// time (#3243).
+fn name_case_matches(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().any(|e| e.file_name() == name),
+        // Unlistable directory (no read permission): keep what exists() said.
+        Err(_) => true,
+    }
 }
 
 /// `mod name;` → `<root>/name.coil` in each search root.
@@ -239,6 +254,26 @@ mod tests {
             "expected Convention A path, got {}",
             path.display()
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A name that differs only in case is another module, also on a
+    /// case-insensitive file system (macOS, Windows): `deflate::Deflate` must
+    /// not open `deflate.coil` through `<root>/deflate/Deflate.coil` when
+    /// `<root>/deflate` is the package's own `src` (#3243).
+    #[test]
+    fn resolve_use_matches_file_names_case_exactly() {
+        let tmp = std::env::temp_dir().join("coil_module_roots_test_case");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("deflate.coil"), "class Deflate {}\n").unwrap();
+
+        let roots = default_module_roots();
+        assert_eq!(resolve_use_in_roots(&roots, &tmp, &[], "Deflate"), None);
+        assert_eq!(resolve_mod_in_roots(&roots, &tmp, "Deflate"), None);
+        assert!(resolve_use_in_roots(&roots, &tmp, &[], "deflate").is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
