@@ -39,7 +39,11 @@ fn sum_or_count(Vec<int> v, bool sum) -> int {
 fn find(Vec<int> v, int x, bool from_end) -> int {
     let i = 0;
     while i < v.len() {
-        let k = if from_end { v.len() - 1 - i } else { i };
+        let k = if from_end {
+            v.len() - 1 - i
+        } else {
+            i
+        };
         if v[k] == x {
             return k;
         }
