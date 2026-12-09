@@ -135,7 +135,13 @@ it; `COIL_WASM_REFUSALS=1` lists the bodies left to the interpreter, and why.
   frame. A call past it runs on the interpreter with every call it makes
   (`coil_native_interp_pc`), whose frames are on the heap: a wasm package
   recurses as deep as the interpreter does.
+- **Data.** Constant data compiled code reads, a vector loop's or byte
+  scan's program for `coil_native_vector`, sits in the code table, which
+  packaging places first, at the end of the runner's initial memory (the
+  package follows it): its address is known when the code is compiled
+  (`coil_wasm::TABLE_DATA`).
 - **Not compiled yet** (they run on the interpreter): generators and task
-  waits (compiled parking, a later step), vector loops and byte scans,
-  copy-on-write pins, code pointers and indirect calls, and other ops the
-  emitter does not have yet; `COIL_WASM_REFUSALS=1` names them.
+  waits (compiled parking, a later step), results and lane elements of more
+  than two words, bodies with no entry id and their callers, and calls of a
+  `drop`. Across `examples/` and `examples/perf/`, 97% of bodies compile;
+  `COIL_WASM_REFUSALS=1` names the rest.
