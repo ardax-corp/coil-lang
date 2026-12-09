@@ -1,0 +1,87 @@
+// An element update, a read of `a[i]` then a store to `a[i]`, checks the
+// element once (#3222): in view, the read and the store run with no
+// check of their own; otherwise both run as they are. Both must agree on
+// what lands where, and an index out of range still panics.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+// The bucket comes from another array: no loop guard covers it.
+fn count(Vec<int> keys, Vec<int> h) -> Vec<int> {
+    let o = mut h;
+    for k in keys {
+        o[k] = o[k] + 1;
+    }
+    return o;
+}
+
+fn scale_at(Vec<float32> v, Vec<int> at, float32 by) -> Vec<float32> {
+    let o = mut v;
+    for i in at {
+        o[i] = o[i] * by;
+    }
+    return o;
+}
+
+// Another element of the same array between the read and the store.
+fn swap_add(Vec<int> v, int i, int j) -> Vec<int> {
+    let o = mut v;
+    let x = o[i];
+    o[j] = o[j] + x;
+    o[i] = x + o[j];
+    return o;
+}
+
+fn panicked(Result<int, TaskError> r) -> bool {
+    return match r {
+        Result::Err(TaskError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+// Run `body` as a child task; whether it panicked.
+fn panics(unit -> int body) -> bool {
+    return panicked(
+        scope(fn (Scope s) use (body) {
+            let _ = s.spawn(body);
+            0
+        }),
+    );
+}
+
+test("a histogram counts every key") {
+    let h: Vec<int> = [0, 0, 0, 0];
+    h = count([1, 3, 3, 0, 3], h);
+    assert!(h[0] == 1 && h[1] == 1 && h[2] == 0 && h[3] == 3);
+}
+
+test("a count that outgrows a small int still lands") {
+    let h: Vec<int> = [0, 0];
+    let keys: Vec<int> = [];
+    let i = 0;
+    while i < 300 {
+        keys.push(i % 2);
+        i += 1;
+    }
+    h = count(keys, h);
+    assert!(h[0] == 150 && h[1] == 150);
+}
+
+test("a key past the end or below zero panics") {
+    let h: Vec<int> = [0, 0];
+    assert!(panics(fn () use (h) => count([0, 2], h).len()));
+    assert!(panics(fn () use (h) => count([-1], h).len()));
+}
+
+test("float32 elements scale in place and a bad index panics") {
+    let v: Vec<float32> = [1.0, 2.0, 4.0];
+    v = scale_at(v, [0, 2, 2], 0.5);
+    assert!(v[0] == 0.5 && v[1] == 2.0 && v[2] == 1.0);
+    assert!(panics(fn () use (v) => scale_at(v, [3], 2.0).len()));
+}
+
+test("updates of two elements of one array") {
+    let v: Vec<int> = [1, 10];
+    v = swap_add(v, black_box(0), black_box(1));
+    assert!(v[0] == 12 && v[1] == 11);
+    assert!(panics(fn () use (v) => swap_add(v, black_box(0), black_box(2)).len()));
+}
