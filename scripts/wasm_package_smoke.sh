@@ -27,7 +27,8 @@ node_run() {
 failed=0
 cd "$work"
 # Each twice: on the MIR interpreter, and compiled to wasm
-# (`COIL_WASM_CODEGEN=1`, docs/internals/wasm.md, "Compiled code").
+# (the default; `COIL_WASM_CODEGEN=0` for the interpreter alone,
+# docs/internals/wasm.md, "Compiled code").
 for mode in interp compiled; do
   codegen=0
   [[ $mode == compiled ]] && codegen=1

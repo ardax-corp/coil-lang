@@ -1131,9 +1131,9 @@ fn package_wasm(
         Ok(r) => r,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
-    // Compiled code (`docs/internals/wasm.md`, "Compiled code"): opt-in
-    // until the wasm parity cell runs the corpus on it.
-    let (runner_bytes, code) = if std::env::var_os("COIL_WASM_CODEGEN").is_some_and(|v| v == "1") {
+    // Compiled code (`docs/internals/wasm.md`, "Compiled code"), the
+    // default; `COIL_WASM_CODEGEN=0` packages the interpreter alone.
+    let (runner_bytes, code) = if std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0") {
         match coil_wasm::compile(&runner_bytes, &program.native_mir) {
             Ok(c) => {
                 if std::env::var_os("COIL_WASM_REFUSALS").is_some() {

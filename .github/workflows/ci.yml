@@ -451,7 +451,7 @@ jobs:
           path: target/corpora
           retention-days: 7
 
-  # Compiled wasm code (`COIL_WASM_CODEGEN=1`, docs/internals/wasm.md,
+  # Compiled wasm code (the default; docs/internals/wasm.md,
   # "Compiled code") against the interpreter: every corpus file packaged
   # with its tests both ways, run under Node, same stdout and exit code.
   wasm-codegen:

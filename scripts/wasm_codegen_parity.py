@@ -3,8 +3,8 @@
 
 Packages each test file twice for `wasm32-wasip1` with `--include-tests`
 (its generated `main` runs its cases, or its own `main` runs): once on the
-MIR interpreter and once compiled (`COIL_WASM_CODEGEN=1`), runs both under
-Node's WASI and compares stdout and the exit code. A file both packagings
+MIR interpreter (`COIL_WASM_CODEGEN=0`) and once compiled (the default),
+runs both under Node's WASI and compares stdout and the exit code. A file both packagings
 refuse (FFI, sockets) is skipped. See docs/internals/wasm.md, "Compiled code".
 
     scripts/wasm_codegen_parity.py COIL RUNNER_WASM [--root DIR]... [PATH]...

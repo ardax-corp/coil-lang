@@ -55,9 +55,9 @@ Known features: `sockets`, `symlinks`, `ffi`, `processes`, `threads` (threads th
 module that runs the program under any WASI preview 1 host
 (`wasmtime app.wasm`, `node` with `node:wasi`, a browser shim). The module
 is `coil-embed` built for `wasm32-wasip1`, which runs the program's MIR on
-the interpreter, with the program inside it; with `COIL_WASM_CODEGEN=1` the
-program's bodies are also compiled to wasm functions ("Compiled code"
-below).
+the interpreter, with the program inside it, and the program's bodies
+compiled to wasm functions ("Compiled code" below; `COIL_WASM_CODEGEN=0`
+packages the interpreter alone).
 What differs from a native build is the table above (no FFI, sockets, child
 processes or OS threads; files only where the host preopens them).
 
@@ -92,10 +92,10 @@ processes or OS threads; files only where the host preopens them).
 
 ## Compiled code
 
-`COIL_WASM_CODEGEN=1 coil package --target wasm32-wasip1` compiles the
-program's MIR to wasm (`coil-wasm`, #3167): one wasm function per body,
-merged into the runner. It is opt-in for now; `COIL_WASM_REFUSALS=1` lists
-the bodies left to the interpreter, and why.
+`coil package --target wasm32-wasip1` compiles the program's MIR to wasm
+(`coil-wasm`, #3167): one wasm function per body, merged into the runner.
+`COIL_WASM_CODEGEN=0` turns it off (every body on the interpreter);
+`COIL_WASM_REFUSALS=1` lists the bodies left to the interpreter, and why.
 
 - **Parity.** CI's `wasm codegen parity` job
   (`scripts/wasm_codegen_parity.py`) packages every corpus file with
