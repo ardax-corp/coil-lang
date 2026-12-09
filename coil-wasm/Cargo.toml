@@ -1,0 +1,10 @@
+[package]
+name = "coil-wasm"
+version = "0.1.0"
+edition = "2024"
+description = "Compiles Coil's MIR to WebAssembly for `coil package --target wasm32-wasip1` (docs/internals/wasm.md)"
+
+[dependencies]
+compiler = { path = "../compiler", default-features = false }
+common = { path = "../common" }
+machine = { path = "../machine", default-features = false }

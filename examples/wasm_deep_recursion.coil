@@ -1,0 +1,27 @@
+// Recursion far past compiled wasm code's stack budget: the calls past it
+// run on the interpreter (docs/internals/wasm.md, "Compiled code"), so a
+// wasm package reaches the depth native code does. A `defer` runs on the
+// way out of a panic in compiled code.
+//
+// @output (not checked: panics with an integer overflow after printing 200000)
+use io::sync::print;
+use string::format;
+
+fn depth(int n) -> int {
+    if n == 0 {
+        return 0;
+    }
+    return 1 + depth(n - 1);
+}
+
+fn checked_add(int a, int b) -> int {
+    defer {
+        let _ = print("deferred");
+    }
+    return a + b;
+}
+
+fn main() {
+    let _ = print(format("%i", depth(200000)));
+    let _ = print(format("%i", checked_add(9223372036854775800, 100)));
+}

@@ -33,6 +33,12 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
             rt::coil_native_unwind(ctx, TRAP_HELPER, u64::from(body.entry_site));
             return 0;
         }
+        // Compiled code (a wasm package's) runs the body where it can.
+        if let Some(native) = body.native
+            && native_ok()
+        {
+            return native(ctx, args);
+        }
         // Frames cost no thread stack, but a callback nests an activation.
         let marker = 0u8;
         // Another thread may poison the limit to cancel the call.
@@ -148,6 +154,68 @@ unsafe extern "C" fn pad_entry(ctx: *mut NativeCtx, homes: *const u64) -> u64 {
         let out = if push(&mut act, body, homes.cast_mut()) { run::<false>(&raw mut act) } else { 0 };
         act.unlink();
         act.release();
+        out
+    }
+}
+
+/// At a panic in compiled code (a wasm package's) of the body with entry id
+/// `pc`, which has `defer`s: hand its cleanup pad the `n` homes at `homes`,
+/// as [`unwind`] does for a frame of its own. The pad runs here.
+///
+/// # Safety
+/// `ctx` is the call's live context, unwinding; `homes` holds `n` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_defer_pc(ctx: *mut NativeCtx, pc: u64, homes: *const u64, n: u64) {
+    // SAFETY: as this function's; a mixed program's entries keep their
+    // `Body` in `data` (`prepare_mixed`).
+    unsafe {
+        let Some(e) = rt::entry_of(ctx, pc) else { return };
+        if e.data == 0 {
+            return;
+        }
+        let body = &*(e.data as *const Body);
+        if let Some(pad) = &body.pad {
+            rt::defer_pad(ctx, pad_entry, std::ptr::from_ref::<Body>(pad) as usize, homes, n);
+        }
+    }
+}
+
+thread_local! {
+    /// Set while compiled code that ran out of engine stack runs a call
+    /// here: its calls stay here too.
+    static NO_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether compiled code may run a call here: not past its stack budget
+/// ([`coil_native_interp_pc`]) and not in a child task, whose calls may
+/// park, which compiled code cannot (until compiled parking).
+#[inline(always)]
+fn native_ok() -> bool {
+    !NO_NATIVE.get() && !rt::in_child_task()
+}
+
+/// From compiled code (a wasm package's) past its stack budget: run the body
+/// with entry id `pc` here on the `n` words at `args`, with every call it
+/// makes, compiled or not. As [`machine::native::coil_native_call_pc`].
+///
+/// # Safety
+/// `ctx` is the call's live context and `args` holds `n` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_interp_pc(ctx: *mut NativeCtx, pc: u64, args: *const u64, n: u64) -> u64 {
+    // SAFETY: as this function's; a mixed program's entries keep their
+    // `Body` in `data` (`prepare_mixed`).
+    unsafe {
+        let Some(e) = rt::entry_of(ctx, pc).filter(|e| e.data != 0) else {
+            (*ctx).bail = 1;
+            return 0;
+        };
+        let words = std::slice::from_raw_parts(args, n as usize);
+        let prev = NO_NATIVE.replace(true);
+        let saved = (*ctx).entry_data;
+        (*ctx).entry_data = e.data as u64;
+        let out = entry(ctx, words.as_ptr());
+        (*ctx).entry_data = saved;
+        NO_NATIVE.set(prev);
         out
     }
 }
@@ -697,6 +765,29 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     many = args[..n].iter().map(|a| get!(*a)).collect();
                     &many
                 };
+                // A body with compiled code runs there, nested.
+                if let Some(entry) = callee.native
+                && native_ok()
+            {
+                    let mut words = held.to_vec();
+                    words.resize(cf.params.len().max(words.len()), 0);
+                    let saved = (*ctx).entry_data;
+                    (*ctx).entry_data = 0;
+                    let lo = entry(ctx, words.as_ptr());
+                    (*ctx).entry_data = saved;
+                    if (*ctx).bail != 0 {
+                        return Flow::Trap(TRAP_HELPER);
+                    }
+                    set_word(f, regs, *dest, lo);
+                    if let Some(h) = dest_hi {
+                        set_word(f, regs, *h, (*ctx).ret_hi);
+                    }
+                    // Wide results never reach here: wasm code refuses them.
+                    for d in dest_more {
+                        set!(*d, 0);
+                    }
+                    return Flow::Next;
+                }
                 // A tail call takes the frame: a deep
                 // tail recursion runs in one frame.
                 let top = (&(*act).frames).last().expect("a running frame");

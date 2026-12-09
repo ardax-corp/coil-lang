@@ -460,6 +460,9 @@ pub struct LinkInputs {
     /// Link native code for the program (an AOT executable); `false` with
     /// `--no-aot` or `--runner`: the JIT runner runs it.
     pub aot: bool,
+    /// `--no-aot` itself: for `--target wasm32-wasip1`, a package with no
+    /// compiled code (every body on the interpreter).
+    pub no_aot: bool,
     /// What to write (`--emit`).
     pub emit: Emit,
     /// Static libraries for `extern` blocks (`--link-static`).
@@ -1127,11 +1130,35 @@ fn package_wasm(
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
     add_native_mir(pipeline, &mut program, bodies);
+    let runner_bytes = match crate::package_wasm::read_runner(&runner_path) {
+        Ok(r) => r,
+        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+    };
+    // Compiled code (`docs/internals/wasm.md`, "Compiled code"), the
+    // default; `--no-aot` or `COIL_WASM_CODEGEN=0` packages the interpreter
+    // alone.
+    let compile = !link.no_aot && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0");
+    let (runner_bytes, code) = if compile {
+        match coil_wasm::compile(&runner_bytes, &program.native_mir) {
+            Ok(c) => {
+                if std::env::var_os("COIL_WASM_REFUSALS").is_some() {
+                    for (name, why) in &c.refused {
+                        eprintln!("note: `{name}` runs on the interpreter: {why}");
+                    }
+                }
+                eprintln!("compiled {} bodies to wasm; {} run on the interpreter", c.compiled, c.refused.len());
+                (c.module, c.table)
+            }
+            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("wasm code for the package failed ({e})")),
+        }
+    } else {
+        (runner_bytes, Vec::new())
+    };
     let archive = payload_bytes(pipeline, &program);
     let package = append_package_payload_with_natives(&[], &archive, None, flags, ARCHIVE_VERSION);
-    let module = match crate::package_wasm::package_module(&runner_path, &package) {
+    let module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code) {
         Ok(m) => m,
-        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
+        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display())),
     };
     if let Err(e) = fs::write(output, &module) {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));

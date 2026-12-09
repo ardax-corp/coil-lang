@@ -5,7 +5,8 @@ name: CI
 # live in ci-extended.yml and run only when asked: see the top of that file.
 #
 #   Linux:    clippy, fmt, test (two halves), test corpus, test (release
-#             checks), harness builds and cells, wasm  ->  `linux-ok`
+#             checks), harness builds and cells, wasm, wasm codegen parity
+#             ->  `linux-ok`
 #   Windows:  clippy, test (two halves), harness. Starts once clippy and fmt
 #             pass, beside the rest of Linux, and on a pull request only once
 #             it is ready for review (`ready_for_review` starts a full run).
@@ -450,6 +451,43 @@ jobs:
           path: target/corpora
           retention-days: 7
 
+  # Compiled wasm code (the default; docs/internals/wasm.md,
+  # "Compiled code") against the interpreter: every corpus file packaged
+  # with its tests both ways, run under Node, same stdout and exit code.
+  wasm-codegen:
+    name: wasm codegen parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - *pick-stdlib
+      - *checkout-stdlib
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-codegen
+
+      - name: Build coil and the wasm runner
+        run: |
+          cargo build --release -p coil
+          cargo build --release --target wasm32-wasip1 -p coil-embed
+
+      - name: Corpus, compiled against interpreted
+        run: |
+          python3 scripts/wasm_codegen_parity.py target/release/coil \
+            target/wasm32-wasip1/release/coil-embed.wasm tests \
+            --root examples/src --root .deps/coil-stdlib/src
+
 
   # Every Linux job green.
   linux-ok:
@@ -466,6 +504,7 @@ jobs:
       - harness-debug
       - harness-release
       - wasm
+      - wasm-codegen
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

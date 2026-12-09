@@ -39,20 +39,25 @@ pub fn find_runner(runner: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
-/// The packaged module: `runner` (read from `runner_path`) with `package`.
-pub fn package_module(runner_path: &Path, package: &[u8]) -> Result<Vec<u8>, String> {
+/// The runner at `runner_path`, checked to be an unpackaged `coil-embed`
+/// for this target.
+pub fn read_runner(runner_path: &Path) -> Result<Vec<u8>, String> {
     let shown = runner_path.display();
     let runner = std::fs::read(runner_path).map_err(|e| format!("cannot read runner `{shown}`: {e}"))?;
     if !is_wasm_runner(&runner) {
         return Err(format!("runner `{shown}` is not an unpackaged `coil-embed` built for {TRIPLE}"));
     }
-    embed_package(&runner, package).map_err(|e| format!("runner `{shown}`: {e}"))
+    Ok(runner)
 }
 
 /// The start of `coil-embed`'s payload slot in its data: the magic, then the
 /// package's address and length as little-endian `u32`s. Kept reversed so
 /// that `coil`'s own data never holds it forwards.
 const SLOT_MAGIC_REVERSED: &[u8; 16] = b"1v:gkp-msaw-lioc";
+
+/// The start of `coil-embed`'s code slot: where the table of the program's
+/// compiled code is (`coil_wasm::code_table`), as for the payload slot.
+const CODE_SLOT_MAGIC_REVERSED: &[u8; 16] = b"1v:doc-msaw-lioc";
 
 /// What an unpatched slot holds after the magic: no package.
 const SLOT_EMPTY: [u8; 8] = [0x4c, 0x49, 0x4f, 0x43, 0xff, 0xff, 0xff, 0xff];
@@ -64,14 +69,32 @@ const SECTION_DATA: u8 = 11;
 const SECTION_DATA_COUNT: u8 = 12;
 
 fn slot_magic() -> [u8; 16] {
-    let mut m = *SLOT_MAGIC_REVERSED;
+    forwards(SLOT_MAGIC_REVERSED)
+}
+
+fn forwards(reversed: &[u8; 16]) -> [u8; 16] {
+    let mut m = *reversed;
     m.reverse();
     m
 }
 
 /// `runner` (a `coil-embed` for `wasm32-wasip1`) with `package` in its
-/// memory: the module to write as the packaged program.
-pub fn embed_package(runner: &[u8], package: &[u8]) -> Result<Vec<u8>, String> {
+/// memory, and the table of its compiled code `code` before it when there
+/// is any: the module to write as the packaged program. The table goes
+/// first, at the end of the runner's initial memory, where the compiled code
+/// that reads data in it expects it (`coil_wasm::code_table`).
+pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8]) -> Result<Vec<u8>, String> {
+    // The package follows the table, 16-byte aligned.
+    let package_off = code.len().next_multiple_of(16);
+    let mut joined;
+    let payload = if code.is_empty() {
+        package
+    } else {
+        joined = code.to_vec();
+        joined.resize(package_off, 0);
+        joined.extend_from_slice(package);
+        &joined[..]
+    };
     if !runner.starts_with(WASM_MAGIC) {
         return Err("not a WebAssembly module (version 1)".to_string());
     }
@@ -82,7 +105,7 @@ pub fn embed_package(runner: &[u8], package: &[u8]) -> Result<Vec<u8>, String> {
     // the allocator's heap ends where that memory ended at link time
     // (`__heap_end`), and grows past the new minimum with `memory.grow`.
     let at = limits.min.checked_mul(PAGE).ok_or("memory too large")?;
-    let pages = (package.len() as u64).div_ceil(PAGE).max(1);
+    let pages = (payload.len() as u64).div_ceil(PAGE).max(1);
     limits.min += pages;
     if limits.min * PAGE > u64::from(u32::MAX) + 1 {
         return Err("the program does not fit in a 4 GiB wasm32 memory".to_string());
@@ -94,8 +117,9 @@ pub fn embed_package(runner: &[u8], package: &[u8]) -> Result<Vec<u8>, String> {
     }
     let at = u32::try_from(at).map_err(|_| "memory too large")?;
     let len = u32::try_from(package.len()).map_err(|_| "the program is larger than 4 GiB")?;
+    u32::try_from(payload.len()).map_err(|_| "the program is larger than 4 GiB")?;
 
-    let mut out = Vec::with_capacity(runner.len() + package.len() + 64);
+    let mut out = Vec::with_capacity(runner.len() + payload.len() + 64);
     out.extend_from_slice(WASM_MAGIC);
     let mut wrote_data = false;
     for s in &sections {
@@ -105,7 +129,7 @@ pub fn embed_package(runner: &[u8], package: &[u8]) -> Result<Vec<u8>, String> {
             SECTION_DATA => {
                 let mut r = Reader { bytes: body, at: 0 };
                 let count = r.u32()?;
-                let mut new = Vec::with_capacity(body.len() + package.len() + 16);
+                let mut new = Vec::with_capacity(body.len() + payload.len() + 16);
                 leb_u32(&mut new, count + 1);
                 new.extend_from_slice(&body[r.at..]);
                 // Active, memory 0, at `i32.const at`.
@@ -113,8 +137,8 @@ pub fn embed_package(runner: &[u8], package: &[u8]) -> Result<Vec<u8>, String> {
                 new.push(0x41);
                 leb_i32(&mut new, at as i32);
                 new.push(0x0b);
-                leb_u32(&mut new, len);
-                new.extend_from_slice(package);
+                leb_u32(&mut new, payload.len() as u32);
+                new.extend_from_slice(payload);
                 write_section(&mut out, s.id, &new);
                 wrote_data = true;
             }
@@ -130,13 +154,18 @@ pub fn embed_package(runner: &[u8], package: &[u8]) -> Result<Vec<u8>, String> {
     if !wrote_data {
         return Err("the module has no data section (not a `coil-embed` runner)".to_string());
     }
-    patch_slot(&mut out, at, len)?;
+    if code.is_empty() {
+        patch_slot(&mut out, &slot_magic(), at, len)?;
+    } else {
+        patch_slot(&mut out, &slot_magic(), at + package_off as u32, len)?;
+        patch_slot(&mut out, &forwards(CODE_SLOT_MAGIC_REVERSED), at, code.len() as u32).map_err(|e| e.replace("payload slot", "code slot"))?;
+    }
     Ok(out)
 }
 
-/// Write the package's address and length into the runner's payload slot.
-fn patch_slot(module: &mut [u8], at: u32, len: u32) -> Result<(), String> {
-    let magic = slot_magic();
+/// Write an address and length into the runner's slot that starts with
+/// `magic`.
+fn patch_slot(module: &mut [u8], magic: &[u8; 16], at: u32, len: u32) -> Result<(), String> {
     let mut found = module.windows(magic.len()).enumerate().filter(|(_, w)| *w == magic).map(|(i, _)| i);
     let (Some(i), None) = (found.next(), found.next()) else {
         return Err("the runner has no single payload slot (not a `coil-embed` built for wasm32-wasip1)".to_string());
@@ -282,7 +311,7 @@ mod tests {
         let runner = module(&[1, 0, 17], Some(1));
         assert!(is_wasm_runner(&runner));
         let package = vec![7u8; 70000];
-        let out = embed_package(&runner, &package).unwrap();
+        let out = embed_package(&runner, &package, &[]).unwrap();
         assert!(!is_wasm_runner(&out));
         let sections = read_sections(&out).unwrap();
         let mem = sections.iter().find(|s| s.id == SECTION_MEMORY).unwrap();
@@ -296,14 +325,37 @@ mod tests {
         assert_eq!(u32::from_le_bytes(out[i + 4..i + 8].try_into().unwrap()), 70000);
         assert!(out.ends_with(&package));
         // A packaged module is not a runner.
-        assert!(embed_package(&out, &package).is_err());
+        assert!(embed_package(&out, &package, &[]).is_err());
+    }
+
+    #[test]
+    fn a_code_table_goes_first_and_into_its_slot() {
+        let mut runner = module(&[1, 0, 17], Some(1));
+        // The runner's code slot, as `coil-embed` has it (in a custom
+        // section here: only its bytes matter).
+        let code_magic = forwards(CODE_SLOT_MAGIC_REVERSED);
+        let mut custom = vec![1, b'c'];
+        custom.extend_from_slice(&code_magic);
+        custom.extend_from_slice(&SLOT_EMPTY);
+        write_section(&mut runner, 0, &custom);
+        let package = vec![7u8; 100];
+        let code = vec![9u8; 20];
+        let out = embed_package(&runner, &package, &code).unwrap();
+        let slot = |magic: &[u8; 16]| {
+            let i = out.windows(16).position(|w| w == magic).unwrap() + 16;
+            (u32::from_le_bytes(out[i..i + 4].try_into().unwrap()), u32::from_le_bytes(out[i + 4..i + 8].try_into().unwrap()))
+        };
+        assert_eq!(slot(&code_magic), (17 * 65536, 20));
+        assert_eq!(slot(&slot_magic()), (17 * 65536 + 32, 100));
+        let data = read_sections(&out).unwrap().into_iter().find(|s| s.id == SECTION_DATA).unwrap();
+        assert!(out[data.body].ends_with(&package));
     }
 
     #[test]
     fn a_memory_cap_too_small_is_refused() {
         let runner = module(&[1, 1, 17, 18], None);
-        assert!(embed_package(&runner, &[0; 10]).is_ok());
-        assert!(embed_package(&runner, &vec![0; 70000]).unwrap_err().contains("capped"));
+        assert!(embed_package(&runner, &[0; 10], &[]).is_ok());
+        assert!(embed_package(&runner, &vec![0; 70000], &[]).unwrap_err().contains("capped"));
     }
 
     #[test]

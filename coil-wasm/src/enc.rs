@@ -1,0 +1,185 @@
+//! WebAssembly binary encoding: LEB128 and the instructions the emitter uses.
+
+pub fn uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+pub fn sleb(out: &mut Vec<u8>, mut v: i64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        let done = (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0);
+        out.push(if done { b } else { b | 0x80 });
+        if done {
+            return;
+        }
+    }
+}
+
+pub fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+    out.push(id);
+    uleb(out, body.len() as u64);
+    out.extend_from_slice(body);
+}
+
+pub const I32: u8 = 0x7f;
+pub const I64: u8 = 0x7e;
+pub const F64: u8 = 0x7c;
+
+/// A block type with no parameters or results.
+pub const EMPTY: u8 = 0x40;
+
+/// One function body's instructions.
+#[derive(Default)]
+pub struct Code {
+    pub b: Vec<u8>,
+}
+
+impl Code {
+    fn op(&mut self, op: u8) -> &mut Self {
+        self.b.push(op);
+        self
+    }
+
+    fn op_u(&mut self, op: u8, v: u64) -> &mut Self {
+        self.b.push(op);
+        uleb(&mut self.b, v);
+        self
+    }
+
+    pub fn unreachable(&mut self) -> &mut Self {
+        self.op(0x00)
+    }
+    pub fn block(&mut self) -> &mut Self {
+        self.op(0x02).op(EMPTY)
+    }
+    pub fn loop_(&mut self) -> &mut Self {
+        self.op(0x03).op(EMPTY)
+    }
+    pub fn if_(&mut self) -> &mut Self {
+        self.op(0x04).op(EMPTY)
+    }
+    pub fn else_(&mut self) -> &mut Self {
+        self.op(0x05)
+    }
+    pub fn end(&mut self) -> &mut Self {
+        self.op(0x0b)
+    }
+    pub fn br(&mut self, depth: u32) -> &mut Self {
+        self.op_u(0x0c, u64::from(depth))
+    }
+    pub fn ret(&mut self) -> &mut Self {
+        self.op(0x0f)
+    }
+    pub fn call(&mut self, f: u32) -> &mut Self {
+        self.op_u(0x10, u64::from(f))
+    }
+    pub fn return_call(&mut self, f: u32) -> &mut Self {
+        self.op_u(0x12, u64::from(f))
+    }
+    pub fn drop_(&mut self) -> &mut Self {
+        self.op(0x1a)
+    }
+    pub fn local_get(&mut self, i: u32) -> &mut Self {
+        self.op_u(0x20, u64::from(i))
+    }
+    pub fn local_set(&mut self, i: u32) -> &mut Self {
+        self.op_u(0x21, u64::from(i))
+    }
+    pub fn local_tee(&mut self, i: u32) -> &mut Self {
+        self.op_u(0x22, u64::from(i))
+    }
+    pub fn global_get(&mut self, i: u32) -> &mut Self {
+        self.op_u(0x23, u64::from(i))
+    }
+    pub fn global_set(&mut self, i: u32) -> &mut Self {
+        self.op_u(0x24, u64::from(i))
+    }
+    /// `i64.load` with alignment 8 at `offset`.
+    pub fn i64_load(&mut self, offset: u32) -> &mut Self {
+        self.op(0x29).op(3);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    pub fn i64_store(&mut self, offset: u32) -> &mut Self {
+        self.op(0x37).op(3);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    pub fn i32_const(&mut self, v: i32) -> &mut Self {
+        self.b.push(0x41);
+        sleb(&mut self.b, i64::from(v));
+        self
+    }
+    pub fn i64_const(&mut self, v: i64) -> &mut Self {
+        self.b.push(0x42);
+        sleb(&mut self.b, v);
+        self
+    }
+    pub fn i32_eqz(&mut self) -> &mut Self {
+        self.op(0x45)
+    }
+    pub fn i32_add(&mut self) -> &mut Self {
+        self.op(0x6a)
+    }
+    pub fn i32_sub(&mut self) -> &mut Self {
+        self.op(0x6b)
+    }
+    pub fn i64_eqz(&mut self) -> &mut Self {
+        self.op(0x50)
+    }
+    pub fn raw(&mut self, op: u8) -> &mut Self {
+        self.op(op)
+    }
+    /// A `0xfc`-prefixed instruction ([`TRUNC_SAT_F64_S_I64`] is one).
+    pub fn fc(&mut self, sub: u32) -> &mut Self {
+        self.b.push(0xfc);
+        uleb(&mut self.b, u64::from(sub));
+        self
+    }
+}
+
+// Opcodes used through `Code::raw`.
+pub const I32_LT_S: u8 = 0x48;
+pub const I64_EQ: u8 = 0x51;
+pub const I64_NE: u8 = 0x52;
+pub const I64_LT_S: u8 = 0x53;
+pub const I64_LT_U: u8 = 0x54;
+pub const I64_GT_S: u8 = 0x55;
+pub const I64_GT_U: u8 = 0x56;
+pub const I64_LE_S: u8 = 0x57;
+pub const I64_LE_U: u8 = 0x58;
+pub const I64_GE_S: u8 = 0x59;
+pub const I64_GE_U: u8 = 0x5a;
+pub const F64_EQ: u8 = 0x61;
+pub const F64_NE: u8 = 0x62;
+pub const F64_LT: u8 = 0x63;
+pub const F64_GT: u8 = 0x64;
+pub const F64_LE: u8 = 0x65;
+pub const F64_GE: u8 = 0x66;
+pub const I64_ADD: u8 = 0x7c;
+pub const I64_SUB: u8 = 0x7d;
+pub const I64_AND: u8 = 0x83;
+pub const I64_OR: u8 = 0x84;
+pub const I64_XOR: u8 = 0x85;
+pub const F64_NEG: u8 = 0x9a;
+pub const F64_ADD: u8 = 0xa0;
+pub const F64_SUB: u8 = 0xa1;
+pub const F64_MUL: u8 = 0xa2;
+pub const F64_DIV: u8 = 0xa3;
+pub const I32_WRAP_I64: u8 = 0xa7;
+pub const I64_EXTEND_I32_U: u8 = 0xad;
+pub const F32_DEMOTE_F64: u8 = 0xb6;
+pub const F64_CONVERT_I64_S: u8 = 0xb9;
+pub const F64_PROMOTE_F32: u8 = 0xbb;
+pub const I64_REINTERPRET_F64: u8 = 0xbd;
+pub const F64_REINTERPRET_I64: u8 = 0xbf;
+pub const TRUNC_SAT_F64_S_I64: u32 = 6;

@@ -16,8 +16,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # A cross-section: loops and calls, collections, classes, generators,
-# threads (run on one thread), strings, raise and panic, files.
-examples=(fib vec tree collections_map coro_gen coro_send thread_join thread_channel string_fmt option result raise_try panic io_file)
+# threads (run on one thread), strings, raise and panic, files, and
+# recursion deeper than compiled code's stack budget.
+examples=(fib vec tree collections_map coro_gen coro_send thread_join thread_channel string_fmt option result raise_try panic io_file wasm_deep_recursion)
 
 node_run() {
   node --no-warnings --no-turbo-fast-api-calls "$root/scripts/wasi_coil.mjs" "$@"
@@ -25,25 +26,33 @@ node_run() {
 
 failed=0
 cd "$work"
-for name in "${examples[@]}"; do
-  src="$root/examples/$name.coil"
-  "$coil" package -A --root "$stdlib" --target wasm32-wasip1 --runner "$runner" -o "$name.wasm" "$src" 2> "$name.package.log" || {
-    echo "FAIL $name: packaging failed"; cat "$name.package.log"; failed=1; continue
-  }
-  set +e
-  "$coil" -A --root "$stdlib" "$src" > "$name.want" 2> /dev/null
-  want=$?
-  node_run "$name.wasm" > "$name.got" 2> "$name.err"
-  got=$?
-  set -e
-  if [[ $want != "$got" ]] || ! cmp -s "$name.want" "$name.got"; then
-    echo "FAIL $name: exit $got (native $want)"
-    diff "$name.want" "$name.got" | head -20 || true
-    head -20 "$name.err"
-    failed=1
-  else
-    echo "ok   $name ($(stat -c %s "$name.wasm") bytes, exit $got)"
-  fi
+# Each twice: on the MIR interpreter, and compiled to wasm
+# (the default; `COIL_WASM_CODEGEN=0` for the interpreter alone,
+# docs/internals/wasm.md, "Compiled code").
+for mode in interp compiled; do
+  codegen=0
+  [[ $mode == compiled ]] && codegen=1
+  for name in "${examples[@]}"; do
+    src="$root/examples/$name.coil"
+    out="$name.$mode"
+    COIL_WASM_CODEGEN=$codegen "$coil" package -A --root "$stdlib" --target wasm32-wasip1 --runner "$runner" -o "$out.wasm" "$src" 2> "$out.package.log" || {
+      echo "FAIL $name ($mode): packaging failed"; cat "$out.package.log"; failed=1; continue
+    }
+    set +e
+    "$coil" -A --root "$stdlib" "$src" > "$name.want" 2> /dev/null
+    want=$?
+    node_run "$out.wasm" > "$out.got" 2> "$out.err"
+    got=$?
+    set -e
+    if [[ $want != "$got" ]] || ! cmp -s "$name.want" "$out.got"; then
+      echo "FAIL $name ($mode): exit $got (native $want)"
+      diff "$name.want" "$out.got" | head -20 || true
+      head -20 "$out.err"
+      failed=1
+    else
+      echo "ok   $name ($mode, $(stat -c %s "$out.wasm") bytes, exit $got)"
+    fi
+  done
 done
 
 # A runner that is not the wasm32-wasip1 coil-embed is refused.

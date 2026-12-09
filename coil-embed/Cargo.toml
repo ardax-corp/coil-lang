@@ -16,6 +16,8 @@ coil-native = { path = "../coil-native" }
 # No native code on wasm: the runner interprets the program's MIR.
 [target.'cfg(target_family = "wasm")'.dependencies]
 coil-mir-interp = { path = "../coil-mir-interp" }
+common = { path = "../common" }
+machine = { path = "../machine", default-features = false }
 
 [features]
 default = []

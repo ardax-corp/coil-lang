@@ -21,6 +21,7 @@ members = [
     "comptime",
     "coil-native",
     "coil-mir-interp",
+    "coil-wasm",
     "coil-rt",
     "coil-load",
 ]
@@ -45,6 +46,7 @@ comptime = { path = "comptime" }
 coil-host = { path = "coil-host" }
 coil-native = { path = "coil-native" }
 coil-mir-interp = { path = "coil-mir-interp" }
+coil-wasm = { path = "coil-wasm" }
 coil-build-id = { path = "coil-build-id" }
 clap = { version = "4.5", features = ["derive"] }
 rkyv = "0.8.12"

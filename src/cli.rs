@@ -240,6 +240,10 @@ enum RawCommand {
         roots: RootFlags,
         #[command(flatten)]
         entry_flag: EntryFlag,
+        /// Compile the file's `test` cases into the package, run by its
+        /// generated `main` when it has none (as `coil test` runs them)
+        #[arg(long)]
+        include_tests: bool,
         /// Packaged binary path (default: entry file stem)
         #[arg(short = 'o', long = "output", value_name = "PATH")]
         output: Option<String>,
@@ -254,7 +258,8 @@ enum RawCommand {
         #[arg(long)]
         check_native: bool,
         /// Package the JIT runner with the program instead of linking native
-        /// code for it (the default links an AOT executable with `cc`)
+        /// code for it (the default links an AOT executable with `cc`); with
+        /// `--target wasm32-wasip1`, leave every body on the interpreter
         #[arg(long)]
         no_aot: bool,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
@@ -720,6 +725,7 @@ impl RawCli {
                 grants,
                 roots,
                 entry_flag,
+                include_tests,
                 output,
                 runner,
                 ffi_native,
@@ -754,14 +760,14 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,
                             strip_debug: debug.strip_debug,
                         },
                         log,
-                        false,
+                        include_tests,
                         opt,
                         profile,
                         grants,

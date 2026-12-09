@@ -96,6 +96,9 @@ pub(crate) struct Body {
     exec: OnceLock<Exec>,
     /// Under a debugger: its op numbers and locals.
     pub(crate) ops: Option<debug::BodyOps>,
+    /// Compiled code of the body (a wasm package's): a direct call enters it
+    /// there instead of pushing a frame.
+    pub(crate) native: Option<machine::native::NativeEntryFn>,
 }
 
 // SAFETY: `program` points at the `Program` that owns this body, which is
@@ -254,7 +257,7 @@ fn build_body(mir: MirFunc, program: *const Program, pc: Option<u32>, site_pc: O
     let reads = used_params(&mir) as u32;
     let (op_sites, entry_site) = if let Some(site_pc) = site_pc { body_sites(&mir, site_pc, sites) } else { (mir.blocks.iter().map(|b| vec![machine::native::NO_SITE as u32; b.insts.len() + 1]).collect(), machine::native::NO_SITE as u32) };
     mir.shrink_to_fit();
-    Body { mir, program, pc: code, reads, pad, refused, is_drop, sites: op_sites, entry_site, exec: OnceLock::new(), ops: None }
+    Body { mir, program, pc: code, reads, pad, refused, is_drop, sites: op_sites, entry_site, exec: OnceLock::new(), ops: None, native: None }
 }
 
 /// `COIL_MIR_ARCHIVE_CHECK`: what comes back from the archive format, which
@@ -292,6 +295,43 @@ pub fn install_section(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// [`install_section`] with compiled code for some bodies (a wasm package's,
+/// `docs/internals/wasm.md`, "Compiled code"): `compiled` maps a body's
+/// entry id to its entry, and `sites` are the panic sites that code names,
+/// which come first in the program's sites. Every other body runs here, and
+/// a direct call to a compiled body enters its code.
+pub fn install_section_mixed(bytes: &[u8], compiled: &HashMap<u32, machine::native::NativeEntryFn>, sites: Vec<NativeSite>) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("the program carries no MIR; build it again with `coil package`".to_string());
+    }
+    let (bodies, pcs) = compiler::native_mir::archive::decode(bytes)?;
+    let program = prepare_mixed(bodies, &pcs, compiled, sites);
+    if let Some((name, why)) = program.refused.iter().find(|(name, _)| pcs.get(name).is_none_or(|pc| !compiled.contains_key(pc))) {
+        return Err(format!("`{name}` cannot run: {why}"));
+    }
+    std::mem::forget(program.keep);
+    machine::native::install_for_next_run(program.entries, program.sites, true);
+    Ok(())
+}
+
+/// [`prepare`] for [`install_section_mixed`].
+pub fn prepare_mixed(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>, compiled: &HashMap<u32, machine::native::NativeEntryFn>, sites: Vec<NativeSite>) -> InterpProgram {
+    // The entries stay the interpreter's, which enters a body's compiled
+    // code where compiled code may run (`exec::native_ok`); `data` is the
+    // body, where `coil_native_defer_pc` finds its cleanup pad.
+    let mut p = prepare_from(bodies, body_ids, None, compiled, sites);
+    // A body only the interpreter refuses runs compiled.
+    let missing: Vec<NativeEntry> = p
+        .keep
+        .bodies
+        .iter()
+        .filter(|b| b.refused && b.pc != u32::MAX)
+        .filter_map(|b| compiled.get(&b.pc).map(|&entry| entry_for(b, entry)))
+        .collect();
+    p.entries.extend(missing);
+    p
+}
+
 /// Make `bodies` runnable. `body_ids` maps a body's name to its
 /// body id, as for `coil_native::jit`.
 pub fn prepare(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> InterpProgram {
@@ -300,9 +340,18 @@ pub fn prepare(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> Inte
 
 /// [`prepare`], each body with its [`debug::BodyOps`] when a debugger runs it.
 pub(crate) fn prepare_with(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>, ops: Option<Vec<debug::BodyOps>>) -> InterpProgram {
+    prepare_from(bodies, body_ids, ops, &HashMap::new(), Vec::new())
+}
+
+fn prepare_from(
+    bodies: Vec<NativeBody>,
+    body_ids: &HashMap<String, u32>,
+    ops: Option<Vec<debug::BodyOps>>,
+    native: &HashMap<u32, machine::native::NativeEntryFn>,
+    mut sites: Vec<NativeSite>,
+) -> InterpProgram {
     let mut ops = ops.map(Vec::into_iter);
     let bodies = if std::env::var_os("COIL_MIR_ARCHIVE_CHECK").is_some() { through_archive(bodies, body_ids) } else { bodies };
-    let mut sites = Vec::new();
     let mut compiled = Vec::new();
     let mut refused = Vec::new();
     let labels = bodies.iter().filter_map(|b| b.entry).map(|l| l.0 as usize + 1).max().unwrap_or(0);
@@ -323,6 +372,7 @@ pub(crate) fn prepare_with(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u
         let site_pc = common::site_body_id(body_ids, &b.name);
         let mut body = build_body(b.mir, at, pc, site_pc, &mut sites);
         body.ops = ops.as_mut().and_then(Iterator::next);
+        body.native = pc.and_then(|pc| native.get(&pc).copied());
         built.push(body);
     }
     let p = Arc::get_mut(&mut program).expect("a program nothing else holds yet");
@@ -333,21 +383,26 @@ pub(crate) fn prepare_with(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u
         .bodies
         .iter()
         .filter(|b| b.pc != u32::MAX && !b.refused)
-        .map(|b| NativeEntry {
-            pc: b.pc,
-            arity: b.mir.params.len() as u16,
-            // Any call may reach a host call that waits.
-            suspends: true,
-            reads: b.reads as u16,
-            ret_words: if b.mir.ret_hi_ty.is_some() { 2 } else { 1 },
-            generator: is_generator(&b.mir),
-            cleanup: b.pad.is_some(),
-            entry: exec::entry,
-            data: std::ptr::from_ref(b) as usize,
-            twin: 0,
-        })
+        .map(|b| entry_for(b, exec::entry))
         .collect();
     InterpProgram { entries, compiled, refused, sites, keep: program }
+}
+
+/// `b`'s entry, run by `entry`.
+fn entry_for(b: &Body, entry: machine::native::NativeEntryFn) -> NativeEntry {
+    NativeEntry {
+        pc: b.pc,
+        arity: b.mir.params.len() as u16,
+        // Any call may reach a host call that waits.
+        suspends: true,
+        reads: b.reads as u16,
+        ret_words: if b.mir.ret_hi_ty.is_some() { 2 } else { 1 },
+        generator: is_generator(&b.mir),
+        cleanup: b.pad.is_some(),
+        entry,
+        data: std::ptr::from_ref(b) as usize,
+        twin: 0,
+    }
 }
 
 /// `value`'s position in a frame's registers.
