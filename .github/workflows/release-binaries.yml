@@ -194,8 +194,11 @@ jobs:
           arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
           rustup toolchain install "${{ matrix.rust_toolchain }}" --profile minimal \
             --component rust-src --force-non-host
-          rustup default "${{ matrix.rust_toolchain }}"
+          # `rustup default` refuses a non-host toolchain; the variable does not.
+          echo "RUSTUP_TOOLCHAIN=${{ matrix.rust_toolchain }}" >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN="${{ matrix.rust_toolchain }}"
           file "$(rustup which rustc)"
+          rustc -vV
 
       - name: Verify host triple
         if: matrix.libc != 'musl'
