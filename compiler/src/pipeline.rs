@@ -319,6 +319,11 @@ impl Pipeline {
             results.push((file, vec![msg]));
             return results;
         }
+        let signal_handlers = self.ast_cache.iter().any(|(path, cached)| {
+            crate::macros::embedded_module(path).is_none()
+                && cached.ast().is_some_and(crate::typechecking::control_flow::registers_signal_handlers)
+        });
+        self.compiler_lazy_mut().set_program_signal_handlers(signal_handlers);
         for item in self.worklist_in_dependency_order() {
             // Importers of an unparsable module would only report cascades
             // ("non-class type") from its missing decls; wait for the fix.
@@ -1187,6 +1192,7 @@ impl Pipeline {
             c.clear_fn_value_escaped_program();
             c.set_program_finalizers_resize(None);
             c.set_written_names_program(None);
+            c.set_program_signal_handlers(false);
         }
     }
 
@@ -1198,8 +1204,11 @@ impl Pipeline {
         // A finalizer in any file runs at every file's allocation safepoints.
         let mut finalizers_resize = false;
         let mut written = HashSet::new();
-        for (_, cached) in self.ast_cache.iter() {
+        let mut signal_handlers = false;
+        for (path, cached) in self.ast_cache.iter() {
             if let Some(ast) = cached.ast() {
+                signal_handlers |= crate::macros::embedded_module(path).is_none()
+                    && crate::typechecking::control_flow::registers_signal_handlers(ast);
                 crate::static_writes::collect_written_names(ast, &mut written);
                 crate::typechecking::fn_value_escape::collect_fn_value_escaped(ast, &mut names);
                 finalizers_resize |= crate::typechecking::purity::finalizer_may_resize(ast);
@@ -1209,6 +1218,7 @@ impl Pipeline {
         compiler.set_fn_value_escaped_program(names);
         compiler.set_program_finalizers_resize(Some(finalizers_resize));
         compiler.set_written_names_program(Some(written));
+        compiler.set_program_signal_handlers(signal_handlers);
     }
 
     /// Compile every discovered module in dependency order.
