@@ -1456,10 +1456,11 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
 ///
 /// A header qualifies when it ends in `brif`, has one back edge (a `jump`
 /// from a block it dominates), holds only ops that neither trap, load,
-/// store nor call (at most a few), and each of its two targets has it as
-/// its only predecessor. A value the header defines becomes a parameter
-/// of the target in the loop; code past the exit must read none of them.
-/// Whether any loop rotated.
+/// store nor call (at most a few), and its target in the loop has it as
+/// its only predecessor. A value the header defines or takes becomes a
+/// parameter of the target whose code reads it; past the exit, only a
+/// parameter of the header of an outermost loop. Code that a `break`
+/// reaches too reads none of them. Whether any loop rotated.
 fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
     use cranelift_codegen::dominator_tree::DominatorTree;
     use cranelift_codegen::flowgraph::ControlFlowGraph;
@@ -1472,6 +1473,8 @@ fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
     'again: loop {
         let cfg = ControlFlowGraph::with_function(func);
         let dom = DominatorTree::with_function(func, &cfg);
+        let mut loops = cranelift_codegen::loop_analysis::LoopAnalysis::new();
+        loops.compute(func, &cfg, &dom);
         let entry = func.layout.entry_block();
         let blocks: Vec<Block> = func.layout.blocks().collect();
         for &h in &blocks {
@@ -1488,9 +1491,6 @@ fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
             let [latch] = back.as_slice() else { continue };
             let (l, jump) = (latch.block, latch.inst);
             if !matches!(func.dfg.insts[jump], InstructionData::Jump { .. }) || cfg.pred_iter(h).count() < 2 {
-                continue;
-            }
-            if [t0, t1].iter().any(|t| cfg.pred_iter(*t).count() != 1) {
                 continue;
             }
             let body: Vec<_> = func.layout.block_insts(h).filter(|i| *i != term).collect();
@@ -1510,71 +1510,96 @@ fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
                 ValueDef::Result(i, _) => func.layout.inst_block(i) == Some(h),
                 _ => false,
             };
-            // The target that stays in the loop; code past the other (the
-            // exit) reads nothing the header defines, or the exit's
-            // parameters' edge moves would cost the loop what rotating
-            // saves.
-            let inside = if dom.dominates(t0, l, &func.layout) {
-                t0
+            // The target that stays in the loop, and the exit.
+            let (inside, outside) = if dom.dominates(t0, l, &func.layout) {
+                (t0, t1)
             } else if dom.dominates(t1, l, &func.layout) {
-                t1
+                (t1, t0)
             } else {
                 tried.insert(h);
                 continue;
             };
-            let mut used: Vec<Value> = Vec::new();
+            // Each target takes the header's values its code reads as
+            // parameters, so the header is the loop target's only way in.
+            // The exit may have others (a back edge `thread_loop_exits`
+            // sent there) when it reads none: the copied test becomes one
+            // more.
+            if cfg.pred_iter(inside).count() != 1 {
+                tried.insert(h);
+                continue;
+            }
+            // Code past the exit may read the header's parameters (a loop
+            // variable's final value) when the loop is not in a nest: in
+            // one, the register allocator shuffles the values the inner loop
+            // carries on every trip to meet the exit's moves. It reads no
+            // value the header computes, which the exit edge would carry.
+            let nested = loops
+                .innermost_loop(h)
+                .is_some_and(|lp| loops.loop_parent(lp).is_some() || loops.loops().any(|inner| loops.loop_parent(inner) == Some(lp)));
+            let mut used: [Vec<Value>; 2] = [Vec::new(), Vec::new()];
             let mut ok = true;
             for &b in &blocks {
                 if b == h || !dom.is_reachable(b) {
                     continue;
                 }
-                let under = dom.dominates(inside, b, &func.layout);
+                let side = if dom.dominates(inside, b, &func.layout) {
+                    Some(0)
+                } else if dom.dominates(outside, b, &func.layout) {
+                    Some(1)
+                } else {
+                    None
+                };
                 for i in func.layout.block_insts(b) {
                     for v in func.dfg.inst_values(i) {
                         if defined_here(func, v) {
                             let v = func.dfg.resolve_aliases(v);
-                            if !under {
-                                ok = false;
-                            }
-                            if !used.contains(&v) {
-                                used.push(v);
+                            let param = matches!(func.dfg.value_def(v), ValueDef::Param(..));
+                            match side {
+                                Some(1) if nested || !param => ok = false,
+                                Some(k) if !used[k].contains(&v) => used[k].push(v),
+                                Some(_) => {}
+                                None => ok = false,
                             }
                         }
                     }
                 }
             }
-            if !ok {
+            if !ok || (!used[1].is_empty() && cfg.pred_iter(outside).count() != 1) {
                 tried.insert(h);
                 continue;
             }
-            // Each used value becomes a parameter of both targets, which
-            // the header passes and code under each target reads.
-            let mut renamed: HashMap<Value, Value> = HashMap::default();
-            for &u in &used {
-                let ty = func.dfg.value_type(u);
-                let p = func.dfg.append_block_param(inside, ty);
-                renamed.insert(u, p);
-            }
-            if let InstructionData::Brif { blocks: [a, b], .. } = &mut func.dfg.insts[term] {
-                let mut call = if inside == t0 { *a } else { *b };
-                for &u in &used {
+            // Each used value becomes a parameter of its target, which the
+            // header passes and code under that target reads.
+            for (target, used) in [(inside, &used[0]), (outside, &used[1])] {
+                if used.is_empty() {
+                    continue;
+                }
+                let mut renamed: HashMap<Value, Value> = HashMap::default();
+                for &u in used {
+                    let ty = func.dfg.value_type(u);
+                    let p = func.dfg.append_block_param(target, ty);
+                    renamed.insert(u, p);
+                }
+                let InstructionData::Brif { blocks: [a, b], .. } = func.dfg.insts[term] else { unreachable!() };
+                let mut call = if target == t0 { a } else { b };
+                for &u in used {
                     call.append_argument(u, &mut func.dfg.value_lists);
                 }
                 if let InstructionData::Brif { blocks: [a, b], .. } = &mut func.dfg.insts[term] {
-                    if inside == t0 {
+                    if target == t0 {
                         *a = call;
                     } else {
                         *b = call;
                     }
                 }
-            }
-            for &b in &blocks {
-                if b == h || !dom.is_reachable(b) || !dom.dominates(inside, b, &func.layout) {
-                    continue;
-                }
-                let insts: Vec<_> = func.layout.block_insts(b).collect();
-                for i in insts {
-                    func.dfg.map_inst_values(i, |v| renamed.get(&v).copied().unwrap_or(v));
+                for &b in &blocks {
+                    if b == h || !dom.is_reachable(b) || !dom.dominates(target, b, &func.layout) {
+                        continue;
+                    }
+                    let insts: Vec<_> = func.layout.block_insts(b).collect();
+                    for i in insts {
+                        func.dfg.map_inst_values(i, |v| renamed.get(&v).copied().unwrap_or(v));
+                    }
                 }
             }
             // The back edge runs the header's test itself.
@@ -12373,16 +12398,19 @@ impl<'a> Lower<'a> {
         let heap = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
         self.b.ins().brif(heap, has_heap, &[], join, &[]);
         self.b.switch_to_block(has_heap);
-        let o = self.b.ins().band_imm_u(s, !1i64);
+        // The span's bounds are chunk starts, 8-aligned, and `s` is 8-aligned
+        // but for the `Err` bit, so `s` lies inside exactly when its object
+        // does. It is compared unmasked: Cranelift would recompute a mask in
+        // every block that reads it.
         // Outside this heap's span: another thread's heap's object, in a
         // program that starts threads ([`Plan::shares`]), else none.
         let outside = if self.plan.shares { self.b.create_block() } else { join };
         let lo = self.b.ins().load(types::I64, t, heap, machine::HEAP_SLAB_LO_OFFSET);
-        let below = self.b.ins().icmp(IntCC::UnsignedLessThan, o, lo);
+        let below = self.b.ins().icmp(IntCC::UnsignedLessThan, s, lo);
         self.b.ins().brif(below, outside, &[], low, &[]);
         self.b.switch_to_block(low);
         let hi = self.b.ins().load(types::I64, t, heap, machine::HEAP_SLAB_HI_OFFSET);
-        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, o, hi);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, s, hi);
         self.b.ins().brif(inside, call, &[], outside, &[]);
         if self.plan.shares {
             let high = self.b.create_block();
@@ -12390,11 +12418,11 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(outside);
             let span = self.b.ins().load(types::I64, t, heap, machine::HEAP_PUBLISHED_SPAN_OFFSET);
             let lo = self.b.ins().load(types::I64, t, span, 0);
-            let below = self.b.ins().icmp(IntCC::UnsignedLessThan, o, lo);
+            let below = self.b.ins().icmp(IntCC::UnsignedLessThan, s, lo);
             self.b.ins().brif(below, join, &[], high, &[]);
             self.b.switch_to_block(high);
             let hi = self.b.ins().load(types::I64, t, span, 8);
-            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, o, hi);
+            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, s, hi);
             self.b.ins().brif(inside, call, &[], join, &[]);
         }
         (call, join)

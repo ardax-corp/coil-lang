@@ -29,6 +29,7 @@ pub fn instcombine(func: &mut MirFunc) -> usize {
 }
 
 fn combine(func: &mut MirFunc, strength: bool) -> usize {
+    let before = reachable(func);
     let mut total = 0;
     for _ in 0..8 {
         let n = instcombine_once(func, strength);
@@ -38,9 +39,48 @@ fn combine(func: &mut MirFunc, strength: bool) -> usize {
         total += n;
     }
     if total > 0 {
+        drop_cut_blocks(func, &before);
         dce(func);
     }
     total
+}
+
+/// The blocks the entry reaches.
+fn reachable(func: &MirFunc) -> HashSet<BlockId> {
+    let mut seen = HashSet::from([func.entry]);
+    let mut work = vec![func.entry];
+    while let Some(b) = work.pop() {
+        for s in func.block(b).term.as_ref().map(Terminator::succs).unwrap_or_default() {
+            if seen.insert(s) {
+                work.push(s);
+            }
+        }
+    }
+    seen
+}
+
+/// A block a folded branch cut off empties: it would read values whose
+/// blocks no longer dominate it (a dead arm after `x && true` became `x`
+/// and a constant). Its successors forget it as a way in.
+fn drop_cut_blocks(func: &mut MirFunc, before: &HashSet<BlockId>) {
+    let after = reachable(func);
+    let cut: Vec<BlockId> = before.iter().copied().filter(|b| !after.contains(b)).collect();
+    if cut.is_empty() {
+        return;
+    }
+    for &b in &cut {
+        let block = func.block_mut(b);
+        block.insts.clear();
+        block.term = Some(Terminator::Unreachable);
+        func.term_locs.remove(&b);
+    }
+    for block in &mut func.blocks {
+        for inst in &mut block.insts {
+            if let MirInst::Phi { args, .. } = inst {
+                args.retain(|(p, _)| !cut.contains(p));
+            }
+        }
+    }
 }
 
 fn instcombine_once(func: &mut MirFunc, strength: bool) -> usize {
@@ -582,6 +622,12 @@ fn identity(
         }
         MirBinOp::BitAnd if is_int_minus_one(ty, rc) => Some(lhs),
         MirBinOp::BitAnd if is_int_minus_one(ty, lc) => Some(rhs),
+        // `x && true`, `x || false`, `x != false`: a test's part a fold
+        // made constant (a flag [`super::thread_loop_exits`] retired).
+        MirBinOp::BitAnd if is_bool(ty, rc, true) => Some(lhs),
+        MirBinOp::BitAnd if is_bool(ty, lc, true) => Some(rhs),
+        MirBinOp::BitOr | MirBinOp::Xor if is_bool(ty, rc, false) => Some(lhs),
+        MirBinOp::BitOr | MirBinOp::Xor if is_bool(ty, lc, false) => Some(rhs),
         _ => None,
     }
 }
@@ -663,6 +709,10 @@ fn is_plus_two(ty: MirTy, c: Option<MirConst>) -> bool {
 
 fn is_int_zero(ty: MirTy, c: Option<MirConst>) -> bool {
     matches!((ty, c), (MirTy::I64, Some(MirConst::I64(0))))
+}
+
+fn is_bool(ty: MirTy, c: Option<MirConst>, k: bool) -> bool {
+    ty == MirTy::Bool && c == Some(MirConst::Bool(k))
 }
 
 fn is_int_minus_one(ty: MirTy, c: Option<MirConst>) -> bool {

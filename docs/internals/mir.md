@@ -81,7 +81,7 @@ reaches `optimize_mir`. Two switches gate the passes:
 | Switch | On at | Passes |
 |--------|-------|--------|
 | `mir_fold` | `-O1` and up, `-Os` | SCCP, InstCombine, DestProp, `thread_bool_phis` |
-| `mir_loop` | `-O2`, `-O3`, `-Os` | `loop_opts` (CSE, DestProp, LICM, CSE), `interchange_loops`, strength reduction, CSE, GVN/PRE, `copy_until`, `byte_scan`, `bulk_push`, `vec_loops`, `mark_prefetch_scans` |
+| `mir_loop` | `-O2`, `-O3`, `-Os` | `thread_loop_exits`, `loop_opts` (CSE, DestProp, LICM, CSE), `interchange_loops`, strength reduction, CSE, GVN/PRE, `copy_until`, `byte_scan`, `bulk_push`, `vec_loops`, `mark_prefetch_scans` |
 
 `sroa` and `phi_sroa` run at every level. Debug builds verify the MIR after each pass
 (`check_after`), so a pass that breaks SSA is named where it does.
@@ -104,6 +104,26 @@ are dropped and DCE runs. Only pure scalar ops fold (`Bin`, `Cmp`,
 (`instcombine::const_of` refuses it), so it stays and traps at run time.
 A body that has not settled after `MAX_SWEEPS` (64) sweeps is left as it
 was. Tests: `sccp.tests.rs`.
+
+## Loop exit flags
+
+`mir::thread_loop_exits` (`exit_thread.rs`) runs after the first SCCP at
+`mir_loop`. A loop whose header only tests (φs, constants, compares, `!`,
+bool `&&` / `||`) and whose back edge hands its test a known value, as
+`go = false` or `ended = true` before `continue` does, has that back edge
+jump straight to the exit the test would take. The pass simulates the
+test blocks with the back edge's values (up to 8 blocks), so
+`while !done && i < n` threads too. The exit gets φs for the header φs
+read after the loop, so a flag read there keeps its value. A second SCCP
+then folds the flag out of the test: `while go { match cur { None =>
+go = false, ... } }` tests `cur` once per iteration, not `go` too.
+
+The exit must have no predecessor outside the loop, and only header φs
+may be read past it. Tests: `exit_thread.tests.rs`,
+`tests/control_flow/loop_exit_flags.coil`. InstCombine's bool identities
+(`x && true`, `x || false`, `x ^ false`) clean up what the fold leaves,
+and a branch it folds empties the blocks it cut off so no dead block
+reads a value its new dominators do not define.
 
 ## CSE and GVN
 
@@ -159,7 +179,8 @@ operands in the source tree; this pass folds results too.
 - identities: `x±0`, `x*1`, `x/1`, int `x&-1` / `|0` / `^0` / `<<0`, int `x-x`
   / `x*0` / `x%1` (float `+0.0` / `*1.0` exact bits only; refuse `x*0.0`)
 - strength: `x * 2` to `x + x` (int and IEEE `+2.0`)
-- const-cond `br` to `jump`
+- const-cond `br` to `jump`; the blocks it cuts off are emptied
+- bool identities: `x && true`, `x || false`, `x ^ false`
 
 Float rewrites are IEEE-safe only. There is no fast-math, contract or reassociation
 flag.

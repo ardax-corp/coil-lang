@@ -11,6 +11,13 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
         crate::mir::sccp(func);
         check_after(func, "sccp");
     }
+    // A back edge that sets a flag the loop's test reads (`ended = true`)
+    // leaves the loop there; SCCP then folds the flag out of the test.
+    if opts.mir_loop && crate::mir::thread_loop_exits(func) > 0 {
+        check_after(func, "thread_loop_exits");
+        crate::mir::sccp(func);
+        check_after(func, "sccp");
+    }
     if opts.mir_loop {
         loop_opts(func, true);
         // A nest walking memory across its rows walks along them instead;

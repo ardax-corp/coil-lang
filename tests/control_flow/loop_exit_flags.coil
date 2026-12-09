@@ -1,0 +1,88 @@
+// A branch that sets a flag the loop's test reads leaves the loop there,
+// as a `break` would. What the loop computed, and the flag itself, must
+// read the same after it.
+use tests::assert;
+
+// Sums 0..k, then sets the flag: the sum stops growing at `k`.
+fn sum_until(int n, int k) -> int {
+    let i = 0;
+    let s = 0;
+    let ended = false;
+    while i < n && !ended {
+        if i >= k {
+            ended = true;
+        } else {
+            s = s + i;
+            i += 1;
+        }
+    }
+    return s;
+}
+
+// The flag is read after the loop.
+fn stopped_early(int n, int k) -> bool {
+    let i = 0;
+    let ended = false;
+    while i < n && !ended {
+        if i == k {
+            ended = true;
+        } else {
+            i += 1;
+        }
+    }
+    return ended;
+}
+
+// The flag set and the loop's values changed on the same way round.
+fn last_seen(Vec<int> xs, int stop) -> int {
+    let i = 0;
+    let last = -1;
+    let done = false;
+    while !done && i < xs.len() {
+        if xs[i] == stop {
+            last = i;
+            done = true;
+        } else {
+            i += 1;
+        }
+    }
+    return last * 100 + i;
+}
+
+// `||`: a set flag keeps the loop going, so nothing leaves early.
+fn count_with_or(int n) -> int {
+    let i = 0;
+    let again = false;
+    let trips = 0;
+    while again || i < n {
+        trips += 1;
+        if again {
+            again = false;
+        } else {
+            i += 1;
+            again = i == 2;
+        }
+    }
+    return trips;
+}
+
+test("a flag set in the body ends the loop") {
+    assert!(sum_until(10, 4) == 6);
+    assert!(sum_until(3, 10) == 3);
+    assert!(sum_until(0, 0) == 0);
+}
+
+test("the flag reads true after the loop when it was set") {
+    assert!(stopped_early(10, 3));
+    assert!(!stopped_early(3, 10));
+}
+
+test("values set beside the flag survive the loop") {
+    let xs: Vec<int> = [5, 7, 9, 7];
+    assert!(last_seen(xs, 7) == 101);
+    assert!(last_seen(xs, 8) == -96);
+}
+
+test("a flag that keeps the loop going is not an exit") {
+    assert!(count_with_or(4) == 5);
+}
