@@ -78,6 +78,7 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
             }
         }
         let mut sites = Vec::new();
+        let mut data = Vec::new();
         let mut funcs = Vec::new();
         let mut changed = false;
         for (i, b) in bodies.iter().enumerate() {
@@ -85,12 +86,13 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
                 continue;
             }
             let site_pc = common::site_body_id(&pcs, &b.name);
-            let mark = sites.len();
-            let lowered = emit::Lower::new(&env, &b.mir, &callees, &by_label, callees[i].pc, site_pc, &mut sites).and_then(emit::Lower::lower);
+            let (mark, data_mark) = (sites.len(), data.len());
+            let lowered = emit::Lower::new(&env, &b.mir, &callees, &by_label, callees[i].pc, site_pc, &mut sites, &mut data).and_then(emit::Lower::lower);
             match lowered {
                 Ok(code) => funcs.push((i, code)),
                 Err(why) => {
                     sites.truncate(mark);
+                    data.truncate(data_mark);
                     refused[i] = Some(why);
                     changed = true;
                 }
@@ -99,11 +101,12 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
         if changed {
             continue;
         }
-        return Ok(finish(&r, &env, &bodies, &callees, funcs, sites, refused));
+        return Ok(finish(&r, &env, &bodies, &callees, funcs, sites, &data, refused));
     }
 }
 
-fn finish(r: &Runner, env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], callees: &[emit::Callee], funcs: Vec<(usize, Vec<u8>)>, sites: Vec<NativeSite>, refused: Vec<Option<String>>) -> Compiled {
+#[allow(clippy::too_many_arguments)]
+fn finish(r: &Runner, env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], callees: &[emit::Callee], funcs: Vec<(usize, Vec<u8>)>, sites: Vec<NativeSite>, data: &[u64], refused: Vec<Option<String>>) -> Compiled {
     let mut types: Vec<FuncType> = Vec::new();
     let mut type_of = |t: FuncType| -> u32 {
         match types.iter().position(|x| *x == t) {
@@ -130,20 +133,32 @@ fn finish(r: &Runner, env: &emit::Env, bodies: &[compiler::native_mir::NativeBod
     }
     let compiled = entries.len();
     let module = r.merge(&types, &out_funcs, &table_funcs, &[STACK_BUDGET]).expect("the runner merges");
-    let table = if compiled == 0 { Vec::new() } else { code_table(&entries, &sites) };
+    let table = if compiled == 0 { Vec::new() } else { code_table(&entries, &sites, data) };
     let refused = bodies.iter().zip(refused).filter_map(|(b, why)| why.map(|w| (b.name.clone(), w))).collect();
     Compiled { module, table, compiled, refused }
 }
 
-/// The code table `coil-embed` reads: magic, version, entry and site counts,
-/// each entry's `(entry id, function table index)`, then each site's
-/// `(body id, file, start byte, end byte, scope)`, all `u32` LE.
-pub fn code_table(entries: &[(u32, u32)], sites: &[NativeSite]) -> Vec<u8> {
+/// Where in the code table its data starts: compiled code reads constant
+/// data (a vector loop's program) at the table's address, the end of the
+/// runner's initial memory, plus this and the data's offset.
+pub const TABLE_DATA: u32 = 24;
+
+/// The code table `coil-embed` reads: magic, version, entry, site and data
+/// word counts, a zero, the data (`u64` words), each entry's `(entry id,
+/// function table index)`, then each site's `(body id, file, start byte,
+/// end byte, scope)`; `u32` LE but for the data.
+pub fn code_table(entries: &[(u32, u32)], sites: &[NativeSite], data: &[u64]) -> Vec<u8> {
     let mut out = TABLE_MAGIC.to_vec();
     let mut w = |v: u32| out.extend_from_slice(&v.to_le_bytes());
     w(TABLE_VERSION);
     w(entries.len() as u32);
     w(sites.len() as u32);
+    w(data.len() as u32);
+    w(0);
+    for d in data {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    let mut w = |v: u32| out.extend_from_slice(&v.to_le_bytes());
     for &(pc, index) in entries {
         w(pc);
         w(index);
@@ -181,6 +196,7 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
         ctx_statics: word(4),
         ctx_statics_len: word(5),
         depth: r.n_globals,
+        data_at: u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?,
         sp: r.global("__stack_pointer")?,
     })
 }

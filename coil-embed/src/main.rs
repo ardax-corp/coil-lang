@@ -56,16 +56,18 @@ fn compiled_code(table: &[u8]) -> Option<(std::collections::HashMap<u32, machine
     if table.get(..4)? != b"CWC1" || word(1)? != 1 {
         return None;
     }
-    let (n, n_sites) = (word(2)? as usize, word(3)? as usize);
+    let (n, n_sites, n_data) = (word(2)? as usize, word(3)? as usize, word(4)? as usize);
+    // Past the header (six words) and the data, which compiled code reads.
+    let start = 6 + 2 * n_data;
     let mut entries = std::collections::HashMap::with_capacity(n);
     for i in 0..n {
-        let (pc, index) = (word(4 + 2 * i)?, word(5 + 2 * i)?);
+        let (pc, index) = (word(start + 2 * i)?, word(start + 1 + 2 * i)?);
         // SAFETY: packaging put a function of the entry's type at this index
         // of the function table, and a wasm function pointer is its index.
         let entry = unsafe { std::mem::transmute::<usize, machine::native::NativeEntryFn>(index as usize) };
         entries.insert(pc, entry);
     }
-    let base = 4 + 2 * n;
+    let base = start + 2 * n;
     let mut sites = Vec::with_capacity(n_sites);
     for i in 0..n_sites {
         let w = |k: usize| word(base + 5 * i + k);

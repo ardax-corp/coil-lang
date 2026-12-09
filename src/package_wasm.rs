@@ -79,18 +79,20 @@ fn forwards(reversed: &[u8; 16]) -> [u8; 16] {
 }
 
 /// `runner` (a `coil-embed` for `wasm32-wasip1`) with `package` in its
-/// memory, and the table of its compiled code `code` after it when there is
-/// any: the module to write as the packaged program.
+/// memory, and the table of its compiled code `code` before it when there
+/// is any: the module to write as the packaged program. The table goes
+/// first, at the end of the runner's initial memory, where the compiled code
+/// that reads data in it expects it (`coil_wasm::code_table`).
 pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8]) -> Result<Vec<u8>, String> {
-    // The table follows the package, 8-byte aligned.
-    let code_off = package.len().next_multiple_of(8);
+    // The package follows the table, 16-byte aligned.
+    let package_off = code.len().next_multiple_of(16);
     let mut joined;
     let payload = if code.is_empty() {
         package
     } else {
-        joined = package.to_vec();
-        joined.resize(code_off, 0);
-        joined.extend_from_slice(code);
+        joined = code.to_vec();
+        joined.resize(package_off, 0);
+        joined.extend_from_slice(package);
         &joined[..]
     };
     if !runner.starts_with(WASM_MAGIC) {
@@ -152,10 +154,11 @@ pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8]) -> Result<Vec<u
     if !wrote_data {
         return Err("the module has no data section (not a `coil-embed` runner)".to_string());
     }
-    patch_slot(&mut out, &slot_magic(), at, len)?;
-    if !code.is_empty() {
-        let code_at = at + code_off as u32;
-        patch_slot(&mut out, &forwards(CODE_SLOT_MAGIC_REVERSED), code_at, code.len() as u32).map_err(|e| e.replace("payload slot", "code slot"))?;
+    if code.is_empty() {
+        patch_slot(&mut out, &slot_magic(), at, len)?;
+    } else {
+        patch_slot(&mut out, &slot_magic(), at + package_off as u32, len)?;
+        patch_slot(&mut out, &forwards(CODE_SLOT_MAGIC_REVERSED), at, code.len() as u32).map_err(|e| e.replace("payload slot", "code slot"))?;
     }
     Ok(out)
 }
@@ -323,6 +326,29 @@ mod tests {
         assert!(out.ends_with(&package));
         // A packaged module is not a runner.
         assert!(embed_package(&out, &package, &[]).is_err());
+    }
+
+    #[test]
+    fn a_code_table_goes_first_and_into_its_slot() {
+        let mut runner = module(&[1, 0, 17], Some(1));
+        // The runner's code slot, as `coil-embed` has it (in a custom
+        // section here: only its bytes matter).
+        let code_magic = forwards(CODE_SLOT_MAGIC_REVERSED);
+        let mut custom = vec![1, b'c'];
+        custom.extend_from_slice(&code_magic);
+        custom.extend_from_slice(&SLOT_EMPTY);
+        write_section(&mut runner, 0, &custom);
+        let package = vec![7u8; 100];
+        let code = vec![9u8; 20];
+        let out = embed_package(&runner, &package, &code).unwrap();
+        let slot = |magic: &[u8; 16]| {
+            let i = out.windows(16).position(|w| w == magic).unwrap() + 16;
+            (u32::from_le_bytes(out[i..i + 4].try_into().unwrap()), u32::from_le_bytes(out[i + 4..i + 8].try_into().unwrap()))
+        };
+        assert_eq!(slot(&code_magic), (17 * 65536, 20));
+        assert_eq!(slot(&slot_magic()), (17 * 65536 + 32, 100));
+        let data = read_sections(&out).unwrap().into_iter().find(|s| s.id == SECTION_DATA).unwrap();
+        assert!(out[data.body].ends_with(&package));
     }
 
     #[test]

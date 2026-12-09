@@ -15,6 +15,7 @@ const SEC_TYPE: u8 = 1;
 const SEC_IMPORT: u8 = 2;
 const SEC_FUNCTION: u8 = 3;
 const SEC_TABLE: u8 = 4;
+const SEC_MEMORY: u8 = 5;
 const SEC_GLOBAL: u8 = 6;
 const SEC_EXPORT: u8 = 7;
 const SEC_ELEMENT: u8 = 9;
@@ -41,6 +42,9 @@ pub struct Runner<'a> {
     /// Each global's `i32.const` initial value, where it has one.
     pub global_i32: Vec<Option<i32>>,
     pub table: (u64, Option<u64>),
+    /// The memory's initial size in pages: packaging puts the code table
+    /// there (`crate::code_table`).
+    pub memory_pages: u64,
 }
 
 pub struct Reader<'a> {
@@ -163,6 +167,7 @@ impl<'a> Runner<'a> {
             exports: HashMap::new(),
             global_i32: Vec::new(),
             table: (0, None),
+            memory_pages: 0,
         };
         let mut tables = 0;
         for (id, range) in m.sections.clone() {
@@ -220,6 +225,12 @@ impl<'a> Runner<'a> {
                     }
                     m.table = r.limits()?;
                     tables += 1;
+                }
+                SEC_MEMORY => {
+                    if r.u()? != 1 {
+                        return Err("the runner does not have exactly one memory".to_string());
+                    }
+                    m.memory_pages = r.limits()?.0;
                 }
                 SEC_GLOBAL => {
                     for _ in 0..r.u()? {
