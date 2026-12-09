@@ -587,6 +587,30 @@ stays scalar.
 `optimize_mir` gives native code the same bulk rewrites (`copy_until`, `bulk_push`) and
 runtime kernels (`vec_extend_range` / `vec_fill`).
 
+## Loops checked once
+
+A counted loop gets its element checks once, on the way in (`guard_loops`,
+`guard_check`). It qualifies when it is innermost with one back edge; its header
+branches on `iv < n`, with `n` defined outside the loop, and leaves on the other edge;
+`iv` is a header φ stepped by one; and its blocks hold only ops that move or resize no
+array (scalar ops, loads and stores in place, cells ops, `byte_at`, refcounts). Every
+`Index` / `StoreIndex` on an array defined outside the loop, at an index
+`c * iv + k` (`1 <= c <= 2^16`, `|k| <= 2^20`), is covered. All of an array's accesses
+must use one view kind (words, or float32 singles).
+
+A dispatch block in front of the header tests `start >= 0 && n > start && n <= 2^40`,
+and for each covered access `c * start + k >= 0 && c * (n - 1) + k < len`, with `len`
+the length of the array's view (0 when the view is not plain, so the test fails). When
+the test passes, a copy of the loop runs where a covered access takes its view with no
+check (`guarded_now` makes `view_has` / `singles_has` a constant true). Otherwise the
+loop runs as written, checking each access and panicking where the program would. Code
+outside the loop that jumps to the header goes to the dispatch block instead; the
+loop's own back edge stays in its copy. The dispatch block takes a view again only
+when the loop's entry may have dropped it; a definition of the view's variables there
+would make them φs of every loop around this one, and cost those loops registers. A
+loop that starts where a vector loop stopped runs its last few lanes and gets no
+guard. The MIR interpreter is unchanged.
+
 ## The driver
 
 `machine::driver::Driver` runs every program, over a `Runtime`. It walks the startup,

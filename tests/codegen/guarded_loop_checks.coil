@@ -1,0 +1,89 @@
+// A counted loop whose element accesses index `c * i + k` checks them all
+// once on the way in and runs a copy with no per-access check when every
+// one is in range; otherwise the loop runs as it is, checking each access.
+// Both must agree: every in-range trip reads and writes what it should,
+// and an access out of range still panics.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+fn interleave(Vec<float> src, Vec<float> out, int n) -> Vec<float> {
+    let o = mut out;
+    let f = 0;
+    while f < n {
+        let q = f * 2;
+        o[q] = o[q] + src[f];
+        o[q + 1] = o[q + 1] - src[f];
+        f += 1;
+    }
+    return o;
+}
+
+fn shifted(Vec<int> v, int from, int n) -> int {
+    let s = 0;
+    let i = from;
+    while i < n {
+        s = s + v[i - 1] * 10 + v[i];
+        i += 1;
+    }
+    return s;
+}
+
+fn halves(Vec<float32> v, int n) -> Vec<float32> {
+    let o = mut v;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] * 0.5;
+        i += 1;
+    }
+    return o;
+}
+
+fn panicked(Result<int, TaskError> r) -> bool {
+    return match r {
+        Result::Err(TaskError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+// Run `body` as a child task; whether it panicked.
+fn panics(unit -> int body) -> bool {
+    return panicked(
+        scope(fn (Scope s) use (body) {
+            let _ = s.spawn(body);
+            0
+        }),
+    );
+}
+
+test("an interleaved update reads and writes every slot") {
+    let src: Vec<float> = [1.0, 2.0, 3.0];
+    let out: Vec<float> = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 7.0];
+    out = interleave(src, out, black_box(3));
+    assert!(out[0] == 11.0 && out[1] == 9.0 && out[4] == 13.0 && out[5] == 7.0 && out[6] == 7.0);
+    // No trip at all.
+    out = interleave(src, out, black_box(0));
+    assert!(out[0] == 11.0);
+}
+
+test("an interleaved update past the end still panics") {
+    let src: Vec<float> = [1.0, 2.0, 3.0, 4.0];
+    let out: Vec<float> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    assert!(panics(fn () use (src, out) => interleave(src, out, black_box(4)).len()));
+    assert!(panics(fn () use (src, out) => interleave(src, out, black_box(5)).len()));
+}
+
+test("a negative offset reads from one before the counter") {
+    let v: Vec<int> = [1, 2, 3, 4];
+    assert!(shifted(v, black_box(1), black_box(4)) == 12 + 23 + 34);
+    // The first read would be `v[-1]`.
+    assert!(panics(fn () use (v) => shifted(v, black_box(0), black_box(4))));
+    // A start past the bound: no trip.
+    assert!(shifted(v, black_box(9), black_box(4)) == 0);
+}
+
+test("float32 elements in place halve and a short vector panics") {
+    let v: Vec<float32> = [1.0, 3.0, 5.0];
+    v = halves(v, black_box(3));
+    assert!(v[0] == 0.5 && v[1] == 1.5 && v[2] == 2.5);
+    assert!(panics(fn () use (v) => halves(v, black_box(4)).len()));
+}
