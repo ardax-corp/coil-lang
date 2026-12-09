@@ -1641,20 +1641,20 @@ fn guard_step(f: &MirFunc, singles: &SingleValues, inst: &MirInst) -> GuardStep 
     }
 }
 
-/// Whether element update `ii..=jj` of `blk` reads math (a `Bin`, `Cmp`,
-/// `Unary` or `Cast` result from outside it) that something outside it
-/// also reads (the update's own index aside). Cranelift places such pure
-/// values where they are used, so with a copy of the segment per outcome
-/// it computes them in the copy that ran and again after the copies join:
-/// the update then shares one test between its read and its store
-/// instead (#3222).
-fn segment_shares_math(f: &MirFunc, blk: &compiler::native_mir::MirBlock, ii: usize, jj: usize, index: ValueId) -> bool {
+/// The math (a `Bin`, `Cmp`, `Unary` or `Cast` result) element update
+/// `ii..=jj` of `blk` reads from outside it that something outside it also
+/// reads, its own index aside: the test reads that one in front of the
+/// copies anyway. Cranelift places pure values where they are used, so
+/// with a copy of the segment per outcome it would compute these in the
+/// copy that ran and again after the copies join.
+fn segment_shared_math(f: &MirFunc, blk: &compiler::native_mir::MirBlock, ii: usize, jj: usize, index: ValueId) -> Vec<ValueId> {
     let seg = &blk.insts[ii..=jj];
     let inside: HashSet<ValueId> = seg.iter().flat_map(|i| i.dests()).collect();
-    // The index is computed in front of the copies anyway: the test reads it.
-    let read: HashSet<ValueId> = seg.iter().flat_map(|i| i.operands()).filter(|v| !inside.contains(v) && *v != index).collect();
+    let mut read: Vec<ValueId> = seg.iter().flat_map(|i| i.operands()).filter(|v| !inside.contains(v) && *v != index).collect();
+    read.sort_by_key(|v| v.index());
+    read.dedup();
     if read.is_empty() {
-        return false;
+        return read;
     }
     let defs: HashMap<ValueId, &MirInst> = f.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| i.dests().map(move |d| (d, i))).collect();
     // A float32 rounding of a value that is not math is that value: a single
@@ -1667,15 +1667,15 @@ fn segment_shares_math(f: &MirFunc, blk: &compiler::native_mir::MirBlock, ii: us
             _ => false,
         }
     }
-    let math: HashSet<ValueId> = read.into_iter().filter(|&v| is_math(&defs, v, 0)).collect();
-    if math.is_empty() {
-        return false;
-    }
-    let seg_range = blk.insts[ii..=jj].as_ptr_range();
-    f.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| !seg_range.contains(&(i as *const _)) && i.operands().iter().any(|v| math.contains(v)))
-            || b.term.as_ref().is_some_and(|t| t.uses().any(|v| math.contains(&v)))
-    })
+    read.retain(|&v| is_math(&defs, v, 0));
+    let seg_range = seg.as_ptr_range();
+    read.retain(|v| {
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| !seg_range.contains(&(i as *const _)) && i.operands().contains(v))
+                || b.term.as_ref().is_some_and(|t| t.uses().any(|u| u == *v))
+        })
+    });
+    read
 }
 
 /// The element updates of block `blk` that native code checks once
@@ -4873,14 +4873,13 @@ struct Lower<'a> {
     /// In a guarded loop's copy: the range checks its guard decided, and
     /// the arm each takes ([`GuardLoop::checks`]).
     known_arms: HashMap<BlockId, BlockId>,
-    /// An element update's one test (#3222): its array, index, and the
-    /// in-view condition its read and store both branch on.
-    rmw_check: Option<(ValueId, ValueId, cranelift_codegen::ir::Value)>,
-    /// The `(array, index)` of the access being lowered.
-    access_now: Option<(ValueId, ValueId)>,
     /// Where the homes live: this frame's slot (`[next, n, words...]` is
     /// not needed: they are copied out at a panic), or the pad's pointer.
     homes_slot: Option<cranelift_codegen::ir::StackSlot>,
+    /// Where [`Self::anchor`] stores.
+    anchor_slots: HashMap<ValueId, cranelift_codegen::ir::StackSlot>,
+    /// The values the block being lowered has anchored.
+    anchored: HashSet<ValueId>,
     homes_ptr: Option<cranelift_codegen::ir::Value>,
     /// The [`Self::push_call`] record of this frame.
     calls_slot: Option<cranelift_codegen::ir::StackSlot>,
@@ -5214,10 +5213,10 @@ impl<'a> Lower<'a> {
             loop_blocks: HashSet::new(),
             guarded_now: None,
             known_arms: HashMap::new(),
-            rmw_check: None,
-            access_now: None,
             in_loop: false,
             homes_slot: None,
+            anchor_slots: HashMap::default(),
+            anchored: HashSet::default(),
             homes_ptr: None,
             root_handles: Vec::new(),
             keep_slot: None,
@@ -7901,6 +7900,7 @@ impl<'a> Lower<'a> {
         };
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
         let segments = if machine::native::array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::new() };
+        self.anchored.clear();
         let mut ii = 0;
         while ii < blk.insts.len() {
             let inst = &blk.insts[ii];
@@ -7919,36 +7919,26 @@ impl<'a> Lower<'a> {
                     GuardView::Singles => self.singles_has(array, i),
                     GuardView::Words { .. } => self.view_has(array, i, true),
                 };
-                if segment_shares_math(f, blk, ii, jj, *index) {
-                    // One copy of the ops: the read and the store both
-                    // branch on this one test. A copy per outcome would
-                    // have Cranelift compute again, in each copy and
-                    // after them, the math the segment shares with the
-                    // rest of the function. Out of view, the store takes
-                    // the helper even if the read took the view again.
-                    self.rmw_check = Some((array, *index, c));
+                // Math the copies share with the rest of the function is
+                // computed here, once, in front of the test.
+                let shared = segment_shared_math(f, blk, ii, jj, *index);
+                self.anchor(f, &shared);
+                let (fast, slow, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(c, fast, &[], slow, &[]);
+                self.b.set_cold_block(slow);
+                let (views, dropped) = (self.block_views.clone(), self.maybe_dropped.clone());
+                for (to, unchecked) in [(fast, Some((array, *index))), (slow, None)] {
+                    self.b.switch_to_block(to);
+                    self.block_views = views.clone();
+                    self.maybe_dropped = dropped.clone();
                     for inst in &blk.insts[ii..=jj] {
-                        self.lower_inst(f, inst, covered, None, viewed, edge_bound)?;
+                        self.lower_inst(f, inst, covered, unchecked, viewed, edge_bound)?;
                     }
-                    self.rmw_check = None;
-                } else {
-                    let (fast, slow, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-                    self.b.ins().brif(c, fast, &[], slow, &[]);
-                    self.b.set_cold_block(slow);
-                    let (views, dropped) = (self.block_views.clone(), self.maybe_dropped.clone());
-                    for (to, unchecked) in [(fast, Some((array, *index))), (slow, None)] {
-                        self.b.switch_to_block(to);
-                        self.block_views = views.clone();
-                        self.maybe_dropped = dropped.clone();
-                        for inst in &blk.insts[ii..=jj] {
-                            self.lower_inst(f, inst, covered, unchecked, viewed, edge_bound)?;
-                        }
-                        self.b.ins().jump(cont, &[]);
-                    }
-                    self.b.switch_to_block(cont);
-                    // What either copy found stays in its copy.
-                    self.block_views = views;
+                    self.b.ins().jump(cont, &[]);
                 }
+                self.b.switch_to_block(cont);
+                // What either copy found stays in its copy.
+                self.block_views = views;
                 ii = jj + 1;
                 continue;
             }
@@ -8001,13 +7991,8 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        self.access_now = match inst {
-            MirInst::Index { array, index, .. } | MirInst::StoreIndex { array, index, .. } => Some((*array, *index)),
-            _ => None,
-        };
         let r = self.inst(f, inst);
         self.guarded_now = None;
-        self.access_now = None;
         r?;
         drop_transfer(inst, viewed, &self.lazy_views, &mut self.maybe_dropped);
         Ok(())
@@ -10955,9 +10940,6 @@ impl<'a> Lower<'a> {
         if self.guarded_now == Some(array) {
             return self.b.ins().iconst(types::I8, 1);
         }
-        if let Some(c) = self.rmw_test(array) {
-            return c;
-        }
         let n = self.b.use_var(self.views[&array].singles);
         self.b.ins().icmp(IntCC::UnsignedLessThan, i, n)
     }
@@ -12282,18 +12264,34 @@ impl<'a> Lower<'a> {
         if self.guarded_now == Some(array) {
             return self.b.ins().iconst(types::I8, 1);
         }
-        if let Some(c) = self.rmw_test(array) {
-            return c;
-        }
         let len = self.b.use_var(self.views[&array].words);
         self.b.ins().icmp(IntCC::UnsignedLessThan, i, len)
     }
 
-    /// The element update's test ([`Self::rmw_check`]) when the access
-    /// being lowered is its read or its store.
-    fn rmw_test(&self, array: ValueId) -> Option<cranelift_codegen::ir::Value> {
-        let (a, i, c) = self.rmw_check?;
-        (a == array && self.access_now == Some((a, i))).then_some(c)
+    /// Computes `values` here: each is stored to a slot of its own that
+    /// nothing reads. A store stays where it is, so Cranelift computes what
+    /// it stores in front of it, once, instead of where the value is next
+    /// used. One slot per value: Cranelift drops a store to a slot that is
+    /// stored to again before anything loads it.
+    fn anchor(&mut self, f: &MirFunc, values: &[ValueId]) {
+        for &v in values {
+            // An earlier update of the block computed it in front of its
+            // copies, which come before this one.
+            if !self.anchored.insert(v) {
+                continue;
+            }
+            let x = match self.single_var(v) {
+                Some(var) => self.b.use_var(var),
+                None => {
+                    let var = self.var(f, v);
+                    self.b.use_var(var)
+                }
+            };
+            let slot = *self.anchor_slots.entry(v).or_insert_with(|| {
+                self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 16, 4))
+            });
+            self.b.ins().stack_store(types::I64, x, slot, 0);
+        }
     }
 
     /// Whether word-view state `ok` is a view ([`machine::VIEW_PLAIN`]):
