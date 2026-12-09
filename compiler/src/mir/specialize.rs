@@ -26,6 +26,12 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
             check_after(func, "interchange_loops");
             loop_opts(func, true);
         }
+        // A branch on a flag the loop does not change picks one of two
+        // copies of the loop, ahead of it; in each the flag is a constant.
+        if crate::mir::unswitch_loops(func) > 0 {
+            check_after(func, "unswitch_loops");
+            loop_opts(func, true);
+        }
     }
     // A slot's copy-on-write check made twice in a block runs once, and a
     // loop's checks on what it does not change run ahead of it.
