@@ -1321,6 +1321,410 @@ impl Job {
     }
 }
 
+/// Turn each `brif` on a constant into a `jump` to the edge it takes.
+/// Lowering emits such branches where it knows the answer (an access a
+/// loop guard covered, [`Lower::view_has`]): folded before Cranelift's
+/// pipeline, their other edge is unreachable code it removes, and the
+/// variables only that edge defined again stop being φs
+/// (`remove_constant_phis` runs before the egraph, which would fold the
+/// branch only after it).
+fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
+    use cranelift_codegen::ir::{InstructionData, Opcode};
+    let blocks: Vec<_> = func.layout.blocks().collect();
+    for block in blocks {
+        let Some(inst) = func.layout.last_inst(block) else { continue };
+        let InstructionData::Brif { arg, blocks: [then, other], .. } = func.dfg.insts[inst] else { continue };
+        let arg = func.dfg.resolve_aliases(arg);
+        let Some(def) = func.dfg.value_def(arg).inst() else { continue };
+        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = func.dfg.insts[def] else { continue };
+        let destination = if imm.bits() != 0 { then } else { other };
+        func.dfg.insts[inst] = InstructionData::Jump { opcode: Opcode::Jump, destination };
+    }
+}
+
+/// Remove each block parameter that every reachable edge into its block
+/// passes the same value (or the parameter itself), naming that value
+/// instead; to a fixed point. Lowering's variables (a view's pointer and
+/// length, a float32 value) leave such parameters at loop headers when
+/// a path that defined them again turned out dead: a loop then carries an
+/// invariant around as a φ, and the register allocator spills and stores
+/// it every trip. Cranelift's `remove_constant_phis` keeps a parameter whose
+/// one value is itself a parameter (a view taken on two paths in front of
+/// the loop).
+fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
+    use cranelift_codegen::ir::{Block, BlockArg, Inst, InstructionData, Value};
+    let Some(entry) = func.layout.entry_block() else { return };
+    // Reachable blocks, and the edges into each block: (branch, which
+    // destination). A block any other kind of branch reaches keeps its
+    // parameters.
+    let mut seen: HashSet<Block> = HashSet::from([entry]);
+    let mut work = vec![entry];
+    let mut edges: HashMap<Block, Vec<(Inst, usize)>> = HashMap::new();
+    let mut fixed: HashSet<Block> = HashSet::from([entry]);
+    while let Some(b) = work.pop() {
+        let Some(inst) = func.layout.last_inst(b) else { continue };
+        let simple = matches!(func.dfg.insts[inst], InstructionData::Jump { .. } | InstructionData::Brif { .. });
+        for (ix, dest) in func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables).iter().enumerate() {
+            let to = dest.block(&func.dfg.value_lists);
+            if simple {
+                edges.entry(to).or_default().push((inst, ix));
+            } else {
+                fixed.insert(to);
+            }
+            if seen.insert(to) {
+                work.push(to);
+            }
+        }
+    }
+    // Unreachable blocks go first: their branches would keep the
+    // arguments of a removed parameter.
+    let dead: Vec<Block> = func.layout.blocks().filter(|b| !seen.contains(b)).collect();
+    for b in dead {
+        while let Some(inst) = func.layout.first_inst(b) {
+            func.layout.remove_inst(inst);
+        }
+        func.layout.remove_block(b);
+    }
+    loop {
+        let mut changed = false;
+        let mut blocks: Vec<Block> = edges.keys().copied().filter(|b| !fixed.contains(b)).collect();
+        blocks.sort_unstable();
+        for b in blocks {
+            let mut num = 0;
+            while num < func.dfg.num_block_params(b) {
+                let param = func.dfg.block_params(b)[num];
+                let mut one: Option<Value> = None;
+                let mut trivial = true;
+                for &(inst, ix) in &edges[&b] {
+                    let dest = func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[ix];
+                    match dest.args(&func.dfg.value_lists).nth(num) {
+                        Some(BlockArg::Value(v)) => {
+                            let v = func.dfg.resolve_aliases(v);
+                            if v == param || one == Some(v) {
+                                continue;
+                            }
+                            if one.is_some() {
+                                trivial = false;
+                            }
+                            one = Some(v);
+                        }
+                        _ => trivial = false,
+                    }
+                    if !trivial {
+                        break;
+                    }
+                }
+                let Some(value) = one.filter(|_| trivial) else {
+                    num += 1;
+                    continue;
+                };
+                for &(inst, ix) in &edges[&b] {
+                    let mut call = match &func.dfg.insts[inst] {
+                        InstructionData::Jump { destination, .. } => *destination,
+                        InstructionData::Brif { blocks, .. } => blocks[ix],
+                        _ => unreachable!(),
+                    };
+                    call.remove(num, &mut func.dfg.value_lists);
+                    match &mut func.dfg.insts[inst] {
+                        InstructionData::Jump { destination, .. } => *destination = call,
+                        InstructionData::Brif { blocks, .. } => blocks[ix] = call,
+                        _ => unreachable!(),
+                    }
+                }
+                func.dfg.remove_block_param(param);
+                func.dfg.change_to_alias(param, value);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Rotate loops whose header only tests: the back edge runs a copy of the
+/// header's test and branches to the body (or out) itself, so the hot
+/// loop is its blocks with one branch at the bottom. A loop that enters
+/// a separate test block every trip is where the register allocator
+/// splits the live ranges of values the loop carries unchanged: it keeps
+/// them in a stack slot in the header and in registers in the body, and
+/// stores each one back on every trip.
+///
+/// A header qualifies when it ends in `brif`, has one back edge (a `jump`
+/// from a block it dominates), holds only ops that neither trap, load,
+/// store nor call (at most a few), and each of its two targets has it as
+/// its only predecessor. A value the header defines becomes a parameter
+/// of the target in the loop; code past the exit must read none of them.
+/// Whether any loop rotated.
+fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
+    use cranelift_codegen::dominator_tree::DominatorTree;
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+    use cranelift_codegen::ir::{Block, InstructionData, Value, ValueDef};
+    const MAX_HEADER: usize = 12;
+    let mut any = false;
+    let mut tried: HashSet<Block> = HashSet::new();
+    // Every operand names its value itself, not an alias of it.
+    func.dfg.resolve_all_aliases();
+    'again: loop {
+        let cfg = ControlFlowGraph::with_function(func);
+        let dom = DominatorTree::with_function(func, &cfg);
+        let entry = func.layout.entry_block();
+        let blocks: Vec<Block> = func.layout.blocks().collect();
+        for &h in &blocks {
+            if Some(h) == entry || tried.contains(&h) || !dom.is_reachable(h) {
+                continue;
+            }
+            let Some(term) = func.layout.last_inst(h) else { continue };
+            let InstructionData::Brif { blocks: [t0, t1], .. } = func.dfg.insts[term] else { continue };
+            let (t0, t1) = (t0.block(&func.dfg.value_lists), t1.block(&func.dfg.value_lists));
+            if t0 == t1 || t0 == h || t1 == h {
+                continue;
+            }
+            let back: Vec<_> = cfg.pred_iter(h).filter(|p| dom.dominates(h, p.block, &func.layout)).collect();
+            let [latch] = back.as_slice() else { continue };
+            let (l, jump) = (latch.block, latch.inst);
+            if !matches!(func.dfg.insts[jump], InstructionData::Jump { .. }) || cfg.pred_iter(h).count() < 2 {
+                continue;
+            }
+            if [t0, t1].iter().any(|t| cfg.pred_iter(*t).count() != 1) {
+                continue;
+            }
+            let body: Vec<_> = func.layout.block_insts(h).filter(|i| *i != term).collect();
+            let pure = body.len() <= MAX_HEADER
+                && body.iter().all(|&i| {
+                    let op = func.dfg.insts[i].opcode();
+                    !(op.can_trap() || op.can_load() || op.can_store() || op.is_call() || op.other_side_effects() || op.is_branch())
+                });
+            if !pure {
+                tried.insert(h);
+                continue;
+            }
+            // The header's values that code past it reads, and which
+            // target dominates each such use.
+            let defined_here = |func: &cranelift_codegen::ir::Function, v: Value| match func.dfg.value_def(func.dfg.resolve_aliases(v)) {
+                ValueDef::Param(b, _) => b == h,
+                ValueDef::Result(i, _) => func.layout.inst_block(i) == Some(h),
+                _ => false,
+            };
+            // The target that stays in the loop; code past the other (the
+            // exit) reads nothing the header defines, or the exit's
+            // parameters' edge moves would cost the loop what rotating
+            // saves.
+            let inside = if dom.dominates(t0, l, &func.layout) {
+                t0
+            } else if dom.dominates(t1, l, &func.layout) {
+                t1
+            } else {
+                tried.insert(h);
+                continue;
+            };
+            let mut used: Vec<Value> = Vec::new();
+            let mut ok = true;
+            for &b in &blocks {
+                if b == h || !dom.is_reachable(b) {
+                    continue;
+                }
+                let under = dom.dominates(inside, b, &func.layout);
+                for i in func.layout.block_insts(b) {
+                    for v in func.dfg.inst_values(i) {
+                        if defined_here(func, v) {
+                            let v = func.dfg.resolve_aliases(v);
+                            if !under {
+                                ok = false;
+                            }
+                            if !used.contains(&v) {
+                                used.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            if !ok {
+                tried.insert(h);
+                continue;
+            }
+            // Each used value becomes a parameter of both targets, which
+            // the header passes and code under each target reads.
+            let mut renamed: HashMap<Value, Value> = HashMap::new();
+            for &u in &used {
+                let ty = func.dfg.value_type(u);
+                let p = func.dfg.append_block_param(inside, ty);
+                renamed.insert(u, p);
+            }
+            if let InstructionData::Brif { blocks: [a, b], .. } = &mut func.dfg.insts[term] {
+                let mut call = if inside == t0 { *a } else { *b };
+                for &u in &used {
+                    call.append_argument(u, &mut func.dfg.value_lists);
+                }
+                if let InstructionData::Brif { blocks: [a, b], .. } = &mut func.dfg.insts[term] {
+                    if inside == t0 {
+                        *a = call;
+                    } else {
+                        *b = call;
+                    }
+                }
+            }
+            for &b in &blocks {
+                if b == h || !dom.is_reachable(b) || !dom.dominates(inside, b, &func.layout) {
+                    continue;
+                }
+                let insts: Vec<_> = func.layout.block_insts(b).collect();
+                for i in insts {
+                    func.dfg.map_inst_values(i, |v| renamed.get(&v).copied().unwrap_or(v));
+                }
+            }
+            // The back edge runs the header's test itself.
+            let InstructionData::Jump { destination, .. } = func.dfg.insts[jump] else { unreachable!() };
+            let mut copy: HashMap<Value, Value> = func.dfg.block_params(h).iter().copied().zip(destination.args(&func.dfg.value_lists).map(|a| a.as_value().expect("a value argument"))).collect();
+            func.layout.remove_inst(jump);
+            for i in body.iter().copied().chain(std::iter::once(term)) {
+                let new = func.dfg.clone_inst(i);
+                func.dfg.map_inst_values(new, |v| copy.get(&v).copied().unwrap_or(v));
+                let olds: Vec<_> = func.dfg.inst_results(i).to_vec();
+                let news: Vec<_> = func.dfg.inst_results(new).to_vec();
+                copy.extend(olds.into_iter().zip(news));
+                func.layout.append_inst(new, l);
+            }
+            tried.insert(h);
+            any = true;
+            continue 'again;
+        }
+        break;
+    }
+    any
+}
+
+/// What an op is to a guard ([`guard_loops`], [`rmw_segments`]).
+enum GuardStep {
+    /// An element access a guard can check: array, index and view kind.
+    Access(ValueId, ValueId, GuardView),
+    /// A byte load of this array: it has no word view.
+    Bytes(ValueId),
+    /// An op that leaves every array where it is.
+    Plain,
+    /// Anything else: it may move or resize an array.
+    Other,
+}
+
+fn guard_step(f: &MirFunc, singles: &SingleValues, inst: &MirInst) -> GuardStep {
+    match inst {
+        MirInst::Index { dest, array, index, .. } => {
+            if f.byte_loads.contains(dest) {
+                GuardStep::Bytes(*array)
+            } else if singles.loads.contains_key(dest) && ty_of(f, *dest) == MirTy::F64 {
+                GuardStep::Access(*array, *index, GuardView::Singles)
+            } else {
+                GuardStep::Access(*array, *index, GuardView::Words { store: false })
+            }
+        }
+        MirInst::StoreIndex { array, index, value, scalar, .. } => {
+            let vt = ty_of(f, *value);
+            if (singles.vars.contains(value) || singles.consts.contains_key(value)) && vt == MirTy::F64 {
+                GuardStep::Access(*array, *index, GuardView::Singles)
+            } else if !counted_inline(vt) && (*scalar || matches!(vt, MirTy::F64 | MirTy::Bool)) {
+                GuardStep::Access(*array, *index, GuardView::Words { store: true })
+            } else {
+                GuardStep::Other
+            }
+        }
+        MirInst::Const { .. }
+        | MirInst::Bin { .. }
+        | MirInst::Cmp { .. }
+        | MirInst::Unary { .. }
+        | MirInst::Cast { .. }
+        | MirInst::Phi { .. }
+        | MirInst::ArrayLen { .. }
+        | MirInst::ProductLoad { .. }
+        | MirInst::HomeLoad { .. }
+        | MirInst::HomeStore { .. }
+        | MirInst::KeepAlive { .. }
+        | MirInst::RcInc { .. } => GuardStep::Plain,
+        MirInst::HeapFieldStore { scalar: true, .. } => GuardStep::Plain,
+        MirInst::HostInvoke { native_id, args, .. } if *native_id == common::STRING_BYTE_AT_ID || cells_op(f, *native_id, args).is_some() => GuardStep::Plain,
+        _ => GuardStep::Other,
+    }
+}
+
+/// The math (a `Bin`, `Cmp`, `Unary` or `Cast` result) element update
+/// `ii..=jj` of `blk` reads from outside it that something outside it also
+/// reads, its own index aside: the test reads that one in front of the
+/// copies anyway. Cranelift places pure values where they are used, so
+/// with a copy of the segment per outcome it would compute these in the
+/// copy that ran and again after the copies join.
+fn segment_shared_math(f: &MirFunc, blk: &compiler::native_mir::MirBlock, ii: usize, jj: usize, index: ValueId) -> Vec<ValueId> {
+    let seg = &blk.insts[ii..=jj];
+    let inside: HashSet<ValueId> = seg.iter().flat_map(|i| i.dests()).collect();
+    let mut read: Vec<ValueId> = seg.iter().flat_map(|i| i.operands()).filter(|v| !inside.contains(v) && *v != index).collect();
+    read.sort_by_key(|v| v.index());
+    read.dedup();
+    if read.is_empty() {
+        return read;
+    }
+    let defs: HashMap<ValueId, &MirInst> = f.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| i.dests().map(move |d| (d, i))).collect();
+    // A float32 rounding of a value that is not math is that value: a single
+    // that is already one costs nothing again.
+    fn is_math(defs: &HashMap<ValueId, &MirInst>, v: ValueId, depth: u32) -> bool {
+        match defs.get(&v) {
+            Some(MirInst::Bin { .. } | MirInst::Cmp { .. } | MirInst::Unary { .. }) => true,
+            Some(MirInst::Cast { kind: MirCastKind::RoundF32, src, .. }) => depth < 8 && is_math(defs, *src, depth + 1),
+            Some(MirInst::Cast { .. }) => true,
+            _ => false,
+        }
+    }
+    read.retain(|&v| is_math(&defs, v, 0));
+    let seg_range = seg.as_ptr_range();
+    read.retain(|v| {
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| !seg_range.contains(&(i as *const _)) && i.operands().contains(v))
+                || b.term.as_ref().is_some_and(|t| t.uses().any(|u| u == *v))
+        })
+    });
+    read
+}
+
+/// The element updates of block `blk` that native code checks once
+/// (#3222): an `Index` of a viewed array and, later in the block, a
+/// `StoreIndex` of the same array and index of the same view kind, with
+/// only ops between that move no array and touch no other element of it.
+/// Keyed by the read's position: the store's position and the array.
+fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &SingleValues, viewed: &HashSet<ValueId>) -> HashMap<usize, (usize, ValueId, GuardView)> {
+    let mut out = HashMap::new();
+    let mut ii = 0;
+    while ii < blk.insts.len() {
+        let GuardStep::Access(array, index, view @ (GuardView::Words { store: false } | GuardView::Singles)) = guard_step(f, singles, &blk.insts[ii]) else {
+            ii += 1;
+            continue;
+        };
+        if !viewed.contains(&array) || !matches!(blk.insts[ii], MirInst::Index { .. }) {
+            ii += 1;
+            continue;
+        }
+        let mut found = None;
+        for (jj, inst) in blk.insts.iter().enumerate().skip(ii + 1) {
+            match guard_step(f, singles, inst) {
+                GuardStep::Access(a, i, v) if a == array => {
+                    let same = matches!((view, v), (GuardView::Singles, GuardView::Singles) | (GuardView::Words { .. }, GuardView::Words { store: true }));
+                    if same && i == index && matches!(inst, MirInst::StoreIndex { .. }) {
+                        found = Some(jj);
+                    }
+                    break;
+                }
+                GuardStep::Access(..) | GuardStep::Plain => {}
+                GuardStep::Bytes(a) if a != array => {}
+                _ => break,
+            }
+        }
+        match found {
+            Some(jj) => {
+                out.insert(ii, (jj, array, view));
+                ii = jj + 1;
+            }
+            None => ii += 1,
+        }
+    }
+    out
+}
+
 /// A compiled function; or the body that did not compile.
 type Done = Result<image::Func, (usize, String)>;
 
@@ -1328,6 +1732,11 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
     ctx.clear();
     ctx.func = job.func;
     let mut plane = cranelift_codegen::control::ControlPlane::default();
+    fold_constant_branches(&mut ctx.func);
+    remove_trivial_params(&mut ctx.func);
+    if rotate_loops(&mut ctx.func) {
+        remove_trivial_params(&mut ctx.func);
+    }
     if let Err(e) = ctx.compile(isa, &mut plane) {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
     }
@@ -2019,6 +2428,29 @@ struct GuardLoop {
     arrays: Vec<(ValueId, GuardView, Vec<Affine>)>,
     /// The `(array, index)` pairs the guard covers.
     covered: HashSet<(ValueId, ValueId)>,
+    /// Range checks of the body the guard decides: a block ending in a
+    /// branch on `c * iv + k < x` (or `>=`, signed or unsigned, `x` from
+    /// outside) one of whose arms never returns (a bounds check's panic).
+    /// Each maps to the arm it takes on every trip; `(c, k, x)` go in the
+    /// guard.
+    checks: HashMap<BlockId, BlockId>,
+    bounds: Vec<(Affine, ValueId)>,
+}
+
+/// Whether block `id` never comes back: it, or the blocks it jumps on
+/// to (a few), end in `unreachable` (a panic's path).
+fn never_returns(f: &MirFunc, by_id: &HashMap<BlockId, &compiler::native_mir::MirBlock>, id: BlockId) -> bool {
+    let mut at = id;
+    for _ in 0..4 {
+        let Some(b) = by_id.get(&at) else { return false };
+        match &b.term {
+            Some(Terminator::Unreachable) => return true,
+            Some(Terminator::Jump { dest }) => at = *dest,
+            _ => return false,
+        }
+    }
+    let _ = f;
+    false
 }
 
 /// The loops of `f` native code guards ([`GuardLoop`]): innermost loops
@@ -2146,47 +2578,14 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         let mut fine = true;
         for b in body.iter().map(|b| by_id[b]) {
             for inst in &b.insts {
-                let access = match inst {
-                    MirInst::Index { dest, array, index, .. } => {
-                        if f.byte_loads.contains(dest) {
-                            bad.insert(*array);
-                            None
-                        } else if singles.loads.contains_key(dest) && ty_of(f, *dest) == MirTy::F64 {
-                            Some((*array, *index, GuardView::Singles))
-                        } else {
-                            Some((*array, *index, GuardView::Words { store: false }))
-                        }
-                    }
-                    MirInst::StoreIndex { array, index, value, scalar, .. } => {
-                        let vt = ty_of(f, *value);
-                        if (singles.vars.contains(value) || singles.consts.contains_key(value)) && vt == MirTy::F64 {
-                            Some((*array, *index, GuardView::Singles))
-                        } else if !counted_inline(vt) && (*scalar || matches!(vt, MirTy::F64 | MirTy::Bool)) {
-                            Some((*array, *index, GuardView::Words { store: true }))
-                        } else {
-                            fine = false;
-                            None
-                        }
-                    }
-                    MirInst::Const { .. }
-                    | MirInst::Bin { .. }
-                    | MirInst::Cmp { .. }
-                    | MirInst::Unary { .. }
-                    | MirInst::Cast { .. }
-                    | MirInst::Phi { .. }
-                    | MirInst::ArrayLen { .. }
-                    | MirInst::ProductLoad { .. }
-                    | MirInst::HomeLoad { .. }
-                    | MirInst::HomeStore { .. }
-                    | MirInst::KeepAlive { .. }
-                    | MirInst::RcInc { .. } => None,
-                    MirInst::HeapFieldStore { scalar: true, .. } => None,
-                    MirInst::HostInvoke { native_id, args, .. }
-                        if *native_id == common::STRING_BYTE_AT_ID || cells_op(f, *native_id, args).is_some() =>
-                    {
+                let access = match guard_step(f, singles, inst) {
+                    GuardStep::Access(array, index, view) => Some((array, index, view)),
+                    GuardStep::Bytes(array) => {
+                        bad.insert(array);
                         None
                     }
-                    _ => {
+                    GuardStep::Plain => None,
+                    GuardStep::Other => {
                         fine = false;
                         None
                     }
@@ -2224,11 +2623,35 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
             covered.extend(indexes.into_iter().map(|i| (array, i)));
             list.push((array, view, cks));
         }
-        if list.is_empty() {
+        // Range checks a guard decides: `c * iv + k` against a value from
+        // outside, with an arm that never returns.
+        let mut checks = HashMap::new();
+        let mut bounds = Vec::new();
+        for b in body.iter().filter(|b| **b != header).map(|b| by_id[b]) {
+            let Some(Terminator::Br { cond, taken, not_taken }) = &b.term else { continue };
+            let Some(MirInst::Cmp { op, ty: MirTy::I64, lhs, rhs, .. }) = defs.get(cond).copied() else { continue };
+            if !outside(rhs) {
+                continue;
+            }
+            let Some(ck) = affine(*lhs) else { continue };
+            let (inside, out_arm) = match op {
+                MirCmpOp::Lt | MirCmpOp::ULt => (*taken, *not_taken),
+                MirCmpOp::Ge | MirCmpOp::UGe => (*not_taken, *taken),
+                _ => continue,
+            };
+            if body.contains(&out_arm) || !never_returns(f, &by_id, out_arm) {
+                continue;
+            }
+            checks.insert(b.id, inside);
+            bounds.push((ck, *rhs));
+        }
+        if list.is_empty() && checks.is_empty() {
             continue;
         }
         list.sort_by_key(|(a, _, _)| *a);
-        out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered });
+        bounds.sort_by_key(|&((c, k), x)| (x, c, k));
+        bounds.dedup();
+        out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds });
     }
     out.sort_by_key(|g| order[&g.header]);
     out
@@ -4467,9 +4890,16 @@ struct Lower<'a> {
     /// The array of the element access being lowered when a loop's guard
     /// checked it in its view ([`GuardLoop`]): its view tests are true.
     guarded_now: Option<ValueId>,
+    /// In a guarded loop's copy: the range checks its guard decided, and
+    /// the arm each takes ([`GuardLoop::checks`]).
+    known_arms: HashMap<BlockId, BlockId>,
     /// Where the homes live: this frame's slot (`[next, n, words...]` is
     /// not needed: they are copied out at a panic), or the pad's pointer.
     homes_slot: Option<cranelift_codegen::ir::StackSlot>,
+    /// Where [`Self::anchor`] stores.
+    anchor_slots: HashMap<ValueId, cranelift_codegen::ir::StackSlot>,
+    /// The values the block being lowered has anchored.
+    anchored: HashSet<ValueId>,
     homes_ptr: Option<cranelift_codegen::ir::Value>,
     /// The [`Self::push_call`] record of this frame.
     calls_slot: Option<cranelift_codegen::ir::StackSlot>,
@@ -4802,8 +5232,11 @@ impl<'a> Lower<'a> {
             loop_refills: HashMap::new(),
             loop_blocks: HashSet::new(),
             guarded_now: None,
+            known_arms: HashMap::new(),
             in_loop: false,
             homes_slot: None,
+            anchor_slots: HashMap::default(),
+            anchored: HashSet::default(),
             homes_ptr: None,
             root_handles: Vec::new(),
             keep_slot: None,
@@ -7384,9 +7817,11 @@ impl<'a> Lower<'a> {
                 }
             }
             self.blocks.extend(fast.iter().map(|(&b, &c)| (b, c)));
+            self.known_arms = g.checks.clone();
             for blk in f.blocks.iter().filter(|b| g.body.contains(&b.id)) {
                 self.lower_block(f, blk, &cx_blocks, Some(&g.covered))?;
             }
+            self.known_arms.clear();
             self.blocks = saved;
         }
 
@@ -7434,6 +7869,18 @@ impl<'a> Lower<'a> {
         let mut all = self.b.ins().band(s_ok, runs);
         all = self.b.ins().band(all, n_ok);
         let last_iv = self.b.ins().iadd_imm_s(n, -1);
+        for &((c, k), x) in &g.bounds {
+            let x = self.get(f, x);
+            let x = self.coerce(x, types::I64);
+            let first = self.b.ins().imul_imm_s(s, c);
+            let first = self.b.ins().iadd_imm_s(first, k);
+            let last = self.b.ins().imul_imm_s(last_iv, c);
+            let last = self.b.ins().iadd_imm_s(last, k);
+            let ge = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0);
+            let lt = self.b.ins().icmp(IntCC::SignedLessThan, last, x);
+            all = self.b.ins().band(all, ge);
+            all = self.b.ins().band(all, lt);
+        }
         for (array, view, cks) in &g.arrays {
             if dropped.contains(array) {
                 self.ensure_view(f, *array);
@@ -7491,33 +7938,102 @@ impl<'a> Lower<'a> {
             _ => &[],
         };
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
-        for (ii, inst) in blk.insts.iter().enumerate() {
-            if let MirInst::MatchPayload { dest, .. } = inst
-                && edge_bound.contains(dest)
+        let segments = if machine::native::array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::new() };
+        self.anchored.clear();
+        let mut ii = 0;
+        while ii < blk.insts.len() {
+            let inst = &blk.insts[ii];
+            // An element update checks its element once: in view, both
+            // the read and the store run unchecked; otherwise both as
+            // they are.
+            if let Some(&(jj, array, view)) = segments.get(&ii)
+                && let MirInst::Index { index, .. } = inst
+                && !covered.is_some_and(|c| c.contains(&(array, *index)))
+                && !(tail && jj + 1 == blk.insts.len())
             {
+                self.at(Some(f.op_loc(inst.dest())));
+                let i = self.get(f, *index);
+                let i = self.coerce(i, types::I64);
+                let c = match view {
+                    GuardView::Singles => self.singles_has(array, i),
+                    GuardView::Words { .. } => self.view_has(array, i, true),
+                };
+                // Math the copies share with the rest of the function is
+                // computed here, once, in front of the test.
+                let shared = segment_shared_math(f, blk, ii, jj, *index);
+                self.anchor(f, &shared);
+                let (fast, slow, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(c, fast, &[], slow, &[]);
+                self.b.set_cold_block(slow);
+                let (views, dropped) = (self.block_views.clone(), self.maybe_dropped.clone());
+                for (to, unchecked) in [(fast, Some((array, *index))), (slow, None)] {
+                    self.b.switch_to_block(to);
+                    self.block_views = views.clone();
+                    self.maybe_dropped = dropped.clone();
+                    for inst in &blk.insts[ii..=jj] {
+                        self.lower_inst(f, inst, covered, unchecked, viewed, edge_bound)?;
+                    }
+                    self.b.ins().jump(cont, &[]);
+                }
+                self.b.switch_to_block(cont);
+                // What either copy found stays in its copy.
+                self.block_views = views;
+                ii = jj + 1;
                 continue;
             }
             if tail && ii + 1 == blk.insts.len() {
-                self.at(Some(f.op_loc(inst.dest())));
-                self.tail_call(f, inst)?;
+                if !(matches!(inst, MirInst::MatchPayload { dest, .. } if edge_bound.contains(dest))) {
+                    self.at(Some(f.op_loc(inst.dest())));
+                    self.tail_call(f, inst)?;
+                }
+                ii += 1;
                 continue;
             }
-            self.at(Some(f.op_loc(inst.dest())));
-            self.guarded_now = match (covered, inst) {
-                (Some(c), MirInst::Index { array, index, .. } | MirInst::StoreIndex { array, index, .. }) if c.contains(&(*array, *index)) => Some(*array),
-                _ => None,
-            };
-            let r = self.inst(f, inst);
-            self.guarded_now = None;
-            r?;
-            drop_transfer(inst, viewed, &self.lazy_views, &mut self.maybe_dropped);
+            self.lower_inst(f, inst, covered, None, viewed, edge_bound)?;
+            ii += 1;
         }
         self.at(None);
         // A terminator has no site of its own, but its code is its line.
         self.src_at(f.term_loc(blk.id));
         if !tail {
-            self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?;
+            match self.known_arms.get(&blk.id) {
+                Some(&dest) => self.term(f, blk.id, &Terminator::Jump { dest })?,
+                None => self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?,
+            }
         }
+        Ok(())
+    }
+
+    /// Lower one op of a block. `covered` are the accesses a loop guard
+    /// checked, `unchecked` the one an element update's check covers
+    /// (both run with no check of their own).
+    fn lower_inst(
+        &mut self,
+        f: &MirFunc,
+        inst: &MirInst,
+        covered: Option<&HashSet<(ValueId, ValueId)>>,
+        unchecked: Option<(ValueId, ValueId)>,
+        viewed: &HashSet<ValueId>,
+        edge_bound: &[ValueId],
+    ) -> Result<(), String> {
+        if let MirInst::MatchPayload { dest, .. } = inst
+            && edge_bound.contains(dest)
+        {
+            return Ok(());
+        }
+        self.at(Some(f.op_loc(inst.dest())));
+        self.guarded_now = match inst {
+            MirInst::Index { array, index, .. } | MirInst::StoreIndex { array, index, .. }
+                if covered.is_some_and(|c| c.contains(&(*array, *index))) || unchecked == Some((*array, *index)) =>
+            {
+                Some(*array)
+            }
+            _ => None,
+        };
+        let r = self.inst(f, inst);
+        self.guarded_now = None;
+        r?;
+        drop_transfer(inst, viewed, &self.lazy_views, &mut self.maybe_dropped);
         Ok(())
     }
 
@@ -11789,6 +12305,32 @@ impl<'a> Lower<'a> {
         }
         let len = self.b.use_var(self.views[&array].words);
         self.b.ins().icmp(IntCC::UnsignedLessThan, i, len)
+    }
+
+    /// Computes `values` here: each is stored to a slot of its own that
+    /// nothing reads. A store stays where it is, so Cranelift computes what
+    /// it stores in front of it, once, instead of where the value is next
+    /// used. One slot per value: Cranelift drops a store to a slot that is
+    /// stored to again before anything loads it.
+    fn anchor(&mut self, f: &MirFunc, values: &[ValueId]) {
+        for &v in values {
+            // An earlier update of the block computed it in front of its
+            // copies, which come before this one.
+            if !self.anchored.insert(v) {
+                continue;
+            }
+            let x = match self.single_var(v) {
+                Some(var) => self.b.use_var(var),
+                None => {
+                    let var = self.var(f, v);
+                    self.b.use_var(var)
+                }
+            };
+            let slot = *self.anchor_slots.entry(v).or_insert_with(|| {
+                self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 16, 4))
+            });
+            self.b.ins().stack_store(types::I64, x, slot, 0);
+        }
     }
 
     /// Whether word-view state `ok` is a view ([`machine::VIEW_PLAIN`]):

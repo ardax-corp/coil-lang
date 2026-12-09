@@ -1,0 +1,109 @@
+// A counted loop's guard also decides a range check the loop's body makes
+// on `c * i + k` against a value from outside, when the out-of-range arm
+// panics (a `SharedBuffer`'s `get` and `set`): in range on every trip, a
+// copy runs with no check; otherwise the loop runs as written and panics
+// where it would.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+use thread::SharedBuffer;
+
+fn sum_from(SharedBuffer<float32> b, int from, int n) -> float32 {
+    let s: float32 = 0.0;
+    let i = from;
+    while i < n {
+        s = s + b.get(i);
+        i += 1;
+    }
+    return s;
+}
+
+fn mix_into(SharedBuffer<float32> src, Vec<float32> out, int n, float32 g) -> Vec<float32> {
+    let o = mut out;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] + src.get(i) * g;
+        i += 1;
+    }
+    return o;
+}
+
+fn ramp(SharedBuffer<int> b, int n) {
+    let i = 0;
+    while i < n {
+        b.set(2 * i + 1, i);
+        i += 1;
+    }
+}
+
+// The check is the program's own and its arm does not panic: the loop
+// keeps it.
+fn below(Vec<int> v, int limit, int n) -> int {
+    let c = 0;
+    let i = 0;
+    while i < n {
+        if i < limit {
+            c = c + v[i];
+        }
+        i += 1;
+    }
+    return c;
+}
+
+fn panicked(Result<int, TaskError> r) -> bool {
+    return match r {
+        Result::Err(TaskError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+// Run `body` as a child task; whether it panicked.
+fn panics(unit -> int body) -> bool {
+    return panicked(
+        scope(fn (Scope s) use (body) {
+            let _ = s.spawn(body);
+            0
+        }),
+    );
+}
+
+test("a buffer read in a counted loop") {
+    let vals: Vec<float32> = [1.0, 2.0, 3.0, 4.0];
+    let b: SharedBuffer<float32> = SharedBuffer::from(vals);
+    assert!(sum_from(b, black_box(0), black_box(4)) == 10.0);
+    assert!(sum_from(b, black_box(2), black_box(4)) == 7.0);
+    assert!(sum_from(b, black_box(5), black_box(4)) == 0.0);
+}
+
+test("a buffer read past the end or below zero still panics") {
+    let vals: Vec<float32> = [1.0, 2.0];
+    let b: SharedBuffer<float32> = SharedBuffer::from(vals);
+    assert!(panics(fn () use (b) => sum_from(b, black_box(0), black_box(3)) as int));
+    assert!(panics(fn () use (b) => sum_from(b, black_box(-1), black_box(2)) as int));
+}
+
+test("a mix of a buffer into a vector") {
+    let vals: Vec<float32> = [1.0, 2.0, 3.0];
+    let src: SharedBuffer<float32> = SharedBuffer::from(vals);
+    let out: Vec<float32> = [1.0, 1.0, 1.0, 9.0];
+    out = mix_into(src, out, black_box(3), 0.5);
+    assert!(out[0] == 1.5 && out[1] == 2.0 && out[2] == 2.5 && out[3] == 9.0);
+    // The buffer is the shorter one.
+    assert!(panics(fn () use (src, out) => mix_into(src, out, black_box(4), 1.0).len()));
+}
+
+test("a strided buffer store") {
+    let b: SharedBuffer<int> = SharedBuffer::new(6);
+    ramp(b, black_box(3));
+    let want: Vec<int> = [0, 0, 0, 1, 0, 2];
+    assert!(b.to_vec() == want);
+    assert!(panics(fn () use (b) {
+        ramp(b, black_box(4));
+        0
+    }));
+}
+
+test("a check of the program's own is kept") {
+    let v: Vec<int> = [1, 2, 3, 4];
+    assert!(below(v, black_box(2), black_box(4)) == 3);
+    assert!(below(v, black_box(9), black_box(4)) == 10);
+}
