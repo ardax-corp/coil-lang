@@ -277,6 +277,20 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
+pub const EMBEDDED_MODULES: [&str; 10] = [
+    MACRO_MODULE,
+    DERIVE_MODULE,
+    TASK_MODULE,
+    PROCESS_MODULE,
+    SIGNAL_MODULE,
+    ARBITRARY_MODULE,
+    CORE_MODULE,
+    THREAD_LOCKS_MODULE,
+    STREAM_IO_MODULE,
+    FFI_BUFFERS_MODULE,
+];
+
 /// Module path of an embedded pseudo path.
 pub fn embedded_module(path: &Path) -> Option<&'static str> {
     if path == macro_module_path() {
