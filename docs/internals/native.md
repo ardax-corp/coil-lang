@@ -611,6 +611,71 @@ would make them φs of every loop around this one, and cost those loops register
 loop that starts where a vector loop stopped runs its last few lanes and gets no
 guard. The MIR interpreter is unchanged.
 
+The guard also decides a range check of the body (`GuardLoop::checks`): a block
+ending in a branch on `c * iv + k < x` or `>= x` (signed or unsigned, `x` from
+outside the loop) whose out-of-range arm never returns, as a `SharedBuffer`'s
+`get` and `set` check their index before the panic. The dispatch block tests
+`c * start + k >= 0 && c * (n - 1) + k < x`, and in the copy the block jumps to
+its in-range arm (`known_arms`). A check whose arm does return is the
+program's own logic and stays.
+
+## Element updates checked once
+
+`o[i] = o[i] + x` outside a guarded loop reads `o[i]` and then stores to it: one
+`Index` and, later in the same block, a `StoreIndex` of the same array and index
+value and the same view kind (words, or float32 singles), with only ops between
+that move no array and touch no other element of it (`rmw_segments`, the
+whitelist of `guard_step`, shared with [loops checked once](#loops-checked-once)).
+The element is checked once, in front of the read (#3222): in view, a copy of the
+ops from the read to the store runs with neither access checked; otherwise the
+copy as written runs, the slow path (cold) checking, refilling a view and
+panicking as each op would. Both copies join after the store.
+
+Cranelift's egraph places a pure value where it is used, so math from outside
+the segment (a `Bin`, `Cmp`, `Unary` or `Cast` result) that the segment reads
+and something outside it reads too would be computed in the copy that ran and
+again after the join (a float32 mixer's `lp` and `lp * g`, three times a trip).
+`segment_shared_math` finds that math, other than the update's own index, which
+the test already computes in front of the copies, and a float32 rounding of
+something that is not math. `Lower::anchor` stores each value, in front of the
+test, to a stack slot of its own that nothing reads: a store stays where it is,
+so Cranelift computes the value there, once, and the copies and what follows
+them reuse it. An update later in the same block that reads the same value
+needs no second store. Each value gets its own slot because Cranelift drops a
+store to a slot that is stored to again before any load.
+
+## Constant branches and one-value parameters
+
+Before Cranelift's own pipeline, `compile_job` folds every `brif` on a
+constant into a `jump` (`fold_constant_branches`) and then drops each block
+parameter that every reachable edge passes one value, or itself
+(`remove_trivial_params`, to a fixed point, after removing unreachable blocks).
+Lowering's variables (a view's pointer and lengths, a float32 value) get
+parameters at every merge with a path that defined them again: a guarded access
+emits a branch on a constant true whose other edge refills the view. Left alone,
+the variables stay parameters of the loop header after the egraph folds the
+branch, and the register allocator stores a loop invariant to its stack slot on
+every trip. Cranelift's `remove_constant_phis` runs before the egraph, and keeps
+a parameter whose one value is itself a parameter.
+
+## Loop rotation
+
+After those two, `rotate_loops` moves a loop's test to its bottom: when a header
+holds only ops that neither trap, load, store nor call (at most 12) and ends in a
+`brif`, has one back edge (a `jump` from a block it dominates) and an in-loop target
+that only it enters, the back edge runs a copy of the header's ops and branches to the
+loop's target or out itself. Each header value the loop reads becomes a parameter of
+the in-loop target. Code past the exit may read the header's parameters (a loop
+variable's final value) when the exit has no other way in and the loop is not in a
+nest; they become the exit's parameters. In a nest, regalloc2 shuffled the registers
+of the inner loop's carried values on every trip to meet those moves
+(`licm_nested_chains` +39%), so such a loop is left alone, as is one whose exit reads
+a value the header computes. An exit with other ways in (a back edge
+`thread_loop_exits` sent there) is fine when it reads nothing. The hot loop is then its blocks with one
+compare and branch at the bottom. A separate test block is where regalloc2 splits a
+loop-carried live range: it kept invariants in a stack slot in the header and in
+registers in the body, and stored each back on every trip.
+
 ## The driver
 
 `machine::driver::Driver` runs every program, over a `Runtime`. It walks the startup,

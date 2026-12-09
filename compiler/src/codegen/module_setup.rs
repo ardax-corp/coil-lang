@@ -146,14 +146,17 @@ impl Compiler {
     /// The finalizer registry: `(gc_register_finalizer, type id, drop
     /// entry)` for each class with a `drop`, and for each class whose
     /// objects can close a reference cycle ([`Self::cyclic_classes`],
-    /// `CYCLIC_TYPE_FLAG`, no entry without a `drop`), in type-id order
-    /// (archives stay reproducible).
+    /// `CYCLIC_TYPE_FLAG`, no entry without a `drop`) and for each `shared
+    /// class` (`IDENTITY_TYPE_FLAG`: copy-on-write never copies its objects,
+    /// which a generic body cannot tell apart from a plain class's), in
+    /// type-id order (archives stay reproducible).
     fn finalizer_registry(&self) -> Vec<(usize, u32, Option<crate::bodies::Label>)> {
         let Some(native) = self.native_id("gc_register_finalizer") else {
             return Vec::new();
         };
         let cyclic = self.cyclic_classes();
-        let mut owners: Vec<String> = self.checker.classes_with_drop().cloned().chain(cyclic.iter().cloned()).collect();
+        let shared: Vec<String> = self.checker.class_names().into_iter().filter(|c| self.checker.is_shared_class(c)).collect();
+        let mut owners: Vec<String> = self.checker.classes_with_drop().cloned().chain(cyclic.iter().cloned()).chain(shared.iter().cloned()).collect();
         owners.sort_by_key(|o| self.checker.class_type_id(o));
         owners.dedup();
         owners
@@ -172,7 +175,10 @@ impl Compiler {
                 if cyclic.contains(&owner) {
                     type_id |= common::CYCLIC_TYPE_FLAG;
                 }
-                (label.is_some() || type_id & common::CYCLIC_TYPE_FLAG != 0).then_some((native, type_id, label))
+                if shared.contains(&owner) {
+                    type_id |= common::IDENTITY_TYPE_FLAG;
+                }
+                (label.is_some() || type_id & (common::CYCLIC_TYPE_FLAG | common::IDENTITY_TYPE_FLAG) != 0).then_some((native, type_id, label))
             })
             .collect()
     }

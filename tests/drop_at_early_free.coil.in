@@ -185,5 +185,5 @@ fn defer_reads() {
 test("a local a defer captures stays alive until the defer has run") {
     LOG = "";
     defer_reads();
-    assert!(LOG == "1b", LOG);
+    assert!(LOG == "1b[b]", LOG);
 }

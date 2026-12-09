@@ -1,0 +1,80 @@
+// A `drop` object whose last owner is a frame runs its `drop` before that
+// frame's function returns, not at whatever safepoint comes next: a
+// `process::Child` matched out of `spawn()`'s `Result` was released only
+// at the end of the run, so its zombie stayed while the parent slept
+// (#3209). No `gc::collect` here: the return itself must run it.
+
+use tests::assert;
+
+static let drops: int = 0;
+
+class Handle {
+    pub fd: int,
+}
+
+impl Handle {
+    fn drop() {
+        drops = drops + 1;
+    }
+}
+
+fn open(int fd) -> Result<Handle, string> {
+    return if fd >= 0 {
+        Result::Ok(new Handle(fd))
+    } else {
+        Result::Err("bad fd")
+    };
+}
+
+fn start(int fd) -> Result<Handle, string> {
+    return match open(fd) {
+        Result::Ok(h) => Result::Ok(h),
+        Result::Err(e) => raise e,
+    };
+}
+
+fn local() {
+    let h = new Handle(1);
+}
+
+fn matched_away() {
+    match start(2) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {},
+    }
+}
+
+fn matched_bound() -> int {
+    return match start(3) {
+        Result::Ok(h) => h.fd,
+        Result::Err(_) => 0,
+    };
+}
+
+fn held_result() {
+    let r = start(4);
+}
+
+test("a local's drop runs before its function returns") {
+    drops = 0;
+    local();
+    assert!(drops == 1);
+}
+
+test("a matched-away Result payload drops before the return") {
+    drops = 0;
+    matched_away();
+    assert!(drops == 1);
+}
+
+test("a payload bound in an arm drops before the return") {
+    drops = 0;
+    assert!(matched_bound() == 3);
+    assert!(drops == 1);
+}
+
+test("a held Result drops before the return") {
+    drops = 0;
+    held_result();
+    assert!(drops == 1);
+}
