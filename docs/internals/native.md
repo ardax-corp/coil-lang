@@ -611,6 +611,20 @@ would make them φs of every loop around this one, and cost those loops register
 loop that starts where a vector loop stopped runs its last few lanes and gets no
 guard. The MIR interpreter is unchanged.
 
+## Constant branches and one-value parameters
+
+Before Cranelift's own pipeline, `compile_job` folds every `brif` on a
+constant into a `jump` (`fold_constant_branches`) and then drops each block
+parameter that every reachable edge passes one value, or itself
+(`remove_trivial_params`, to a fixed point, after removing unreachable blocks).
+Lowering's variables (a view's pointer and lengths, a float32 value) get
+parameters at every merge with a path that defined them again: a guarded access
+emits a branch on a constant true whose other edge refills the view. Left alone,
+the variables stay parameters of the loop header after the egraph folds the
+branch, and the register allocator stores a loop invariant to its stack slot on
+every trip. Cranelift's `remove_constant_phis` runs before the egraph, and keeps
+a parameter whose one value is itself a parameter.
+
 ## The driver
 
 `machine::driver::Driver` runs every program, over a `Runtime`. It walks the startup,

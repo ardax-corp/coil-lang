@@ -1317,6 +1317,127 @@ impl Job {
     }
 }
 
+/// Turn each `brif` on a constant into a `jump` to the edge it takes.
+/// Lowering emits such branches where it knows the answer (an access a
+/// loop guard covered, [`Lower::view_has`]): folded before Cranelift's
+/// pipeline, their other edge is unreachable code it removes, and the
+/// variables only that edge defined again stop being φs
+/// (`remove_constant_phis` runs before the egraph, which would fold the
+/// branch only after it).
+fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
+    use cranelift_codegen::ir::{InstructionData, Opcode};
+    let blocks: Vec<_> = func.layout.blocks().collect();
+    for block in blocks {
+        let Some(inst) = func.layout.last_inst(block) else { continue };
+        let InstructionData::Brif { arg, blocks: [then, other], .. } = func.dfg.insts[inst] else { continue };
+        let arg = func.dfg.resolve_aliases(arg);
+        let Some(def) = func.dfg.value_def(arg).inst() else { continue };
+        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = func.dfg.insts[def] else { continue };
+        let destination = if imm.bits() != 0 { then } else { other };
+        func.dfg.insts[inst] = InstructionData::Jump { opcode: Opcode::Jump, destination };
+    }
+}
+
+/// Remove each block parameter that every reachable edge into its block
+/// passes the same value (or the parameter itself), naming that value
+/// instead; to a fixed point. Lowering's variables (a view's pointer and
+/// length, a float32 value) leave such parameters at loop headers when
+/// a path that defined them again turned out dead: a loop then carries an
+/// invariant around as a φ, and the register allocator spills and stores
+/// it every trip. Cranelift's `remove_constant_phis` keeps a parameter whose
+/// one value is itself a parameter (a view taken on two paths in front of
+/// the loop).
+fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
+    use cranelift_codegen::ir::{Block, BlockArg, Inst, InstructionData, Value};
+    let Some(entry) = func.layout.entry_block() else { return };
+    // Reachable blocks, and the edges into each block: (branch, which
+    // destination). A block any other kind of branch reaches keeps its
+    // parameters.
+    let mut seen: HashSet<Block> = HashSet::from([entry]);
+    let mut work = vec![entry];
+    let mut edges: HashMap<Block, Vec<(Inst, usize)>> = HashMap::new();
+    let mut fixed: HashSet<Block> = HashSet::from([entry]);
+    while let Some(b) = work.pop() {
+        let Some(inst) = func.layout.last_inst(b) else { continue };
+        let simple = matches!(func.dfg.insts[inst], InstructionData::Jump { .. } | InstructionData::Brif { .. });
+        for (ix, dest) in func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables).iter().enumerate() {
+            let to = dest.block(&func.dfg.value_lists);
+            if simple {
+                edges.entry(to).or_default().push((inst, ix));
+            } else {
+                fixed.insert(to);
+            }
+            if seen.insert(to) {
+                work.push(to);
+            }
+        }
+    }
+    // Unreachable blocks go first: their branches would keep the
+    // arguments of a removed parameter.
+    let dead: Vec<Block> = func.layout.blocks().filter(|b| !seen.contains(b)).collect();
+    for b in dead {
+        while let Some(inst) = func.layout.first_inst(b) {
+            func.layout.remove_inst(inst);
+        }
+        func.layout.remove_block(b);
+    }
+    loop {
+        let mut changed = false;
+        let mut blocks: Vec<Block> = edges.keys().copied().filter(|b| !fixed.contains(b)).collect();
+        blocks.sort_unstable();
+        for b in blocks {
+            let mut num = 0;
+            while num < func.dfg.num_block_params(b) {
+                let param = func.dfg.block_params(b)[num];
+                let mut one: Option<Value> = None;
+                let mut trivial = true;
+                for &(inst, ix) in &edges[&b] {
+                    let dest = func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[ix];
+                    match dest.args(&func.dfg.value_lists).nth(num) {
+                        Some(BlockArg::Value(v)) => {
+                            let v = func.dfg.resolve_aliases(v);
+                            if v == param || one == Some(v) {
+                                continue;
+                            }
+                            if one.is_some() {
+                                trivial = false;
+                            }
+                            one = Some(v);
+                        }
+                        _ => trivial = false,
+                    }
+                    if !trivial {
+                        break;
+                    }
+                }
+                let Some(value) = one.filter(|_| trivial) else {
+                    num += 1;
+                    continue;
+                };
+                for &(inst, ix) in &edges[&b] {
+                    let mut call = match &func.dfg.insts[inst] {
+                        InstructionData::Jump { destination, .. } => *destination,
+                        InstructionData::Brif { blocks, .. } => blocks[ix],
+                        _ => unreachable!(),
+                    };
+                    call.remove(num, &mut func.dfg.value_lists);
+                    match &mut func.dfg.insts[inst] {
+                        InstructionData::Jump { destination, .. } => *destination = call,
+                        InstructionData::Brif { blocks, .. } => blocks[ix] = call,
+                        _ => unreachable!(),
+                    }
+                }
+                func.dfg.remove_block_param(param);
+                func.dfg.change_to_alias(param, value);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// A compiled function; or the body that did not compile.
 type Done = Result<image::Func, (usize, String)>;
 
@@ -1324,6 +1445,8 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
     ctx.clear();
     ctx.func = job.func;
     let mut plane = cranelift_codegen::control::ControlPlane::default();
+    fold_constant_branches(&mut ctx.func);
+    remove_trivial_params(&mut ctx.func);
     if let Err(e) = ctx.compile(isa, &mut plane) {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
     }
