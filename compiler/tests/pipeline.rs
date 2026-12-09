@@ -4424,6 +4424,29 @@ fn main() {
     assert!(!pipeline.had_errors());
 }
 
+/// A program that registers a signal handler can stop an endless loop:
+/// the stop unwinds it and runs the defer, so E0123 would be wrong there,
+/// however the program names `signal::on` / `on_each`.
+#[test]
+fn defer_before_while_true_does_not_warn_e0123_with_a_signal_handler() {
+    for register in [
+        "use signal::{Signal, Action};\nfn arm() {\n    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Default);\n}\n",
+        "use signal::{Signal, Action, on_each};\nfn arm() {\n    let _ = on_each([Signal::Terminate], fn (Signal s) => Action::Exit(0));\n}\n",
+    ] {
+        let mut pipeline = test_pipeline();
+        let src = format!(
+            "{register}use io::{{stdout, write}};\nuse string::{{to_bytes}};\nfn f() -> int {{\n    defer {{ write(stdout(), to_bytes(\"d\")); }}\n    while true {{\n    }}\n}}\n\nfn main() {{\n    arm();\n    let _ = f;\n}}\n"
+        );
+        let result = pipeline.compile_src(&src);
+        assert!(result.is_ok(), "{:?}", pipeline.messages());
+        assert!(
+            !pipeline.messages().iter().any(|m| m.code() == Some(compiler::ErrorCode::DeferNeverRuns)),
+            "no E0123 in a program with a signal handler: {:?}",
+            pipeline.messages()
+        );
+    }
+}
+
 #[test]
 fn defer_inside_while_true_body_does_not_warn_e0123() {
     // The loop body's block ends every iteration, which runs its defer.
