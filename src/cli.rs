@@ -258,7 +258,8 @@ enum RawCommand {
         #[arg(long)]
         check_native: bool,
         /// Package the JIT runner with the program instead of linking native
-        /// code for it (the default links an AOT executable with `cc`)
+        /// code for it (the default links an AOT executable with `cc`); with
+        /// `--target wasm32-wasip1`, leave every body on the interpreter
         #[arg(long)]
         no_aot: bool,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
@@ -759,7 +760,7 @@ impl RawCli {
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,

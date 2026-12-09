@@ -460,6 +460,9 @@ pub struct LinkInputs {
     /// Link native code for the program (an AOT executable); `false` with
     /// `--no-aot` or `--runner`: the JIT runner runs it.
     pub aot: bool,
+    /// `--no-aot` itself: for `--target wasm32-wasip1`, a package with no
+    /// compiled code (every body on the interpreter).
+    pub no_aot: bool,
     /// What to write (`--emit`).
     pub emit: Emit,
     /// Static libraries for `extern` blocks (`--link-static`).
@@ -1132,8 +1135,10 @@ fn package_wasm(
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
     // Compiled code (`docs/internals/wasm.md`, "Compiled code"), the
-    // default; `COIL_WASM_CODEGEN=0` packages the interpreter alone.
-    let (runner_bytes, code) = if std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0") {
+    // default; `--no-aot` or `COIL_WASM_CODEGEN=0` packages the interpreter
+    // alone.
+    let compile = !link.no_aot && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0");
+    let (runner_bytes, code) = if compile {
         match coil_wasm::compile(&runner_bytes, &program.native_mir) {
             Ok(c) => {
                 if std::env::var_os("COIL_WASM_REFUSALS").is_some() {
