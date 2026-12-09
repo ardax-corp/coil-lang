@@ -717,7 +717,10 @@ fn aot_package_is_the_same_on_every_compile() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/perf/elem_grid_hot.coil");
     let build = |k: usize| {
-        let out = dir.join(format!("app-{k}"));
+        // One file name in its own folder: a linker may record the name.
+        let sub = dir.join(k.to_string());
+        std::fs::create_dir_all(&sub).unwrap();
+        let out = sub.join("app");
         let mut cmd = Command::new(&bin);
         cmd.arg("package").arg("--no-build-cache").args(["--fold-calls", "off", "--auto-par", "off"]);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -726,13 +729,27 @@ fn aot_package_is_the_same_on_every_compile() {
         cmd.arg(&entry).arg("-o").arg(&out).env("COIL_RT_LIB", &rt);
         let o = cmd.output().expect("spawn coil package");
         assert_linked_native_code(&o);
-        std::fs::read(&out).unwrap()
+        without_link_time_stamp(std::fs::read(&out).unwrap())
     };
     let first = build(0);
     for k in 1..4 {
         assert!(build(k) == first, "compile {k} differs from the first");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A PE image records when it was linked (`TimeDateStamp`) and a
+/// checksum over the whole file; zero both so two links compare by code.
+/// ELF and Mach-O images record neither.
+fn without_link_time_stamp(mut image: Vec<u8>) -> Vec<u8> {
+    if image.starts_with(b"MZ") && image.len() >= 0x40 {
+        let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+        if image.len() >= pe + 24 + 68 && image[pe..pe + 4] == *b"PE\0\0" {
+            image[pe + 8..pe + 12].fill(0);
+            image[pe + 24 + 64..pe + 24 + 68].fill(0);
+        }
+    }
+    image
 }
 
 /// An AOT executable starts in its own `__start`: statics, consts restored
