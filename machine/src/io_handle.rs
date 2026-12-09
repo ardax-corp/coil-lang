@@ -164,6 +164,11 @@ impl Read for NativeHandle {
             crate::thread::wait_readable_unless_stopped(self.as_raw_fd())?;
         }
         match self {
+            // A console or pipe read has no readiness poll on Windows: a
+            // stop cancels it instead.
+            #[cfg(windows)]
+            Self::File(f) => crate::thread::read_unless_stopped(|| f.read(buf)),
+            #[cfg(not(windows))]
             Self::File(f) => f.read(buf),
             Self::Tcp(s) => s.read(buf),
             Self::Udp(s) => s.recv_from(buf).map(|(n, _)| n),

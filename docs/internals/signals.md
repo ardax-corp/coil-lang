@@ -107,7 +107,12 @@ A handler that returns `Exit` or `Default` records the stop
    early: `clock::sleep_ms` waits on a condvar the stop notifies
    ([`crate::thread::sleep_unless_stopped`]); a blocking read of a
    terminal, pipe or socket polls its descriptor in 50 ms slices first
-   ([`crate::thread::wait_readable_unless_stopped`], Unix); socket and
+   ([`crate::thread::wait_readable_unless_stopped`], Unix); on Windows,
+   which has no readiness poll for a console or an anonymous pipe, a
+   blocking file read lists its thread while it reads and the stop cancels
+   its synchronous IO (`CancelSynchronousIo`, again every 20 ms until the
+   thread has left the read, since a cancel that comes before the read
+   starts finds nothing; [`crate::thread::read_unless_stopped`]); socket and
    accept waits run in 50 ms slices (`io_wait_unless_stopped`); a
    channel `recv` looks at each 5 ms slice; `Child::wait` polls the child
    every 10 ms (the child goes on, and is reaped once released). A host
@@ -133,7 +138,7 @@ A handler that returns `Exit` or `Default` records the stop
    signal that arrives while the program unwinds ends the process at once
    the same way.
 
-Not yet: a blocking console read on Windows is not woken, the MIR
+Not yet: the MIR
 interpreter (`coil debug`) does not check the stop at loop headers, and
 the typechecker does not check a handler's captures for `Send` as it does
 a `spawn` closure's.

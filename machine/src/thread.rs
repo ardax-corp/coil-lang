@@ -704,6 +704,8 @@ pub(crate) fn stop_calls() {
     }
     // Only now may waits return early: what they return into is poisoned.
     STOPPED.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    cancel_blocked_reads();
     let (lock, wake) = stop_wake();
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
     wake.notify_all();
@@ -1369,6 +1371,121 @@ pub(crate) fn wait_readable_unless_stopped(fd: std::os::fd::RawFd) -> std::io::R
         if r > 0 || (r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
             return Ok(());
         }
+    }
+}
+
+/// Run the blocking read `read` so a `signal` stop ends it: Windows has no
+/// readiness poll for a console or an anonymous pipe, so the thread is
+/// listed while it reads and [`stop_calls`] cancels its synchronous IO
+/// ([`cancel_blocked_reads`]). Only once a program has signal handlers.
+#[cfg(windows)]
+pub(crate) fn read_unless_stopped<T>(read: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    if !STOP_ARMED.load(Ordering::SeqCst) {
+        return read();
+    }
+    let Some(me) = win_read::BlockedRead::list() else {
+        return read();
+    };
+    // Listed before this look: a stop from here on cancels the read.
+    if stopping() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let out = read();
+    drop(me);
+    match out {
+        // ERROR_OPERATION_ABORTED, or a console read ended by Ctrl+C.
+        Err(_) | Ok(_) if stopping() => Err(std::io::ErrorKind::Interrupted.into()),
+        out => out,
+    }
+}
+
+/// Cancel the synchronous IO of every thread in [`read_unless_stopped`],
+/// again every 20 ms until each has left it: a cancel that comes before
+/// the read starts finds nothing to cancel.
+#[cfg(windows)]
+fn cancel_blocked_reads() {
+    if win_read::none_listed() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("coil-stop-reads".into()).spawn(|| {
+        while win_read::cancel_listed() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+}
+
+#[cfg(windows)]
+mod win_read {
+    use std::sync::Mutex;
+
+    type Handle = *mut std::ffi::c_void;
+
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> Handle;
+        fn GetCurrentProcess() -> Handle;
+        fn DuplicateHandle(src_proc: Handle, src: Handle, dst_proc: Handle, dst: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
+        fn CloseHandle(h: Handle) -> i32;
+        fn CancelSynchronousIo(thread: Handle) -> i32;
+    }
+
+    /// A thread handle, kept only while its thread is listed.
+    struct Thread(Handle);
+    // SAFETY: a kernel handle is usable from any thread.
+    unsafe impl Send for Thread {}
+
+    /// Threads in a blocking read, by a key of their own.
+    static LISTED: Mutex<Vec<(u64, Thread)>> = Mutex::new(Vec::new());
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn listed() -> std::sync::MutexGuard<'static, Vec<(u64, Thread)>> {
+        LISTED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// This thread, listed until dropped.
+    pub(super) struct BlockedRead(u64);
+
+    impl BlockedRead {
+        /// List the calling thread; `None` when its handle cannot be had.
+        pub(super) fn list() -> Option<Self> {
+            let mut h: Handle = std::ptr::null_mut();
+            // SAFETY: the pseudo handles of this process and thread; `h`
+            // receives a real handle this module closes.
+            let ok = unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut h, 0, 0, DUPLICATE_SAME_ACCESS) };
+            if ok == 0 {
+                return None;
+            }
+            let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            listed().push((key, Thread(h)));
+            Some(Self(key))
+        }
+    }
+
+    impl Drop for BlockedRead {
+        fn drop(&mut self) {
+            let mut l = listed();
+            if let Some(i) = l.iter().position(|(k, _)| *k == self.0) {
+                let (_, t) = l.swap_remove(i);
+                // SAFETY: the handle `list` duplicated; no one else holds it.
+                unsafe { CloseHandle(t.0) };
+            }
+        }
+    }
+
+    pub(super) fn none_listed() -> bool {
+        listed().is_empty()
+    }
+
+    /// Cancel each listed thread's synchronous IO; whether any is listed.
+    pub(super) fn cancel_listed() -> bool {
+        let l = listed();
+        for (_, t) in l.iter() {
+            // SAFETY: a live thread handle (closed only under this lock).
+            unsafe { CancelSynchronousIo(t.0) };
+        }
+        !l.is_empty()
     }
 }
 
@@ -2814,6 +2931,37 @@ mod tests {
         assert_eq!(late, CANCELLED_STACK_LIMIT, "a call entered after the cancel is poisoned");
         let mut fuel = 0u64;
         assert!(!refuel(&raw mut fuel), "outside a job, a zero stops the run");
+    }
+
+    /// A thread listed in a blocking read of a pipe leaves it once its
+    /// synchronous IO is cancelled, as a `signal` stop does
+    /// ([`cancel_blocked_reads`]).
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_a_listed_read_ends_a_blocked_pipe_read() {
+        use std::io::Read;
+        let (r, _w) = std::io::pipe().expect("a pipe");
+        let mut r = std::fs::File::from(std::os::windows::io::OwnedHandle::from(r));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let me = super::win_read::BlockedRead::list().expect("a thread handle");
+            tx.send(()).expect("the test waits");
+            let mut buf = [0u8; 8];
+            let out = r.read(&mut buf);
+            drop(me);
+            out
+        });
+        rx.recv().expect("the reader listed itself");
+        let start = std::time::Instant::now();
+        while !reader.is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the read was not cancelled");
+            super::win_read::cancel_listed();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let out = reader.join().expect("the reader");
+        // ERROR_OPERATION_ABORTED
+        assert_eq!(out.expect_err("a cancelled read").raw_os_error(), Some(995));
+        assert!(super::win_read::none_listed());
     }
 
     /// A stop poisons a thread's calls in progress once; a thread with
