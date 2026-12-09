@@ -1,0 +1,118 @@
+// A counted loop's guard also covers an index with an offset from outside
+// the loop, `g[r * w + j]` or `o[2 * n + i]`, also when the loop computes
+// the offset itself on a path it may not take: the guard checks every trip
+// once and the copy runs with neither bounds nor overflow checks. When the
+// guard cannot decide (an offset too big, an index past the end), the
+// loop runs as written and panics where the program would.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+fn row_sum(Vec<int> g, int w, int r) -> int {
+    let s = 0;
+    let j = 0;
+    while j < w {
+        s = s + g[r * w + j];
+        j += 1;
+    }
+    return s;
+}
+
+// The offsets are computed in the loop, under a flag.
+fn sends(Vec<int> out, int n, int m, bool on1, bool on2) -> Vec<int> {
+    let o = out;
+    let i = 0;
+    while i < m {
+        o[i] = o[i] + 1;
+        if on1 {
+            o[n + i] = o[n + i] + 2;
+        }
+        if on2 {
+            o[2 * n + i] = o[2 * n + i] + 3;
+        }
+        i += 1;
+    }
+    return o;
+}
+
+fn back_from(Vec<int> v, int k, int n) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        s = s + v[i - k + 2];
+        i += 1;
+    }
+    return s;
+}
+
+fn panicked(Result<int, TaskError> r) -> bool {
+    return match r {
+        Result::Err(TaskError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+// Run `body` as a child task; whether it panicked.
+fn panics(unit -> int body) -> bool {
+    return panicked(
+        scope(fn (Scope s) use (body) {
+            let _ = s.spawn(body);
+            0
+        }),
+    );
+}
+
+test("a row of a flat grid") {
+    let g: Vec<int> = [1, 2, 3, 4, 5, 6];
+    assert!(row_sum(g, black_box(3), black_box(0)) == 6);
+    assert!(row_sum(g, black_box(3), black_box(1)) == 15);
+    assert!(row_sum(g, black_box(2), black_box(2)) == 11);
+    assert!(panics(fn () use (g) => row_sum(g, black_box(3), black_box(2))));
+    assert!(panics(fn () use (g) => row_sum(g, black_box(3), black_box(-1))));
+}
+
+test("offsets the loop computes under a flag") {
+    let o: Vec<int> = [0, 0, 0, 0, 0, 0];
+    let r = sends(o, black_box(2), black_box(2), black_box(true), black_box(true));
+    let want: Vec<int> = [1, 1, 2, 2, 3, 3];
+    assert!(r == want);
+    let r2 = sends(o, black_box(2), black_box(2), black_box(false), black_box(true));
+    let want2: Vec<int> = [1, 1, 0, 0, 3, 3];
+    assert!(r2 == want2);
+    // Only the flagged part is past the end.
+    let short: Vec<int> = [0, 0, 0, 0];
+    let r3 = sends(short, black_box(2), black_box(2), black_box(true), black_box(false));
+    let want3: Vec<int> = [1, 1, 2, 2];
+    assert!(r3 == want3);
+    assert!(
+        panics(
+            fn () use (short) => sends(
+                short,
+                black_box(2),
+                black_box(2),
+                black_box(true),
+                black_box(true),
+            )
+                .len(),
+        ),
+    );
+}
+
+test("an offset too big for the guard") {
+    // `2 * n` would overflow, but the loop only computes it under a flag.
+    let big = black_box(4611686018427387904);
+    let o: Vec<int> = [0, 0];
+    let r = sends(o, big, black_box(2), black_box(false), black_box(false));
+    let want: Vec<int> = [1, 1];
+    assert!(r == want);
+    assert!(
+        panics(
+            fn () use (o, big) => sends(o, big, black_box(2), black_box(false), black_box(true))
+                .len(),
+        ),
+    );
+    let v: Vec<int> = [7, 8, 9];
+    assert!(back_from(v, black_box(2), black_box(3)) == 24);
+    assert!(back_from(v, black_box(1), black_box(2)) == 17);
+    assert!(panics(fn () use (v) => back_from(v, black_box(3), black_box(3))));
+    assert!(panics(fn () use (v) => back_from(v, black_box(-9223372036854775807), black_box(1))));
+}
