@@ -728,7 +728,12 @@ impl Checker {
         if !is_coro && !body_is_stub {
             let lookup = |name: &str| self.const_fold_env.get(name).copied();
             let cf = crate::typechecking::control_flow::analyze_fn_body(body, &lookup);
-            self.messages.extend(cf.messages);
+            let handlers = self.program_signal_handlers;
+            self.messages.extend(
+                cf.messages
+                    .into_iter()
+                    .filter(|m| !(handlers && m.code() == Some(ErrorCode::DeferNeverRuns))),
+            );
             if !cf.always_exits {
                 let ret = self
                     .current_return_ty

@@ -255,6 +255,9 @@ impl Checker {
             UseKind::SpawnCapture(cap) => {
                 format!("spawn closure capture `{cap}` of type `{shown}` is not `{name}`{detail}, so it cannot cross threads")
             }
+            UseKind::SignalCapture(cap) => format!(
+                "signal handler capture `{cap}` of type `{shown}` is not `{name}`{detail}; the handler runs on the signal thread"
+            ),
             UseKind::Sent(f) => format!("{f} sent value type `{shown}` is not `{name}`{detail}, so it cannot cross threads"),
             UseKind::Locked(f) => format!("{f} lock value type `{shown}` is not `{name}`{detail}, so it cannot cross threads"),
             UseKind::Weak | UseKind::Bound => {

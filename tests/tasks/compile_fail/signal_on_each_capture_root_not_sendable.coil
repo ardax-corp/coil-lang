@@ -1,0 +1,9 @@
+// @expected E0119 — `on_each` handlers run on the signal thread too, also
+// when `on_each` is imported by name.
+use signal::{Signal, Action, on_each};
+use gc::{root, Root};
+
+fn main() {
+    let r = root("x");
+    let _ = on_each([Signal::Interrupt], fn (Signal s) use (r) => Action::Continue);
+}
