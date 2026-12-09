@@ -1438,6 +1438,158 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
     }
 }
 
+/// Rotate loops whose header only tests: the back edge runs a copy of the
+/// header's test and branches to the body (or out) itself, so the hot
+/// loop is its blocks with one branch at the bottom. A loop that enters
+/// a separate test block every trip is where the register allocator
+/// splits the live ranges of values the loop carries unchanged: it keeps
+/// them in a stack slot in the header and in registers in the body, and
+/// stores each one back on every trip.
+///
+/// A header qualifies when it ends in `brif`, has one back edge (a `jump`
+/// from a block it dominates), holds only ops that neither trap, load,
+/// store nor call (at most a few), and each of its two targets has it as
+/// its only predecessor. A value the header defines becomes a parameter
+/// of the target in the loop; code past the exit must read none of them.
+/// Whether any loop rotated.
+fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
+    use cranelift_codegen::dominator_tree::DominatorTree;
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+    use cranelift_codegen::ir::{Block, InstructionData, Value, ValueDef};
+    const MAX_HEADER: usize = 12;
+    let mut any = false;
+    let mut tried: HashSet<Block> = HashSet::new();
+    // Every operand names its value itself, not an alias of it.
+    func.dfg.resolve_all_aliases();
+    'again: loop {
+        let cfg = ControlFlowGraph::with_function(func);
+        let dom = DominatorTree::with_function(func, &cfg);
+        let entry = func.layout.entry_block();
+        let blocks: Vec<Block> = func.layout.blocks().collect();
+        for &h in &blocks {
+            if Some(h) == entry || tried.contains(&h) || !dom.is_reachable(h) {
+                continue;
+            }
+            let Some(term) = func.layout.last_inst(h) else { continue };
+            let InstructionData::Brif { blocks: [t0, t1], .. } = func.dfg.insts[term] else { continue };
+            let (t0, t1) = (t0.block(&func.dfg.value_lists), t1.block(&func.dfg.value_lists));
+            if t0 == t1 || t0 == h || t1 == h {
+                continue;
+            }
+            let back: Vec<_> = cfg.pred_iter(h).filter(|p| dom.dominates(h, p.block, &func.layout)).collect();
+            let [latch] = back.as_slice() else { continue };
+            let (l, jump) = (latch.block, latch.inst);
+            if !matches!(func.dfg.insts[jump], InstructionData::Jump { .. }) || cfg.pred_iter(h).count() < 2 {
+                continue;
+            }
+            if [t0, t1].iter().any(|t| cfg.pred_iter(*t).count() != 1) {
+                continue;
+            }
+            let body: Vec<_> = func.layout.block_insts(h).filter(|i| *i != term).collect();
+            let pure = body.len() <= MAX_HEADER
+                && body.iter().all(|&i| {
+                    let op = func.dfg.insts[i].opcode();
+                    !(op.can_trap() || op.can_load() || op.can_store() || op.is_call() || op.other_side_effects() || op.is_branch())
+                });
+            if !pure {
+                tried.insert(h);
+                continue;
+            }
+            // The header's values that code past it reads, and which
+            // target dominates each such use.
+            let defined_here = |func: &cranelift_codegen::ir::Function, v: Value| match func.dfg.value_def(func.dfg.resolve_aliases(v)) {
+                ValueDef::Param(b, _) => b == h,
+                ValueDef::Result(i, _) => func.layout.inst_block(i) == Some(h),
+                _ => false,
+            };
+            // The target that stays in the loop; code past the other (the
+            // exit) reads nothing the header defines, or the exit's
+            // parameters' edge moves would cost the loop what rotating
+            // saves.
+            let inside = if dom.dominates(t0, l, &func.layout) {
+                t0
+            } else if dom.dominates(t1, l, &func.layout) {
+                t1
+            } else {
+                tried.insert(h);
+                continue;
+            };
+            let mut used: Vec<Value> = Vec::new();
+            let mut ok = true;
+            for &b in &blocks {
+                if b == h || !dom.is_reachable(b) {
+                    continue;
+                }
+                let under = dom.dominates(inside, b, &func.layout);
+                for i in func.layout.block_insts(b) {
+                    for v in func.dfg.inst_values(i) {
+                        if defined_here(func, v) {
+                            let v = func.dfg.resolve_aliases(v);
+                            if !under {
+                                ok = false;
+                            }
+                            if !used.contains(&v) {
+                                used.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            if !ok {
+                tried.insert(h);
+                continue;
+            }
+            // Each used value becomes a parameter of both targets, which
+            // the header passes and code under each target reads.
+            let mut renamed: HashMap<Value, Value> = HashMap::new();
+            for &u in &used {
+                let ty = func.dfg.value_type(u);
+                let p = func.dfg.append_block_param(inside, ty);
+                renamed.insert(u, p);
+            }
+            if let InstructionData::Brif { blocks: [a, b], .. } = &mut func.dfg.insts[term] {
+                let mut call = if inside == t0 { *a } else { *b };
+                for &u in &used {
+                    call.append_argument(u, &mut func.dfg.value_lists);
+                }
+                if let InstructionData::Brif { blocks: [a, b], .. } = &mut func.dfg.insts[term] {
+                    if inside == t0 {
+                        *a = call;
+                    } else {
+                        *b = call;
+                    }
+                }
+            }
+            for &b in &blocks {
+                if b == h || !dom.is_reachable(b) || !dom.dominates(inside, b, &func.layout) {
+                    continue;
+                }
+                let insts: Vec<_> = func.layout.block_insts(b).collect();
+                for i in insts {
+                    func.dfg.map_inst_values(i, |v| renamed.get(&v).copied().unwrap_or(v));
+                }
+            }
+            // The back edge runs the header's test itself.
+            let InstructionData::Jump { destination, .. } = func.dfg.insts[jump] else { unreachable!() };
+            let mut copy: HashMap<Value, Value> = func.dfg.block_params(h).iter().copied().zip(destination.args(&func.dfg.value_lists).map(|a| a.as_value().expect("a value argument"))).collect();
+            func.layout.remove_inst(jump);
+            for i in body.iter().copied().chain(std::iter::once(term)) {
+                let new = func.dfg.clone_inst(i);
+                func.dfg.map_inst_values(new, |v| copy.get(&v).copied().unwrap_or(v));
+                let olds: Vec<_> = func.dfg.inst_results(i).to_vec();
+                let news: Vec<_> = func.dfg.inst_results(new).to_vec();
+                copy.extend(olds.into_iter().zip(news));
+                func.layout.append_inst(new, l);
+            }
+            tried.insert(h);
+            any = true;
+            continue 'again;
+        }
+        break;
+    }
+    any
+}
+
 /// What an op is to a guard ([`guard_loops`], [`rmw_segments`]).
 enum GuardStep {
     /// An element access a guard can check: array, index and view kind.
@@ -1541,6 +1693,9 @@ fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_
     let mut plane = cranelift_codegen::control::ControlPlane::default();
     fold_constant_branches(&mut ctx.func);
     remove_trivial_params(&mut ctx.func);
+    if rotate_loops(&mut ctx.func) {
+        remove_trivial_params(&mut ctx.func);
+    }
     if let Err(e) = ctx.compile(isa, &mut plane) {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
     }

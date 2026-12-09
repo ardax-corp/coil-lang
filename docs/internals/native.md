@@ -645,6 +645,19 @@ branch, and the register allocator stores a loop invariant to its stack slot on
 every trip. Cranelift's `remove_constant_phis` runs before the egraph, and keeps
 a parameter whose one value is itself a parameter.
 
+## Loop rotation
+
+After those two, `rotate_loops` moves a loop's test to its bottom: when a header
+holds only ops that neither trap, load, store nor call (at most 12) and ends in a
+`brif`, has one back edge (a `jump` from a block it dominates) and two targets that
+only it enters, the back edge runs a copy of the header's ops and branches to the
+loop's target or out itself. Each header value the loop reads becomes a parameter of
+the in-loop target; a loop whose exit reads a header value is left alone (the exit's
+parameters would add moves on every trip). The hot loop is then its blocks with one
+compare and branch at the bottom. A separate test block is where regalloc2 splits a
+loop-carried live range: it kept invariants in a stack slot in the header and in
+registers in the body, and stored each back on every trip.
+
 ## The driver
 
 `machine::driver::Driver` runs every program, over a `Runtime`. It walks the startup,
