@@ -107,7 +107,12 @@ A handler that returns `Exit` or `Default` records the stop
    early: `clock::sleep_ms` waits on a condvar the stop notifies
    ([`crate::thread::sleep_unless_stopped`]); a blocking read of a
    terminal, pipe or socket polls its descriptor in 50 ms slices first
-   ([`crate::thread::wait_readable_unless_stopped`], Unix); socket and
+   ([`crate::thread::wait_readable_unless_stopped`], Unix); on Windows,
+   which has no readiness poll for a console or an anonymous pipe, a
+   blocking file read lists its thread while it reads and the stop cancels
+   its synchronous IO (`CancelSynchronousIo`, again every 20 ms until the
+   thread has left the read, since a cancel that comes before the read
+   starts finds nothing; [`crate::thread::read_unless_stopped`]); socket and
    accept waits run in 50 ms slices (`io_wait_unless_stopped`); a
    channel `recv` looks at each 5 ms slice; `Child::wait` polls the child
    every 10 ms (the child goes on, and is reaped once released). A host
@@ -139,8 +144,6 @@ see a stop that comes while it runs. It looks at the call's stack limit at
 each frame start and each taken back-edge, where it also charges fuel
 (`cancelled` in `coil-mir-interp/src/exec.rs`), and unwinds with
 `TRAP_STACK` as native code does.
-
-Not yet: a blocking console read on Windows is not woken.
 
 A handler's `use` captures are checked for `Send` as a `spawn` closure's
 are (E0119): the typechecker treats a call to `signal::on` or
