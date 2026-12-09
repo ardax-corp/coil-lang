@@ -10942,6 +10942,18 @@ impl<'a> Lower<'a> {
         Ok(self.b.ins().fdemote(types::F32, a))
     }
 
+    /// The `F32` variable of read `dest` ([`SingleValues::loads`]): one
+    /// for every copy of the read, so a use past copies that join reads
+    /// the one that ran, not one only the other copy defines.
+    fn load_var(&mut self, dest: ValueId) -> Variable {
+        if let Some(&Some(var)) = self.singles.loads.get(&dest) {
+            return var;
+        }
+        let var = self.b.declare_var(types::F32);
+        self.singles.loads.insert(dest, Some(var));
+        var
+    }
+
     /// An `Index` read of a `float32` element ([`SingleValues::loads`]):
     /// its singles view first, then its word view, then the helper. Each
     /// path leaves the rounded single in the read's `F32` variable as well
@@ -10949,8 +10961,7 @@ impl<'a> Lower<'a> {
     fn single_index(&mut self, f: &MirFunc, dest: ValueId, array: ValueId, index: ValueId) {
         let a = self.get(f, array);
         let i = self.get(f, index);
-        let var = self.b.declare_var(types::F32);
-        self.singles.loads.insert(dest, Some(var));
+        let var = self.load_var(dest);
         // Nothing reads the word: the `RoundF32`s read the single, so no
         // path carries a word to the join (a zero there was an instruction
         // after every load).
@@ -11760,9 +11771,8 @@ impl<'a> Lower<'a> {
                         // A read a `RoundF32` rounds keeps the single in an
                         // `F32` variable too ([`SingleValues::loads`]).
                         if self.singles.loads.contains_key(&dest) {
-                            let var = self.b.declare_var(types::F32);
+                            let var = self.load_var(dest);
                             self.b.def_var(var, s);
-                            self.singles.loads.insert(dest, Some(var));
                             if self.singles.only_rounded.contains(&dest) {
                                 let w = self.b.ins().iconst(types::I64, 0);
                                 self.set(f, dest, w);
