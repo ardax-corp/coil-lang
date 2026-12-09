@@ -1,0 +1,52 @@
+// A `shared class` is an identity: a write through it reaches the one
+// object every name holds. A generic body holds a value of its type
+// parameter boxed and makes it unique before a write it cannot see the
+// type of, so the runtime must leave a shared class's object as it is
+// there, as it does a class with a `drop`. Here a closure in a generic
+// function calls a trait method that writes its receiver.
+use tests::assert;
+
+trait Hit<T> {
+    fn hit(T c) -> bool {}
+}
+
+shared class Counter {
+    pub hits: int,
+}
+
+impl Hit for Counter {
+    fn hit(Counter c) -> bool {
+        c.hits++;
+        return true;
+    }
+}
+
+fn later<T: Hit>(T c) -> fn() -> bool {
+    return fn () use (c) => c.hit();
+}
+
+fn now<T: Hit>(T c) -> bool {
+    return c.hit();
+}
+
+test("a closure in a generic body writes the shared object") {
+    let c = new Counter(0);
+    let f = later(c);
+    f();
+    f();
+    assert!(c.hits == 2);
+}
+
+test("a generic body writes the shared object") {
+    let c = new Counter(0);
+    now(c);
+    assert!(c.hits == 1);
+}
+
+test("the closure and a direct call write one object") {
+    let c = new Counter(0);
+    let f = later(c);
+    f();
+    now(c);
+    assert!(c.hits == 2);
+}

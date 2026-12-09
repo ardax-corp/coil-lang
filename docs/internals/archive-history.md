@@ -298,6 +298,15 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 47 (a `shared class` is an identity at run time) adds
+`common::IDENTITY_TYPE_FLAG` (bit 17) to the `type_id` argument of
+`gc_register_finalizer`: module setup registers each `shared class`, with
+drop entry `0` when it has no `drop`, and copy-on-write never copies its
+objects, as it never copies a class with a `drop`. A generic body makes a
+value of its type parameter unique before a write without knowing the type,
+so before this a write through a shared object there wrote a copy. An 8.46
+archive loads unchanged and keeps that behaviour.
+
 Minor 46 (`signal::ignore` / `reset`, [signals.md](signals.md)) appends
 HostInvoke native **254** (`signal_disposition`). An 8.45 archive loads
 unchanged: it never names it.

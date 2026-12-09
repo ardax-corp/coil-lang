@@ -19,7 +19,11 @@ pub mod section;
 pub use image::load as load_image;
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap as StdHashMap;
+
+// Fixed-seed maps: whatever iterates one (block order, views, slots) emits
+// the same code on every compile of the same program (#3189).
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
@@ -113,7 +117,7 @@ impl Drop for Code {
 ///
 /// Under `COIL_CODE_IMAGE_CHECK` the program goes through a code image and
 /// the run uses the copy, as a code cache's next run would.
-pub fn jit(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<NativeProgram, String> {
+pub fn jit(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
     if std::env::var_os("COIL_CODE_IMAGE_CHECK").is_some() {
         let program = jit_keeping_image(bodies, body_ids)?;
         return match &program.image {
@@ -130,7 +134,7 @@ pub fn jit(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<Nat
 /// test can reach what a refusal does.
 fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
     let Some(names) = std::env::var_os("COIL_NATIVE_REFUSE") else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let names = names.to_string_lossy().into_owned();
     let names: HashSet<&str> = names.split(',').map(str::trim).collect();
@@ -144,7 +148,7 @@ fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
 
 /// [`jit`], with [`NativeProgram::image`] for [`load_image`] when every body
 /// compiled and the code fits an image.
-pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &HashMap<String, u32>) -> Result<NativeProgram, String> {
+pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
     jit_with(bodies, body_ids, &[], true, None).map(|(p, _)| p)
 }
 
@@ -152,7 +156,7 @@ pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &HashMap<String, u32>)
 /// `debug`, the code's DWARF goes to a debugger ([`gdb_jit`]).
 fn jit_with(
     bodies: &[NativeBody],
-    body_ids: &HashMap<String, u32>,
+    body_ids: &StdHashMap<String, u32>,
     exports: &[common::ExportedFn],
     keep_image: bool,
     debug: Option<&common::ProgramDebug>,
@@ -243,8 +247,8 @@ pub struct AotObject {
 /// the object imports each symbol and records its address. `all_linked`:
 /// they are every `extern` function the program declares. `package` is
 /// the program's data (`common::linked_package`), as `coil_aot_package`.
-pub fn aot(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints) -> Result<AotObject, String> {
-    let mut excluded = HashMap::new();
+pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints) -> Result<AotObject, String> {
+    let mut excluded = HashMap::default();
     loop {
         let mut plan = plan_without(bodies, &excluded, body_ids);
         // The host may call an `extern fn` from inside any C call Coil
@@ -382,7 +386,7 @@ fn debug_func_locals(bodies: &[NativeBody], ids: &Ids, id: FuncId, labels: dwarf
 /// The name a debugger shows for each compiled function of `bodies`: a
 /// body's own, and its `defer` cleanup pad's.
 fn debug_names(bodies: &[NativeBody], ids: &Ids) -> HashMap<FuncId, String> {
-    let mut names = HashMap::new();
+    let mut names = HashMap::default();
     for (&i, &id) in &ids.imp {
         names.insert(id, bodies[i].name.clone());
     }
@@ -481,7 +485,7 @@ fn libffi_stubs<M: Module>(module: &mut M, names: &[String]) -> Result<(), Strin
 }
 
 /// Define `entry`'s `main` and exports in `module`.
-fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &HashMap<String, u32>) -> Result<(), String> {
+fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &StdHashMap<String, u32>) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
@@ -541,7 +545,7 @@ fn export_name_table<M: Module>(module: &mut M, defined: &[(String, cranelift_mo
 }
 
 /// Define each of `entry`'s exports, adding its name and id to `defined`.
-fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &HashMap<String, u32>, defined: &mut Vec<(String, cranelift_module::FuncId)>) -> Result<(), String> {
+fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &StdHashMap<String, u32>, defined: &mut Vec<(String, cranelift_module::FuncId)>) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
@@ -577,7 +581,7 @@ pub const START_NAME: &str = common::NATIVE_START_NAME;
 /// is data only: the driver calls this body as the program's `main` and
 /// walks no startup (`docs/internals/native.md`, "Native start").
 /// `body_ids` names each body's id; `Err` names a step no body has.
-pub fn start_body(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, startup: &[common::StartupOp], main: Option<u32>) -> Result<NativeBody, String> {
+pub fn start_body(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, startup: &[common::StartupOp], main: Option<u32>) -> Result<NativeBody, String> {
     use compiler::native_mir::MirBlock;
     let by_id: HashMap<u32, &NativeBody> = bodies.iter().filter_map(|b| Some((*body_ids.get(&b.name)?, b))).collect();
     let mut f = MirFunc::new(START_NAME);
@@ -717,7 +721,7 @@ fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(
     let mut table = cranelift_module::DataDescription::new();
     table.define(vec![0u8; RECORD * statics.len().max(1)].into_boxed_slice());
     table.set_align(8);
-    let mut strings = HashMap::new();
+    let mut strings = HashMap::default();
     let mut string = |module: &mut cranelift_object::ObjectModule, text: &str| -> Result<cranelift_module::DataId, String> {
         if let Some(&id) = strings.get(text) {
             return Ok(id);
@@ -732,7 +736,7 @@ fn static_symbol_table(module: &mut cranelift_object::ObjectModule, statics: &[(
         Ok(id)
     };
     let sig = module.make_signature();
-    let mut funcs = HashMap::new();
+    let mut funcs = HashMap::default();
     for (i, (lib, sym)) in statics.iter().enumerate() {
         let at = (i * RECORD) as u32;
         for (off, text) in [(std::mem::offset_of!(machine::StaticSymbol, library), lib), (std::mem::offset_of!(machine::StaticSymbol, symbol), sym)] {
@@ -929,7 +933,7 @@ pub fn image_fingerprint() -> Result<String, String> {
 
 fn jit_once(
     bodies: &[NativeBody],
-    body_ids: &HashMap<String, u32>,
+    body_ids: &StdHashMap<String, u32>,
     excluded: &HashMap<usize, String>,
     exports: &[common::ExportedFn],
     keep_image: bool,
@@ -1006,7 +1010,7 @@ fn jit_once(
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
 /// id when the twin compiled and returns two words, else `0`.
-fn twin_of(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, plan: &Plan, i: usize) -> u32 {
+fn twin_of(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, plan: &Plan, i: usize) -> u32 {
     let Some(t) = bodies[i].mir.pair_twin.and_then(|l| plan.by_label.get(&l).copied()) else {
         return 0;
     };
@@ -1095,7 +1099,7 @@ type Defined = (Ids, Vec<usize>, Vec<NativeSite>);
 fn define_all<M: Module>(
     module: &mut M,
     bodies: &[NativeBody],
-    body_ids: &HashMap<String, u32>,
+    body_ids: &StdHashMap<String, u32>,
     plan: &Plan,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     mut recorder: Option<&mut image::Recorder>,
@@ -1227,7 +1231,7 @@ fn define_all<M: Module>(
 /// and its view variables run every iteration (#3115).
 fn indexed_in_loop(f: &MirFunc) -> HashSet<ValueId> {
     let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for (i, blk) in f.blocks.iter().enumerate() {
         for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
             let body = loop_body(f, t, blk.id);
@@ -1259,13 +1263,13 @@ fn block_targets(blk: &compiler::native_mir::MirBlock) -> Vec<BlockId> {
 /// The natural loop of the back edge `src` -> `header`: the blocks that
 /// reach `src` without passing `header`, and `header`.
 fn loop_body(f: &MirFunc, header: BlockId, src: BlockId) -> HashSet<BlockId> {
-    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
     for blk in &f.blocks {
         for t in block_targets(blk) {
             preds.entry(t).or_default().push(blk.id);
         }
     }
-    let mut body: HashSet<BlockId> = HashSet::from([header]);
+    let mut body: HashSet<BlockId> = HashSet::from_iter([header]);
     let mut work = vec![src];
     while let Some(b) = work.pop() {
         if body.insert(b) {
@@ -1865,14 +1869,14 @@ fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize,
 }
 
 /// [`plan`] with `excluded` bodies refused for the given reason.
-fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_ids: &HashMap<String, u32>) -> Plan {
+fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_ids: &StdHashMap<String, u32>) -> Plan {
     let by_label: HashMap<Label, usize> = bodies
         .iter()
         .enumerate()
         .filter_map(|(i, b)| Some((b.entry?, i)))
         .collect();
     let mut refused = Vec::new();
-    let mut ok: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut ok: HashMap<usize, Vec<usize>> = HashMap::default();
     for (i, b) in bodies.iter().enumerate() {
         if let Some(why) = excluded.get(&i) {
             refused.push((b.name.clone(), why.clone()));
@@ -1995,7 +1999,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
 /// polls nowhere.
 fn drop_polls(bodies: &[NativeBody], ok: &HashMap<usize, Vec<usize>>) -> HashSet<usize> {
     if !bodies.iter().any(|b| b.name.ends_with("::drop") && b.mir.params.len() == 1) {
-        return HashSet::new();
+        return HashSet::default();
     }
     ok.keys()
         .copied()
@@ -2054,7 +2058,7 @@ fn speculative_reach(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) ->
             work.extend(insts(i).filter(|x| matches!(x, MirInst::Alloc { .. })).flat_map(named_labels).filter_map(|l| by_label.get(&l).copied()));
         }
     }
-    let mut reach: HashSet<usize> = HashSet::new();
+    let mut reach: HashSet<usize> = HashSet::default();
     let (mut values, mut drops) = (false, false);
     while let Some(i) = work.pop() {
         if !reach.insert(i) {
@@ -2099,7 +2103,7 @@ fn pin_reach(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> HashSet
     };
     let mut work: Vec<usize> = (0..bodies.len()).filter(|&i| insts(i).any(|x| matches!(x, MirInst::CowPin { .. }))).collect();
     if work.is_empty() {
-        return HashSet::new();
+        return HashSet::default();
     }
     let hosts = machine::native::direct_host_natives();
     let host = |id: u16| hosts.get(usize::from(id));
@@ -2110,7 +2114,7 @@ fn pin_reach(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> HashSet
     if threads {
         return everything();
     }
-    let mut reach: HashSet<usize> = HashSet::new();
+    let mut reach: HashSet<usize> = HashSet::default();
     let (mut values, mut drops) = (false, false);
     while let Some(i) = work.pop() {
         if !reach.insert(i) {
@@ -2176,7 +2180,7 @@ fn compile_used_params<'a>(bodies: &[NativeBody], which: impl Iterator<Item = &'
 /// both bodies return the same words, which `return_call` needs.
 fn tail_sites(bodies: &[NativeBody], ok: &HashMap<usize, Vec<usize>>, by_label: &HashMap<Label, usize>, drops: &HashSet<usize>) -> HashMap<usize, HashSet<BlockId>> {
     let returns = |f: &MirFunc| (cl_ty(f.ret_ty.unwrap_or(MirTy::I64)), f.ret_hi_ty.map(cl_ty), f.ret_more_tys.iter().map(|&t| cl_ty(t)).collect::<Vec<_>>());
-    let mut sites: HashMap<usize, HashSet<BlockId>> = HashMap::new();
+    let mut sites: HashMap<usize, HashSet<BlockId>> = HashMap::default();
     for &i in ok.keys() {
         let f = &bodies[i].mir;
         if !f.homes.is_empty() || f.cleanup.is_some() || !root_handles(f).is_empty() || is_generator(f) {
@@ -2336,7 +2340,7 @@ fn single_values(f: &MirFunc) -> SingleValues {
     read.extend(f.blocks.iter().filter_map(|b| b.term.as_ref()).flat_map(|t| t.uses().collect::<Vec<_>>()));
     read.extend(f.debug_slots.values().copied());
     let only_rounded = rounded.difference(&read).copied().collect();
-    SingleValues { vars, consts, bins, declared: HashMap::new(), loads, only_rounded }
+    SingleValues { vars, consts, bins, declared: HashMap::default(), loads, only_rounded }
 }
 
 /// The viewed arrays whose byte view ([`machine::VIEW_BYTES`]) the body
@@ -2410,7 +2414,7 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
 /// The blocks of `f`'s loops (of each edge back in block order).
 fn loop_blocks(f: &MirFunc) -> HashSet<BlockId> {
     let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for (i, blk) in f.blocks.iter().enumerate() {
         for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
             out.extend(loop_body(f, t, blk.id));
@@ -2487,14 +2491,14 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
     const MAX_COEF: i64 = 1 << 16;
     const MAX_OFF: i64 = 1 << 20;
     let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut back: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    let mut back: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
     for (i, blk) in f.blocks.iter().enumerate() {
         for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
             back.entry(t).or_default().push(blk.id);
         }
     }
-    let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
-    let mut defs: HashMap<ValueId, &MirInst> = HashMap::new();
+    let mut def_block: HashMap<ValueId, BlockId> = HashMap::default();
+    let mut defs: HashMap<ValueId, &MirInst> = HashMap::default();
     for b in &f.blocks {
         for inst in &b.insts {
             let d = inst.dest();
@@ -2598,8 +2602,8 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         };
         // Per array: its view kind, its accesses and their index values.
         type Seen = (Option<GuardView>, Vec<Affine>, Vec<ValueId>);
-        let mut arrays: HashMap<ValueId, Seen> = HashMap::new();
-        let mut bad: HashSet<ValueId> = HashSet::new();
+        let mut arrays: HashMap<ValueId, Seen> = HashMap::default();
+        let mut bad: HashSet<ValueId> = HashSet::default();
         let mut fine = true;
         for b in body.iter().map(|b| by_id[b]) {
             for inst in &b.insts {
@@ -2641,7 +2645,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         if !fine {
             continue;
         }
-        let mut covered = HashSet::new();
+        let mut covered = HashSet::default();
         let mut list = Vec::new();
         for (array, (view, cks, indexes)) in arrays {
             let Some(view) = view.filter(|_| !bad.contains(&array)) else { continue };
@@ -2693,7 +2697,7 @@ type LoopRefills = HashMap<BlockId, (HashSet<BlockId>, HashSet<ValueId>)>;
 /// on a path that runs once, has every value the loop keeps in a register
 /// spilled around it, so the whole loop reads them from the stack (#3177).
 fn loop_refills(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> LoopRefills {
-    let mut out: LoopRefills = HashMap::new();
+    let mut out: LoopRefills = HashMap::default();
     if viewed.is_empty() {
         return out;
     }
@@ -2724,7 +2728,7 @@ fn loop_refills(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>)
 /// to any other array reads through its view as it is, or through the
 /// helpers when it is not one.
 fn views_dropped_in(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>, refills: &LoopRefills) -> HashMap<BlockId, HashSet<ValueId>> {
-    let mut ins: HashMap<BlockId, HashSet<ValueId>> = HashMap::new();
+    let mut ins: HashMap<BlockId, HashSet<ValueId>> = HashMap::default();
     if viewed.is_empty() {
         return ins;
     }
@@ -3550,7 +3554,7 @@ fn debug_locals(debug: Option<&common::ProgramDebug>) -> DebugLocals<'_> {
 /// `locals` of the local it binds (`MirFunc::local_binds`).
 fn value_labels(f: &MirFunc, locals: &[common::DebugLocal]) -> HashMap<ValueId, u32> {
     if locals.is_empty() {
-        return HashMap::new();
+        return HashMap::default();
     }
     let by_local: HashMap<u32, u32> = locals.iter().enumerate().map(|(k, l)| (l.local, k as u32)).collect();
     f.local_binds.iter().filter_map(|(local, v)| Some((*v, *by_local.get(&local.0)?))).collect()
@@ -4192,9 +4196,9 @@ fn entry_signature(module: &impl Module) -> Signature {
 fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Result<Ids, String> {
     let compile = &plan.compile;
     let e = |e: cranelift_module::ModuleError| e.to_string();
-    let mut imp = HashMap::new();
-    let mut entry = HashMap::new();
-    let mut pad = HashMap::new();
+    let mut imp = HashMap::default();
+    let mut entry = HashMap::default();
+    let mut pad = HashMap::default();
     for &i in compile {
         let sig = impl_signature(module, &bodies[i].mir, plan.tail_conv.contains(&i));
         imp.insert(i, module.declare_function(&format!("coil_impl_{i}"), Linkage::Local, &sig).map_err(e)?);
@@ -4373,8 +4377,8 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
 fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Result<CbIds, String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let abi = CAbi::of(module.isa());
-    let mut shapes = HashSet::new();
-    let mut callbacks = HashSet::new();
+    let mut shapes = HashSet::default();
+    let mut callbacks = HashSet::default();
     for &i in &plan.compile {
         let f = &bodies[i].mir;
         let pcs = code_ptr_pcs(f, plan);
@@ -4395,12 +4399,12 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
     shapes.sort_by_key(|(p, r)| (p.iter().map(|t| t.to_string()).collect::<Vec<_>>(), r.iter().map(|t| t.to_string()).collect::<Vec<_>>()));
     let mut callbacks: Vec<(u32, u32)> = callbacks.into_iter().collect();
     callbacks.sort_unstable();
-    let mut calls = HashMap::new();
+    let mut calls = HashMap::default();
     for (k, shape) in shapes.into_iter().enumerate() {
         let sig = cb_call_signature(module, &shape);
         calls.insert(shape, module.declare_function(&format!("coil_cb_call_{k}"), Linkage::Local, &sig).map_err(e)?);
     }
-    let mut thunks = HashMap::new();
+    let mut thunks = HashMap::default();
     for (pc, aux) in callbacks {
         let Some(sig) = callback_signature(module, aux) else { continue };
         thunks.insert((pc, aux), module.declare_function(&format!("coil_cb_thunk_{pc}_{aux}"), Linkage::Local, &sig).map_err(e)?);
@@ -5063,7 +5067,7 @@ impl<'a> Lower<'a> {
         let by_label = &plan.by_label;
         // Only what `body` calls: every body declaring every other is
         // quadratic in the program.
-        let mut module_refs = HashMap::new();
+        let mut module_refs = HashMap::default();
         for inst in body.blocks.iter().flat_map(|b| &b.insts) {
             if let MirInst::Call { target, .. } | MirInst::CallIndirect { pair: Some((_, target)), .. } = inst
                 && let Some(&i) = by_label.get(target)
@@ -5136,7 +5140,7 @@ impl<'a> Lower<'a> {
             // Only what the body's extern calls use.
             let pcs = code_ptr_pcs(body, plan);
             let abi = CAbi::of(module.isa());
-            let (mut calls, mut thunks) = (HashMap::new(), HashMap::new());
+            let (mut calls, mut thunks) = (HashMap::default(), HashMap::default());
             for inst in body.blocks.iter().flat_map(|b| &b.insts) {
                 let MirInst::ExternCall { sig, args, .. } = inst else { continue };
                 let Some((params, ret, va)) = direct_extern(sig, abi) else { continue };
@@ -5250,12 +5254,12 @@ impl<'a> Lower<'a> {
             pins: false,
             is_pad: false,
             lanes_checked: false,
-            lane_bytes: HashMap::new(),
-            vec_bytes: HashMap::new(),
-            lane_singles: HashMap::new(),
-            maybe_dropped: HashSet::new(),
-            loop_refills: HashMap::new(),
-            loop_blocks: HashSet::new(),
+            lane_bytes: HashMap::default(),
+            vec_bytes: HashMap::default(),
+            lane_singles: HashMap::default(),
+            maybe_dropped: HashSet::default(),
+            loop_refills: HashMap::default(),
+            loop_blocks: HashSet::default(),
             guarded_now: None,
             known_arms: HashMap::new(),
             in_loop: false,
@@ -5265,7 +5269,7 @@ impl<'a> Lower<'a> {
             homes_ptr: None,
             root_handles: Vec::new(),
             keep_slot: None,
-            in_range: HashSet::new(),
+            in_range: HashSet::default(),
             calls_slot: None,
             defer,
             claim,
@@ -5276,31 +5280,31 @@ impl<'a> Lower<'a> {
             cur_loc: None,
             cur_site: None,
             src_locs: Vec::new(),
-            src_keys: HashMap::new(),
-            views: HashMap::new(),
-            str_views: HashMap::new(),
-            payload_views: HashMap::new(),
-            tag_views: HashMap::new(),
-            product_views: HashMap::new(),
-            block_views: HashMap::new(),
-            lane_views: HashMap::new(),
-            lane_words: HashMap::new(),
-            stored: HashSet::new(),
-            byte_read: HashSet::new(),
-            lazy_views: HashSet::new(),
-            byte_views: HashSet::new(),
+            src_keys: HashMap::default(),
+            views: HashMap::default(),
+            str_views: HashMap::default(),
+            payload_views: HashMap::default(),
+            tag_views: HashMap::default(),
+            product_views: HashMap::default(),
+            block_views: HashMap::default(),
+            lane_views: HashMap::default(),
+            lane_words: HashMap::default(),
+            stored: HashSet::default(),
+            byte_read: HashSet::default(),
+            lazy_views: HashSet::default(),
+            byte_views: HashSet::default(),
             singles: SingleValues::default(),
-            born: HashSet::new(),
-            born_incs: HashSet::new(),
-            cow_moved: HashSet::new(),
-            cow_counts: HashSet::new(),
-            barriers: HashMap::new(),
+            born: HashSet::default(),
+            born_incs: HashSet::default(),
+            cow_moved: HashSet::default(),
+            cow_counts: HashSet::default(),
+            barriers: HashMap::default(),
             view_slot,
             by_label,
             plan,
             vars: Vec::new(),
-            labels: HashMap::new(),
-            blocks: HashMap::new(),
+            labels: HashMap::default(),
+            blocks: HashMap::default(),
             ctx,
             pinned: false,
             saved_pin: None,
@@ -6589,7 +6593,7 @@ impl<'a> Lower<'a> {
     fn bytes_guard(&mut self, f: &MirFunc, reads: &[(ValueId, ValueId, bool)], lo: cranelift_codegen::ir::Value, hi: cranelift_codegen::ir::Value, fail: Block) {
         self.lane_bytes.clear();
         let mut all = self.b.ins().iconst(types::I8, 1);
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::default();
         for &(array, off, _) in reads {
             let (_, len) = match seen.get(&array) {
                 Some(&x) => x,
@@ -6676,7 +6680,7 @@ impl<'a> Lower<'a> {
     /// every lane is in it (a store's through a plain view), or branch to
     /// `fail`. The loop's body then reads and stores in place unchecked.
     fn lanes_guard(&mut self, f: &MirFunc, refs: &[(ValueId, ValueId, bool)], lo: cranelift_codegen::ir::Value, hi: cranelift_codegen::ir::Value, fail: Block) {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for &(array, _, _) in refs {
             if seen.insert(array) {
                 self.ensure_view(f, array);
@@ -6727,7 +6731,7 @@ impl<'a> Lower<'a> {
             lane_load_tys(value, &mut tys);
             tys.push((*array, *ty));
         }
-        let (mut float, mut int) = (HashSet::new(), HashSet::new());
+        let (mut float, mut int) = (HashSet::default(), HashSet::default());
         for (a, t) in tys {
             if t == dense::TY_F64 {
                 float.insert(a);
@@ -6754,7 +6758,7 @@ impl<'a> Lower<'a> {
         hi: cranelift_codegen::ir::Value,
         fail: Block,
     ) {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for &(array, _, _) in refs {
             if seen.insert(array) {
                 self.ensure_view(f, array);
@@ -7594,9 +7598,9 @@ impl<'a> Lower<'a> {
     }
 
     fn body(&mut self, f: &MirFunc) -> Result<(), String> {
-        self.barriers = barrier_pairs(f);
+        self.barriers = barrier_pairs(f).into_iter().collect();
         self.root_handles = root_handles(f);
-        self.in_range = in_range_steps(f);
+        self.in_range = in_range_steps(f).into_iter().collect();
         self.byte_read = f
             .blocks
             .iter()
@@ -7777,7 +7781,7 @@ impl<'a> Lower<'a> {
         // Loop headers (the targets of edges back in block order) are
         // safepoints too.
         let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        let mut headers = HashSet::new();
+        let mut headers = HashSet::default();
         let mut back = Vec::new();
         if gc {
             for (i, blk) in f.blocks.iter().enumerate() {
@@ -7801,9 +7805,9 @@ impl<'a> Lower<'a> {
         // limit at its header as an entry does, so a cancelled
         // speculative job stops there too (#2442).
         let spins = if self.body_index.is_some_and(|i| self.plan.speculative.contains(&i)) {
-            compiler::native_mir::spin_headers(f)
+            compiler::native_mir::spin_headers(f).into_iter().collect()
         } else {
-            HashSet::new()
+            HashSet::default()
         };
         let first = self.blocks[&f.entry];
         self.b.ins().jump(first, &[]);
@@ -10220,8 +10224,8 @@ impl<'a> Lower<'a> {
         let ptrs: Vec<usize> = (0..params.len()).filter(|&i| matches!(params[i], CArg::Ptr(_))).collect();
         let structs: Vec<usize> = (0..params.len()).filter(|&i| matches!(params[i], CArg::Struct { .. })).collect();
         let want = cl_ty(ty_of(f, dest));
-        let mut made = HashMap::new();
-        let mut packed = HashMap::new();
+        let mut made = HashMap::default();
+        let mut packed = HashMap::default();
         if !ptrs.is_empty() {
             let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (ptrs.len() * 8) as u32, 3));
             for (k, &i) in ptrs.iter().enumerate() {
@@ -13040,7 +13044,7 @@ const UNKNOWN_TAG: i64 = i64::MIN;
 /// one block share what the first one found ([`Lower::block_views`]).
 fn field_objects(f: &MirFunc) -> Vec<ValueId> {
     // Each object's blocks, places, and whether a store or a test is one.
-    let mut uses: HashMap<ValueId, (HashSet<BlockId>, u32, bool)> = HashMap::new();
+    let mut uses: HashMap<ValueId, (HashSet<BlockId>, u32, bool)> = HashMap::default();
     for b in &f.blocks {
         for inst in &b.insts {
             let (object, write) = match inst {
@@ -13063,8 +13067,8 @@ fn field_objects(f: &MirFunc) -> Vec<ValueId> {
 /// counts as one read), and never reads or writes as a class's fields:
 /// the values worth a payload view.
 fn payload_scrutinees(f: &MirFunc) -> Vec<ValueId> {
-    let mut reads: HashMap<ValueId, u32> = HashMap::new();
-    let mut fields = HashSet::new();
+    let mut reads: HashMap<ValueId, u32> = HashMap::default();
+    let mut fields = HashSet::default();
     for blk in &f.blocks {
         for inst in &blk.insts {
             match inst {
@@ -13149,7 +13153,7 @@ fn counted_inline(t: MirTy) -> bool {
 /// it: the source's owner moves to the result. Returns them and the
 /// `RcInc` / `RcDec` dests that count them ([`Lower::cow_moved`]).
 fn cow_moves(f: &MirFunc) -> (HashSet<ValueId>, HashSet<ValueId>) {
-    let (mut moved, mut counts) = (HashSet::new(), HashSet::new());
+    let (mut moved, mut counts) = (HashSet::default(), HashSet::default());
     for b in &f.blocks {
         for (j, inst) in b.insts.iter().enumerate() {
             let MirInst::Cow { dest, src, unique: true, field: None } = inst else { continue };
@@ -13195,7 +13199,7 @@ fn born_image(img: u64, i: usize, born: bool) -> u64 {
 /// make in place. Returns them and the `RcInc` dests that count them, which
 /// the making writes in ([`Lower::born`]).
 fn born_owned(f: &MirFunc) -> (HashSet<ValueId>, HashSet<ValueId>) {
-    let (mut born, mut incs) = (HashSet::new(), HashSet::new());
+    let (mut born, mut incs) = (HashSet::default(), HashSet::default());
     for b in &f.blocks {
         for (j, inst) in b.insts.iter().enumerate() {
             let d = match inst {
@@ -13414,7 +13418,7 @@ mod tests {
             NativeBody { name: "f".into(), entry: Some(Label(0)), mir: f },
             NativeBody { name: "g".into(), entry: Some(Label(1)), mir: g },
         ];
-        let pcs = HashMap::from([("f".to_string(), 0u32)]);
+        let pcs = StdHashMap::from([("f".to_string(), 0u32)]);
         let p = jit(&bodies, &pcs).expect("jit");
         assert_eq!(p.entries.len(), 1, "refused: {:?}", p.refused);
         assert_eq!(run(&p.entries[0], &[1.5f64.to_bits()]), (0, 1.5f64.to_bits()));
@@ -13456,7 +13460,7 @@ mod tests {
         heap.set_rc_frees(true);
         let (obj, _) = heap.alloc(machine::ObjString::from("counted"), machine::Object::String);
         obj.rc_inc();
-        let pcs = HashMap::from([("f".to_string(), 0u32), ("g".to_string(), 1u32)]);
+        let pcs = StdHashMap::from([("f".to_string(), 0u32), ("g".to_string(), 1u32)]);
         let p = jit(&counting_bodies(), &pcs).expect("jit");
         assert!(p.refused.is_empty(), "refused: {:?}", p.refused);
         let entry = |name: u32| p.entries.iter().find(|e| e.pc == name).expect("entry");
@@ -13506,7 +13510,7 @@ mod tests {
         let mut b3 = MirBlock::new(b(3));
         b3.term = Some(Terminator::Return { lo: Some(v(5)), hi: None, more: Vec::new() });
         f.blocks = vec![b0, b1, b2, b3];
-        assert_eq!(indexed_in_loop(&f), HashSet::from([v(0)]));
+        assert_eq!(indexed_in_loop(&f), HashSet::from_iter([v(0)]));
     }
 
     fn pin_pair(second: bool) -> MirFunc {
@@ -13536,7 +13540,7 @@ mod tests {
         let (obj, _) = heap.alloc(machine::ObjInstance::with_slots(5, vec![common::Value::from(7i64)]), machine::Object::Instance);
         for second in [false, true] {
             let bodies = vec![NativeBody { name: "f".into(), entry: Some(Label(0)), mir: pin_pair(second) }];
-            let pcs = HashMap::from([("f".to_string(), 0u32)]);
+            let pcs = StdHashMap::from([("f".to_string(), 0u32)]);
             let p = jit(&bodies, &pcs).expect("jit");
             assert!(p.refused.is_empty(), "refused: {:?}", p.refused);
             let marker = 0u8;
@@ -13563,7 +13567,7 @@ mod tests {
             g.blocks[0].term = Some(Terminator::Return { lo: Some(ValueId(1)), hi: None, more: Vec::new() });
             g
         } }];
-        let p = jit(&bodies, &HashMap::from([("g".to_string(), 0u32)])).expect("jit");
+        let p = jit(&bodies, &StdHashMap::from([("g".to_string(), 0u32)])).expect("jit");
         assert_eq!(run(&p.entries[0], &[obj.addr()]), (0, obj.addr()));
         assert!(obj.is_shared());
     }
@@ -13594,7 +13598,7 @@ mod tests {
         b.term = Some(Terminator::Return { lo: Some(ValueId(5)), hi: None, more: Vec::new() });
         f.blocks.push(b);
         let bodies = vec![NativeBody { name: "scan".into(), entry: Some(Label(0)), mir: f }];
-        let pcs = HashMap::from([("scan".to_string(), 0u32)]);
+        let pcs = StdHashMap::from([("scan".to_string(), 0u32)]);
         let p = jit(&bodies, &pcs).expect("jit");
         assert!(p.refused.is_empty(), "refused: {:?}", p.refused);
     }
@@ -13626,7 +13630,7 @@ mod tests {
             NativeBody { name: "g".into(), entry: Some(Label(1)), mir: g },
             NativeBody { name: "h".into(), entry: Some(Label(2)), mir: h },
         ];
-        let pcs = HashMap::from([("f".to_string(), 0u32), ("h".to_string(), 1u32)]);
+        let pcs = StdHashMap::from([("f".to_string(), 0u32), ("h".to_string(), 1u32)]);
         let p = jit(&bodies, &pcs).expect("jit");
         assert_eq!(p.compiled, vec!["h".to_string()]);
         assert_eq!(run(&p.entries[0], &[7]), (0, 7));
@@ -13647,8 +13651,8 @@ mod tests {
     }
 
     /// How many times [`jit_with`] would build the module for `bodies`.
-    fn attempts(bodies: &[NativeBody], pcs: &HashMap<String, u32>) -> usize {
-        let mut excluded = HashMap::new();
+    fn attempts(bodies: &[NativeBody], pcs: &StdHashMap<String, u32>) -> usize {
+        let mut excluded = HashMap::default();
         let mut n = 0;
         loop {
             n += 1;
@@ -13667,7 +13671,7 @@ mod tests {
         // #3180: the module was built again per body that failed to lower,
         // so compile time grew with the square of such bodies.
         let mut bodies = Vec::new();
-        let mut pcs = HashMap::new();
+        let mut pcs = StdHashMap::new();
         for i in 0..4u32 {
             let name = format!("bad{i}");
             bodies.push(NativeBody { name: name.clone(), entry: Some(Label(2 * i)), mir: unlowerable(&name) });
@@ -13751,7 +13755,7 @@ mod tests {
     /// than hand back two of them.
     #[test]
     fn a_direct_call_reads_three_and_four_words() {
-        let pcs = HashMap::from([("sum3".to_string(), 0u32), ("sum4".to_string(), 1u32), ("wide4".to_string(), 2u32)]);
+        let pcs = StdHashMap::from([("sum3".to_string(), 0u32), ("sum4".to_string(), 1u32), ("wide4".to_string(), 2u32)]);
         let p = jit(&wide_bodies(), &pcs).expect("jit");
         assert!(p.refused.is_empty(), "refused: {:?}", p.refused);
         let entry = |pc: u32| p.entries.iter().find(|e| e.pc == pc).expect("entry");

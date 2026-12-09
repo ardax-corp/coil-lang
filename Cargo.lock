@@ -475,6 +475,7 @@ dependencies = [
  "gimli",
  "machine",
  "object 0.40.0",
+ "rustc-hash",
  "sha2",
  "target-lexicon",
 ]

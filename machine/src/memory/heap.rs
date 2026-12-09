@@ -204,6 +204,9 @@ pub struct Heap {
     /// The [`Self::finalizer_types`] whose `drop` keeps nothing of `self`
     /// (the compiler's escape facts): an early free may run it at the free.
     early_drop_types: Vec<u64>,
+    /// Class `type_id`s declared `shared class`, one bit per id: never
+    /// copied by copy-on-write ([`Self::never_copied`]).
+    identity_types: Vec<u64>,
     /// Objects [`Self::cow_unique`] copied.
     cow_copies: u64,
     /// Objects `Cow` shared.
@@ -308,6 +311,7 @@ impl Default for Heap {
             weaks: Vec::new(),
             finalizer_types: Vec::new(),
             early_drop_types: Vec::new(),
+            identity_types: Vec::new(),
             cow_copies: 0,
             cow_shares: 0,
             cow_sites: None,
@@ -576,12 +580,32 @@ impl Heap {
         self.finalizer_types.clear();
         self.sync_finalizer_words();
         self.early_drop_types.clear();
+        self.identity_types.clear();
         self.finalizable.clear();
     }
 
     /// A class with a `drop` is an identity: [`Self::cow_unique`] never copies it.
     pub(crate) fn is_identity_type(&self, type_id: u32) -> bool {
         self.has_finalizer(type_id)
+    }
+
+    /// Note that `type_id` is a `shared class` (`IDENTITY_TYPE_FLAG`):
+    /// copy-on-write leaves its objects as they are ([`Self::never_copied`]).
+    pub fn register_identity_type(&mut self, type_id: u32) {
+        let word = type_id as usize / 64;
+        if self.identity_types.len() <= word {
+            self.identity_types.resize(word + 1, 0);
+        }
+        self.identity_types[word] |= 1 << (type_id % 64);
+    }
+
+    /// Whether copy-on-write leaves objects of `type_id` as they are: a
+    /// class with a `drop`, or a `shared class`, whose every name holds
+    /// the one object.
+    fn never_copied(&self, type_id: u32) -> bool {
+        type_id == 0
+            || self.is_identity_type(type_id)
+            || self.identity_types.get(type_id as usize / 64).is_some_and(|w| w & (1 << (type_id % 64)) != 0)
     }
 
     /// Copy-on-write: a second place now names `v`'s object, so the next
@@ -670,7 +694,7 @@ impl Heap {
         let copy = match obj {
             Object::Instance(gc) => {
                 let inst = gc.as_ref();
-                if inst.type_id == 0 || self.is_identity_type(inst.type_id) {
+                if self.never_copied(inst.type_id) {
                     return None;
                 }
                 let slots = inst.storage.as_slice().to_vec();
@@ -716,7 +740,7 @@ impl Heap {
         let copy = match obj {
             Object::Instance(gc) => {
                 let inst = gc.as_ref();
-                if inst.type_id == 0 || self.is_identity_type(inst.type_id) {
+                if self.never_copied(inst.type_id) {
                     return None;
                 }
                 let slots = inst.storage.as_slice().to_vec();
