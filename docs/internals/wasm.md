@@ -149,6 +149,20 @@ the interpreter;
   frame. A call past it runs on the interpreter with every call it makes
   (`coil_native_interp_pc`), whose frames are on the heap: a wasm package
   recurses as deep as the interpreter does.
+- **In place, as native code does.** Counts of words whose type says they
+  are objects are updated in the header (the runtime only for a last owner,
+  an object another heap may name, or a word outside the heap's span;
+  wasm32 objects may be 4-aligned, so no alignment test). An indexed array
+  gets a word view (`coil_native_view`) at its first access, kept in locals
+  and dropped when the value is set again or after any call; element loads,
+  number and object stores and `len` go through it. Pushes into an array of
+  words with room, product slot loads and stores, enum tags and payloads,
+  and unit variants (the heap's table) need no call either. The object
+  offsets come from `machine::native::wasm_layout`, which probes real
+  objects as native code's offsets do; packaging cannot probe the wasm32
+  build, so they are written down as `WASM32_LAYOUT`, carried in
+  `WASM_ABI`, and the runner compares them with its own probe before it
+  runs compiled code (and names the probed values when they differ).
 - **Data.** Constant data compiled code reads, a vector loop's or byte
   scan's program for `coil_native_vector`, sits in the code table, which
   packaging places first, at the end of the runner's initial memory (the

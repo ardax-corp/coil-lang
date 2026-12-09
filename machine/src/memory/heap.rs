@@ -3148,7 +3148,7 @@ fn vec_slots<T>(base: *const u8, v: &Vec<T>) -> [u32; 3] {
     let (ptr, len, cap) = (find(v.as_ptr() as usize), find(v.len()), find(v.capacity()));
     assert!(v.len() != v.capacity() && ptr != len && ptr != cap);
     let at = std::ptr::from_ref(v) as usize - base as usize;
-    [ptr, len, cap].map(|i| at as u32 + i * 8)
+    [ptr, len, cap].map(|i| at as u32 + i * std::mem::size_of::<usize>() as u32)
 }
 
 /// The [`ArraySlots`] of this build.

@@ -107,6 +107,15 @@ fn main() {
             }
         }
     };
+    // Compiled code reads objects in place at the offsets it was built
+    // against: they must be this runtime's.
+    if compiled.is_some() && machine::native::wasm_layout() != machine::native::WASM32_LAYOUT {
+        eprintln!(
+            "coil-embed: this runtime's object layout is not the one compiled code is built against; set `WASM32_LAYOUT` in machine/src/native.rs to {:?}",
+            machine::native::wasm_layout()
+        );
+        exit(1);
+    }
     let install = move |bytes: &[u8]| match compiled {
         Some((entries, sites)) => coil_mir_interp::install_section_mixed(bytes, &entries, sites),
         None => coil_mir_interp::install_section(bytes),

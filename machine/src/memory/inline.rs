@@ -230,8 +230,8 @@ pub fn product_slots() -> ProductSlots {
         inline_len_at: inline_len_at as u32,
         inline_slots_at: inline_slots_at as u32,
         spill_tag,
-        spill_ptr_at: (vec_at + ptr * 8) as u32,
-        spill_len_at: (vec_at + len_word * 8) as u32,
+        spill_ptr_at: (vec_at + ptr * std::mem::size_of::<usize>()) as u32,
+        spill_len_at: (vec_at + len_word * std::mem::size_of::<usize>()) as u32,
         inline_stores: !cfg!(any(debug_assertions, feature = "rc-check")),
     }
 }
