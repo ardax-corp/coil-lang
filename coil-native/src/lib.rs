@@ -1565,7 +1565,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
 /// polls nowhere.
 fn drop_polls(bodies: &[NativeBody], ok: &HashMap<usize, Vec<usize>>) -> HashSet<usize> {
     if !bodies.iter().any(|b| b.name.ends_with("::drop") && b.mir.params.len() == 1) {
-        return HashSet::new();
+        return HashSet::default();
     }
     ok.keys()
         .copied()
