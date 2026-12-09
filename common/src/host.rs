@@ -615,6 +615,13 @@ pub const EARLY_DROP_FLAG: u32 = 1 << 15;
 /// class with no `drop` (archive minor 6).
 pub const CYCLIC_TYPE_FLAG: u32 = 1 << 16;
 
+/// Set on the `type_id` argument of `gc_register_finalizer` for a `shared
+/// class`: an identity, whose objects copy-on-write never copies (a generic
+/// body makes a value of its type parameter unique before a write without
+/// knowing the type). The drop entry is `0` for a class with no `drop`
+/// (archive minor 47).
+pub const IDENTITY_TYPE_FLAG: u32 = 1 << 17;
+
 /// Low 16 bits of a `HostInvoke` operand are the argument count.
 pub const HOST_INVOKE_ARITY_MASK: u32 = 0xFFFF;
 /// Bits `[17:16]` select the Option/Result host-edge layout (archive minor 2).
