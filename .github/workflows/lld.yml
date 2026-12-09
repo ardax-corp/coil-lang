@@ -7,8 +7,8 @@ name: lld
 # when LLD_VERSION or the build script changes.
 #
 # Artifacts: lld-<host> (x86_64-linux, aarch64-linux, aarch64-macos,
-# x86_64-windows). The Linux ones are static (built in Alpine) and serve the
-# glibc and the musl toolkit of their arch.
+# x86_64-macos, x86_64-windows). The Linux ones are static (built in
+# Alpine) and serve the glibc and the musl toolkit of their arch.
 
 on:
   workflow_call:
@@ -39,6 +39,11 @@ jobs:
             os: ubuntu-24.04-arm
           - host: aarch64-macos
             os: macos-latest
+          # Intel Macs: built on the arm64 runner for x86_64 (the tablegen
+          # tools it runs on the way run under Rosetta 2).
+          - host: x86_64-macos
+            os: macos-latest
+            osx_arch: x86_64
           - host: x86_64-windows
             os: windows-latest
     steps:
@@ -78,7 +83,12 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
         run: |
           brew install ninja
+          # Empty: the runner's own arch. CMake reads it from the environment.
+          if [[ -n "${{ matrix.osx_arch }}" ]]; then
+            export CMAKE_OSX_ARCHITECTURES="${{ matrix.osx_arch }}"
+          fi
           LLD_WORK="$PWD/lld-work" scripts/build_lld.sh llvm-src.tar.xz lld-out
+          file lld-out/lld
           # Only system libraries: /usr/lib (libSystem, libc++).
           otool -L lld-out/lld
           if otool -L lld-out/lld | tail -n +2 | grep -v '^\s*/usr/lib/'; then

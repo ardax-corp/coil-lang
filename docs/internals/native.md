@@ -595,14 +595,20 @@ branches on `iv < n`, with `n` defined outside the loop, and leaves on the other
 `iv` is a header φ stepped by one; and its blocks hold only ops that move or resize no
 array (scalar ops, loads and stores in place, cells ops, `byte_at`, refcounts). Every
 `Index` / `StoreIndex` on an array defined outside the loop, at an index
-`c * iv + k` (`1 <= c <= 2^16`, `|k| <= 2^20`), is covered. All of an array's accesses
+`c * iv + k + m1 * v1 + ...` (`1 <= c <= 2^16`, `|k| <= 2^20`, at most four values `v`
+from outside the loop with `|m| <= 2^16`), is covered: `g[r * w + j]`, `o[n + i]`,
+`o[2 * n + i]` (`affine_walk`: adds, subtracts and multiplies by a constant, also ones
+the loop computes itself, on a path it may not take). All of an array's accesses
 must use one view kind (words, or float32 singles).
 
 A dispatch block in front of the header tests `start >= 0 && n > start && n <= 2^40`,
-and for each covered access `c * start + k >= 0 && c * (n - 1) + k < len`, with `len`
+`|v| <= 2^40` for each value `v` an index reads from outside,
+and for each covered access `c * start + k + ... >= 0 && c * (n - 1) + k + ... < len`, with `len`
 the length of the array's view (0 when the view is not plain, so the test fails). When
 the test passes, a copy of the loop runs where a covered access takes its view with no
-check (`guarded_now` makes `view_has` / `singles_has` a constant true). Otherwise the
+check (`guarded_now` makes `view_has` / `singles_has` a constant true), and the
+index math with no overflow check (`GuardLoop::no_overflow`: with the counter and every
+value read within `2^40`, no step of it passes `2^61`). Otherwise the
 loop runs as written, checking each access and panicking where the program would. Code
 outside the loop that jumps to the header goes to the dispatch block instead; the
 loop's own back edge stays in its copy. The dispatch block takes a view again only

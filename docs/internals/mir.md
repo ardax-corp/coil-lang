@@ -81,7 +81,7 @@ reaches `optimize_mir`. Two switches gate the passes:
 | Switch | On at | Passes |
 |--------|-------|--------|
 | `mir_fold` | `-O1` and up, `-Os` | SCCP, InstCombine, DestProp, `thread_bool_phis` |
-| `mir_loop` | `-O2`, `-O3`, `-Os` | `thread_loop_exits`, `loop_opts` (CSE, DestProp, LICM, CSE), `interchange_loops`, strength reduction, CSE, GVN/PRE, `copy_until`, `byte_scan`, `bulk_push`, `vec_loops`, `mark_prefetch_scans` |
+| `mir_loop` | `-O2`, `-O3`, `-Os` | `thread_loop_exits`, `loop_opts` (CSE, DestProp, LICM, CSE), `interchange_loops`, `unswitch_loops`, strength reduction, CSE, GVN/PRE, `copy_until`, `byte_scan`, `bulk_push`, `vec_loops`, `mark_prefetch_scans` |
 
 `sroa` and `phi_sroa` run at every level. Debug builds verify the MIR after each pass
 (`check_after`), so a pass that breaks SSA is named where it does.
@@ -124,6 +124,32 @@ may be read past it. Tests: `exit_thread.tests.rs`,
 (`x && true`, `x || false`, `x ^ false`) clean up what the fold leaves,
 and a branch it folds empties the blocks it cut off so no dead block
 reads a value its new dominators do not define.
+
+## Loop unswitching
+
+`mir::unswitch_loops` (`unswitch.rs`) runs after `interchange_loops` at
+`mir_loop`. A loop that branches on a `bool` it does not define (a
+parameter, or a value from before the loop) tests the same thing on every
+trip. The pass copies the loop and has its preheader test the flag once:
+the original loop runs when it is set and the copy when it is not, with
+the flag a constant in each, so SCCP turns the branch into a jump and drops
+the arm that never runs. The flag then takes no register in the loop and
+its arm no code.
+
+A loop qualifies when it has a preheader (one way in from outside, a jump
+to the header). A block the loop exits to takes, on each edge from the
+copy, what it took on the matching edge from the loop. A value the loop
+defines that is read after it is read through a φ of the value and its copy
+where the paths from the two copies meet; the walk that places those φs
+starts at each read and stops at the loop, its copy, or a φ it already
+placed. The copy is laid out right after the loop, so a value is still
+defined ahead of the blocks that read it.
+
+Copies double code, so a body unswitches inner loops first, at most 8
+loops, each of at most 320 ops, and grows by at most twice its own size
+(256 ops for a small body). SCCP runs after each copy, so the next one
+copies only what is left, and `loop_opts` runs once after the last.
+Tests: `tests/control_flow/loop_unswitch.coil`.
 
 ## CSE and GVN
 

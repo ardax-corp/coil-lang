@@ -1,0 +1,64 @@
+// Hit bench for loop unswitching: a mixing loop whose sends are switched
+// by flags the loop never changes. Each call tests the flags once, ahead
+// of the loop, and runs a copy of the loop without them.
+use io::sync::println;
+use string::format;
+
+fn mix(
+    Vec<float> out,
+    Vec<float> sends,
+    Vec<float> src,
+    int n,
+    bool dry,
+    bool wet,
+    bool echo,
+) -> float {
+    let o = out;
+    let s = sends;
+    let g = 0.5;
+    let lp = 0.0;
+    let f = 0;
+    while f < n {
+        let x = src[f];
+        lp = lp + 0.25 * (x - lp);
+        g = g + 0.00001;
+        if dry {
+            o[f] = o[f] + x * g;
+        }
+        if wet {
+            s[f] = s[f] + lp * 0.3;
+        }
+        if echo {
+            s[n + f] = s[n + f] + lp * 0.1;
+        }
+        f += 1;
+    }
+    return lp + g;
+}
+
+fn main() {
+    let n = 1024;
+    let src: Vec<float> = Vec::with_capacity(n);
+    let k = 0;
+    while k < n {
+        src.push(((k % 13) as float) * 0.01);
+        k += 1;
+    }
+    let out: Vec<float> = Vec::with_capacity(n);
+    let sends: Vec<float> = Vec::with_capacity(2 * n);
+    k = 0;
+    while k < 2 * n {
+        if k < n {
+            out.push(0.0);
+        }
+        sends.push(0.0);
+        k += 1;
+    }
+    let total = 0.0;
+    let r = 0;
+    while r < 4000 {
+        total = total + mix(out, sends, src, n, r % 2 == 0, r % 3 != 0, r % 5 == 0);
+        r += 1;
+    }
+    let _ = println(format("%f", total + out[7] + sends[n + 7]));
+}

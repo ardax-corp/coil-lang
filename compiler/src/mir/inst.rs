@@ -1494,6 +1494,39 @@ impl MirInst {
         std::iter::once(self.dest()).chain(hi).chain(more.iter().copied())
     }
 
+    /// Rename every value [`Self::dests`] lists.
+    pub fn rewrite_dests(&mut self, mut map: impl FnMut(ValueId) -> ValueId) {
+        let d = self.dest_mut();
+        *d = map(*d);
+        match self {
+            Self::Call { dest_hi, dest_more, .. } => {
+                if let Some(h) = dest_hi {
+                    *h = map(*h);
+                }
+                for v in dest_more.iter_mut() {
+                    *v = map(*v);
+                }
+            }
+            Self::VecLoop { pos, stop, .. } => {
+                if let Some(p) = pos {
+                    *p = map(*p);
+                }
+                if let Some(s) = stop {
+                    *s = map(*s);
+                }
+            }
+            Self::CallIndirect { pair: Some((h, _)), .. } => *h = map(*h),
+            Self::HostInvoke { dest_hi: Some(h), .. } => *h = map(*h),
+            Self::LaneIndex { dest_hi, dest_more, .. } => {
+                *dest_hi = map(*dest_hi);
+                for v in dest_more.iter_mut() {
+                    *v = map(*v);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn is_phi(&self) -> bool {
         matches!(self, Self::Phi { .. })
     }

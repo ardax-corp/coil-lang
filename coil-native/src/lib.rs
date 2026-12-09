@@ -2439,8 +2439,19 @@ enum GuardView {
     Singles,
 }
 
-/// An access index `c * iv + k`, as `(c, k)`.
-type Affine = (i64, i64);
+/// An access index `c * iv + k + sum(m * v)`: `terms` are the `(v, m)` of
+/// values `v` from outside the loop, by `v` (a row's start `r * w` in
+/// `g[r * w + j]`, an offset `n` in `o[n + i]`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Affine {
+    c: i64,
+    k: i64,
+    terms: Vec<(ValueId, i64)>,
+}
+
+/// How far a guard lets a loop counter or a term of an [`Affine`] index
+/// range (`|x| <= 2^40`): an index's math then cannot overflow.
+const GUARD_MAX: i64 = 1 << 40;
 
 /// A counted loop `while iv < n { ...; iv = iv + 1 }` whose element
 /// accesses index `c * iv + k` of arrays defined outside it, that nothing
@@ -2453,7 +2464,7 @@ struct GuardLoop {
     body: HashSet<BlockId>,
     iv: ValueId,
     bound: ValueId,
-    /// Each array's view and its accesses' `(c, k)`.
+    /// Each array's view and its accesses' indexes.
     arrays: Vec<(ValueId, GuardView, Vec<Affine>)>,
     /// The `(array, index)` pairs the guard covers.
     covered: HashSet<(ValueId, ValueId)>,
@@ -2464,6 +2475,83 @@ struct GuardLoop {
     /// guard.
     checks: HashMap<BlockId, BlockId>,
     bounds: Vec<(Affine, ValueId)>,
+    /// The values from outside the loop the guarded indexes read: the
+    /// guard tests each is within `±GUARD_MAX`.
+    terms: Vec<ValueId>,
+    /// The loop's integer ops that compute a guarded index: with the
+    /// counter and every term within `±GUARD_MAX`, none overflows, so the
+    /// copy runs them with no overflow check.
+    no_overflow: HashSet<ValueId>,
+}
+
+/// `v` as an [`Affine`] in loop counter `iv` and values from outside the
+/// loop (`outside`): adds, subtracts and multiplies by a constant of
+/// 64-bit ints, a few deep. `ops` collects the loop's ops on the way,
+/// `read` every outside value read (one whose terms cancel included). None
+/// when `v` is not one, or when some step could pass `2^61` with `iv` and
+/// every value read within `±GUARD_MAX`.
+#[allow(clippy::too_many_arguments)]
+fn affine_walk(
+    f: &MirFunc,
+    defs: &HashMap<ValueId, &MirInst>,
+    outside: &dyn Fn(&ValueId) -> bool,
+    iv: ValueId,
+    v: ValueId,
+    depth: u32,
+    ops: &mut Vec<ValueId>,
+    read: &mut Vec<ValueId>,
+) -> Option<Affine> {
+    if v == iv {
+        return Some(Affine { c: 1, k: 0, terms: Vec::new() });
+    }
+    if let Some(k) = const_i64(f, v) {
+        return Some(Affine { c: 0, k, terms: Vec::new() });
+    }
+    if outside(&v) {
+        read.push(v);
+        return Some(Affine { c: 0, k: 0, terms: vec![(v, 1)] });
+    }
+    if depth > 4 {
+        return None;
+    }
+    let Some(MirInst::Bin { op: op @ (MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul), ty: MirTy::I64, lhs, rhs, .. }) = defs.get(&v).copied() else {
+        return None;
+    };
+    let a = affine_walk(f, defs, outside, iv, *lhs, depth + 1, ops, read)?;
+    let b = affine_walk(f, defs, outside, iv, *rhs, depth + 1, ops, read)?;
+    let constant = |x: &Affine| (x.c == 0 && x.terms.is_empty()).then_some(x.k);
+    let r = match op {
+        MirBinOp::Mul => {
+            let (x, m) = match (constant(&a), constant(&b)) {
+                (_, Some(m)) => (a, m),
+                (Some(m), None) => (b, m),
+                _ => return None,
+            };
+            let terms = x.terms.iter().map(|&(t, n)| Some((t, n.checked_mul(m)?))).collect::<Option<Vec<_>>>()?;
+            Affine { c: x.c.checked_mul(m)?, k: x.k.checked_mul(m)?, terms }
+        }
+        _ => {
+            let sign = if *op == MirBinOp::Sub { -1 } else { 1 };
+            let mut terms = a.terms.clone();
+            for &(t, n) in &b.terms {
+                let n = n.checked_mul(sign)?;
+                match terms.iter_mut().find(|(u, _)| *u == t) {
+                    Some((_, m)) => *m = m.checked_add(n)?,
+                    None => terms.push((t, n)),
+                }
+            }
+            terms.retain(|&(_, m)| m != 0);
+            terms.sort_unstable();
+            Affine { c: a.c.checked_add(b.c.checked_mul(sign)?)?, k: a.k.checked_add(b.k.checked_mul(sign)?)?, terms }
+        }
+    };
+    // The largest the result can be.
+    let coefs = i128::from(r.c).abs() + r.terms.iter().map(|&(_, m)| i128::from(m).abs()).sum::<i128>();
+    if coefs * i128::from(GUARD_MAX) + i128::from(r.k).abs() > 1 << 61 {
+        return None;
+    }
+    ops.push(v);
+    Some(r)
 }
 
 /// Whether block `id` never comes back: it, or the blocks it jumps on
@@ -2490,6 +2578,7 @@ fn never_returns(f: &MirFunc, by_id: &HashMap<BlockId, &compiler::native_mir::Mi
 fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -> Vec<GuardLoop> {
     const MAX_COEF: i64 = 1 << 16;
     const MAX_OFF: i64 = 1 << 20;
+    const MAX_TERMS: usize = 4;
     let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut back: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
     for (i, blk) in f.blocks.iter().enumerate() {
@@ -2563,45 +2652,20 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         if args.iter().any(|(from, v)| from != latch && from_stop(*v)) {
             continue;
         }
-        // `c * iv + k` of an index, by its value.
-        let affine = |v: ValueId| -> Option<(i64, i64)> {
-            fn walk(f: &MirFunc, defs: &HashMap<ValueId, &MirInst>, iv: ValueId, v: ValueId, depth: u32) -> Option<(i64, i64)> {
-                if v == iv {
-                    return Some((1, 0));
-                }
-                if depth > 4 {
-                    return None;
-                }
-                match defs.get(&v).copied()? {
-                    MirInst::Bin { op: MirBinOp::Add, ty: MirTy::I64, lhs, rhs, .. } => {
-                        if let Some(k) = const_i64(f, *rhs) {
-                            let (c, k0) = walk(f, defs, iv, *lhs, depth + 1)?;
-                            return Some((c, k0.checked_add(k)?));
-                        }
-                        if let Some(k) = const_i64(f, *lhs) {
-                            let (c, k0) = walk(f, defs, iv, *rhs, depth + 1)?;
-                            return Some((c, k0.checked_add(k)?));
-                        }
-                        let (c1, k1) = walk(f, defs, iv, *lhs, depth + 1)?;
-                        let (c2, k2) = walk(f, defs, iv, *rhs, depth + 1)?;
-                        Some((c1.checked_add(c2)?, k1.checked_add(k2)?))
-                    }
-                    MirInst::Bin { op: MirBinOp::Mul, ty: MirTy::I64, lhs, rhs, .. } => {
-                        let (x, m) = match (const_i64(f, *lhs), const_i64(f, *rhs)) {
-                            (_, Some(m)) => (*lhs, m),
-                            (Some(m), None) => (*rhs, m),
-                            _ => return None,
-                        };
-                        let (c, k) = walk(f, defs, iv, x, depth + 1)?;
-                        Some((c.checked_mul(m)?, k.checked_mul(m)?))
-                    }
-                    _ => None,
-                }
-            }
-            walk(f, &defs, *iv, v, 0).filter(|&(c, k)| (1..=MAX_COEF).contains(&c) && (-MAX_OFF..=MAX_OFF).contains(&k))
+        // `c * iv + k + sum(m * v)` of an index, by its value, with the
+        // loop's ops that compute it and the outside values it reads.
+        let affine = |v: ValueId| -> Option<(Affine, Vec<ValueId>, Vec<ValueId>)> {
+            let (mut ops, mut read) = (Vec::new(), Vec::new());
+            let a = affine_walk(f, &defs, &outside, *iv, v, 0, &mut ops, &mut read)?;
+            let fits = (1..=MAX_COEF).contains(&a.c)
+                && (-MAX_OFF..=MAX_OFF).contains(&a.k)
+                && a.terms.len() <= MAX_TERMS
+                && a.terms.iter().all(|&(_, m)| (-MAX_COEF..=MAX_COEF).contains(&m));
+            fits.then_some((a, ops, read))
         };
-        // Per array: its view kind, its accesses and their index values.
-        type Seen = (Option<GuardView>, Vec<Affine>, Vec<ValueId>);
+        // Per array: its view kind, its accesses, their index values, the
+        // loop's ops that compute them and the outside values they read.
+        type Seen = (Option<GuardView>, Vec<Affine>, Vec<ValueId>, Vec<ValueId>, Vec<ValueId>);
         let mut arrays: HashMap<ValueId, Seen> = HashMap::default();
         let mut bad: HashSet<ValueId> = HashSet::default();
         let mut fine = true;
@@ -2624,11 +2688,11 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
                     bad.insert(array);
                     continue;
                 }
-                let Some(ck) = affine(index) else {
+                let Some((ck, ops, read)) = affine(index) else {
                     bad.insert(array);
                     continue;
                 };
-                let e = arrays.entry(array).or_insert((None, Vec::new(), Vec::new()));
+                let e = arrays.entry(array).or_insert((None, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
                 e.0 = match (e.0, view) {
                     (None, v) => Some(v),
                     (Some(GuardView::Words { store: a }), GuardView::Words { store: b }) => Some(GuardView::Words { store: a || b }),
@@ -2640,6 +2704,8 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
                 };
                 e.1.push(ck);
                 e.2.push(index);
+                e.3.extend(ops);
+                e.4.extend(read);
             }
         }
         if !fine {
@@ -2647,9 +2713,13 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         }
         let mut covered = HashSet::default();
         let mut list = Vec::new();
-        for (array, (view, cks, indexes)) in arrays {
+        let mut no_overflow: HashSet<ValueId> = HashSet::default();
+        let mut terms: Vec<ValueId> = Vec::new();
+        for (array, (view, cks, indexes, ops, read)) in arrays {
             let Some(view) = view.filter(|_| !bad.contains(&array)) else { continue };
             covered.extend(indexes.into_iter().map(|i| (array, i)));
+            no_overflow.extend(ops);
+            terms.extend(read);
             list.push((array, view, cks));
         }
         // Range checks a guard decides: `c * iv + k` against a value from
@@ -2662,7 +2732,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
             if !outside(rhs) {
                 continue;
             }
-            let Some(ck) = affine(*lhs) else { continue };
+            let Some((ck, ops, read)) = affine(*lhs) else { continue };
             let (inside, out_arm) = match op {
                 MirCmpOp::Lt | MirCmpOp::ULt => (*taken, *not_taken),
                 MirCmpOp::Ge | MirCmpOp::UGe => (*not_taken, *taken),
@@ -2673,14 +2743,18 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
             }
             checks.insert(b.id, inside);
             bounds.push((ck, *rhs));
+            no_overflow.extend(ops);
+            terms.extend(read);
         }
         if list.is_empty() && checks.is_empty() {
             continue;
         }
         list.sort_by_key(|(a, _, _)| *a);
-        bounds.sort_by_key(|&((c, k), x)| (x, c, k));
+        bounds.sort_by(|(a, x), (b, y)| (x, a).cmp(&(y, b)));
         bounds.dedup();
-        out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds });
+        terms.sort_unstable();
+        terms.dedup();
+        out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds, terms, no_overflow });
     }
     out.sort_by_key(|g| order[&g.header]);
     out
@@ -4938,7 +5012,9 @@ struct Lower<'a> {
     /// Where [`Self::keep_roots`] stores them (made on first use).
     keep_slot: Option<cranelift_codegen::ir::StackSlot>,
     /// `int` steps a dominating compare keeps in range
-    /// ([`in_range_steps`]): a plain add, with no overflow check.
+    /// ([`in_range_steps`]) and, in a guarded loop's copy, the index math
+    /// its guard bounds ([`GuardLoop::no_overflow`]): a plain add,
+    /// subtract or multiply, with no overflow check.
     in_range: HashSet<ValueId>,
     defer: FuncRef,
     claim: FuncRef,
@@ -7847,9 +7923,12 @@ impl<'a> Lower<'a> {
             }
             self.blocks.extend(fast.iter().map(|(&b, &c)| (b, c)));
             self.known_arms = g.checks.clone();
+            let in_range = self.in_range.clone();
+            self.in_range.extend(g.no_overflow.iter().copied());
             for blk in f.blocks.iter().filter(|b| g.body.contains(&b.id)) {
                 self.lower_block(f, blk, &cx_blocks, Some(&g.covered))?;
             }
+            self.in_range = in_range;
             self.known_arms.clear();
             self.blocks = saved;
         }
@@ -7887,24 +7966,42 @@ impl<'a> Lower<'a> {
     /// adds no definition of its variables (one would make them φs of
     /// every loop around this one).
     fn guard_check(&mut self, f: &MirFunc, g: &GuardLoop, dropped: &HashSet<ValueId>) -> cranelift_codegen::ir::Value {
-        const MAX_TRIPS: i64 = 1 << 40;
         let s = self.get(f, g.iv);
         let s = self.coerce(s, types::I64);
         let n = self.get(f, g.bound);
         let n = self.coerce(n, types::I64);
         let s_ok = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, s, 0);
         let runs = self.b.ins().icmp(IntCC::SignedGreaterThan, n, s);
-        let n_ok = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, n, MAX_TRIPS);
+        let n_ok = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, n, GUARD_MAX);
         let mut all = self.b.ins().band(s_ok, runs);
         all = self.b.ins().band(all, n_ok);
-        let last_iv = self.b.ins().iadd_imm_s(n, -1);
-        for &((c, k), x) in &g.bounds {
-            let x = self.get(f, x);
+        // Each value from outside an index reads is within `±GUARD_MAX`,
+        // so no index math overflows (`affine_walk`).
+        let mut term = HashMap::default();
+        for &t in &g.terms {
+            let x = self.get(f, t);
             let x = self.coerce(x, types::I64);
-            let first = self.b.ins().imul_imm_s(s, c);
-            let first = self.b.ins().iadd_imm_s(first, k);
-            let last = self.b.ins().imul_imm_s(last_iv, c);
-            let last = self.b.ins().iadd_imm_s(last, k);
+            let lo = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, x, -GUARD_MAX);
+            let hi = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, x, GUARD_MAX);
+            all = self.b.ins().band(all, lo);
+            all = self.b.ins().band(all, hi);
+            term.insert(t, x);
+        }
+        let last_iv = self.b.ins().iadd_imm_s(n, -1);
+        let index_at = |this: &mut Self, a: &Affine, iv| {
+            let x = this.b.ins().imul_imm_s(iv, a.c);
+            let mut x = this.b.ins().iadd_imm_s(x, a.k);
+            for (t, m) in &a.terms {
+                let y = this.b.ins().imul_imm_s(term[t], *m);
+                x = this.b.ins().iadd(x, y);
+            }
+            x
+        };
+        for (a, x) in &g.bounds {
+            let x = self.get(f, *x);
+            let x = self.coerce(x, types::I64);
+            let first = index_at(self, a, s);
+            let last = index_at(self, a, last_iv);
             let ge = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0);
             let lt = self.b.ins().icmp(IntCC::SignedLessThan, last, x);
             all = self.b.ins().band(all, ge);
@@ -7919,11 +8016,9 @@ impl<'a> Lower<'a> {
                 GuardView::Singles => self.b.use_var(vars.singles),
                 GuardView::Words { .. } => self.b.use_var(vars.words),
             };
-            for &(c, k) in cks {
-                let first = self.b.ins().imul_imm_s(s, c);
-                let first = self.b.ins().iadd_imm_s(first, k);
-                let last = self.b.ins().imul_imm_s(last_iv, c);
-                let last = self.b.ins().iadd_imm_s(last, k);
+            for a in cks {
+                let first = index_at(self, a, s);
+                let last = index_at(self, a, last_iv);
                 let ge = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0);
                 let lt = self.b.ins().icmp(IntCC::SignedLessThan, last, len);
                 all = self.b.ins().band(all, ge);
@@ -8082,6 +8177,7 @@ impl<'a> Lower<'a> {
                 let x = match op {
                     MirBinOp::Add if *ty == MirTy::I64 && self.in_range.contains(dest) => self.b.ins().iadd(a, c),
                     MirBinOp::Sub if *ty == MirTy::I64 && self.in_range.contains(dest) => self.b.ins().isub(a, c),
+                    MirBinOp::Mul if *ty == MirTy::I64 && self.in_range.contains(dest) => self.b.ins().imul(a, c),
                     _ if *ty == MirTy::F64 => self.fbin(*op, a, c)?,
                     _ => self.ibin(*op, a, c)?,
                 };
@@ -10846,6 +10942,18 @@ impl<'a> Lower<'a> {
         Ok(self.b.ins().fdemote(types::F32, a))
     }
 
+    /// The `F32` variable of read `dest` ([`SingleValues::loads`]): one
+    /// for every copy of the read, so a use past copies that join reads
+    /// the one that ran, not one only the other copy defines.
+    fn load_var(&mut self, dest: ValueId) -> Variable {
+        if let Some(&Some(var)) = self.singles.loads.get(&dest) {
+            return var;
+        }
+        let var = self.b.declare_var(types::F32);
+        self.singles.loads.insert(dest, Some(var));
+        var
+    }
+
     /// An `Index` read of a `float32` element ([`SingleValues::loads`]):
     /// its singles view first, then its word view, then the helper. Each
     /// path leaves the rounded single in the read's `F32` variable as well
@@ -10853,8 +10961,7 @@ impl<'a> Lower<'a> {
     fn single_index(&mut self, f: &MirFunc, dest: ValueId, array: ValueId, index: ValueId) {
         let a = self.get(f, array);
         let i = self.get(f, index);
-        let var = self.b.declare_var(types::F32);
-        self.singles.loads.insert(dest, Some(var));
+        let var = self.load_var(dest);
         // Nothing reads the word: the `RoundF32`s read the single, so no
         // path carries a word to the join (a zero there was an instruction
         // after every load).
@@ -11664,9 +11771,8 @@ impl<'a> Lower<'a> {
                         // A read a `RoundF32` rounds keeps the single in an
                         // `F32` variable too ([`SingleValues::loads`]).
                         if self.singles.loads.contains_key(&dest) {
-                            let var = self.b.declare_var(types::F32);
+                            let var = self.load_var(dest);
                             self.b.def_var(var, s);
-                            self.singles.loads.insert(dest, Some(var));
                             if self.singles.only_rounded.contains(&dest) {
                                 let w = self.b.ins().iconst(types::I64, 0);
                                 self.set(f, dest, w);
