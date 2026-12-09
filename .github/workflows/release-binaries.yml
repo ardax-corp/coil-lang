@@ -376,6 +376,9 @@ jobs:
               echo "::error::${archive} is not a zip archive"
               exit 1
             fi
+            # The same toolkit as .tar.gz: what spool's setup and bootstrap.sh
+            # unpack on every host (Windows' own tar reads it too).
+            tar -C staging -czf "dist/coil-${triple}.tar.gz" "coil-${triple}"
           else
             archive="dist/coil-${triple}.tar.gz"
             tar -C staging -czf "${archive}" "coil-${triple}"
