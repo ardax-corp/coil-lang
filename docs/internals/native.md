@@ -662,11 +662,16 @@ a parameter whose one value is itself a parameter.
 
 After those two, `rotate_loops` moves a loop's test to its bottom: when a header
 holds only ops that neither trap, load, store nor call (at most 12) and ends in a
-`brif`, has one back edge (a `jump` from a block it dominates) and two targets that
-only it enters, the back edge runs a copy of the header's ops and branches to the
+`brif`, has one back edge (a `jump` from a block it dominates) and an in-loop target
+that only it enters, the back edge runs a copy of the header's ops and branches to the
 loop's target or out itself. Each header value the loop reads becomes a parameter of
-the in-loop target; a loop whose exit reads a header value is left alone (the exit's
-parameters would add moves on every trip). The hot loop is then its blocks with one
+the in-loop target. Code past the exit may read the header's parameters (a loop
+variable's final value) when the exit has no other way in and the loop is not in a
+nest; they become the exit's parameters. In a nest, regalloc2 shuffled the registers
+of the inner loop's carried values on every trip to meet those moves
+(`licm_nested_chains` +39%), so such a loop is left alone, as is one whose exit reads
+a value the header computes. An exit with other ways in (a back edge
+`thread_loop_exits` sent there) is fine when it reads nothing. The hot loop is then its blocks with one
 compare and branch at the bottom. A separate test block is where regalloc2 splits a
 loop-carried live range: it kept invariants in a stack slot in the header and in
 registers in the body, and stored each back on every trip.
