@@ -611,6 +611,18 @@ would make them φs of every loop around this one, and cost those loops register
 loop that starts where a vector loop stopped runs its last few lanes and gets no
 guard. The MIR interpreter is unchanged.
 
+## Element updates checked once
+
+`o[i] = o[i] + x` outside a guarded loop reads `o[i]` and then stores to it: one
+`Index` and, later in the same block, a `StoreIndex` of the same array and index
+value and the same view kind (words, or float32 singles), with only ops between
+that move no array and touch no other element of it (`rmw_segments`, the
+whitelist of `guard_step`, shared with [loops checked once](#loops-checked-once)).
+The element is checked once, in front of the read (#3222): in view, a copy of the
+ops from the read to the store runs with neither access checked; otherwise the
+copy as written runs, the slow path (cold) checking, refilling a view and
+panicking as each op would. Both copies join after the store.
+
 ## Constant branches and one-value parameters
 
 Before Cranelift's own pipeline, `compile_job` folds every `brif` on a

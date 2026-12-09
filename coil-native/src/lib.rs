@@ -1438,6 +1438,100 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
     }
 }
 
+/// What an op is to a guard ([`guard_loops`], [`rmw_segments`]).
+enum GuardStep {
+    /// An element access a guard can check: array, index and view kind.
+    Access(ValueId, ValueId, GuardView),
+    /// A byte load of this array: it has no word view.
+    Bytes(ValueId),
+    /// An op that leaves every array where it is.
+    Plain,
+    /// Anything else: it may move or resize an array.
+    Other,
+}
+
+fn guard_step(f: &MirFunc, singles: &SingleValues, inst: &MirInst) -> GuardStep {
+    match inst {
+        MirInst::Index { dest, array, index, .. } => {
+            if f.byte_loads.contains(dest) {
+                GuardStep::Bytes(*array)
+            } else if singles.loads.contains_key(dest) && ty_of(f, *dest) == MirTy::F64 {
+                GuardStep::Access(*array, *index, GuardView::Singles)
+            } else {
+                GuardStep::Access(*array, *index, GuardView::Words { store: false })
+            }
+        }
+        MirInst::StoreIndex { array, index, value, scalar, .. } => {
+            let vt = ty_of(f, *value);
+            if (singles.vars.contains(value) || singles.consts.contains_key(value)) && vt == MirTy::F64 {
+                GuardStep::Access(*array, *index, GuardView::Singles)
+            } else if !counted_inline(vt) && (*scalar || matches!(vt, MirTy::F64 | MirTy::Bool)) {
+                GuardStep::Access(*array, *index, GuardView::Words { store: true })
+            } else {
+                GuardStep::Other
+            }
+        }
+        MirInst::Const { .. }
+        | MirInst::Bin { .. }
+        | MirInst::Cmp { .. }
+        | MirInst::Unary { .. }
+        | MirInst::Cast { .. }
+        | MirInst::Phi { .. }
+        | MirInst::ArrayLen { .. }
+        | MirInst::ProductLoad { .. }
+        | MirInst::HomeLoad { .. }
+        | MirInst::HomeStore { .. }
+        | MirInst::KeepAlive { .. }
+        | MirInst::RcInc { .. } => GuardStep::Plain,
+        MirInst::HeapFieldStore { scalar: true, .. } => GuardStep::Plain,
+        MirInst::HostInvoke { native_id, args, .. } if *native_id == common::STRING_BYTE_AT_ID || cells_op(f, *native_id, args).is_some() => GuardStep::Plain,
+        _ => GuardStep::Other,
+    }
+}
+
+/// The element updates of block `blk` that native code checks once
+/// (#3222): an `Index` of a viewed array and, later in the block, a
+/// `StoreIndex` of the same array and index of the same view kind, with
+/// only ops between that move no array and touch no other element of it.
+/// Keyed by the read's position: the store's position and the array.
+fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &SingleValues, viewed: &HashSet<ValueId>) -> HashMap<usize, (usize, ValueId, GuardView)> {
+    let mut out = HashMap::new();
+    let mut ii = 0;
+    while ii < blk.insts.len() {
+        let GuardStep::Access(array, index, view @ (GuardView::Words { store: false } | GuardView::Singles)) = guard_step(f, singles, &blk.insts[ii]) else {
+            ii += 1;
+            continue;
+        };
+        if !viewed.contains(&array) || !matches!(blk.insts[ii], MirInst::Index { .. }) {
+            ii += 1;
+            continue;
+        }
+        let mut found = None;
+        for (jj, inst) in blk.insts.iter().enumerate().skip(ii + 1) {
+            match guard_step(f, singles, inst) {
+                GuardStep::Access(a, i, v) if a == array => {
+                    let same = matches!((view, v), (GuardView::Singles, GuardView::Singles) | (GuardView::Words { .. }, GuardView::Words { store: true }));
+                    if same && i == index && matches!(inst, MirInst::StoreIndex { .. }) {
+                        found = Some(jj);
+                    }
+                    break;
+                }
+                GuardStep::Access(..) | GuardStep::Plain => {}
+                GuardStep::Bytes(a) if a != array => {}
+                _ => break,
+            }
+        }
+        match found {
+            Some(jj) => {
+                out.insert(ii, (jj, array, view));
+                ii = jj + 1;
+            }
+            None => ii += 1,
+        }
+    }
+    out
+}
+
 /// A compiled function; or the body that did not compile.
 type Done = Result<image::Func, (usize, String)>;
 
@@ -2249,47 +2343,14 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         let mut fine = true;
         for b in body.iter().map(|b| by_id[b]) {
             for inst in &b.insts {
-                let access = match inst {
-                    MirInst::Index { dest, array, index, .. } => {
-                        if f.byte_loads.contains(dest) {
-                            bad.insert(*array);
-                            None
-                        } else if singles.loads.contains_key(dest) && ty_of(f, *dest) == MirTy::F64 {
-                            Some((*array, *index, GuardView::Singles))
-                        } else {
-                            Some((*array, *index, GuardView::Words { store: false }))
-                        }
-                    }
-                    MirInst::StoreIndex { array, index, value, scalar, .. } => {
-                        let vt = ty_of(f, *value);
-                        if (singles.vars.contains(value) || singles.consts.contains_key(value)) && vt == MirTy::F64 {
-                            Some((*array, *index, GuardView::Singles))
-                        } else if !counted_inline(vt) && (*scalar || matches!(vt, MirTy::F64 | MirTy::Bool)) {
-                            Some((*array, *index, GuardView::Words { store: true }))
-                        } else {
-                            fine = false;
-                            None
-                        }
-                    }
-                    MirInst::Const { .. }
-                    | MirInst::Bin { .. }
-                    | MirInst::Cmp { .. }
-                    | MirInst::Unary { .. }
-                    | MirInst::Cast { .. }
-                    | MirInst::Phi { .. }
-                    | MirInst::ArrayLen { .. }
-                    | MirInst::ProductLoad { .. }
-                    | MirInst::HomeLoad { .. }
-                    | MirInst::HomeStore { .. }
-                    | MirInst::KeepAlive { .. }
-                    | MirInst::RcInc { .. } => None,
-                    MirInst::HeapFieldStore { scalar: true, .. } => None,
-                    MirInst::HostInvoke { native_id, args, .. }
-                        if *native_id == common::STRING_BYTE_AT_ID || cells_op(f, *native_id, args).is_some() =>
-                    {
+                let access = match guard_step(f, singles, inst) {
+                    GuardStep::Access(array, index, view) => Some((array, index, view)),
+                    GuardStep::Bytes(array) => {
+                        bad.insert(array);
                         None
                     }
-                    _ => {
+                    GuardStep::Plain => None,
+                    GuardStep::Other => {
                         fine = false;
                         None
                     }
@@ -7575,26 +7636,54 @@ impl<'a> Lower<'a> {
             _ => &[],
         };
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
-        for (ii, inst) in blk.insts.iter().enumerate() {
-            if let MirInst::MatchPayload { dest, .. } = inst
-                && edge_bound.contains(dest)
+        let segments = if machine::native::array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::new() };
+        let mut ii = 0;
+        while ii < blk.insts.len() {
+            let inst = &blk.insts[ii];
+            // An element update checks its element once: in view, both
+            // the read and the store run unchecked; otherwise both as
+            // they are.
+            if let Some(&(jj, array, view)) = segments.get(&ii)
+                && let MirInst::Index { index, .. } = inst
+                && !covered.is_some_and(|c| c.contains(&(array, *index)))
+                && !(tail && jj + 1 == blk.insts.len())
             {
+                self.at(Some(f.op_loc(inst.dest())));
+                let i = self.get(f, *index);
+                let i = self.coerce(i, types::I64);
+                let c = match view {
+                    GuardView::Singles => self.singles_has(array, i),
+                    GuardView::Words { .. } => self.view_has(array, i, true),
+                };
+                let (fast, slow, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(c, fast, &[], slow, &[]);
+                self.b.set_cold_block(slow);
+                let (views, dropped) = (self.block_views.clone(), self.maybe_dropped.clone());
+                for (to, unchecked) in [(fast, Some((array, *index))), (slow, None)] {
+                    self.b.switch_to_block(to);
+                    self.block_views = views.clone();
+                    self.maybe_dropped = dropped.clone();
+                    for k in ii..=jj {
+                        self.lower_inst(f, &blk.insts[k], covered, unchecked, viewed, edge_bound)?;
+                    }
+                    self.b.ins().jump(cont, &[]);
+                }
+                self.b.switch_to_block(cont);
+                // What either copy found stays in its copy.
+                self.block_views = views;
+                ii = jj + 1;
                 continue;
             }
             if tail && ii + 1 == blk.insts.len() {
-                self.at(Some(f.op_loc(inst.dest())));
-                self.tail_call(f, inst)?;
+                if !(matches!(inst, MirInst::MatchPayload { dest, .. } if edge_bound.contains(dest))) {
+                    self.at(Some(f.op_loc(inst.dest())));
+                    self.tail_call(f, inst)?;
+                }
+                ii += 1;
                 continue;
             }
-            self.at(Some(f.op_loc(inst.dest())));
-            self.guarded_now = match (covered, inst) {
-                (Some(c), MirInst::Index { array, index, .. } | MirInst::StoreIndex { array, index, .. }) if c.contains(&(*array, *index)) => Some(*array),
-                _ => None,
-            };
-            let r = self.inst(f, inst);
-            self.guarded_now = None;
-            r?;
-            drop_transfer(inst, viewed, &self.lazy_views, &mut self.maybe_dropped);
+            self.lower_inst(f, inst, covered, None, viewed, edge_bound)?;
+            ii += 1;
         }
         self.at(None);
         // A terminator has no site of its own, but its code is its line.
@@ -7602,6 +7691,39 @@ impl<'a> Lower<'a> {
         if !tail {
             self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?;
         }
+        Ok(())
+    }
+
+    /// Lower one op of a block. `covered` are the accesses a loop guard
+    /// checked, `unchecked` the one an element update's check covers
+    /// (both run with no check of their own).
+    fn lower_inst(
+        &mut self,
+        f: &MirFunc,
+        inst: &MirInst,
+        covered: Option<&HashSet<(ValueId, ValueId)>>,
+        unchecked: Option<(ValueId, ValueId)>,
+        viewed: &HashSet<ValueId>,
+        edge_bound: &[ValueId],
+    ) -> Result<(), String> {
+        if let MirInst::MatchPayload { dest, .. } = inst
+            && edge_bound.contains(dest)
+        {
+            return Ok(());
+        }
+        self.at(Some(f.op_loc(inst.dest())));
+        self.guarded_now = match inst {
+            MirInst::Index { array, index, .. } | MirInst::StoreIndex { array, index, .. }
+                if covered.is_some_and(|c| c.contains(&(*array, *index))) || unchecked == Some((*array, *index)) =>
+            {
+                Some(*array)
+            }
+            _ => None,
+        };
+        let r = self.inst(f, inst);
+        self.guarded_now = None;
+        r?;
+        drop_transfer(inst, viewed, &self.lazy_views, &mut self.maybe_dropped);
         Ok(())
     }
 
