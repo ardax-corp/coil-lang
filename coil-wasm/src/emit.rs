@@ -69,6 +69,9 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
     ]
 };
 
+/// Views a body drops one by one after a call ([`Lower::drop_views`]).
+const FEW_VIEWS: usize = 4;
+
 /// The most code one body may have: V8 refuses a function of more than
 /// 7,654,321 bytes.
 const MAX_BODY_BYTES: usize = 6_000_000;
@@ -249,8 +252,8 @@ pub struct Lower<'a> {
     /// dropped when the value is set again or after any call, which may
     /// move the array's storage.
     views: HashMap<ValueId, View>,
-    /// An `i32` local counting the calls made, when the body has views:
-    /// one add per call drops every view.
+    /// An `i32` local counting the calls made, when the body has more than
+    /// [`FEW_VIEWS`] views: one add per call drops every view.
     calls: Option<u32>,
     words: usize,
     site_pc: Option<u32>,
@@ -400,7 +403,10 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let calls = (!views.is_empty()).then(|| alloc(enc::I32, &mut locals));
+        // A few views are dropped one by one (no test on access); many by
+        // the call counter, so a body with many arrays and calls does not
+        // grow by their product.
+        let calls = (views.len() > FEW_VIEWS).then(|| alloc(enc::I32, &mut locals));
         let homes = (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32));
         Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), locals })
     }
@@ -425,8 +431,15 @@ impl<'a> Lower<'a> {
 
     /// Drop every view: a call may have moved an array's storage.
     fn drop_views(&mut self) {
-        if let Some(n) = self.calls {
-            self.c.local_get(n).i32_const(1).i32_add().local_set(n);
+        match self.calls {
+            Some(n) => {
+                self.c.local_get(n).i32_const(1).i32_add().local_set(n);
+            }
+            None => {
+                for view in self.views.values() {
+                    self.c.i32_const(VIEW_NONE).local_set(view.state);
+                }
+            }
         }
     }
 
@@ -436,10 +449,14 @@ impl<'a> Lower<'a> {
     fn take_view(&mut self, array: ValueId, store: bool) {
         let view = self.views[&array];
         let want = if store { VIEW_STORE } else { VIEW_LOAD };
-        let calls = self.calls.expect("a body with views counts its calls");
         self.c.local_get(view.state).i32_const(want).raw(enc::I32_LT_U);
-        self.c.local_get(view.taken).local_get(calls).raw(enc::I32_NE).raw(enc::I32_OR).if_();
-        self.c.local_get(calls).local_set(view.taken);
+        if let Some(calls) = self.calls {
+            self.c.local_get(view.taken).local_get(calls).raw(enc::I32_NE).raw(enc::I32_OR);
+        }
+        self.c.if_();
+        if let Some(calls) = self.calls {
+            self.c.local_get(calls).local_set(view.taken);
+        }
         let sp = self.env.sp;
         self.c.global_get(sp).i32_const(16).i32_sub().local_tee(self.spt).global_set(sp);
         self.get(array);
