@@ -1361,10 +1361,10 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
     // Reachable blocks, and the edges into each block: (branch, which
     // destination). A block any other kind of branch reaches keeps its
     // parameters.
-    let mut seen: HashSet<Block> = HashSet::from([entry]);
+    let mut seen: HashSet<Block> = HashSet::from_iter([entry]);
     let mut work = vec![entry];
-    let mut edges: HashMap<Block, Vec<(Inst, usize)>> = HashMap::new();
-    let mut fixed: HashSet<Block> = HashSet::from([entry]);
+    let mut edges: HashMap<Block, Vec<(Inst, usize)>> = HashMap::default();
+    let mut fixed: HashSet<Block> = HashSet::from_iter([entry]);
     while let Some(b) = work.pop() {
         let Some(inst) = func.layout.last_inst(b) else { continue };
         let simple = matches!(func.dfg.insts[inst], InstructionData::Jump { .. } | InstructionData::Brif { .. });
@@ -1466,7 +1466,7 @@ fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
     use cranelift_codegen::ir::{Block, InstructionData, Value, ValueDef};
     const MAX_HEADER: usize = 12;
     let mut any = false;
-    let mut tried: HashSet<Block> = HashSet::new();
+    let mut tried: HashSet<Block> = HashSet::default();
     // Every operand names its value itself, not an alias of it.
     func.dfg.resolve_all_aliases();
     'again: loop {
@@ -1549,7 +1549,7 @@ fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
             }
             // Each used value becomes a parameter of both targets, which
             // the header passes and code under each target reads.
-            let mut renamed: HashMap<Value, Value> = HashMap::new();
+            let mut renamed: HashMap<Value, Value> = HashMap::default();
             for &u in &used {
                 let ty = func.dfg.value_type(u);
                 let p = func.dfg.append_block_param(inside, ty);
@@ -1692,7 +1692,7 @@ fn segment_shared_math(f: &MirFunc, blk: &compiler::native_mir::MirBlock, ii: us
 /// only ops between that move no array and touch no other element of it.
 /// Keyed by the read's position: the store's position and the array.
 fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &SingleValues, viewed: &HashSet<ValueId>) -> HashMap<usize, (usize, ValueId, GuardView)> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut ii = 0;
     while ii < blk.insts.len() {
         let GuardStep::Access(array, index, view @ (GuardView::Words { store: false } | GuardView::Singles)) = guard_step(f, singles, &blk.insts[ii]) else {
@@ -2629,7 +2629,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         }
         // Range checks a guard decides: `c * iv + k` against a value from
         // outside, with an arm that never returns.
-        let mut checks = HashMap::new();
+        let mut checks = HashMap::default();
         let mut bounds = Vec::new();
         for b in body.iter().filter(|b| **b != header).map(|b| by_id[b]) {
             let Some(Terminator::Br { cond, taken, not_taken }) = &b.term else { continue };
@@ -5236,7 +5236,7 @@ impl<'a> Lower<'a> {
             loop_refills: HashMap::default(),
             loop_blocks: HashSet::default(),
             guarded_now: None,
-            known_arms: HashMap::new(),
+            known_arms: HashMap::default(),
             in_loop: false,
             homes_slot: None,
             anchor_slots: HashMap::default(),
@@ -7942,7 +7942,7 @@ impl<'a> Lower<'a> {
             _ => &[],
         };
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
-        let segments = if machine::native::array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::new() };
+        let segments = if machine::native::array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
         let mut ii = 0;
         while ii < blk.insts.len() {
