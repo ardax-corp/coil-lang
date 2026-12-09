@@ -43,6 +43,7 @@ interpreter's reference capture runs no pass. A body with a `defer` takes them
 | SCCP | `mir/sccp.rs` | `mir_fold` |
 | CSE, copy forwarding, LICM, CSE (`loop_opts`) | `mir/cse.rs`, `mir/destprop.rs`, `mir/licm.rs` | `mir_loop` |
 | Loop interchange, then `loop_opts` again | `mir/interchange.rs` | `mir_loop` |
+| Loop unswitching on invariant flags, then `loop_opts` again | `mir/unswitch.rs` | `mir_loop` |
 | InstCombine, DestProp | `mir/instcombine.rs`, `mir/destprop.rs` | `mir_fold` |
 | IV strength reduction, CSE, GVN | `mir/strength.rs`, `mir/cse.rs` | `mir_loop` |
 | SROA, `phi_sroa` | `mir/sroa.rs`, `mir/phi_sroa.rs` | always |
