@@ -1411,6 +1411,17 @@ impl Checker {
     /// A spawned closure's `use` captures are copied to the thread like its
     /// argument, so each must be `Send` too.
     fn check_spawn_captures_sendable(&mut self, work: Option<&Output>, range: &Range<usize>) {
+        self.check_captures_sendable(work, range, requirements::UseKind::SpawnCapture);
+    }
+
+    /// Each `use` capture of the closure `work` is copied to another
+    /// thread, so it must be `Send`; `kind` names the operation.
+    fn check_captures_sendable(
+        &mut self,
+        work: Option<&Output>,
+        range: &Range<usize>,
+        kind: fn(String) -> requirements::UseKind,
+    ) {
         let Some(Expression::Lambda { captures, .. }) = work.map(|w| w.1.as_ref()) else {
             return;
         };
@@ -1419,8 +1430,20 @@ impl Checker {
                 continue;
             };
             let ty = if scheme.bounds.is_empty() { scheme.ty.clone() } else { self.instantiate_ty(&scheme) };
-            self.require_sendable(requirements::UseKind::SpawnCapture(cap.to_string()), ty, range);
+            self.require_sendable(kind(cap.to_string()), ty, range);
         }
+    }
+
+    /// Whether `ident` calls `signal::on` or `signal::on_each` (by path or
+    /// by a `use` of it): its handler is copied to the signal thread.
+    fn is_signal_handler_call(&self, ident: &str) -> bool {
+        let module = crate::macros::SIGNAL_MODULE;
+        let targets = [self.interned_def(module, "on"), self.interned_def(module, "on_each")];
+        let id = match ident.rsplit_once("::") {
+            Some((m, name)) => self.interned_def(m, name),
+            None => self.local_defs.get(ident).copied(),
+        };
+        id.is_some_and(|id| targets.contains(&Some(id)))
     }
 
     /// `send` / `try_send` copy their value to the channel and `mutex` /
@@ -6395,6 +6418,10 @@ impl Checker {
             range.clone(),
         );
         self.check_thread_value_sendable(&ident, &arg_tys, &range);
+        if self.is_signal_handler_call(&ident) {
+            let handler = flat_args.get(1);
+            self.check_captures_sendable(handler, &range, requirements::UseKind::SignalCapture);
+        }
         // Discharge instantiated trait constraints (or propagate if caller shares the bound).
         self.discharge_call_bounds("", &result, &fresh_constraints, original_scheme.as_ref(), &fresh_mapping, id, &range);
         result
