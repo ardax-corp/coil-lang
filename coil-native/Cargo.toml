@@ -13,6 +13,8 @@ machine = { path = "../machine", default-features = false }
 # is empty there.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 sha2 = "0.10"
+# Fixed-seed maps, so a compile emits the same code every time (#3189).
+rustc-hash = "2"
 # x86-64 and aarch64 always, whatever the host: `coil package --target`
 # builds for either from any host.
 cranelift-codegen = { version = "0.138", features = ["x86", "arm64"] }
