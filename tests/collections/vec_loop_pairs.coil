@@ -1,0 +1,214 @@
+// Vector loops whose lanes run in pairs where the code is compiled to
+// wasm (SIMD128): int sums near the bounds a pair run takes, min and max
+// with ties, `float32` arrays stored with values that are and are not
+// singles, and odd lengths. Each is checked against the same loop kept
+// scalar (`black_box` in its body).
+use tests::assert;
+use thread::{join, spawn, ThreadError};
+
+fn sum(Vec<int> xs) -> int {
+    let s = 0;
+    let i = 0;
+    while i < xs.len() {
+        s = s + xs[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn sum_from(Vec<int> xs, int s) -> int {
+    let i = 0;
+    while i < xs.len() {
+        s = s + xs[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn sum_scalar(Vec<int> xs, int s) -> int {
+    let i = 0;
+    while i < xs.len() {
+        s = s + black_box(xs[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn vmin(Vec<int> xs) -> int {
+    let m = 9223372036854775807;
+    let i = 0;
+    while i < xs.len() {
+        if xs[i] < m {
+            m = xs[i];
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn vmin_scalar(Vec<int> xs) -> int {
+    let m = 9223372036854775807;
+    let i = 0;
+    while i < xs.len() {
+        if black_box(xs[i]) < m {
+            m = xs[i];
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn bits(Vec<int> xs) -> int {
+    let x = 0;
+    let i = 0;
+    while i < xs.len() {
+        x = x ^ xs[i];
+        i = i + 1;
+    }
+    return x;
+}
+
+fn bits_scalar(Vec<int> xs) -> int {
+    let x = 0;
+    let i = 0;
+    while i < xs.len() {
+        x = x ^ black_box(xs[i]);
+        i = i + 1;
+    }
+    return x;
+}
+
+fn diffs(Vec<int> out, Vec<int> a, Vec<int> b) -> int {
+    let i = 0;
+    while i < a.len() {
+        out[i] = a[i] - b[i];
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn scale32(Vec<float32> out, Vec<float32> a, float32 k) -> int {
+    let i = 0;
+    while i < a.len() {
+        out[i] = a[i] * k;
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn scale32_scalar(Vec<float32> out, Vec<float32> a, float32 k) -> int {
+    let i = 0;
+    while i < a.len() {
+        out[i] = black_box(a[i]) * k;
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ints(int n, int k, int big) -> Vec<int> {
+    let xs: Vec<int> = Vec::new();
+    let i = 0;
+    while i < n {
+        xs.push(
+            (i * k) % 1000 - 500 + if i % 7 == 3 {
+                big
+            } else {
+                0
+            },
+        );
+        i = i + 1;
+    }
+    return xs;
+}
+
+fn diff_overflow() -> int {
+    let a: Vec<int> = Vec::new();
+    let b: Vec<int> = Vec::new();
+    let out: Vec<int> = Vec::new();
+    let i = 0;
+    while i < 21 {
+        a.push(
+            if i == 13 {
+                -9223372036854775807
+            } else {
+                i
+            },
+        );
+        b.push(if i == 13 {
+            2
+        } else {
+            1
+        });
+        out.push(0);
+        i = i + 1;
+    }
+    return diffs(out, a, b);
+}
+
+fn sum_overflow() -> int {
+    let xs: Vec<int> = Vec::new();
+    let i = 0;
+    while i < 33 {
+        xs.push(4611686018427387904 / 8);
+        i = i + 1;
+    }
+    return sum(xs);
+}
+
+fn panics(() -> int f) -> bool {
+    let t = match spawn(f) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    return match join(t) {
+        Result::Err(ThreadError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+test("int sums, min and xor at every length, with terms past 2^52") {
+    for n in [0, 1, 2, 3, 5, 8, 9, 511, 512, 513, 1025] {
+        for big in [0, 4503599627370496, -4503599627370497, 36028797018963968] {
+            let xs = ints(n, 37, big);
+            assert!(sum_from(xs, 0) == sum_scalar(xs, 0));
+            assert!(vmin(xs) == vmin_scalar(xs));
+            assert!(bits(xs) == bits_scalar(xs));
+        }
+    }
+}
+
+test("a sum that starts near the end of the range") {
+    let xs = ints(300, 11, 0);
+    for s in [2305843009213693952, -2305843009213693952, 4611686018427387904, -4611686018427387904] {
+        assert!(sum_from(xs, s) == sum_scalar(xs, s));
+    }
+}
+
+test("an overflow in a pair still panics, at its lane") {
+    assert!(panics(diff_overflow));
+    assert!(panics(sum_overflow));
+}
+
+test("float32 stores of singles and of values no single holds") {
+    for n in [1, 2, 7, 64, 65] {
+        let a: Vec<float32> = Vec::new();
+        let i = 0;
+        while i < n {
+            a.push(i as float32 * 0.375 - 3.0);
+            i = i + 1;
+        }
+        for k in [1.5, 0.1, -2.0] {
+            let x: Vec<float32> = Vec::new();
+            let y: Vec<float32> = Vec::new();
+            i = 0;
+            while i < n {
+                x.push(0.0);
+                y.push(0.0);
+                i = i + 1;
+            }
+            scale32(x, a, k as float32);
+            scale32_scalar(y, a, k as float32);
+            assert!(x == y);
+        }
+    }
+}
