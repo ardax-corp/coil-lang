@@ -112,6 +112,9 @@ fn work() {
     defer {
         let _ = println("inner defer");
     }
+    // Ready once every defer is armed: a signal before this would skip
+    // the inner one.
+    let _ = println("ready");
     let i = 0;
     while i >= 0 {
         i += 1;
@@ -123,7 +126,6 @@ fn main() {
     defer {
         let _ = println("outer defer");
     }
-    let _ = println("ready");
     work();
     let _ = println("not reached");
 }
@@ -147,6 +149,8 @@ fn spin() {
     defer {
         let _ = println("spin defer");
     }
+    // Ready once every defer is armed (see above).
+    let _ = println("ready");
     let i = 0;
     while i >= 0 {
         i += 1;
@@ -169,7 +173,6 @@ fn main() {
     defer {
         let _ = println("outer defer");
     }
-    let _ = println("ready");
     work();
     let _ = println("not reached");
 }
