@@ -407,6 +407,29 @@ impl<'a> Runner<'a> {
         Ok(out)
     }
 
+    /// The function at function table index `index`, from the runner's
+    /// active element segments of function indices (what `wasm-ld`
+    /// writes); `None` when no such segment sets it.
+    pub fn table_func(&self, index: u32) -> Option<u32> {
+        let (_, range) = self.sections.iter().find(|(id, _)| *id == SEC_ELEMENT)?;
+        let mut r = Reader { b: &self.bytes[range.clone()], at: 0 };
+        for _ in 0..r.u().ok()? {
+            // Only flags 0 (table 0, an offset, function indices) is read.
+            if r.u().ok()? != 0 {
+                return None;
+            }
+            let at = r.const_expr().ok()?? as u32;
+            let n = r.u32().ok()?;
+            for i in 0..n {
+                let f = r.u32().ok()?;
+                if at.checked_add(i) == Some(index) {
+                    return Some(f);
+                }
+            }
+        }
+        None
+    }
+
     /// The index the next appended function gets.
     pub fn next_func(&self) -> u32 {
         self.func_types.len() as u32

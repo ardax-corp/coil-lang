@@ -129,6 +129,23 @@ impl Code {
         uleb(&mut self.b, u64::from(offset));
         self
     }
+    /// `i64.load` of 8 bytes that may sit anywhere (alignment 1).
+    pub fn i64_load_unaligned(&mut self, offset: u32) -> &mut Self {
+        self.op(0x29).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    pub fn i64_load8_u(&mut self, offset: u32) -> &mut Self {
+        self.op(0x31).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    /// `i64.load32_u` with alignment 1.
+    pub fn i64_load32_u(&mut self, offset: u32) -> &mut Self {
+        self.op(0x35).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
     pub fn i32_load8_u(&mut self, offset: u32) -> &mut Self {
         self.op(0x2d).op(0);
         uleb(&mut self.b, u64::from(offset));
@@ -228,6 +245,10 @@ pub const F64_DIV: u8 = 0xa3;
 pub const I32_WRAP_I64: u8 = 0xa7;
 pub const I64_EXTEND_I32_U: u8 = 0xad;
 pub const I64_SHL: u8 = 0x86;
+pub const I64_SHR_U: u8 = 0x88;
+pub const I64_ROTL: u8 = 0x89;
+pub const I64_MUL: u8 = 0x7e;
+pub const SELECT: u8 = 0x1b;
 pub const F32_DEMOTE_F64: u8 = 0xb6;
 pub const F64_CONVERT_I64_S: u8 = 0xb9;
 pub const F64_PROMOTE_F32: u8 = 0xbb;

@@ -72,7 +72,8 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
     // lower again until nothing more is refused.
     loop {
         let mut callees = callees.clone();
-        let mut next = r.next_func();
+        // The first function appended is `fold_mul` ([`emit::fold_mul_body`]).
+        let mut next = env.fold_mul + 1;
         for (c, why) in callees.iter_mut().zip(&refused) {
             if why.is_none() {
                 c.func = Some(next);
@@ -128,7 +129,8 @@ fn finish(r: &Runner, env: &emit::Env, bodies: &[compiler::native_mir::NativeBod
         }
     };
     let entry_ty = type_of(FuncType { params: vec![enc::I32, enc::I32], results: vec![enc::I64] });
-    let mut out_funcs = Vec::new();
+    let fold_ty = type_of(FuncType { params: vec![enc::I64, enc::I64], results: vec![enc::I64] });
+    let mut out_funcs = vec![(fold_ty, emit::fold_mul_body())];
     let mut table_funcs = Vec::new();
     let mut entries = Vec::new();
     let table_base = r.table_base();
@@ -198,7 +200,12 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
     if word(0) != machine::native::WASM_ABI_VERSION {
         return Err(format!("the runner's compiled-code ABI is version {}, this coil's {}", word(0), machine::native::WASM_ABI_VERSION));
     }
+    let direct = direct_natives(r, word(37) as usize)?;
     Ok(emit::Env {
+        hash_seed: word(32),
+        string: std::array::from_fn(|i| word(33 + i)),
+        direct,
+        fold_mul: r.next_func(),
         helpers,
         ctx_bail: word(1),
         ctx_ret_hi: word(2),
@@ -219,4 +226,35 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
         data_at: u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?,
         sp: r.global("__stack_pointer")?,
     })
+}
+
+/// The host natives compiled code calls straight, by id: the runner's
+/// `COIL_WASM_DIRECT` (`machine::native::WasmDirect`, `n` entries of a
+/// name's address and length and a function table index), each one the
+/// shared tables say is a plain leaf of its arguments whose result is a
+/// number, whose function has the type of a `HostValueFn` (`(heap,
+/// words, count) -> word`).
+fn direct_natives(r: &Runner, n: usize) -> Result<HashMap<u16, u32>, String> {
+    let mut out = HashMap::new();
+    let at = r.global("COIL_WASM_DIRECT")?;
+    let at = r.global_i32.get(at as usize).copied().flatten().ok_or("the runner's `COIL_WASM_DIRECT` has no address")? as u32;
+    let table = r.memory_at(at, 12 * n)?;
+    let word = |i: usize| u32::from_le_bytes(table[i * 4..i * 4 + 4].try_into().expect("four bytes"));
+    let hosts = machine::native::direct_host_natives();
+    let want = FuncType { params: vec![enc::I32, enc::I32, enc::I32], results: vec![enc::I64] };
+    for e in 0..n {
+        let (name_at, name_len, index) = (word(3 * e), word(3 * e + 1) as usize, word(3 * e + 2));
+        let name = r.memory_at(name_at, name_len)?;
+        let Some(id) = std::str::from_utf8(&name).ok().and_then(common::host_native_id) else { continue };
+        let plain = hosts.get(id).is_some_and(|h| h.func.is_some() && !h.guarded && !h.collect && !h.on_machine);
+        if !plain || !common::host_native_is_direct(id) || !common::host_returns_number(id as u64) || id == usize::from(common::MAP_PUT_ID) {
+            continue;
+        }
+        let Some(func) = r.table_func(index) else { continue };
+        let ty = r.func_types.get(func as usize).and_then(|&t| r.types.get(t as usize));
+        if ty == Some(&want) {
+            out.insert(id as u16, func);
+        }
+    }
+    Ok(out)
 }
