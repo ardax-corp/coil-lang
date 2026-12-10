@@ -2,8 +2,10 @@
 
 Coil runs programs as machine code that [Cranelift](https://cranelift.dev) makes
 from their MIR: JIT by default, AOT with `coil package`. Compile-time code, macros,
-`coil debug`, wasm and `--mir` (`--engine mir` under `coil test`) run the same MIR on the interpreter
-([mir-interp.md](mir-interp.md)), which sits on the same ABI.
+`coil debug` and `--mir` (`--engine mir` under `coil test`) run the same MIR on the interpreter
+([mir-interp.md](mir-interp.md)), which sits on the same ABI. On wasm a second
+backend, `coil-wasm`, compiles MIR to WebAssembly on the same ABI and runs
+mixed with the interpreter ([wasm.md](wasm.md), "Compiled code").
 
 ## Using it
 
@@ -26,7 +28,8 @@ release `coil FILE` / `coil run` warns and runs the program on the interpreter; 
 debug build stops with the reason (exit 1) and points at `--mir`, so a backend gap
 fails a test instead of passing slowly. `coil test` and packages never fall back.
 `COIL_NATIVE_REFUSE=a,b` makes the JIT refuse the named bodies, for testing that
-path. A wasm build has none and interprets. Native code finds a panic's location
+path. A wasm build has no Cranelift: it runs `coil-wasm`'s code where the host
+loads it and interprets the rest ([wasm.md](wasm.md)). Native code finds a panic's location
 by span, so an archive or package that runs it keeps byte spans at `-g1`
 (`Pipeline::set_runs_mir`), and so does a direct run.
 
@@ -451,7 +454,9 @@ that waits suspends its fiber back to that loop.
 - A task that never resumes (its scope torn down after a root panic) drops its fiber
   with `force_reset`: native frames have no unwind tables, so what they own leaks.
 - wasm has no fibers: the interpreter parks its frames on the heap there
-  ([mir-interp.md](mir-interp.md)). Native code cannot park.
+  ([mir-interp.md](mir-interp.md)), and compiled wasm code parks its calls
+  through park records ([wasm.md](wasm.md), "Parking, compiled"). Native code
+  cannot park.
 
 [tasks.md](tasks.md) has the scheduler and the semantics.
 
