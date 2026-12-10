@@ -2988,7 +2988,18 @@ impl Plan {
             _ => {
                 let ty = out.expr(root).ty.clone();
                 let t = out.temp("$cowt", ty.clone());
-                let moved = relocate(out, root);
+                let mut moved = relocate(out, root);
+                // A result that may be an object inside an argument is
+                // shared before the unique tests it (#3259): the share below
+                // would wrap the temp's read, after the unique, and the
+                // write would land in the argument's object.
+                // A free function's argument is left as it was: a call such
+                // as `c_fill(buf.bytes(), n)` hands C the buffer itself,
+                // which `Float32Buf::bytes` documents.
+                let named_arg = matches!(&out.expr(stmt).kind, HirKind::Call { callee: Callee::Named { .. } | Callee::Resolved(_), .. });
+                if !named_arg && self.share.iter().any(|&(v, _)| v == root) {
+                    moved = out.push_new(HirKind::Builtin { op: Builtin::Cow { unique: false }, args: vec![moved] }, ty.clone(), span);
+                }
                 let init = if cow_ty(checker, ty.as_ref()) {
                     out.push_new(HirKind::Builtin { op: Builtin::Cow { unique: true }, args: vec![moved] }, ty.clone(), span)
                 } else {
