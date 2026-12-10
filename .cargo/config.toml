@@ -28,3 +28,8 @@ rustflags = ["-C", "link-arg=-Wl,-z,keep-text-section-prefix"]
 # 8 MiB of Linux and macOS.
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-arg=-Wl,--stack,8388608"]
+
+# Every wasm engine coil targets (Node, browsers, wasmtime) runs SIMD128:
+# the runtime's byte scans and lane loops vectorize with it.
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=+simd128"]
