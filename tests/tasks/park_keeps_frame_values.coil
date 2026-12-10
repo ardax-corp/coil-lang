@@ -1,0 +1,172 @@
+// A task that waits deep in its calls, and a generator that yields inside
+// nested loops, keep every value their frames hold across the wait: the
+// loop counters, the sums so far, objects and strings, and the `defer`s
+// armed. Where calls park their frames (wasm, `COIL_NO_FIBERS`), each
+// frame leaves its words and comes back to the op it waited at
+// (docs/internals/wasm.md, "Compiled code").
+use tests::assert;
+use task::{scope, Scope, Channel};
+
+static let LOG: int = 0;
+
+fn push(int d) {
+    LOG = LOG * 10 + d;
+}
+
+fn take(Channel<int> ch) -> int {
+    return match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+class Acc {
+    pub sum: int,
+    pub names: Vec<string>,
+}
+
+// Waits once per inner trip, with live values in both loops.
+fn rows(Channel<int> ch, int n) -> int {
+    let acc = new Acc(0, Vec::new());
+    let i = 0;
+    while i < n {
+        let row = i * 100;
+        let j = 0;
+        while j < 2 {
+            let v = take(ch);
+            acc.sum = acc.sum + row + j * 10 + v;
+            j = j + 1;
+        }
+        acc.names.push("row {i}");
+        i = i + 1;
+    }
+    return acc.sum * 10 + acc.names.len();
+}
+
+fn outer(Channel<int> ch) -> int {
+    let before = 7;
+    let r = rows(ch, 3);
+    return before * 100000 + r;
+}
+
+fn guarded(Channel<int> ch) -> int {
+    defer {
+        push(1);
+    }
+    let a = take(ch);
+    push(2);
+    let b = take(ch);
+    return a + b;
+}
+
+gen fn grid(int n) -> int {
+    let label = "cell";
+    let i = 0;
+    while i < n {
+        let j = 0;
+        while j < n {
+            if label.len() == 4 {
+                yield i * 10 + j;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+gen fn armed() -> int {
+    defer {
+        push(5);
+    }
+    yield 1;
+    yield 2;
+    return 0;
+}
+
+test("a task waits in nested calls and loops and keeps its values") {
+    let ch: Channel<int> = task::channel(1);
+    let got = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) => outer(ch));
+        let k = 1;
+        while k <= 6 {
+            task::yield_now();
+            let _ = ch.send(k);
+            k = k + 1;
+        }
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    // Rows 0, 100 and 200 twice, 10 once a row, and 1 + ... + 6.
+    assert!(got == Result::Ok(7 * 100000 + (600 + 30 + 21) * 10 + 3));
+}
+
+test("a closure that waits keeps its caller's loop going") {
+    let ch: Channel<int> = task::channel(1);
+    let got = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) {
+            let f = fn (int m) use (ch) => take(ch) * m;
+            let total = 0;
+            let m = 1;
+            while m <= 3 {
+                total = total + f(m);
+                m = m + 1;
+            }
+            total
+        });
+        let k = 1;
+        while k <= 3 {
+            task::yield_now();
+            let _ = ch.send(k);
+            k = k + 1;
+        }
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    assert!(got == Result::Ok(1 + 4 + 9));
+}
+
+test("a defer armed before a wait runs after it") {
+    LOG = 0;
+    let ch: Channel<int> = task::channel(1);
+    let got = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) => guarded(ch));
+        task::yield_now();
+        let _ = ch.send(3);
+        task::yield_now();
+        let _ = ch.send(4);
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    assert!(got == Result::Ok(7));
+    assert!(LOG == 21);
+}
+
+test("a generator yields from nested loops") {
+    let g = grid(3);
+    let seen = "";
+    let n = 0;
+    while n < 9 {
+        let v = resume g;
+        seen = seen + " " + v.show();
+        n = n + 1;
+    }
+    assert!(seen == " 0 1 2 10 11 12 20 21 22");
+}
+
+test("a loop that leaves a generator early closes it and runs its defer") {
+    LOG = 0;
+    let first = 0;
+    for v in armed() {
+        first = v;
+        break;
+    }
+    assert!(first == 1);
+    assert!(LOG == 5);
+}

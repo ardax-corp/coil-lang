@@ -446,6 +446,12 @@ pub const NO_SITE: u64 = u32::MAX as u64;
 /// [`NativeCtx::bail`] of a call that is unwinding (`1`: a helper stopped it).
 pub const BAIL_PANIC: u64 = 2;
 
+/// [`NativeCtx::bail`] of a call that parked ([`NativeCtx::parked`] holds
+/// its frames): not a panic. Each frame on the way out sees a flag, as it
+/// would for a panic, and leaves its own state with the callee's instead
+/// of unwinding.
+pub const BAIL_PARKED: u64 = 3;
+
 /// Byte offsets of [`NativeCtx::statics`] and [`NativeCtx::statics_len`].
 pub const NATIVE_CTX_STATICS: i32 = std::mem::offset_of!(NativeCtx, statics) as i32;
 pub const NATIVE_CTX_STATICS_LEN: i32 = std::mem::offset_of!(NativeCtx, statics_len) as i32;
@@ -463,7 +469,10 @@ pub const NATIVE_CTX_BAIL: i32 = 0;
 /// span `[lo, hi)` and an object header's count; the heap's unit enums;
 /// a header's flags; what inline allocation reads (the context's counts
 /// and cursors, [`crate::memory::HeapCounts`] and
-/// [`crate::memory::Bump`] offsets); then [`WASM32_LAYOUT`].
+/// [`crate::memory::Bump`] offsets); what compiled parking reads (the
+/// context's `park`, `parked`, `resume`, `resume_word`, `resume_how`,
+/// `gen_homes` and `gen_mask`); the context's `calls`; then
+/// [`WASM32_LAYOUT`].
 /// `coil package --target wasm32-wasip1` reads it from the runner, so
 /// the offsets are the wasm32 build's, not the packaging host's
 /// (`docs/internals/wasm.md`, "Compiled code").
@@ -493,6 +502,14 @@ pub const WASM_ABI: [u32; WASM_ABI_HEAD + WASM_LAYOUT_LEN] = {
         BUMP_FREE as u32,
         BUMP_FREE_LINK as u32,
         BUMP_BYTES as u32,
+        std::mem::offset_of!(NativeCtx, park) as u32,
+        std::mem::offset_of!(NativeCtx, parked) as u32,
+        std::mem::offset_of!(NativeCtx, resume) as u32,
+        std::mem::offset_of!(NativeCtx, resume_word) as u32,
+        std::mem::offset_of!(NativeCtx, resume_how) as u32,
+        std::mem::offset_of!(NativeCtx, gen_homes) as u32,
+        std::mem::offset_of!(NativeCtx, gen_mask) as u32,
+        NATIVE_CTX_CALLS as u32,
     ];
     let mut out = [0; WASM_ABI_HEAD + WASM_LAYOUT_LEN];
     let mut i = 0;
@@ -543,7 +560,7 @@ pub fn wasm_layout() -> [u32; WASM_LAYOUT_LEN] {
 }
 
 /// Words of [`WASM_ABI`] before [`WASM32_LAYOUT`].
-pub const WASM_ABI_HEAD: usize = 24;
+pub const WASM_ABI_HEAD: usize = 32;
 
 /// Words of [`wasm_layout`].
 pub const WASM_LAYOUT_LEN: usize = 19;
@@ -557,7 +574,7 @@ pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 16, 20, 12, 38, 0
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
-pub const WASM_ABI_VERSION: u32 = 2;
+pub const WASM_ABI_VERSION: u32 = 3;
 
 /// Image words [`coil_native_inline_image`] writes at most.
 pub const WASM_IMAGE_WORDS: usize = 8;
@@ -962,32 +979,6 @@ fn stack_limit_at(sp: u64) -> u64 {
 pub fn parks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(target_family = "wasm") || *ON.get_or_init(|| std::env::var_os("COIL_NO_FIBERS").is_some())
-}
-
-thread_local! {
-    static IN_CHILD_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether this thread runs a child task's call, which may park
-/// ([`parks`]): compiled wasm code, which cannot park, stays out of it and
-/// the interpreter runs the task (`docs/internals/wasm.md`, "Compiled code").
-pub fn in_child_task() -> bool {
-    IN_CHILD_TASK.with(std::cell::Cell::get)
-}
-
-/// [`in_child_task`] while it lives.
-pub(crate) struct ChildTask(bool);
-
-impl ChildTask {
-    pub(crate) fn enter(child: bool) -> Self {
-        Self(IN_CHILD_TASK.with(|c| c.replace(child)))
-    }
-}
-
-impl Drop for ChildTask {
-    fn drop(&mut self) {
-        IN_CHILD_TASK.with(|c| c.set(self.0));
-    }
 }
 
 /// [`NativeCtx::park`]: the call yielded.
@@ -2832,6 +2823,176 @@ pub unsafe extern "C" fn coil_native_call_pc(ctx: *mut NativeCtx, pc: u64, args:
     unsafe { call_pc(ctx, pc, std::slice::from_raw_parts(args, n as usize)) }
 }
 
+/// A call of function value `callee` on the `n` words at `args` from
+/// compiled wasm code, as the interpreter's `CallIndirect` makes it: a
+/// body the value names runs as a direct call ([`call_pc`]), so a wait or
+/// a yield in it parks with the caller's frames; anything else goes
+/// through the runtime ([`coil_native_call_value`]).
+///
+/// # Safety
+/// `ctx` is the call's live context and `args` holds `n` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_call_apply(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, dicts: u64) -> u64 {
+    // SAFETY: as this function's.
+    unsafe {
+        match apply_value(ctx, callee, args, n, dicts) {
+            Applied::Value(w) => return w,
+            Applied::Call { pc, args: words } => {
+                if let Some(e) = entry_of(ctx, pc as u64)
+                    && words.len() >= usize::from(e.reads)
+                {
+                    let mut ws: Vec<u64> = words.iter().map(|v| v.bits()).collect();
+                    ws.resize(ws.len().max(usize::from(e.arity)), 0);
+                    return call_pc(ctx, pc as u64, &ws);
+                }
+            }
+            Applied::Other => {}
+        }
+        coil_native_call_value(ctx, callee, args, n, dicts)
+    }
+}
+
+/// The first word of a park record of compiled wasm code
+/// ([`coil_native_park_frame`]).
+pub const PARK_MAGIC: u64 = u64::from_le_bytes(*b"COILPARK");
+/// Words of a park record before the frame's own: the magic, the frame's
+/// word count, the park site, the body's entry id, the callee's parked
+/// state and the function that frees it.
+pub const PARK_HEAD: usize = 6;
+/// Where a park record holds its park site.
+pub const PARK_SITE: usize = 2;
+
+fn park_layout(words: u64) -> std::alloc::Layout {
+    std::alloc::Layout::array::<u64>(PARK_HEAD + words as usize).expect("a park record fits")
+}
+
+/// Whether `state`, a parked call's, is a park record of compiled wasm
+/// code rather than the interpreter's.
+///
+/// # Safety
+/// `state` is null or a parked call's state.
+pub unsafe fn is_park_record(state: *const std::ffi::c_void) -> bool {
+    !state.is_null() && unsafe { *state.cast::<u64>() } == PARK_MAGIC
+}
+
+/// A zeroed park record with room for `words` words of a compiled frame.
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_native_park_new(words: u64) -> u64 {
+    let layout = park_layout(words);
+    // SAFETY: the layout has a size.
+    let rec = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<u64>();
+    if rec.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: just allocated with room for the head.
+    unsafe {
+        *rec = PARK_MAGIC;
+        *rec.add(1) = words;
+    }
+    rec as usize as u64
+}
+
+/// A compiled frame parks at `site`: its record `rec` ([`coil_native_park_new`],
+/// `0`: a new one of `words` words) takes the callee's parked state, if
+/// any, and becomes the call's; the frame stores its words past
+/// [`PARK_HEAD`] and returns. `pc` is the body's entry id, which its
+/// resume checks.
+///
+/// # Safety
+/// `ctx` is the call's live context; `rec` is `0` or a record of `words` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_park_frame(ctx: *mut NativeCtx, rec: u64, words: u64, site: u64, pc: u64) -> u64 {
+    let rec = if rec == 0 { coil_native_park_new(words) } else { rec };
+    let r = rec as usize as *mut u64;
+    // SAFETY: as this function's.
+    unsafe {
+        let c = &mut *ctx;
+        *r.add(PARK_SITE) = site;
+        *r.add(3) = pc;
+        *r.add(4) = std::mem::replace(&mut c.parked, std::ptr::null_mut()) as usize as u64;
+        *r.add(5) = c.park_free.take().map_or(0, |f| f as usize as u64);
+        c.parked = r.cast();
+        c.park_free = Some(free_park_record);
+        if c.park != 0 {
+            c.park_kind = std::mem::take(&mut c.park);
+        }
+        c.bail = BAIL_PARKED;
+    }
+    rec
+}
+
+/// Free a park record that will not run again, with the callee's state.
+unsafe fn free_park_record(state: *mut std::ffi::c_void) {
+    let r = state.cast::<u64>();
+    // SAFETY: a record [`coil_native_park_frame`] filled.
+    unsafe {
+        let callee = *r.add(4) as usize as *mut std::ffi::c_void;
+        let free = *r.add(5) as usize;
+        if !callee.is_null() && free != 0 {
+            let free: unsafe fn(*mut std::ffi::c_void) = std::mem::transmute(free);
+            free(callee);
+        }
+        coil_native_park_drop(r as usize as u64);
+    }
+}
+
+/// Free park record `rec` alone (its callee's state went on).
+///
+/// # Safety
+/// `rec` is a record of [`coil_native_park_new`] that runs no more.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_park_drop(rec: u64) {
+    let r = rec as usize as *mut u64;
+    // SAFETY: as this function's.
+    unsafe { std::alloc::dealloc(r.cast(), park_layout(*r.add(1))) };
+}
+
+/// At the entry of compiled body `pc` that may park, when the call
+/// resumes: its park record, whose callee's state the call goes on with
+/// ([`NativeCtx::resume`] from here on); `0` when the state is the
+/// interpreter's (the body ran there, past its stack budget), or when it
+/// is another body's (a bail).
+///
+/// # Safety
+/// `ctx` is the call's live context, resuming.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_park_take(ctx: *mut NativeCtx, pc: u64) -> u64 {
+    // SAFETY: as this function's.
+    unsafe {
+        let c = &mut *ctx;
+        if !is_park_record(c.resume) {
+            return 0;
+        }
+        let r = c.resume.cast::<u64>();
+        if *r.add(3) != pc {
+            return bail(ctx);
+        }
+        c.resume = *r.add(4) as usize as *mut std::ffi::c_void;
+        *r.add(4) = 0;
+        *r.add(5) = 0;
+        r as usize as u64
+    }
+}
+
+/// At the op a compiled frame parked at, resumed: how it goes on
+/// (`RESUME_*`); a close or a cancel arms the unwind.
+///
+/// # Safety
+/// `ctx` is the call's live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_park_how(ctx: *mut NativeCtx) -> u64 {
+    // SAFETY: as this function's.
+    unsafe {
+        let how = (*ctx).resume_how;
+        match how {
+            RESUME_CLOSE => raise_close(ctx),
+            RESUME_CANCEL => raise_cancel(ctx),
+            _ => {}
+        }
+        how
+    }
+}
+
 /// The entry of the body with entry id `pc` in the code `ctx` runs.
 ///
 /// # Safety
@@ -3858,6 +4019,9 @@ pub(crate) fn run_pads(
         ctx.has_finalizers = u64::from(env.has_finalizers);
         ctx.statics = env.statics;
         ctx.statics_len = env.statics_len as u64;
+        // A pad's calls reach the program's other bodies as any call's do
+        // (compiled wasm code's calls of interpreted ones, `call_pc`).
+        ctx.code = env.code;
         let mut trace = Vec::new();
         ctx.trace = &mut trace;
         let mut message = String::new();

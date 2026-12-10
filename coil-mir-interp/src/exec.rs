@@ -21,10 +21,18 @@ use crate::{Body, reg};
 pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> u64 {
     // SAFETY: as this function's.
     unsafe {
+        let body = &*((*ctx).entry_data as *const Body);
         if !(*ctx).resume.is_null() {
+            // Compiled code (a wasm package's) parked it: go on there.
+            if rt::is_park_record((*ctx).resume) {
+                let Some(native) = body.native else {
+                    rt::coil_native_unwind(ctx, TRAP_HELPER, u64::from(body.entry_site));
+                    return 0;
+                };
+                return native(ctx, args);
+            }
             return resume(ctx);
         }
-        let body = &*((*ctx).entry_data as *const Body);
         // A body that returns more than two words is entered only by a
         // direct call: the entry has no place for its words 3.., so it
         // panics rather than give the runtime part of the result (as
@@ -84,56 +92,74 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
         act.unlink();
         if act.parked {
             act.parked = false;
-            (*ctx).parked = Box::into_raw(Box::new(act)).cast();
+            (*ctx).parked = Box::into_raw(Box::new(Parked { tag: 0, act })).cast();
             (*ctx).park_free = Some(free_parked);
+            // Not a panic: a compiled caller leaves its frame with this one.
+            (*ctx).bail = rt::BAIL_PARKED;
         } else {
             act.release();
         }
     }
 }
 
+/// A parked activation: `tag` is never [`rt::PARK_MAGIC`], which marks
+/// compiled code's park records.
+#[repr(C)]
+struct Parked {
+    tag: u64,
+    act: Activation,
+}
+
 /// Drop a parked activation that will not run again.
 unsafe fn free_parked(state: *mut std::ffi::c_void) {
     // SAFETY: what [`finish`] boxed.
-    drop(unsafe { Box::from_raw(state.cast::<Activation>()) });
+    drop(unsafe { Box::from_raw(state.cast::<Parked>()) });
 }
 
 /// Go on with the activation `ctx` resumes.
 unsafe fn resume(ctx: *mut NativeCtx) -> u64 {
     // SAFETY: what [`finish`] boxed, and the op it parked at.
     unsafe {
-        let mut act = *Box::from_raw((*ctx).resume.cast::<Activation>());
+        let mut act = Box::from_raw((*ctx).resume.cast::<Parked>()).act;
         (*ctx).resume = std::ptr::null_mut();
         act.ctx = ctx;
         act.link();
-        let out = match (*ctx).resume_how {
-            rt::RESUME_CLOSE => {
-                act.rerun_op = false;
-                rt::raise_close(ctx);
-                unwind(&raw mut act, TRAP_HELPER)
-            }
-            rt::RESUME_CANCEL => {
-                act.rerun_op = false;
-                rt::raise_cancel(ctx);
-                unwind(&raw mut act, TRAP_HELPER)
-            }
-            rt::RESUME_RETRY => {
-                act.rerun = true;
-                run::<false>(&raw mut act)
-            }
-            _ => {
-                let word = (*ctx).resume_word;
-                if std::mem::take(&mut act.rerun_op) {
-                    act.send = Some(word);
-                    act.rerun = true;
-                } else {
-                    let top = act.frames.last().expect("a parked frame");
-                    let f = &(*top.body).mir;
-                    let dest = f.blocks[top.block as usize].insts[top.ip as usize].dest();
-                    let regs = act.regs.as_mut_ptr().add(top.base);
-                    set_word(f, regs, dest, word);
+        let out = if let Some(callee) = act.callee.take() {
+            // It parked in compiled code it called: that call runs again
+            // and goes on with the callee's state, which takes the resume.
+            (*ctx).resume = callee.into_raw();
+            act.rerun = true;
+            run::<false>(&raw mut act)
+        } else {
+            match (*ctx).resume_how {
+                rt::RESUME_CLOSE => {
+                    act.rerun_op = false;
+                    rt::raise_close(ctx);
+                    unwind(&raw mut act, TRAP_HELPER)
                 }
-                run::<false>(&raw mut act)
+                rt::RESUME_CANCEL => {
+                    act.rerun_op = false;
+                    rt::raise_cancel(ctx);
+                    unwind(&raw mut act, TRAP_HELPER)
+                }
+                rt::RESUME_RETRY => {
+                    act.rerun = true;
+                    run::<false>(&raw mut act)
+                }
+                _ => {
+                    let word = (*ctx).resume_word;
+                    if std::mem::take(&mut act.rerun_op) {
+                        act.send = Some(word);
+                        act.rerun = true;
+                    } else {
+                        let top = act.frames.last().expect("a parked frame");
+                        let f = &(*top.body).mir;
+                        let dest = f.blocks[top.block as usize].insts[top.ip as usize].dest();
+                        let regs = act.regs.as_mut_ptr().add(top.base);
+                        set_word(f, regs, dest, word);
+                    }
+                    run::<false>(&raw mut act)
+                }
             }
         };
         finish(act, ctx);
@@ -187,11 +213,10 @@ thread_local! {
 }
 
 /// Whether compiled code may run a call here: not past its stack budget
-/// ([`coil_native_interp_pc`]) and not in a child task, whose calls may
-/// park, which compiled code cannot (until compiled parking).
+/// ([`coil_native_interp_pc`]).
 #[inline(always)]
 fn native_ok() -> bool {
-    !NO_NATIVE.get() && !rt::in_child_task()
+    !NO_NATIVE.get()
 }
 
 /// From compiled code (a wasm package's) past its stack budget: run the body
@@ -352,9 +377,17 @@ unsafe fn unwind(act: *mut Activation, code: u64) -> u64 {
     // SAFETY: the running activation.
     unsafe {
         let ctx = (*act).ctx;
-        if (*ctx).park != 0 {
-            // No unwind: the frames stay, for a resume.
-            (*ctx).park_kind = std::mem::take(&mut (*ctx).park);
+        if (*ctx).park != 0 || !(*ctx).parked.is_null() {
+            // No unwind: the frames stay, for a resume. Parked in compiled
+            // code the top frame called: its state goes with them.
+            if (*ctx).park != 0 {
+                (*ctx).park_kind = std::mem::take(&mut (*ctx).park);
+            }
+            if !(*ctx).parked.is_null() {
+                let state = std::mem::replace(&mut (*ctx).parked, std::ptr::null_mut());
+                let free = (*ctx).park_free.take().expect("a parked call names its engine's hooks");
+                (*act).callee = Some(crate::frame::Callee::new(state, free));
+            }
             (*ctx).bail = 0;
             (*act).parked = true;
             return 0;

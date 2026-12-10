@@ -79,6 +79,17 @@ impl Code {
     pub fn br_if(&mut self, depth: u32) -> &mut Self {
         self.op_u(0x0d, u64::from(depth))
     }
+    /// `br_table`: branch to `labels[i]` for the `i32` on the stack, past
+    /// them to `default`.
+    pub fn br_table(&mut self, labels: &[u32], default: u32) -> &mut Self {
+        self.b.push(0x0e);
+        uleb(&mut self.b, labels.len() as u64);
+        for &l in labels {
+            uleb(&mut self.b, u64::from(l));
+        }
+        uleb(&mut self.b, u64::from(default));
+        self
+    }
     pub fn ret(&mut self) -> &mut Self {
         self.op(0x0f)
     }

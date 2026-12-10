@@ -137,12 +137,27 @@ the interpreter;
   interpreted body through `coil_native_call_pc`. A panic in a compiled body
   with `defer`s hands its homes to the body's cleanup pad, which runs on the
   interpreter (`coil_native_defer_pc`).
-- **Child tasks run interpreted.** A child task's wait parks its frames
-  (`machine::native::parks`), which compiled frames cannot do until compiled
-  parking: while the scheduler runs a child task
-  (`machine::native::in_child_task`), the interpreter's entry and its direct
-  calls keep to the interpreter. The root task, which never parks, runs
-  compiled code.
+- **Parking, compiled.** Generators and tasks park their calls on the
+  heap here (`machine::native::parks`), and compiled frames park as the
+  interpreter's do (`coil-wasm/src/park.rs`). A body *may park* when it
+  yields, waits (a host native that is not a leaf), resumes a generator,
+  makes an indirect call, or calls a body that may park or that runs on the
+  interpreter; each such op starts a block of its own. A call that parks
+  sets `NativeCtx::park` (or leaves `parked` set, `bail` at `BAIL_PARKED`):
+  each compiled frame on the way out stores every value and its homes in a
+  park record (`coil_native_park_frame`), which takes its callee's state,
+  and returns; the interpreter keeps a compiled callee's state with its
+  frames. A resume enters the outermost frame again: the entry takes its
+  record (`coil_native_park_take`), reloads the values and goes to the op
+  it parked at through the header of each loop the op is in (`br_table`
+  on the site), so the flow stays reducible. There a call runs again and
+  its callee goes on with its own state; the op that parked takes how the
+  resume goes on (`coil_native_park_how`: a word, a retry, or the unwind
+  of a close or a cancel). Indirect calls enter the value's body as a
+  direct call (`coil_native_call_apply`), so a wait in a closure parks too.
+  A call that may park is never a tail call. Before a yield, a generator
+  with counted homes copies them into its park record and names them in
+  `gen_homes`, as native code names its frame's.
 - **Stack.** An engine's stack overflow cannot be caught by the program, so
   compiled code keeps a budget, `coil_wasm::STACK_BUDGET` (256 KiB, under
   wasmtime's default 512 KiB), from which each call takes an estimate of its
@@ -168,8 +183,8 @@ the interpreter;
   packaging places first, at the end of the runner's initial memory (the
   package follows it): its address is known when the code is compiled
   (`coil_wasm::TABLE_DATA`).
-- **Not compiled yet** (they run on the interpreter): generators and task
-  waits (compiled parking, a later step), results and lane elements of more
+- **Not compiled yet** (they run on the interpreter): generators that
+  return two words, results and lane elements of more
   than two words, bodies with no entry id and their callers, and calls of a
   `drop`. Across `examples/` and `examples/perf/`, 97% of bodies compile;
   `COIL_WASM_REFUSALS=1` names the rest.

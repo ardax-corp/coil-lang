@@ -46,13 +46,42 @@ pub(crate) struct Activation {
     pub(crate) rerun_op: bool,
     /// What the resumer sent to an op that runs again.
     pub(crate) send: Option<u64>,
+    /// Parked in compiled code the top frame called: that code's state.
+    pub(crate) callee: Option<Callee>,
     site_record: [u64; 4],
+}
+
+/// A parked call's state another engine left (compiled code's park record),
+/// freed with its own function unless a resume takes it.
+pub(crate) struct Callee {
+    state: *mut c_void,
+    free: unsafe fn(*mut c_void),
+}
+
+impl Callee {
+    pub(crate) fn new(state: *mut c_void, free: unsafe fn(*mut c_void)) -> Self {
+        Self { state, free }
+    }
+
+    /// The state, for a resume, which frees it.
+    pub(crate) fn into_raw(self) -> *mut c_void {
+        let state = self.state;
+        std::mem::forget(self);
+        state
+    }
+}
+
+impl Drop for Callee {
+    fn drop(&mut self) {
+        // SAFETY: it never runs again.
+        unsafe { (self.free)(self.state) };
+    }
 }
 
 impl Activation {
     pub(crate) fn new(ctx: *mut NativeCtx) -> Self {
         let (frames, regs, scratch) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-        Self { ctx, frames, regs, scratch, locals: Vec::new(), parked: false, rerun: false, rerun_op: false, send: None, site_record: [0; 4] }
+        Self { ctx, frames, regs, scratch, locals: Vec::new(), parked: false, rerun: false, rerun_op: false, send: None, callee: None, site_record: [0; 4] }
     }
 
     /// Link this activation's call-site record into the context, for as
