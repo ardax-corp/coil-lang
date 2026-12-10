@@ -240,3 +240,11 @@ Open items are Linear issues in the Known limitations project; investigation iss
 COI-199 and COI-201 closed: sequential RSS is mapped `.text`, not `Heap::alloc`. TLS and crypto are no longer linked into this binary (userland [coil-tls](https://github.com/ardax-corp/coil-tls) / [coil-crypto](https://github.com/ardax-corp/coil-crypto)). Calendar/format time is userland [coil-time](https://github.com/ardax-corp/coil-time); process clocks are virtual `clock` HostInvoke **121–123** (`clock_wall_nanos` / `clock_mono_nanos` / `clock_sleep_ms`). `PI`/`E`/`TAU` are coil-stdlib `num`.
 
 Most items have no inline `TODO`/`FIXME` — knowledge lives here and in [.claude/skills/coil-contributor/reference.md](../../.claude/skills/coil-contributor/reference.md). Update this file when closing a limitation.
+
+## WebAssembly compiled code (#3167)
+
+| Issue | Detail | Linear |
+|-------|--------|--------|
+| Bodies left to the interpreter | Packaged wasm programs and the playground run `coil-wasm`'s code mixed with the MIR interpreter, which runs what the emitter refuses: generators that return two words, results and lane elements of more than two words, bodies with no entry id and their callers, and calls of a `drop` (`docs/internals/wasm.md`, "Not compiled yet"). `COIL_WASM_REFUSALS=1` names them. | — |
+| Scalar element loops | A plain loop of element loads and stores (not a `VecLoop`) runs about 7x slower than native code under V8: its optimizing tier keeps the loop's values in stack slots. The code it is given is as tight as the native backend's; vector loops (SIMD128) run within about 2x of native. | — |
+| Hosts | Compiled code needs a host that runs SIMD128 (every current browser engine, Node, wasmtime). In `coil.wasm` it also needs the host to load the module (`/.coil-wasm-code`, wasm.md "Compiled code in the playground"); other WASI hosts interpret. | — |

@@ -508,6 +508,7 @@ dependencies = [
  "coil-host",
  "coil-mir-interp",
  "coil-native",
+ "coil-wasm",
  "common",
  "compiler",
  "comptime",

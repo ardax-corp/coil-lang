@@ -22,7 +22,7 @@ Release builds publish it as `coil-wasm32-wasip1.wasm` (edge and `v*` tags).
 
 | Area | On wasm |
 |------|---------|
-| Engine | The MIR interpreter runs programs, `coil test` and comptime: no native code, and no fibers, so generators and tasks park their frames on the heap ([mir-interp.md](mir-interp.md), step 7). A `.ccoil` holds every body's MIR. |
+| Engine | The MIR interpreter runs comptime, and programs and `coil test` unless the host loads compiled code ("Compiled code in the playground" below): no native code, and no fibers, so generators and tasks park their frames on the heap ([mir-interp.md](mir-interp.md), step 7). A `.ccoil` holds every body's MIR. |
 | `Value` | The word is a `u64`, not a pointer: wasm32 pointers are 32 bits, and ints and floats need all 64. `Value::bits()` reads the whole word on every target; build a `Value` from a `u64` with `Value::from(u64)`, never through `as *mut u8`. |
 | FFI | No dynamic libraries: `machine/src/ffi/nolib.rs` stands in for libffi and libloading. `extern` declarations compile; loading a library or calling through FFI fails with `FfiError::Unsupported`. |
 | Threads | No OS threads (no `atomics` target feature). The reactor starts no workers (`reactor::NO_THREADS`): `join`, a `recv` on an empty channel and the end of `main` run queued `thread::spawn` jobs on the current thread. A spawned thread therefore runs when something waits for it, not at once; output interleaving differs from native. A wait nothing can satisfy fails (`JoinFailed`, `Disconnected`) instead of hanging. Auto-par runs sequentially. |
@@ -217,6 +217,26 @@ the interpreter;
   packaging places first, at the end of the runner's initial memory (the
   package follows it): its address is known when the code is compiled
   (`coil_wasm::TABLE_DATA`).
+- **Compiled code in the playground.** `coil` built for wasm compiles a
+  program's bodies too (`coil FILE`, `coil run`, and `coil test`, whose
+  default engine there is then native), into a module of their own
+  (`coil_wasm::compile_standalone`) rather than one merged into a runner.
+  The module imports what it needs from the running `coil` instance:
+  `env.memory`, `env.__indirect_function_table`, the globals
+  `env.__stack_pointer` and `env.table_base`, every `coil_native_*` helper
+  by name, and each host native it calls straight as `direct.<table index>`
+  (the function at that index of `coil`'s table). `coil.wasm` exports a
+  growable table and its stack pointer for this (`build.rs`). Its data sits
+  in a buffer `coil` allocates (and keeps), so its address is known when the
+  code is compiled. The handshake goes through a file only such a host
+  provides, `/.coil-wasm-code` (`coil_wasm::loader`): `coil` writes the
+  number of entry functions (a little-endian `u32`) and the module, the host
+  grows the table, instantiates the module with its entries at the old end
+  and answers with that index (an `i32`, `-1` when it did not load), and the
+  program runs mixed with the interpreter as a package does. A host without
+  the file, or `COIL_WASM_CODEGEN=0`, interprets. The website's
+  `run-coil.mjs` is such a host; it compiles the module synchronously,
+  which browsers allow in a Web Worker.
 - **Not compiled yet** (they run on the interpreter): generators that
   return two words, results and lane elements of more
   than two words, bodies with no entry id and their callers, and calls of a

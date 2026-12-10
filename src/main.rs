@@ -533,6 +533,21 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
     }
     #[cfg(target_family = "wasm")]
     let _ = key;
+    #[cfg(target_family = "wasm")]
+    if !RUN_ON_MIR.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, pcs)
+    {
+        let program = coil_mir_interp::prepare_mixed(bodies, pcs, &entries, sites);
+        // A body the interpreter refuses runs compiled, if it is.
+        let mut complete = true;
+        for (name, why) in program.refused.iter().filter(|(name, _)| pcs.get(name).is_none_or(|pc| !entries.contains_key(pc))) {
+            eprintln!("error: `{name}` cannot run: {why}");
+            complete = false;
+        }
+        std::mem::forget(program.keep);
+        machine::native::install_for_next_run(program.entries, program.sites, complete);
+        return;
+    }
     let program = coil_mir_interp::prepare(bodies, pcs);
     for (name, why) in &program.refused {
         eprintln!("error: `{name}` cannot run: {why}");

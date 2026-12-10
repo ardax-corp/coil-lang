@@ -106,9 +106,14 @@ impl Engine {
     }
 
     /// What runs a suite unless asked otherwise: native code where there
-    /// is any.
+    /// is any, on wasm compiled code where the host loads it
+    /// (`coil_wasm::loader`).
     pub fn host_default() -> Self {
-        if cfg!(target_family = "wasm") { Self::Mir } else { Self::Native }
+        #[cfg(target_family = "wasm")]
+        if !coil_wasm::loader::available() {
+            return Self::Mir;
+        }
+        Self::Native
     }
 
     /// Open the capture this engine runs from at `level`: at `-O 0` the
@@ -137,6 +142,21 @@ fn native_code(pipeline: &Pipeline, file: &str, engine: Engine, coverage: bool) 
 fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBody>, file: &str, engine: Engine) -> Option<Arc<machine::native::NativeCode>> {
     let debug = pipeline.program_debug_full();
     let pcs = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+    #[cfg(target_family = "wasm")]
+    if engine != Engine::Mir
+        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, &pcs)
+    {
+        let program = coil_mir_interp::prepare_mixed(bodies, &pcs, &entries, sites);
+        // A body the interpreter refuses runs compiled, if it is.
+        let refused: Vec<_> = program.refused.iter().filter(|(name, _)| pcs.get(name).is_none_or(|pc| !entries.contains_key(pc))).collect();
+        inventory(&format!("file\t{file}\t{}\t{}", entries.len(), refused.len()));
+        for (name, why) in &refused {
+            inventory(&format!("refused\t{file}\t{name}\t{why}"));
+        }
+        let complete = refused.is_empty();
+        let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
+        return (!code.is_empty()).then(|| Arc::new(code));
+    }
     if engine == Engine::Mir || cfg!(target_family = "wasm") {
         let program = coil_mir_interp::prepare(bodies, &pcs);
         inventory(&format!("file\t{file}\t{}\t{}", program.compiled.len(), program.refused.len()));

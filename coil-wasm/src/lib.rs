@@ -18,10 +18,14 @@ use machine::native::NativeSite;
 mod cfg;
 mod emit;
 mod enc;
+#[cfg(target_family = "wasm")]
+pub mod loader;
 mod module;
 mod park;
+mod standalone;
 
 pub use module::{FuncType, Runner};
+pub use standalone::{Standalone, compile_standalone};
 
 /// The engine stack compiled code may take, in bytes as each function's
 /// frame is estimated: a call past it runs on the interpreter instead, whose
@@ -53,6 +57,21 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
     let (bodies, pcs) = compiler::native_mir::archive::decode(section)?;
     let r = Runner::parse(runner)?;
     let env = env_of(&r)?;
+    let l = lower_all(&env, &bodies, &pcs);
+    Ok(finish(&r, &env, &bodies, &l.callees, l.funcs, l.sites, &l.data, l.refused))
+}
+
+/// Every body [`emit`] takes, lowered: the functions after `env.fold_mul`.
+struct Lowered {
+    callees: Vec<emit::Callee>,
+    /// `(body, code)`.
+    funcs: Vec<(usize, Vec<u8>)>,
+    sites: Vec<NativeSite>,
+    data: Vec<u64>,
+    refused: Vec<Option<String>>,
+}
+
+fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: &HashMap<String, u32>) -> Lowered {
     let callees: Vec<emit::Callee> = bodies
         .iter()
         .map(|b| emit::Callee {
@@ -90,7 +109,7 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
             if refused[i].is_some() {
                 continue;
             }
-            let site_pc = common::site_body_id(&pcs, &b.name);
+            let site_pc = common::site_body_id(pcs, &b.name);
             let (mark, data_mark) = (sites.len(), data.len());
             // A body that may park starts a block at each op it may park at.
             let plan = park::plan(&b.mir, &callees, &by_label);
@@ -98,7 +117,7 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
                 Some(p) => (&p.f, Some(&p.sites[..])),
                 None => (&b.mir, None),
             };
-            let lowered = emit::Lower::new(&env, f, park_sites, &callees, &by_label, callees[i].pc, site_pc, &mut sites, &mut data).and_then(emit::Lower::lower);
+            let lowered = emit::Lower::new(env, f, park_sites, &callees, &by_label, callees[i].pc, site_pc, &mut sites, &mut data).and_then(emit::Lower::lower);
             match lowered {
                 Ok(code) => funcs.push((i, code)),
                 Err(why) => {
@@ -109,10 +128,9 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
                 }
             }
         }
-        if changed {
-            continue;
+        if !changed {
+            return Lowered { callees, funcs, sites, data, refused };
         }
-        return Ok(finish(&r, &env, &bodies, &callees, funcs, sites, &data, refused));
     }
 }
 
@@ -196,16 +214,35 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
     let abi_global = r.global("COIL_WASM_ABI")?;
     let abi_at = r.global_i32.get(abi_global as usize).copied().flatten().ok_or("the runner's `COIL_WASM_ABI` has no address")?;
     let abi = r.memory_at(abi_at as u32, 4 * machine::native::WASM_ABI.len())?;
-    let word = |i: usize| u32::from_le_bytes(abi[i * 4..i * 4 + 4].try_into().expect("four bytes"));
-    if word(0) != machine::native::WASM_ABI_VERSION {
+    let abi: Vec<u32> = abi.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    if abi[0] != machine::native::WASM_ABI_VERSION {
+        return Err(format!("the runner's compiled-code ABI is version {}, this coil's {}", abi[0], machine::native::WASM_ABI_VERSION));
+    }
+    let direct = direct_natives(r, abi[37] as usize)?;
+    let data_at = u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?;
+    env_from_abi(&abi, helpers, direct, Globals { fold_mul: r.next_func(), depth: r.n_globals, sp: r.global("__stack_pointer")?, data_at })
+}
+
+/// Where a module's own functions and globals are.
+struct Globals {
+    fold_mul: u32,
+    depth: u32,
+    sp: u32,
+    data_at: u32,
+}
+
+/// The emitter's view of a runtime whose `machine::native::WASM_ABI` is
+/// `abi`.
+fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMap<u16, u32>, g: Globals) -> Result<emit::Env, String> {
+    let word = |i: usize| abi[i];
+    if abi.len() != machine::native::WASM_ABI.len() || word(0) != machine::native::WASM_ABI_VERSION {
         return Err(format!("the runner's compiled-code ABI is version {}, this coil's {}", word(0), machine::native::WASM_ABI_VERSION));
     }
-    let direct = direct_natives(r, word(37) as usize)?;
     Ok(emit::Env {
         hash_seed: word(32),
         string: std::array::from_fn(|i| word(33 + i)),
         direct,
-        fold_mul: r.next_func(),
+        fold_mul: g.fold_mul,
         helpers,
         ctx_bail: word(1),
         ctx_ret_hi: word(2),
@@ -222,10 +259,18 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
         park: std::array::from_fn(|i| word(24 + i)),
         ctx_calls: word(31),
         layout: std::array::from_fn(|i| word(machine::native::WASM_ABI_HEAD + i)),
-        depth: r.n_globals,
-        data_at: u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?,
-        sp: r.global("__stack_pointer")?,
+        depth: g.depth,
+        data_at: g.data_at,
+        sp: g.sp,
     })
+}
+
+/// Whether host native `id` may be called straight: a plain leaf of its
+/// arguments whose result is a number (`hosts` is
+/// `machine::native::direct_host_natives()`).
+pub fn direct_ok(hosts: &[machine::native::DirectHost], id: usize) -> bool {
+    let plain = hosts.get(id).is_some_and(|h| h.func.is_some() && !h.guarded && !h.collect && !h.on_machine);
+    plain && common::host_native_is_direct(id) && common::host_returns_number(id as u64) && id != usize::from(common::MAP_PUT_ID)
 }
 
 /// The host natives compiled code calls straight, by id: the runner's
@@ -246,8 +291,7 @@ fn direct_natives(r: &Runner, n: usize) -> Result<HashMap<u16, u32>, String> {
         let (name_at, name_len, index) = (word(3 * e), word(3 * e + 1) as usize, word(3 * e + 2));
         let name = r.memory_at(name_at, name_len)?;
         let Some(id) = std::str::from_utf8(&name).ok().and_then(common::host_native_id) else { continue };
-        let plain = hosts.get(id).is_some_and(|h| h.func.is_some() && !h.guarded && !h.collect && !h.on_machine);
-        if !plain || !common::host_native_is_direct(id) || !common::host_returns_number(id as u64) || id == usize::from(common::MAP_PUT_ID) {
+        if !direct_ok(hosts, id) {
             continue;
         }
         let Some(func) = r.table_func(index) else { continue };
