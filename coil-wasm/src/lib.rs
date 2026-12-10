@@ -214,7 +214,7 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
     let abi_global = r.global("COIL_WASM_ABI")?;
     let abi_at = r.global_i32.get(abi_global as usize).copied().flatten().ok_or("the runner's `COIL_WASM_ABI` has no address")?;
     let abi = r.memory_at(abi_at as u32, 4 * machine::native::WASM_ABI.len())?;
-    let abi: Vec<u32> = abi.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes"))).collect();
+    let abi: Vec<u32> = abi.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
     if abi[0] != machine::native::WASM_ABI_VERSION {
         return Err(format!("the runner's compiled-code ABI is version {}, this coil's {}", abi[0], machine::native::WASM_ABI_VERSION));
     }
