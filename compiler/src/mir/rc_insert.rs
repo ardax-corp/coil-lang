@@ -137,6 +137,15 @@ pub fn owning_tail_twins(bodies: &mut Vec<super::native_capture::NativeBody>) ->
         twin_of.insert(*t, twin);
         bodies.push(super::native_capture::NativeBody { name: format!("{}{}", body.name, common::OWN_TWIN_SUFFIX), entry: Some(twin), mir: body.mir.clone() });
     }
+    // A large body keeps one copy of its code (#3258): the twin. The body
+    // itself becomes an entry for the callers that lend their arguments,
+    // which tail calls the twin, handing it an owner of each parameter.
+    for (t, &twin) in &twin_of {
+        let body = &mut bodies[by_label[t]];
+        if let Some(entry) = lending_entry(&body.mir, twin) {
+            body.mir = entry;
+        }
+    }
     // A call may pass fewer words than its callee takes (the ones it never
     // reads): the twin, which releases its parameters, takes every one.
     let arity: HashMap<Label, usize> = twin_of.keys().map(|t| (*t, bodies[by_label[t]].mir.params.len())).collect();
@@ -158,6 +167,48 @@ pub fn owning_tail_twins(bodies: &mut Vec<super::native_capture::NativeBody>) ->
         f.tail_targets.extend(redirected);
     }
     twin_of
+}
+
+/// Bodies of at least this many MIR instructions share one copy of their
+/// code with their owning twin ([`lending_entry`]).
+const LENDING_ENTRY_MIN_INSTS: usize = 256;
+
+/// For a body of [`LENDING_ENTRY_MIN_INSTS`] or more instructions, the
+/// body that replaces it next to its owning `twin`: its parameters, then a
+/// tail call to the twin with all of them, whose result it returns. The
+/// count insertion gives each borrowed parameter an owner for the twin to
+/// release, so the twin's code, the larger half of a pair, is the only
+/// copy (#3258). A body that returns no word stays as it is: a call
+/// whose result is not returned is no tail call.
+fn lending_entry(f: &MirFunc, twin: Label) -> Option<MirFunc> {
+    let insts: usize = f.blocks.iter().map(|b| b.insts.len() + 1).sum();
+    let ret = f.ret_ty?;
+    if insts < LENDING_ENTRY_MIN_INSTS {
+        return None;
+    }
+    let mut g = MirFunc::new(f.name.clone());
+    g.types = f.params.iter().map(|&p| ty_of(f, p)).collect();
+    g.params = (0..g.types.len() as u32).map(ValueId).collect();
+    g.ret_ty = f.ret_ty;
+    g.ret_hi_ty = f.ret_hi_ty;
+    g.ret_more_tys = f.ret_more_tys.clone();
+    g.ret_layout = f.ret_layout;
+    g.opaque_words = f.opaque_words;
+    g.pair_twin = f.pair_twin;
+    let fresh = |g: &mut MirFunc, ty: MirTy| {
+        g.types.push(ty);
+        ValueId(g.types.len() as u32 - 1)
+    };
+    let dest = fresh(&mut g, ret);
+    let dest_hi = f.ret_hi_ty.map(|t| fresh(&mut g, t));
+    let dest_more: Vec<ValueId> = f.ret_more_tys.iter().map(|&t| fresh(&mut g, t)).collect();
+    let mut block = MirBlock::new(BlockId(0));
+    block.insts.push(MirInst::Call { dest, dest_hi, dest_more: dest_more.clone(), target: twin, args: g.params.clone() });
+    block.term = Some(Terminator::Return { lo: Some(dest), hi: dest_hi, more: dest_more });
+    g.entry = BlockId(0);
+    g.blocks = vec![block];
+    g.tail_targets.insert(twin);
+    Some(g)
 }
 
 /// Whether `f` takes a parameter apart (matches on it or reads its
