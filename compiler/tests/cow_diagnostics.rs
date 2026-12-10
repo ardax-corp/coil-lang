@@ -85,6 +85,24 @@ fn main() {{
     assert!(notes.iter().any(|n| n.0 == ErrorCode::CowDroppedWrite && n.1.contains("`.bump()`")), "{notes:?}");
 }
 
+// #3247: a field store into a call's result lowers (the call runs into a
+// temp) and warns as a method write to one does.
+#[test]
+fn field_store_to_a_returned_element_is_a_dropped_write() {
+    let src = format!("{ITEM}
+fn first(Vec<Item> v) -> Item {{
+    return v[0];
+}}
+
+fn main() {{
+    let items: Vec<Item> = [new Item(1)];
+    first(items).n = 5;
+}}
+");
+    let notes = cow_notes(&src);
+    assert!(notes.iter().any(|n| n.0 == ErrorCode::CowDroppedWrite && n.1.contains("`.n = …`")), "{notes:?}");
+}
+
 // #2072: `use (mut n)` shares `n`'s object; assigning `n` stays in the
 // closure.
 #[test]

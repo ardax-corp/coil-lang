@@ -1,0 +1,44 @@
+// A `Vec<byte>` filled by `push` in a loop, then copied and filled again:
+// a push in place drops only the views of values read after it (#3253).
+// Prints a checksum; count instructions with callgrind on a packaged build.
+use io::sync::println;
+use string::format;
+
+fn copy_bytes(Vec<byte> src, int from) -> Vec<byte> {
+    let out: Vec<byte> = Vec::new();
+    let i = from;
+    while i < src.len() {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fill_bytes(byte b, int n) -> Vec<byte> {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let n = 131072;
+    let src: Vec<byte> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        src.push((i % 251) as byte);
+        i = i + 1;
+    }
+    let acc = 0;
+    let k = 0;
+    while k < 32 {
+        let c = copy_bytes(src, k % 3);
+        let f = fill_bytes((k + 32) as byte, n - k % 3);
+        acc = acc + c.len() + f.len() + c[c.len() - 1] as int + f[0] as int;
+        k = k + 1;
+    }
+    let _ = println(format("%i", acc));
+}

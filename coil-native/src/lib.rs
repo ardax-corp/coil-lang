@@ -4989,6 +4989,13 @@ struct Lower<'a> {
     /// The blocks of the body's loops, and whether the block being lowered
     /// is one.
     loop_blocks: HashSet<BlockId>,
+    /// The MIR block being lowered, each value's defining block, and the
+    /// MIR dominator tree: a value whose definition does not dominate the
+    /// block cannot be read there or after it without being defined again
+    /// (#3253).
+    mir_block: Option<BlockId>,
+    def_blocks: HashMap<ValueId, BlockId>,
+    mir_dom: Option<compiler::native_mir::Dominators>,
     in_loop: bool,
     /// The array of the element access being lowered when a loop's guard
     /// checked it in its view ([`GuardLoop`]): its view tests are true.
@@ -5336,6 +5343,9 @@ impl<'a> Lower<'a> {
             maybe_dropped: HashSet::default(),
             loop_refills: HashMap::default(),
             loop_blocks: HashSet::default(),
+            mir_block: None,
+            def_blocks: HashMap::default(),
+            mir_dom: None,
             guarded_now: None,
             known_arms: HashMap::default(),
             in_loop: false,
@@ -7892,6 +7902,8 @@ impl<'a> Lower<'a> {
         self.singles = single_values(f);
         self.loop_refills = loop_refills(f, &viewed, &self.lazy_views);
         self.loop_blocks = loop_blocks(f);
+        self.def_blocks = f.blocks.iter().flat_map(|b| b.insts.iter().map(move |i| (i.dest(), b.id))).collect();
+        self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &f.preds()));
         let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views, &self.loop_refills);
 
         // Loops checked once on the way in ([`GuardLoop`]): an edge into
@@ -8036,6 +8048,7 @@ impl<'a> Lower<'a> {
         let cl = self.blocks[&blk.id];
         self.b.switch_to_block(cl);
         self.in_loop = self.loop_blocks.contains(&blk.id);
+        self.mir_block = Some(blk.id);
         self.block_views.clear();
         self.maybe_dropped = dropped_in.get(&blk.id).cloned().unwrap_or_default();
         if spins.contains(&blk.id) {
@@ -9152,7 +9165,7 @@ impl<'a> Lower<'a> {
                         // The storage did not move: another name of it (a
                         // singles view with the old length) takes its view
                         // again; this array's is in hand.
-                        let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
+                        let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest && self.may_read_here(**id)).map(|(_, v)| *v).collect();
                         for v in others {
                             let p = self.b.use_var(v.ptr);
                             let same = self.b.ins().icmp(IntCC::Equal, p, sptr);
@@ -9186,7 +9199,7 @@ impl<'a> Lower<'a> {
                     // The storage did not move: another name of it (a byte
                     // view with the old length) takes its view again; this
                     // array's is in hand.
-                    let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
+                    let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest && self.may_read_here(**id)).map(|(_, v)| *v).collect();
                     for v in others {
                         let p = self.b.use_var(v.ptr);
                         let same = self.b.ins().icmp(IntCC::Equal, p, bptr);
@@ -9240,7 +9253,7 @@ impl<'a> Lower<'a> {
                     // and one of this array's storage (another name of it,
                     // with the old length) is taken again at its next access.
                     // Its own view is in hand.
-                    let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest).map(|(_, v)| *v).collect();
+                    let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest && self.may_read_here(**id)).map(|(_, v)| *v).collect();
                     let lanes: Vec<_> = self.lane_views.values().map(|v| (v.0, v.1)).collect();
                     for v in others {
                         let p = self.b.use_var(v.ptr);
@@ -10770,6 +10783,18 @@ impl<'a> Lower<'a> {
         let p = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0);
         let n = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8);
         self.def_view_state(vars, r, p, n);
+    }
+
+    /// Whether `v` may be read in the block being lowered or after it
+    /// before it is defined again: its definition dominates the block (a
+    /// parameter's always does). A push need not drop the view of any
+    /// other value: its variables would only be carried through a loop
+    /// (#3253).
+    fn may_read_here(&self, v: ValueId) -> bool {
+        match (self.def_blocks.get(&v), self.mir_block, &self.mir_dom) {
+            (Some(&d), Some(at), Some(dom)) => dom.dominates(d, at),
+            _ => true,
+        }
     }
 
     /// Fresh variables for an array's view.
