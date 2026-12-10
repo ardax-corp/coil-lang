@@ -570,6 +570,39 @@ host_natives! {
     /// handler of `sig`, then have the OS ignore it (`ignore` true) or give
     /// it its default action. 0, or a negative `SIGNAL_FAIL_*`.
     254 "signal_disposition" (2) HOST, NO_CAP => SIGNAL_DISPOSITION_ID, SIGNAL_DISPOSITION_NATIVE;
+    /// `thread::send(tx, v)` of a number (`int`, `float`, `bool`; archive
+    /// 8.48): `v` crosses as its word. The generic natives tell an object
+    /// from a number by its address alone, which an `int` can equal
+    /// (#3245); the compiler calls these twins wherever the value's type is
+    /// a number. Never named in source.
+    255 "thread_send_word" (2) THREAD_R, NO_CAP => THREAD_SEND_WORD_ID, THREAD_SEND_WORD_NATIVE;
+    /// `thread::try_send(tx, v)` of a number (archive 8.48).
+    256 "thread_try_send_word" (2) THREAD_R, NO_CAP => THREAD_TRY_SEND_WORD_ID, THREAD_TRY_SEND_WORD_NATIVE;
+    /// `thread::mutex(v)` of a number (archive 8.48).
+    257 "thread_mutex_word" (1) THREAD_R, NO_CAP => THREAD_MUTEX_WORD_ID, THREAD_MUTEX_WORD_NATIVE;
+    /// `thread::rwlock(v)` of a number (archive 8.48).
+    258 "thread_rwlock_word" (1) THREAD_R, NO_CAP => THREAD_RWLOCK_WORD_ID, THREAD_RWLOCK_WORD_NATIVE;
+    /// `prelude::thread::lock_store(m, v)` of a number (archive 8.48).
+    259 "lock_store_word" (2) THREAD_R, NO_CAP => LOCK_STORE_WORD_ID, LOCK_STORE_WORD_NATIVE;
+    /// `prelude::thread::rw_store(l, v)` of a number (archive 8.48).
+    260 "rw_store_word" (2) THREAD_R, NO_CAP => RW_STORE_WORD_ID, RW_STORE_WORD_NATIVE;
+}
+
+/// The number twin of a native that copies its last argument for another
+/// thread (archive 8.48, #3245): the one to call when that value is an
+/// `int`, `float` or `bool`.
+pub fn host_word_value_twin(id: u16) -> Option<u16> {
+    let name = HOST_NATIVES.get(usize::from(id))?.name;
+    let twin = match name {
+        "thread_send" => THREAD_SEND_WORD_ID,
+        "thread_try_send" => THREAD_TRY_SEND_WORD_ID,
+        "thread_mutex" => THREAD_MUTEX_WORD_ID,
+        "thread_rwlock" => THREAD_RWLOCK_WORD_ID,
+        "lock_store" => LOCK_STORE_WORD_ID,
+        "rw_store" => RW_STORE_WORD_ID,
+        _ => return None,
+    };
+    Some(twin)
 }
 
 /// A signal handler's result: keep running.
@@ -690,7 +723,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 255);
+    assert!(HOST_NATIVES.len() == 261);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
