@@ -17,6 +17,8 @@ use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code};
 use crate::module::FuncType;
 
+mod maps;
+
 /// The runner's helpers a body may call, by name, with their wasm types.
 pub const HELPERS: &[(&str, &[u8], &[u8])] = {
     use enc::{F64 as F, I32 as P, I64 as W};
@@ -73,6 +75,8 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_park_take", &[P, W], &[W]),
         ("coil_native_park_drop", &[W], &[]),
         ("coil_native_park_how", &[P], &[W]),
+        ("coil_native_str_view", &[W, P], &[W]),
+        ("coil_native_map_str_eq", &[W, W], &[W]),
     ]
 };
 
@@ -110,6 +114,17 @@ pub struct Env {
     /// `NativeCtx::calls`: the chain of call sites the runtime reads for a
     /// backtrace and a contract's blame.
     pub ctx_calls: u32,
+    /// `NativeCtx::hash_seed`.
+    pub hash_seed: u32,
+    /// What in-place map ops read of a string ([`string_at`]): a header's
+    /// kind byte, a string's kind, its hash word and that word's
+    /// `HASH_SET` bit.
+    pub string: [u32; 4],
+    /// The host natives called straight, by id: their function indices
+    /// (`crate::direct_natives`).
+    pub direct: HashMap<u16, u32>,
+    /// The module's `fold_mul` ([`fold_mul_body`]).
+    pub fold_mul: u32,
     /// The runner's `machine::native::WASM32_LAYOUT`.
     pub layout: [u32; machine::native::WASM_LAYOUT_LEN],
     pub depth: u32,
@@ -290,6 +305,8 @@ pub struct Lower<'a> {
     park_site: Option<u32>,
     /// Locals past the parameters, by type.
     locals: Vec<u8>,
+    /// The in-place host ops' locals, once one needs them.
+    maps: Option<maps::Locals>,
 }
 
 /// Indexes in [`Env::layout`] (`machine::native::wasm_layout`).
@@ -313,6 +330,14 @@ mod lay {
     pub const P_SPILL_TAG: usize = 16;
     pub const P_SPILL_PTR_AT: usize = 17;
     pub const P_SPILL_LEN_AT: usize = 18;
+}
+
+/// Indexes in [`Env::string`].
+mod string_at {
+    pub const KIND_AT: usize = 0;
+    pub const KIND: usize = 1;
+    pub const HASH_AT: usize = 2;
+    pub const HASH_SET_BIT: usize = 3;
 }
 
 /// Indexes in [`Env::park`].
@@ -504,7 +529,7 @@ impl<'a> Lower<'a> {
             site_of,
             routes,
         });
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals })
+        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -1608,17 +1633,11 @@ impl<'a> Lower<'a> {
             MirInst::HostInvoke { dest, native_id, .. } if *native_id == common::UNWIND_RESUME_ID => self.zero(*dest),
             MirInst::HostInvoke { dest, dest_hi, native_id, layout, args } => {
                 let site = self.site(loc);
-                let ws: Vec<_> = args.iter().map(|a| Some(*a)).collect();
-                self.ctx();
-                self.c.i64_const(i64::from(*native_id)).i64_const(i64::from(*layout));
-                let bytes = self.words(&ws, &[]);
-                self.c.i64_const(args.len() as i64);
-                self.push_call(site);
-                self.call_helper("coil_native_host");
-                self.pop_call();
-                self.c.local_set(self.t0);
-                self.release(bytes);
-                self.check(site);
+                if let Some(op) = maps::map_op(f, *native_id, args, dest_hi.is_some()) {
+                    self.map_op(op, *dest, *native_id, *layout, args, site);
+                    return Ok(());
+                }
+                self.host_call(*native_id, *layout, args, site);
                 self.c.local_get(self.t0);
                 self.set(*dest);
                 if let Some(h) = dest_hi {
@@ -2464,4 +2483,32 @@ pub fn entry_body(env: &Env, f: &MirFunc, func: u32) -> Vec<u8> {
 /// A word type whose count native code updates inline: an object or null.
 fn counted_inline(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
+}
+
+/// `fold_mul(a, b)`, `machine::hash_seed::fold_mul`: the low word of the
+/// 128-bit product of `a` and `b` xored with its high word, which wasm has
+/// no instruction for; the in-place map ops call it.
+pub fn fold_mul_body() -> Vec<u8> {
+    const M: i64 = 0xFFFF_FFFF;
+    let (a, b, a0, a1, b0, b1, p01, p10) = (0, 1, 2, 3, 4, 5, 6, 7);
+    let mut c = Code::default();
+    c.local_get(a).i64_const(M).raw(enc::I64_AND).local_set(a0);
+    c.local_get(a).i64_const(32).raw(enc::I64_SHR_U).local_set(a1);
+    c.local_get(b).i64_const(M).raw(enc::I64_AND).local_set(b0);
+    c.local_get(b).i64_const(32).raw(enc::I64_SHR_U).local_set(b1);
+    c.local_get(a0).local_get(b1).raw(enc::I64_MUL).local_set(p01);
+    c.local_get(a1).local_get(b0).raw(enc::I64_MUL).local_set(p10);
+    // The low product's carry into the high word: `a0` holds the middle sum.
+    c.local_get(a0).local_get(b0).raw(enc::I64_MUL).i64_const(32).raw(enc::I64_SHR_U);
+    c.local_get(p01).i64_const(M).raw(enc::I64_AND).raw(enc::I64_ADD);
+    c.local_get(p10).i64_const(M).raw(enc::I64_AND).raw(enc::I64_ADD).local_set(a0);
+    c.local_get(a).local_get(b).raw(enc::I64_MUL);
+    c.local_get(a1).local_get(b1).raw(enc::I64_MUL);
+    c.local_get(p01).i64_const(32).raw(enc::I64_SHR_U).raw(enc::I64_ADD);
+    c.local_get(p10).i64_const(32).raw(enc::I64_SHR_U).raw(enc::I64_ADD);
+    c.local_get(a0).i64_const(32).raw(enc::I64_SHR_U).raw(enc::I64_ADD);
+    c.raw(enc::I64_XOR).end();
+    let mut out = vec![1, 6, enc::I64];
+    out.extend_from_slice(&c.b);
+    out
 }
