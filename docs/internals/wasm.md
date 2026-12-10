@@ -193,6 +193,25 @@ the interpreter;
   `COIL_WASM_DIRECT`, function table indices in its data, which packaging
   resolves through the element segment and checks against the
   `HostValueFn` type), else `coil_native_host`.
+- **Vector loops, as native code runs them.** A `VecLoop` of number lanes
+  (a reduce, a map of stores, a map-push) is a loop in the body
+  (`coil-wasm/src/emit/lanes.rs`, as `coil-native`'s `native_reduce`,
+  `native_store` and `native_push`): a guard shows every element it reads
+  or stores in its array's view (bounds and offsets within `±2^40`, so no
+  sum overflows), then each lane computes all its values, folds and
+  stores. A trap in lane `p` leaves it untouched and runs the rest from
+  `p`, with the fold so far, on the runtime's lane code
+  (`coil_native_vector`), which raises it; an access the guard cannot show
+  runs the whole op there. `float` arrays the loop only loads and stores
+  floats of may hold `f32`s: one loop per mix of storage, as native code
+  takes them. Stores and order-free int folds (`and`, `or`, `xor`, a min or
+  max, and a sum of terms in `±2^52` from a fold in `±2^61`, at most 256
+  pairs a run) take pairs of lanes on SIMD128 `i64x2` / `f64x2` vectors;
+  a pair that would trap runs lane by lane. Byte scans stay on the
+  runtime, as in native code; the runner is built with `+simd128`
+  (`.cargo/config.toml`), so its scans and lane code vectorize. Scalar
+  element loads and stores of byte and `f32` arrays go through their view
+  in place too.
 - **Data.** Constant data compiled code reads, a vector loop's or byte
   scan's program for `coil_native_vector`, sits in the code table, which
   packaging places first, at the end of the runner's initial memory (the
