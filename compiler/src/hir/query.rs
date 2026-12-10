@@ -730,6 +730,22 @@ pub(crate) fn read_base(body: &HirBody, id: HirId) -> bool {
     }
 }
 
+/// The operand of a field store's base that [`read_base`] refuses: the
+/// innermost computed base (`f(x)` in `f(x).a.n = v`) or an index with an
+/// effect (`xs[g()].n = v`). Staged into a temp, the base only reads.
+pub(crate) fn unread_base(body: &HirBody, id: HirId) -> Option<HirId> {
+    match &body.expr(id).kind {
+        HirKind::Local(_) | HirKind::Global { .. } => None,
+        HirKind::Field { base, .. } => unread_base(body, *base),
+        HirKind::Index {
+            base,
+            index,
+            kind: IndexKind::Array | IndexKind::Tuple,
+        } => unread_base(body, *base).or_else(|| (!pure_index(body, *index)).then_some(*index)),
+        _ => Some(id),
+    }
+}
+
 /// An irrefutable `let` pattern of tuples, records, names and `_`.
 pub fn let_pat_shape(pat: &HirPat) -> bool {
     match pat {

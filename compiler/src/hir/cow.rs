@@ -2029,6 +2029,26 @@ impl Plan {
             {
                 firsts.insert(l, w);
             }
+            // A field store into a call's result (`f(x).n = v`, #3247):
+            // nothing keeps the change either.
+            if let HirKind::Assign { place, .. } = &body.expr(w.at).kind
+                && matches!(body.expr(*place).kind, HirKind::Field { base, .. } if base == w.path)
+                && w.path == r
+                && matches!(body.expr(r).kind, HirKind::Call { .. })
+                && !fresh_ctor(body, r)
+                && cow_ty(checker, body.expr(r).ty.as_ref())
+                && !open_param(checker, body.expr(r).ty.as_ref())
+            {
+                let HirKind::Field { name, .. } = &body.expr(*place).kind else { unreachable!() };
+                let span = body.expr(w.at).span;
+                let mut m = Message::warn(
+                    ErrorCode::CowDroppedWrite,
+                    format!("`.{name} = …` changes a temporary copy; the change is dropped"),
+                    span.0..span.1,
+                );
+                m.with_help("the object is copied before the write because something else shares it; bind the call's result (`let x = mut …`) and write through it, or return a `shared class` to write the original".to_string());
+                self.notes.push(m);
+            }
             // A method that writes a call's result: nothing keeps the change.
             if let HirKind::Call { callee: Callee::Method { name }, args } = &body.expr(w.at).kind
                 && args.first() == Some(&w.path)
