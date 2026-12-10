@@ -1,0 +1,45 @@
+// A write through a call's result writes a copy when the result is an
+// object inside an argument: the argument's object keeps its value (#3259).
+use tests::assert;
+
+class Item {
+    pub n: int,
+}
+
+class Holder {
+    pub item: Item,
+}
+
+impl Item {
+    pub fn bump() {
+        self.n += 1;
+    }
+}
+
+fn first(Vec<Item> v) -> Item {
+    return v[0];
+}
+
+fn inner(Holder h) -> Item {
+    return h.item;
+}
+
+test("a method write through a returned element leaves the vector") {
+    let items: Vec<Item> = [new Item(1)];
+    let _ = first(items).bump();
+    assert!(items[0].n == 1);
+}
+
+test("a method write through a returned field leaves the holder") {
+    let h = new Holder(new Item(1));
+    let _ = inner(h).bump();
+    assert!(h.item.n == 1);
+}
+
+test("a bound result is a copy too") {
+    let items: Vec<Item> = [new Item(1)];
+    let t = first(items);
+    t.bump();
+    assert!(items[0].n == 1);
+    assert!(t.n == 2);
+}
