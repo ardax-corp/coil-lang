@@ -126,7 +126,8 @@ the interpreter;
   u64`, which goes in the function table (grown to hold it), plus one global,
   the stack budget. Context offsets come from the runner itself:
   `machine::native::WASM_ABI`, exported as `COIL_WASM_ABI`, which packaging
-  reads from the runner's data, so they are the wasm32 build's.
+  reads from the runner's data, so they are the wasm32 build's
+  (`WASM_ABI_VERSION` 4).
 - **Mixed with the interpreter.** A body the emitter refuses runs on the
   interpreter. Packaging writes a code table after the package (magic
   `CWC1`: each compiled body's entry id and table index, then the panic sites
@@ -178,6 +179,20 @@ the interpreter;
   build, so they are written down as `WASM32_LAYOUT`, carried in
   `WASM_ABI`, and the runner compares them with its own probe before it
   runs compiled code (and names the probed values when they differ).
+- **Host natives, as native code runs them.** The map table's ops run in
+  place when their key mode is a constant (`coil-wasm/src/emit/maps.rs`, as
+  `coil-native`'s `lower_map_op`; [native.md](native.md), "Map table
+  ops"): `map_len`, `map_live`, `map_probe` from a key's home, `map_find`,
+  `map_upsert` and `map_put` (an absent key registered, and for a put
+  appended with its value, when no growth is due and the storage has room),
+  a string's `hash` (its cached word, or its bytes hashed here and cached)
+  and `hash_combine`. wasm has no 64-bit high multiply, so the module gets
+  one function of its own, `fold_mul`, ahead of the bodies. Anything else
+  is the host call: straight to the native's function for a plain native
+  whose result is a number (the runner lists its candidates as
+  `COIL_WASM_DIRECT`, function table indices in its data, which packaging
+  resolves through the element segment and checks against the
+  `HostValueFn` type), else `coil_native_host`.
 - **Data.** Constant data compiled code reads, a vector loop's or byte
   scan's program for `coil_native_vector`, sits in the code table, which
   packaging places first, at the end of the runner's initial memory (the

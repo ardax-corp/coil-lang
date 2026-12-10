@@ -471,8 +471,10 @@ pub const NATIVE_CTX_BAIL: i32 = 0;
 /// and cursors, [`crate::memory::HeapCounts`] and
 /// [`crate::memory::Bump`] offsets); what compiled parking reads (the
 /// context's `park`, `parked`, `resume`, `resume_word`, `resume_how`,
-/// `gen_homes` and `gen_mask`); the context's `calls`; then
-/// [`WASM32_LAYOUT`].
+/// `gen_homes` and `gen_mask`); the context's `calls`; what in-place map
+/// ops read (the context's `hash_seed`, a header's kind byte, a string's
+/// kind, a string's hash word and its `HASH_SET` bit); the length of
+/// [`COIL_WASM_DIRECT`]; then [`WASM32_LAYOUT`].
 /// `coil package --target wasm32-wasip1` reads it from the runner, so
 /// the offsets are the wasm32 build's, not the packaging host's
 /// (`docs/internals/wasm.md`, "Compiled code").
@@ -510,6 +512,12 @@ pub const WASM_ABI: [u32; WASM_ABI_HEAD + WASM_LAYOUT_LEN] = {
         std::mem::offset_of!(NativeCtx, gen_homes) as u32,
         std::mem::offset_of!(NativeCtx, gen_mask) as u32,
         NATIVE_CTX_CALLS as u32,
+        NATIVE_CTX_HASH_SEED as u32,
+        crate::HEADER_KIND_OFFSET as u32,
+        crate::KIND_STRING as u32,
+        crate::memory::STRING_HASH_OFFSET,
+        crate::memory::STRING_HASH_SET_BIT,
+        WASM_DIRECT_LEN as u32,
     ];
     let mut out = [0; WASM_ABI_HEAD + WASM_LAYOUT_LEN];
     let mut i = 0;
@@ -560,7 +568,7 @@ pub fn wasm_layout() -> [u32; WASM_LAYOUT_LEN] {
 }
 
 /// Words of [`WASM_ABI`] before [`WASM32_LAYOUT`].
-pub const WASM_ABI_HEAD: usize = 32;
+pub const WASM_ABI_HEAD: usize = 38;
 
 /// Words of [`wasm_layout`].
 pub const WASM_LAYOUT_LEN: usize = 19;
@@ -574,7 +582,7 @@ pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 16, 20, 12, 38, 0
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
-pub const WASM_ABI_VERSION: u32 = 3;
+pub const WASM_ABI_VERSION: u32 = 4;
 
 /// Image words [`coil_native_inline_image`] writes at most.
 pub const WASM_IMAGE_WORDS: usize = 8;
@@ -612,6 +620,54 @@ pub unsafe extern "C" fn coil_native_inline_image(instance: u64, id: u64, kinds:
     }
     1
 }
+
+/// A host native compiled wasm code may call straight, as the runner
+/// registers it: its name and its function (a table index in wasm32's
+/// data, which packaging reads from the runner).
+#[repr(C)]
+pub struct WasmDirect {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub func: crate::HostValueFn,
+}
+
+// SAFETY: the name is a `'static` string's bytes.
+unsafe impl Sync for WasmDirect {}
+
+/// The wirings [`COIL_WASM_DIRECT`] lists: the plain natives whose result
+/// is a number (`common::host_returns_number`), which compiled wasm code
+/// may call without `coil_native_host` (`docs/internals/wasm.md`, "Host
+/// natives"). Packaging takes only those the shared tables say are plain.
+const WASM_DIRECT_WIRINGS: &[&[(&str, usize, crate::HostValueFn)]] = &[crate::map_table::MAP_TABLE_WIRING, crate::key_index::KEY_INDEX_WIRING, crate::hash_seed::HASH_COMBINE_WIRING];
+
+const WASM_DIRECT_LEN: usize = {
+    let mut n = 0;
+    let mut i = 0;
+    while i < WASM_DIRECT_WIRINGS.len() {
+        n += WASM_DIRECT_WIRINGS[i].len();
+        i += 1;
+    }
+    n
+};
+
+/// Every native of [`WASM_DIRECT_WIRINGS`], at the address this export
+/// names in the wasm runtime's data.
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
+pub static COIL_WASM_DIRECT: [WasmDirect; WASM_DIRECT_LEN] = {
+    let mut out = [const { WasmDirect { name: std::ptr::null(), name_len: 0, func: crate::map_table::host_map_word_mode } }; WASM_DIRECT_LEN];
+    let (mut i, mut k) = (0, 0);
+    while i < WASM_DIRECT_WIRINGS.len() {
+        let w = WASM_DIRECT_WIRINGS[i];
+        let mut j = 0;
+        while j < w.len() {
+            out[k] = WasmDirect { name: w[j].0.as_ptr(), name_len: w[j].0.len(), func: w[j].2 };
+            k += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+};
 
 /// [`WASM_ABI`] in the wasm runtime's data, at the address this export
 /// names.
