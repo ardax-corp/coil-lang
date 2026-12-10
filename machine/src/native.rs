@@ -1871,6 +1871,7 @@ pub(crate) fn host_writes_words(id: u64) -> bool {
     // never a word of an argument.
     fn exempt(id: u64) -> bool {
         id == u64::from(common::VEC_STAMP_ID) || id == u64::from(common::MAP_PUT_ID) || common::host_is_leaf(id) || common::host_writes_only_numbers(id) || (u64::from(common::LOCK_ACQUIRE_ID)..=u64::from(common::RW_STORE_ID)).contains(&id)
+            || (u64::from(common::THREAD_SEND_WORD_ID)..=u64::from(common::RW_STORE_WORD_ID)).contains(&id)
     }
     // One look per id, made once: this runs on every host call.
     static WRITES: std::sync::LazyLock<Vec<bool>> = std::sync::LazyLock::new(|| {

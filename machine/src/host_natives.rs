@@ -263,6 +263,9 @@ host_groups! {
     79 => |o, r| push_wiring(o, r, crate::realtime::REALTIME_WIRING);
     // Append-only after them: the `signal` module (8.45, 8.46).
     80 => |o, r| push_wiring(o, r, crate::signals::SIGNAL_WIRING);
+    // Append-only after them: the number twins of the thread value natives
+    // (8.48, #3245).
+    81 => |o, r| push_word_value_natives(o, r);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -707,6 +710,23 @@ fn push_lock_natives(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnM
             HostClosureFn::new(sig, move |heap, args| {
                 let v = host(heap, args);
                 Ok((!crate::task::thread_parked()).then_some(v))
+            })
+        });
+    }
+}
+
+/// The number twins of `send`, `try_send`, `mutex`, `rwlock`,
+/// `lock_store` and `rw_store` (8.48): as their generic natives, a panic a
+/// native left pending is the caller's.
+fn push_word_value_natives(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
+    for &(name, _, host) in crate::thread::WORD_VALUE_WIRING {
+        register(out, register_id, name, FfiType::Int, |sig| {
+            HostClosureFn::new(sig, move |heap, args| {
+                let v = host(heap, args);
+                match crate::thread::take_pending_panic() {
+                    Some(msg) => Err(FfiError::Panic(msg)),
+                    None => Ok(Some(v)),
+                }
             })
         });
     }

@@ -2363,10 +2363,28 @@ pub fn host_channel(heap: &mut Heap, _args: &[Value]) -> Value {
     as_result_value(heap, ErrorSet::Channel, Ok(v))}
 
 pub fn host_send(heap: &mut Heap, args: &[Value]) -> Value {
-    let r = try_host_send(heap, args[0], args[1]);
+    let r = try_host_send(heap, args[0], args[1], false);
     as_result_unit(heap, ErrorSet::Channel, r)}
 
-fn try_host_send(heap: &mut Heap, tx: Value, value: Value) -> Result<(), ThreadErrorTag> {
+/// `send` of a number (`int`, `float`, `bool`): the word crosses as it is,
+/// never read as an object it may share an address with (#3245).
+pub fn host_send_word(heap: &mut Heap, args: &[Value]) -> Value {
+    let r = try_host_send(heap, args[0], args[1], true);
+    as_result_unit(heap, ErrorSet::Channel, r)}
+
+/// `value` as the portable copy a thread native keeps: a number `word` as
+/// its bits, anything else by [`value_to_portable`]. An `int` that equals
+/// a live object's address is still that `int` (#3245): on wasm32 the heap
+/// lives at small addresses, so the guess `value_to_portable` makes from
+/// the word alone fails there for ordinary counts.
+fn portable_of(heap: &Heap, value: Value, word: bool) -> Result<PortableValue, ThreadErrorTag> {
+    if word {
+        return Ok(PortableValue::Immediate(value.bits()));
+    }
+    value_to_portable(heap, value)
+}
+
+fn try_host_send(heap: &mut Heap, tx: Value, value: Value, word: bool) -> Result<(), ThreadErrorTag> {
     let Some(Object::Sender(gc)) = heap.find_object_by_addr(tx.bits()) else {
         return Err(ThreadErrorTag::Disconnected);
     };
@@ -2374,7 +2392,7 @@ fn try_host_send(heap: &mut Heap, tx: Value, value: Value) -> Result<(), ThreadE
     if inner.is_closed() {
         return Err(ThreadErrorTag::Disconnected);
     }
-    let pv = value_to_portable(heap, value)?;
+    let pv = portable_of(heap, value, word)?;
     let mut q = inner.queue.lock().unwrap();
     if inner.is_closed() {
         return Err(ThreadErrorTag::Disconnected);
@@ -2459,12 +2477,17 @@ fn help_while_blocked() {
 }
 
 pub fn host_try_send(heap: &mut Heap, args: &[Value]) -> Value {
-    let r = try_host_try_send(heap, args[0], args[1]);
+    let r = try_host_try_send(heap, args[0], args[1], false);
+    as_result_unit(heap, ErrorSet::Channel, r)}
+
+/// `try_send` of a number, as [`host_send_word`].
+pub fn host_try_send_word(heap: &mut Heap, args: &[Value]) -> Value {
+    let r = try_host_try_send(heap, args[0], args[1], true);
     as_result_unit(heap, ErrorSet::Channel, r)}
 
 /// Non-blocking send. The channel is unbounded today, so this matches `try_host_send`.
-fn try_host_try_send(heap: &mut Heap, tx: Value, value: Value) -> Result<(), ThreadErrorTag> {
-    try_host_send(heap, tx, value)
+fn try_host_try_send(heap: &mut Heap, tx: Value, value: Value, word: bool) -> Result<(), ThreadErrorTag> {
+    try_host_send(heap, tx, value, word)
 }
 
 pub fn host_try_recv(heap: &mut Heap, args: &[Value]) -> Value {
@@ -2500,11 +2523,16 @@ fn try_host_close(heap: &mut Heap, tx: Value) -> Result<(), ThreadErrorTag> {
 }
 
 pub fn host_mutex(heap: &mut Heap, args: &[Value]) -> Value {
-    let r = try_host_mutex(heap, args[0]);
+    let r = try_host_mutex(heap, args[0], false);
     as_result_value(heap, ErrorSet::Lock, r)}
 
-fn try_host_mutex(heap: &mut Heap, initial: Value) -> Result<Value, ThreadErrorTag> {
-    let pv = value_to_portable(heap, initial)?;
+/// `mutex` of a number, as [`host_send_word`].
+pub fn host_mutex_word(heap: &mut Heap, args: &[Value]) -> Value {
+    let r = try_host_mutex(heap, args[0], true);
+    as_result_value(heap, ErrorSet::Lock, r)}
+
+fn try_host_mutex(heap: &mut Heap, initial: Value, word: bool) -> Result<Value, ThreadErrorTag> {
+    let pv = portable_of(heap, initial, word)?;
     let inner = Arc::new(MutexInner::new(pv));
     let (obj, _) = heap.alloc(ObjThreadMutex::new(inner), Object::Mutex);
     Ok(Value::from(obj.addr()))
@@ -2645,11 +2673,16 @@ fn try_host_try_lock(heap: &mut Heap, mtx: Value) -> Result<(), ThreadErrorTag> 
 }
 
 pub fn host_rwlock(heap: &mut Heap, args: &[Value]) -> Value {
-    let r = try_host_rwlock(heap, args[0]);
+    let r = try_host_rwlock(heap, args[0], false);
     as_result_value(heap, ErrorSet::Lock, r)}
 
-fn try_host_rwlock(heap: &mut Heap, initial: Value) -> Result<Value, ThreadErrorTag> {
-    let pv = value_to_portable(heap, initial)?;
+/// `rwlock` of a number, as [`host_send_word`].
+pub fn host_rwlock_word(heap: &mut Heap, args: &[Value]) -> Value {
+    let r = try_host_rwlock(heap, args[0], true);
+    as_result_value(heap, ErrorSet::Lock, r)}
+
+fn try_host_rwlock(heap: &mut Heap, initial: Value, word: bool) -> Result<Value, ThreadErrorTag> {
+    let pv = portable_of(heap, initial, word)?;
     let inner = Arc::new(RwLockInner::new(pv));
     let (obj, _) = heap.alloc(ObjRwLock { inner }, Object::RwLock);
     Ok(Value::from(obj.addr()))
@@ -2771,8 +2804,17 @@ pub fn host_lock_load(heap: &mut Heap, args: &[Value]) -> Value {
 /// `lock_store(m, v) -> Result<(), LockError>`: make `v` the value `m`
 /// guards. The caller holds `m`.
 pub fn host_lock_store(heap: &mut Heap, args: &[Value]) -> Value {
+    lock_store(heap, args, false)
+}
+
+/// `lock_store` of a number, as [`host_send_word`].
+pub fn host_lock_store_word(heap: &mut Heap, args: &[Value]) -> Value {
+    lock_store(heap, args, true)
+}
+
+fn lock_store(heap: &mut Heap, args: &[Value], word: bool) -> Value {
     let r = match mutex_inner(heap, args[0]) {
-        Some(inner) => value_to_portable(heap, args[1]).map(|pv| unsafe { *inner.value() = pv }),
+        Some(inner) => portable_of(heap, args[1], word).map(|pv| unsafe { *inner.value() = pv }),
         None => Err(ThreadErrorTag::Other),
     };
     as_result_unit(heap, ErrorSet::Lock, r)
@@ -2844,8 +2886,17 @@ pub fn host_rw_load(heap: &mut Heap, args: &[Value]) -> Value {
 /// `rw_store(l, v) -> Result<(), LockError>`: make `v` `l`'s value. The
 /// caller holds `l` exclusive.
 pub fn host_rw_store(heap: &mut Heap, args: &[Value]) -> Value {
+    rw_store(heap, args, false)
+}
+
+/// `rw_store` of a number, as [`host_send_word`].
+pub fn host_rw_store_word(heap: &mut Heap, args: &[Value]) -> Value {
+    rw_store(heap, args, true)
+}
+
+fn rw_store(heap: &mut Heap, args: &[Value], word: bool) -> Value {
     let r = rwlock_inner(heap, args[0])
-        .and_then(|inner| value_to_portable(heap, args[1]).map(|pv| unsafe { *inner.value() = pv }));
+        .and_then(|inner| portable_of(heap, args[1], word).map(|pv| unsafe { *inner.value() = pv }));
     as_result_unit(heap, ErrorSet::Lock, r)
 }
 
@@ -2863,6 +2914,19 @@ pub const LOCK_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     ("rw_release_write", 1, host_rw_release_write),
     ("rw_load", 1, host_rw_load),
     ("rw_store", 2, host_rw_store),
+];
+
+/// HostInvoke wiring of the number twins of the natives that copy a value
+/// for another thread (archive 8.48, #3245): the compiler calls one in
+/// place of its generic native when the value is an `int`, `float` or
+/// `bool`.
+pub const WORD_VALUE_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
+    (common::THREAD_SEND_WORD_NATIVE, 2, host_send_word),
+    (common::THREAD_TRY_SEND_WORD_NATIVE, 2, host_try_send_word),
+    (common::THREAD_MUTEX_WORD_NATIVE, 1, host_mutex_word),
+    (common::THREAD_RWLOCK_WORD_NATIVE, 1, host_rwlock_word),
+    (common::LOCK_STORE_WORD_NATIVE, 2, host_lock_store_word),
+    (common::RW_STORE_WORD_NATIVE, 2, host_rw_store_word),
 ];
 
 // Pipeline registry names (`thread_spawn`, …).
@@ -3093,6 +3157,52 @@ mod tests {
         };
         let elems = &tup.as_ref().elements();
         (elems[0], elems[1])
+    }
+
+    /// The object a native's `Ok` result holds.
+    fn ok_object(heap: &Heap, result: Value) -> Value {
+        let Object::Enum(gc) = heap.find_object_by_addr(result.bits()).unwrap() else {
+            panic!("expected Result");
+        };
+        assert_eq!(gc.as_ref().tag, 0, "expected Result::Ok");
+        let Member::Object(obj) = &heap.member_of(gc.as_ref().payload[0]) else {
+            panic!("expected an object payload");
+        };
+        Value::from(obj.addr())
+    }
+
+    /// An `int` equal to a live object's address: the generic natives take
+    /// it for that object, their number twins keep it as the `int` in a
+    /// mutex, a rwlock and a channel (#3245).
+    #[test]
+    fn number_twins_keep_an_int_that_equals_an_object_address() {
+        let mut heap = Heap::default();
+        let (arr, _) = heap.alloc(ObjArray::from_bytes(vec![1, 2, 3]), Object::Array);
+        let n = Value::from(arr.addr());
+        assert_ne!(value_to_portable(&heap, n).unwrap(), PortableValue::Immediate(n.bits()));
+
+        let r = host_mutex_word(&mut heap, &[n]);
+        let m = ok_object(&heap, r);
+        let inner = mutex_inner(&heap, m).unwrap();
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(n.bits()));
+        let _ = host_lock_store_word(&mut heap, &[m, Value::from(7_i64)]);
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(7));
+        let _ = host_lock_store_word(&mut heap, &[m, n]);
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(n.bits()));
+
+        let r = host_rwlock_word(&mut heap, &[n]);
+        let l = ok_object(&heap, r);
+        let inner = rwlock_inner(&heap, l).unwrap();
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(n.bits()));
+        let _ = host_rw_store_word(&mut heap, &[l, Value::from(9_i64)]);
+        assert_eq!(unsafe { (*inner.value()).clone() }, PortableValue::Immediate(9));
+
+        let (tx, rx) = channel_pair(&mut heap);
+        let _ = host_send_word(&mut heap, &[tx, n]);
+        let _ = host_try_send_word(&mut heap, &[tx, n]);
+        for _ in 0..2 {
+            assert_eq!(try_host_recv(&mut heap, rx).unwrap().bits(), n.bits());
+        }
     }
 
     #[test]
