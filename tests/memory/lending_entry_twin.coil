@@ -1,0 +1,187 @@
+// A large body a tail call enters keeps one copy of its code: the body
+// lends its arguments to its owning twin (#3258). Each way in (a lent
+// argument, a moved one, a tail call) sees the same values, and what the
+// twin takes apart is released once.
+use tests::assert;
+
+class Node {
+    pub a: int,
+    pub items: Vec<int>,
+}
+
+/// Long enough to share its code with its twin.
+fn walk(Node n, int k, int depth) -> int {
+    let acc = 0;
+    if k % 2 == 0 {
+        acc = acc + n.a * 1 + n.items.len();
+    } else {
+        acc = acc - 0;
+    }
+    if k % 3 == 1 {
+        acc = acc + n.a * 2 + n.items.len();
+    } else {
+        acc = acc - 1;
+    }
+    if k % 4 == 2 {
+        acc = acc + n.a * 3 + n.items.len();
+    } else {
+        acc = acc - 2;
+    }
+    if k % 5 == 0 {
+        acc = acc + n.a * 4 + n.items.len();
+    } else {
+        acc = acc - 3;
+    }
+    if k % 6 == 1 {
+        acc = acc + n.a * 5 + n.items.len();
+    } else {
+        acc = acc - 4;
+    }
+    if k % 7 == 2 {
+        acc = acc + n.a * 6 + n.items.len();
+    } else {
+        acc = acc - 5;
+    }
+    if k % 8 == 0 {
+        acc = acc + n.a * 7 + n.items.len();
+    } else {
+        acc = acc - 6;
+    }
+    if k % 9 == 1 {
+        acc = acc + n.a * 8 + n.items.len();
+    } else {
+        acc = acc - 7;
+    }
+    if k % 10 == 2 {
+        acc = acc + n.a * 9 + n.items.len();
+    } else {
+        acc = acc - 8;
+    }
+    if k % 11 == 0 {
+        acc = acc + n.a * 10 + n.items.len();
+    } else {
+        acc = acc - 9;
+    }
+    if k % 12 == 1 {
+        acc = acc + n.a * 11 + n.items.len();
+    } else {
+        acc = acc - 10;
+    }
+    if k % 13 == 2 {
+        acc = acc + n.a * 12 + n.items.len();
+    } else {
+        acc = acc - 11;
+    }
+    if k % 14 == 0 {
+        acc = acc + n.a * 13 + n.items.len();
+    } else {
+        acc = acc - 12;
+    }
+    if k % 15 == 1 {
+        acc = acc + n.a * 14 + n.items.len();
+    } else {
+        acc = acc - 13;
+    }
+    if k % 16 == 2 {
+        acc = acc + n.a * 15 + n.items.len();
+    } else {
+        acc = acc - 14;
+    }
+    if k % 17 == 0 {
+        acc = acc + n.a * 16 + n.items.len();
+    } else {
+        acc = acc - 15;
+    }
+    if k % 18 == 1 {
+        acc = acc + n.a * 17 + n.items.len();
+    } else {
+        acc = acc - 16;
+    }
+    if k % 19 == 2 {
+        acc = acc + n.a * 18 + n.items.len();
+    } else {
+        acc = acc - 17;
+    }
+    if k % 20 == 0 {
+        acc = acc + n.a * 19 + n.items.len();
+    } else {
+        acc = acc - 18;
+    }
+    if k % 21 == 1 {
+        acc = acc + n.a * 20 + n.items.len();
+    } else {
+        acc = acc - 19;
+    }
+    if k % 22 == 2 {
+        acc = acc + n.a * 21 + n.items.len();
+    } else {
+        acc = acc - 20;
+    }
+    if k % 23 == 0 {
+        acc = acc + n.a * 22 + n.items.len();
+    } else {
+        acc = acc - 21;
+    }
+    if k % 24 == 1 {
+        acc = acc + n.a * 23 + n.items.len();
+    } else {
+        acc = acc - 22;
+    }
+    if k % 25 == 2 {
+        acc = acc + n.a * 24 + n.items.len();
+    } else {
+        acc = acc - 23;
+    }
+    if k % 26 == 0 {
+        acc = acc + n.a * 25 + n.items.len();
+    } else {
+        acc = acc - 24;
+    }
+    if k % 27 == 1 {
+        acc = acc + n.a * 26 + n.items.len();
+    } else {
+        acc = acc - 25;
+    }
+    if k % 28 == 2 {
+        acc = acc + n.a * 27 + n.items.len();
+    } else {
+        acc = acc - 26;
+    }
+    if k % 29 == 0 {
+        acc = acc + n.a * 28 + n.items.len();
+    } else {
+        acc = acc - 27;
+    }
+    if k % 30 == 1 {
+        acc = acc + n.a * 29 + n.items.len();
+    } else {
+        acc = acc - 28;
+    }
+    if k % 31 == 2 {
+        acc = acc + n.a * 30 + n.items.len();
+    } else {
+        acc = acc - 29;
+    }
+    n.items.push(acc);
+    if depth == 0 {
+        return acc;
+    }
+    return walk(n, k + 1, depth - 1);
+}
+
+test("a lent argument is written in place") {
+    let n = new Node(3, Vec::new());
+    let first = walk(n, 5, 0);
+    assert!(n.items.len() == 1);
+    assert!(n.items[0] == first);
+    let again = walk(n, 5, 2);
+    assert!(n.items.len() == 4);
+    assert!(again == n.items[3]);
+}
+
+test("a moved argument and tail calls see the same values") {
+    let lent = new Node(4, Vec::new());
+    let a = walk(lent, 7, 10);
+    let b = walk(new Node(4, Vec::new()), 7, 10);
+    assert!(a == b);
+}

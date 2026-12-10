@@ -378,6 +378,8 @@ fn root_of(body: &HirBody, s: HirId) -> Option<HirId> {
         HirKind::Assign { place, value } => match &body.expr(*place).kind {
             HirKind::Local(_) => *value,
             HirKind::Field { base, .. } if matches!(body.expr(*base).kind, HirKind::Local(_)) => *value,
+            // A computed base (`f(x).n = v`): the whole store, in its order.
+            HirKind::Field { .. } if !body.expr(s).flags.contains(HirFlags::COMPOUND) => s,
             _ => return None,
         },
         _ => s,
@@ -429,6 +431,11 @@ fn reaches_level(body: &HirBody, e: HirId, target: HirId) -> Result<bool, Option
         HirKind::Assign { place, .. } if body.expr(e).flags.contains(HirFlags::ADJUST) => match reaches(body, *place, target)? {
             true => Ok(true),
             false => Err(None),
+        },
+        // `base.f = v`: the value runs first, then the base (#3247).
+        HirKind::Assign { place, value } if !body.expr(e).flags.contains(HirFlags::COMPOUND) => match &body.expr(*place).kind {
+            HirKind::Field { .. } => seq(&[*value, *place]),
+            _ => Err(None),
         },
         HirKind::Match { scrutinee: x, .. } | HirKind::If { cond: x, .. } => match reaches(body, *x, target)? {
             true => Ok(true),

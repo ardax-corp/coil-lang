@@ -2029,6 +2029,26 @@ impl Plan {
             {
                 firsts.insert(l, w);
             }
+            // A field store into a call's result (`f(x).n = v`, #3247):
+            // nothing keeps the change either.
+            if let HirKind::Assign { place, .. } = &body.expr(w.at).kind
+                && matches!(body.expr(*place).kind, HirKind::Field { base, .. } if base == w.path)
+                && w.path == r
+                && matches!(body.expr(r).kind, HirKind::Call { .. })
+                && !fresh_ctor(body, r)
+                && cow_ty(checker, body.expr(r).ty.as_ref())
+                && !open_param(checker, body.expr(r).ty.as_ref())
+            {
+                let HirKind::Field { name, .. } = &body.expr(*place).kind else { unreachable!() };
+                let span = body.expr(w.at).span;
+                let mut m = Message::warn(
+                    ErrorCode::CowDroppedWrite,
+                    format!("`.{name} = …` changes a temporary copy; the change is dropped"),
+                    span.0..span.1,
+                );
+                m.with_help("the object is copied before the write because something else shares it; bind the call's result (`let x = mut …`) and write through it, or return a `shared class` to write the original".to_string());
+                self.notes.push(m);
+            }
             // A method that writes a call's result: nothing keeps the change.
             if let HirKind::Call { callee: Callee::Method { name }, args } = &body.expr(w.at).kind
                 && args.first() == Some(&w.path)
@@ -2968,7 +2988,18 @@ impl Plan {
             _ => {
                 let ty = out.expr(root).ty.clone();
                 let t = out.temp("$cowt", ty.clone());
-                let moved = relocate(out, root);
+                let mut moved = relocate(out, root);
+                // A result that may be an object inside an argument is
+                // shared before the unique tests it (#3259): the share below
+                // would wrap the temp's read, after the unique, and the
+                // write would land in the argument's object.
+                // A free function's argument is left as it was: a call such
+                // as `c_fill(buf.bytes(), n)` hands C the buffer itself,
+                // which `Float32Buf::bytes` documents.
+                let named_arg = matches!(&out.expr(stmt).kind, HirKind::Call { callee: Callee::Named { .. } | Callee::Resolved(_), .. });
+                if !named_arg && self.share.iter().any(|&(v, _)| v == root) {
+                    moved = out.push_new(HirKind::Builtin { op: Builtin::Cow { unique: false }, args: vec![moved] }, ty.clone(), span);
+                }
                 let init = if cow_ty(checker, ty.as_ref()) {
                     out.push_new(HirKind::Builtin { op: Builtin::Cow { unique: true }, args: vec![moved] }, ty.clone(), span)
                 } else {
