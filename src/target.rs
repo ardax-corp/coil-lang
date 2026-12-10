@@ -247,7 +247,7 @@ impl Target {
     pub fn cc_system_libs(self) -> &'static [&'static str] {
         match self.os {
             Os::Macos => &["-Wl,-dead_strip", "-liconv", "-lSystem", "-lc", "-lm"],
-            Os::Windows => &["-Wl,--gc-sections", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp"],
+            Os::Windows => &["-Wl,--gc-sections", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lbcrypt"],
             _ => &["-Wl,--gc-sections", "-ldl", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-lc"],
         }
     }
@@ -712,6 +712,15 @@ pub fn cmd_targets(json: bool, build_id: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host link on windows-gnu names what the link kits import: a static
+    /// native built with Rust's `ring` (coil-tls's libtls.a) calls
+    /// `BCryptGenRandom`, and its `.a` does not carry the import library.
+    #[test]
+    fn windows_host_link_names_bcrypt() {
+        let win = Target::parse("x86_64-pc-windows-gnu").unwrap();
+        assert!(win.cc_system_libs().contains(&"-lbcrypt"));
+    }
 
     #[test]
     fn every_target_parses_and_host_is_known() {

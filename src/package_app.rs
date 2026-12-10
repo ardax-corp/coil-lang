@@ -540,9 +540,22 @@ fn runtime_library() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(p));
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot resolve current executable: {e}"))?;
-    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let exe = fs::canonicalize(&exe).map(plain_path).unwrap_or(exe);
     let cache = compiler::comptime_cache::user_cache_root().map(|c| c.join("runtime"));
     find_runtime(&exe, cache.as_deref())
+}
+
+/// `path` without the `\\?\` verbatim prefix `fs::canonicalize` gives a
+/// drive path on Windows: the runtime path goes to `cc`, and GNU ld and
+/// lld behind MinGW gcc cannot open a verbatim path (#3250). Other paths
+/// (a `\\?\UNC\` share among them) are returned as they are.
+#[cfg(not(target_family = "wasm"))]
+fn plain_path(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else { return path };
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() >= 3 && rest.as_bytes()[0].is_ascii_alphabetic() && &rest[1..3] == r":\" => PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 /// The runtime for the `coil` at `exe`: [`RUNTIME_LIB`] beside it (what a
@@ -1446,6 +1459,17 @@ mod tests {
         let l = parse_static_link("plugin=out/libplugin-x86.a").unwrap();
         assert_eq!((l.stem.as_str(), l.path.as_path()), ("plugin", Path::new("out/libplugin-x86.a")));
         assert!(parse_static_link("libsum.so").is_err());
+    }
+
+    /// The path `cc` gets for the runtime has no `\\?\` verbatim prefix
+    /// (what `fs::canonicalize` returns on Windows): GNU ld and lld behind
+    /// MinGW gcc cannot open one (#3250). UNC shares keep theirs.
+    #[test]
+    fn runtime_path_for_cc_drops_the_verbatim_prefix() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\D:\a\bin\libcoil.a")), PathBuf::from(r"D:\a\bin\libcoil.a"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\c:\x")), PathBuf::from(r"c:\x"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\host\share\x")), PathBuf::from(r"\\?\UNC\host\share\x"));
+        assert_eq!(plain_path(PathBuf::from("/usr/lib/libcoil.a")), PathBuf::from("/usr/lib/libcoil.a"));
     }
 
     /// A runtime appended to `coil` (`scripts/embed_runtime.py`'s layout) is
