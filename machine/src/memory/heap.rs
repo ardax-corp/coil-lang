@@ -3134,9 +3134,14 @@ pub struct StringSlots {
 pub fn string_slots() -> StringSlots {
     let header = GcHeader::new();
     let kind_at = (header.kind.as_ptr() as usize - std::ptr::from_ref(&header) as usize) as u32;
-    let hash_at = (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, hash)) as u32;
-    StringSlots { kind_at, kind: KIND_STRING, hash_at, hash_set: HASH_SET }
+    StringSlots { kind_at, kind: KIND_STRING, hash_at: STRING_HASH_OFFSET, hash_set: HASH_SET }
 }
+
+/// [`StringSlots::hash_at`], as a constant.
+pub const STRING_HASH_OFFSET: u32 = (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, hash)) as u32;
+
+/// [`StringSlots::hash_set`]'s bit.
+pub const STRING_HASH_SET_BIT: u32 = HASH_SET.trailing_zeros();
 
 /// Where a `Vec`'s pointer, length and capacity words sit, as offsets from
 /// `base`, probed from `v` (its length differs from its capacity).
