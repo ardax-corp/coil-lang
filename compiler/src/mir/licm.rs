@@ -159,7 +159,7 @@ thread_local! {
 /// block no root reaches (a cycle nothing enters) is dominated by every
 /// block. That is the largest solution of `dom(b) = {b} ∪ ⋂ dom(preds)`,
 /// which the set-per-block fixpoint this replaced computed (#1518).
-pub(super) struct Dominators {
+pub struct Dominators {
     /// Each block's parent in the tree; `None` for a root and for a block
     /// no root reaches.
     idom: Vec<Option<BlockId>>,
@@ -171,7 +171,7 @@ pub(super) struct Dominators {
 }
 
 impl Dominators {
-    pub(super) fn new(func: &MirFunc, preds: &[Vec<BlockId>]) -> Self {
+    pub fn new(func: &MirFunc, preds: &[Vec<BlockId>]) -> Self {
         let n = func.blocks.len();
         if n == 0 {
             return Dominators { idom: Vec::new(), span: Vec::new(), reached: Vec::new() };
@@ -294,7 +294,7 @@ impl Dominators {
 
     /// Whether every path from a root to `b` passes through `d`; a block
     /// dominates itself.
-    pub(super) fn dominates(&self, d: BlockId, b: BlockId) -> bool {
+    pub fn dominates(&self, d: BlockId, b: BlockId) -> bool {
         if !self.reached[b.index()] {
             return true;
         }
