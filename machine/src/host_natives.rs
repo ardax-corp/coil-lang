@@ -1401,7 +1401,9 @@ mod tests {
         assert_eq!(names.get(247).map(String::as_str), Some(common::GC_SET_AUTO_COLLECT_NATIVE));
         assert_eq!(names.get(249).map(String::as_str), Some(common::REALTIME_EXIT_NATIVE));
         assert_eq!(names.get(253).map(String::as_str), Some(common::SIGNAL_NUMBER_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::SIGNAL_DISPOSITION_NATIVE));
+        assert_eq!(names.get(254).map(String::as_str), Some(common::SIGNAL_DISPOSITION_NATIVE));
+        assert_eq!(names.get(255).map(String::as_str), Some(common::THREAD_SEND_WORD_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::RW_STORE_WORD_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1886,7 +1888,15 @@ mod tests {
             registrations.get(end + 118).map(|(n, _)| n.as_str()),
             Some(common::SIGNAL_DISPOSITION_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 119);
+        assert_eq!(
+            registrations.get(end + 119).map(|(n, _)| n.as_str()),
+            Some(common::THREAD_SEND_WORD_NATIVE)
+        );
+        assert_eq!(
+            registrations.get(end + 124).map(|(n, _)| n.as_str()),
+            Some(common::RW_STORE_WORD_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 125);
     }
 
     #[test]
