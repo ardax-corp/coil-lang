@@ -901,7 +901,32 @@ impl Compiler {
                         t => classify::primitive(t).is_some(),
                     };
                     if !core {
-                        return None;
+                        // A user enum whose arms name only its unit
+                        // variants (a derived `Hash` / `Eq`): each pattern
+                        // names the enum by its qualified key, which reads
+                        // the same in any module that knows the type (#3217).
+                        let HirKind::Match { arms, .. } = &e.kind else { unreachable!() };
+                        let Ty::Con(name) = crate::typechecking::ty::strip_readonly(&ty) else {
+                            return None;
+                        };
+                        let key = self.checker.enum_variants(name).map(|_| self.checker.registry_enum_key(name))?;
+                        let mut pats = Vec::with_capacity(arms.len());
+                        for arm in arms {
+                            pats.push(match &arm.pat {
+                                p @ (HirPat::Wild | HirPat::Bind(_)) => p.clone(),
+                                HirPat::Variant { variant, tag, fields: HirPatFields::Unit, .. } => HirPat::Variant {
+                                    enum_name: key.clone(),
+                                    variant: variant.clone(),
+                                    tag: Some(tag.or_else(|| self.checker.tag_for(&key, variant))?),
+                                    fields: HirPatFields::Unit,
+                                },
+                                _ => return None,
+                            });
+                        }
+                        let HirKind::Match { arms, .. } = &mut out.exprs[i].kind else { unreachable!() };
+                        for (arm, pat) in arms.iter_mut().zip(pats) {
+                            arm.pat = pat;
+                        }
                     }
                 }
                 HirKind::Call { .. } if plan.lens.contains_key(&(i as u32)) => {}
