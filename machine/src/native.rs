@@ -471,7 +471,8 @@ pub const NATIVE_CTX_BAIL: i32 = 0;
 /// and cursors, [`crate::memory::HeapCounts`] and
 /// [`crate::memory::Bump`] offsets); what compiled parking reads (the
 /// context's `park`, `parked`, `resume`, `resume_word`, `resume_how`,
-/// `gen_homes` and `gen_mask`); then [`WASM32_LAYOUT`].
+/// `gen_homes` and `gen_mask`); the context's `calls`; then
+/// [`WASM32_LAYOUT`].
 /// `coil package --target wasm32-wasip1` reads it from the runner, so
 /// the offsets are the wasm32 build's, not the packaging host's
 /// (`docs/internals/wasm.md`, "Compiled code").
@@ -508,6 +509,7 @@ pub const WASM_ABI: [u32; WASM_ABI_HEAD + WASM_LAYOUT_LEN] = {
         std::mem::offset_of!(NativeCtx, resume_how) as u32,
         std::mem::offset_of!(NativeCtx, gen_homes) as u32,
         std::mem::offset_of!(NativeCtx, gen_mask) as u32,
+        NATIVE_CTX_CALLS as u32,
     ];
     let mut out = [0; WASM_ABI_HEAD + WASM_LAYOUT_LEN];
     let mut i = 0;
@@ -558,7 +560,7 @@ pub fn wasm_layout() -> [u32; WASM_LAYOUT_LEN] {
 }
 
 /// Words of [`WASM_ABI`] before [`WASM32_LAYOUT`].
-pub const WASM_ABI_HEAD: usize = 31;
+pub const WASM_ABI_HEAD: usize = 32;
 
 /// Words of [`wasm_layout`].
 pub const WASM_LAYOUT_LEN: usize = 19;
@@ -4017,6 +4019,9 @@ pub(crate) fn run_pads(
         ctx.has_finalizers = u64::from(env.has_finalizers);
         ctx.statics = env.statics;
         ctx.statics_len = env.statics_len as u64;
+        // A pad's calls reach the program's other bodies as any call's do
+        // (compiled wasm code's calls of interpreted ones, `call_pc`).
+        ctx.code = env.code;
         let mut trace = Vec::new();
         ctx.trace = &mut trace;
         let mut message = String::new();

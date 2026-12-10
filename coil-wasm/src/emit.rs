@@ -107,6 +107,9 @@ pub struct Env {
     /// `parked`, `resume`, `resume_word`, `resume_how`, `gen_homes` and
     /// `gen_mask`.
     pub park: [u32; 7],
+    /// `NativeCtx::calls`: the chain of call sites the runtime reads for a
+    /// backtrace and a contract's blame.
+    pub ctx_calls: u32,
     /// The runner's `machine::native::WASM32_LAYOUT`.
     pub layout: [u32; machine::native::WASM_LAYOUT_LEN],
     pub depth: u32,
@@ -333,6 +336,10 @@ struct Park {
     prec: u32,
     /// An `i64` local: what `yield from` sends.
     send: u32,
+    /// An `i32` local: the frame's `[next, site]` record on the shadow
+    /// stack, which a call that may reach the runtime links into
+    /// `NativeCtx::calls` while it runs, as native code does.
+    calls: u32,
     sites: u32,
     /// Block position → its park site.
     site_of: HashMap<usize, u32>,
@@ -492,6 +499,7 @@ impl<'a> Lower<'a> {
             ps: alloc(enc::I32, &mut locals),
             prec: alloc(enc::I32, &mut locals),
             send: alloc(enc::I64, &mut locals),
+            calls: alloc(enc::I32, &mut locals),
             sites: ps.len() as u32,
             site_of,
             routes,
@@ -615,7 +623,7 @@ impl<'a> Lower<'a> {
         32 + 8 * (1 + self.f.params.len() + self.locals.len()) as u32
     }
 
-    /// Give the frame's stack budget and homes back.
+    /// Give the frame's stack budget, homes and call record back.
     fn leave(&mut self) {
         let d = self.env.depth;
         let cost = self.frame_cost() as i32;
@@ -623,6 +631,32 @@ impl<'a> Lower<'a> {
         if let Some((_, bytes)) = self.homes {
             self.release(bytes);
         }
+        if self.park.is_some() {
+            self.release(16);
+        }
+    }
+
+    /// Before a call at a park site: link this frame's call site into
+    /// `NativeCtx::calls`, so what the runtime reports meanwhile (a
+    /// backtrace, a `requires`' blame) names this frame.
+    fn push_call(&mut self, site: u64) {
+        let (Some(p), Some(_)) = (&self.park, self.park_site) else { return };
+        let cs = p.calls;
+        let at = self.env.ctx_calls;
+        self.c.local_get(cs);
+        self.ctx();
+        self.c.i64_load(at).i64_store(0);
+        self.c.local_get(cs).i64_const(site as i64).i64_store(8);
+        self.ctx();
+        self.c.local_get(cs).raw(enc::I64_EXTEND_I32_U).i64_store(at);
+    }
+
+    /// Unlink [`Self::push_call`]'s record.
+    fn pop_call(&mut self) {
+        let (Some(p), Some(_)) = (&self.park, self.park_site) else { return };
+        let cs = p.calls;
+        self.ctx();
+        self.c.local_get(cs).i64_load(0).i64_store(self.env.ctx_calls);
     }
 
     /// Leave through the bail exit: record `code` at `site`, give the
@@ -1033,6 +1067,10 @@ impl<'a> Lower<'a> {
             for i in 0..self.f.homes.len() {
                 self.c.local_get(hp).i64_const(0).i64_store((i * 8) as u32);
             }
+        }
+        if let Some(cs) = self.park.as_ref().map(|p| p.calls) {
+            let sp = self.env.sp;
+            self.c.global_get(sp).i32_const(16).i32_sub().local_tee(cs).global_set(sp);
         }
         let entry = self.pos_of[self.f.entry.0 as usize];
         if self.park.is_some() {
@@ -1575,7 +1613,9 @@ impl<'a> Lower<'a> {
                 self.c.i64_const(i64::from(*native_id)).i64_const(i64::from(*layout));
                 let bytes = self.words(&ws, &[]);
                 self.c.i64_const(args.len() as i64);
+                self.push_call(site);
                 self.call_helper("coil_native_host");
+                self.pop_call();
                 self.c.local_set(self.t0);
                 self.release(bytes);
                 self.check(site);
@@ -1981,7 +2021,9 @@ impl<'a> Lower<'a> {
                         self.c.i64_const(0).i64_const(0);
                     }
                 }
+                self.push_call(site);
                 self.call_helper("coil_native_resume");
+                self.pop_call();
                 self.c.local_set(self.t0);
                 self.check(site);
                 self.c.local_get(self.t0);
@@ -2089,7 +2131,9 @@ impl<'a> Lower<'a> {
                 self.get(*callee);
                 let bytes = self.words(&ws, &[]);
                 self.c.i64_const(args.len() as i64).i64_const(i64::from(*dicts));
+                self.push_call(site);
                 self.call_helper("coil_native_call_apply");
+                self.pop_call();
                 self.c.local_set(self.t0);
                 self.release(bytes);
                 self.check(site);
@@ -2114,7 +2158,9 @@ impl<'a> Lower<'a> {
                 self.note_gen_frame();
                 self.ctx();
                 self.get(*value);
+                self.push_call(site);
                 self.call_helper("coil_native_yield");
+                self.pop_call();
                 self.c.local_set(self.t0);
                 // Parks: a yield always does here.
                 self.check(site);
@@ -2133,7 +2179,9 @@ impl<'a> Lower<'a> {
                 self.ctx();
                 self.get(*value);
                 self.c.local_get(send).i64_const(1);
+                self.push_call(site);
                 self.call_helper("coil_native_resume");
+                self.pop_call();
                 self.c.local_set(self.t0);
                 self.check(site);
                 self.ctx();
@@ -2143,7 +2191,9 @@ impl<'a> Lower<'a> {
                 self.note_gen_frame();
                 self.ctx();
                 self.c.local_get(self.t0);
+                self.push_call(site);
                 self.call_helper("coil_native_yield");
+                self.pop_call();
                 self.c.local_set(send);
                 self.check(site);
                 self.c.br(0);
@@ -2332,7 +2382,14 @@ impl<'a> Lower<'a> {
                     // The block's own return never runs; it stays valid code.
                     return Ok(());
                 }
+                let record = callee.may_park;
+                if record {
+                    self.push_call(site);
+                }
                 self.c.call(func);
+                if record {
+                    self.pop_call();
+                }
                 self.drop_views();
                 if callee.words == 2 {
                     match dest_hi {
@@ -2359,7 +2416,9 @@ impl<'a> Lower<'a> {
                     self.c.i64_store((i * 8) as u32);
                 }
                 self.c.local_get(self.spt).i64_const(n as i64);
+                self.push_call(site);
                 self.call_helper("coil_native_call_pc");
+                self.pop_call();
                 self.set_word(dest);
                 self.release(bytes as u32);
                 self.check(site);

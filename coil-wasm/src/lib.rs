@@ -213,6 +213,7 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
         header_flags: word(11),
         alloc: std::array::from_fn(|i| word(12 + i)),
         park: std::array::from_fn(|i| word(24 + i)),
+        ctx_calls: word(31),
         layout: std::array::from_fn(|i| word(machine::native::WASM_ABI_HEAD + i)),
         depth: r.n_globals,
         data_at: u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?,
