@@ -117,7 +117,7 @@ pub(super) struct Locals {
 }
 
 impl Lower<'_> {
-    fn local(&mut self, t: u8) -> u32 {
+    pub(super) fn local(&mut self, t: u8) -> u32 {
         let i = 1 + self.f.params.len() as u32 + self.locals.len() as u32;
         self.locals.push(t);
         i

@@ -33,6 +33,7 @@ pub fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
 pub const I32: u8 = 0x7f;
 pub const I64: u8 = 0x7e;
 pub const F64: u8 = 0x7c;
+pub const V128: u8 = 0x7b;
 
 /// A block type with no parameters or results.
 pub const EMPTY: u8 = 0x40;
@@ -166,6 +167,24 @@ impl Code {
         uleb(&mut self.b, u64::from(offset));
         self
     }
+    /// `f32.load` with alignment 4 at `offset`.
+    pub fn f32_load(&mut self, offset: u32) -> &mut Self {
+        self.op(0x2a).op(2);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    /// `f32.store` with alignment 4 at `offset`.
+    pub fn f32_store(&mut self, offset: u32) -> &mut Self {
+        self.op(0x38).op(2);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    /// `i64.store8` at `offset`.
+    pub fn i64_store8(&mut self, offset: u32) -> &mut Self {
+        self.op(0x3c).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
     pub fn i32_const(&mut self, v: i32) -> &mut Self {
         self.b.push(0x41);
         sleb(&mut self.b, i64::from(v));
@@ -203,6 +222,65 @@ impl Code {
         uleb(&mut self.b, u64::from(sub));
         self
     }
+    /// A SIMD128 op (`0xfd` prefix) with no immediate.
+    pub fn simd(&mut self, sub: u32) -> &mut Self {
+        self.b.push(0xfd);
+        uleb(&mut self.b, u64::from(sub));
+        self
+    }
+    /// A SIMD128 load or store at `offset`, alignment 1.
+    pub fn simd_mem(&mut self, sub: u32, offset: u32) -> &mut Self {
+        self.simd(sub).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    /// A SIMD128 lane op (`extract_lane`) of lane `lane`.
+    pub fn simd_lane(&mut self, sub: u32, lane: u8) -> &mut Self {
+        self.simd(sub).op(lane)
+    }
+    /// `v128.store64_lane` of lane `lane` at `offset`, alignment 1.
+    pub fn v128_store64_lane(&mut self, offset: u32, lane: u8) -> &mut Self {
+        self.simd_mem(simd::V128_STORE64_LANE, offset).op(lane)
+    }
+    /// `v128.const` of two `i64` lanes.
+    pub fn v128_i64x2(&mut self, a: i64, b: i64) -> &mut Self {
+        self.simd(simd::V128_CONST);
+        self.b.extend_from_slice(&a.to_le_bytes());
+        self.b.extend_from_slice(&b.to_le_bytes());
+        self
+    }
+}
+
+/// SIMD128 opcodes (after the `0xfd` prefix).
+pub mod simd {
+    pub const V128_LOAD: u32 = 0x00;
+    pub const V128_STORE: u32 = 0x0b;
+    pub const V128_CONST: u32 = 0x0c;
+    pub const I64X2_SPLAT: u32 = 0x12;
+    pub const I64X2_EXTRACT_LANE: u32 = 0x1d;
+    pub const F64X2_EQ: u32 = 0x47;
+    pub const V128_AND: u32 = 0x4e;
+    pub const V128_OR: u32 = 0x50;
+    pub const V128_XOR: u32 = 0x51;
+    pub const V128_BITSELECT: u32 = 0x52;
+    pub const V128_ANY_TRUE: u32 = 0x53;
+    pub const V128_STORE64_LANE: u32 = 0x5b;
+    pub const V128_LOAD64_ZERO: u32 = 0x5d;
+    pub const F32X4_DEMOTE_F64X2_ZERO: u32 = 0x5e;
+    pub const F64X2_PROMOTE_LOW_F32X4: u32 = 0x5f;
+    pub const I64X2_NEG: u32 = 0xc1;
+    pub const I64X2_BITMASK: u32 = 0xc4;
+    pub const I64X2_SHR_U: u32 = 0xcd;
+    pub const I64X2_ADD: u32 = 0xce;
+    pub const I64X2_SUB: u32 = 0xd1;
+    /// `i64x2.eq`; `ne`, `lt_s`, `gt_s`, `le_s`, `ge_s` follow.
+    pub const I64X2_EQ: u32 = 0xd6;
+    pub const I64X2_NE: u32 = 0xd7;
+    pub const F64X2_NEG: u32 = 0xed;
+    pub const F64X2_ADD: u32 = 0xf0;
+    pub const F64X2_SUB: u32 = 0xf1;
+    pub const F64X2_MUL: u32 = 0xf2;
+    pub const F64X2_DIV: u32 = 0xf3;
 }
 
 // Opcodes used through `Code::raw`.

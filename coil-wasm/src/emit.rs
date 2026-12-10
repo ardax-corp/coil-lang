@@ -17,6 +17,7 @@ use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code};
 use crate::module::FuncType;
 
+mod lanes;
 mod maps;
 
 /// The runner's helpers a body may call, by name, with their wasm types.
@@ -48,6 +49,7 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_len", &[W], &[W]),
         ("coil_native_set_field", &[P, W, W, W], &[W]),
         ("coil_native_array_push", &[P, W, W], &[W]),
+        ("coil_native_array_reserve", &[P, W, W], &[W]),
         ("coil_native_alloc", &[P, W, P, W, W], &[W]),
         ("coil_native_offer_slot", &[P, W], &[W]),
         ("coil_native_defer_pc", &[P, W, P, W], &[]),
@@ -270,6 +272,8 @@ pub struct Lower<'a> {
     t1: u32,
     /// The words of a helper call.
     spt: u32,
+    /// [`Self::frame_cost`].
+    cost: u32,
     /// Scratch `i32` locals of inline fast paths.
     u0: u32,
     u1: u32,
@@ -414,8 +418,14 @@ const VIEW_LOAD: i32 = 1;
 /// A store's view (a load's too): the runtime marked the array as a store
 /// does.
 const VIEW_STORE: i32 = 2;
-/// Not an array of words: every access takes the helper.
-const VIEW_OTHER: i32 = 3;
+/// An array of bytes ([`machine::VIEW_BYTES`]): the pointer and length
+/// are its bytes'. A byte goes in place in either direction.
+const VIEW_BYTES: i32 = 3;
+/// An array of `f32`s ([`machine::VIEW_SINGLES`]): a load widens a single
+/// in place, a store of a double that is exactly a single narrows it.
+const VIEW_SINGLES: i32 = 4;
+/// Not an array: every access takes the helper.
+const VIEW_OTHER: i32 = 5;
 
 /// A call's argument word.
 enum Word {
@@ -505,11 +515,15 @@ impl<'a> Lower<'a> {
         let mut views = HashMap::new();
         for b in &f.blocks {
             for i in &b.insts {
-                if let MirInst::Index { array, .. } | MirInst::StoreIndex { array, .. } | MirInst::ArrayLen { array, .. } = i
-                    && !views.contains_key(array)
-                {
-                    let v = View { state: alloc(enc::I32, &mut locals), ptr: alloc(enc::I32, &mut locals), len: alloc(enc::I64, &mut locals), taken: alloc(enc::I32, &mut locals) };
-                    views.insert(*array, v);
+                let mut arrays = Vec::new();
+                match i {
+                    MirInst::Index { array, .. } | MirInst::StoreIndex { array, .. } | MirInst::ArrayLen { array, .. } => arrays.push(*array),
+                    // The arrays a vector loop reads and stores in place.
+                    MirInst::VecLoop { kind, .. } => lanes::arrays(kind, &mut arrays),
+                    _ => {}
+                }
+                for array in arrays {
+                    views.entry(array).or_insert_with(|| View { state: alloc(enc::I32, &mut locals), ptr: alloc(enc::I32, &mut locals), len: alloc(enc::I64, &mut locals), taken: alloc(enc::I32, &mut locals) });
                 }
             }
         }
@@ -529,7 +543,7 @@ impl<'a> Lower<'a> {
             site_of,
             routes,
         });
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
+        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -583,11 +597,20 @@ impl<'a> Lower<'a> {
         self.get(array);
         self.c.i64_const(i64::from(store)).local_get(self.spt);
         self.c.call(self.env.helpers["coil_native_view"]);
-        self.c.i64_const(machine::VIEW_PLAIN as i64).raw(enc::I64_EQ).if_();
+        // The helper's state as the view's: plain (`want`), bytes,
+        // singles or none.
+        self.c.local_tee(self.t1).i64_const(machine::VIEW_PLAIN as i64).raw(enc::I64_EQ).if_();
+        self.c.i32_const(want).local_set(view.state);
+        self.c.else_();
+        self.c.i32_const(VIEW_BYTES).i32_const(VIEW_SINGLES);
+        self.c.local_get(self.t1).i64_const(machine::VIEW_BYTES as i64).raw(enc::I64_EQ).raw(enc::SELECT);
+        self.c.i32_const(VIEW_OTHER);
+        self.c.local_get(self.t1).i64_const(machine::VIEW_BYTES as i64).raw(enc::I64_EQ);
+        self.c.local_get(self.t1).i64_const(machine::VIEW_SINGLES as i64).raw(enc::I64_EQ).raw(enc::I32_OR).raw(enc::SELECT);
+        self.c.local_set(view.state);
+        self.c.end();
         self.c.local_get(self.spt).i64_load(0).raw(enc::I32_WRAP_I64).local_set(view.ptr);
         self.c.local_get(self.spt).i64_load(8).local_set(view.len);
-        self.c.i32_const(want).local_set(view.state);
-        self.c.else_().i32_const(VIEW_OTHER).local_set(view.state).end();
         self.release(16);
         self.c.end();
     }
@@ -604,6 +627,31 @@ impl<'a> Lower<'a> {
         }
         self.get(index);
         self.c.local_get(view.len).raw(enc::I64_LT_U).raw(enc::I32_AND);
+    }
+
+    /// Push whether `index` is in `array`'s view of `kind`
+    /// ([`VIEW_BYTES`] or [`VIEW_SINGLES`]), after [`Self::take_view`].
+    fn in_kind(&mut self, array: ValueId, index: ValueId, kind: i32) {
+        let view = self.views[&array];
+        self.c.local_get(view.state).i32_const(kind).raw(enc::I32_EQ);
+        self.get(index);
+        self.c.local_get(view.len).raw(enc::I64_LT_U).raw(enc::I32_AND);
+    }
+
+    /// Push the address of element `index` of `array`'s view of `f32`s.
+    fn single_at(&mut self, array: ValueId, index: ValueId) {
+        let view = self.views[&array];
+        self.c.local_get(view.ptr);
+        self.get(index);
+        self.c.raw(enc::I32_WRAP_I64).i32_const(2).raw(enc::I32_SHL).i32_add();
+    }
+
+    /// Push the address of byte `index` of `array`'s view of bytes.
+    fn byte_at(&mut self, array: ValueId, index: ValueId) {
+        let view = self.views[&array];
+        self.c.local_get(view.ptr);
+        self.get(index);
+        self.c.raw(enc::I32_WRAP_I64).i32_add();
     }
 
     /// Push the address of element `index` of `array`'s view.
@@ -644,8 +692,11 @@ impl<'a> Lower<'a> {
 
     /// What a frame of this body is taken to use of the engine's stack: a
     /// word per local, and some.
+    /// Fixed when the body's own locals are: scratch locals added on the
+    /// way ([`Self::local`]) must not make a leave give back more than the
+    /// entry took.
     fn frame_cost(&self) -> u32 {
-        32 + 8 * (1 + self.f.params.len() + self.locals.len()) as u32
+        self.cost
     }
 
     /// Give the frame's stack budget, homes and call record back.
@@ -1700,18 +1751,43 @@ impl<'a> Lower<'a> {
                 self.c.i64_load(0);
                 self.set_word(*dest);
                 self.c.else_();
+                // A byte of a byte array, a number of an `f32` array.
+                let kind = if f.byte_loads.contains(dest) {
+                    Some(VIEW_BYTES)
+                } else if ty_of(f, *dest) == MirTy::F64 {
+                    Some(VIEW_SINGLES)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    self.in_kind(*array, *index, kind);
+                    self.c.if_();
+                    if kind == VIEW_BYTES {
+                        self.byte_at(*array, *index);
+                        self.c.i64_load8_u(0);
+                    } else {
+                        self.single_at(*array, *index);
+                        self.c.f32_load(0).raw(enc::F64_PROMOTE_F32).raw(enc::I64_REINTERPRET_F64);
+                    }
+                    self.set(*dest);
+                    self.c.else_();
+                }
                 self.ctx();
                 self.get(*array);
                 self.get(*index);
                 self.call_helper("coil_native_index");
                 self.set_word(*dest);
                 self.check(site);
+                if kind.is_some() {
+                    self.c.end();
+                }
                 self.c.end();
             }
             MirInst::ArrayLen { dest, array } => {
                 let view = self.views[array];
                 self.take_view(*array, false);
-                self.c.local_get(view.state).i32_const(VIEW_LOAD).i32_sub().i32_const(1).raw(enc::I32_LE_U).if_();
+                // Any view but none has the array's length.
+                self.c.local_get(view.state).i32_const(VIEW_LOAD).i32_sub().i32_const(VIEW_SINGLES - VIEW_LOAD).raw(enc::I32_LE_U).if_();
                 self.c.local_get(view.len);
                 self.set(*dest);
                 self.c.else_();
@@ -1753,6 +1829,36 @@ impl<'a> Lower<'a> {
                     }
                     self.c.else_();
                 }
+                // A double that is exactly a single into an `f32` array; a
+                // byte into a byte array. Anything else takes the helper,
+                // which may move the storage to words (and drops every view).
+                let kind = match vt {
+                    MirTy::F64 if inline => Some(VIEW_SINGLES),
+                    MirTy::I64 if number => Some(VIEW_BYTES),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    self.in_kind(*array, *index, kind);
+                    if kind == VIEW_SINGLES {
+                        self.get(*value);
+                        self.c.raw(enc::F64_REINTERPRET_I64).raw(enc::F32_DEMOTE_F64).raw(enc::F64_PROMOTE_F32).raw(enc::I64_REINTERPRET_F64);
+                    } else {
+                        self.c.i64_const(255);
+                    }
+                    self.get(*value);
+                    self.c.raw(if kind == VIEW_SINGLES { enc::I64_EQ } else { enc::I64_GE_U }).raw(enc::I32_AND);
+                    self.c.if_();
+                    if kind == VIEW_SINGLES {
+                        self.single_at(*array, *index);
+                        self.get(*value);
+                        self.c.raw(enc::F64_REINTERPRET_I64).raw(enc::F32_DEMOTE_F64).f32_store(0);
+                    } else {
+                        self.byte_at(*array, *index);
+                        self.get(*value);
+                        self.c.i64_store8(0);
+                    }
+                    self.c.else_();
+                }
                 self.ctx();
                 self.get(*array);
                 self.get(*index);
@@ -1761,6 +1867,9 @@ impl<'a> Lower<'a> {
                 self.c.drop_();
                 self.check(site);
                 self.release_owned(*owned);
+                if kind.is_some() {
+                    self.c.end();
+                }
                 if inline {
                     self.c.end();
                 }
@@ -2108,6 +2217,9 @@ impl<'a> Lower<'a> {
             MirInst::ByteScan { from, bound, .. } | MirInst::VecLoop { from, to: bound, .. } => {
                 let op = compiler::native_mir::vector_op(inst).ok_or("a vector op the runtime's encoding cannot hold")?;
                 let site = self.site(loc);
+                if self.vec_loop(inst, site)? {
+                    return Ok(());
+                }
                 let at = self.env.data_at + 8 * self.data.len() as u32;
                 self.data.extend_from_slice(&op.body);
                 // The frame: the start value, the position, then the inputs.
