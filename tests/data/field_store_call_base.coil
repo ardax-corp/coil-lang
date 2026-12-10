@@ -1,0 +1,55 @@
+// A field store whose base is a call or an index with an effect
+// (`f(x).n = v`, `xs[g()].n = v`) runs the base once into a temp (#3247).
+use tests::assert;
+
+shared class Node {
+    pub n: int,
+    pub next: Inner,
+}
+
+shared class Inner {
+    pub m: int,
+}
+
+shared class Log {
+    pub seen: Vec<int>,
+}
+
+fn pick(Vec<Node> v, int i) -> Node {
+    return v[i];
+}
+
+fn index(Log log, int i) -> int {
+    log.seen.push(i);
+    return i;
+}
+
+fn value(Log log, int x) -> int {
+    log.seen.push(100 + x);
+    return x;
+}
+
+test("a field store into a call's result writes the shared object") {
+    let v: Vec<Node> = [new Node(1, new Inner(2)), new Node(3, new Inner(4))];
+    pick(v, 1).n = 7;
+    assert!(v[1].n == 7);
+    pick(v, 0).next.m = 9;
+    assert!(v[0].next.m == 9);
+}
+
+test("an index with an effect in a field store's base runs once") {
+    let log = new Log(Vec::new());
+    let v: Vec<Node> = [new Node(1, new Inner(2)), new Node(3, new Inner(4))];
+    v[index(log, 1)].n = 5;
+    assert!(v[1].n == 5);
+    assert!(log.seen.len() == 1);
+}
+
+test("the value runs before the call in the base") {
+    let log = new Log(Vec::new());
+    let v: Vec<Node> = [new Node(1, new Inner(2)), new Node(3, new Inner(4))];
+    v[index(log, 0)].n = value(log, 6);
+    assert!(v[0].n == 6);
+    assert!(log.seen[0] == 106);
+    assert!(log.seen[1] == 0);
+}
