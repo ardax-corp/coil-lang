@@ -5245,6 +5245,10 @@ struct Lower<'a> {
     lane_words: HashMap<ValueId, u8>,
     /// Array values this body stores into.
     stored: HashSet<ValueId>,
+    /// Values this body reads or stores an element of (not only a
+    /// length): arrays, whose view [`Self::fill_view`] takes with no
+    /// test of the object's kind first.
+    indexed: HashSet<ValueId>,
     /// Arrays this body reads `byte` elements of ([`MirFunc::byte_loads`]):
     /// their load views are taken in place ([`Lower::inline_view`]). Other
     /// arrays keep the helper, whose one call costs a large body less than
@@ -5540,6 +5544,7 @@ impl<'a> Lower<'a> {
             lane_views: HashMap::default(),
             lane_words: HashMap::default(),
             stored: HashSet::default(),
+            indexed: HashSet::default(),
             byte_read: HashSet::default(),
             lazy_views: HashSet::default(),
             byte_views: HashSet::default(),
@@ -7920,6 +7925,9 @@ impl<'a> Lower<'a> {
                     }
                     _ => None,
                 };
+                if let Some((array, _)) = lane {
+                    self.indexed.insert(array);
+                }
                 if let Some((array, k)) = lane
                     && !self.lane_views.contains_key(&array)
                 {
@@ -7955,6 +7963,7 @@ impl<'a> Lower<'a> {
                         }
                     }
                     for (array, store) in arrays {
+                        self.indexed.insert(array);
                         if store {
                             self.stored.insert(array);
                         }
@@ -7965,9 +7974,14 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let array = match inst {
-                    MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } | MirInst::CowIndex { array, .. } => *array,
+                    MirInst::ArrayLen { array, .. } => *array,
+                    MirInst::Index { array, .. } | MirInst::CowIndex { array, .. } => {
+                        self.indexed.insert(*array);
+                        *array
+                    }
                     MirInst::StoreIndex { array, .. } => {
                         self.stored.insert(*array);
+                        self.indexed.insert(*array);
                         *array
                     }
                     _ => continue,
@@ -11010,11 +11024,18 @@ impl<'a> Lower<'a> {
         }
         let a = self.get(f, v);
         // No array (a string, an instance, a tuple): no view, as
-        // `coil_native_view` answers, without the call.
+        // `coil_native_view` answers, without the call. Not at the
+        // definition of a value the body takes an element of: that is an
+        // array, and the test's blocks before its loop cost the loop
+        // registers (#3290, as #3115). The two ways meet in the state word
+        // alone, the pointer and length read from the view slot after.
         let l = machine::native::array_slots();
-        let not_array = (l.inline_view && ty_of(f, v) == MirTy::HeapRef).then(|| {
+        let not_array = l.inline_view && ty_of(f, v) == MirTy::HeapRef && !(at_def && self.indexed.contains(&v));
+        let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
+        let r = if not_array {
             let a = self.coerce(a, types::I64);
             let (kind_b, call_b, none_b, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+            self.b.append_block_param(join, types::I64);
             self.b.ins().brif(a, kind_b, &[], none_b, &[]);
             self.b.switch_to_block(kind_b);
             let kd = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), a, l.kind_at as i32);
@@ -11022,22 +11043,24 @@ impl<'a> Lower<'a> {
             self.b.ins().brif(is, call_b, &[], none_b, &[]);
             self.b.switch_to_block(none_b);
             let zero = self.b.ins().iconst(types::I64, 0);
-            self.def_view_state(vars, zero, zero, zero);
-            self.b.ins().jump(join, &[]);
+            self.b.ins().stack_store(types::I64, zero, self.view_slot, 0);
+            self.b.ins().stack_store(types::I64, zero, self.view_slot, 8);
+            self.b.ins().jump(join, &[zero.into()]);
             self.b.switch_to_block(call_b);
-            join
-        });
-        let store = self.b.ins().iconst(types::I64, i64::from(self.stored.contains(&v)));
-        let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
-        let call = self.b.ins().call(self.view, &[a, store, out]);
-        let r = self.b.inst_results(call)[0];
+            let store = self.b.ins().iconst(types::I64, i64::from(self.stored.contains(&v)));
+            let call = self.b.ins().call(self.view, &[a, store, out]);
+            let r = self.b.inst_results(call)[0];
+            self.b.ins().jump(join, &[r.into()]);
+            self.b.switch_to_block(join);
+            self.b.block_params(join)[0]
+        } else {
+            let store = self.b.ins().iconst(types::I64, i64::from(self.stored.contains(&v)));
+            let call = self.b.ins().call(self.view, &[a, store, out]);
+            self.b.inst_results(call)[0]
+        };
         let p = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0);
         let n = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8);
         self.def_view_state(vars, r, p, n);
-        if let Some(join) = not_array {
-            self.b.ins().jump(join, &[]);
-            self.b.switch_to_block(join);
-        }
     }
 
     /// Whether `v` may be read in the block being lowered or after it
