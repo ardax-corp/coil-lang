@@ -28,6 +28,9 @@ pub struct ProjectIndex {
     pipeline: Pipeline,
     project_root: PathBuf,
     files: HashMap<PathBuf, IndexedFile>,
+    /// Symbols of each file's last source before def ids are bound: a
+    /// typecheck re-binds them, and only a changed file is parsed again.
+    unbound: HashMap<PathBuf, IndexedFile>,
 }
 
 impl ProjectIndex {
@@ -45,6 +48,7 @@ impl ProjectIndex {
             pipeline,
             project_root,
             files: HashMap::new(),
+            unbound: HashMap::new(),
         }
     }
 
@@ -81,11 +85,30 @@ impl ProjectIndex {
     }
 
     pub fn upsert_file(&mut self, path: PathBuf, source: String) {
-        let mut symbols = SymbolIndex::from_source(path.clone(), &source);
+        let mut symbols = self.unbound_symbols(&path, source.clone());
         if let Some(locals) = self.locals_for_file(&path) {
             symbols.bind_def_ids(&locals);
         }
         self.files.insert(path, IndexedFile { source, symbols });
+    }
+
+    /// Symbols of `source` with no def ids, parsed only when the file's
+    /// text changed since the last call.
+    fn unbound_symbols(&mut self, path: &Path, source: String) -> SymbolIndex {
+        if let Some(cached) = self.unbound.get(path)
+            && cached.source == source
+        {
+            return cached.symbols.clone();
+        }
+        let symbols = SymbolIndex::from_source(path.to_path_buf(), &source);
+        self.unbound.insert(
+            path.to_path_buf(),
+            IndexedFile {
+                source,
+                symbols: symbols.clone(),
+            },
+        );
+        symbols
     }
 
     /// Overlay an unsaved buffer and keep the symbol map on the same text.
@@ -158,12 +181,13 @@ impl ProjectIndex {
                     Err(_) => continue,
                 },
             };
-            let mut symbols = SymbolIndex::from_source(path.clone(), &source);
+            let mut symbols = self.unbound_symbols(&path, source.clone());
             if let Some(locals) = self.locals_for_file(&path) {
                 symbols.bind_def_ids(&locals);
             }
             self.files.insert(path, IndexedFile { source, symbols });
         }
+
     }
 
     fn locals_for_file(&self, path: &Path) -> Option<HashMap<String, DefId>> {
