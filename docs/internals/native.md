@@ -804,6 +804,10 @@ strings. An upsert runs in place only where pushes may be written in place
   `machine::hash_seed::hash_bytes` and so `ObjString::hash`), and caches
   `HASH_SET | h` in the header as `ObjString::hash_code` does. Only a word that
   is not a string object itself calls the native.
+- The probe's string key compare (on a hash match between two different
+  words) reads two inline strings' 32 content bytes (tag, length, bytes,
+  zero past the length) as four words in place (`str_eq`); a longer string
+  calls `coil_native_map_str_eq`.
 - `hash_combine` (a tuple's, record's or derived `Hash`'s parts) is two
   xors, a rotate, `imul` / `umulhi` and a shift in place, with the seed
   from `NativeCtx::hash_seed` (`machine::hash_seed::combine`).
