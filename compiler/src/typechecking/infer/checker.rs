@@ -1644,6 +1644,10 @@ impl Checker {
     }
 
     fn check_program_body(&mut self, ast: &Output) -> Ty {
+        // The frame this module's check pushes below (`push_scope`): the
+        // pre-passes before it already tell an earlier module's frame from
+        // this module's own (#3215).
+        self.module_frame = self.env.depth();
         // Reset per-program state. The pre-pass, the main infer
         // pass, and the post-pass all share the same checker; only
         // the per-program tables and caches get cleared.
@@ -20254,7 +20258,7 @@ impl Checker {
         {
             return Some(builtin.to_string());
         }
-        if let Some(scheme) = self.env.lookup(name) {
+        if let Some(scheme) = self.env.lookup(name).filter(|_| !self.bound_by_other_module_frame(name)) {
             let ty = apply_ty_prune(&self.subst, &scheme.ty);
             if let Ty::Con(n) = &ty
                 && self.enum_tags.contains_key(n)
@@ -20690,9 +20694,14 @@ impl Checker {
         // binds it (an entry module's enum payload, #2780).
         if let Some(key) = self.imported_class_keys.get(name)
             && self.classes.contains_key(key)
-            && self.env.lookup(name).is_none()
+            && (self.env.lookup(name).is_none() || self.bound_by_other_module_frame(name))
         {
             return Some(key.clone());
+        }
+        // An earlier module's `use` or declaration of the name is not this
+        // module's: its frame stays on the env (#3215).
+        if self.bound_by_other_module_frame(name) {
+            return None;
         }
         let scheme = self.env.lookup(name)?;
         let n = Self::class_name_of_ty(&scheme.ty)?;
