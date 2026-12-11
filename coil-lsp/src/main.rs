@@ -40,6 +40,7 @@ use serde_json::Value;
 mod coverage;
 mod docs;
 mod hover_docs;
+mod parsed;
 mod text_diff;
 mod token_cache;
 
@@ -1382,7 +1383,7 @@ fn qualified_member_definitions(
     };
     for (document_uri, document) in &state.documents {
         let path = uri_path(document_uri).unwrap_or_default();
-        for definition in SymbolIndex::from_source(path, &document.text).definitions(&key) {
+        for definition in symbol_index(path, &document.text).definitions(&key) {
             push(Some(Location {
                 uri: document_uri.clone(),
                 range: byte_range(&document.text, &definition.name_range),
@@ -1421,16 +1422,17 @@ fn trait_instance_method(
         return None;
     }
     let checker = project.checker();
-    let ast = Pratt::default().parse(text).ok()?;
+    let ast_parsed = parsed::parse(text);
+    let ast = ast_parsed.ast().ok()?;
     let offset_of = |source: &str, part: &str| {
         let base = source.as_ptr() as usize;
         let ptr = part.as_ptr() as usize;
         (ptr >= base && ptr + part.len() <= base + source.len()).then(|| ptr - base)
     };
     let mut call = None;
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         if let Expression::Construct { variant_name, .. } = node.1.as_ref()
-            && offset_of(text, variant_name) == Some(member.start)
+            && offset_of(ast_parsed.text(), variant_name) == Some(member.start)
         {
             call = Some(node.0.start..node.0.end);
         }
@@ -1452,17 +1454,18 @@ fn trait_instance_method(
             .filter_map(|p| Some((p.clone(), project.source_for(p)?.to_owned()))),
     );
     for (file, source) in sources {
-        let Ok(ast) = Pratt::default().parse(&source) else {
+        let ast_parsed = parsed::parse(&source);
+        let Ok(ast) = ast_parsed.ast() else {
             continue;
         };
         let mut found = None;
-        visit_nodes(&ast, &mut |node| {
+        visit_nodes(ast, &mut |node| {
             if let Expression::TypeClassImpl { class, methods, .. } = node.1.as_ref()
                 && node.0.start == instance.range.start
                 && node.0.end == instance.range.end
                 && leaf(class) == leaf(&instance.class)
             {
-                found = impl_method_name(methods, name).and_then(|m| offset_of(&source, m));
+                found = impl_method_name(methods, name).and_then(|m| offset_of(ast_parsed.text(), m));
             }
         });
         if let Some(start) = found {
@@ -1489,7 +1492,7 @@ fn impl_method_name<'e>(methods: &[Output<'e>], name: &str) -> Option<&'e str> {
 fn local_definitions(state: &ServerState, name: &str) -> Vec<Location> {
     let mut locations = Vec::new();
     for (document_uri, open_document) in &state.documents {
-        let index = SymbolIndex::from_source(
+        let index = symbol_index(
             uri_path(document_uri).unwrap_or_default(),
             &open_document.text,
         );
@@ -1531,7 +1534,9 @@ fn identifier_locations(
     let document_path = uri_path(uri).unwrap_or_default();
     if let Some(offset) = position_to_byte(&document.text, position)
         && let Some(binding) =
-            compiler::binding_at(&document.text, offset, bare_cases(&document_path))
+            local_bindings(&document.text, bare_cases(&document_path))
+                .into_iter()
+                .find(|binding| binding.contains(offset))
     {
         return binding
             .occurrences()
@@ -1560,7 +1565,7 @@ fn identifier_locations(
 
     let mut visit_index = |path: &Path, source: &str, index: &SymbolIndex| {
         // A local that happens to share the global's name is not a use of it.
-        let local_starts: HashSet<usize> = compiler::local_bindings(source, bare_cases(path))
+        let local_starts: HashSet<usize> = local_bindings(source, bare_cases(path))
             .iter()
             .filter(|binding| binding.name == name)
             .flat_map(|binding| binding.occurrences().map(|r| r.start).collect::<Vec<_>>())
@@ -1607,7 +1612,7 @@ fn identifier_locations(
         {
             continue;
         }
-        let index = SymbolIndex::from_source(path.clone(), &open_document.text);
+        let index = symbol_index(path.clone(), &open_document.text);
         visit_index(&path, &open_document.text, &index);
     }
     locations
@@ -1721,7 +1726,7 @@ fn workspace_symbols(state: &ServerState, query: &str) -> Vec<SymbolInformation>
         {
             continue;
         }
-        let index = SymbolIndex::from_source(path.clone(), &document.text);
+        let index = symbol_index(path.clone(), &document.text);
         for definition in index.all_definitions() {
             push_def(
                 &definition.name,
@@ -1779,8 +1784,8 @@ fn selection_ranges(source: &str, positions: &[Position]) -> Vec<SelectionRange>
         .iter()
         .filter_map(|position| {
             let offset = position_to_byte(source, *position)?;
-            let mut spans = if let Ok(ast) = Pratt::default().parse(source) {
-                spans_containing(&ast, offset)
+            let mut spans = if let Ok(ast) = parsed::parse(source).ast() {
+                spans_containing(ast, offset)
             } else {
                 Vec::new()
             };
@@ -1800,7 +1805,8 @@ fn selection_ranges(source: &str, positions: &[Position]) -> Vec<SelectionRange>
 }
 
 fn document_symbols(source: &str) -> Vec<DocumentSymbol> {
-    let Ok((_, root)) = Pratt::default().parse(source) else {
+    let parsed = parsed::parse(source);
+    let Ok((_, root)) = parsed.ast() else {
         return Vec::new();
     };
     let Expression::Program(items) = root.as_ref() else {
@@ -1869,12 +1875,13 @@ fn analyze_for_completions_at(source: &str, offset: Option<usize>) -> Option<Goo
 }
 
 fn build_completion_index(source: &str) -> Option<HashMap<String, CompletionCandidate>> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut by_label: HashMap<String, CompletionCandidate> = HashMap::new();
     collect_decl_candidates(ast.1.as_ref(), &mut by_label);
     let virtual_candidates = virtual_completion_candidates(ast.1.as_ref());
     let mut checker = Checker::new();
-    let _ = checker.check_program(&ast);
+    let _ = checker.check_program(ast);
     for (name, scheme) in checker.env().top().into_iter().flat_map(|frame| frame.bindings()) {
         let detail = format_ty_for_diag(checker.subst(), &scheme.ty);
         by_label
@@ -2586,9 +2593,10 @@ fn project_hover(state: &mut ServerState, uri: &Uri, position: Position) -> Opti
     if let Some(value) = hover_docs::rich_hover(state, uri, position, &text, &range) {
         return Some(markup_hover(&text, &range, value));
     }
-    let ast = Pratt::default().parse(&text).ok()?;
+    let ast_parsed = parsed::parse(&text);
+    let ast = ast_parsed.ast().ok()?;
     let checker = state.project_index.as_ref()?.checker();
-    let ty_text = hover_type(&ast, Some(checker), &text, &name, offset, &range);
+    let ty_text = hover_type(ast, Some(checker), &text, &name, offset, &range);
     let docs = find_param_docs_for_name(ast.1.as_ref(), &name)
         .or_else(|| find_docs_for_name(ast.1.as_ref(), &name))
         .or_else(|| definition_docs(state, uri, position, &name))
@@ -2616,7 +2624,8 @@ fn definition_docs(state: &ServerState, uri: &Uri, position: Position, name: &st
                 .and_then(|index| index.source_for(&path).map(str::to_owned))
                 .or_else(|| std::fs::read_to_string(&path).ok())?,
         };
-        let ast = Pratt::default().parse(&source).ok()?;
+        let ast_parsed = parsed::parse(&source);
+        let ast = ast_parsed.ast().ok()?;
         find_docs_for_name(ast.1.as_ref(), name)
     })
 }
@@ -2778,7 +2787,8 @@ fn inlay_hints(state: &mut ServerState, uri: &Uri, range: LspRange) -> Option<Ve
     let path = uri_path(uri)?;
     let text = state.documents.get(uri)?.text.clone();
     let window = lsp_range_to_byte_range(&text, range).unwrap_or(0..text.len());
-    let ast = Pratt::default().parse(&text).ok()?;
+    let ast_parsed = parsed::parse(&text);
+    let ast = ast_parsed.ast().ok()?;
     if state.project_index.is_some() && state.last_entry.as_ref() != Some(&path) {
         refresh_project(state, &path);
     }
@@ -2804,7 +2814,7 @@ fn inlay_hints(state: &mut ServerState, uri: &Uri, range: LspRange) -> Option<Ve
     let mut hints = Vec::new();
     let in_window = |at: usize| window.start <= at && at <= window.end;
     if let Some(checker) = checker {
-        for (name_end, label) in let_type_hints(&ast, &text, checker) {
+        for (name_end, label) in let_type_hints(ast, &text, checker) {
             if in_window(name_end) {
                 hints.push(lsp_types::InlayHint {
                     position: byte_position(&text, name_end),
@@ -2819,7 +2829,7 @@ fn inlay_hints(state: &mut ServerState, uri: &Uri, range: LspRange) -> Option<Ve
             }
         }
     }
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         let Expression::Call {
             name,
             args: Some(args),
@@ -3007,13 +3017,14 @@ fn code_actions(
         }
     }
     // Refactor: spell out the inferred type of the `let` under the cursor.
-    if let (Some(cursor), Ok(ast)) = (position_to_byte(&text, range.start), Pratt::default().parse(&text)) {
+    let text_parsed = parsed::parse(&text);
+    if let (Some(cursor), Ok(ast)) = (position_to_byte(&text, range.start), text_parsed.ast()) {
         if state.project_index.is_some() && state.last_entry.as_ref() != Some(&path) {
             refresh_project(state, &path);
         }
         if let Some(checker) = state.project_index.as_ref().map(|index| index.checker()) {
             let word = word_range(&text, cursor);
-            for (name_end, label) in let_type_hints(&ast, &text, checker) {
+            for (name_end, label) in let_type_hints(ast, &text, checker) {
                 if word.as_ref().is_some_and(|w| w.end == name_end) {
                     actions.push(edit_action(
                         format!("Add type annotation `: {label}`"),
@@ -3157,9 +3168,10 @@ fn add_use_edit(text: &str, module: &str, name: &str) -> TextEdit {
 
 /// Parameter names of the first `fn name` declared in `source`.
 fn function_parameter_list(source: &str, name: &str) -> Option<Vec<String>> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut found = None;
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         if found.is_none()
             && let Expression::Function { name: fn_name, args, .. } = node.1.as_ref()
             && *fn_name == name
@@ -3199,7 +3211,8 @@ fn receiver_class(
         ";".to_string()
     };
     let repaired = format!("{}{filler}{rest}", &text[..access.start]);
-    let ast = Pratt::default().parse(&repaired).ok()?;
+    let ast_parsed = parsed::parse(&repaired);
+    let ast = ast_parsed.ast().ok()?;
     let index = state.project_index.as_mut()?;
     index.apply_open_file(path.clone(), repaired.clone());
     let _ = index.typecheck_entry(&path);
@@ -3208,7 +3221,7 @@ fn receiver_class(
         // `self` has no typed node: it is the enclosing `impl`'s owner.
         let mut ty = if segments[0] == "self" {
             let mut owner = None;
-            visit_nodes(&ast, &mut |node| {
+            visit_nodes(ast, &mut |node| {
                 if let Expression::Implementation { owner: o, .. } = node.1.as_ref()
                     && (node.0.start..node.0.end).contains(&base_range.start)
                 {
@@ -3218,7 +3231,7 @@ fn receiver_class(
             owner?
         } else {
             hover_type(
-                &ast,
+                ast,
                 Some(checker),
                 &repaired,
                 &segments[0],
@@ -3325,7 +3338,10 @@ fn member_definition(state: &mut ServerState, uri: &Uri, position: Position) -> 
 /// Name span of field `member` in `class Owner` or method `member` in an
 /// `impl Owner` block of `source`.
 fn member_decl_range(source: &str, owner: &str, member: &str) -> Option<Range<usize>> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
+    // Offsets are taken by pointer, from the parsed copy of the text.
+    let source = ast_parsed.text();
     let offset_of = |name: &str| {
         let base = source.as_ptr() as usize;
         let ptr = name.as_ptr() as usize;
@@ -3335,7 +3351,7 @@ fn member_decl_range(source: &str, owner: &str, member: &str) -> Option<Range<us
     // `impl Trait for Owner` methods, used when no field or inherent
     // method has the name and exactly one instance does.
     let mut instance_methods = Vec::new();
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         if found.is_some() {
             return;
         }
@@ -3449,15 +3465,16 @@ fn hover_from_source(
     offset: usize,
     range: Range<usize>,
 ) -> Option<Hover> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut checker = Checker::new();
-    let _ = checker.check_program(&ast);
+    let _ = checker.check_program(ast);
 
     // Name bindings are the most reliable type source for identifier hovers;
     // expression-span tables often record the enclosing statement's type.
     let mut ty = checker.env().lookup(name).map(|scheme| scheme.ty.clone());
     if ty.is_none() {
-        for span in spans_containing(&ast, offset) {
+        for span in spans_containing(ast, offset) {
             if let Some(found) = checker.lookup_for_codegen_span(span.start, span.end) {
                 ty = Some(found);
                 break;
@@ -3479,11 +3496,11 @@ fn hover_from_source(
                 .remove(name)
                 .map(|(_, docs)| docs)
         });
-    let docs = match (fn_effects(&checker, &ast, name), docs) {
+    let docs = match (fn_effects(&checker, ast, name), docs) {
         (Some(fx), Some(docs)) => Some(format!("{fx}\n\n{docs}")),
         (fx, docs) => fx.or(docs),
     };
-    let docs = match (fn_contracts(&ast, name), docs) {
+    let docs = match (fn_contracts(ast, name), docs) {
         (Some(c), Some(docs)) => Some(format!("{c}\n\n{docs}")),
         (c, docs) => c.or(docs),
     };
@@ -3907,9 +3924,10 @@ struct FnSignature {
 
 /// `name(T a, U b) -> R` for the first `fn` / `macro` / `attr` / `derive` of `name`.
 fn function_signature(source: &str, name: &str) -> Option<FnSignature> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut found = None;
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         if found.is_some() {
             return;
         }
@@ -4037,7 +4055,7 @@ fn signature_help(document: &Document, position: Position) -> Option<SignatureHe
             documentation: None,
         })
         .collect::<Vec<_>>();
-    if let Ok(ast) = Pratt::default().parse(source)
+    if let Ok(ast) = parsed::parse(source).ast()
         && let Some(docs) = function_parameter_docs(ast.1.as_ref(), name) {
             for (parameter, docs) in parameters.iter_mut().zip(docs) {
                 if let Some(docs) = docs {
@@ -4530,11 +4548,32 @@ fn reference_token_type_typeaware(
         .unwrap_or_else(|| reference_token_type(index, &site.name))
 }
 
+/// [`compiler::local_bindings`] on the shared parse of `source`.
+fn local_bindings(source: &str, cases: &compiler::BareCases) -> Vec<compiler::LocalBinding> {
+    let parsed = parsed::parse(source);
+    match parsed.ast() {
+        // Ranges are taken by pointer from the parsed copy of the text.
+        Ok(ast) => compiler::local_bindings_in(parsed.text(), ast, cases),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`SymbolIndex::from_source`] on the shared parse of `source`.
+fn symbol_index(file: PathBuf, source: &str) -> SymbolIndex {
+    let parsed = parsed::parse(source);
+    match parsed.ast() {
+        // Name ranges are taken by pointer from the parsed copy of the text.
+        Ok(ast) => SymbolIndex::from_ast(file, parsed.text(), ast),
+        Err(_) => SymbolIndex::default(),
+    }
+}
+
 fn typed_semantic_tokens(source: &str, file: &PathBuf) -> Option<Vec<SpannedToken>> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut checker = Checker::new();
-    let _ = checker.check_program(&ast);
-    let index = SymbolIndex::from_source(file.clone(), source);
+    let _ = checker.check_program(ast);
+    let index = symbol_index(file.clone(), source);
     let mut tokens = Vec::new();
     for definition in index.all_definitions() {
         if definition.file != *file {
@@ -4560,7 +4599,7 @@ fn typed_semantic_tokens(source: &str, file: &PathBuf) -> Option<Vec<SpannedToke
 }
 
 fn ast_semantic_tokens(source: &str, file: &PathBuf) -> Vec<SpannedToken> {
-    let index = SymbolIndex::from_source(file.clone(), source);
+    let index = symbol_index(file.clone(), source);
     let mut tokens = Vec::new();
     for definition in index.all_definitions() {
         if definition.file != *file {

@@ -22,7 +22,8 @@ pub(crate) fn rich_hover(
     if after.starts_with('!') {
         return macro_hover(state, uri, text, name);
     }
-    let ast = Pratt::default().parse(text).ok();
+    let ast_parsed = parsed::parse(text);
+    let ast = ast_parsed.ast().ok();
     match qualifier_before(text, range.start) {
         Some((_, ".")) => {
             let (segments, _, access) = member_access_at(text, range.end)?;
@@ -42,7 +43,7 @@ pub(crate) fn rich_hover(
             declaration_hover(state, uri, &location, name, false)
         }
         None => {
-            if let Some(markdown) = bare_builtin_hover(ast.as_ref(), text, name) {
+            if let Some(markdown) = bare_builtin_hover(ast, text, name) {
                 return Some(markdown);
             }
             let location = goto_definitions(state, uri, position)
@@ -71,7 +72,7 @@ pub(crate) fn standalone_hover(text: &str, range: &Range<usize>) -> Option<Strin
             .member(&qual, name)
             .or_else(|| docs.item(&qual, name))
             .map(|doc| doc.markdown()),
-        None => bare_builtin_hover(Pratt::default().parse(text).ok().as_ref(), text, name),
+        None => bare_builtin_hover(parsed::parse(text).ast().ok(), text, name),
     }
 }
 
@@ -170,9 +171,10 @@ fn declaration_hover(
 ) -> Option<String> {
     let path = uri_path(&location.uri)?;
     let source = source_of(state, &location.uri, &path)?;
-    let ast = Pratt::default().parse(&source).ok()?;
+    let ast_parsed = parsed::parse(&source);
+    let ast = ast_parsed.ast().ok()?;
     let at = position_to_byte(&source, location.range.start)?;
-    let decl = find_decl(&ast, &source, name, at)?;
+    let decl = find_decl(ast, &source, name, at)?;
     // A local function's name hovered bare is the only form `use` can name.
     let import = (bare && decl.top_level && location.uri != *from)
         .then(|| import_line(state, &path, name))
@@ -339,7 +341,8 @@ fn import_line(state: &ServerState, file: &Path, name: &str) -> Option<String> {
 /// `name!` hover: every `macro name(…)` overload's signature and docs from
 /// the module this file imports it from.
 fn macro_hover(state: &ServerState, uri: &Uri, text: &str, name: &str) -> Option<String> {
-    let ast = Pratt::default().parse(text).ok()?;
+    let ast_parsed = parsed::parse(text);
+    let ast = ast_parsed.ast().ok()?;
     let mut target: Option<(Vec<String>, String)> = None;
     visit_uses(ast.1.as_ref(), &mut |path, item, alias| {
         if target.is_none() && alias.unwrap_or(item) == name && item != "*" {
@@ -356,7 +359,8 @@ fn macro_hover(state: &ServerState, uri: &Uri, text: &str, name: &str) -> Option
         // Declared in this file.
         None => (text.to_owned(), uri_path(uri), name.to_owned()),
     };
-    let macro_ast = Pratt::default().parse(&source).ok()?;
+    let macro_ast_parsed = parsed::parse(&source);
+    let macro_ast = macro_ast_parsed.ast().ok()?;
     let Expression::Program(items) = macro_ast.1.as_ref() else {
         return None;
     };

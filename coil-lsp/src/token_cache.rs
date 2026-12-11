@@ -123,8 +123,8 @@ impl DocumentTokens {
         let file = file.unwrap_or_else(|| PathBuf::from("untitled.coil"));
         let mut tokens = scan_lexical_tokens(source);
         let classes = typed_semantic_tokens(source, &file).or_else(|| {
-            parser::Pratt::default()
-                .parse(source)
+            crate::parsed::parse(source)
+                .ast()
                 .is_ok()
                 .then(|| ast_semantic_tokens(source, &file))
         });

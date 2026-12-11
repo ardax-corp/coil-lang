@@ -65,9 +65,14 @@ impl SymbolIndex {
         let Ok(root) = parser::Pratt::default().parse(source) else {
             return Self::default();
         };
+        Self::from_ast(file, source, &root)
+    }
+
+    /// [`Self::from_source`] for a tree the caller already parsed from `source`.
+    pub fn from_ast(file: PathBuf, source: &str, root: &Output<'_>) -> Self {
         let mut index = Self::default();
-        index.collect_definitions(&file, source, &root);
-        index.collect_references(&file, source, &root);
+        index.collect_definitions(&file, source, root);
+        index.collect_references(&file, source, root);
         index
     }
 
