@@ -1,0 +1,15 @@
+// An int-backed enum whose name an entry module's class may take too (#3234).
+enum Pair {
+    A = 1,
+    B = 2,
+}
+
+fn pick(int n) -> int {
+    let p = if n > 0 {
+        Pair::A
+    } else {
+        Pair::B
+    };
+    let k: int = p;
+    return k;
+}

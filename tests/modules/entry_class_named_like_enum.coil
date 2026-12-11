@@ -1,0 +1,44 @@
+// An entry module's class named like another module's int-backed enum is
+// that class: a generic `Option` slot of it reads and inlines as the class
+// (#3234).
+use tests::assert;
+use same_name_types::kinds::pick;
+
+class Store<T> {
+    pub slots: Vec<Option<T>>,
+    pub count: int,
+}
+
+impl Store<T> {
+    pub static fn make() -> Store<T> {
+        return new Store(Vec::new(), 0);
+    }
+
+    pub fn set(int id, T value) {
+        while self.slots.len() <= id {
+            self.slots.push(Option::None);
+        }
+        if self.slots[id].is_none() {
+            self.count += 1;
+        }
+        self.slots[id] = Option::Some(value);
+    }
+}
+
+class Node {
+    pub v: int,
+}
+
+readonly class Pair {
+    pub a: Node,
+    pub b: Node,
+}
+
+test("a class named like another module's enum") {
+    let s: Store<Pair> = Store::make();
+    s.set(3, new Pair(new Node(1), new Node(2)));
+    s.set(3, new Pair(new Node(3), new Node(4)));
+    s.set(1, new Pair(new Node(5), new Node(6)));
+    assert!(s.count == 2);
+    assert!(pick(1) == 1);
+}
