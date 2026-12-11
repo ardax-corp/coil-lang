@@ -1,0 +1,8 @@
+// Imports `phys::Field` by its bare name: `data`'s own `Field` must not
+// resolve to it (#3215).
+use same_name_types::phys::Field;
+
+fn gust(int n) -> int {
+    let f = Field::wind(n);
+    return f.n;
+}

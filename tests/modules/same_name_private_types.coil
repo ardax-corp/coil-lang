@@ -1,0 +1,13 @@
+// A module's own type resolves to its declaration, never to the same name an
+// earlier-checked module imported: `data` declares `Field` after the
+// signatures naming it, and `weather`, which `data` imports and so is
+// checked first, imports `phys::Field` (#3215).
+use tests::assert;
+use same_name_types::data::Data;
+use same_name_types::weather::gust;
+
+test("same-named types of two modules stay apart") {
+    let d = Data::make();
+    assert!(d.tick() == 3);
+    assert!(gust(2) == 2);
+}

@@ -1,0 +1,35 @@
+// A `Field` of its own, declared after the signatures that name it, checked
+// after `weather` imported `phys::Field` (#3215).
+use same_name_types::weather::gust;
+
+fn new_fields() -> Vec<Field> {
+    return [new Field("a", [1, 2, 3])];
+}
+
+shared class Data {
+    pub fields: Vec<Field>,
+}
+
+impl Data {
+    pub static fn make() -> Data {
+        return new Data(new_fields());
+    }
+
+    fn read(Field f) -> int {
+        return f.cells.len();
+    }
+
+    pub fn tick() -> int {
+        let t = 0;
+        for f in self.fields {
+            t = t + self.read(f);
+        }
+        self.fields = new_fields();
+        return t + gust(0);
+    }
+}
+
+shared class Field {
+    pub id: string,
+    pub cells: Vec<int>,
+}
