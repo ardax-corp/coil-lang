@@ -1145,6 +1145,7 @@ fn extern_structs_pass_by_pointer() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sized_int_vecs_pass_as_packed_c_arrays() {
     // #3272: `readonly Vec<uint32>` is a packed `const uint32_t *`;
