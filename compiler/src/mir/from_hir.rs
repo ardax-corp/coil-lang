@@ -8923,6 +8923,14 @@ impl Lower<'_> {
         if self.hir.expr(id).flags.contains(crate::hir::HirFlags::TAKE) && common::host_native_id("from_bytes") == Some(usize::from(native)) {
             native = common::FROM_BYTES_TAKE_ID;
         }
+        // A number sent, locked or stored for another thread crosses as its
+        // word: the generic native guesses from the word alone, and an
+        // `int` may equal an object's address (#3245).
+        if let Some(twin) = common::host_word_value_twin(native)
+            && args.last().and_then(|&v| self.expr_ty(v)).is_some_and(|t| self.cx.word_kind(t) == common::WORD_SCALAR)
+        {
+            native = twin;
+        }
         let raw = std::mem::take(&mut self.raw_host);
         let pair = match (self.pair_tys(id), unbox) {
             (Some(_), Some(_)) if raw => None,

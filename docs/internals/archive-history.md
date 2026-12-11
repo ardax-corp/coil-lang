@@ -298,6 +298,15 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 48 (numbers cross threads as words, #3245) appends HostInvoke
+natives **255** (`thread_send_word`), **256** (`thread_try_send_word`),
+**257** (`thread_mutex_word`), **258** (`thread_rwlock_word`), **259**
+(`lock_store_word`) and **260** (`rw_store_word`): the twins of `send`,
+`try_send`, `mutex`, `rwlock`, `lock_store` and `rw_store` the compiler
+calls when the value is an `int`, `float` or `bool`, so the runtime keeps
+the word as it is instead of guessing from its address whether it names an
+object. An 8.47 archive loads unchanged and keeps the generic natives.
+
 Minor 47 (a `shared class` is an identity at run time) adds
 `common::IDENTITY_TYPE_FLAG` (bit 17) to the `type_id` argument of
 `gc_register_finalizer`: module setup registers each `shared class`, with
