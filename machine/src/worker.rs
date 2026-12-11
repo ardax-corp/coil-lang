@@ -29,9 +29,10 @@ pub(crate) fn runs_natively(job: &Job) -> bool {
     native.lookup(job.entry as usize).is_some() && startup
 }
 
-/// [`run_native_job`], linked with the thread natives' groups
-/// ([`link_jobs`]): only a program that spawns threads queues jobs, so the
-/// others leave the job runner out.
+/// [`run_native_job`], linked by the one place a job is built
+/// ([`crate::reactor::job_from_spawn_context`]): an AOT program that never
+/// makes a job (no thread spawn, `signal` handler or harness case) leaves
+/// the job runner out.
 static JOBS: std::sync::OnceLock<fn(Job)> = std::sync::OnceLock::new();
 
 /// Link the job runner ([`JOBS`]).

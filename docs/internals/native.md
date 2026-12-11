@@ -1185,9 +1185,12 @@ its own closure). `host_groups!` also exports each group as a symbol,
   one. A default would name every group, and the link would keep them all.
 - Pushing a group links the runtime part its natives run on, so a table without them
   leaves it out: the task natives, `contract_fail` and `coro_close` link the scheduler
-  (`driver::link_tasks`: `HostOp::Task` and `HostEnv::park` go through `TASKS`), the
-  thread spawns link the job runner (`worker::link_jobs`: the reactor runs a job
-  through `job_runner`, and refuses it with none), and `startup_restore` links the
+  (`driver::link_tasks`: `HostOp::Task` and `HostEnv::park` go through `TASKS`),
+  building a job links the job runner (`worker::link_jobs`, called by
+  `reactor::job_from_spawn_context`, which a thread spawn, an auto-par fork, a
+  `signal` handler's call and a harness case all go through: the reactor runs a job
+  through `job_runner`, and refuses it with none; #3281 was a `signal` handler
+  refused when only the thread groups linked it), and `startup_restore` links the
   snapshot restore (`driver::link_restore`). The standard table pushes every group,
   so every other start links them all. On a hello world this leaves out about 110 KB.
 - Native code calls a host native through the runtime's table (`Natives::host_call`,

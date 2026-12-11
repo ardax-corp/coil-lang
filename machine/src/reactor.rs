@@ -927,13 +927,17 @@ pub(crate) fn finish_test(
     PortableValue::Immediate(u64::from(passed))
 }
 
-/// Build a [`Job`] from spawn context + decoded args.
+/// Build a [`Job`] from spawn context + decoded args. Every job a program
+/// queues is built here (a spawn, a `signal` handler's call, a harness
+/// case), so this is what links the job runner ([`crate::worker::link_jobs`]):
+/// code that can make a job keeps the code that runs it (#3281).
 pub fn job_from_spawn_context(
     ctx: ThreadSpawnContext,
     entry: u32,
     args: Vec<SpawnArg>,
     state: Arc<JoinState>,
 ) -> Job {
+    crate::worker::link_jobs();
     Job {
         entry,
         args,
