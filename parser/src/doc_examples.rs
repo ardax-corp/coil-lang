@@ -5,8 +5,9 @@
 //! dropped on hover) and `coil test` runs them as doc-tests:
 //!
 //! - A fence opened with ```` ``` ```` or ```` ```coil ```` is an example.
-//!   The rustdoc tags `ignore` (not compiled), `no_run` (compiled only) and
-//!   `should_panic` (must panic) may follow, comma-separated
+//!   The rustdoc tags `ignore` (not compiled), `no_run` (compiled only),
+//!   `should_panic` (must panic) and `compile_fail` (must not compile) may
+//!   follow, comma-separated
 //!   (```` ```coil,no_run ````, or alone: ```` ```no_run ````). Any other
 //!   tag (```` ```text ````) makes the fence plain text.
 //! - Lines starting with `# ` (or a lone `#`) are hidden on hover but are part
@@ -25,6 +26,9 @@ pub enum ExampleMode {
     NoRun,
     /// Compile and run; passes only when the program panics.
     ShouldPanic,
+    /// Passes only when the example does not compile
+    /// (```` ```compile_fail ````).
+    CompileFail,
     /// Not compiled (```` ```ignore ````).
     Ignore,
 }
@@ -39,7 +43,8 @@ pub fn fence_mode(info: &str) -> Option<ExampleMode> {
             "ignore" => mode = ExampleMode::Ignore,
             "no_run" if mode != ExampleMode::Ignore => mode = ExampleMode::NoRun,
             "should_panic" if mode == ExampleMode::Run => mode = ExampleMode::ShouldPanic,
-            "no_run" | "should_panic" => {}
+            "compile_fail" if mode != ExampleMode::Ignore => mode = ExampleMode::CompileFail,
+            "no_run" | "should_panic" | "compile_fail" => {}
             _ => return None,
         }
     }
@@ -257,6 +262,26 @@ fn collect<'a>(node: &'a Output<'a>, prefix: &str, out: &mut Vec<DocItem<'a>>) {
 
 /// 1-based line in `source` of the doc line `doc` (a slice the parser took
 /// from `source`), or `None` when `doc` does not point into `source`.
+/// Module docs: the `//!` lines at the top of a file, before the first
+/// declaration (plain `//` comments and blank lines may come between them),
+/// without the `//!` and one following space.
+pub fn module_docs(source: &str) -> String {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("//!") {
+            out.push(rest.strip_prefix(' ').unwrap_or(rest));
+        } else if t.is_empty() {
+            if !out.is_empty() {
+                out.push("");
+            }
+        } else if !(t.starts_with("//") && !t.starts_with("///")) {
+            break;
+        }
+    }
+    out.join("\n").trim().to_owned()
+}
+
 pub fn line_of(source: &str, doc: &str) -> Option<usize> {
     let start = source.as_ptr() as usize;
     let at = (doc.as_ptr() as usize).checked_sub(start)?;

@@ -103,6 +103,17 @@ fn calm() {}
 /// broken(
 /// ```
 fn skipped() {}
+
+/// Must not compile, and does not; then compiles when it must not.
+///
+/// ```compile_fail
+/// let x: int = "no";
+/// ```
+///
+/// ```compile_fail
+/// let x = 1;
+/// ```
+fn rejected() {}
 "#;
 
 const MATHX: &str = r#"/// Twice `x`.
@@ -145,7 +156,12 @@ fn doc_examples_run_as_cases_with_their_verdicts() {
     assert!(!cases.iter().any(|(n, _, _)| n.contains("doc.coil:42")), "{cases:#?}");
     // The project source the test file imports has its examples run too.
     assert!(case(&cases, "doc: mathx::double (src/mathx.coil:3)").1);
-    assert_eq!(cases.len(), 7, "{cases:#?}");
+    // `compile_fail` passes when the compiler rejects the example.
+    assert!(case(&cases, "doc: doc::rejected (tests/doc.coil:49)").1);
+    let accepted = case(&cases, "doc: doc::rejected (tests/doc.coil:53)");
+    assert!(!accepted.1);
+    assert_eq!(accepted.2.as_deref(), Some("`compile_fail` example compiled"));
+    assert_eq!(cases.len(), 9, "{cases:#?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

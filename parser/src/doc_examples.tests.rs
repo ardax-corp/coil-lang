@@ -11,6 +11,9 @@ fn fence_tags_pick_the_mode() {
     assert_eq!(fence_mode("coil, should_panic"), Some(ExampleMode::ShouldPanic));
     // `ignore` wins over the others; `no_run` over `should_panic`.
     assert_eq!(fence_mode("should_panic,ignore"), Some(ExampleMode::Ignore));
+    assert_eq!(fence_mode("compile_fail"), Some(ExampleMode::CompileFail));
+    assert_eq!(fence_mode("coil,compile_fail"), Some(ExampleMode::CompileFail));
+    assert_eq!(fence_mode("compile_fail,ignore"), Some(ExampleMode::Ignore));
     assert_eq!(fence_mode("should_panic,no_run"), Some(ExampleMode::NoRun));
     assert_eq!(fence_mode("text"), None);
     assert_eq!(fence_mode("json"), None);
@@ -156,4 +159,11 @@ fn undocumented() {}\n";
     assert_eq!(line_of(source, items[2].docs[0]), Some(9));
     let elsewhere = String::from("elsewhere");
     assert_eq!(line_of(source, &elsewhere), None);
+}
+
+#[test]
+fn module_docs_are_the_leading_bang_lines() {
+    let src = "// header comment\n//! Shapes.\n//!\n//! More text.\n\n/// Item docs.\nfn f() {}\n//! not module docs\n";
+    assert_eq!(module_docs(src), "Shapes.\n\nMore text.");
+    assert_eq!(module_docs("fn f() {}\n//! late\n"), "");
 }
