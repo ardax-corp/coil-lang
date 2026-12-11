@@ -903,6 +903,7 @@ fn main() {
         Command::Fmt => dispatch_helper("fmt"),
         Command::Lsp => dispatch_helper("lsp"),
         Command::Doc => dispatch_helper("doc"),
+        Command::Wire => coil_cli::dispatch_wire(),
         command => {
             let format = config.format;
             let compiles = matches!(command, Command::BuildAndRun { .. } | Command::Compile { .. } | Command::Package { .. });
@@ -1020,6 +1021,7 @@ fn main() {
                 | Command::Fmt
                 | Command::Lsp
                 | Command::Doc
+                | Command::Wire
                 | Command::Version
                 | Command::Targets { .. }
                 | Command::Completions { .. } => {

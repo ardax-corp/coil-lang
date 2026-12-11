@@ -72,6 +72,8 @@ pub(crate) enum Command {
     Lsp,
     /// Re-exec `coil-doc` (every argument forwarded).
     Doc,
+    /// Run `wire`, the build tool (every argument forwarded).
+    Wire,
     /// Print the toolchain version (`CARGO_PKG_VERSION`) and exit.
     Version,
     /// Print a shell completion script for coil, or for the command line a
@@ -418,6 +420,14 @@ enum RawCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Build the recipes of a wire.toml with wire, the build tool (runs
+    /// `wire` from beside coil, $COIL_HOME/bin or PATH)
+    #[command(disable_help_flag = true)]
+    Wire {
+        /// Recipes and wire flags (`coil wire --help` lists them)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
@@ -635,6 +645,15 @@ impl RawCli {
             ),
             Some(RawCommand::Doc { args: _ }) => cli_from(
                 Command::Doc,
+                LogFlags::default(),
+                false,
+                OptLevelFlags::default(),
+                CompileProfileFlags::default(),
+                HostGrantFlags::default(),
+                Vec::new(),
+            ),
+            Some(RawCommand::Wire { args: _ }) => cli_from(
+                Command::Wire,
                 LogFlags::default(),
                 false,
                 OptLevelFlags::default(),
@@ -969,6 +988,14 @@ mod tests {
         assert_eq!(cli.command, Command::Doc);
         let cli = parse_args(&args(&["doc", "show", "Vec::push"])).unwrap();
         assert_eq!(cli.command, Command::Doc);
+    }
+
+    #[test]
+    fn parse_wire_forwards_everything() {
+        let cli = parse_args(&args(&["wire", "app", "-j", "2", "--help"])).unwrap();
+        assert_eq!(cli.command, Command::Wire);
+        let cli = parse_args(&args(&["wire"])).unwrap();
+        assert_eq!(cli.command, Command::Wire);
     }
 
     #[test]
