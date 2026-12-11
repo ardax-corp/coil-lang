@@ -276,14 +276,27 @@ pub(super) fn copy_array_buffers_back(heap: &mut Heap, targets: &[(u64, usize)],
     }
 }
 
+/// What goes back after a call that lent a [`StructArray`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructBack {
+    /// Nothing: C got a `const S *` (`readonly`).
+    Nothing,
+    /// The elements C changed, as new records in the `Vec` (`Vec<S>`).
+    Elements,
+    /// C's bytes into the fields of the one record (`mut S`, #3272).
+    Record,
+}
+
 /// A `Vec<S>` of `extern struct` `S` as the packed C array `S *` a call
-/// passes (#3271): each record in the struct's C layout, `size` bytes
-/// apart. C may write it: after the call the elements whose bytes changed
-/// go back into the array as new records ([`Self::changed`],
+/// passes (#3271), or one record of it by pointer (#3272): each record in
+/// the struct's C layout, `size` bytes apart. C may write it: after the
+/// call what [`Self::back`] says goes back ([`Self::changed`],
 /// [`store_struct_element`]).
 pub struct StructArray {
-    /// The coil array the elements came from.
+    /// The coil array the elements came from, or the record.
     pub addr: u64,
+    /// What goes back after the call.
+    pub back: StructBack,
     /// The struct's id.
     pub id: u32,
     /// The struct's C size, the array's stride.
@@ -301,7 +314,7 @@ impl StructArray {
     /// Room for `len` structs of `size` bytes, zeroed.
     pub fn new(addr: u64, id: u32, size: usize, len: usize) -> Self {
         let words = vec![0u64; (size * len).div_ceil(8).max(1)];
-        Self { addr, id, size, len, words, before: Vec::new() }
+        Self { addr, back: StructBack::Elements, id, size, len, words, before: Vec::new() }
     }
 
     /// Element `i`'s bytes.
@@ -335,8 +348,17 @@ impl StructArray {
         self.words.as_mut_ptr().cast::<c_void>()
     }
 
-    /// The elements whose bytes C changed.
+    /// With `back` going back after the call.
+    pub fn with_back(mut self, back: StructBack) -> Self {
+        self.back = back;
+        self
+    }
+
+    /// The elements whose bytes C changed (none when nothing goes back).
     pub fn changed(&self) -> Vec<usize> {
+        if self.back == StructBack::Nothing {
+            return Vec::new();
+        }
         let size = self.size.max(1);
         (0..self.len)
             .filter(|&i| self.before.get(i * size..(i + 1) * size) != Some(self.element(i)))

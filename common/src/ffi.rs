@@ -50,6 +50,17 @@ pub mod tag {
     /// Never written by name: an `extern` parameter typed `Vec<S>` gets
     /// it, so it sits above [`LAST`].
     pub const STRUCTS: u32 = 21;
+    /// One `extern struct` by pointer, read-only (`readonly S s`, archive
+    /// 8.50): passed as `const S *` to a copy of the record in C layout
+    /// (id in the aux). Never written by name; above [`LAST`].
+    pub const STRUCT_REF: u32 = 22;
+    /// One `extern struct` by pointer, written back (`mut S s`, archive
+    /// 8.50): passed as `S *` to a copy of the record in C layout, and C's
+    /// bytes go back into the record's fields after the call (#3272).
+    pub const STRUCT_MUT: u32 = 23;
+    /// A read-only array of `extern struct`s (`readonly Vec<S>`, archive
+    /// 8.50): a packed `const S *` as [`STRUCTS`], with nothing written back.
+    pub const CONST_STRUCTS: u32 = 24;
 }
 
 const _: () = assert!(tag::ARRAY > tag::LAST && tag::ARRAY < (1 << ARRAY_ELEM_BITS));

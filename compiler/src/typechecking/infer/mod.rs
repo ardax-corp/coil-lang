@@ -737,6 +737,9 @@ pub struct Checker {
     /// variadic, index)` per name: typed `readonly Vec<byte>`, they also
     /// take a `string`, lent in place as `invoke` lends it (#1665).
     extern_const_bytes: HashMap<String, Vec<(usize, bool, usize)>>,
+    /// Per extern fn: the indices of its `mut S` parameters (#3272), whose
+    /// arguments are written `mut place`.
+    extern_mut_params: HashMap<String, Vec<usize>>,
     /// The callback (`fn(...) -> T`) parameters of `extern` functions, by
     /// index per name: each takes a named top-level function, whose entry
     /// C calls.

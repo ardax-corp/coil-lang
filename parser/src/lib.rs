@@ -3130,8 +3130,15 @@ impl<'pratt> Pratt<'pratt> {
             .then_ignore(just("...").padded_by(trivia()))
             .then(text::ident().padded_by(trivia()))
             .to(ExternArg::IllegalRest);
-        let fixed_arg = self
-            .type_annotation()
+        // `mut S s`: a C `S *` the call writes back into the record (#3272),
+        // kept as the type `S` under a `__mut` call, as `mut e` is.
+        let fixed_arg = keyword!("mut")
+            .or_not()
+            .then(self.type_annotation())
+            .map(|(m, ty)| match m {
+                Some(_) => (ty.0, Box::new(Expression::Call { name: (ty.0, Box::new(Expression::Identifier("__mut"))), args: Some(vec![ty]) })),
+                None => ty,
+            })
             .then(text::ident().padded_by(trivia()))
             .map_with(|(ty, name), e| {
                 ExternArg::Fixed((
