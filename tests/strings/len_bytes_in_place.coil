@@ -1,0 +1,113 @@
+// `s.len()`, `s[i]` and a string key's hash read a string's bytes in place
+// in native code. Each way a string is stored must read the same: short
+// strings inline in the object, longer literals as their own buffer,
+// concat results and slices of a decoded string as part of a shared one.
+use tests::assert;
+use string::{from_bytes, slice_bytes, to_bytes};
+use collections::map::HashMap;
+
+class Holder {
+    pub s: string,
+    pub v: Vec<int>,
+}
+
+fn decoded(int n) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push((97 + i % 26) as byte);
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn cut(string s, int a, int e) -> string {
+    return match slice_bytes(s, a, e) {
+        Result::Ok(x) => x,
+        Result::Err(_) => "<err>",
+    };
+}
+
+// The strings, one of each kind, with their lengths and byte sums.
+fn samples() -> Vec<string> {
+    let grown = "";
+    let i = 0;
+    while i < 40 {
+        grown = grown + "q";
+        i = i + 1;
+    }
+    return [
+        "",
+        "hi",
+        "abcdefghijklmnopqrstuvwxyz0123",
+        "this literal is longer than thirty bytes",
+        grown,
+        cut(decoded(5000), 26, 26 + 52),
+        cut(decoded(5000), 3, 9),
+    ];
+}
+
+fn byte_sum(Holder h) -> int {
+    let t = 0;
+    let i = 0;
+    while i < h.s.len() {
+        t = t + (h.s[i] as int);
+        i = i + 1;
+    }
+    return t;
+}
+
+fn commas(Holder h) -> int {
+    let s = h.s;
+    let n = 0;
+    let i = 0;
+    while i < s.len() {
+        if s[i] == 113 {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn expected_sum(string s) -> int {
+    let t = 0;
+    for b in to_bytes(s) {
+        t = t + (b as int);
+    }
+    return t;
+}
+
+test("length and bytes of every kind of string read in place") {
+    let lens = [0, 2, 30, 40, 40, 52, 6];
+    let all = samples();
+    let i = 0;
+    while i < all.len() {
+        let h = new Holder(all[i], [1, 2, 3]);
+        assert!(h.s.len() == lens[i]);
+        assert!(h.v.len() == 3);
+        assert!(byte_sum(h) == expected_sum(all[i]));
+        i = i + 1;
+    }
+    assert!(commas(new Holder(all[4], [])) == 40);
+    assert!(commas(new Holder(all[1], [])) == 0);
+}
+
+test("map keys of every kind of string hash the same") {
+    let m: HashMap<string, int> = HashMap::new();
+    let all = samples();
+    let i = 0;
+    while i < all.len() {
+        m.insert(all[i], i);
+        i = i + 1;
+    }
+    let again = samples();
+    let k = 0;
+    while k < again.len() {
+        assert!(m.get(again[k]) == Option::Some(k));
+        k = k + 1;
+    }
+}
