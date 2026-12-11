@@ -4179,6 +4179,39 @@ fn byte_position(source: &str, byte: usize) -> Position {
     Position { line, character }
 }
 
+/// [`byte_position`] for ascending offsets, in one pass over the text.
+struct PositionCursor<'s> {
+    source: &'s str,
+    byte: usize,
+    line: u32,
+    line_start: usize,
+}
+
+impl<'s> PositionCursor<'s> {
+    fn new(source: &'s str) -> Self {
+        Self { source, byte: 0, line: 0, line_start: 0 }
+    }
+
+    fn position(&mut self, byte: usize) -> Position {
+        let byte = byte.min(self.source.len());
+        if byte < self.byte {
+            *self = Self::new(self.source);
+        }
+        for (index, character) in self.source[self.byte..byte].char_indices() {
+            if character == '\n' {
+                self.line += 1;
+                self.line_start = self.byte + index + 1;
+            }
+        }
+        self.byte = byte;
+        let character = self.source[self.line_start..byte]
+            .chars()
+            .map(|character| character.len_utf16() as u32)
+            .sum();
+        Position { line: self.line, character }
+    }
+}
+
 fn position_to_byte(source: &str, position: Position) -> Option<usize> {
     let line_start = if position.line == 0 {
         0
@@ -4301,16 +4334,18 @@ fn merge_spanned_tokens(mut tokens: Vec<SpannedToken>) -> Vec<SpannedToken> {
             .then(right.priority.cmp(&left.priority))
             .then(right.range.end.cmp(&left.range.end))
     });
+    // Sorted by start, the kept tokens never overlap, so a token overlaps
+    // one of them exactly when it starts before the last one ends. Empty
+    // tokens highlight nothing.
     let mut accepted: Vec<SpannedToken> = Vec::new();
-    'next: for token in tokens {
-        for kept in &accepted {
-            if ranges_overlap(&kept.range, &token.range) {
-                continue 'next;
-            }
+    let mut kept_end = 0;
+    for token in tokens {
+        if token.range.is_empty() || token.range.start < kept_end {
+            continue;
         }
+        kept_end = token.range.end;
         accepted.push(token);
     }
-    accepted.sort_by_key(|token| token.range.start);
     accepted
 }
 
@@ -4677,8 +4712,9 @@ fn encode_semantic_tokens(source: &str, tokens: &[SpannedToken]) -> Vec<Semantic
     let mut encoded = Vec::new();
     let mut previous_line = 0;
     let mut previous_start = 0;
+    let mut positions = PositionCursor::new(source);
     for token in tokens {
-        let position = byte_position(source, token.range.start);
+        let position = positions.position(token.range.start);
         let length = source[token.range.clone()]
             .encode_utf16()
             .count() as u32;
