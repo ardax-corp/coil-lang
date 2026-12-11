@@ -7,7 +7,7 @@ on:
 jobs:
   loop:
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -44,12 +44,16 @@ jobs:
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build --bin coil
           cargo build -p coil-embed
-      - name: Loop packaged apps
+      - name: Loop the package_cli suite
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          bash scripts/debug_3068_loop.sh
+          export COIL_HANG_DUMP=1
+          for i in 1 2 3 4 5 6 7 8; do
+            echo "=== round $i"
+            cargo test -p coil --test package_cli -- --nocapture 2>&1 | grep -E "DEBUG3068|^test .*FAILED|test result|panicked|hung|^#|^Thread|^\[" | head -400
+          done
       - if: always()
         uses: actions/upload-artifact@v4
         with:

@@ -120,7 +120,18 @@ fn run_command_with_timeout(mut cmd: Command, secs: u64) -> std::process::Output
             Err(e) => panic!("run packaged binary: {e}"),
         }
     };
+    if started.elapsed().as_secs() >= 3 {
+        eprintln!("DEBUG3068 slow run {:.1}s", started.elapsed().as_secs_f64());
+    }
     let Some(status) = status else {
+        if std::env::var_os("COIL_HANG_DUMP").is_some() {
+            let dump = Command::new("gdb")
+                .args(["-p", &child.id().to_string(), "-batch", "-ex", "info threads", "-ex", "thread apply all bt 40"])
+                .output();
+            if let Ok(d) = dump {
+                eprintln!("DEBUG3068 HANG DUMP\n{}\n{}", String::from_utf8_lossy(&d.stdout), String::from_utf8_lossy(&d.stderr));
+            }
+        }
         let _ = child.kill();
         let _ = child.wait();
         // A process the child started may still hold the pipes: read what
