@@ -8,9 +8,10 @@ use std::sync::Arc;
 use common::Value;
 
 use crate::driver::{Driver, DriverProgram};
+use crate::memory::Heap;
 use crate::reactor::Job;
 use crate::runtime::Runtime;
-use crate::thread::{HostStateGuard, SharedPrintWriter, ThreadErrorTag};
+use crate::thread::{HostStateGuard, PortableValue, SharedPrintWriter, ThreadErrorTag};
 
 thread_local! {
     /// Idle job runtimes of this thread: a joining job help-steals another
@@ -99,6 +100,8 @@ fn run_on(rt: &mut Runtime, job: Job) {
     let outer_exit = crate::env::take_exit_request();
     let outer_static_kinds = crate::collect::swap_static_word_kinds(Arc::clone(&program.static_word_kinds));
     let mut panic_message = None;
+    // The result left in the job's heap for the joiner to take over.
+    let mut kept: Option<Value> = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.natives = natives.clone_registry();
         // The job's own heap (#2908): values cross to and from it by
@@ -191,12 +194,18 @@ fn run_on(rt: &mut Runtime, job: Job) {
                 panic_message = Some(d.take_panic_message());
                 return Err(ThreadErrorTag::Panicked);
             }
-            let out = crate::thread::value_to_portable(d.rt.heap.get(), ret);
             let heap = d.rt.heap.get_mut();
-            heap.rc_drop(ret);
             for a in child_args {
                 heap.rc_drop(a);
             }
+            // An object of the job's own: its heap may go to the joiner
+            // with it, once the job is done (#2927).
+            if adopt_candidate(heap, ret) {
+                kept = Some(ret);
+                return Ok(PortableValue::Immediate(0));
+            }
+            let out = crate::thread::value_to_portable(heap, ret);
+            heap.rc_drop(ret);
             out
         })();
         drop(write_scope);
@@ -214,6 +223,18 @@ fn run_on(rt: &mut Runtime, job: Job) {
     }
     crate::io::restore_captures(prev_captures);
     drop(job_scope);
+    // The job's heap goes with its result to the joiner, or the result is
+    // shared from it after all.
+    let done = rt.finish_isolate();
+    let result = match (result, kept) {
+        (Ok(Ok(_)), Some(ret)) => Ok(hand_over(done, ret)),
+        (r, _) => {
+            if let Some(done) = done {
+                crate::memory::let_go_of_heap(done);
+            }
+            r
+        }
+    };
     let mut stored = match result {
         Ok(Ok(pv)) => Ok(pv),
         Ok(Err(tag)) => Err(tag),
@@ -236,5 +257,33 @@ fn run_on(rt: &mut Runtime, job: Job) {
     reactor.job_done();
     rt.native = None;
     rt.output = None;
-    rt.reset_isolate();
+}
+
+/// Whether `ret`, a job's result, may leave with the job's heap
+/// ([`hand_over`]): an object of the heap's own that no other heap names,
+/// in a heap that shares none. What [`Heap::adoptable`] checks once the
+/// job is done decides.
+fn adopt_candidate(heap: &Heap, ret: Value) -> bool {
+    heap.shares_objects()
+        && heap.xlive() == 0
+        && !crate::thread::is_immediate_value(heap, ret)
+        && heap.owns_slot(ret.bits())
+        && heap.find_object_by_addr(ret.bits()).is_some_and(|o| !o.is_xheap())
+}
+
+/// The result of a done job whose heap is `done`: the heap itself, taken
+/// over by the joiner's ([`PortableValue::Adopted`]), or the result shared
+/// from it ([`crate::thread::value_to_portable`]) when it cannot be.
+fn hand_over(done: Option<Heap>, ret: Value) -> Result<PortableValue, ThreadErrorTag> {
+    let Some(mut done) = done else {
+        return Err(ThreadErrorTag::JoinFailed);
+    };
+    done.promote_young();
+    if done.adoptable() {
+        return Ok(PortableValue::Adopted(crate::thread::Adoption::new(ret, done)));
+    }
+    let out = crate::thread::value_to_portable(&done, ret);
+    done.rc_drop(ret);
+    crate::memory::let_go_of_heap(done);
+    out
 }

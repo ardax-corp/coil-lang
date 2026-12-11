@@ -145,6 +145,15 @@ speculative). A value crosses between them by pointer, not as a copy
   (`Heap::rc_owe`).
 - The last owner of another heap's object hands it to that heap (`remote_free`), which frees it
   at its next safepoint, so a `drop` runs on the thread that owns the object.
+- A job's result is taken over with the job's whole heap when it can be (#2927): once the job is
+  done, its young objects are made old and, if no other heap names any of its objects and it
+  keeps no weak handles or objects due a `drop`, and its live objects fill at least a quarter of
+  its chunks (a small kept result would pin a chunk per size class), its chunks join the joiner's heap
+  (`Heap::absorb`, `Slab::absorb`) and the result crosses as `PortableValue::Adopted`. Nothing is
+  walked or marked: the result is the joiner's own, counted and freed as any of its objects. A
+  heap that took over job heaps hands as many of its empty chunks back to the stock
+  (`Slab::give_back_empty_chunks`), so new jobs do not map fresh ones. Otherwise the result is
+  shared by the marking walk above.
 - A heap whose thread ends while others still name its objects stays alive as an orphan until
   they are gone (`memory/orphans.rs`). `join` copies a shared result into the joiner's heap and
   gives the shared word up (`own_joined_result`), so a kept result does not keep its thread's heap.
@@ -197,7 +206,9 @@ moves the young chunks to the old space where nothing may allocate young (the fr
 
 A dropped heap (a finished job's, or an orphan once it is reaped) gives its chunks and its chunk
 directory's levels back to a bounded process-wide stock (`mod reuse` in `slab.rs`: 256 chunks,
-32 levels), which the next heap takes from before it maps new ones. A job's heap lives only as
+32 levels), which the next heap takes from before it maps new ones. A heap that took job heaps
+over gives its empty chunks to the same stock (a retired chunk leaves its table's directories and
+slot walk for good). A job's heap lives only as
 long as the job, and an unmap stops every thread to flush its TLB.
 
 Chunks stay mapped. Freed slots are reused; once the slab's resident bytes run more than
