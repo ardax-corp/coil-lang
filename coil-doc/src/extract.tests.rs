@@ -67,7 +67,7 @@ fn constants_keep_value_and_comment() {
     let file = extract(SAMPLE).unwrap();
     let max = item(&file, "MAX");
     assert_eq!(max.kind, "const");
-    assert_eq!(max.signature, "const MAX: int = 5");
+    assert_eq!(max.signature, "const MAX: int = 5;");
     assert_eq!(max.comment, "Plain note.");
     assert_eq!(max.ty.as_deref(), Some("int"));
     assert_eq!(item(&file, "MIN").docs, "Doc const.");
