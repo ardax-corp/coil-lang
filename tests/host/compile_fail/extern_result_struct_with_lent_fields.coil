@@ -1,0 +1,12 @@
+// @expected E0403 — a struct whose `readonly` fields lend coil data for a
+// call cannot come back from C as a result.
+extern struct Names {
+    names: readonly Vec<string>,
+    n: int,
+};
+
+extern "geom" {
+    fn get_names() -> Names;
+}
+
+fn main() {}
