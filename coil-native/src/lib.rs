@@ -9641,11 +9641,31 @@ impl<'a> Lower<'a> {
                 self.set(f, *dest, w);
                 self.view_of(f, *dest);
             }
+            // The runtime's cache of the string's object when it holds one
+            // (`coil_native_string` reads the same entry first), else the
+            // helper, which fills it.
             MirInst::String { dest, idx } => {
+                let t = MemFlagsData::trusted();
+                let (cached, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.append_block_param(join, types::I64);
+                let cx = self.cx();
+                let n = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_STRINGS_LEN);
+                let fits = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, n, i64::from(*idx));
+                self.b.ins().brif(fits, cached, &[], slow, &[]);
+                self.b.switch_to_block(cached);
+                let cx = self.cx();
+                let cache = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_STRING_CACHE);
+                let w = self.b.ins().load(types::I64, t, cache, i32::try_from(u64::from(*idx) * 8).map_err(|_| "string index".to_string())?);
+                self.b.ins().brif(w, join, &[w.into()], slow, &[]);
+                self.b.set_cold_block(slow);
+                self.b.switch_to_block(slow);
                 let i = self.b.ins().iconst(types::I64, i64::from(*idx));
                 let cx = self.cx();
                 let call = self.call_checked(self.string, &[cx, i]);
                 let w = self.b.inst_results(call)[0];
+                self.b.ins().jump(join, &[w.into()]);
+                self.b.switch_to_block(join);
+                let w = self.b.block_params(join)[0];
                 self.set(f, *dest, w);
             }
             // A pad's end: the runtime goes on unwinding once the pad returns.

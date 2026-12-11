@@ -1,0 +1,25 @@
+// Hit bench: a string constant read in a hot call (`STRING`). Native code
+// takes the runtime's cached object inline instead of calling a helper.
+// Prints 8000000.
+use io::sync::print;
+use string::format;
+
+fn label(int i) -> string {
+    if i % 3 == 0 {
+        return "fizz";
+    }
+    if i % 5 == 0 {
+        return "buzz";
+    }
+    return "none";
+}
+
+fn main() {
+    let n = 0;
+    let i = 0;
+    while i < 2000000 {
+        n = n + label(i).len();
+        i = i + 1;
+    }
+    let _ = print(format("%i", n));
+}

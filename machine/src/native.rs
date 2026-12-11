@@ -135,6 +135,10 @@ pub const NATIVE_CTX_FN_CACHE: i32 = std::mem::offset_of!(NativeCtx, fn_cache) a
 /// Byte offset of [`NativeCtx::hash_seed`].
 pub const NATIVE_CTX_HASH_SEED: i32 = std::mem::offset_of!(NativeCtx, hash_seed) as i32;
 
+/// Byte offsets of [`NativeCtx::string_cache`] and [`NativeCtx::strings_len`].
+pub const NATIVE_CTX_STRING_CACHE: i32 = std::mem::offset_of!(NativeCtx, string_cache) as i32;
+pub const NATIVE_CTX_STRINGS_LEN: i32 = std::mem::offset_of!(NativeCtx, strings_len) as i32;
+
 /// [`NativeCtx::gen_homes`] of a generator frame without homes: it owns
 /// nothing while suspended.
 pub const GEN_FRAME_EMPTY: u64 = 8;
