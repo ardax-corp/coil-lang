@@ -159,6 +159,14 @@ impl Runtime {
     /// emptied, unmapped when it grew past one slab chunk so RSS cannot
     /// climb with successive jobs.
     pub(crate) fn reset_isolate(&mut self) {
+        if let Some(done) = self.finish_isolate() {
+            crate::memory::let_go_of_heap(done);
+        }
+    }
+
+    /// [`Self::reset_isolate`], handing back the job's heap (when it holds
+    /// any chunk) instead of letting it go.
+    pub(crate) fn finish_isolate(&mut self) -> Option<crate::memory::Heap> {
         // The job's statics owned their words: released with them.
         let heap = self.heap.owned_mut();
         for &v in &self.statics {
@@ -182,15 +190,11 @@ impl Runtime {
         self.heap.owned_mut().clear_finalizer_types();
         // Counts freed what the job let go; what it leaked goes with its
         // chunks.
-        if self.heap.owned_mut().slab_chunk_count() > 0 {
-            let emptied = self.heap.owned_mut().emptied();
-            let done = std::mem::replace(self.heap.owned_mut(), emptied);
-            // Objects of it other threads still name keep it as an orphan
-            // (B2.3); otherwise it goes here.
-            if done.xlive() > 0 || done.slab_remote_frees_due() {
-                crate::memory::adopt_orphan(done);
-            }
+        if self.heap.owned_mut().slab_chunk_count() == 0 {
+            return None;
         }
+        let emptied = self.heap.owned_mut().emptied();
+        Some(std::mem::replace(self.heap.owned_mut(), emptied))
     }
 
     /// Send `print` to `writer`; the sink it replaces.
