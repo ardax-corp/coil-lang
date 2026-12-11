@@ -1153,9 +1153,9 @@ fn vector_loops_and_byte_scans_run_from_native_code() {
     for f in ["sum", "dot", "scale", "find", "copy"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
-    // `find` (a scan, run twice) goes through the interpreter's lane code;
-    // the reduces and `scale` (a store loop) compile to native loops.
-    assert!(vector_ops(&stats) >= 2, "stats: {stats}");
+    // The reduces and `scale` (a store loop) compile to native loops, and
+    // `find` (a scan on bytes) runs in place to its end.
+    assert_eq!(vector_ops(&stats), 0, "stats: {stats}");
 }
 
 #[test]
@@ -1262,7 +1262,7 @@ fn an_archive_carries_generators_and_vector_loops() {
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
     assert_eq!(jit.status.code(), mir.status.code());
     let stats = String::from_utf8_lossy(&jit.stderr);
-    assert!(stats.contains("calls ran natively") && vector_ops(&stats) >= 1, "stats: {stats}");
+    assert!(stats.contains("calls ran natively"), "stats: {stats}");
 }
 
 #[test]
