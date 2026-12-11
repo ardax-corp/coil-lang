@@ -1847,6 +1847,35 @@ mod tests {
         assert!(slab.chunk_count() <= 11, "{} chunks", slab.chunk_count());
     }
 
+    /// A release takes the slots of the chunks it gives back off the
+    /// nursery free list and keeps every other freed slot on it, however
+    /// the two are interleaved (#3291: the relink reads no link again).
+    #[cfg(unix)]
+    #[test]
+    fn a_release_keeps_the_other_freed_nursery_slots() {
+        let mut slab = Slab::new();
+        let layout = Layout::from_size_align(32, 8).unwrap();
+        let per_chunk = CHUNK / 32;
+        let slots: Vec<NonNull<u8>> = (0..per_chunk * 3).map(|_| slab.alloc_young(layout)).collect();
+        let (a, b) = (&slots[..per_chunk], &slots[per_chunk..per_chunk * 2]);
+        // All of the first chunk and every other slot of the second,
+        // freed alternately; the third chunk stays in use.
+        let mut kept: Vec<usize> = Vec::new();
+        for k in 0..per_chunk {
+            slab.free_young(a[k]);
+            if k % 2 == 1 {
+                slab.free_young(b[k]);
+                kept.push(b[k].as_ptr() as usize);
+            }
+        }
+        assert_eq!(slab.release_empty_chunks(), CHUNK);
+        // The next allocations take exactly the second chunk's freed slots.
+        let mut again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
+        again.sort_unstable();
+        kept.sort_unstable();
+        assert_eq!(again, kept);
+    }
+
     #[cfg(unix)]
     #[test]
     fn empty_old_chunks_go_back() {
