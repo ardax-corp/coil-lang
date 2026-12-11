@@ -280,6 +280,128 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo) -> usize {
     n
 }
 
+/// Drop a word's unique check (`Cow` with no field) whose result is only
+/// read: what a binding handed to a callee that, inlined, never writes it
+/// (`opt.map_or(d, fn (T v) => v.field)`, a payload passed to a lambda).
+/// The check copies an object a share marked, so the callee may write its
+/// own; with no write through the result, or through any word read out of
+/// it, the copy is never needed and the result is its source.
+///
+/// Every use of the result, and of each word read out of it (a field, an
+/// element, a payload) unless that word is a number, must be a read: a
+/// load, a length, a compare, arithmetic, a word cast, a scan. Anything
+/// else (a call, a store, a phi, a return, another check) keeps it. The
+/// source's own names (back through casts, barriers and shares to a
+/// parameter, a phi or a load) must only be read too: a check may be the
+/// copy that lets another name be written in place (`for x in v { v[2] =
+/// 99; }` walks a unique copy while the body writes `v`). A share of one
+/// of them is a name with checks of its own. Returns how many it dropped.
+pub fn drop_read_only_uniques(func: &mut MirFunc) -> usize {
+    use super::ty::MirTy;
+    let mut uses: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::new();
+    let mut term_uses: HashSet<ValueId> = HashSet::new();
+    let mut def_at: HashMap<ValueId, (usize, usize)> = HashMap::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            def_at.insert(inst.dest(), (bi, ii));
+            for v in inst.operands() {
+                uses.entry(v).or_default().push((bi, ii));
+            }
+        }
+        if let Some(t) = &b.term {
+            term_uses.extend(t.uses());
+        }
+    }
+    let scalar = |t: MirTy| matches!(t, MirTy::I64 | MirTy::F64 | MirTy::Bool);
+    // Whether every use of `start` (but those at `skip`), and of each word
+    // read out of it, only reads; the barriers of `barrier_of` found.
+    let only_read = |start: ValueId, skip: &HashSet<(usize, usize)>, barrier_of: Option<ValueId>, barriers: &mut Vec<ValueId>| -> bool {
+        let mut work = vec![start];
+        let mut seen: HashSet<ValueId> = HashSet::from([start]);
+        while let Some(v) = work.pop() {
+            if term_uses.contains(&v) {
+                return false;
+            }
+            for &at in uses.get(&v).map(Vec::as_slice).unwrap_or(&[]) {
+                if skip.contains(&at) {
+                    continue;
+                }
+                let user = &func.blocks[at.0].insts[at.1];
+                let derived = match user {
+                    MirInst::GcBarrier { dest: d, object, .. } if *object == v && Some(v) == barrier_of => {
+                        barriers.push(*d);
+                        Some(*d)
+                    }
+                    MirInst::Cast { dest: d, kind: super::inst::MirCastKind::Word, .. } => Some(*d),
+                    MirInst::ProductLoad { dest: d, object, .. } if *object == v => Some(*d),
+                    MirInst::MatchPayload { dest: d, scrutinee, .. } if *scrutinee == v => Some(*d),
+                    MirInst::Index { dest: d, array, index, .. } if *array == v && *index != v => Some(*d),
+                    MirInst::ArrayLen { .. } | MirInst::StrEq { .. } | MirInst::Cmp { .. } | MirInst::Unary { .. } => None,
+                    // The end of a name, and counts: no write to the object.
+                    MirInst::ClearWord { .. } | MirInst::RcInc { .. } | MirInst::RcDec { .. } | MirInst::HomeStore { .. } => None,
+                    // Another name, with checks of its own.
+                    MirInst::Cow { unique: false, field: None, .. } if Some(v) != barrier_of => None,
+                    _ => return false,
+                };
+                if let Some(d) = derived
+                    && (!scalar(func.ty(d)) || matches!(user, MirInst::GcBarrier { .. } | MirInst::Cast { .. }))
+                    && seen.insert(d)
+                {
+                    work.push(d);
+                }
+            }
+        }
+        true
+    };
+    let mut drop: Vec<(ValueId, ValueId, Vec<ValueId>)> = Vec::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            let MirInst::Cow { dest, src, unique: true, field: None } = *inst else { continue };
+            let mut barriers = Vec::new();
+            if !only_read(dest, &HashSet::new(), Some(dest), &mut barriers) {
+                continue;
+            }
+            // The source's names, back to where it was made or loaded:
+            // each link's definition is no use of the name before it.
+            let mut skip: HashSet<(usize, usize)> = HashSet::from([(bi, ii)]);
+            let mut chain = vec![src];
+            let mut v = src;
+            while let Some(&at) = def_at.get(&v) {
+                let prev = match &func.blocks[at.0].insts[at.1] {
+                    MirInst::GcBarrier { object, .. } => *object,
+                    MirInst::Cast { src, kind: super::inst::MirCastKind::Word, .. } => *src,
+                    MirInst::Cow { src, unique: false, field: None, .. } => *src,
+                    _ => break,
+                };
+                skip.insert(at);
+                chain.push(prev);
+                v = prev;
+            }
+            if chain.iter().all(|&c| only_read(c, &skip, None, &mut Vec::new())) {
+                drop.push((dest, src, barriers));
+            }
+        }
+    }
+    if drop.is_empty() {
+        return 0;
+    }
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut gone: HashSet<ValueId> = HashSet::new();
+    for (dest, src, barriers) in &drop {
+        subst.insert(*dest, *src);
+        gone.insert(*dest);
+        for &d in barriers {
+            subst.insert(d, *src);
+            gone.insert(d);
+        }
+    }
+    for b in &mut func.blocks {
+        b.insts.retain(|i| !gone.contains(&i.dest()));
+    }
+    func.replace_uses(&subst);
+    drop.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +527,34 @@ bb3:
         // The root's unique of a word no unique made stays.
         let mut f = looped("    v11 = cow.unique v0\n    v12 = gcbarrier.safepoint v11\n    v17 = cow.unique v0\n    v18 = gcbarrier.safepoint v17");
         assert_eq!(dedup_cow_checks(&mut f), 0);
+    }
+
+    fn body(src: &str) -> MirFunc {
+        crate::mir::parse_func(src).expect(src)
+    }
+
+    /// A payload's unique whose result only has a field read is its source.
+    #[test]
+    fn read_only_unique_dropped() {
+        let mut f = body(
+            "func @f(v0: heapref) -> i64 {\nbb0:\n    v1 = cow.share v0\n    v2 = cow.unique v0\n    v3 = gcbarrier.safepoint v2\n    v4 = productload v3, 0\n    return v4\n}\n",
+        );
+        assert_eq!(drop_read_only_uniques(&mut f), 1);
+        let uniques = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MirInst::Cow { unique: true, .. })).count();
+        assert_eq!(uniques, 0);
+    }
+
+    /// A unique whose result is stored into, or whose source is written
+    /// after it, stays: it is the copy one of the two names writes.
+    #[test]
+    fn written_unique_kept() {
+        let mut stored = body(
+            "func @f(v0: heapref, v1: i64) -> i64 {\nbb0:\n    v2 = cow.unique v0\n    v3 = gcbarrier.safepoint v2\n    v4 = storeindex.num v3, v1, v1\n    return v1\n}\n",
+        );
+        assert_eq!(drop_read_only_uniques(&mut stored), 0);
+        let mut source_written = body(
+            "func @f(v0: heapref, v1: i64) -> i64 {\nbb0:\n    v2 = cow.share v0\n    v3 = gcbarrier.safepoint v2\n    v4 = cow.unique v3\n    v5 = gcbarrier.safepoint v4\n    v6 = index v5, v1\n    v7 = storeindex.num v0, v1, v1\n    return v6\n}\n",
+        );
+        assert_eq!(drop_read_only_uniques(&mut source_written), 0);
     }
 }

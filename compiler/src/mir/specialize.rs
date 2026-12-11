@@ -35,6 +35,11 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
     }
     // A slot's copy-on-write check made twice in a block runs once, and a
     // loop's checks on what it does not change run ahead of it.
+    // A unique check whose result is only read (a payload an inlined
+    // lambda reads) is its source.
+    if opts.mir_fold && crate::mir::drop_read_only_uniques(func) > 0 {
+        check_after(func, "drop_read_only_uniques");
+    }
     if opts.mir_loop {
         let dropped = crate::mir::dedup_cow_checks(func);
         check_after(func, "dedup_cow_checks");
