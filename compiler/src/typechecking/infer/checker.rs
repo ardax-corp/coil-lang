@@ -4203,6 +4203,7 @@ impl Checker {
                 let id = self.ffi_type_tag_from_output(t).map_or(0, |(_, id)| id);
                 crate::typechecking::ty::vec_app_ty(self.c_struct_record_ty(id, 0))
             }
+            Some(common::tag::STRINGS) => readonly_ty(crate::typechecking::ty::vec_app_ty(string())),
             // A packed array of sized integers: a `Vec<int>`.
             Some(common::tag::INTS) => {
                 let vec = crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::int());
@@ -4398,8 +4399,36 @@ impl Checker {
                     self.extern_callbacks.insert(decl.name.to_string(), callbacks);
                 }
             }
+            // A struct whose `readonly` fields lend data cannot come back
+            // from C: the call cannot make a `Vec` of a C pointer (#3272).
+            if let Expression::Fragment(items) = decl.args.1.as_ref() {
+                for item in items {
+                    if let Expression::Argument { ty: Some(t), .. } = item.1.as_ref()
+                        && let Some((common::tag::STRUCTS, id)) = self.ffi_type_tag_from_output(t)
+                        && self.c_struct_lends(id, 0)
+                    {
+                        let _ = self.error_with_help(
+                            ErrorCode::InvalidFfiType,
+                            "A `Vec` of a struct with `readonly` pointer fields is not written back".to_string(),
+                            t.0.into_range(),
+                            Some("declare it `readonly Vec<S>`".to_string()),
+                        );
+                    }
+                }
+            }
             if let Some(r) = decl.returns.as_ref()
-                && let Some((common::tag::STRUCT_REF | common::tag::STRUCT_MUT | common::tag::CONST_STRUCTS, _)) = self.ffi_type_tag_from_output(r)
+                && let Some((common::tag::STRUCT, id)) = self.ffi_type_tag_from_output(r)
+                && self.c_struct_lends(id, 0)
+            {
+                let _ = self.error_with_help(
+                    ErrorCode::InvalidFfiType,
+                    "An extern result cannot be a struct with `readonly` pointer fields".to_string(),
+                    r.0.into_range(),
+                    Some("those fields lend coil data for a call only; return a pointer as `ptr`".to_string()),
+                );
+            }
+            if let Some(r) = decl.returns.as_ref()
+                && let Some((common::tag::STRUCT_REF | common::tag::STRUCT_MUT | common::tag::CONST_STRUCTS | common::tag::STRINGS, _)) = self.ffi_type_tag_from_output(r)
             {
                 let _ = self.error_with_help(
                     ErrorCode::InvalidFfiType,
@@ -14236,12 +14265,28 @@ impl Checker {
             // `readonly S`: a `const S *`; `readonly Vec<S>`: a packed
             // `const S *` with nothing written back (#3272); `readonly
             // Vec<int32>` a `const int32_t *`.
-            Expression::Readonly(inner) => match self.ffi_type_tag_from_output(inner)? {
-                (tag::STRUCT, id) => Some((tag::STRUCT_REF, id)),
-                (tag::STRUCTS, id) => Some((tag::CONST_STRUCTS, id)),
-                (tag::INTS, elem) => Some((tag::INTS, elem | common::INTS_CONST)),
-                _ => None,
-            },
+            Expression::Readonly(inner) => {
+                // `readonly Vec<byte>` is a `const uint8_t *`; `readonly
+                // Vec<string>` a `const char *const *` (#3272).
+                if let Expression::TypeApp { name, args } = inner.1.as_ref()
+                    && *name == "Vec"
+                    && args.len() == 1
+                {
+                    if matches!(args[0].1.as_ref(), Expression::Type("byte") | Expression::Identifier("byte")) {
+                        return Some((tag::CONST_BYTES, 0));
+                    }
+                    if self.ffi_type_tag_from_output(&args[0]) == Some((tag::STRING, 0)) {
+                        return Some((tag::STRINGS, 0));
+                    }
+                }
+                match self.ffi_type_tag_from_output(inner)? {
+                    (tag::STRUCT, id) => Some((tag::STRUCT_REF, id)),
+                    (tag::STRUCTS, id) => Some((tag::CONST_STRUCTS, id)),
+                    (tag::INTS, elem) => Some((tag::INTS, elem | common::INTS_CONST)),
+                    (tag::FLOATS32, 0) => Some((tag::FLOATS32, 0)),
+                    _ => None,
+                }
+            }
             // A `Vec` of a sized integer type is a packed C array of it (#3272).
             Expression::TypeApp { name, args }
                 if *name == "Vec"
@@ -14385,6 +14430,18 @@ impl Checker {
         Some(0)
     }
 
+    /// Whether struct `id`, or a struct it holds by value, has a field that
+    /// lends data for the call (#3272).
+    fn c_struct_lends(&self, id: u32, depth: u32) -> bool {
+        let Some(def) = self.c_structs.get(id as usize).filter(|_| depth < 64) else {
+            return false;
+        };
+        def.fields.iter().any(|&(_, enc)| match common::decode_tag_operand(enc) {
+            (common::tag::STRUCT, sub) => self.c_struct_lends(sub, depth + 1),
+            (t, _) => common::is_lend_field(t),
+        })
+    }
+
     fn c_struct_record_ty(&self, id: u32, depth: u32) -> Ty {
         use common::tag;
         let Some(def) = self.c_structs.get(id as usize).filter(|_| depth < 64) else {
@@ -14412,6 +14469,13 @@ impl Checker {
                     tag::STRING => string(),
                     tag::BOOL => boolean(),
                     tag::VOID => unit_ty(),
+                    // Fields that lend data for the call (#3272).
+                    tag::STRUCT_REF => readonly_ty(self.c_struct_record_ty(aux, depth + 1)),
+                    tag::CONST_STRUCTS => readonly_ty(crate::typechecking::ty::vec_app_ty(self.c_struct_record_ty(aux, depth + 1))),
+                    tag::INTS => readonly_ty(crate::typechecking::ty::vec_app_ty(int())),
+                    tag::CONST_BYTES => readonly_ty(crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::byte())),
+                    tag::FLOATS32 => readonly_ty(crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::float32())),
+                    tag::STRINGS => readonly_ty(crate::typechecking::ty::vec_app_ty(string())),
                     // int / int32 / ptr / …, treat as int at the
                     // language level (narrow C widths are ABI-only).
                     _ => int(),
@@ -17149,14 +17213,18 @@ impl Checker {
                 if let Some((tag, aux)) = self.ffi_type_tag_from_output(fty) {
                     // A `Vec` field is a pointer word, as it was (a packed
                     // array of structs is an argument type).
+                    // A `readonly` field lends its data for the call only
+                    // (#3272): a C pointer the call makes.
+                    let readonly = matches!(fty.1.as_ref(), Expression::Readonly(_));
                     let (tag, aux) = match tag {
-                        common::tag::STRUCTS | common::tag::CONST_STRUCTS | common::tag::INTS => (common::tag::PTR, 0),
-                        common::tag::STRUCT_REF | common::tag::STRUCT_MUT => {
+                        _ if readonly && common::is_lend_field(tag) => (tag, aux),
+                        common::tag::STRUCTS | common::tag::CONST_STRUCTS | common::tag::INTS | common::tag::FLOATS32 => (common::tag::PTR, 0),
+                        common::tag::STRUCT_MUT => {
                             let _ = self.error_with_help(
                                 ErrorCode::InvalidFfiType,
-                                "A struct field cannot be `readonly S` or `mut S`".to_string(),
+                                "A struct field cannot be `mut S`".to_string(),
                                 fty.0.into_range(),
-                                Some("a field holds a nested struct by value as `S`; a pointer field is `ptr`".to_string()),
+                                Some("a field holds a nested struct by value as `S`, or points at one C only reads as `readonly S`".to_string()),
                             );
                             (common::tag::PTR, 0)
                         }

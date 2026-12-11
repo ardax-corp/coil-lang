@@ -3908,15 +3908,19 @@ impl CAbi {
 /// homogeneous float aggregate, its register type (AArch64: one `d`
 /// register per `double` field, one `s` per C `float`). `None`: a field a direct call does not place (a string, a
 /// pointer, a callback) or an empty struct.
+/// Whether a flattened `extern struct` field is a number or bool, which the
+/// runtime packs for a direct call without allocating.
+fn c_plain_field(t: u32) -> bool {
+    use common::tag;
+    matches!(t, tag::INT | tag::FLOAT | tag::FLOAT32 | tag::BOOL | tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32 | tag::UINT64)
+}
+
 fn c_struct_shape(st: &compiler::native_mir::MirCStruct) -> Option<(Vec<Type>, Option<Type>)> {
     use common::tag;
     if st.size == 0 || st.fields.is_empty() {
         return None;
     }
-    let plain = |t: u32| {
-        matches!(t, tag::INT | tag::FLOAT | tag::FLOAT32 | tag::BOOL | tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32 | tag::UINT64)
-    };
-    if !st.fields.iter().all(|&(_, t)| plain(t)) {
+    if !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
         return None;
     }
     let is_float = |t: u32| matches!(t, tag::FLOAT | tag::FLOAT32);
@@ -4053,7 +4057,13 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
                     tag::STRUCT_REF => FFI_STRUCTS_ONE | FFI_STRUCTS_CONST,
                     _ => FFI_STRUCTS_ONE,
                 };
-                CArg::Ptr(machine::native::ffi_arg_structs(id, sig.struct_layout(id)?.size, flags))
+                // The runtime packs numbers and bools here; a struct with a
+                // pointer, string or lending field goes through its call.
+                let st = sig.struct_layout(id)?;
+                if !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
+                    return None;
+                }
+                CArg::Ptr(machine::native::ffi_arg_structs(id, st.size, flags))
             }
             (tag::PTR, _) => CArg::Ptr(FFI_ARG_PTR),
             (tag::CALLBACK, aux) => CArg::Callback(aux),

@@ -290,7 +290,11 @@ native code reloads its words.
   tag `INTS`, #3272) as a packed array of the C type (`ffi::SizedInts`, the
   element tag and `INTS_CONST` for `readonly` in the kind word) whose elements
   `coil_native_ffi_done` widens back into the `Vec` when C changed any, any
-  other `ptr` word as it is. When
+  other `ptr` word as it is. The runtime packs a struct argument for a
+  direct call only when every field is a number or bool; one with a pointer,
+  string or lending field (`readonly S`, `readonly Vec<..>`, #3272: data the
+  call makes and keeps in `ffi::Lends` until it returns) goes through the
+  runtime's call. When
   the runtime's call must make one instead (an interior NUL, an empty buffer, a
   buffer that is also another argument, an array that may hold references or
   a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A

@@ -76,6 +76,7 @@ fn ffi_type_to_libffi(ty: FfiType, layouts: &[CStructLayout]) -> Result<Type, Ff
         | FfiType::ConstBytes
         | FfiType::Floats32
         | FfiType::Ints(_)
+        | FfiType::Strings
         | FfiType::Structs(_)
         | FfiType::ConstStructs(_)
         | FfiType::StructRef(_)
@@ -259,6 +260,91 @@ fn put_bytes(buf: &mut [u8], offset: usize, src: &[u8]) -> Result<(), FfiError> 
     Ok(())
 }
 
+/// What a call's `readonly` struct fields lend C (#3272): each buffer
+/// lives until the call returns, then goes with this.
+#[derive(Default)]
+pub struct Lends {
+    words: Vec<Vec<u64>>,
+    bytes: Vec<Vec<u8>>,
+    singles: Vec<Vec<f32>>,
+    ints: Vec<SizedInts>,
+}
+
+impl Lends {
+    /// `n` bytes of zeroed, word-aligned storage that lives as long as this.
+    fn block(&mut self, n: usize) -> &mut [u8] {
+        self.words.push(vec![0u64; n.div_ceil(8).max(1)]);
+        let w = self.words.last_mut().expect("just pushed");
+        // SAFETY: the words hold at least `n` bytes.
+        unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().cast::<u8>(), n) }
+    }
+}
+
+/// Whether `val` is an empty `Vec`, which a lending field passes as `NULL`.
+fn lends_nothing(heap: &Heap, val: &Value) -> bool {
+    val.bits() == 0 || matches!(heap.find_object_by_addr(val.bits()), Some(Object::Array(gc)) if gc.as_ref().is_empty())
+}
+
+/// A `readonly` struct field's C pointer (#3272): the data it lends, made
+/// for the call in `lends`; `NULL` for an empty `Vec`.
+fn lend_field(heap: &mut Heap, val: &Value, fty: FfiType, layouts: &[CStructLayout], lends: &mut Lends) -> Result<u64, FfiError> {
+    if !matches!(fty, FfiType::StructRef(_)) && lends_nothing(heap, val) {
+        return Ok(0);
+    }
+    let layout_of = |id: u32| {
+        layouts
+            .get(id as usize)
+            .cloned()
+            .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))
+    };
+    Ok(match fty {
+        FfiType::StructRef(id) | FfiType::ConstStructs(id) => {
+            let layout = layout_of(id)?;
+            let elements = match fty {
+                FfiType::StructRef(_) => vec![*val],
+                _ => struct_array_elements(heap, val)?,
+            };
+            let mut packed = vec![0u8; layout.size * elements.len()];
+            let mut buf = Vec::new();
+            for (k, e) in elements.iter().enumerate() {
+                pack_struct(heap, e, &layout, layouts, &mut buf, lends)?;
+                packed[k * layout.size..(k + 1) * layout.size].copy_from_slice(&buf);
+            }
+            let block = lends.block(packed.len());
+            block.copy_from_slice(&packed);
+            block.as_ptr() as u64
+        }
+        FfiType::Ints(aux) => {
+            let mut ints = SizedInts::pack(heap, val, aux | common::INTS_CONST)?;
+            let p = ints.as_mut_ptr() as u64;
+            lends.ints.push(ints);
+            p
+        }
+        FfiType::ConstBytes => byte_arg_from_value(heap, val, false, false, &mut lends.bytes)?.0 as u64,
+        FfiType::Floats32 => singles_arg_from_value(heap, val, false, &mut lends.singles)?.0 as u64,
+        FfiType::Strings => strings_arg(heap, val, lends)?,
+        other => return Err(FfiError::Unsupported(format!("field type `{other:?}` does not lend data"))),
+    })
+}
+
+/// A `readonly Vec<string>` as C's `const char *const *` (#3272): each
+/// string NUL-terminated for the call (the heap's call strings).
+fn strings_arg(heap: &mut Heap, val: &Value, lends: &mut Lends) -> Result<u64, FfiError> {
+    let elements = match heap.find_object_by_addr(val.bits()) {
+        Some(Object::Array(gc)) => gc.as_ref().iter().collect::<Vec<_>>(),
+        _ => return Err(FfiError::Unsupported("a const char ** must be a Vec<string>".into())),
+    };
+    let mut ptrs = Vec::with_capacity(elements.len());
+    for e in &elements {
+        ptrs.push(intern_string_arg(heap, e)? as u64);
+    }
+    let block = lends.block(ptrs.len() * 8);
+    for (k, p) in ptrs.iter().enumerate() {
+        block[k * 8..(k + 1) * 8].copy_from_slice(&p.to_ne_bytes());
+    }
+    Ok(block.as_ptr() as u64)
+}
+
 fn write_field_at(
     buf: &mut [u8],
     offset: usize,
@@ -266,8 +352,13 @@ fn write_field_at(
     fty: FfiType,
     heap: &mut Heap,
     layouts: &[CStructLayout],
+    lends: &mut Lends,
 ) -> Result<(), FfiError> {
     match fty {
+        FfiType::StructRef(_) | FfiType::ConstStructs(_) | FfiType::Ints(_) | FfiType::ConstBytes | FfiType::Floats32 | FfiType::Strings => {
+            let p = lend_field(heap, val, fty, layouts, lends)?;
+            put_bytes(buf, offset, &p.to_ne_bytes())
+        }
         FfiType::Int => put_bytes(buf, offset, &val.as_int().to_ne_bytes()),
         FfiType::Int8 => put_bytes(buf, offset, &[val.as_int() as i8 as u8]),
         FfiType::Int16 => put_bytes(buf, offset, &(val.as_int() as i16).to_ne_bytes()),
@@ -292,14 +383,14 @@ fn write_field_at(
                 .ok_or_else(|| FfiError::Unsupported(format!("unknown nested struct id {id}")))?
                 .clone();
             let mut nested = Vec::new();
-            pack_struct(heap, val, &sub, layouts, &mut nested)?;
+            pack_struct(heap, val, &sub, layouts, &mut nested, lends)?;
             put_bytes(buf, offset, &nested)
         }
         FfiType::Array(..) => {
             let (elem, len) = fty.as_array().expect("an array");
             let size = field_byte_size(elem, layouts)?;
             for (i, v) in c_array_elements(heap, val, len)?.iter().enumerate() {
-                write_field_at(buf, offset + i * size, v, elem, heap, layouts)?;
+                write_field_at(buf, offset + i * size, v, elem, heap, layouts, lends)?;
             }
             Ok(())
         }
@@ -334,6 +425,7 @@ fn pack_struct(
     layout: &CStructLayout,
     layouts: &[CStructLayout],
     out: &mut Vec<u8>,
+    lends: &mut Lends,
 ) -> Result<(), FfiError> {
     out.clear();
     out.resize(layout.size, 0);
@@ -344,7 +436,7 @@ fn pack_struct(
             .get(i)
             .ok_or_else(|| FfiError::Unsupported("struct layout missing field offset".into()))?;
         let val = instance_field(heap, addr, layout, i)?;
-        write_field_at(out, off, &val, *fty, heap, layouts)?;
+        write_field_at(out, off, &val, *fty, heap, layouts, lends)?;
     }
     Ok(())
 }
@@ -471,6 +563,8 @@ pub fn unpack_struct_into(heap: &mut Heap, record: Value, id: u32, layouts: &[CS
                     gc.as_mut().set_slot(slot, new);
                     heap.rc_drop(old);
                 }
+                // A field that lent data keeps it.
+                fty if common::is_lend_field(fty.tag()) => {}
                 _ => {
                     let (v, _) = read_field_bytes(buf, at, *fty, heap, layouts).ok()?;
                     gc.as_mut().set_slot(slot, v);
@@ -488,6 +582,8 @@ fn field_byte_size(fty: FfiType, layouts: &[CStructLayout]) -> Result<usize, Ffi
         FfiType::Int32 | FfiType::UInt32 | FfiType::Float32 => 4,
         FfiType::Int16 | FfiType::UInt16 => 2,
         FfiType::Int8 | FfiType::UInt8 | FfiType::Bool => 1,
+        // A field that lends data is a C pointer.
+        FfiType::StructRef(_) | FfiType::ConstStructs(_) | FfiType::Ints(_) | FfiType::ConstBytes | FfiType::Floats32 | FfiType::Strings => 8,
         FfiType::Struct(id) => {
             let layout = layouts
                 .get(id as usize)
@@ -709,6 +805,8 @@ pub fn invoke_via_libffi(
     let mut struct_bufs: Vec<Vec<u8>> = Vec::new();
     let mut struct_arrays: Vec<StructArray> = Vec::new();
     let mut sized: Vec<SizedInts> = Vec::new();
+    // What `readonly` struct fields and `readonly Vec<string>` lend C.
+    let mut lends = Lends::default();
     let mut slots: Vec<ArgSlot> = Vec::with_capacity(effective_types.len());
 
     fn value_is_stream(heap: &Heap, value: &Value) -> bool {
@@ -818,6 +916,11 @@ pub fn invoke_via_libffi(
                 slots.push(ArgSlot::Ptr(ptr_storage.len()));
                 ptr_storage.push(value.raw() as *mut c_void);
             }
+            FfiType::Strings => {
+                let p = strings_arg(ctx.heap(), value, &mut lends)?;
+                slots.push(ArgSlot::Ptr(ptr_storage.len()));
+                ptr_storage.push(p as *mut c_void);
+            }
             FfiType::Ints(aux) => {
                 // A `Vec` of a sized integer type as a packed C array
                 // (#3272), written back unless `readonly`.
@@ -842,7 +945,7 @@ pub fn invoke_via_libffi(
                 let mut array = StructArray::new(value.bits(), *id, layout.size, elements.len()).with_back(back);
                 let mut buf = Vec::new();
                 for (k, e) in elements.iter().enumerate() {
-                    pack_struct(ctx.heap(), e, layout, &layouts, &mut buf)?;
+                    pack_struct(ctx.heap(), e, layout, &layouts, &mut buf, &mut lends)?;
                     array.element_mut(k).copy_from_slice(&buf);
                 }
                 array.packed();
@@ -857,7 +960,7 @@ pub fn invoke_via_libffi(
                     .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?
                     .clone();
                 let mut buf = Vec::new();
-                pack_struct(ctx.heap(), value, &layout, &layouts, &mut buf)?;
+                pack_struct(ctx.heap(), value, &layout, &layouts, &mut buf, &mut lends)?;
                 struct_bufs.push(buf);
                 slots.push(ArgSlot::Struct(struct_bufs.len() - 1));
             }
@@ -894,6 +997,7 @@ pub fn invoke_via_libffi(
         | FfiType::ConstBytes
         | FfiType::Floats32
         | FfiType::Ints(_)
+        | FfiType::Strings
         | FfiType::Structs(_)
         | FfiType::ConstStructs(_)
         | FfiType::StructRef(_)
@@ -1684,6 +1788,7 @@ mod tests {
             &layout,
             std::slice::from_ref(&layout),
             &mut packed,
+            &mut Lends::default(),
         )
         .unwrap();
         assert_eq!(packed.len(), 12);
