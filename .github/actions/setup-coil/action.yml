@@ -1,6 +1,6 @@
 name: Setup coil
 description: >-
-  Install the coil toolchain (coil, coil-test, coil-fmt, coil-lsp, coil-debug,
+  Install the coil toolchain (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug,
   coil-dissect, coil-embed) from a coil-lang release, instead of building it
   from source. Defaults to the rolling `edge` snapshot of main. Linux and macOS
   runners only.
