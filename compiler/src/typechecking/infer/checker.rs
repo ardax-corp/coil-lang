@@ -20276,7 +20276,9 @@ impl Checker {
         if let Some(key) = self.resolve_enum_key(name) {
             return Some(key);
         }
-        if name.contains("::") {
+        // A class of this module (an entry module's class key is bare) is
+        // no other module's enum of the same name (#3234).
+        if name.contains("::") || self.resolve_class_key(name).is_some_and(|key| !self.enums.contains_key(&key)) {
             return None;
         }
         // The one key `…::name`, if one.
