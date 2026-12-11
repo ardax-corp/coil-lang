@@ -40,6 +40,7 @@ use serde_json::Value;
 mod coverage;
 mod docs;
 mod hover_docs;
+mod text_diff;
 
 #[derive(Default)]
 struct Document {
@@ -577,11 +578,8 @@ fn handle_request(
                 return Ok(Some(serde_json::to_value(Vec::<TextEdit>::new())?));
             };
             let edits = match format_source(&document.text) {
-                Ok(formatted) if formatted != document.text => vec![TextEdit {
-                    range: full_range(&document.text),
-                    new_text: formatted,
-                }],
-                _ => Vec::new(),
+                Ok(formatted) => text_diff::line_edits(&document.text, &formatted),
+                Err(_) => Vec::new(),
             };
             Some(serde_json::to_value(edits)?)
         }
@@ -1648,34 +1646,19 @@ fn format_requested_range(source: &str, range: Range<usize>) -> Option<Vec<TextE
         return Some(Vec::new());
     }
     let Ok((_, original_root)) = Pratt::default().parse(source) else {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     };
     let Ok((_, formatted_root)) = Pratt::default().parse(&formatted) else {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     };
     let Expression::Program(original_items) = original_root.as_ref() else {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     };
     let Expression::Program(formatted_items) = formatted_root.as_ref() else {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     };
     if original_items.len() != formatted_items.len() {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     }
     let mut edits = Vec::new();
     for (original, formatted_item) in original_items.iter().zip(formatted_items.iter()) {
@@ -1692,10 +1675,7 @@ fn format_requested_range(source: &str, range: Range<usize>) -> Option<Vec<TextE
         }
     }
     if edits.is_empty() && range == (0..source.len()) {
-        edits.push(TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        });
+        edits = text_diff::line_edits(source, &formatted);
     }
     Some(edits)
 }
@@ -4170,10 +4150,6 @@ fn function_parameter_docs(
             .find_map(|(_, method)| function_parameter_docs(method, function_name)),
         _ => None,
     }
-}
-
-fn full_range(source: &str) -> LspRange {
-    byte_range(source, &(0..source.len()))
 }
 
 fn byte_range(source: &str, range: &Range<usize>) -> LspRange {
