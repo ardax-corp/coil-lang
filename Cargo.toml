@@ -80,3 +80,7 @@ opt-level = 1
 [profile.branch_misses]
 inherits="release"
 debug = 2
+
+# Cranelift with the pinned-register lowering rules (third_party/README.md).
+[patch.crates-io]
+cranelift-codegen = { path = "third_party/cranelift-codegen" }

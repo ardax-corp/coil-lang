@@ -118,6 +118,12 @@ pinned register, sets it to its `ctx` argument for the call of the body and puts
 it back after; a cleanup pad (whose signature is an entry's) does the same around
 its own body.
 
+Cranelift is patched for this (`third_party/cranelift-codegen`, see its README): a
+load or store off the pinned register addresses it directly instead of copying it
+into a temporary first, so the stack check at each entry is `cmp 8(%r15)` against
+`rsp` and the bail test after each call `mov (%r15)` and a branch. Upstream
+Cranelift copies the register on every read of the context.
+
 `machine::native` holds the table of entries. `NativeCtx` is the state native code
 and the runtime share, read at fixed offsets.
 
