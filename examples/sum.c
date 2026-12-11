@@ -563,3 +563,18 @@ void keep_ud_cb(void *ud, ud_cb_t cb) {
 int64_t run_kept(int64_t x) {
     return kept_cb(x, kept_ud);
 }
+
+/* #3272: `Vec<uint32>` / `Vec<int16>` / `Vec<uint8>` as packed C arrays. */
+int64_t ints_sum_u32(const uint32_t *w, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += w[i];
+    return s;
+}
+
+void ints_neg_i16(int16_t *w, int64_t n) {
+    for (int64_t i = 0; i < n; i++) w[i] = (int16_t)-w[i];
+}
+
+void ints_bump_u8(uint8_t *w, int64_t n) {
+    for (int64_t i = 0; i < n; i++) w[i] = (uint8_t)(w[i] + 1);
+}

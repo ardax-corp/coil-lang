@@ -4203,6 +4203,14 @@ impl Checker {
                 let id = self.ffi_type_tag_from_output(t).map_or(0, |(_, id)| id);
                 crate::typechecking::ty::vec_app_ty(self.c_struct_record_ty(id, 0))
             }
+            // A packed array of sized integers: a `Vec<int>`.
+            Some(common::tag::INTS) => {
+                let vec = crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::int());
+                match self.ffi_type_tag_from_output(t) {
+                    Some((_, aux)) if aux & common::INTS_CONST != 0 => readonly_ty(vec),
+                    _ => vec,
+                }
+            }
             // A struct by pointer: its record, `readonly` when C only reads it.
             Some(common::tag::STRUCT_REF) | Some(common::tag::STRUCT_MUT) | Some(common::tag::CONST_STRUCTS) => {
                 let (tag, id) = self.ffi_type_tag_from_output(t).unwrap_or((0, 0));
@@ -14226,12 +14234,25 @@ impl Checker {
                 Some((tag::FLOATS32, 0))
             }
             // `readonly S`: a `const S *`; `readonly Vec<S>`: a packed
-            // `const S *` with nothing written back (#3272).
+            // `const S *` with nothing written back (#3272); `readonly
+            // Vec<int32>` a `const int32_t *`.
             Expression::Readonly(inner) => match self.ffi_type_tag_from_output(inner)? {
                 (tag::STRUCT, id) => Some((tag::STRUCT_REF, id)),
                 (tag::STRUCTS, id) => Some((tag::CONST_STRUCTS, id)),
+                (tag::INTS, elem) => Some((tag::INTS, elem | common::INTS_CONST)),
                 _ => None,
             },
+            // A `Vec` of a sized integer type is a packed C array of it (#3272).
+            Expression::TypeApp { name, args }
+                if *name == "Vec"
+                    && args.len() == 1
+                    // `Vec<byte>` keeps its meaning (`Bytes` names the buffer).
+                    && !matches!(args[0].1.as_ref(), Expression::Type("byte") | Expression::Identifier("byte"))
+                    && let Some((elem, 0)) = self.ffi_type_tag_from_output(&args[0])
+                    && common::sized_int_bytes(elem).is_some() =>
+            {
+                Some((tag::INTS, elem))
+            }
             // `mut S` (an extern parameter only): an `S *` written back.
             Expression::Call { name, args: Some(a) } if matches!(name.1.as_ref(), Expression::Identifier("__mut")) && a.len() == 1 => {
                 match self.ffi_type_tag_from_output(&a[0])? {
@@ -17129,7 +17150,7 @@ impl Checker {
                     // A `Vec` field is a pointer word, as it was (a packed
                     // array of structs is an argument type).
                     let (tag, aux) = match tag {
-                        common::tag::STRUCTS | common::tag::CONST_STRUCTS => (common::tag::PTR, 0),
+                        common::tag::STRUCTS | common::tag::CONST_STRUCTS | common::tag::INTS => (common::tag::PTR, 0),
                         common::tag::STRUCT_REF | common::tag::STRUCT_MUT => {
                             let _ = self.error_with_help(
                                 ErrorCode::InvalidFfiType,

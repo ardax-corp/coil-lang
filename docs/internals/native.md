@@ -286,7 +286,11 @@ native code reloads its words.
   nested records in place and a C array field as a new array, through the host's
   `ffi_struct` mode `FFI_STRUCT_INTO`) and `readonly Vec<S>` (`CONST_STRUCTS`,
   nothing written back) the same way with the kind's `FFI_STRUCTS_ONE` /
-  `FFI_STRUCTS_CONST` flags, any other `ptr` word as it is. When
+  `FFI_STRUCTS_CONST` flags, a `Vec` of a sized integer type (`Vec<int32>`,
+  tag `INTS`, #3272) as a packed array of the C type (`ffi::SizedInts`, the
+  element tag and `INTS_CONST` for `readonly` in the kind word) whose elements
+  `coil_native_ffi_done` widens back into the `Vec` when C changed any, any
+  other `ptr` word as it is. When
   the runtime's call must make one instead (an interior NUL, an empty buffer, a
   buffer that is also another argument, an array that may hold references or
   a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A

@@ -1145,6 +1145,43 @@ fn extern_structs_pass_by_pointer() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sized_int_vecs_pass_as_packed_c_arrays() {
+    // #3272: `readonly Vec<uint32>` is a packed `const uint32_t *`;
+    // `Vec<int16>` and `Vec<uint8>` packed arrays whose elements go back
+    // widened (sign or zero extended) after the call. Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-sized-ints", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = dir.join("libsum.so");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(manifest.join("examples/sum.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("ffi.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern \"sum\" {{\n    fn ints_sum_u32(readonly Vec<uint32> w, int n) -> int;\n    fn ints_neg_i16(Vec<int16> w, int n);\n    fn ints_bump_u8(Vec<uint8> w, int n);\n}}\n\
+             fn main() {{\n  let v = [1, 2, 3, 4000000000];\n  let w = [5, -6, 7];\n  let b = [255, 1];\n\
+               ints_neg_i16(w, 3);\n  ints_bump_u8(b, 2);\n\
+               let _ = println(format(\"%i %i %i %i %i %i\", ints_sum_u32(v, 4), w[0], w[1], w[2], b[0], b[1]));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "4000000006 -5 6 -7 0 2\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 #[test]
 fn yield_from_runs_in_native_generator_bodies() {
     // `outer`, `relay` and `talk` delegate natively: values, sends passed

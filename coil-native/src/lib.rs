@@ -3983,7 +3983,7 @@ fn regs_of(tys: &[Type]) -> [Type; 4] {
 /// register, and goes through the runtime.
 fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<(Vec<CArg>, CRet, Option<CVa>)> {
     use common::tag;
-    use machine::native::{FFI_ARG_BYTES, FFI_ARG_CONST_BYTES, FFI_ARG_CSTR, FFI_ARG_FLOATS32, FFI_ARG_PTR};
+    use machine::native::{FFI_ARG_BYTES, FFI_ARG_CONST_BYTES, FFI_ARG_CSTR, FFI_ARG_FLOATS32, FFI_ARG_INTS, FFI_ARG_PTR};
     // A variadic call's tags name every argument; the declared ones first.
     let tail = match &sig.variadic {
         Some(tags) => Some(tags.get(sig.params.len()..)?),
@@ -4043,6 +4043,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             (tag::CONST_BYTES, _) => CArg::Ptr(FFI_ARG_CONST_BYTES),
             (tag::BYTES, _) => CArg::Ptr(FFI_ARG_BYTES),
             (tag::FLOATS32, _) => CArg::Ptr(FFI_ARG_FLOATS32),
+            (tag::INTS, aux) if aux <= 0xFFFF => CArg::Ptr(FFI_ARG_INTS | (u64::from(aux) << 16)),
             // A packed C array of structs (#3271), made by the runtime.
             (t @ (tag::STRUCTS | tag::CONST_STRUCTS | tag::STRUCT_REF | tag::STRUCT_MUT), id) if id <= 0xFFFF => {
                 use machine::native::{FFI_STRUCTS_CONST, FFI_STRUCTS_ONE};
