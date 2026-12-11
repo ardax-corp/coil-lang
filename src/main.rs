@@ -902,6 +902,7 @@ fn main() {
         Command::Debug { .. } => dispatch_helper("debug"),
         Command::Fmt => dispatch_helper("fmt"),
         Command::Lsp => dispatch_helper("lsp"),
+        Command::Doc => dispatch_helper("doc"),
         command => {
             let format = config.format;
             let compiles = matches!(command, Command::BuildAndRun { .. } | Command::Compile { .. } | Command::Package { .. });
@@ -1018,6 +1019,7 @@ fn main() {
                 | Command::Debug { .. }
                 | Command::Fmt
                 | Command::Lsp
+                | Command::Doc
                 | Command::Version
                 | Command::Targets { .. }
                 | Command::Completions { .. } => {

@@ -16,6 +16,7 @@ pub(crate) fn coil_command() -> Command {
         ("mutate", "test", &["mutate"][..]),
         ("verify", "verify", &[][..]),
         ("lsp", "lsp", &[][..]),
+        ("doc", "doc", &[][..]),
     ] {
         if let Some(spec) = helper_spec(helper, leading)
             && let Ok(helper_cmd) = read_spec(&spec, None)
