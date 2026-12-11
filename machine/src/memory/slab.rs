@@ -106,6 +106,39 @@ impl ChunkDir {
         }
     }
 
+    /// Take chunk `index`, at `start`, out again, leaving the other chunk
+    /// a bucket may hold ([`Slab::retire`]). Single writer.
+    fn remove(&self, start: u64, index: usize) {
+        let root = self.root.load(Ordering::Acquire);
+        if root.is_null() {
+            return;
+        }
+        let tag = index as u64 + 1;
+        let mut key_addr = start & !0xffff;
+        while key_addr < start + CHUNK as u64 {
+            let Some((hi, lo)) = Self::split(key_addr) else {
+                return;
+            };
+            let leaf = unsafe { &(*root)[hi] }.load(Ordering::Acquire);
+            if !leaf.is_null() {
+                let entry = unsafe { &(*leaf)[lo] };
+                let cur = entry.load(Ordering::Relaxed);
+                let (low, high) = (cur & 0xffff_ffff, cur >> 32);
+                // The other chunk stays, in the low half where an insert
+                // looks first.
+                let left = if low == tag {
+                    high
+                } else if high == tag {
+                    low
+                } else {
+                    cur
+                };
+                entry.store(left, Ordering::Release);
+            }
+            key_addr += 1 << 16;
+        }
+    }
+
     /// Single writer, like [`ChunkTable::push`].
     fn insert(&self, start: u64, index: usize) {
         let mut root = self.root.load(Ordering::Acquire);
@@ -1379,7 +1412,7 @@ impl Slab {
         if self.chunks.published != 0 {
             global::remove(c);
         }
-        self.chunks.dir.clear(start);
+        self.chunks.dir.remove(start, i);
         let entry = std::ptr::from_ref(c).cast_mut();
         for addr in [start, start + CHUNK as u64 - 1] {
             let _ = self.recent[Self::recent_index(addr)].compare_exchange(entry, std::ptr::null_mut(), Ordering::Relaxed, Ordering::Relaxed);
@@ -1761,6 +1794,27 @@ fn os_unmap(ptr: *mut u8, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chunk taken out of the directory leaves the other chunk of a
+    /// 64 KiB bucket they share findable (#2927).
+    #[test]
+    fn removing_a_chunk_keeps_its_bucket_neighbour() {
+        let dir = ChunkDir::new();
+        let a = 0x7000_0000_8000_u64;
+        let b = a + CHUNK as u64;
+        dir.insert(a, 0);
+        dir.insert(b, 1);
+        // `b` starts in the bucket `a` ends in.
+        assert!(dir.candidates(b).contains(&1));
+        dir.remove(a, 0);
+        assert!(dir.candidates(b).contains(&1), "the neighbour is still found");
+        assert!(!dir.candidates(a).contains(&0));
+        dir.insert(a, 2);
+        assert!(dir.candidates(b).contains(&1) && dir.candidates(b).contains(&2));
+        dir.remove(a, 2);
+        dir.remove(b, 1);
+        assert_eq!(dir.candidates(b), [usize::MAX; 2]);
+    }
 
     #[cfg(unix)]
     #[test]
