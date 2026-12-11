@@ -41,6 +41,7 @@ mod coverage;
 mod docs;
 mod hover_docs;
 mod text_diff;
+mod token_cache;
 
 /// `COIL_LSP_TRACE=1`: time each step to stderr.
 fn trace_on() -> bool {
@@ -66,6 +67,9 @@ struct Document {
     /// Last successfully typechecked snapshot for completions/hover when the
     /// current buffer does not parse (e.g. partial identifier while typing).
     last_good: Option<GoodAnalysis>,
+    /// Semantic tokens of this text, and identifier classes kept from the
+    /// last text that parsed.
+    tokens: token_cache::DocumentTokens,
 }
 
 #[derive(Clone)]
@@ -284,7 +288,7 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
                     token_modifiers: Vec::new(),
                 },
                 range: Some(true),
-                full: Some(SemanticTokensFullOptions::Bool(true)),
+                full: Some(SemanticTokensFullOptions::Delta { delta: Some(true) }),
                 ..SemanticTokensOptions::default()
             }
             .into(),
@@ -762,30 +766,56 @@ fn handle_request(
         }
         "textDocument/semanticTokens/full" => {
             let params: SemanticTokensParams = serde_json::from_value(request.params.clone())?;
-            let tokens = state
-                .documents
-                .get(&params.text_document.uri)
-                .map(|document| {
-                    semantic_tokens(&document.text, uri_path(&params.text_document.uri), None)
-                })
-                .unwrap_or_default();
-            Some(serde_json::to_value(Some(SemanticTokens {
-                result_id: None,
-                data: tokens,
-            }))?)
+            let uri = &params.text_document.uri;
+            let tokens = state.documents.get_mut(uri).map(|document| {
+                let (id, data) = document.tokens.full(&document.text, document.version, uri_path(uri));
+                SemanticTokens {
+                    result_id: Some(id),
+                    data: data.to_vec(),
+                }
+            });
+            Some(serde_json::to_value(tokens.unwrap_or_default())?)
+        }
+        "textDocument/semanticTokens/full/delta" => {
+            let params: lsp_types::SemanticTokensDeltaParams =
+                serde_json::from_value(request.params.clone())?;
+            let uri = &params.text_document.uri;
+            let Some(document) = state.documents.get_mut(uri) else {
+                return Ok(Some(serde_json::to_value(SemanticTokens::default())?));
+            };
+            let result = match document.tokens.delta(
+                &document.text,
+                document.version,
+                uri_path(uri),
+                &params.previous_result_id,
+            ) {
+                Ok((id, edits)) => lsp_types::SemanticTokensFullDeltaResult::TokensDelta(
+                    lsp_types::SemanticTokensDelta {
+                        result_id: Some(id),
+                        edits,
+                    },
+                ),
+                Err((id, data)) => lsp_types::SemanticTokensFullDeltaResult::Tokens(SemanticTokens {
+                    result_id: Some(id),
+                    data,
+                }),
+            };
+            Some(serde_json::to_value(result)?)
         }
         "textDocument/semanticTokens/range" => {
             let params: SemanticTokensRangeParams =
                 serde_json::from_value(request.params.clone())?;
+            let uri = &params.text_document.uri;
             let tokens = state
                 .documents
-                .get(&params.text_document.uri)
+                .get_mut(uri)
                 .and_then(|document| {
                     let byte_range = lsp_range_to_byte_range(&document.text, params.range)?;
-                    Some(semantic_tokens(
+                    Some(document.tokens.range(
                         &document.text,
-                        uri_path(&params.text_document.uri),
-                        Some(byte_range),
+                        document.version,
+                        uri_path(uri),
+                        byte_range,
                     ))
                 })
                 .unwrap_or_default();
@@ -857,6 +887,7 @@ fn handle_notification(
                     text,
                     version: params.text_document.version,
                     last_good,
+                    ..Document::default()
                 },
             );
             if let Some(path) = uri_path(&params.text_document.uri) {
@@ -870,7 +901,7 @@ fn handle_notification(
             let uri = params.text_document.uri;
             if let Some(document) = state.documents.get_mut(&uri) {
                 for change in params.content_changes {
-                    apply_change(&mut document.text, change);
+                    apply_document_change(document, change);
                 }
                 document.version = params.text_document.version;
                 if !state.pending_analysis.contains(&uri) {
@@ -908,11 +939,18 @@ fn handle_notification(
     Ok(())
 }
 
-/// Apply one `didChange` content change: a ranged splice, or the whole text.
-fn apply_change(text: &mut String, change: lsp_types::TextDocumentContentChangeEvent) {
-    match change.range.and_then(|range| lsp_range_to_byte_range(text, range)) {
-        Some(range) => text.replace_range(range, &change.text),
-        None => *text = change.text,
+/// Apply one `didChange` content change, a ranged splice or the whole
+/// text, moving the document's remembered token classes along.
+fn apply_document_change(document: &mut Document, change: lsp_types::TextDocumentContentChangeEvent) {
+    match change.range.and_then(|range| lsp_range_to_byte_range(&document.text, range)) {
+        Some(range) => {
+            document.tokens.edited(range.clone(), change.text.len());
+            document.text.replace_range(range, &change.text);
+        }
+        None => {
+            document.tokens.replaced();
+            document.text = change.text;
+        }
     }
 }
 
@@ -4757,27 +4795,18 @@ fn encode_semantic_tokens(source: &str, tokens: &[SpannedToken]) -> Vec<Semantic
     encoded
 }
 
+/// Tokens of `source` (with no earlier version to keep classes from).
+#[cfg(test)]
 fn semantic_tokens(
     source: &str,
     file: Option<PathBuf>,
     filter: Option<Range<usize>>,
 ) -> Vec<SemanticToken> {
-    let file = file.unwrap_or_else(|| PathBuf::from("untitled.coil"));
-    let mut tokens = scan_lexical_tokens(source);
-    if let Some(typed) = typed_semantic_tokens(source, &file) {
-        tokens.extend(typed);
-    } else if Pratt::default().parse(source).is_ok() {
-        tokens.extend(ast_semantic_tokens(source, &file));
+    let mut tokens = token_cache::DocumentTokens::default();
+    match filter {
+        Some(filter) => tokens.range(source, 0, file, filter),
+        None => tokens.full(source, 0, file).1.to_vec(),
     }
-    let merged = merge_spanned_tokens(tokens);
-    let filtered = match filter {
-        Some(filter) => merged
-            .into_iter()
-            .filter(|token| range_intersects(&filter, &token.range))
-            .collect(),
-        None => merged,
-    };
-    encode_semantic_tokens(source, &filtered)
 }
 
 /// True when `line` has a `name!(` function-style macro call.
@@ -4796,7 +4825,10 @@ mod tests {
 
     #[test]
     fn ranged_changes_splice_in_order() {
-        let mut text = "fn main() {\n    let a = 1;\n}\n".to_string();
+        let mut document = Document {
+            text: "fn main() {\n    let a = 1;\n}\n".to_string(),
+            ..Document::default()
+        };
         let change = |range: Option<((u32, u32), (u32, u32))>, new: &str| {
             lsp_types::TextDocumentContentChangeEvent {
                 range: range.map(|((sl, sc), (el, ec))| LspRange {
@@ -4807,12 +4839,12 @@ mod tests {
                 text: new.to_string(),
             }
         };
-        apply_change(&mut text, change(Some(((1, 12), (1, 13))), "42"));
-        apply_change(&mut text, change(Some(((1, 8), (1, 9))), "answer"));
-        apply_change(&mut text, change(Some(((2, 1), (2, 1))), "\n// end"));
-        assert_eq!(text, "fn main() {\n    let answer = 42;\n}\n// end\n");
-        apply_change(&mut text, change(None, "fn main() {}\n"));
-        assert_eq!(text, "fn main() {}\n");
+        apply_document_change(&mut document, change(Some(((1, 12), (1, 13))), "42"));
+        apply_document_change(&mut document, change(Some(((1, 8), (1, 9))), "answer"));
+        apply_document_change(&mut document, change(Some(((2, 1), (2, 1))), "\n// end"));
+        assert_eq!(document.text, "fn main() {\n    let answer = 42;\n}\n// end\n");
+        apply_document_change(&mut document, change(None, "fn main() {}\n"));
+        assert_eq!(document.text, "fn main() {}\n");
     }
 
     #[test]
@@ -5000,6 +5032,7 @@ fn main() {
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let items = completions(
             &document,
@@ -5048,6 +5081,7 @@ fn fib(int n) -> int {
             .into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5070,6 +5104,7 @@ fn fib(int n) -> int {
             text: "fn half(int n) -> int\n    requires n >= 0, \"negative\"\n    ensures result * 2 <= n\n{\n    return n / 2;\n}\n".into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(&document, Position { line: 0, character: 4 }).expect("hover");
         let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
@@ -5101,6 +5136,7 @@ fn add2(int x) -> int {
                 text: text.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             };
             let hover = hover(&document, Position { line, character: 4 }).expect("hover");
             let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
@@ -5131,6 +5167,7 @@ fn main() {
             .into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5164,6 +5201,7 @@ fn fib(
             .into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5186,6 +5224,7 @@ fn fib(
             text: "class Point {\n    pub x: int,\n}\n\nfn total(readonly Point p) -> readonly Point {\n    let q = p;\n    return q;\n}\n".into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let text = |line, character| {
             let hover = hover(&document, Position { line, character }).expect("hover");
@@ -5215,6 +5254,7 @@ fn fib(
             .into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5237,6 +5277,7 @@ fn fib(
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5279,6 +5320,7 @@ fn fib(
             text: text.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5346,6 +5388,7 @@ fn main() {
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
             Position {
                 line: 2,
@@ -5376,6 +5419,7 @@ fn main() {
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
             byte_position(source, source.find("twice!(").expect("call") + "twice!(".len()),
         )
@@ -5725,6 +5769,7 @@ fn main() { return f(1); }
                     text,
                     version: 1,
                     last_good: None,
+                    ..Document::default()
                 },
             );
             uris.insert((*name).to_owned(), uri);
@@ -5835,6 +5880,7 @@ fn main() { return f(1); }
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
         );
         let offset = source.rfind("helper()").expect("call");
@@ -5884,6 +5930,7 @@ fn main() { return f(1); }
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let items = completions(
             &document,
@@ -5922,6 +5969,7 @@ fn main() { return f(1); }
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let items = completions(
             &document,
@@ -5943,6 +5991,7 @@ fn main() { return f(1); }
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
             Position {
                 line: 1,
@@ -5975,6 +6024,7 @@ fn main() {
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let offset = source.find("match value").expect("scrutinee") + "match ".len();
         let hover = hover(&document, byte_position(source, offset)).expect("hover");
@@ -6000,6 +6050,7 @@ fn main() {
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
         );
         (state, uri)
