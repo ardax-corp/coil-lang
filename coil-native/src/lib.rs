@@ -11518,8 +11518,7 @@ impl<'a> Lower<'a> {
         let from = self.coerce(from, types::I64);
         let bound = self.get(f, *bound);
         let bound = self.coerce(bound, types::I64);
-        let (head, more, test, found, step, kern, done) = (
-            self.b.create_block(),
+        let (head, test, found, step, kern, done) = (
             self.b.create_block(),
             self.b.create_block(),
             self.b.create_block(),
@@ -11530,9 +11529,9 @@ impl<'a> Lower<'a> {
         for blk in [head, found] {
             self.b.append_block_param(blk, types::I64);
         }
-        self.b.append_block_param(head, types::I64);
-        // The lane mask `vhigh_bits` gives.
-        self.b.append_block_param(found, types::I32);
+        // The lane mask: bit `k` is lane `p + k`.
+        self.b.append_block_param(found, types::I64);
+        self.b.append_block_param(step, types::I64);
         self.b.append_block_param(step, types::I64);
         self.b.append_block_param(kern, types::I64);
         self.b.append_block_param(done, types::I64);
@@ -11547,18 +11546,86 @@ impl<'a> Lower<'a> {
             let ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, k, 0);
             bytes_ok = self.b.ins().band(bytes_ok, ok);
         }
-        let budget = self.b.ins().iconst(types::I64, common::simd::BYTE_LANES as i64 / WIDE);
-        self.b.ins().brif(bytes_ok, head, &[from.into(), budget.into()], kern, &[from.into()]);
-        // head(p, left): out of budget, or 16 lanes past the bound, the kernel goes on.
+        // The scan runs here to its end: the kernel costs a runtime call
+        // and a lane frame (about 600 instructions) before its first byte,
+        // and at 64 bytes a trip this loop is as fast as it past that.
+        // A scan starts on one group of 16 lanes, which is where a short
+        // one (a field, a word) ends, and takes the 64-byte trip from its
+        // first miss.
+        let (quad, one16) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(one16, types::I64);
+        // `qend` (below) not found yet.
+        self.b.append_block_param(one16, types::I64);
+        let unknown = self.b.ins().iconst(types::I64, i64::MAX);
+        let cc = if *inclusive { IntCC::SignedLessThanOrEqual } else { IntCC::SignedLessThan };
+        let bases: Vec<_> = bytes.iter().map(|&(ptr, _, o)| self.b.ins().iadd(ptr, o)).collect();
+        self.b.ins().brif(bytes_ok, one16, &[from.into(), unknown.into()], kern, &[from.into()]);
+        // setup(p), on a scan's first miss: one past the last `p` that has
+        // four groups of 16 lanes before the bound and in every stream,
+        // found once, so the 64-byte trip tests only that. A stream that
+        // starts before its bytes (`p + o < 0`) never takes it; an
+        // overflow anywhere leaves `i64::MIN`, past every `p`.
+        let setup = self.b.create_block();
+        self.b.append_block_param(setup, types::I64);
+        self.b.append_block_param(head, types::I64);
+        self.b.switch_to_block(setup);
+        let p = self.b.block_params(setup)[0];
+        let never = self.b.ins().iconst(types::I64, i64::MIN);
+        let room = self.b.ins().iconst(types::I64, if *inclusive { 4 * WIDE - 1 } else { 4 * WIDE });
+        let (lim, of) = self.b.ins().ssub_overflow(bound, room);
+        let mut qlimit = self.b.ins().select(of, never, lim);
+        let quad_room = self.b.ins().iconst(types::I64, 4 * WIDE);
+        for &(_, n, o) in &bytes {
+            let (left, of1) = self.b.ins().ssub_overflow(n, o);
+            let (lim, of2) = self.b.ins().ssub_overflow(left, quad_room);
+            let (start, of3) = self.b.ins().sadd_overflow(p, o);
+            let before = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, start, 0);
+            let bad = self.b.ins().bor(of1, of2);
+            let bad = self.b.ins().bor(bad, of3);
+            let bad = self.b.ins().bor(bad, before);
+            let lim = self.b.ins().select(bad, never, lim);
+            qlimit = self.b.ins().smin(qlimit, lim);
+        }
+        let none = self.b.ins().icmp_imm_s(IntCC::Equal, qlimit, i64::MIN);
+        let next = self.b.ins().iadd_imm_s(qlimit, 1);
+        let qend = self.b.ins().select(none, never, next);
+        self.b.ins().jump(head, &[p.into(), qend.into()]);
         self.b.switch_to_block(head);
-        let (p, left) = (self.b.block_params(head)[0], self.b.block_params(head)[1]);
-        self.b.ins().brif(left, more, &[], kern, &[p.into()]);
-        self.b.switch_to_block(more);
+        let (p, qend) = (self.b.block_params(head)[0], self.b.block_params(head)[1]);
+        // Four groups of 16 lanes a trip while they all fit, one branch on
+        // the or of their masks: a long scan runs at the kernel's stride.
+        let fits4 = self.b.ins().icmp(IntCC::SignedLessThan, p, qend);
+        self.b.ins().brif(fits4, quad, &[], one16, &[p.into(), qend.into()]);
+        self.b.switch_to_block(quad);
+        let mut groups: Vec<Vec<cranelift_codegen::ir::Value>> = (0..4).map(|_| Vec::with_capacity(bytes.len())).collect();
+        for &base in &bases {
+            let a = self.b.ins().iadd(base, p);
+            for (g, lanes) in groups.iter_mut().enumerate() {
+                lanes.push(self.b.ins().load(types::I8X16, MemFlagsData::new().with_notrap(), a, (g as i64 * WIDE) as i32));
+            }
+        }
+        let masks: Vec<_> = groups.iter().map(|lanes| self.lane_test(expr, lanes, &scal)).collect();
+        let any = masks[1..].iter().fold(masks[0], |m, &x| self.b.ins().bor(m, x));
+        let any = self.b.ins().vhigh_bits(types::I32, any);
+        let (hit4, step4) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(any, hit4, &[], step4, &[]);
+        self.b.switch_to_block(hit4);
+        let mut bits = self.b.ins().iconst(types::I64, 0);
+        for (g, &m) in masks.iter().enumerate() {
+            let b = self.b.ins().vhigh_bits(types::I64, m);
+            let b = if g == 0 { b } else { self.b.ins().ishl_imm_u(b, g as i64 * WIDE) };
+            bits = self.b.ins().bor(bits, b);
+        }
+        self.b.ins().jump(found, &[p.into(), bits.into()]);
+        self.b.switch_to_block(step4);
+        let next = self.b.ins().iadd_imm_s(p, 4 * WIDE);
+        self.b.ins().jump(head, &[next.into(), qend.into()]);
+        self.b.switch_to_block(one16);
+        let (p, qend) = (self.b.block_params(one16)[0], self.b.block_params(one16)[1]);
         // The last of the 16 lanes against the bound; past `MAX` it is
         // past any bound (#2522).
         let wide = self.b.ins().iconst(types::I64, WIDE - 1);
         let (last, past) = self.b.ins().sadd_overflow(p, wide);
-        let cc = if *inclusive { IntCC::SignedLessThanOrEqual } else { IntCC::SignedLessThan };
         let below = self.b.ins().icmp(cc, last, bound);
         let fits = self.b.ins().bxor_imm_u(past, 1);
         let inb = self.b.ins().band(below, fits);
@@ -11568,7 +11635,8 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(inb, test, &[], to_tail, &[p.into()]);
         self.b.switch_to_block(test);
         let bits = self.lanes_at(expr, &bytes, &scal, p, done);
-        self.b.ins().brif(bits, found, &[p.into(), bits.into()], step, &[p.into()]);
+        let wbits = self.b.ins().uextend(types::I64, bits);
+        self.b.ins().brif(bits, found, &[p.into(), wbits.into()], step, &[p.into(), qend.into()]);
         // tail(q): fewer than 16 lanes left to the bound. Test them one at a
         // time here, so a short scan (a field's few bytes) ends at its hit
         // or at the bound rather than taking one lane per trip through the
@@ -11598,14 +11666,13 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(found);
         let (p, bits) = (self.b.block_params(found)[0], self.b.block_params(found)[1]);
         let k = self.b.ins().ctz(bits);
-        let k = self.b.ins().uextend(types::I64, k);
         let at = self.b.ins().iadd(p, k);
         self.b.ins().jump(done, &[at.into()]);
         self.b.switch_to_block(step);
-        let p = self.b.block_params(step)[0];
+        let (p, qend) = (self.b.block_params(step)[0], self.b.block_params(step)[1]);
         let next = self.b.ins().iadd_imm_s(p, WIDE);
-        let left = self.b.ins().iadd_imm_s(left, -1);
-        self.b.ins().jump(head, &[next.into(), left.into()]);
+        let known = self.b.ins().icmp_imm_s(IntCC::NotEqual, qend, i64::MAX);
+        self.b.ins().brif(known, head, &[next.into(), qend.into()], setup, &[next.into()]);
         self.b.set_cold_block(kern);
         self.b.switch_to_block(kern);
         let at = self.b.block_params(kern)[0];
