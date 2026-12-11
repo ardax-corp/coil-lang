@@ -11307,6 +11307,52 @@ impl<'a> Lower<'a> {
         (p, n)
     }
 
+    /// Whether the string objects `a` and `b` (a string-keyed map's key
+    /// and a probe key) hold equal strings, as `coil_native_map_str_eq`
+    /// answers. Two inline strings (a map's short keys) compare their 32
+    /// content bytes as four words in place: tag, length and bytes, the
+    /// bytes past the length being zero (`StrData::Inline`). Anything else
+    /// (a longer string, a debug or rc-check runtime) calls the helper.
+    fn str_eq(&mut self, a: cranelift_codegen::ir::Value, b: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let sl = machine::native::string_slots();
+        let packed = sl.inline_len_at == sl.data_tag_at + 1 && sl.inline_bytes_at == sl.data_tag_at + 2;
+        if !sl.inline_view || !packed || cfg!(target_endian = "big") {
+            let call = self.b.ins().call(self.map_str_eq, &[a, b]);
+            return self.b.inst_results(call)[0];
+        }
+        let t = MemFlagsData::trusted();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        let (call_b, words_b) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(call_b);
+        let at = sl.data_tag_at as i32;
+        let a0 = self.b.ins().load(types::I64, t, a, at);
+        let b0 = self.b.ins().load(types::I64, t, b, at);
+        let ta = self.b.ins().band_imm_u(a0, 0xFF);
+        let tb = self.b.ins().band_imm_u(b0, 0xFF);
+        let ia = self.b.ins().icmp_imm_s(IntCC::Equal, ta, i64::from(sl.inline_tag));
+        let ib = self.b.ins().icmp_imm_s(IntCC::Equal, tb, i64::from(sl.inline_tag));
+        let inline = self.b.ins().band(ia, ib);
+        self.b.ins().brif(inline, words_b, &[], call_b, &[]);
+        self.b.switch_to_block(words_b);
+        let mut diff = self.b.ins().bxor(a0, b0);
+        for k in 1..4 {
+            let wa = self.b.ins().load(types::I64, t, a, at + 8 * k);
+            let wb = self.b.ins().load(types::I64, t, b, at + 8 * k);
+            let d = self.b.ins().bxor(wa, wb);
+            diff = self.b.ins().bor(diff, d);
+        }
+        let same = self.b.ins().icmp_imm_s(IntCC::Equal, diff, 0);
+        let same = self.b.ins().uextend(types::I64, same);
+        self.b.ins().jump(join, &[same.into()]);
+        self.b.switch_to_block(call_b);
+        let call = self.b.ins().call(self.map_str_eq, &[a, b]);
+        let r = self.b.inst_results(call)[0];
+        self.b.ins().jump(join, &[r.into()]);
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+
     /// `(pointer, length)` of string `s`'s bytes from its view, filled
     /// first when it is not known (length 0: not a string object itself).
     fn str_bytes(&mut self, f: &MirFunc, s: ValueId) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
@@ -12179,8 +12225,7 @@ impl<'a> Lower<'a> {
                     let cmp = self.b.create_block();
                     self.b.ins().brif(eq, hit, &[s.into()], cmp, &[]);
                     self.b.switch_to_block(cmp);
-                    let call = self.b.ins().call(self.map_str_eq, &[kw, k]);
-                    let same = self.b.inst_results(call)[0];
+                    let same = self.str_eq(kw, k);
                     self.b.ins().brif(same, hit, &[s.into()], next, &[i.into(), seen.into(), tomb.into()]);
                 } else {
                     self.b.ins().brif(eq, hit, &[s.into()], next, &[i.into(), seen.into(), tomb.into()]);

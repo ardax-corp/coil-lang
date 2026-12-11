@@ -150,7 +150,9 @@ impl Drop for SharedBuf {
 /// [`INLINE_MAX`] bytes lives inline, without an allocation of its own.
 #[repr(u8)]
 pub enum StrData {
-    /// Up to [`INLINE_MAX`] bytes, `bytes[..len]`.
+    /// Up to [`INLINE_MAX`] bytes, `bytes[..len]`. The bytes past `len`
+    /// are zero: native code compares two inline strings as four words
+    /// (`str_eq` in `coil-native`).
     Inline { len: u8, bytes: [u8; INLINE_MAX] },
     /// Exact-size string longer than [`INLINE_MAX`] (literals, `format`,
     /// decoded bytes).
@@ -487,6 +489,25 @@ mod tests {
         let wide = StrData::from("é".repeat(15));
         assert!(matches!(wide, StrData::Inline { .. }));
         assert_eq!(wide.slice(2, 6).unwrap().as_str(), "éé");
+    }
+
+    /// Native code compares inline strings as whole words, so every way
+    /// to make one leaves the bytes past its length zero.
+    #[test]
+    fn inline_bytes_past_the_length_are_zero() {
+        let long = StrData::from("ab").concat(L);
+        let made = [
+            StrData::from("w4711"),
+            StrData::from("w4711".to_owned()),
+            StrData::from("ab").concat("cd"),
+            StrData::from(L).slice(3, 9).unwrap(),
+            long.slice(2, 7).unwrap(),
+            StrData::from(&L[..INLINE_MAX]).slice(0, 4).unwrap(),
+        ];
+        for d in &made {
+            let StrData::Inline { len, bytes } = d else { panic!("{d:?} is inline") };
+            assert!(bytes[usize::from(*len)..].iter().all(|&b| b == 0), "{d:?}");
+        }
     }
 
     #[test]
