@@ -148,6 +148,10 @@ macro_rules! each_kind {
 /// before empty chunks go back to the OS ([`Heap::release_chunks_if_due`]).
 pub const RELEASE_SLACK: usize = 32 << 20;
 
+/// A job heap is taken over only when its live objects fill at least
+/// 1/`ADOPT_DENSITY` of its resident chunks ([`Heap::adoptable`]).
+const ADOPT_DENSITY: usize = 4;
+
 /// Chunks a heap takes over from job heaps ([`Heap::absorb`]) before it
 /// hands as many empty ones back to the process-wide stock.
 const ADOPTED_GIVE_BACK: usize = 64;
@@ -1260,7 +1264,11 @@ impl Heap {
     /// another heap ([`Self::absorb`], #2927): no other heap names an
     /// object of it, and it keeps no per-object state besides its slots
     /// (weak handles, objects due a `drop` or a finalizer, counts left
-    /// pending). Call [`Self::promote_young`] first.
+    /// pending), and its live objects fill at least
+    /// 1/[`ADOPT_DENSITY`] of its chunks: a small result spread over a
+    /// chunk per size class would pin each of them in the taker for as
+    /// long as it lives (4200 kept thread results map over 1 GiB), so it
+    /// is shared or copied instead. Call [`Self::promote_young`] first.
     pub(crate) fn adoptable(&self) -> bool {
         self.shares_objects()
             && self.xlive() == 0
@@ -1272,6 +1280,7 @@ impl Heap {
             && self.rc_due.is_empty()
             && self.rc_pending.borrow().is_empty()
             && self.leak_exempt.is_empty()
+            && self.counts.alloc_bytes.saturating_mul(ADOPT_DENSITY) >= self.slab.resident_bytes()
     }
 
     /// Take over `other`, a done job's heap that [`Self::adoptable`]
@@ -5446,10 +5455,13 @@ mod tests {
         let mut joiner = thread_heap();
         let before = joiner.live_object_count();
         let mut job = thread_heap();
-        let kinds = common::pack_word_kinds([common::WORD_POINTER]);
-        // The job's result: a variant over a string, which the job owns.
-        let leaf = Value::from(job.alloc_string("leaf".to_string()).as_ptr() as *mut u8 as u64);
-        let root = job.alloc_enum_value(3, EnumPayload::one(leaf).with_kinds(kinds));
+        // The job's result: an array of strings, which the job owns,
+        // dense enough to be taken over.
+        let n = 4000;
+        let leaves: Vec<Value> = (0..n).map(|i| Value::from(job.alloc_string(format!("leaf {i}")).as_ptr() as *mut u8 as u64)).collect();
+        let leaf = leaves[0];
+        let (arr, _) = job.alloc(ObjArray::new(leaves).of_kind(common::WORD_POINTER), Object::Array);
+        let root = Value::from(arr.addr());
         job.rc_retain(root);
         job.promote_young();
         assert!(job.adoptable());
@@ -5462,11 +5474,22 @@ mod tests {
         assert_eq!(joiner.live_object_count(), before + live);
         let root_obj = joiner.find_object_by_addr(root.bits()).expect("the result");
         assert!(!root_obj.is_xheap(), "not marked shared");
-        assert_eq!(joiner.rc_drop(root), 2, "the result and its string are freed here");
-        assert_eq!(joiner.live_object_count(), before + live - 2);
+        assert_eq!(joiner.rc_drop(root), n + 1, "the result and its strings are freed here");
+        assert_eq!(joiner.live_object_count(), before + live - n - 1);
         // The joiner allocates into what it took over.
         let again = joiner.alloc_string("again".to_string());
         assert!(joiner.owns_slot(again.as_ptr() as *mut u8 as u64));
+    }
+
+    /// A small result over mostly empty chunks is not worth taking over:
+    /// it would pin a chunk per size class for as long as it lives.
+    #[test]
+    fn a_sparse_job_heap_is_not_taken_over() {
+        let mut job = thread_heap();
+        let s = job.alloc_string("alone".to_string());
+        job.rc_retain(Value::from(s.as_ptr() as *mut u8 as u64));
+        job.promote_young();
+        assert!(!job.adoptable());
     }
 
     /// A job heap another heap names an object of stays the job's.
