@@ -963,13 +963,22 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 set!(*dest, w);
             }
             MirInst::ExternCall { dest, sig, args } => {
-                let operand = (args.len() as u64 - 3) | if sig.variadic.is_some() { 1 << 16 } else { 0 };
+                // A call through a C function pointer (#3272) has no
+                // library: the runtime calls its signature at the address.
+                let at = sig.symbol.is_empty();
+                let operand = (args.len() as u64 - 3) | if sig.variadic.is_some() { 1 << 16 } else { 0 } | if at { common::FFI_CALL_AT } else { 0 };
                 let s = &mut (*act).scratch;
                 s.clear();
-                // Library and function id, then the arguments: the address
-                // is for native code.
-                s.extend(args.iter().take(2).chain(args.iter().skip(3)).map(|v| get!(*v)));
-                s.extend(sig.variadic.iter().flatten().map(|&t| u64::from(t)));
+                if at {
+                    s.push(0);
+                    s.extend(args.iter().skip(2).map(|v| get!(*v)));
+                    s.extend(sig.params.iter().chain([&sig.ret]).map(|&t| u64::from(t)));
+                } else {
+                    // Library and function id, then the arguments: the
+                    // address is for native code.
+                    s.extend(args.iter().take(2).chain(args.iter().skip(3)).map(|v| get!(*v)));
+                    s.extend(sig.variadic.iter().flatten().map(|&t| u64::from(t)));
+                }
                 let w = rt::coil_native_ffi(ctx, u64::from(common::FFI_OP_CALL), operand, s.as_ptr(), s.len() as u64);
                 check!();
                 set_word(f, regs, *dest, w);

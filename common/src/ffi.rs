@@ -442,6 +442,10 @@ pub const FFI_OP_INVOKE: u8 = 2;
 /// `n` arguments' type tags. The result is the C function's word; an error
 /// panics.
 pub const FFI_OP_CALL: u8 = 3;
+/// [`FFI_OP_CALL`]'s operand bit (#3272): a call through a C function
+/// pointer. Its words are `0`, the address, the `n` arguments, then the
+/// parameters' encoded tags and the result's.
+pub const FFI_CALL_AT: u64 = 1 << 17;
 /// The most words an [`FFI_OP_CALL`] passes the runtime: library, function
 /// id, the arguments and a variadic call's tags. A call with more keeps
 /// the argument tuple.

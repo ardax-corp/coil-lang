@@ -10346,9 +10346,12 @@ impl<'a> Lower<'a> {
     /// with no address: its result word.
     fn runtime_extern_call(&mut self, f: &MirFunc, dest: ValueId, sig: &compiler::native_mir::MirExternSig, args: &[ValueId]) -> cranelift_codegen::ir::Value {
         self.runtime_ffi = true;
-        let words: Vec<ValueId> = args.iter().take(2).chain(args.iter().skip(3)).copied().collect();
-        let tags: Vec<i64> = sig.variadic.iter().flatten().map(|&t| i64::from(t)).collect();
-        let operand = (words.len() as u64 - 2) | if sig.variadic.is_some() { 1 << 16 } else { 0 };
+        // A call through a C function pointer (#3272): `0`, the address and
+        // the arguments, then its signature's tags.
+        let at = sig.symbol.is_empty();
+        let words: Vec<ValueId> = if at { args.iter().take(1).chain(args.iter().skip(2)).copied().collect() } else { args.iter().take(2).chain(args.iter().skip(3)).copied().collect() };
+        let tags: Vec<i64> = if at { sig.params.iter().chain([&sig.ret]).map(|&t| i64::from(t)).collect() } else { sig.variadic.iter().flatten().map(|&t| i64::from(t)).collect() };
+        let operand = (words.len() as u64 - 2) | if sig.variadic.is_some() { 1 << 16 } else { 0 } | if at { common::FFI_CALL_AT } else { 0 };
         let o = self.b.ins().iconst(types::I64, i64::from(common::FFI_OP_CALL));
         let x = self.b.ins().iconst(types::I64, operand as i64);
         let p = self.words_slot_consts(f, &words, &tags);

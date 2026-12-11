@@ -283,6 +283,7 @@ impl Checker {
             extern_variadic_nfixed: HashMap::new(),
             extern_const_bytes: HashMap::new(),
             extern_mut_params: HashMap::new(),
+            extern_fn_types: HashMap::new(),
             extern_callbacks: HashMap::new(),
             module_extern_callbacks: HashMap::new(),
             variadic_call_arg_tags: HashMap::new(),
@@ -1612,6 +1613,7 @@ impl Checker {
         matches!(name, "unit" | "()" | "never" | "Self")
             // The FFI scalars are opaque `Con`s by name.
             || name == crate::typechecking::ty::FFI_PTR
+            || name.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX)
             || crate::typechecking::ty::FFI_INTS.contains(&name)
             || self.type_param_names_seen.contains(name)
             || self.resolve_class_key(name).is_some()
@@ -2912,6 +2914,7 @@ impl Checker {
                 let ret_ty = self.infer(ret);
                 Ty::Fun(Box::new(arg_ty), Box::new(ret_ty))
             }
+            Expression::TypeFn { params, ret, spelling: parser::ast::FnTypeSpelling::Extern } => self.extern_fn_ty(params, ret),
             Expression::TypeFn { params, ret, .. } => self.parse_fn_type(params, ret),
 
             Expression::Noop(_)
@@ -5130,6 +5133,14 @@ impl Checker {
         self.current_expected = prev_expected;
         let src_ty = apply_ty_prune(&self.subst, &src_ty);
         let range = expr.0.into_range();
+        // A `ptr` as a C function pointer type and back (#3272): the same
+        // address word.
+        if crate::typechecking::ty::is_c_pointer_word(&src_ty)
+            && crate::typechecking::ty::is_c_pointer_word(&dst_ty)
+            && (self.extern_fn_sig(&src_ty).is_some() || self.extern_fn_sig(&dst_ty).is_some())
+        {
+            return dst_ty;
+        }
         if Self::is_byte_array_ty(&dst_ty).is_some() {
             if Self::byte_array_tys_compatible(&src_ty, &dst_ty) {
                 return dst_ty;
@@ -9572,7 +9583,23 @@ impl Checker {
         if let Some(name) = name {
             self.record_under_application(name, arg_tys.len(), &range);
         }
-        let mut current = fun_ty.clone();
+        // A C function pointer (#3272) is called as its coil function type,
+        // with an `extern` function's argument rules.
+        let ptr_fn = self.extern_fn_sig(&apply_ty_prune(&self.subst, fun_ty)).map(|s| (s.fn_ty.clone(), s.params.len()));
+        // C takes every argument at once: no partial application.
+        if let Some((_, n)) = ptr_fn
+            && arg_tys.len() != n
+            && !(n == 0 && arg_tys.len() == 1 && matches!(apply_ty_prune(&self.subst, &arg_tys[0]), ref t if *t == unit_ty()))
+        {
+            return self.error_with_help(
+                ErrorCode::GenericTypeError,
+                format!("A C function pointer of type `{}` takes {n} argument{}; this call passes {}", self.diag_ty(fun_ty), if n == 1 { "" } else { "s" }, arg_tys.len()),
+                range,
+                Some("pass every argument: a C function cannot be applied in part".to_string()),
+            );
+        }
+        let ptr_fn = ptr_fn.map(|(t, _)| t);
+        let mut current = ptr_fn.clone().unwrap_or_else(|| fun_ty.clone());
         // Nullary `f()` calls apply the implicit `unit` parameter (see
         // `seal_nullary_fun_ty` on function declarations).
         if arg_tys.is_empty() {
@@ -9600,7 +9627,7 @@ impl Checker {
                 }
             }
         }
-        let extern_call = name.is_some_and(|n| self.extern_fns.contains(n));
+        let extern_call = ptr_fn.is_some() || name.is_some_and(|n| self.extern_fns.contains(n));
         let deferred = self.rank_n_deferred.len();
         for (i, arg) in arg_tys.iter().enumerate() {
             let mut pending_constraints = Vec::new();
@@ -9925,6 +9952,7 @@ impl Checker {
                 crate::typechecking::ty::is_builtin_scalar(&n) && n != UNIT
                     || n == "void"
                     || n == crate::typechecking::ty::FFI_PTR
+                    || n.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX)
                     || crate::typechecking::ty::FFI_INTS.contains(&n.as_str())
             }
             Ty::Array { .. } | Ty::Tuple(_) | Ty::Record { .. } => true,
@@ -9949,6 +9977,7 @@ impl Checker {
                 "uint32" => (tag::UINT32, 0),
                 "uint64" => (tag::UINT64, 0),
                 "ptr" => (tag::PTR, 0),
+                n if n.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX) => (tag::PTR, 0),
                 "void" => (tag::VOID, 0),
                 _ => (tag::INT, 0),
             },
@@ -13111,6 +13140,7 @@ impl Checker {
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.parse_type_name(a)).collect();
                 self.resolve_type_projection(owner, name, &arg_tys, &ann.0.into_range())
             }
+            Expression::TypeFn { params, ret, spelling: parser::ast::FnTypeSpelling::Extern } => self.extern_fn_ty(params, ret),
             Expression::TypeFn { params, ret, .. } => self.parse_fn_type(params, ret),
             Expression::Forall { params, ty } => {
                 self.forall_type(params, |checker| checker.parse_type_name(ty))
@@ -14312,6 +14342,8 @@ impl Checker {
             // `Vec<T>` is the same heap array a `[T; N]` passes (#890).
             Expression::TypeApp { name, args } if *name == "Vec" && args.len() == 1 => Some((tag::PTR, 0)),
             Expression::Tuple(_) => Some((tag::PTR, 0)),
+            // A C function pointer (#3272): its address word.
+            Expression::TypeFn { spelling: parser::ast::FnTypeSpelling::Extern, .. } => Some((tag::PTR, 0)),
             // A C function pointer to a coil function of this type.
             Expression::TypeFn { params, ret, .. } => {
                 let params = match params.1.as_ref() {
@@ -14362,6 +14394,10 @@ impl Checker {
         }
         if name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
             return tag_from_type_name(name).map(|t| (t, 0));
+        }
+        // A `type` alias of an `extern fn(...)` type: its address word.
+        if self.type_aliases.iter().rev().find_map(|f| f.get(name)).or_else(|| self.qualified_type_aliases.get(name)).is_some_and(|t| self.extern_fn_sig(t).is_some()) {
+            return Some((tag::PTR, 0));
         }
         None
     }
@@ -14921,6 +14957,89 @@ impl Checker {
     /// The type a function type annotation names, either spelling: `A -> B`
     /// (`params` is its one parameter type) or `fn(T x, …) -> R` (`params`
     /// lists them; names are documentation only).
+    /// `extern fn(T a) -> R` (#3272): a C function pointer type, a `Con`
+    /// named by its signature as written, whose C signature
+    /// ([`ExternFnSig`]) a call through a value of it passes by.
+    fn extern_fn_ty(&mut self, params: &Output, ret: &Output) -> Ty {
+        use common::{encode_tag_operand, tag};
+        let items: Vec<&Output> = match params.1.as_ref() {
+            Expression::Fragment(items) => items.iter().collect(),
+            _ => vec![params],
+        };
+        let (mut tags, mut tys, mut shown) = (Vec::new(), Vec::new(), Vec::new());
+        for item in items {
+            let t = match item.1.as_ref() {
+                Expression::Argument { ty: Some(t), is_rest: false, .. } => t,
+                Expression::Argument { .. } => {
+                    let _ = self.error_with_help(
+                        ErrorCode::InvalidFfiType,
+                        "A C function pointer type has no `...` parameter".to_string(),
+                        item.0.into_range(),
+                        Some("declare a variadic C function in an `extern` block".to_string()),
+                    );
+                    continue;
+                }
+                _ => item,
+            };
+            self.require_ffi_type_expr(t);
+            let (tg, aux) = self.ffi_type_tag_from_output(t).unwrap_or((tag::PTR, 0));
+            if matches!(tg, tag::CALLBACK | tag::STRUCT_MUT) {
+                let _ = self.error_with_help(
+                    ErrorCode::InvalidFfiType,
+                    "A C function pointer type cannot take a callback or a `mut S` parameter".to_string(),
+                    t.0.into_range(),
+                    Some("declare that C function in an `extern` block".to_string()),
+                );
+            }
+            tags.push(encode_tag_operand(tg, aux));
+            tys.push(self.extern_param_ty(t));
+            shown.push(t.1.to_string());
+        }
+        let void = match ret.1.as_ref() {
+            Expression::Tuple(items) => items.is_empty(),
+            Expression::Type(n) | Expression::Identifier(n) => *n == UNIT,
+            _ => false,
+        };
+        let (ret_word, ret_ty) = if void {
+            (encode_tag_operand(tag::VOID, 0), unit_ty())
+        } else {
+            self.require_ffi_type_expr(ret);
+            let (tg, aux) = self.ffi_type_tag_from_output(ret).unwrap_or((tag::PTR, 0));
+            if matches!(tg, tag::STRUCT_REF | tag::STRUCT_MUT | tag::CONST_STRUCTS | tag::STRINGS | tag::CALLBACK) {
+                let _ = self.error_with_help(
+                    ErrorCode::InvalidFfiType,
+                    "A C function pointer's result cannot be `readonly`, `mut` or a callback".to_string(),
+                    ret.0.into_range(),
+                    Some("return a struct by value as `S`, or a pointer as `ptr`".to_string()),
+                );
+            }
+            let (tg, aux) = if matches!(tg, tag::STRUCTS | tag::INTS) { (tag::PTR, 0) } else { (tg, aux) };
+            let ty = match tg {
+                tag::STRUCT => self.ty_from_ffi_type_expr(ret),
+                tag::FLOAT32 => crate::typechecking::ty::float32(),
+                _ if Self::extern_sized_int(ret) => crate::typechecking::ty::int(),
+                _ => self.parse_type_name(ret),
+            };
+            (encode_tag_operand(tg, aux), ty)
+        };
+        let name = if void {
+            format!("extern fn({})", shown.join(", "))
+        } else {
+            format!("extern fn({}) -> {}", shown.join(", "), ret.1)
+        };
+        let fn_ty = Ty::fun(&tys, ret_ty);
+        self.extern_fn_types.insert(name.clone(), ExternFnSig { params: tags, ret: ret_word, fn_ty });
+        Ty::Con(name)
+    }
+
+    /// The C signature of `extern fn(...)` type `ty` (#3272), if it is one.
+    pub fn extern_fn_sig(&self, ty: &Ty) -> Option<&ExternFnSig> {
+        match crate::typechecking::ty::strip_readonly(ty) {
+            Ty::Con(n) => self.extern_fn_types.get(n),
+            _ => None,
+        }
+    }
+
     fn parse_fn_type(&mut self, params: &Output, ret: &Output) -> Ty {
         let Expression::Fragment(children) = params.1.as_ref() else {
             let param_ty = self.parse_type_name(params);

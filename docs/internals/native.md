@@ -300,7 +300,10 @@ native code reloads its words.
   direct call only when every field is a number or bool; one with a pointer,
   string or lending field (`readonly S`, `readonly Vec<..>`, #3272: data the
   call makes and keeps in `ffi::Lends` until it returns) goes through the
-  runtime's call. When
+  runtime's call. A call through an `extern fn(...)` value (#3272) is an
+  `ExternCall` whose signature has no symbol and whose address word is the
+  value: native code calls it directly by the same rules, and the runtime's
+  call (`FFI_CALL_AT`) makes a CIF per signature. When
   the runtime's call must make one instead (an interior NUL, an empty buffer, a
   buffer that is also another argument, an array that may hold references or
   a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A

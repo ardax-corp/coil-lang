@@ -740,6 +740,9 @@ pub struct Checker {
     /// Per extern fn: the indices of its `mut S` parameters (#3272), whose
     /// arguments are written `mut place`.
     extern_mut_params: HashMap<String, Vec<usize>>,
+    /// The `extern fn(...)` C function pointer types (#3272), by the name
+    /// their `Ty::Con` carries (their signature as written).
+    extern_fn_types: HashMap<String, ExternFnSig>,
     /// The callback (`fn(...) -> T`) parameters of `extern` functions, by
     /// index per name: each takes a named top-level function, whose entry
     /// C calls.
@@ -876,6 +879,18 @@ pub struct Checker {
 }
 
 type OpenAssocProjections = HashMap<(TyVarId, String, Vec<String>), (TyVarId, Vec<Ty>)>;
+
+/// An `extern fn(...)` type's C signature (#3272): what a call through a
+/// value of it passes, and the coil function type it is called as.
+#[derive(Clone, Debug)]
+pub struct ExternFnSig {
+    /// Each parameter's encoded FFI tag.
+    pub params: Vec<u32>,
+    /// The result's encoded FFI tag (`VOID` for none).
+    pub ret: u32,
+    /// The coil function type a call checks against.
+    pub fn_ty: Ty,
+}
 
 /// C-layout struct registered via `extern struct Name { ... }`.
 #[derive(Clone, Debug)]

@@ -23,6 +23,12 @@ impl PreparedCall {
     pub fn address(&self) -> u64 {
         self.addr.as_ptr() as u64
     }
+
+    /// This call's signature at the C function `addr` (a function pointer
+    /// call, #3272).
+    pub fn at(&self, addr: u64) -> PreparedCall {
+        PreparedCall { cif: self.cif.clone(), addr: CodePtr::from_ptr(addr as *mut c_void) }
+    }
 }
 
 pub struct InvokeContext {

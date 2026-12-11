@@ -679,6 +679,13 @@ impl Walk<'_> {
             {
                 self.value(*value)
             }
+            // Between C pointer words (`ptr as extern fn(...)`, #3272).
+            HirKind::Cast { value }
+                if self.ty(*value).is_some_and(crate::typechecking::ty::is_c_pointer_word)
+                    && self.ty(id).is_some_and(crate::typechecking::ty::is_c_pointer_word) =>
+            {
+                self.value(*value)
+            }
             HirKind::Cast { value } => {
                 let from = self.ty(*value).and_then(primitive).ok_or("cast")?;
                 let to = self.ty(id).and_then(primitive).ok_or("cast")?;
@@ -731,6 +738,15 @@ impl Walk<'_> {
                     self.effect(recv)?;
                     return self.args(&args[1..]);
                 }
+                self.args(args)
+            }
+            // A call through a C function pointer (#3272): its address word,
+            // then the arguments, as an extern call.
+            HirKind::Call {
+                callee: Callee::Value(f),
+                args,
+            } if self.ty(*f).is_some_and(|t| self.checker.extern_fn_sig(&crate::typechecking::subst::apply_ty_prune(self.checker.subst(), t)).is_some()) => {
+                self.word(*f)?;
                 self.args(args)
             }
             // `f(args)` through a function-value local: the args, the

@@ -621,3 +621,26 @@ int64_t info_sum(const Info *infos, int64_t n) {
 }
 
 void info_touch(Info *info) { info->npts += 100; }
+
+/* #3272: C function pointers called from coil. */
+static int64_t fp_add3(int64_t a, int32_t b, int32_t c) { return a + b + c; }
+static double fp_half(double x) { return x / 2; }
+static int64_t fp_hits = 0;
+static void fp_hit(void) { fp_hits++; }
+static int64_t fp_area(Point p) { return (int64_t)p.x * p.y; }
+static int64_t fp_names(const char *const *names, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += (int64_t)strlen(names[i]);
+    return s;
+}
+
+void *fp_lookup(const char *name) {
+    if (strcmp(name, "add3") == 0) return (void *)fp_add3;
+    if (strcmp(name, "half") == 0) return (void *)fp_half;
+    if (strcmp(name, "hit") == 0) return (void *)fp_hit;
+    if (strcmp(name, "area") == 0) return (void *)fp_area;
+    if (strcmp(name, "names") == 0) return (void *)fp_names;
+    return NULL;
+}
+
+int64_t fp_hit_count(void) { return fp_hits; }

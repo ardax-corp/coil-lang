@@ -13207,7 +13207,7 @@ impl<'a> HirLowerCx<'a> {
             })
             // A foreign `ptr`: a raw address word, as a local holds it
             // (#1507).
-            .or_else(|| (matches!(crate::typechecking::ty::strip_readonly(t), Ty::Con(n) if n == "ptr") && !self.is_class(t)).then_some(crate::mir::MirTy::I64))
+            .or_else(|| (crate::typechecking::ty::is_c_pointer_word(t) && !self.is_class(t)).then_some(crate::mir::MirTy::I64))
             // An array or `Vec` of heap words (strings, objects, arrays,
             // tuples, `()`, enums) is its heap object, as one of scalars
             // is (#2427, #2640).
