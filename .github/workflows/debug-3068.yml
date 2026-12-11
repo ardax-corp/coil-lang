@@ -42,7 +42,8 @@ jobs:
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          cargo build --bin coil -p coil-embed
+          cargo build --bin coil
+          cargo build -p coil-embed
       - name: Loop packaged apps
         shell: msys2 {0}
         run: |
