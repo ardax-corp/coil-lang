@@ -402,6 +402,50 @@ pub fn dispatch_helper_as(sub: &str, helper: &str, leading: &[&str]) -> ! {
     }
 }
 
+/// Where `coil wire` finds wire: beside this coil, then in
+/// `$COIL_HOME/bin` (where `spool setup` installs it), then on `path`.
+pub fn find_wire(exe: &Path, coil_home: Option<&Path>, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let name = format!("wire{}", std::env::consts::EXE_SUFFIX);
+    let beside = sibling_bin(exe, "wire");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    if let Some(home) = coil_home {
+        let p = home.join("bin").join(&name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    std::env::split_paths(path?).map(|dir| dir.join(&name)).find(|p| p.is_file())
+}
+
+/// `coil wire ARGS`: run wire (a separate program, ardax-corp/wire) with
+/// ARGS and exit with its status. wire is not built from coil's sources,
+/// so there is no build-id check.
+pub fn dispatch_wire() -> ! {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let home = std::env::var_os("COIL_HOME").map(PathBuf::from).or_else(|| {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        Some(PathBuf::from(home).join(".coil"))
+    });
+    let path = std::env::var_os("PATH");
+    let Some(wire) = find_wire(&exe, home.as_deref(), path.as_deref()) else {
+        eprintln!(
+            "`coil wire` runs wire, the build tool, which is not installed:\n\
+             `spool setup` installs it into ~/.coil/bin (https://github.com/ardax-corp/wire)"
+        );
+        exit(1);
+    };
+    let status = Command::new(&wire).args(std::env::args().skip(2)).status();
+    match status {
+        Ok(s) => exit(s.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("coil: failed to run `{}`: {e}", wire.display());
+            exit(1);
+        }
+    }
+}
+
 /// Whether `coil test` args already ask for one worker (`-j 1`, `-j1`,
 /// `--jobs 1`, `--jobs=1`), so suggesting `-j 1` would not help.
 fn single_job(args: &[String]) -> bool {
@@ -480,6 +524,26 @@ mod tests {
             helper.file_name().and_then(|n| n.to_str()),
             Some(expected.as_str())
         );
+    }
+
+    #[test]
+    fn find_wire_looks_beside_coil_then_coil_home_then_path() {
+        let base = std::env::temp_dir().join(format!("coil_find_wire_{}", std::process::id()));
+        let name = format!("wire{}", std::env::consts::EXE_SUFFIX);
+        let (bin, home, on_path) = (base.join("bin"), base.join("home"), base.join("path"));
+        for d in [&bin, &home.join("bin"), &on_path] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let exe = bin.join(format!("coil{}", std::env::consts::EXE_SUFFIX));
+        let path = std::env::join_paths([&on_path]).unwrap();
+        assert_eq!(find_wire(&exe, Some(&home), Some(&path)), None);
+        std::fs::write(on_path.join(&name), "").unwrap();
+        assert_eq!(find_wire(&exe, Some(&home), Some(&path)), Some(on_path.join(&name)));
+        std::fs::write(home.join("bin").join(&name), "").unwrap();
+        assert_eq!(find_wire(&exe, Some(&home), Some(&path)), Some(home.join("bin").join(&name)));
+        std::fs::write(bin.join(&name), "").unwrap();
+        assert_eq!(find_wire(&exe, Some(&home), Some(&path)), Some(bin.join(&name)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
