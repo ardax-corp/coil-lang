@@ -63,6 +63,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Debugger](debugger.md) | `coil debug` — GDB-style REPL / batch debugger |
 | [Test runner](test-runner.md) | `coil test` — `coil-test` helper: discovery, `compile_fail/`, seeded order, reactor jobs (`-j`), line coverage (`--coverage`, lcov); `coil mutate` mutation testing |
 | [Formatter](fmt.md) | `coil fmt` — AST pretty-printer for `.coil` |
+| [`coil doc`](coil-doc.md) | Documentation generator: extraction, link resolution, themes (minijinja), config, `show` / `search` |
 | [LSP](lsp.md) | `coil lsp` — language server |
 | [Test health report](test-health-report.md) | Historical flaky/broken-test notes |
 | [String table migration](string-table-migration.md) | Completed migration note (retired `print` keyword) |

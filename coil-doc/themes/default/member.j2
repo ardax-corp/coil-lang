@@ -1,0 +1,14 @@
+{% extends "layout.j2" %}
+{% import "macros.j2" as m %}
+{% block title %}{{ item.name }}::{{ member.name }} · {{ module.path }} · {{ title }}{% endblock %}
+{% block description %}{{ member.docs.summary | plain }}{% endblock %}
+{% block content %}
+<p class="kind">{{ m.kind_label(member.kind) }} of <a href="{{ url(item.id) }}"><code>{{ item.name }}</code></a> in <a href="{{ url(library.key ~ '/' ~ module.path) }}"><code>{{ module.path }}</code></a> {{ m.source(member) }}</p>
+<h1><code>{{ item.name }}::{{ member.name }}</code></h1>
+{{ m.code(member.signature) }}
+{% if member.docs.raw %}{{ m.docs_body(member.docs) }}{% else %}<p class="missing">No documentation yet.</p>{% endif %}
+{% if member.kind == "method" and item.kind != "trait" %}<p>Called on a <code>{{ item.name }}</code> value as <code>value.{{ member.name }}(…)</code>.</p>{% endif %}
+{{ m.params(member) }}
+{{ m.sections(member.docs, ["Returns", "See also"]) }}
+{{ m.see_also(member, [item] + (item.members | selectattr("kind", "in", ["method", "static method"]) | rejectattr("id", "eq", member.id) | list)) }}
+{% endblock %}

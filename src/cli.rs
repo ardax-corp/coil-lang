@@ -70,6 +70,8 @@ pub(crate) enum Command {
     Fmt,
     /// Re-exec `coil-lsp` (LSP transport runs over stdin/stdout).
     Lsp,
+    /// Re-exec `coil-doc` (every argument forwarded).
+    Doc,
     /// Print the toolchain version (`CARGO_PKG_VERSION`) and exit.
     Version,
     /// Print a shell completion script for coil, or for the command line a
@@ -408,6 +410,14 @@ enum RawCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Generate documentation from `///` comments: HTML, Markdown, man pages
+    /// or JSON; `coil doc show NAME` in the terminal (re-execs `coil-doc`)
+    #[command(disable_help_flag = true)]
+    Doc {
+        /// Forwarded to `coil-doc` (`coil doc --help` lists them)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
@@ -616,6 +626,15 @@ impl RawCli {
             ),
             Some(RawCommand::Lsp { args: _ }) => cli_from(
                 Command::Lsp,
+                LogFlags::default(),
+                false,
+                OptLevelFlags::default(),
+                CompileProfileFlags::default(),
+                HostGrantFlags::default(),
+                Vec::new(),
+            ),
+            Some(RawCommand::Doc { args: _ }) => cli_from(
+                Command::Doc,
                 LogFlags::default(),
                 false,
                 OptLevelFlags::default(),
@@ -942,6 +961,14 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(cli.command, Command::Lsp);
+    }
+
+    #[test]
+    fn parse_doc_forwards_everything() {
+        let cli = parse_args(&args(&["doc", "src", "--format", "markdown", "--help"])).unwrap();
+        assert_eq!(cli.command, Command::Doc);
+        let cli = parse_args(&args(&["doc", "show", "Vec::push"])).unwrap();
+        assert_eq!(cli.command, Command::Doc);
     }
 
     #[test]

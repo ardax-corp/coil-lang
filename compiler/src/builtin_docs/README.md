@@ -13,7 +13,7 @@ the language server's hover):
 
 - A fence opened with ```` ``` ```` or ```` ```coil ```` is an example; ```` ```text ```` is not run.
   ```` ```ignore ```` is not compiled, ```` ```no_run ```` is compiled only (use it for
-  examples that end the process, like `env::exit`), ```` ```should_panic ```` must panic.
+  examples that end the process, like `env::exit`), ```` ```should_panic ```` must panic, ```` ```compile_fail ```` must not compile.
 - Lines starting with `# ` are hidden on hover but run (setup such as `# use tests::assert;`).
 - `use` lines are hoisted; without a `fn main` the rest is wrapped in `fn main() { ... }`.
 - An example passes when it compiles and runs without a panic. An `Err` that

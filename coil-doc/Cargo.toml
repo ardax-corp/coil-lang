@@ -1,0 +1,23 @@
+[package]
+name = "coil-doc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "coil-doc"
+path = "src/main.rs"
+
+[dependencies]
+coil-args = { path = "../coil-args" }
+coil-build-id = { path = "../coil-build-id" }
+compiler = { path = "../compiler", default-features = false }
+parser = { path = "../parser" }
+clap = { version = "4.5", features = ["derive"] }
+minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "debug", "deserialization", "macros", "multi_template", "adjacent_loop_items", "std_collections", "json", "loop_controls", "urlencode", "loader"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }

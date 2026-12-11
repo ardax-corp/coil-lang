@@ -1,0 +1,13 @@
+{% extends "layout.j2" %}
+{% import "macros.j2" as m %}
+{% block content %}
+<h1>{{ title }}</h1>
+{% for lib in docset.libraries %}
+{% if docset.libraries | length > 1 %}<h2>{{ lib.name }}</h2>{% endif %}
+<table class="members"><tbody>
+{% for mod in lib.modules if mod.has_page and "::" not in mod.path %}
+<tr><td><a href="{{ url(lib.key ~ '/' ~ mod.path) }}"><code>{{ mod.path }}</code></a></td><td>{{ (mod.description or mod.docs.summary_linked or "") | first_sentence | inline }}</td></tr>
+{% endfor %}
+</tbody></table>
+{% endfor %}
+{% endblock %}

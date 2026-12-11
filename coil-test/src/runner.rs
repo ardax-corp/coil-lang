@@ -1488,6 +1488,21 @@ fn start_doc_case(
         }
     };
     let _ = pipeline.finish_reporting();
+    if mode == ExampleMode::CompileFail {
+        // Passes when the compiler rejects the example (a compiler panic
+        // still fails it).
+        return match compiled {
+            Ok(Ok(_)) => {
+                let why = "`compile_fail` example compiled".to_string();
+                decided_case(name, false, Some(why), Vec::new(), kind_failed)
+            }
+            Ok(Err(_)) => decided_case(name, true, None, Vec::new(), kind),
+            Err(_) => {
+                let why = "compiler panicked on the example".to_string();
+                decided_case(name, false, Some(why), diagnostics.take(), kind_failed)
+            }
+        };
+    }
     let constants = match compiled {
         Ok(Ok(ok)) => ok,
         Ok(Err(_)) => {

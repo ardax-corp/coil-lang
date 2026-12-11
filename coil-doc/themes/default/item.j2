@@ -1,0 +1,77 @@
+{% extends "layout.j2" %}
+{% import "macros.j2" as m %}
+{% block title %}{{ m.display(item) }} · {{ module.path }} · {{ title }}{% endblock %}
+{% block description %}{{ item.docs.summary | plain }}{% endblock %}
+{% block content %}
+<p class="kind">{{ m.kind_label(item.kind) }} in <a href="{{ url(library.key ~ '/' ~ module.path) }}"><code>{{ module.path }}</code></a> {{ m.source(item) }}</p>
+<h1><code>{{ m.display(item) }}</code></h1>
+{% if item.kind == "primitive" %}
+{{ m.code("type " ~ item.name) }}
+{% elif item.kind != "keyword" %}
+{{ m.code(([item.signature] + (item.overloads | map(attribute="signature") | list)) | join("\n")) }}
+{% endif %}
+{% if item.import %}{{ m.code(item.import) }}{% endif %}
+{{ m.docs_body(item.docs) }}
+{% set members = item.members %}
+{% set variants = members | selectattr("kind", "eq", "variant") | list %}
+{% if variants %}
+<section><h2 id="variants">Variants</h2>
+{% for v in variants %}
+<div class="member" id="{{ v.anchor }}">{{ m.code(v.signature) }}{{ m.docs_body(v.docs) }}</div>
+{% endfor %}
+</section>
+{% endif %}
+{% set fields = members | selectattr("kind", "eq", "field") | list %}
+{% if fields %}
+<section><h2 id="fields">Fields</h2><table class="params"><thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead><tbody>
+{% for f in fields %}
+<tr id="{{ f.anchor }}"><td><code>{{ f.name }}</code></td><td><code>{{ f.type }}</code></td><td>{{ f.docs.raw | inline }}</td></tr>
+{% endfor %}
+</tbody></table></section>
+{% endif %}
+{% set assoc = members | selectattr("kind", "eq", "associated type") | list %}
+{% if assoc %}
+<section><h2 id="associated-types">Associated types</h2>
+{% for a in assoc %}<div class="member" id="{{ a.anchor }}">{{ m.code(a.signature) }}{{ m.docs_body(a.docs) }}</div>{% endfor %}
+</section>
+{% endif %}
+{{ m.member_table("Associated functions", members | selectattr("kind", "eq", "static method") | list) }}
+{{ m.member_table("Required methods" if item.kind == "trait" else "Methods", members | selectattr("kind", "eq", "method") | list) }}
+{% if item.kind in ["fn", "macro"] %}
+{% if item.kind == "macro" %}<p>Invoke it as <code>{{ item.name }}!(…)</code>; the arguments are passed as code (<code>Expr</code>), not values.</p>{% endif %}
+{% if item.overloads %}
+{% for o in [item] + item.overloads %}
+<section class="overload"><h3>{{ m.code(o.signature) }}</h3>
+{% if not loop.first %}{{ m.docs_body(o.docs) }}{% endif %}
+{{ m.params(o) }}
+</section>
+{% endfor %}
+{% else %}
+{{ m.params(item) }}
+{% endif %}
+{% endif %}
+{% if item.kind == "type" and item.value %}
+<section><h2 id="definition">Definition</h2>{{ m.code("type " ~ item.name ~ " = " ~ item.value ~ ";") }}</section>
+{% endif %}
+{% if item.trait_impls %}
+<section><h2 id="trait-implementations">Trait implementations</h2><ul>
+{% for t in item.trait_impls %}
+<li>{% if t.trait_id %}<a href="{{ url(t.trait_id) }}"><code>{{ t.trait }}</code></a>{% else %}<code>{{ t.trait }}</code>{% endif %} for <code>{{ t.target }}</code>{% if t.derived %} <span class="tag">derived</span>{% endif %}</li>
+{% endfor %}
+</ul></section>
+{% endif %}
+{% if item.implementors %}
+<section><h2 id="implementors">Implementors</h2><ul>
+{% for i in item.implementors %}
+<li>{% if i.id %}<a href="{{ url(i.id) }}"><code>{{ i.name }}</code></a>{% else %}<code>{{ i.name }}</code>{% endif %}</li>
+{% endfor %}
+</ul></section>
+{% endif %}
+{% if item.invariants %}
+<section><h2 id="invariants">Invariants</h2>
+<pre class="code"><code>{% for i in item.invariants %}{{ ("invariant " ~ i) | highlight }}
+{% endfor %}</code></pre></section>
+{% endif %}
+{{ m.sections(item.docs, ["Returns", "See also"]) }}
+{{ m.see_also(item, module.items | selectattr("kind", "eq", item.kind) | rejectattr("id", "eq", item.id) | list) }}
+{% endblock %}

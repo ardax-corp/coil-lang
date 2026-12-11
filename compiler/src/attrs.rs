@@ -18,7 +18,7 @@ use reporting::{ErrorCode, Message};
 
 use crate::macros::{CallPosition, MacroDecl, MacroKind, PendingMacro};
 
-const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime"];
+const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "doc"];
 
 /// Optimizer hints: speed only, never behaviour (`docs/internals/opt-hints.md`).
 const OPT_HINTS: &[&str] = &["inline", "cold", "hot"];
@@ -364,6 +364,13 @@ fn validate_attrs<'x, 'a>(
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
                 "`#[realtime]` takes no arguments".to_string(),
+                span.into_range(),
+            ));
+        }
+        if attr.name == "doc" && attr.args != AttrArgs::Idents(vec!["hidden"]) {
+            messages.push(Message::error(
+                ErrorCode::GenericTypeError,
+                "`#[doc]` takes one argument, `hidden`: `#[doc(hidden)]`".to_string(),
                 span.into_range(),
             ));
         }

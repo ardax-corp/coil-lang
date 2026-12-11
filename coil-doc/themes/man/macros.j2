@@ -1,0 +1,35 @@
+{% macro header(name, summary) %}
+.TH "{{ name | roff_text }}" 3coil "" "{{ title | roff_text }}" "Coil Reference"
+.SH NAME
+{{ name | roff_text }}{% if summary %} \- {{ summary | plain | roff_text }}{% endif %}
+
+{% endmacro %}
+
+{% macro docs_of(it) %}
+{% if it.docs.summary_linked %}
+{{ it.docs.summary_linked | docs }}
+{% endif %}
+{% if it.docs.body_linked %}
+{{ it.docs.body_linked | docs }}
+{% endif %}
+{% for s in it.docs.sections %}
+.SS {{ s.title | roff_text }}
+{{ s.linked | docs }}
+{% endfor %}
+{% endmacro %}
+
+{% macro callable(fn) %}
+{% if fn.params %}
+.SS Parameters
+{% for p in fn.params %}
+.TP
+.B {{ p.name | roff_text }}
+{{ p.type | roff_text }}{% if p.doc_linked %} \- {{ p.doc_linked | plain | roff_text }}{% endif %}
+
+{% endfor %}
+{% endif %}
+{% if fn.returns and fn.returns != "unit" %}
+.SS Returns
+.B {{ fn.returns | roff_text }}
+{% endif %}
+{% endmacro %}

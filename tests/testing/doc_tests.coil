@@ -42,6 +42,13 @@ fn own_main() {}
 /// ```
 fn panics() {}
 
+/// `compile_fail` passes when the example does not compile.
+///
+/// ```compile_fail
+/// let x: int = "not an int";
+/// ```
+fn rejected() {}
+
 /// `no_run` compiles the example without running it; `ignore` and other
 /// languages are not compiled.
 ///

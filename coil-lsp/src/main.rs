@@ -5667,7 +5667,9 @@ fn main() { return f(1); }
     fn write_hy_project(dir: &Path, files: &[(&str, &str)]) {
         std::fs::create_dir_all(dir).unwrap();
         for (name, src) in files {
-            std::fs::write(dir.join(name), src).unwrap();
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, src).unwrap();
         }
     }
 
@@ -6130,6 +6132,27 @@ fn main() { let a = Area::size(new Sq(1)); }
         let HoverContents::Markup(markup) = hover.contents else { panic!("markup hover") };
         assert!(markup.value.contains("Area of a shape."), "{}", markup.value);
         assert!(!markup.value.contains("Volume of a shape."), "{}", markup.value);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hover_on_use_path_module_shows_its_module_docs() {
+        let dir = std::env::temp_dir().join(format!("coil-lsp-module-docs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main = "use geo::shapes::{area};\nfn main() { let a = area(); }\n";
+        write_hy_project(
+            &dir,
+            &[
+                ("main.coil", main),
+                ("geo/shapes.coil", "//! Shapes and their areas.\n\n/// Area.\nfn area() -> int { return 1; }\n"),
+            ],
+        );
+        let (mut state, uris) = open_state(&dir, &[("main.coil", None)]);
+        let offset = main.find("shapes").unwrap();
+        let hover = project_hover(&mut state, &uris["main.coil"], byte_position(main, offset)).expect("hover");
+        let HoverContents::Markup(markup) = hover.contents else { panic!("markup hover") };
+        assert!(markup.value.contains("module geo::shapes"), "{}", markup.value);
+        assert!(markup.value.contains("Shapes and their areas."), "{}", markup.value);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
