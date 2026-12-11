@@ -1,0 +1,15 @@
+// @expected E0150 — a `mut S` extern parameter writes C's bytes back into
+// the record, so its argument is written `mut place`.
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern "sum" {
+    fn point_fill(mut Point p);
+}
+
+fn main() {
+    let p: Point = { x: 1, y: 2 };
+    point_fill(p);
+}

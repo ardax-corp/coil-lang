@@ -1105,6 +1105,46 @@ fn a_vec_of_extern_structs_passes_a_packed_c_array() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn extern_structs_pass_by_pointer() {
+    // #3272: `mut Flag` is a C `Flag *` whose bytes go back into the record
+    // (its nested `at` record too, which `at` names), `readonly Flag` a
+    // `const Flag *`, and `readonly Vec<Flag>` a packed `const Flag *`.
+    // Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-struct-ptr", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = dir.join("libsum.so");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(manifest.join("examples/sum.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("ffi.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Point {{\n    x: int32,\n    y: int32,\n}};\n\
+             extern struct Flag {{\n    at: Point,\n    on: bool,\n}};\n\
+             extern \"sum\" {{\n    fn flag_fill(mut Flag f, int x);\n    fn flag_code_at(readonly Flag f) -> int;\n    fn flags_sum(readonly Vec<Flag> f, int n) -> int;\n}}\n\
+             fn main() {{\n  let f: Flag = {{ at: {{ x: 0, y: 0 }}, on: false }};\n  let at = f.at;\n  flag_fill(mut f, 7);\n\
+               let v = Vec::from([f, f]);\n\
+               let _ = println(format(\"%i %i %i %i\", flag_code_at(f), f.at.x, at.x, flags_sum(v, 2)));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "781 7 7 1562\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 #[test]
 fn yield_from_runs_in_native_generator_bodies() {
     // `outer`, `relay` and `talk` delegate natively: values, sends passed
