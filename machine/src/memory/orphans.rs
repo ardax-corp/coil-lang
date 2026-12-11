@@ -36,6 +36,14 @@ pub fn adopt_orphan(mut heap: Heap) {
     reap_orphans_now();
 }
 
+/// A done job's heap: kept as an orphan while objects of it other threads
+/// name are alive (B2.3); otherwise it goes here.
+pub fn let_go_of_heap(done: Heap) {
+    if done.xlive() > 0 || done.slab_remote_frees_due() {
+        adopt_orphan(done);
+    }
+}
+
 /// Free what other threads handed the orphans, and drop an orphan once no
 /// other heap names any object of it. Cheap when nothing was handed over.
 #[inline]

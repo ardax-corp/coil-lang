@@ -304,6 +304,45 @@ pub enum PortableValue {
     /// graph is marked [`crate::memory::FLAG_XHEAP`] and the word carries
     /// one owner of its own ([`SharedWord`]).
     Shared(SharedWord),
+    /// A done job's result with the job's whole heap, which the receiving
+    /// heap takes over ([`Heap::absorb`], #2927): the result's objects
+    /// become its own where they are, unmarked.
+    Adopted(Arc<Adoption>),
+}
+
+/// A done job's heap and its result's word, which holds one owner of the
+/// result ([`PortableValue::Adopted`]). Taken once, by the heap that
+/// decodes it; a result nobody takes goes with its heap.
+pub struct Adoption {
+    root: u64,
+    heap: Mutex<Option<AdoptedHeap>>,
+}
+
+/// A heap no thread runs on, reached only through [`Adoption::heap`]'s
+/// lock.
+struct AdoptedHeap(Box<Heap>);
+
+// SAFETY: the heap's job is done and nothing else holds a reference into
+// it: no other heap names an object of it ([`Heap::adoptable`]), and only
+// the lock's holder touches it.
+unsafe impl Send for AdoptedHeap {}
+
+impl Adoption {
+    /// `heap`, whose job is done and which [`Heap::adoptable`] accepts,
+    /// with its result `root`, of which the job's owner comes along.
+    pub(crate) fn new(root: Value, heap: Heap) -> Arc<Self> {
+        Arc::new(Self { root: root.bits(), heap: Mutex::new(Some(AdoptedHeap(Box::new(heap)))) })
+    }
+}
+
+impl Drop for Adoption {
+    fn drop(&mut self) {
+        // Never decoded: the result and the rest of the job's heap go
+        // together, as a done job's heap does.
+        if let Some(AdoptedHeap(heap)) = self.heap.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            drop(heap);
+        }
+    }
 }
 
 /// A word of an object other threads' heaps may name, holding one owner of
@@ -385,6 +424,7 @@ impl std::fmt::Debug for PortableValue {
             Self::StdStream(s) => write!(f, "StdStream({:?})", s.kind),
             Self::UnsentStream => write!(f, "UnsentStream"),
             Self::Shared(w) => write!(f, "Shared({:#x})", w.0),
+            Self::Adopted(a) => write!(f, "Adopted({:#x})", a.root),
         }
     }
 }
@@ -424,6 +464,7 @@ impl PartialEq for PortableValue {
             (Self::StdStream(a), Self::StdStream(b)) => a == b,
             (Self::UnsentStream, Self::UnsentStream) => true,
             (Self::Shared(a), Self::Shared(b)) => a.0 == b.0,
+            (Self::Adopted(a), Self::Adopted(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -1944,6 +1985,17 @@ fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
         // counted it ([`Heap::rc_owe`]), as a fresh copy starts with none.
         PortableValue::Shared(w) => {
             let v = Value::from(w.into_raw());
+            heap.rc_owe(v);
+            Ok(v)
+        }
+        // The job's owner of its result comes along, as a shared word's
+        // does.
+        PortableValue::Adopted(a) => {
+            let Some(AdoptedHeap(done)) = a.heap.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return Err(ThreadErrorTag::JoinFailed);
+            };
+            heap.absorb(*done);
+            let v = Value::from(a.root);
             heap.rc_owe(v);
             Ok(v)
         }

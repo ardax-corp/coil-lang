@@ -330,7 +330,8 @@ A site whose function returns a heap object (an enum such as
 `Tree::Node(f(a), f(b))`, a tuple, a class, a string, a collection) forks like
 any other (`ParForkSite::heap_result` records it). Its arms allocate on their
 jobs' own heaps, which free what dies there; what an arm returns crosses to
-the spawner by pointer ([send-sync.md](send-sync.md)). A worker that finds the pool full
+the spawner with the arm's heap, which the joiner's takes over, or else by
+pointer ([memory.md](memory.md), [send-sync.md](send-sync.md)). A worker that finds the pool full
 runs the function on its own thread (`thread_par_room`). A heap-building
 counted loop forks the same way (`LoopParSite::heap_values`). On binary_trees
 (4 cores, Nov 2026) this runs in 0.29 s against 0.36 s sequential; leaving the
