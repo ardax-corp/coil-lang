@@ -29,3 +29,7 @@
       (remat x))
 (rule (simplify x @ (f64const _ _))
       (remat x))
+;; Coil: a stack slot's address is one `lea` from the frame: take it again
+;; in each block rather than hold it (or spill it) across a loop.
+(rule (simplify x @ (stack_addr _ _ _))
+      (remat x))
