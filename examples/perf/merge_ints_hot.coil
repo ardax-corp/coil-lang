@@ -1,0 +1,77 @@
+// CPU: a bottom-up merge sort of 200 000 ints between two buffers. The
+// merge loop indexes both buffers: their views are taken once, before the
+// loop, with no test of the object's kind that would cost the loop
+// registers (#3290).
+use io::sync::println;
+use string::format;
+
+fn merge_into(Vec<int> src, Vec<int> dst, int lo, int mid, int hi) -> int {
+    let k = lo;
+    let a = lo;
+    let b = mid;
+    while a < mid && b < hi {
+        if src[b] < src[a] {
+            dst[k] = src[b];
+            b = b + 1;
+        } else {
+            dst[k] = src[a];
+            a = a + 1;
+        }
+        k = k + 1;
+    }
+    while a < mid {
+        dst[k] = src[a];
+        a = a + 1;
+        k = k + 1;
+    }
+    while b < hi {
+        dst[k] = src[b];
+        b = b + 1;
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn min_int(int a, int b) -> int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn main() {
+    let n = 200000;
+    let a: Vec<int> = Vec::with_capacity(n);
+    let b: Vec<int> = Vec::with_capacity(n);
+    let x = 12345;
+    let i = 0;
+    while i < n {
+        x = (x * 16807) % 2147483647;
+        a.push(x);
+        b.push(x);
+        i = i + 1;
+    }
+    let in_a = true;
+    let width = 1;
+    while width < n {
+        let pos = 0;
+        while pos < n {
+            let mid = min_int(pos + width, n);
+            let hi = min_int(pos + width + width, n);
+            if in_a {
+                merge_into(a, b, pos, mid, hi);
+            } else {
+                merge_into(b, a, pos, mid, hi);
+            }
+            pos = hi;
+        }
+        in_a = !in_a;
+        width = width + width;
+    }
+    let s = if in_a {
+        a
+    } else {
+        b
+    };
+    let _ = println(format("%i %i %i", s[0], s[n / 2], s[n - 1]));
+}

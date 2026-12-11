@@ -1292,23 +1292,33 @@ impl Slab {
         };
         let chunks = &self.chunks;
         let mut tally = |addr: u64, k: usize| {
-            if let Some(i) = position(chunks, addr) {
+            let i = position(chunks, addr);
+            if let Some(i) = i {
                 free[i] += k;
             }
+            i
         };
         for class in &self.free {
             for p in &class.slots {
                 tally(p.as_ptr() as u64, 1);
             }
         }
+        // Each nursery class's freed slots in list order, with their chunk:
+        // a relink below then reads no link again. The list runs through
+        // memory in the order the slots were freed, so a walk of it misses
+        // the cache on most slots (#3291).
+        let mut young_free: Vec<Vec<(u64, usize)>> = Vec::with_capacity(self.young.len());
         for class in &self.young {
             let b = self.bumps[class.cursor];
+            let mut list = Vec::new();
             let mut p = b.free;
             while p != 0 {
-                tally(p, 1);
+                let i = tally(p, 1);
+                list.push((p, i.unwrap_or(usize::MAX)));
                 // SAFETY: a freed nursery slot links the next at `FREE_LINK`.
                 p = unsafe { *((p + FREE_LINK) as *const u64) };
             }
+            young_free.push(list);
             if b.next < b.end {
                 tally(b.next, ((b.end - b.next) / u64::from(class.key.0)) as usize);
             }
@@ -1357,7 +1367,7 @@ impl Slab {
             class.slots.retain(|p| !gone(p.as_ptr() as u64));
             class.low_water = class.low_water.min(class.slots.len());
         }
-        for class in &mut self.young {
+        for (k, class) in self.young.iter_mut().enumerate() {
             class.used.retain(|&i| !empty[i]);
             class.spare.retain(|&i| !empty[i]);
             let b = &mut self.bumps[class.cursor];
@@ -1366,22 +1376,31 @@ impl Slab {
                 b.next = 0;
                 b.end = 0;
             }
-            // Relink the freed slots that are left, in their order.
-            let mut keep = Vec::new();
-            let mut p = b.free;
-            while p != 0 {
-                if !gone(p) {
-                    keep.push(p);
-                }
-                // SAFETY: a freed nursery slot links the next at
-                // `FREE_LINK`; no page has gone yet.
-                p = unsafe { *((p + FREE_LINK) as *const u64) };
+            // Unlink the freed slots that go, keeping the others' order:
+            // only a kept slot whose next one went is written.
+            let list = &young_free[k];
+            let going = |&(_, i): &(u64, usize)| i != usize::MAX && empty[i];
+            if !list.iter().any(going) {
+                continue;
             }
-            b.free = 0;
-            for &p in keep.iter().rev() {
-                // SAFETY: a freed slot of this class, kept.
-                unsafe { *((p + FREE_LINK) as *mut u64) = b.free };
-                b.free = p;
+            let mut prev: Option<usize> = None;
+            for j in 0..list.len() {
+                if going(&list[j]) {
+                    continue;
+                }
+                match prev {
+                    None => b.free = list[j].0,
+                    // SAFETY: a freed slot of this class, kept; no page
+                    // has gone yet.
+                    Some(q) if q + 1 != j => unsafe { *((list[q].0 + FREE_LINK) as *mut u64) = list[j].0 },
+                    Some(_) => {}
+                }
+                prev = Some(j);
+            }
+            match prev {
+                None => b.free = 0,
+                Some(q) if q + 1 != list.len() => unsafe { *((list[q].0 + FREE_LINK) as *mut u64) = 0 },
+                Some(_) => {}
             }
         }
         for i in (0..n).filter(|&i| empty[i]) {
@@ -1845,6 +1864,35 @@ mod tests {
         assert_eq!(uniq.len(), again.len());
         // The released chunks were carved again, not new ones mapped.
         assert!(slab.chunk_count() <= 11, "{} chunks", slab.chunk_count());
+    }
+
+    /// A release takes the slots of the chunks it gives back off the
+    /// nursery free list and keeps every other freed slot on it, however
+    /// the two are interleaved (#3291: the relink reads no link again).
+    #[cfg(unix)]
+    #[test]
+    fn a_release_keeps_the_other_freed_nursery_slots() {
+        let mut slab = Slab::new();
+        let layout = Layout::from_size_align(32, 8).unwrap();
+        let per_chunk = CHUNK / 32;
+        let slots: Vec<NonNull<u8>> = (0..per_chunk * 3).map(|_| slab.alloc_young(layout)).collect();
+        let (a, b) = (&slots[..per_chunk], &slots[per_chunk..per_chunk * 2]);
+        // All of the first chunk and every other slot of the second,
+        // freed alternately; the third chunk stays in use.
+        let mut kept: Vec<usize> = Vec::new();
+        for k in 0..per_chunk {
+            slab.free_young(a[k]);
+            if k % 2 == 1 {
+                slab.free_young(b[k]);
+                kept.push(b[k].as_ptr() as usize);
+            }
+        }
+        assert_eq!(slab.release_empty_chunks(), CHUNK);
+        // The next allocations take exactly the second chunk's freed slots.
+        let mut again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
+        again.sort_unstable();
+        kept.sort_unstable();
+        assert_eq!(again, kept);
     }
 
     #[cfg(unix)]
