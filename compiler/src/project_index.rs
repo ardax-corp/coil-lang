@@ -81,9 +81,21 @@ impl ProjectIndex {
     /// Typecheck the module graph from `entry` and refresh indexed sources
     /// for **discovered** files only.
     pub fn typecheck_entry(&mut self, entry: &Path) -> Vec<(PathBuf, Vec<Message>)> {
-        let results = self.pipeline.typecheck_project(entry);
+        self.typecheck_entry_unless(entry, &|| false)
+            .expect("a typecheck that is never cancelled finishes")
+    }
+
+    /// [`Self::typecheck_entry`], abandoned when `cancelled` says so between
+    /// modules (see [`Pipeline::typecheck_project_unless`]). `None` when
+    /// cancelled: the symbol index keeps the last finished check's files.
+    pub fn typecheck_entry_unless(
+        &mut self,
+        entry: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<(PathBuf, Vec<Message>)>> {
+        let results = self.pipeline.typecheck_project_unless(entry, cancelled)?;
         self.reindex_discovered();
-        results
+        Some(results)
     }
 
     pub fn upsert_file(&mut self, path: PathBuf, source: String) {
@@ -277,6 +289,32 @@ mod tests {
             "resolve_definition should return helper's def, got: {resolved:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rechecks_reuse_parses_and_a_cancelled_check_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("coil-project-index-recheck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_project(
+            &dir,
+            &[
+                ("main.coil", "use util::{twice};\nfn main() { let x: string = twice(1); }\n"),
+                ("util.coil", "fn twice(int n) -> int { return n * 2; }\n"),
+            ],
+        );
+        let main = dir.join("main.coil");
+        let mut index = ProjectIndex::with_roots(dir.clone(), vec![PathBuf::from(".")]);
+        let errors = |results: &[(PathBuf, Vec<Message>)]| -> usize { results.iter().map(|(_, m)| m.len()).sum() };
+        let first = index.typecheck_entry(&main);
+        assert_eq!(errors(&first), 1, "{first:?}");
+        assert!(index.typecheck_entry_unless(&main, &|| true).is_none());
+        // Same text: a re-check from kept parses reports the same.
+        let again = index.typecheck_entry(&main);
+        assert_eq!(errors(&again), 1, "{again:?}");
+        index.apply_open_file(main.clone(), "use util::{twice};\nfn main() { let x: int = twice(1); }\n".into());
+        let fixed = index.typecheck_entry(&main);
+        assert_eq!(errors(&fixed), 0, "{fixed:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

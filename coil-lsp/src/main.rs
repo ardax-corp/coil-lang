@@ -351,7 +351,10 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
             match connection.receiver.recv_timeout(ANALYSIS_DEBOUNCE) {
                 Ok(message) => queue.push_back(message),
                 Err(error) if error.is_timeout() => {
-                    flush_pending_analysis(connection, &mut state)?;
+                    // A keystroke while the project is checked makes that
+                    // check stale: drop it and answer the input first.
+                    let receiver = &connection.receiver;
+                    flush_pending_analysis_unless(connection, &mut state, &|| !receiver.is_empty())?;
                 }
                 Err(_) => break,
             }
@@ -1022,8 +1025,21 @@ fn take_cancellations(queue: &mut VecDeque<Message>) -> Vec<RequestId> {
 /// Re-analyze documents edited since the last flush: completion metadata,
 /// the project typecheck, and diagnostics.
 fn flush_pending_analysis(connection: &Connection, state: &mut ServerState) -> Result<(), Box<dyn std::error::Error>> {
-    for uri in std::mem::take(&mut state.pending_analysis) {
-        let Some(document) = state.documents.get_mut(&uri) else {
+    flush_pending_analysis_unless(connection, state, &|| false)
+}
+
+/// [`flush_pending_analysis`], stopped when `cancelled` says so during a
+/// project check (input arrived that makes it stale or that should be
+/// answered first). The documents stay pending, and anything that reads the
+/// check flushes them before it does.
+fn flush_pending_analysis_unless(
+    connection: &Connection,
+    state: &mut ServerState,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pending = std::mem::take(&mut state.pending_analysis);
+    for (at, uri) in pending.iter().enumerate() {
+        let Some(document) = state.documents.get_mut(uri) else {
             continue;
         };
         let offset = document.text.len().saturating_sub(1);
@@ -1032,10 +1048,16 @@ fn flush_pending_analysis(connection: &Connection, state: &mut ServerState) -> R
         }) {
             document.last_good = Some(good);
         }
-        if let Some(path) = uri_path(&uri) {
-            timed("flush: refresh_project", || refresh_project(state, &path));
+        if let Some(path) = uri_path(uri)
+            && !timed("flush: refresh_project", || refresh_project_unless(state, &path, cancelled))
+        {
+            if trace_on() {
+                eprintln!("coil-lsp: check cancelled by new input");
+            }
+            state.pending_analysis = pending[at..].to_vec();
+            return Ok(());
         }
-        timed("flush: publish", || publish_diagnostics(connection, state, &uri))?;
+        timed("flush: publish", || publish_diagnostics(connection, state, uri))?;
     }
     Ok(())
 }
@@ -1182,16 +1204,27 @@ fn lsp_module_roots(workspace: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn refresh_project(state: &mut ServerState, entry: &Path) {
+    refresh_project_unless(state, entry, &|| false);
+}
+
+/// [`refresh_project`], abandoned when `cancelled` says so; false then.
+fn refresh_project_unless(state: &mut ServerState, entry: &Path, cancelled: &dyn Fn() -> bool) -> bool {
     let Some(index) = state.project_index.as_mut() else {
-        return;
+        return true;
     };
     for (uri, document) in &state.documents {
         if let Some(path) = uri_path(uri) {
             index.apply_open_file(path, document.text.clone());
         }
     }
-    state.last_typecheck = timed("typecheck_entry", || index.typecheck_entry(entry));
+    let Some(results) = timed("typecheck_entry", || index.typecheck_entry_unless(entry, cancelled)) else {
+        // The checker is incomplete: the next reader re-runs the check.
+        state.last_entry = None;
+        return false;
+    };
+    state.last_typecheck = results;
     state.last_entry = Some(entry.to_path_buf());
+    true
 }
 
 fn project_diagnostics(state: &ServerState, uri: &Uri, document: &Document) -> Vec<Diagnostic> {

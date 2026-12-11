@@ -315,13 +315,32 @@ impl Pipeline {
     ///
     /// Bind roots with [`Self::bind_project_root`].
     pub fn typecheck_project(&mut self, file: &Path) -> Vec<(PathBuf, Vec<Message>)> {
+        self.typecheck_project_unless(file, &|| false)
+            .expect("a typecheck that is never cancelled finishes")
+    }
+
+    /// [`Self::typecheck_project`], abandoned as soon as `cancelled` says so
+    /// between modules (an editor drops a check that new edits made stale).
+    /// `None` when cancelled; the checker is then incomplete until the next
+    /// typecheck.
+    pub fn typecheck_project_unless(
+        &mut self,
+        file: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<(PathBuf, Vec<Message>)>> {
         self.reset_compiler();
         self.reset_session();
         self.sync_host_caps();
         self.entry_file = Some(file.to_path_buf());
         self.enqueue_file(file.to_path_buf());
         self.discover_all();
+        if cancelled() {
+            return None;
+        }
         self.expand_user_macros();
+        if cancelled() {
+            return None;
+        }
 
         let mut results = Vec::new();
         // Discovery drops files that fail to parse from the worklist; still
@@ -337,7 +356,7 @@ impl Pipeline {
             let (file, _, msg) = self.import_cycle_error(&cycle);
             self.compiler_lazy_mut().push_message(msg.clone());
             results.push((file, vec![msg]));
-            return results;
+            return Some(results);
         }
         let signal_handlers = self.ast_cache.iter().any(|(path, cached)| {
             crate::macros::embedded_module(path).is_none()
@@ -345,6 +364,9 @@ impl Pipeline {
         });
         self.compiler_lazy_mut().set_program_signal_handlers(signal_handlers);
         for item in self.worklist_in_dependency_order() {
+            if cancelled() {
+                return None;
+            }
             // Importers of an unparsable module would only report cascades
             // ("non-class type") from its missing decls; wait for the fix.
             let dep_broken = self
@@ -378,7 +400,7 @@ impl Pipeline {
                 .collect();
             results.push((item.file, messages));
         }
-        results
+        Some(results)
     }
 
     /// Project directory (cwd unless [`Self::bind_project_root`] set another).
