@@ -1182,6 +1182,99 @@ fn sized_int_vecs_pass_as_packed_c_arrays() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn readonly_struct_fields_lend_data_for_the_call() {
+    // #3272: `readonly` fields of an extern struct are C pointers to data
+    // the call lends (a record, `Vec`s of structs, sized ints, bytes,
+    // floats and strings; an empty `Vec` is `NULL`), passed by pointer, by
+    // value and in a `readonly Vec`; `mut` writes back the other fields and
+    // keeps the lent ones. Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-lend-fields", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = dir.join("libsum.so");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(manifest.join("examples/sum.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("ffi.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Point {{\n    x: int32,\n    y: int32,\n}};\n\
+             extern struct Tail {{\n    k: int32,\n}};\n\
+             extern struct Info {{\n    origin: readonly Point,\n    pts: readonly Vec<Point>,\n    npts: int,\n    code: readonly Vec<uint32>,\n    ncode: int,\n    names: readonly Vec<string>,\n    nnames: int,\n    bytes: readonly Vec<byte>,\n    nbytes: int,\n    fl: readonly Vec<float32>,\n    nfl: int,\n    next: readonly Vec<Tail>,\n}};\n\
+             extern \"sum\" {{\n    fn info_digest(readonly Info i) -> int;\n    fn info_digest_val(Info i) -> int;\n    fn info_sum(readonly Vec<Info> v, int n) -> int;\n    fn info_touch(mut Info i);\n}}\n\
+             fn info(Vec<Tail> next) -> Info {{\n  let b: Vec<byte> = [7, 8];\n  let f: Vec<float32> = [1.5, 2.5];\n\
+               return {{ origin: {{ x: 1, y: 2 }}, pts: [{{ x: 10, y: 20 }}, {{ x: 30, y: 40 }}], npts: 2, code: [4000000000, 5], ncode: 2, names: [\"ab\", \"cde\"], nnames: 2, bytes: b, nbytes: 2, fl: f, nfl: 2, next: next }};\n}}\n\
+             fn main() {{\n  let i = info([]);\n  let j = info([{{ k: 50 }}]);\n\
+               let a = info_digest(i);\n  let v = info_digest_val(i);\n  let s = info_sum(Vec::from([i, j]), 2);\n  info_touch(mut i);\n\
+               let _ = println(format(\"%i %i %i %i %i %i\", a, v, info_digest(j), s, i.npts, i.code.len()));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "4000000131 4000000131 4000000182 8000000313 102 2\n",
+            "{engine:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn c_function_pointers_are_called() {
+    // #3272: `extern fn(...)` types: a `ptr` cast to one, an extern result
+    // typed as one, an inline one; ints, a narrow int, a float, `void`, a
+    // struct by value and a `readonly Vec<string>`. Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-fn-ptrs", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = dir.join("libsum.so");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(manifest.join("examples/sum.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("ffi.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Point {{\n    x: int32,\n    y: int32,\n}};\n\
+             type Add3 = extern fn(int a, int32 b, int32 c) -> int;\n\
+             type Half = extern fn(float x) -> float;\n\
+             type Hit = extern fn();\n\
+             type Area = extern fn(Point p) -> int;\n\
+             type Names = extern fn(readonly Vec<string> names, int n) -> int;\n\
+             extern \"sum\" {{\n    fn fp_lookup(string name) -> ptr;\n    fn fp_hit_count() -> int;\n    #[symbol(\"fp_lookup\")]\n    fn fp_find(string name) -> Add3;\n}}\n\
+             fn main() {{\n  let add = fp_lookup(\"add3\") as Add3;\n  let half: extern fn(float x) -> float = fp_lookup(\"half\") as Half;\n\
+               let hit = fp_lookup(\"hit\") as Hit;\n  let area = fp_lookup(\"area\") as Area;\n  let names = fp_lookup(\"names\") as Names;\n\
+               hit();\n  hit();\n  let p: Point = {{ x: 6, y: 7 }};\n  let ns: Vec<string> = [\"ab\", \"cde\"];\n\
+               let _ = println(format(\"%i %i %v %i %i %i\", fp_find(\"add3\")(1, 2, 3), add(40, 1, 1), half(5.0), area(p), names(ns, 2), fp_hit_count()));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "6 42 2.5 42 5 2\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 #[test]
 fn yield_from_runs_in_native_generator_bodies() {
     // `outer`, `relay` and `talk` delegate natively: values, sends passed

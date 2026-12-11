@@ -3915,15 +3915,19 @@ impl CAbi {
 /// homogeneous float aggregate, its register type (AArch64: one `d`
 /// register per `double` field, one `s` per C `float`). `None`: a field a direct call does not place (a string, a
 /// pointer, a callback) or an empty struct.
+/// Whether a flattened `extern struct` field is a number or bool, which the
+/// runtime packs for a direct call without allocating.
+fn c_plain_field(t: u32) -> bool {
+    use common::tag;
+    matches!(t, tag::INT | tag::FLOAT | tag::FLOAT32 | tag::BOOL | tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32 | tag::UINT64)
+}
+
 fn c_struct_shape(st: &compiler::native_mir::MirCStruct) -> Option<(Vec<Type>, Option<Type>)> {
     use common::tag;
     if st.size == 0 || st.fields.is_empty() {
         return None;
     }
-    let plain = |t: u32| {
-        matches!(t, tag::INT | tag::FLOAT | tag::FLOAT32 | tag::BOOL | tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32 | tag::UINT64)
-    };
-    if !st.fields.iter().all(|&(_, t)| plain(t)) {
+    if !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
         return None;
     }
     let is_float = |t: u32| matches!(t, tag::FLOAT | tag::FLOAT32);
@@ -4060,7 +4064,13 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
                     tag::STRUCT_REF => FFI_STRUCTS_ONE | FFI_STRUCTS_CONST,
                     _ => FFI_STRUCTS_ONE,
                 };
-                CArg::Ptr(machine::native::ffi_arg_structs(id, sig.struct_layout(id)?.size, flags))
+                // The runtime packs numbers and bools here; a struct with a
+                // pointer, string or lending field goes through its call.
+                let st = sig.struct_layout(id)?;
+                if !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
+                    return None;
+                }
+                CArg::Ptr(machine::native::ffi_arg_structs(id, st.size, flags))
             }
             (tag::PTR, _) => CArg::Ptr(FFI_ARG_PTR),
             (tag::CALLBACK, aux) => CArg::Callback(aux),
@@ -10493,9 +10503,12 @@ impl<'a> Lower<'a> {
     /// with no address: its result word.
     fn runtime_extern_call(&mut self, f: &MirFunc, dest: ValueId, sig: &compiler::native_mir::MirExternSig, args: &[ValueId]) -> cranelift_codegen::ir::Value {
         self.runtime_ffi = true;
-        let words: Vec<ValueId> = args.iter().take(2).chain(args.iter().skip(3)).copied().collect();
-        let tags: Vec<i64> = sig.variadic.iter().flatten().map(|&t| i64::from(t)).collect();
-        let operand = (words.len() as u64 - 2) | if sig.variadic.is_some() { 1 << 16 } else { 0 };
+        // A call through a C function pointer (#3272): `0`, the address and
+        // the arguments, then its signature's tags.
+        let at = sig.symbol.is_empty();
+        let words: Vec<ValueId> = if at { args.iter().take(1).chain(args.iter().skip(2)).copied().collect() } else { args.iter().take(2).chain(args.iter().skip(3)).copied().collect() };
+        let tags: Vec<i64> = if at { sig.params.iter().chain([&sig.ret]).map(|&t| i64::from(t)).collect() } else { sig.variadic.iter().flatten().map(|&t| i64::from(t)).collect() };
+        let operand = (words.len() as u64 - 2) | if sig.variadic.is_some() { 1 << 16 } else { 0 } | if at { common::FFI_CALL_AT } else { 0 };
         let o = self.b.ins().iconst(types::I64, i64::from(common::FFI_OP_CALL));
         let x = self.b.ins().iconst(types::I64, operand as i64);
         let p = self.words_slot_consts(f, &words, &tags);

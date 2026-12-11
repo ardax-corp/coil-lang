@@ -1,0 +1,10 @@
+// @expected E0119 — a call through a C function pointer passes every
+// argument: a C function cannot be applied in part.
+type Add = extern fn(int a, int b) -> int;
+
+fn call(ptr p) -> int {
+    let add = p as Add;
+    return add(1);
+}
+
+fn main() {}

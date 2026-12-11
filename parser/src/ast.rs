@@ -157,6 +157,9 @@ pub enum FnTypeSpelling {
     Arrow,
     /// `fn(T x) -> R`.
     Fn,
+    /// `extern fn(T x) -> R`: a C function pointer, not a coil function
+    /// value. A `void` one is written with no `->` (its `ret` is `()`).
+    Extern,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1710,6 +1713,17 @@ impl<'a> Display for Expression<'a> {
                 ),
                 other => write!(f, "fn({}) -> {}", other, ret.1),
             },
+            // `extern fn(int32 a) -> int32`; a `void` one has no `->`.
+            Self::TypeFn { params, ret, spelling: FnTypeSpelling::Extern } => {
+                let params = match params.1.as_ref() {
+                    Self::Fragment(items) => items.iter().map(|p| p.1.to_string()).collect::<Vec<_>>().join(", "),
+                    other => other.to_string(),
+                };
+                match ret.1.as_ref() {
+                    Self::Tuple(items) if items.is_empty() => write!(f, "extern fn({params})"),
+                    r => write!(f, "extern fn({params}) -> {r}"),
+                }
+            }
             Self::DeriveDecl {
                 docs,
                 name,

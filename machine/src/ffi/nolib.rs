@@ -51,6 +51,11 @@ impl PreparedCall {
     pub fn address(&self) -> u64 {
         0
     }
+
+    /// No C function to call.
+    pub fn at(&self, _addr: u64) -> PreparedCall {
+        PreparedCall { cif: Cif(()) }
+    }
 }
 
 pub struct InvokeContext;

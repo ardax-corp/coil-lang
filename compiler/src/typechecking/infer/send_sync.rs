@@ -132,7 +132,7 @@ impl Checker {
             Ty::Readonly(inner) => self.thread_safety_in(prop, inner, walk),
             Ty::Con(name) => {
                 let lower = name.to_ascii_lowercase();
-                if matches!(lower.as_str(), "stream" | "thread" | "coroutine" | "library" | "root" | "weak" | "ptr") {
+                if matches!(lower.as_str(), "stream" | "thread" | "coroutine" | "library" | "root" | "weak" | "ptr") || name.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX) {
                     return fail(NotThreadSafeWhy::Resource);
                 }
                 if matches!(lower.as_str(), "fn" | "polyfn") {

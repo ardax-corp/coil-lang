@@ -118,6 +118,9 @@ pub(crate) struct FfiState {
     /// executable's own table (handle `i + 1`), with the address of each
     /// function declared on them (its id).
     pub(crate) linked: Vec<(&'static crate::ffi::StaticLibrary, Vec<usize>)>,
+    /// The calls through C function pointers (#3272) by their signature's
+    /// tags (the parameters', then the result's): each one's CIF, made once.
+    pub(crate) at_calls: std::collections::HashMap<Vec<u32>, crate::ffi::PreparedCall>,
 }
 
 impl Runtime {

@@ -1,0 +1,5 @@
+// @expected E0403 — a C function pointer type takes no callback
+// parameter: declare that C function in an `extern` block.
+type Each = extern fn(fn(int x) -> int cb, int n) -> int;
+
+fn main() {}

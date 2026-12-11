@@ -578,3 +578,69 @@ void ints_neg_i16(int16_t *w, int64_t n) {
 void ints_bump_u8(uint8_t *w, int64_t n) {
     for (int64_t i = 0; i < n; i++) w[i] = (uint8_t)(w[i] + 1);
 }
+
+/* #3272: struct fields that lend coil data for the call. */
+typedef struct {
+    int32_t k;
+} Tail;
+
+typedef struct {
+    const Point *origin;
+    const Point *pts;
+    int64_t npts;
+    const uint32_t *code;
+    int64_t ncode;
+    const char *const *names;
+    int64_t nnames;
+    const uint8_t *bytes;
+    int64_t nbytes;
+    const float *fl;
+    int64_t nfl;
+    const Tail *next;
+} Info;
+
+int64_t info_digest(const Info *info) {
+    int64_t s = info->origin->x + info->origin->y;
+    for (int64_t i = 0; i < info->npts; i++) s += info->pts[i].x + info->pts[i].y;
+    for (int64_t i = 0; i < info->ncode; i++) s += info->code[i];
+    for (int64_t i = 0; i < info->nnames; i++) s += (int64_t)strlen(info->names[i]);
+    for (int64_t i = 0; i < info->nbytes; i++) s += info->bytes[i];
+    float f = 0;
+    for (int64_t i = 0; i < info->nfl; i++) f += info->fl[i];
+    s += (int64_t)f;
+    s += info->next ? info->next->k : -1;
+    return s;
+}
+
+int64_t info_digest_val(Info info) { return info_digest(&info); }
+
+int64_t info_sum(const Info *infos, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += info_digest(&infos[i]);
+    return s;
+}
+
+void info_touch(Info *info) { info->npts += 100; }
+
+/* #3272: C function pointers called from coil. */
+static int64_t fp_add3(int64_t a, int32_t b, int32_t c) { return a + b + c; }
+static double fp_half(double x) { return x / 2; }
+static int64_t fp_hits = 0;
+static void fp_hit(void) { fp_hits++; }
+static int64_t fp_area(Point p) { return (int64_t)p.x * p.y; }
+static int64_t fp_names(const char *const *names, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += (int64_t)strlen(names[i]);
+    return s;
+}
+
+void *fp_lookup(const char *name) {
+    if (strcmp(name, "add3") == 0) return (void *)fp_add3;
+    if (strcmp(name, "half") == 0) return (void *)fp_half;
+    if (strcmp(name, "hit") == 0) return (void *)fp_hit;
+    if (strcmp(name, "area") == 0) return (void *)fp_area;
+    if (strcmp(name, "names") == 0) return (void *)fp_names;
+    return NULL;
+}
+
+int64_t fp_hit_count(void) { return fp_hits; }

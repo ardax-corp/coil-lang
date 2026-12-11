@@ -651,6 +651,16 @@ impl<'pratt> Pratt<'pratt> {
                 .map_with(|(params, ret), e| {
                     (e.span(), Box::new(Expression::TypeFn { params, ret, spelling: FnTypeSpelling::Fn }))
                 });
+            // `extern fn(T x) -> R`: a C function pointer (#3272); no `->` is
+            // a `void` one.
+            let extern_fn_type = keyword!("extern")
+                .ignore_then(keyword!("fn"))
+                .ignore_then(self.fn_type_params(type_ann.clone()))
+                .then(op!("->").ignore_then(type_ann.clone()).or_not())
+                .map_with(|(params, ret), e| {
+                    let ret = ret.unwrap_or_else(|| (e.span(), Box::new(Expression::Tuple(Vec::new()))));
+                    (e.span(), Box::new(Expression::TypeFn { params, ret, spelling: FnTypeSpelling::Extern }))
+                });
             // `readonly T` qualifies the atom it prefixes, so
             // `readonly P -> int` is `(readonly P) -> int`.
             let readonly_type = recursive(|readonly_type| {
@@ -658,7 +668,7 @@ impl<'pratt> Pratt<'pratt> {
                     .ignore_then(choice((readonly_type, fn_sig_type.clone(), base_atom.clone())))
                     .map_with(|inner, e| (e.span(), Box::new(Expression::Readonly(inner))))
             });
-            choice((readonly_type, fn_sig_type, base_atom))
+            choice((extern_fn_type, readonly_type, fn_sig_type, base_atom))
                 .then(op!("->").ignore_then(type_ann.clone()).or_not())
                 .map_with(|(lhs, rhs), e| match rhs {
                     Some(ret) => (

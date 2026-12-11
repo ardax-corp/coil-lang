@@ -4798,6 +4798,8 @@ pub enum FfiType {
     /// `Vec<intN>`: a packed C array of a sized integer, by its
     /// [`common::tag::INTS`] aux (element tag, `readonly` bit).
     Ints(u32),
+    /// `readonly Vec<string>`: a `const char *const *` (#3272).
+    Strings,
     /// A fixed-size C array `elem[len]` in an `extern struct` field: the
     /// element's tag (a number or bool) and the length. Its value is a
     /// coil `[T; len]`.
@@ -4831,6 +4833,7 @@ impl FfiType {
             x if x == t::STRUCT_REF => Self::StructRef(aux),
             x if x == t::STRUCT_MUT => Self::StructMut(aux),
             x if x == t::INTS => Self::Ints(aux),
+            x if x == t::STRINGS => Self::Strings,
             x if x == t::ARRAY => {
                 let (elem, len) = common::decode_array_aux(aux);
                 Self::Array(elem, len)
@@ -4866,6 +4869,7 @@ impl FfiType {
             Self::StructRef(_) => t::STRUCT_REF,
             Self::StructMut(_) => t::STRUCT_MUT,
             Self::Ints(_) => t::INTS,
+            Self::Strings => t::STRINGS,
             Self::Array(..) => t::ARRAY,
         }
     }

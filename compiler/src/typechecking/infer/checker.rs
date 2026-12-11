@@ -283,6 +283,7 @@ impl Checker {
             extern_variadic_nfixed: HashMap::new(),
             extern_const_bytes: HashMap::new(),
             extern_mut_params: HashMap::new(),
+            extern_fn_types: HashMap::new(),
             extern_callbacks: HashMap::new(),
             module_extern_callbacks: HashMap::new(),
             variadic_call_arg_tags: HashMap::new(),
@@ -1612,6 +1613,7 @@ impl Checker {
         matches!(name, "unit" | "()" | "never" | "Self")
             // The FFI scalars are opaque `Con`s by name.
             || name == crate::typechecking::ty::FFI_PTR
+            || name.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX)
             || crate::typechecking::ty::FFI_INTS.contains(&name)
             || self.type_param_names_seen.contains(name)
             || self.resolve_class_key(name).is_some()
@@ -2912,6 +2914,7 @@ impl Checker {
                 let ret_ty = self.infer(ret);
                 Ty::Fun(Box::new(arg_ty), Box::new(ret_ty))
             }
+            Expression::TypeFn { params, ret, spelling: parser::ast::FnTypeSpelling::Extern } => self.extern_fn_ty(params, ret),
             Expression::TypeFn { params, ret, .. } => self.parse_fn_type(params, ret),
 
             Expression::Noop(_)
@@ -4203,6 +4206,7 @@ impl Checker {
                 let id = self.ffi_type_tag_from_output(t).map_or(0, |(_, id)| id);
                 crate::typechecking::ty::vec_app_ty(self.c_struct_record_ty(id, 0))
             }
+            Some(common::tag::STRINGS) => readonly_ty(crate::typechecking::ty::vec_app_ty(string())),
             // A packed array of sized integers: a `Vec<int>`.
             Some(common::tag::INTS) => {
                 let vec = crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::int());
@@ -4398,8 +4402,36 @@ impl Checker {
                     self.extern_callbacks.insert(decl.name.to_string(), callbacks);
                 }
             }
+            // A struct whose `readonly` fields lend data cannot come back
+            // from C: the call cannot make a `Vec` of a C pointer (#3272).
+            if let Expression::Fragment(items) = decl.args.1.as_ref() {
+                for item in items {
+                    if let Expression::Argument { ty: Some(t), .. } = item.1.as_ref()
+                        && let Some((common::tag::STRUCTS, id)) = self.ffi_type_tag_from_output(t)
+                        && self.c_struct_lends(id, 0)
+                    {
+                        let _ = self.error_with_help(
+                            ErrorCode::InvalidFfiType,
+                            "A `Vec` of a struct with `readonly` pointer fields is not written back".to_string(),
+                            t.0.into_range(),
+                            Some("declare it `readonly Vec<S>`".to_string()),
+                        );
+                    }
+                }
+            }
             if let Some(r) = decl.returns.as_ref()
-                && let Some((common::tag::STRUCT_REF | common::tag::STRUCT_MUT | common::tag::CONST_STRUCTS, _)) = self.ffi_type_tag_from_output(r)
+                && let Some((common::tag::STRUCT, id)) = self.ffi_type_tag_from_output(r)
+                && self.c_struct_lends(id, 0)
+            {
+                let _ = self.error_with_help(
+                    ErrorCode::InvalidFfiType,
+                    "An extern result cannot be a struct with `readonly` pointer fields".to_string(),
+                    r.0.into_range(),
+                    Some("those fields lend coil data for a call only; return a pointer as `ptr`".to_string()),
+                );
+            }
+            if let Some(r) = decl.returns.as_ref()
+                && let Some((common::tag::STRUCT_REF | common::tag::STRUCT_MUT | common::tag::CONST_STRUCTS | common::tag::STRINGS, _)) = self.ffi_type_tag_from_output(r)
             {
                 let _ = self.error_with_help(
                     ErrorCode::InvalidFfiType,
@@ -5101,6 +5133,14 @@ impl Checker {
         self.current_expected = prev_expected;
         let src_ty = apply_ty_prune(&self.subst, &src_ty);
         let range = expr.0.into_range();
+        // A `ptr` as a C function pointer type and back (#3272): the same
+        // address word.
+        if crate::typechecking::ty::is_c_pointer_word(&src_ty)
+            && crate::typechecking::ty::is_c_pointer_word(&dst_ty)
+            && (self.extern_fn_sig(&src_ty).is_some() || self.extern_fn_sig(&dst_ty).is_some())
+        {
+            return dst_ty;
+        }
         if Self::is_byte_array_ty(&dst_ty).is_some() {
             if Self::byte_array_tys_compatible(&src_ty, &dst_ty) {
                 return dst_ty;
@@ -9543,7 +9583,23 @@ impl Checker {
         if let Some(name) = name {
             self.record_under_application(name, arg_tys.len(), &range);
         }
-        let mut current = fun_ty.clone();
+        // A C function pointer (#3272) is called as its coil function type,
+        // with an `extern` function's argument rules.
+        let ptr_fn = self.extern_fn_sig(&apply_ty_prune(&self.subst, fun_ty)).map(|s| (s.fn_ty.clone(), s.params.len()));
+        // C takes every argument at once: no partial application.
+        if let Some((_, n)) = ptr_fn
+            && arg_tys.len() != n
+            && !(n == 0 && arg_tys.len() == 1 && matches!(apply_ty_prune(&self.subst, &arg_tys[0]), ref t if *t == unit_ty()))
+        {
+            return self.error_with_help(
+                ErrorCode::GenericTypeError,
+                format!("A C function pointer of type `{}` takes {n} argument{}; this call passes {}", self.diag_ty(fun_ty), if n == 1 { "" } else { "s" }, arg_tys.len()),
+                range,
+                Some("pass every argument: a C function cannot be applied in part".to_string()),
+            );
+        }
+        let ptr_fn = ptr_fn.map(|(t, _)| t);
+        let mut current = ptr_fn.clone().unwrap_or_else(|| fun_ty.clone());
         // Nullary `f()` calls apply the implicit `unit` parameter (see
         // `seal_nullary_fun_ty` on function declarations).
         if arg_tys.is_empty() {
@@ -9571,7 +9627,7 @@ impl Checker {
                 }
             }
         }
-        let extern_call = name.is_some_and(|n| self.extern_fns.contains(n));
+        let extern_call = ptr_fn.is_some() || name.is_some_and(|n| self.extern_fns.contains(n));
         let deferred = self.rank_n_deferred.len();
         for (i, arg) in arg_tys.iter().enumerate() {
             let mut pending_constraints = Vec::new();
@@ -9896,6 +9952,7 @@ impl Checker {
                 crate::typechecking::ty::is_builtin_scalar(&n) && n != UNIT
                     || n == "void"
                     || n == crate::typechecking::ty::FFI_PTR
+                    || n.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX)
                     || crate::typechecking::ty::FFI_INTS.contains(&n.as_str())
             }
             Ty::Array { .. } | Ty::Tuple(_) | Ty::Record { .. } => true,
@@ -9920,6 +9977,7 @@ impl Checker {
                 "uint32" => (tag::UINT32, 0),
                 "uint64" => (tag::UINT64, 0),
                 "ptr" => (tag::PTR, 0),
+                n if n.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX) => (tag::PTR, 0),
                 "void" => (tag::VOID, 0),
                 _ => (tag::INT, 0),
             },
@@ -13082,6 +13140,7 @@ impl Checker {
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.parse_type_name(a)).collect();
                 self.resolve_type_projection(owner, name, &arg_tys, &ann.0.into_range())
             }
+            Expression::TypeFn { params, ret, spelling: parser::ast::FnTypeSpelling::Extern } => self.extern_fn_ty(params, ret),
             Expression::TypeFn { params, ret, .. } => self.parse_fn_type(params, ret),
             Expression::Forall { params, ty } => {
                 self.forall_type(params, |checker| checker.parse_type_name(ty))
@@ -14236,12 +14295,28 @@ impl Checker {
             // `readonly S`: a `const S *`; `readonly Vec<S>`: a packed
             // `const S *` with nothing written back (#3272); `readonly
             // Vec<int32>` a `const int32_t *`.
-            Expression::Readonly(inner) => match self.ffi_type_tag_from_output(inner)? {
-                (tag::STRUCT, id) => Some((tag::STRUCT_REF, id)),
-                (tag::STRUCTS, id) => Some((tag::CONST_STRUCTS, id)),
-                (tag::INTS, elem) => Some((tag::INTS, elem | common::INTS_CONST)),
-                _ => None,
-            },
+            Expression::Readonly(inner) => {
+                // `readonly Vec<byte>` is a `const uint8_t *`; `readonly
+                // Vec<string>` a `const char *const *` (#3272).
+                if let Expression::TypeApp { name, args } = inner.1.as_ref()
+                    && *name == "Vec"
+                    && args.len() == 1
+                {
+                    if matches!(args[0].1.as_ref(), Expression::Type("byte") | Expression::Identifier("byte")) {
+                        return Some((tag::CONST_BYTES, 0));
+                    }
+                    if self.ffi_type_tag_from_output(&args[0]) == Some((tag::STRING, 0)) {
+                        return Some((tag::STRINGS, 0));
+                    }
+                }
+                match self.ffi_type_tag_from_output(inner)? {
+                    (tag::STRUCT, id) => Some((tag::STRUCT_REF, id)),
+                    (tag::STRUCTS, id) => Some((tag::CONST_STRUCTS, id)),
+                    (tag::INTS, elem) => Some((tag::INTS, elem | common::INTS_CONST)),
+                    (tag::FLOATS32, 0) => Some((tag::FLOATS32, 0)),
+                    _ => None,
+                }
+            }
             // A `Vec` of a sized integer type is a packed C array of it (#3272).
             Expression::TypeApp { name, args }
                 if *name == "Vec"
@@ -14267,6 +14342,8 @@ impl Checker {
             // `Vec<T>` is the same heap array a `[T; N]` passes (#890).
             Expression::TypeApp { name, args } if *name == "Vec" && args.len() == 1 => Some((tag::PTR, 0)),
             Expression::Tuple(_) => Some((tag::PTR, 0)),
+            // A C function pointer (#3272): its address word.
+            Expression::TypeFn { spelling: parser::ast::FnTypeSpelling::Extern, .. } => Some((tag::PTR, 0)),
             // A C function pointer to a coil function of this type.
             Expression::TypeFn { params, ret, .. } => {
                 let params = match params.1.as_ref() {
@@ -14317,6 +14394,10 @@ impl Checker {
         }
         if name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
             return tag_from_type_name(name).map(|t| (t, 0));
+        }
+        // A `type` alias of an `extern fn(...)` type: its address word.
+        if self.type_aliases.iter().rev().find_map(|f| f.get(name)).or_else(|| self.qualified_type_aliases.get(name)).is_some_and(|t| self.extern_fn_sig(t).is_some()) {
+            return Some((tag::PTR, 0));
         }
         None
     }
@@ -14385,6 +14466,18 @@ impl Checker {
         Some(0)
     }
 
+    /// Whether struct `id`, or a struct it holds by value, has a field that
+    /// lends data for the call (#3272).
+    fn c_struct_lends(&self, id: u32, depth: u32) -> bool {
+        let Some(def) = self.c_structs.get(id as usize).filter(|_| depth < 64) else {
+            return false;
+        };
+        def.fields.iter().any(|&(_, enc)| match common::decode_tag_operand(enc) {
+            (common::tag::STRUCT, sub) => self.c_struct_lends(sub, depth + 1),
+            (t, _) => common::is_lend_field(t),
+        })
+    }
+
     fn c_struct_record_ty(&self, id: u32, depth: u32) -> Ty {
         use common::tag;
         let Some(def) = self.c_structs.get(id as usize).filter(|_| depth < 64) else {
@@ -14412,6 +14505,13 @@ impl Checker {
                     tag::STRING => string(),
                     tag::BOOL => boolean(),
                     tag::VOID => unit_ty(),
+                    // Fields that lend data for the call (#3272).
+                    tag::STRUCT_REF => readonly_ty(self.c_struct_record_ty(aux, depth + 1)),
+                    tag::CONST_STRUCTS => readonly_ty(crate::typechecking::ty::vec_app_ty(self.c_struct_record_ty(aux, depth + 1))),
+                    tag::INTS => readonly_ty(crate::typechecking::ty::vec_app_ty(int())),
+                    tag::CONST_BYTES => readonly_ty(crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::byte())),
+                    tag::FLOATS32 => readonly_ty(crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::float32())),
+                    tag::STRINGS => readonly_ty(crate::typechecking::ty::vec_app_ty(string())),
                     // int / int32 / ptr / …, treat as int at the
                     // language level (narrow C widths are ABI-only).
                     _ => int(),
@@ -14857,6 +14957,89 @@ impl Checker {
     /// The type a function type annotation names, either spelling: `A -> B`
     /// (`params` is its one parameter type) or `fn(T x, …) -> R` (`params`
     /// lists them; names are documentation only).
+    /// `extern fn(T a) -> R` (#3272): a C function pointer type, a `Con`
+    /// named by its signature as written, whose C signature
+    /// ([`ExternFnSig`]) a call through a value of it passes by.
+    fn extern_fn_ty(&mut self, params: &Output, ret: &Output) -> Ty {
+        use common::{encode_tag_operand, tag};
+        let items: Vec<&Output> = match params.1.as_ref() {
+            Expression::Fragment(items) => items.iter().collect(),
+            _ => vec![params],
+        };
+        let (mut tags, mut tys, mut shown) = (Vec::new(), Vec::new(), Vec::new());
+        for item in items {
+            let t = match item.1.as_ref() {
+                Expression::Argument { ty: Some(t), is_rest: false, .. } => t,
+                Expression::Argument { .. } => {
+                    let _ = self.error_with_help(
+                        ErrorCode::InvalidFfiType,
+                        "A C function pointer type has no `...` parameter".to_string(),
+                        item.0.into_range(),
+                        Some("declare a variadic C function in an `extern` block".to_string()),
+                    );
+                    continue;
+                }
+                _ => item,
+            };
+            self.require_ffi_type_expr(t);
+            let (tg, aux) = self.ffi_type_tag_from_output(t).unwrap_or((tag::PTR, 0));
+            if matches!(tg, tag::CALLBACK | tag::STRUCT_MUT) {
+                let _ = self.error_with_help(
+                    ErrorCode::InvalidFfiType,
+                    "A C function pointer type cannot take a callback or a `mut S` parameter".to_string(),
+                    t.0.into_range(),
+                    Some("declare that C function in an `extern` block".to_string()),
+                );
+            }
+            tags.push(encode_tag_operand(tg, aux));
+            tys.push(self.extern_param_ty(t));
+            shown.push(t.1.to_string());
+        }
+        let void = match ret.1.as_ref() {
+            Expression::Tuple(items) => items.is_empty(),
+            Expression::Type(n) | Expression::Identifier(n) => *n == UNIT,
+            _ => false,
+        };
+        let (ret_word, ret_ty) = if void {
+            (encode_tag_operand(tag::VOID, 0), unit_ty())
+        } else {
+            self.require_ffi_type_expr(ret);
+            let (tg, aux) = self.ffi_type_tag_from_output(ret).unwrap_or((tag::PTR, 0));
+            if matches!(tg, tag::STRUCT_REF | tag::STRUCT_MUT | tag::CONST_STRUCTS | tag::STRINGS | tag::CALLBACK) {
+                let _ = self.error_with_help(
+                    ErrorCode::InvalidFfiType,
+                    "A C function pointer's result cannot be `readonly`, `mut` or a callback".to_string(),
+                    ret.0.into_range(),
+                    Some("return a struct by value as `S`, or a pointer as `ptr`".to_string()),
+                );
+            }
+            let (tg, aux) = if matches!(tg, tag::STRUCTS | tag::INTS) { (tag::PTR, 0) } else { (tg, aux) };
+            let ty = match tg {
+                tag::STRUCT => self.ty_from_ffi_type_expr(ret),
+                tag::FLOAT32 => crate::typechecking::ty::float32(),
+                _ if Self::extern_sized_int(ret) => crate::typechecking::ty::int(),
+                _ => self.parse_type_name(ret),
+            };
+            (encode_tag_operand(tg, aux), ty)
+        };
+        let name = if void {
+            format!("extern fn({})", shown.join(", "))
+        } else {
+            format!("extern fn({}) -> {}", shown.join(", "), ret.1)
+        };
+        let fn_ty = Ty::fun(&tys, ret_ty);
+        self.extern_fn_types.insert(name.clone(), ExternFnSig { params: tags, ret: ret_word, fn_ty });
+        Ty::Con(name)
+    }
+
+    /// The C signature of `extern fn(...)` type `ty` (#3272), if it is one.
+    pub fn extern_fn_sig(&self, ty: &Ty) -> Option<&ExternFnSig> {
+        match crate::typechecking::ty::strip_readonly(ty) {
+            Ty::Con(n) => self.extern_fn_types.get(n),
+            _ => None,
+        }
+    }
+
     fn parse_fn_type(&mut self, params: &Output, ret: &Output) -> Ty {
         let Expression::Fragment(children) = params.1.as_ref() else {
             let param_ty = self.parse_type_name(params);
@@ -17149,14 +17332,18 @@ impl Checker {
                 if let Some((tag, aux)) = self.ffi_type_tag_from_output(fty) {
                     // A `Vec` field is a pointer word, as it was (a packed
                     // array of structs is an argument type).
+                    // A `readonly` field lends its data for the call only
+                    // (#3272): a C pointer the call makes.
+                    let readonly = matches!(fty.1.as_ref(), Expression::Readonly(_));
                     let (tag, aux) = match tag {
-                        common::tag::STRUCTS | common::tag::CONST_STRUCTS | common::tag::INTS => (common::tag::PTR, 0),
-                        common::tag::STRUCT_REF | common::tag::STRUCT_MUT => {
+                        _ if readonly && common::is_lend_field(tag) => (tag, aux),
+                        common::tag::STRUCTS | common::tag::CONST_STRUCTS | common::tag::INTS | common::tag::FLOATS32 => (common::tag::PTR, 0),
+                        common::tag::STRUCT_MUT => {
                             let _ = self.error_with_help(
                                 ErrorCode::InvalidFfiType,
-                                "A struct field cannot be `readonly S` or `mut S`".to_string(),
+                                "A struct field cannot be `mut S`".to_string(),
                                 fty.0.into_range(),
-                                Some("a field holds a nested struct by value as `S`; a pointer field is `ptr`".to_string()),
+                                Some("a field holds a nested struct by value as `S`, or points at one C only reads as `readonly S`".to_string()),
                             );
                             (common::tag::PTR, 0)
                         }
