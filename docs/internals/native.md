@@ -877,7 +877,12 @@ are loaded and the right one chosen with `select`, no branch. `ArrayLen` of a
 `hash_string` use them; a word of another kind, or a debug or rc-check
 runtime, calls `coil_native_len` / `coil_native_str_view`. Filling an array
 view of a `heapref` that is not an array (a string, an instance) records
-"no view" without calling `coil_native_view`.
+"no view" without calling `coil_native_view`. Not at the definition of a
+value the body takes an element of (`Index`, `StoreIndex`, a `VecLoop` or lane
+array): an array whose view is taken before a loop gets the plain call, as the
+test's blocks there cost the loop registers (#3290, like #3115). Where the test
+stays, its two ways meet in the state word only; the pointer and length are
+read from the view slot after.
 
 ## Inline share
 
