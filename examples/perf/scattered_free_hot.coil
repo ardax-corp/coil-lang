@@ -1,0 +1,34 @@
+// Memory: a million small objects, referenced again in a scattered order,
+// then all freed. The frees lay the nursery free list out in that order;
+// the release of empty chunks they trigger walks it once (#3291).
+use io::sync::println;
+use string::format;
+
+class P {
+    pub x: int,
+    pub y: int,
+    pub z: int,
+}
+
+fn main() {
+    let n = 1048576;
+    let ps: Vec<P> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        ps.push(new P(i % 13, 1, 2));
+        i = i + 1;
+    }
+    let order: Vec<P> = Vec::with_capacity(n);
+    let k = 0;
+    while k < n {
+        order.push(ps[(k * 40503 + 12345) % n]);
+        k = k + 1;
+    }
+    let t = 0;
+    let j = 0;
+    while j < n {
+        t = t + order[j].x;
+        j = j + 1;
+    }
+    let _ = println(format("%i", t));
+}

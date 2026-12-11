@@ -224,7 +224,11 @@ A free never looks its chunk up: `Heap::dealloc` takes the slot's class from the
 (`Layout::new::<GcData<T>>()`, the class every allocation path takes a slot of) and pushes the slot
 on that class's list (`Slab::free_in_class`). Small 8-aligned classes find their list through a
 direct index (`Slab::small`), on alloc too. The release scan's per-slot chunk lookup reuses the
-last chunk it found, since a free list runs through a few chunks in order.
+last chunk it found, since a free list runs through a few chunks in order. A nursery class's
+freed slots form a list linked through the slots, in the order they were freed, so walking it
+misses the cache on most slots after scattered frees: the scan walks each such list once,
+keeping each slot and its chunk, and takes the slots of the chunks that go off the list by
+rewriting only the links next to them (#3291).
 
 Releasing an array frees its leaf elements in place (`rc_release_elements`) instead of queuing
 one worklist entry per element, so a large array of plain objects frees without a transient
