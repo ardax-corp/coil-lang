@@ -1,0 +1,9 @@
+// @expected E0119 — `#[doc]` takes only `hidden`.
+#[doc(inline)]
+fn helper() -> int {
+    return 1;
+}
+
+fn main() {
+    let _ = helper();
+}
