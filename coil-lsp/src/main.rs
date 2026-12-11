@@ -42,6 +42,23 @@ mod docs;
 mod hover_docs;
 mod text_diff;
 
+/// `COIL_LSP_TRACE=1`: time each step to stderr.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COIL_LSP_TRACE").is_some_and(|v| v != "0"))
+}
+
+/// Run `f`, logging its wall time under `label` when tracing.
+fn timed<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    if !trace_on() {
+        return f();
+    }
+    let start = std::time::Instant::now();
+    let value = f();
+    eprintln!("coil-lsp: {label}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+    value
+}
+
 #[derive(Default)]
 struct Document {
     text: String,
@@ -365,7 +382,8 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
                     continue;
                 }
                 flush_pending_analysis(connection, &mut state)?;
-                match handle_request(&mut state, &request) {
+                let method = request.method.clone();
+                match timed(&method, || handle_request(&mut state, &request)) {
                     Ok(Some(value)) => send_response(connection, request.id, value)?,
                     // Every request needs a reply; silence hangs the client.
                     Ok(None) => send_error(
@@ -934,13 +952,15 @@ fn flush_pending_analysis(connection: &Connection, state: &mut ServerState) -> R
             continue;
         };
         let offset = document.text.len().saturating_sub(1);
-        if let Some(good) = analyze_for_completions_at(&document.text, Some(offset)) {
+        if let Some(good) = timed("flush: completion index", || {
+            analyze_for_completions_at(&document.text, Some(offset))
+        }) {
             document.last_good = Some(good);
         }
         if let Some(path) = uri_path(&uri) {
-            refresh_project(state, &path);
+            timed("flush: refresh_project", || refresh_project(state, &path));
         }
-        publish_diagnostics(connection, state, &uri)?;
+        timed("flush: publish", || publish_diagnostics(connection, state, &uri))?;
     }
     Ok(())
 }
@@ -1095,7 +1115,7 @@ fn refresh_project(state: &mut ServerState, entry: &Path) {
             index.apply_open_file(path, document.text.clone());
         }
     }
-    state.last_typecheck = index.typecheck_entry(entry);
+    state.last_typecheck = timed("typecheck_entry", || index.typecheck_entry(entry));
     state.last_entry = Some(entry.to_path_buf());
 }
 
