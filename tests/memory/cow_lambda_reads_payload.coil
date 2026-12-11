@@ -1,0 +1,62 @@
+// An `Option`'s payload handed to a lambda is the lambda's own value: a
+// lambda that only reads it needs no copy, and one that writes it (or a
+// field of it) writes a copy, leaving the payload as it was.
+use tests::assert;
+
+class Holder {
+    pub tag: int,
+    pub items: Vec<int>,
+}
+
+fn find(Vec<Holder> v, int i) -> Option<Holder> {
+    if i < v.len() {
+        return Option::Some(v[i]);
+    }
+    return Option::None;
+}
+
+test("a lambda that reads the payload sees it") {
+    let v: Vec<Holder> = [new Holder(3, [1, 2]), new Holder(4, [])];
+    let total = 0;
+    let i = 0;
+    while i < 3 {
+        total = total + find(v, i).map_or(0, fn (Holder h) => h.tag + h.items.len());
+        i = i + 1;
+    }
+    assert!(total == 9);
+}
+
+test("a lambda that writes the payload writes a copy") {
+    let v: Vec<Holder> = [new Holder(3, [1, 2])];
+    let seen = find(v, 0).map_or(0, fn (Holder h) {
+        h.tag = 10;
+        return h.tag;
+    });
+    assert!(seen == 10);
+    assert!(v[0].tag == 3);
+}
+
+test("a lambda that writes a field's vector writes a copy") {
+    let v: Vec<Holder> = [new Holder(3, [1, 2])];
+    let n = find(v, 0)
+        .map_or(
+            0,
+            fn (Holder h) {
+                let xs = h.items;
+                xs.push(7);
+                return xs.len();
+            },
+        );
+    assert!(n == 3);
+    assert!(v[0].items.len() == 2);
+    let m = find(v, 0)
+        .map_or(
+            0,
+            fn (Holder h) {
+                h.items.push(8);
+                return h.items.len();
+            },
+        );
+    assert!(m == 3);
+    assert!(v[0].items.len() == 2);
+}
