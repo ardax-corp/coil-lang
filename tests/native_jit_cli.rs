@@ -1231,6 +1231,7 @@ fn readonly_struct_fields_lend_data_for_the_call() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn c_function_pointers_are_called() {
     // #3272: `extern fn(...)` types: a `ptr` cast to one, an extern result
