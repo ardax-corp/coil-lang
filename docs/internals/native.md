@@ -708,8 +708,14 @@ driver.
 
 An `Alloc` of a fixed-size bump-allocated object (an enum variant or tuple, an enum object of
 `PRODUCT_TAG`, of 1 to 4 words, an
-instance of a class with 1 to 4 fields) does not call `coil_native_alloc` on its fast
-path. Native code loads the heap's gate (`HeapCounts::inline_gate`, closed in a steal
+instance of a class with 1 to 8 fields) does not call `coil_native_alloc` on its fast
+path. A class of 5 to 8 fields (`INSTANCE_WIDE_FIELDS`) is *wide*: its words sit in
+the tail of a slot of its own size class (`ObjInstance::wide_layout`), and its store
+is a spill whose pointer names that tail (written as the image is: `self_ptr`) and
+whose capacity is `0`, so field access takes the spill path and nothing is
+`malloc`ed or freed beside the slot. The runtime's allocation moves such an
+instance's words there too, so every wide instance takes a wide slot; a slot
+`RcReuse` kept (a narrow one) is never taken for one, nor a wide one kept. Native code loads the heap's gate (`HeapCounts::inline_gate`, closed in a steal
 epoch and under `rc-check`), and for an instance tests its type's bit in the
 finalizer types (a type with a `drop` stays old). It then bumps its size class's cursor
 (`Bump`, boxed in the slab, indexed by a class fixed for every heap), writes the slot's
