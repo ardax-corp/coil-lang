@@ -1,0 +1,130 @@
+// Scans that run in place 64 bytes a trip (four groups of 16 lanes, one
+// branch): a hit in each group and at each edge of one, a bound that cuts
+// a group, a second stream read one past the first, and the same on a
+// byte array. Expected positions come from where the text puts its hit.
+use tests::assert;
+
+fn find_byte(string s, byte b, int from) -> int {
+    let i = from;
+    while i < s.len() {
+        if s[i] == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_before(string s, byte b, int bound) -> int {
+    let i = 0;
+    while i < bound {
+        if s[i] == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pair_at(string s, byte a, byte b) -> int {
+    let i = 0;
+    while i + 1 < s.len() {
+        if s[i] == a && s[i + 1] == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_in(Vec<byte> v, byte b) -> int {
+    let i = 0;
+    while i < v.len() {
+        if v[i] == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// `n` bytes of `a`, with `x` at `at` when `at` is in range.
+fn line(int n, int at) -> string {
+    let s = "";
+    let i = 0;
+    while i < n {
+        s = s + if i == at {
+            "x"
+        } else {
+            "a"
+        };
+        i = i + 1;
+    }
+    return s;
+}
+
+test("a hit at every position of three trips is the first one") {
+    let at = 0;
+    while at < 200 {
+        let s = line(200, at);
+        assert!(find_byte(s, 120 as byte, 0) == at);
+        assert!(find_byte(s + "x", 120 as byte, 0) == at);
+        at = at + 1;
+    }
+}
+
+test("a scan from inside a group starts there") {
+    let s = line(300, 130);
+    let from = 0;
+    while from <= 130 {
+        assert!(find_byte(s, 120 as byte, from) == 130);
+        from = from + 1;
+    }
+    assert!(find_byte(s, 120 as byte, 131) == -1);
+}
+
+test("no hit runs to the end of every length") {
+    let n = 0;
+    while n < 160 {
+        assert!(find_byte(line(n, -1), 120 as byte, 0) == -1);
+        n = n + 1;
+    }
+}
+
+test("a bound that cuts a group ends the scan there") {
+    let s = line(256, 100);
+    assert!(find_before(s, 120 as byte, 100) == -1);
+    assert!(find_before(s, 120 as byte, 101) == 100);
+    assert!(find_before(s, 120 as byte, 64) == -1);
+    assert!(find_before(s, 120 as byte, 256) == 100);
+}
+
+test("a second stream one past the first stops at the end") {
+    let s = line(190, -1);
+    assert!(pair_at(s + "zq", 122 as byte, 113 as byte) == 190);
+    assert!(pair_at(s + "z", 122 as byte, 113 as byte) == -1);
+    let t = line(64, -1) + "zq" + line(70, -1);
+    assert!(pair_at(t, 122 as byte, 113 as byte) == 64);
+    let u = line(63, -1) + "zq" + line(70, -1);
+    assert!(pair_at(u, 122 as byte, 113 as byte) == 63);
+}
+
+test("a byte array scans the same") {
+    let at = 0;
+    while at < 140 {
+        let v: Vec<byte> = [];
+        let i = 0;
+        while i < 140 {
+            v.push(
+                if i == at {
+                    120 as byte
+                } else {
+                    97 as byte
+                },
+            );
+            i = i + 1;
+        }
+        assert!(find_in(v, 120 as byte) == at);
+        at = at + 7;
+    }
+}

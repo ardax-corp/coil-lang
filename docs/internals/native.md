@@ -553,6 +553,15 @@ fills first, slot 1 its block position, then each operand); native code stores t
 words in a stack slot and the helper runs the body and copies the slots back. A trap
 panics at native code's own site. `COIL_NATIVE_STATS` counts these ops.
 
+A forward `ByteScan` over string and byte-array streams whose scalars are bytes runs in
+place to its end (`scan_in_place`): one group of 16 byte lanes a trip at first, which is
+where a short scan (a field, a word) ends, and from its first miss four groups a trip
+(64 bytes, one branch on the or of their masks) while they fit before the bound and in
+every stream, a limit found once at that miss. Fewer than 16 lanes left are tested one
+at a time. Only a scan whose scalar is no byte or whose stream is neither takes the
+runtime kernel, which costs a call and a lane frame (about 600 instructions) before its
+first byte.
+
 A reduce (with or without stores into word arrays), a store map and a push compile to
 native loops (`native_reduce`, `native_store`, `native_push` in `coil-native/src/lib.rs`) over two
 layouts: `int` / `float` word arrays, and packed bytes, where a map or push stores

@@ -8,9 +8,10 @@ vectorises them.
 
 The work happened on the feature branch `feature/byte-simd`, one PR per
 step. The timings and instruction counts here were taken on the bytecode
-VM, since deleted. Today MIR's `ByteScan` runs on the runtime's lane code
-(`machine::lanes::vscan`), which native code and the MIR interpreter both
-reach through `coil_native_vector`.
+VM, since deleted. Today native code runs a forward `ByteScan` on bytes in
+place, 64 bytes a trip ([native.md](native.md#vector-loops)); the rest, and
+the MIR interpreter, run the runtime's lane code (`machine::lanes::vscan`)
+through `coil_native_vector`.
 
 ## What existed before this work
 
