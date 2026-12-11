@@ -429,6 +429,16 @@ made unique first, so `ps[i].tags.push(a); ps[i].tags.push(b)` checks `ps`,
 `examples/perf/elem_push_hot.coil`, `elem_field_write_hot.coil`,
 `for_mut_push_hot.coil`, `elem_grid_hot.coil`.
 
+A third (`drop_read_only_uniques`) drops a word's unique check (`Cow` with no
+field) whose result is only read: an `Option` payload handed to a lambda that,
+once inlined, reads a field of it (`r.get("a").map_or(0, fn (JsonValue v) =>
+v.as_int().unwrap_or(0))` copied the payload every time). Each use of the
+result, and of each non-number word read out of it, must be a load, a length,
+a compare, a cast or a count; and the source's own names, back through casts,
+barriers and shares, must only be read too, because a check can be the copy
+that lets another name be written in place (`for x in v { v[2] = 99; }` walks
+a unique copy while the body writes `v`).
+
 ## Pinned objects
 
 The runtime has a second header bit beside the shared flag, the pin
