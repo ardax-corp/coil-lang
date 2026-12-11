@@ -1140,6 +1140,7 @@ fn define_all<M: Module>(
                 ids.runtime_ffi.set(ids.runtime_ffi.get() | lower.runtime_ffi);
                 r.map(|()| std::mem::take(&mut lower.src_locs))
             };
+            let lowered = lowered.and_then(|locs| quiet_cold_calls(module, &mut ctx.func, &ids).map(|()| locs));
             let locs = match lowered {
                 Ok(locs) if failed.is_empty() => locs,
                 Ok(_) => {
@@ -1220,7 +1221,8 @@ fn define_all<M: Module>(
     }
     // Last, so the program's functions keep the addresses (and alignment)
     // they have without the wrappers.
-    define_quiet_helpers(module, &ids, recorder)?;
+    define_quiet_helpers(module, &ids, recorder.as_deref_mut())?;
+    define_quiet_wrappers(module, &ids, recorder)?;
     Ok(Ok((ids, defined, sites)))
 }
 
@@ -3600,6 +3602,11 @@ struct Ids {
     /// Set when a lowered body calls an extern function through the
     /// runtime's libffi call ([`Lower::runtime_extern_call`]).
     runtime_ffi: std::cell::Cell<bool>,
+    /// The runtime helpers a cold call in a loop may take through a
+    /// wrapper that clobbers no register ([`quiet_cold_calls`]).
+    quietable: HashSet<FuncId>,
+    /// Each such helper's wrapper, declared at its first use, in order.
+    quiet: std::cell::RefCell<Vec<(FuncId, FuncId)>>,
     /// Each compiled function's code size, source lines and unwind info,
     /// for DWARF ([`dwarf::write`]).
     lines: std::cell::RefCell<Vec<FuncDebug>>,
@@ -4455,6 +4462,18 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         va_call_f,
         cb,
         runtime_ffi: Default::default(),
+        // Helpers that return at most one word, switch no frame and call
+        // none of the program's own code. Not frees, allocations, pushes
+        // or counts: their "cold" paths run often enough that saving every
+        // register each time costs more than the spills it saves.
+        quietable: [
+            len, str_view, cow, cow_field, cow_index, array_reserve, string, host,
+            panic, index, store_index, set_field, view, format, stringify, eq, str_eq, collect, enum_tag, probe,
+            free_early, rc_reuse, rc_take, offer_slot, map_str_eq,
+        ]
+        .into_iter()
+        .collect(),
+        quiet: Default::default(),
         lines: Default::default(),
     })
 }
@@ -4762,6 +4781,125 @@ fn define_quiet_helpers<M: Module>(module: &mut M, ids: &Ids, mut recorder: Opti
     Ok(())
 }
 
+/// Take each call to a [`Ids::quietable`] helper in a cold block of a loop
+/// through a wrapper that clobbers no register (`CallConv::PreserveAll`):
+/// the wrapper saves what the helper's call clobbers, and only when the
+/// cold path runs. A call that clobbers registers, even on a path that
+/// never runs, has the register allocator keep every value the loop holds
+/// across it on the stack, and reload it on the hot path (#3177). The
+/// helper's word comes back through a stack slot.
+fn quiet_cold_calls<M: Module>(module: &mut M, func: &mut cranelift_codegen::ir::Function, ids: &Ids) -> Result<(), String> {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::{ExternalName, InstructionData, StackSlotData, StackSlotKind};
+    if !func.layout.blocks().any(|b| func.layout.is_cold(b)) {
+        return Ok(());
+    }
+    let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(func);
+    let domtree = cranelift_codegen::dominator_tree::DominatorTree::with_function(func, &cfg);
+    let mut loops = cranelift_codegen::loop_analysis::LoopAnalysis::new();
+    loops.compute(func, &cfg, &domtree);
+    let cold: Vec<Block> = func.layout.blocks().filter(|&b| func.layout.is_cold(b) && loops.innermost_loop(b).is_some()).collect();
+    let mut refs: HashMap<FuncRef, Option<(FuncRef, bool)>> = HashMap::default();
+    let mut slot = None;
+    for b in cold {
+        let insts: Vec<_> = func.layout.block_insts(b).collect();
+        for inst in insts {
+            let InstructionData::Call { func_ref, .. } = func.dfg.insts[inst] else { continue };
+            let quiet = match refs.get(&func_ref) {
+                Some(&q) => q,
+                None => {
+                    let q = match &func.dfg.ext_funcs[func_ref].name {
+                        ExternalName::User(n) => {
+                            let helper = FuncId::from_u32(func.params.user_named_funcs()[*n].index);
+                            match ids.quietable.contains(&helper) {
+                                true => Some(quiet_wrapper(module, ids, helper)?),
+                                false => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let q = q.map(|(id, ret)| (module.declare_func_in_func(id, func), ret));
+                    refs.insert(func_ref, q);
+                    q
+                }
+            };
+            let Some((q, ret)) = quiet else { continue };
+            let mut args = func.dfg.inst_args(inst).to_vec();
+            let loc = func.srcloc(inst);
+            let mut pos = FuncCursor::new(func).at_inst(inst);
+            pos.set_srcloc(loc);
+            if ret {
+                let ss = *slot.get_or_insert_with(|| pos.func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3)));
+                let addr = pos.ins().stack_addr(types::I64, ss, 0);
+                args.push(addr);
+                pos.ins().call(q, &args);
+                let w = pos.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let old = pos.func.dfg.inst_results(inst)[0];
+                pos.func.dfg.clear_results(inst);
+                pos.func.dfg.change_to_alias(old, w);
+            } else {
+                pos.ins().call(q, &args);
+            }
+            pos.remove_inst();
+        }
+    }
+    Ok(())
+}
+
+/// `helper`'s [`quiet_cold_calls`] wrapper, declared at its first use, and
+/// whether `helper` returns a word (the wrapper's last parameter is then
+/// where it goes).
+fn quiet_wrapper<M: Module>(module: &mut M, ids: &Ids, helper: FuncId) -> Result<(FuncId, bool), String> {
+    let decl = module.declarations().get_function_decl(helper);
+    let ret = !decl.signature.returns.is_empty();
+    let n = decl.signature.params.len();
+    if let Some(&(_, id)) = ids.quiet.borrow().iter().find(|(h, _)| *h == helper) {
+        return Ok((id, ret));
+    }
+    let name = format!("coil_quiet_{}", decl.linkage_name(helper).trim_start_matches("coil_native_"));
+    let mut sig = Signature::new(CallConv::PreserveAll);
+    sig.params.extend((0..n + usize::from(ret)).map(|_| AbiParam::new(types::I64)));
+    let id = module.declare_function(&name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
+    ids.quiet.borrow_mut().push((helper, id));
+    Ok((id, ret))
+}
+
+/// Define each [`quiet_wrapper`] the program's bodies called: call the
+/// helper with its arguments, and store its word to the last parameter.
+fn define_quiet_wrappers<M: Module>(module: &mut M, ids: &Ids, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let wrappers = ids.quiet.borrow().clone();
+    for (helper, id) in wrappers {
+        let mut ctx = module.make_context();
+        ctx.func.signature = module.declarations().get_function_decl(id).signature.clone();
+        let ret = !module.declarations().get_function_decl(helper).signature.returns.is_empty();
+        let h = module.declare_func_in_func(helper, &mut ctx.func);
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let p = b.block_params(entry).to_vec();
+        if ret {
+            let (out, args) = p.split_last().expect("a returning wrapper has an out parameter");
+            let call = b.ins().call(h, args);
+            let w = b.inst_results(call)[0];
+            b.ins().store(MemFlagsData::trusted(), w, *out, 0);
+        } else {
+            b.ins().call(h, &p);
+        }
+        b.ins().return_(&[]);
+        b.seal_all_blocks();
+        b.finalize(fcfg);
+        module.define_function(id, &mut ctx).map_err(|e| format!("cranelift quiet wrapper: {e:?}"))?;
+        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
+            r.add(func);
+        }
+        module.clear_context(&mut ctx);
+    }
+    Ok(())
+}
+
 /// Define [`CbIds`]' trampolines and thunks.
 fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
@@ -5058,6 +5196,9 @@ struct Lower<'a> {
     /// defined or the views were dropped (`machine::native::coil_native_str_view`;
     /// length 0 when the word is not a string object itself).
     str_views: HashMap<ValueId, (Variable, Variable, Variable)>,
+    /// Parameters read as strings (`s[i]`, a slice): their views are filled
+    /// once on entry and kept, since a string's bytes never move.
+    fixed_strs: HashSet<ValueId>,
     /// Enums this body reads payload words of: `(pointer, length)` of
     /// their payload words, taken at the first tag test or payload read
     /// after the value is defined (length 0 until then), so the other
@@ -5381,6 +5522,7 @@ impl<'a> Lower<'a> {
             src_keys: HashMap::default(),
             views: HashMap::default(),
             str_views: HashMap::default(),
+            fixed_strs: HashSet::default(),
             payload_views: HashMap::default(),
             tag_views: HashMap::default(),
             product_views: HashMap::default(),
@@ -5573,7 +5715,7 @@ impl<'a> Lower<'a> {
     /// call), when other values may name the same array: every view reads
     /// through the helpers until its value is defined again.
     fn drop_views(&mut self) {
-        let views: Vec<_> = self.str_views.values().chain(self.lane_views.values()).map(|v| v.0).collect();
+        let views: Vec<_> = self.str_views.iter().filter(|(s, _)| !self.fixed_strs.contains(s)).map(|(_, v)| v).chain(self.lane_views.values()).map(|v| v.0).collect();
         let zero = self.b.ins().iconst(types::I64, 0);
         for ok in views {
             self.b.def_var(ok, zero);
@@ -7734,8 +7876,18 @@ impl<'a> Lower<'a> {
         for blk in &f.blocks {
             for inst in &blk.insts {
                 let read: Vec<ValueId> = match inst {
-                    MirInst::HostInvoke { native_id, args, .. } if *native_id == common::STRING_BYTE_AT_ID && args.len() == 2 => vec![args[0]],
-                    MirInst::HostInvoke { dest_hi: None, native_id, layout, args, .. } if slice_in_place_fits(*native_id, *layout, args) => vec![args[0]],
+                    MirInst::HostInvoke { native_id, args, .. } if *native_id == common::STRING_BYTE_AT_ID && args.len() == 2 => {
+                        if f.params.contains(&args[0]) {
+                            self.fixed_strs.insert(args[0]);
+                        }
+                        vec![args[0]]
+                    }
+                    MirInst::HostInvoke { dest_hi: None, native_id, layout, args, .. } if slice_in_place_fits(*native_id, *layout, args) => {
+                        if f.params.contains(&args[0]) {
+                            self.fixed_strs.insert(args[0]);
+                        }
+                        vec![args[0]]
+                    }
                     MirInst::ByteScan { streams, .. } => streams.iter().map(|&(s, _)| s).collect(),
                     _ => Vec::new(),
                 };
@@ -7907,6 +8059,11 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::default()
         };
+        let mut fixed: Vec<ValueId> = self.fixed_strs.iter().copied().collect();
+        fixed.sort_unstable();
+        for s in fixed {
+            self.str_bytes(f, s);
+        }
         let first = self.blocks[&f.entry];
         self.b.ins().jump(first, &[]);
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
