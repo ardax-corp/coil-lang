@@ -1,0 +1,10 @@
+// A `readonly class Field` that `weather` imports by its bare name (#3215).
+readonly class Field {
+    pub n: int,
+}
+
+impl Field {
+    pub static fn wind(int n) -> Field {
+        return new Field(n);
+    }
+}
