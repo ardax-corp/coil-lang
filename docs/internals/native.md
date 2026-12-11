@@ -799,8 +799,7 @@ strings. An upsert runs in place only where pushes may be written in place
 - `hash_string` reads the hash cached in the string's header
   (`string_slots`: the kind byte, `ObjString`'s hash word and its "set"
   bit). When it is not cached yet (a string just built, lowered or split)
-  it takes the bytes from `coil_native_str_view` (a leaf helper, no host
-  call), hashes them in place under the seed in `NativeCtx::hash_seed`,
+  it reads the bytes in place (`inline_str_view`, below), hashes them in place under the seed in `NativeCtx::hash_seed`,
   8 bytes per folded multiply (`inline_hash_bytes`, as
   `machine::hash_seed::hash_bytes` and so `ObjString::hash`), and caches
   `HASH_SET | h` in the header as `ObjString::hash_code` does. Only a word that
@@ -810,6 +809,18 @@ strings. An upsert runs in place only where pushes may be written in place
   from `NativeCtx::hash_seed` (`machine::hash_seed::combine`).
 
 `layout_fingerprint` covers `string_slots`.
+
+A string's length and bytes are read in place too (`inline_str_len`,
+`inline_str_view`): `string_slots` also names the content's tag byte and,
+per `StrData` variant, where its pointer and length sit (inline: the length
+byte and the bytes in the object; owned: the `String`'s words; shared: the
+buffer pointer plus its header size and `start`, a 32-bit length). All three
+are loaded and the right one chosen with `select`, no branch. `ArrayLen` of a
+`heapref` that holds no array view, a `ByteScan` stream's view and
+`hash_string` use them; a word of another kind, or a debug or rc-check
+runtime, calls `coil_native_len` / `coil_native_str_view`. Filling an array
+view of a `heapref` that is not an array (a string, an instance) records
+"no view" without calling `coil_native_view`.
 
 ## Inline share
 
