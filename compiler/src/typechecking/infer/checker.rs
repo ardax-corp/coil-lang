@@ -282,6 +282,7 @@ impl Checker {
             extern_variadic: HashSet::new(),
             extern_variadic_nfixed: HashMap::new(),
             extern_const_bytes: HashMap::new(),
+            extern_mut_params: HashMap::new(),
             extern_callbacks: HashMap::new(),
             module_extern_callbacks: HashMap::new(),
             variadic_call_arg_tags: HashMap::new(),
@@ -1727,6 +1728,7 @@ impl Checker {
         self.extern_variadic.clear();
         self.extern_variadic_nfixed.clear();
         self.extern_const_bytes.clear();
+        self.extern_mut_params.clear();
         self.extern_callbacks.clear();
         self.ffi_exec_names.clear();
         self.variadic_call_arg_tags.clear();
@@ -4201,6 +4203,16 @@ impl Checker {
                 let id = self.ffi_type_tag_from_output(t).map_or(0, |(_, id)| id);
                 crate::typechecking::ty::vec_app_ty(self.c_struct_record_ty(id, 0))
             }
+            // A struct by pointer: its record, `readonly` when C only reads it.
+            Some(common::tag::STRUCT_REF) | Some(common::tag::STRUCT_MUT) | Some(common::tag::CONST_STRUCTS) => {
+                let (tag, id) = self.ffi_type_tag_from_output(t).unwrap_or((0, 0));
+                let record = self.c_struct_record_ty(id, 0);
+                match tag {
+                    common::tag::STRUCT_MUT => record,
+                    common::tag::STRUCT_REF => readonly_ty(record),
+                    _ => readonly_ty(crate::typechecking::ty::vec_app_ty(record)),
+                }
+            }
             _ if Self::extern_sized_int(t) => crate::typechecking::ty::int(),
             // A callback: a C `float` parameter or result is a `float`.
             _ => match t.1.as_ref() {
@@ -4259,6 +4271,12 @@ impl Checker {
     /// Whether `name` is a function an `extern` block declares.
     pub(crate) fn is_extern_fn(&self, name: &str) -> bool {
         self.extern_fns.contains(name)
+    }
+
+    /// Whether parameter `index` of `extern` `name` is a `mut S` (#3272):
+    /// its `mut place` argument is the record C writes back into.
+    pub(crate) fn is_extern_mut_param(&self, name: &str, index: usize) -> bool {
+        self.extern_mut_params.get(name).is_some_and(|ps| ps.contains(&index))
     }
 
     /// Whether parameter `index` of `extern` `name` is a callback.
@@ -4340,6 +4358,17 @@ impl Checker {
                     .filter(|(_, t)| self.ffi_type_tag_from_output(t).map(|(tag, _)| tag) == Some(common::tag::CONST_BYTES))
                     .map(|(i, _)| i)
                     .collect();
+                let mut_params: Vec<usize> = items
+                    .iter()
+                    .filter_map(|item| match item.1.as_ref() {
+                        Expression::Argument { ty: Some(t), .. } if !self.is_userdata_ty(t) => Some(t),
+                        _ => None,
+                    })
+                    .enumerate()
+                    .filter(|(_, t)| self.ffi_type_tag_from_output(t).map(|(tag, _)| tag) == Some(common::tag::STRUCT_MUT))
+                    .map(|(i, _)| i)
+                    .collect();
+                self.extern_mut_params.insert(decl.name.to_string(), mut_params);
                 if !const_bytes.is_empty() {
                     let entry = self.extern_const_bytes.entry(decl.name.to_string()).or_default();
                     entry.extend(const_bytes.into_iter().map(|i| (nfixed, decl.variadic, i)));
@@ -4360,6 +4389,16 @@ impl Checker {
                     self.module_extern_callbacks.insert(self.qualify_module_name(decl.name), callbacks.clone());
                     self.extern_callbacks.insert(decl.name.to_string(), callbacks);
                 }
+            }
+            if let Some(r) = decl.returns.as_ref()
+                && let Some((common::tag::STRUCT_REF | common::tag::STRUCT_MUT | common::tag::CONST_STRUCTS, _)) = self.ffi_type_tag_from_output(r)
+            {
+                let _ = self.error_with_help(
+                    ErrorCode::InvalidFfiType,
+                    "An extern result cannot be `readonly` or `mut`".to_string(),
+                    r.0.into_range(),
+                    Some("return a struct by value as `S`, or a pointer as `ptr`".to_string()),
+                );
             }
             let ret_ty = decl
                 .returns
@@ -4413,6 +4452,37 @@ impl Checker {
             }
         }
         unit_ty()
+    }
+
+    /// E0150 at an extern call (#3272): a `mut S` parameter takes `mut
+    /// place` (C writes the struct back into that record), and `mut` on any
+    /// other parameter borrows nothing.
+    fn check_extern_mut_args(&mut self, name: &str, args: &[Output]) {
+        let muts = self.extern_mut_params.get(name).cloned().unwrap_or_default();
+        for (i, arg) in args.iter().enumerate() {
+            let place = match unwrap_expr_wrappers(arg).1.as_ref() {
+                Expression::Call { name, args: Some(a) } if matches!(name.1.as_ref(), Expression::Identifier("__mut")) && a.len() == 1 => Some(&a[0]),
+                _ => None,
+            };
+            let (message, help) = match (muts.contains(&i), place) {
+                (true, None) => (
+                    format!("parameter {} of `{name}` is `mut`: C writes the struct back, so it takes `mut place`", i + 1),
+                    "write `mut` before the variable or field C fills, as in `f(mut props)`",
+                ),
+                (false, Some(_)) => (
+                    format!("`mut` here borrows nothing: parameter {} of `{name}` is not a `mut` struct", i + 1),
+                    "drop the `mut`, or declare the parameter `mut S` when C writes the struct",
+                ),
+                (true, Some(p)) if !matches!(unwrap_expr_wrappers(p).1.as_ref(), Expression::Identifier(_) | Expression::Access(..) | Expression::Index(..)) => (
+                    format!("parameter {} of `{name}` writes back: `mut` takes a variable, a field or an element", i + 1),
+                    "store the record in a variable first: `let p = …; f(mut p);`",
+                ),
+                _ => continue,
+            };
+            let mut m = Message::error(ErrorCode::MisplacedMut, message, arg.0.into_range());
+            m.with_help(help.to_string());
+            self.messages.push(m);
+        }
     }
 
     /// Whether an extern parameter type is `userdata`.
@@ -6397,6 +6467,9 @@ impl Checker {
             }
         };
 
+        if self.extern_fns.contains(ident.as_str()) {
+            self.check_extern_mut_args(&ident, args.as_deref().unwrap_or(&[]));
+        }
         // C-varargs extern: accept `>= nfixed` args; only unify the fixed prefix.
         if self.extern_variadic.contains(ident.as_str()) {
             return self.apply_extern_variadic_call(
@@ -14152,6 +14225,20 @@ impl Checker {
             {
                 Some((tag::FLOATS32, 0))
             }
+            // `readonly S`: a `const S *`; `readonly Vec<S>`: a packed
+            // `const S *` with nothing written back (#3272).
+            Expression::Readonly(inner) => match self.ffi_type_tag_from_output(inner)? {
+                (tag::STRUCT, id) => Some((tag::STRUCT_REF, id)),
+                (tag::STRUCTS, id) => Some((tag::CONST_STRUCTS, id)),
+                _ => None,
+            },
+            // `mut S` (an extern parameter only): an `S *` written back.
+            Expression::Call { name, args: Some(a) } if matches!(name.1.as_ref(), Expression::Identifier("__mut")) && a.len() == 1 => {
+                match self.ffi_type_tag_from_output(&a[0])? {
+                    (tag::STRUCT, id) => Some((tag::STRUCT_MUT, id)),
+                    _ => None,
+                }
+            }
             // A `Vec<S>` of an `extern struct` is a packed C array `S *` (#3271).
             Expression::TypeApp { name, args } if *name == "Vec" && args.len() == 1 && let Some((tag::STRUCT, id)) = self.ffi_type_tag_from_output(&args[0]) => {
                 Some((tag::STRUCTS, id))
@@ -17041,7 +17128,19 @@ impl Checker {
                 if let Some((tag, aux)) = self.ffi_type_tag_from_output(fty) {
                     // A `Vec` field is a pointer word, as it was (a packed
                     // array of structs is an argument type).
-                    let (tag, aux) = if tag == common::tag::STRUCTS { (common::tag::PTR, 0) } else { (tag, aux) };
+                    let (tag, aux) = match tag {
+                        common::tag::STRUCTS | common::tag::CONST_STRUCTS => (common::tag::PTR, 0),
+                        common::tag::STRUCT_REF | common::tag::STRUCT_MUT => {
+                            let _ = self.error_with_help(
+                                ErrorCode::InvalidFfiType,
+                                "A struct field cannot be `readonly S` or `mut S`".to_string(),
+                                fty.0.into_range(),
+                                Some("a field holds a nested struct by value as `S`; a pointer field is `ptr`".to_string()),
+                            );
+                            (common::tag::PTR, 0)
+                        }
+                        _ => (tag, aux),
+                    };
                     fields.push((fname.clone(), encode_tag_operand(tag, aux)));
                 } else {
                     fields.push((fname.clone(), 0));

@@ -1,0 +1,14 @@
+// @expected E0150 — a `mut S` argument names a place: a temporary record
+// would lose what C writes into it.
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern "sum" {
+    fn point_fill(mut Point p);
+}
+
+fn main() {
+    point_fill(mut { x: 1, y: 2 });
+}

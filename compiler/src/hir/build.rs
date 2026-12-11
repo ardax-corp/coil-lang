@@ -397,6 +397,15 @@ impl BodyBuilder {
                     HirKind::ForIn { iterable, .. } if self.mut_marks.contains(iterable) => {
                         consumed.insert(*iterable);
                     }
+                    // `f(mut place)` of an extern's `mut S` parameter: C
+                    // writes the struct back into that record (#3272).
+                    HirKind::Call { callee: Callee::Named { name, .. }, args } if checker.is_extern_fn(name) => {
+                        for (i, &a) in args.iter().enumerate() {
+                            if self.mut_marks.contains(&a) && checker.is_extern_mut_param(name, i) {
+                                consumed.insert(a);
+                            }
+                        }
+                    }
                     // `new View(mut place, …)`: the checker matched each
                     // `mut` argument with a view class's `mut` field.
                     HirKind::Make { args, .. } => {

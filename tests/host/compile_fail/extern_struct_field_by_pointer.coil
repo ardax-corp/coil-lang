@@ -1,0 +1,13 @@
+// @expected E0403 — an `extern struct` field holds a nested struct by
+// value (`S`); `readonly S` and `mut S` are parameter forms.
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern struct Line {
+    a: readonly Point,
+    b: Point,
+};
+
+fn main() {}

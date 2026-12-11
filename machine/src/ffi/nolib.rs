@@ -136,3 +136,8 @@ pub fn pack_struct_into(_heap: &mut Heap, _value: Value, _id: u32, _layouts: &[C
 pub fn unpack_struct_from(_heap: &mut Heap, _id: u32, _layouts: &[CStructLayout], _buf: &[u8]) -> Option<Value> {
     None
 }
+
+/// No C calls here: nothing unpacks.
+pub fn unpack_struct_into(_heap: &mut Heap, _record: Value, _id: u32, _layouts: &[CStructLayout], _buf: &[u8]) -> bool {
+    false
+}

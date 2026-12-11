@@ -1,0 +1,15 @@
+// @expected E0150 — `mut` on an extern parameter that C does not write
+// back borrows nothing.
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern "sum" {
+    fn point_code(Point p) -> int;
+}
+
+fn main() {
+    let p: Point = { x: 1, y: 2 };
+    let _ = point_code(mut p);
+}

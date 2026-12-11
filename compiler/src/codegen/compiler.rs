@@ -6499,7 +6499,7 @@ impl Compiler {
         let ids: std::collections::BTreeSet<u32> = words
             .into_iter()
             .map(|&w| common::decode_tag_operand(w))
-            .filter(|&(tag, _)| tag == common::tag::STRUCT || tag == common::tag::STRUCTS)
+            .filter(|&(tag, _)| matches!(tag, common::tag::STRUCT | common::tag::STRUCTS | common::tag::STRUCT_REF | common::tag::STRUCT_MUT | common::tag::CONST_STRUCTS))
             .map(|(_, id)| id)
             .collect();
         if ids.is_empty() {
@@ -7718,7 +7718,7 @@ impl Compiler {
                         .and_then(|r| ffi_type_tag_from_output(&self.checker, r))
                         // A `Vec` of extern structs is an argument type; a
                         // result is a `ptr`, as it was.
-                        .map(|t| if t.0 == tag::STRUCTS { (tag::PTR, 0) } else { t })
+                        .map(|t| if matches!(t.0, tag::STRUCTS | tag::STRUCT_REF | tag::STRUCT_MUT | tag::CONST_STRUCTS) { (tag::PTR, 0) } else { t })
                         .unwrap_or((tag::VOID, 0));
                     // `#[owned]`: C's pointer comes back as is, and the call
                     // site copies and frees it (`ffi_take_c_string`).

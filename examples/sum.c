@@ -250,6 +250,18 @@ void flags_flip(Flag *f, int64_t n, int64_t skip) {
     }
 }
 
+/* A struct by pointer (#3272): C fills `*f`, which goes back into the record. */
+void flag_fill(Flag *f, int64_t x) {
+    f->at.x = (int32_t)x;
+    f->at.y = (int32_t)x + 1;
+    f->on = 1;
+}
+
+/* A `const Flag *`: C only reads it. */
+int64_t flag_code_at(const Flag *f) {
+    return f->at.x * 100 + f->at.y * 10 + f->on;
+}
+
 Vec2 vec2_make(double x, double y) {
     Vec2 r = {x, y};
     return r;
