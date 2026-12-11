@@ -79,6 +79,12 @@ fn build_shared_library(source: &Path, dir: &Path, stem: &str) -> PathBuf {
     lib
 }
 
+/// How long a packaged app may run before the test calls it hung. A debug
+/// `coil-embed` compiles the program at start, and under the rest of the
+/// workspace suite a run that takes 1.5 s alone took up to 11 s on a
+/// Windows runner: 30 s was too close (#3068). A real hang still fails.
+const RUN_SECS: u64 = 120;
+
 /// Run `cmd` to its end, or kill it after `secs`. A hang panics with what
 /// the process printed until then and how long it ran, so a log tells a
 /// hang at startup (nothing printed) from one at exit (the output is all
@@ -233,7 +239,7 @@ fn package_fib_embedded_run_prints_55() {
         .expect("spawn coil package");
     assert!(status.success(), "package failed");
 
-    let run = run_with_timeout(&out, 30);
+    let run = run_with_timeout(&out, RUN_SECS);
     assert!(
         run.status.success(),
         "packaged app failed: {}",
@@ -513,7 +519,7 @@ fn main() {
 
         let mut cmd = Command::new(&out);
         cmd.env("COIL_BACKTRACE", "1");
-        let run = run_command_with_timeout(cmd, 30);
+        let run = run_command_with_timeout(cmd, RUN_SECS);
         assert!(!run.status.success(), "strip={strip}: expected a panic");
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(stderr.contains("boom: x too large"), "strip={strip}: {stderr}");
@@ -576,7 +582,7 @@ fn main() {
 
         let mut cmd = Command::new(&out);
         cmd.current_dir(&dir).env("COIL_BACKTRACE", "1");
-        let run = run_command_with_timeout(cmd, 30);
+        let run = run_command_with_timeout(cmd, RUN_SECS);
         assert!(!run.status.success(), "{tag}: expected a panic");
         assert_eq!(String::from_utf8_lossy(&run.stderr).trim_end(), want, "{tag}");
     }
@@ -690,15 +696,15 @@ fn main() {
     let _ = package(&jit, &["--runner", embed.to_str().unwrap()]);
     let said = package(&aot, &[]);
     assert!(said.contains("native code for"), "not an AOT package: {said}");
-    let jit_run = run_with_timeout(&jit, 60);
-    let aot_run = run_with_timeout(&aot, 60);
+    let jit_run = run_with_timeout(&jit, RUN_SECS);
+    let aot_run = run_with_timeout(&aot, RUN_SECS);
     assert_eq!(String::from_utf8_lossy(&jit_run.stdout), String::from_utf8_lossy(&aot_run.stdout));
     assert_eq!(String::from_utf8_lossy(&jit_run.stderr), String::from_utf8_lossy(&aot_run.stderr));
     assert_eq!(jit_run.status.code(), aot_run.status.code());
     assert!(String::from_utf8_lossy(&aot_run.stderr).contains("index out of bounds"));
     let mut stats = Command::new(&aot);
     stats.env("COIL_NATIVE_STATS", "1");
-    let stats = run_command_with_timeout(stats, 60);
+    let stats = run_command_with_timeout(stats, RUN_SECS);
     let err = String::from_utf8_lossy(&stats.stderr);
     // Every body compiled: the driver runs the whole program.
     assert!(err.lines().any(|l| l == "native: the driver ran the program"), "stats: {err}");
@@ -810,7 +816,7 @@ fn main() { let _ = a; }
         let run = |exe: &Path| {
             let mut cmd = Command::new(exe);
             cmd.env("COIL_BACKTRACE", "1");
-            run_command_with_timeout(cmd, 60)
+            run_command_with_timeout(cmd, RUN_SECS)
         };
         let (jit_run, aot_run) = (run(&jit), run(&aot));
         assert_eq!(String::from_utf8_lossy(&jit_run.stdout), String::from_utf8_lossy(&aot_run.stdout), "{name}");
@@ -870,7 +876,7 @@ fn a_package_runs_a_body_of_many_parameters() {
         }
         let made = cmd.arg(&entry).arg("-o").arg(&out).args(extra).env("COIL_RT_LIB", &rt).output().expect("spawn coil package");
         assert!(made.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&made.stderr));
-        let run = run_with_timeout(&out, 60);
+        let run = run_with_timeout(&out, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "153\n", "{extra:?}");
         assert_eq!(run.status.code(), Some(0), "{extra:?}");
     }
@@ -903,7 +909,7 @@ fn aot_package_sees_its_arguments() {
     assert_linked_native_code(&o);
     let mut run = Command::new(&out);
     run.args(["--version", "two words"]);
-    let run = run_command_with_timeout(run, 30);
+    let run = run_command_with_timeout(run, RUN_SECS);
     assert_eq!(String::from_utf8_lossy(&run.stdout), "--version\ntwo words\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -931,7 +937,7 @@ fn aot_package_strips_symbols_as_asked() {
         cmd.arg(&entry).arg("-o").arg(&out).args(extra).env("COIL_RT_LIB", &rt);
         let o = cmd.output().expect("spawn coil package");
         assert_linked_native_code(&o);
-        let run = run_with_timeout(&out, 30);
+        let run = run_with_timeout(&out, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "stripped\n", "{extra:?}");
         sizes.push(std::fs::metadata(&out).unwrap().len());
     }
@@ -970,7 +976,7 @@ fn aot_package_takes_a_target_cpu() {
         let out = dir.join("app");
         let o = package(extra, &out);
         assert_linked_native_code(&o);
-        let run = run_with_timeout(&out, 30);
+        let run = run_with_timeout(&out, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "7.25\n", "{extra:?}");
     }
     let o = package(&["--target-cpu", "no-such-cpu"], &dir.join("bad"));
@@ -1003,7 +1009,7 @@ fn aot_package_drops_unreached_runtime_code() {
     // executable keeps, and drops the debug info, which names the rest too.
     cmd.arg(&entry).arg("-o").arg(&out).env("COIL_RT_LIB", &rt);
     assert_linked_native_code(&cmd.output().expect("spawn coil package"));
-    let run = run_with_timeout(&out, 30);
+    let run = run_with_timeout(&out, RUN_SECS);
     assert_eq!(String::from_utf8_lossy(&run.stdout), "no ffi\n");
     let image = std::fs::read(&out).unwrap();
     // `machine::ffi::call::prepare_cif`: reached only through `coil_ffi_link`.
@@ -1055,7 +1061,7 @@ fn aot_package_links_extern_libraries_statically() {
     // Run where no `libsum` can be found.
     let mut run = Command::new(&exe);
     run.current_dir(std::env::temp_dir());
-    let run = run_command_with_timeout(run, 60);
+    let run = run_command_with_timeout(run, RUN_SECS);
     assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n144.0 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
     assert_eq!(run.status.code(), Some(0));
     // `ffi_prep_cif_machdep` is libffi's own (every port defines it, and
@@ -1127,7 +1133,7 @@ mod linked {
         assert!(common::read_package_trailer(&std::fs::read(&exe).unwrap()).is_none(), "nothing is appended");
         // Execute only: no reading the file back.
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o111)).unwrap();
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "hello\n", "{}", String::from_utf8_lossy(&run.stderr));
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1159,7 +1165,7 @@ mod linked {
         let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
         link(&[&obj, &rt], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "hello\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1183,7 +1189,7 @@ mod linked {
         let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
         link(&[&obj, &rt], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1209,7 +1215,7 @@ mod linked {
         for name in [&b"total\0"[..], b"label\0", b"Point\0", b"string\0"] {
             assert!(has(name), "no DWARF entry named {}", String::from_utf8_lossy(name));
         }
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "pt 7\n", "{}", String::from_utf8_lossy(&run.stderr));
         let gdb = Command::new("gdb")
             .args(["-q", "-batch", "-ex", "break app.coil:11", "-ex", "run", "-ex", "info locals", "-ex", "ptype p"])
@@ -1234,7 +1240,7 @@ mod linked {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let exe = dir.join("app");
         link(&[&lib], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "hello\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1276,7 +1282,7 @@ mod linked {
         assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
         let exe = dir.join("host");
         link(&[&obj, &lib], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         let stdout = c_stdout(&run);
         assert_eq!(stdout, "total 6\nhello, host\nboom 0 1\nblocked 0\ncleared 16\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         assert!(String::from_utf8_lossy(&run.stderr).contains("panic: boom"), "{}", String::from_utf8_lossy(&run.stderr));
@@ -1333,7 +1339,7 @@ mod linked {
         assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
         let exe = dir.join("host");
         link(&[&obj, &lib], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(
             c_stdout(&run),
             "hp 7\nana has 7 hp\nmix 18.0\nlookup 5 1\ndrop ana\nreleased 1\nstale 0 1 0\nq 1\ndrop bo\n",
@@ -1379,7 +1385,7 @@ mod linked {
         assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
         let exe = dir.join("host");
         link(&[&obj, &lib], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(c_stdout(&run), "2.0 4.0 8 0 1.0 4321\nmass 7\nnull 0 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1426,7 +1432,7 @@ mod linked {
         assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
         let exe = dir.join("host");
         link(&[&obj, &lib], &exe);
-        let run = run_with_timeout(&exe, 120);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(
             c_stdout(&run),
             "b 1\nother 1 1\nb1\na 5 a1\ndrop a1\nb still 1 b1\nhog 0 1\ndrop b1\nc 2\n",
@@ -1828,7 +1834,7 @@ mod linked {
         assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
         let exe = dir.join("host");
         link(&[&obj, &lib, &engine], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(c_stdout(&run), "90\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1855,7 +1861,7 @@ mod linked {
         assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
         let exe = dir.join("host");
         link(&[&obj, &lib], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(c_stdout(&run), "1 0 1 1\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1881,7 +1887,7 @@ mod linked {
         let rt = build_matching_coil_rt(Path::new(&bin));
         let exe = dir.join("app");
         link(&[&obj, &lib, &rt], &exe);
-        let run = run_with_timeout(&exe, 60);
+        let run = run_with_timeout(&exe, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n", "{}", String::from_utf8_lossy(&run.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1903,7 +1909,7 @@ mod linked {
         assert_linked_native_code(&o);
         let mut run = Command::new(&exe);
         run.current_dir(std::env::temp_dir());
-        let run = run_command_with_timeout(run, 60);
+        let run = run_command_with_timeout(run, RUN_SECS);
         assert_eq!(String::from_utf8_lossy(&run.stdout), "5000000002\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(run.status.code(), Some(0));
         let bin = std::env::var("CARGO_BIN_EXE_coil").unwrap();
@@ -1939,7 +1945,7 @@ mod linked {
         let run_app = || {
             let mut run = Command::new(&exe);
             run.current_dir(std::env::temp_dir());
-            run_command_with_timeout(run, 60)
+            run_command_with_timeout(run, RUN_SECS)
         };
         // The library is not beside it, in its `lib/` or on the system path.
         let run = run_app();
@@ -2023,7 +2029,7 @@ fn main() {
         }
         package.arg(&entry).arg("-o").arg(&out).arg("--runner").arg(&embed);
         assert!(package.status().expect("spawn coil package").success(), "package aot={aot} failed");
-        let run = run_command_with_timeout(Command::new(&out), 30);
+        let run = run_command_with_timeout(Command::new(&out), RUN_SECS);
         assert!(!run.status.success(), "aot={aot}: expected a panic");
         let stderr = String::from_utf8_lossy(&run.stderr);
         let frames: Vec<&str> = stderr.lines().filter(|l| l.starts_with("  in ")).collect();
