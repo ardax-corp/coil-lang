@@ -148,6 +148,10 @@ macro_rules! each_kind {
 /// before empty chunks go back to the OS ([`Heap::release_chunks_if_due`]).
 pub const RELEASE_SLACK: usize = 32 << 20;
 
+/// Chunks a heap takes over from job heaps ([`Heap::absorb`]) before it
+/// hands as many empty ones back to the process-wide stock.
+const ADOPTED_GIVE_BACK: usize = 64;
+
 /// Objects one release frees before it checks whether empty chunks are
 /// due back to the OS ([`Heap::release_chunks_if_due`]).
 pub(crate) const RELEASE_CHECK_FREES: usize = 4096;
@@ -282,6 +286,9 @@ pub struct Heap {
     /// outlives every thread the program joins, so its constants can cross
     /// to them by pointer ([`Self::constant_for_threads`]).
     lives_for_program: bool,
+    /// Chunks taken over from job heaps ([`Self::absorb`]) since empty
+    /// ones last went back to the stock.
+    adopted_chunks: usize,
 }
 
 /// A runtime's own heap.
@@ -336,6 +343,7 @@ impl Default for Heap {
             published_span: super::published_span(),
             immortals_in_arena: false,
             lives_for_program: false,
+            adopted_chunks: 0,
         };
         inline::make_inline_classes(&mut heap.slab);
         heap
@@ -1246,6 +1254,45 @@ impl Heap {
     pub fn set_byte_cap(&mut self, cap: usize) {
         self.byte_cap = cap;
         self.gc_next_threshold = self.gc_next_threshold.min(cap);
+    }
+
+    /// Whether this heap, whose job is done, can be taken over whole by
+    /// another heap ([`Self::absorb`], #2927): no other heap names an
+    /// object of it, and it keeps no per-object state besides its slots
+    /// (weak handles, objects due a `drop` or a finalizer, counts left
+    /// pending). Call [`Self::promote_young`] first.
+    pub(crate) fn adoptable(&self) -> bool {
+        self.shares_objects()
+            && self.xlive() == 0
+            && !self.slab.remote_frees_due()
+            && !self.slab.has_young_chunks()
+            && self.slab.bumps_clear()
+            && self.weaks.is_empty()
+            && self.finalizable.is_empty()
+            && self.rc_due.is_empty()
+            && self.rc_pending.borrow().is_empty()
+            && self.leak_exempt.is_empty()
+    }
+
+    /// Take over `other`, a done job's heap that [`Self::adoptable`]
+    /// accepts: its objects become this heap's own, where they are, and
+    /// are counted and freed as any other (#2927). A job's result so
+    /// joins its spawner's heap without a walk that marks it shared.
+    pub(crate) fn absorb(&mut self, mut other: Heap) {
+        debug_assert!(other.adoptable());
+        // What the job heaps it took over mapped goes back for new job
+        // heaps once it is empty, instead of staying here while they map
+        // fresh chunks.
+        if self.adopted_chunks >= ADOPTED_GIVE_BACK {
+            self.slab.give_back_empty_chunks(self.adopted_chunks);
+            self.adopted_chunks = 0;
+        }
+        self.adopted_chunks += other.slab.chunk_count();
+        let slab = std::mem::replace(&mut other.slab, Slab::new());
+        self.slab.absorb(slab);
+        self.counts.alloc_bytes += std::mem::take(&mut other.counts.alloc_bytes);
+        self.counts.live_count += std::mem::take(&mut other.counts.live_count);
+        self.ffi_strings.append(&mut other.ffi_strings);
     }
 
     /// An empty heap with this one's settings.
@@ -5379,6 +5426,60 @@ mod tests {
     fn slot_of(heap: &Heap, obj: u64, i: usize) -> Value {
         let Some(Object::Instance(gc)) = heap.find_object_by_addr(obj) else { panic!("an instance") };
         gc.as_ref().slot(i).expect("a slot")
+    }
+
+    /// A counting heap that shares objects, as a thread's does.
+    fn thread_heap() -> Heap {
+        let mut heap = Heap::default();
+        heap.set_rc_counting(true);
+        heap.set_rc_frees(true);
+        heap.set_nursery(true);
+        heap.publish_for_threads();
+        heap
+    }
+
+    /// A done job's heap taken over by its joiner's (#2927): the result's
+    /// objects are the joiner's own where they are, counted and freed as
+    /// its others, with no walk that marks them shared.
+    #[test]
+    fn a_taken_over_job_heap_s_objects_are_the_joiner_s_own() {
+        let mut joiner = thread_heap();
+        let before = joiner.live_object_count();
+        let mut job = thread_heap();
+        let kinds = common::pack_word_kinds([common::WORD_POINTER]);
+        // The job's result: a variant over a string, which the job owns.
+        let leaf = Value::from(job.alloc_string("leaf".to_string()).as_ptr() as *mut u8 as u64);
+        let root = job.alloc_enum_value(3, EnumPayload::one(leaf).with_kinds(kinds));
+        job.rc_retain(root);
+        job.promote_young();
+        assert!(job.adoptable());
+        let live = job.live_object_count();
+        let chunks = job.slab_chunk_count();
+        joiner.absorb(job);
+        assert!(joiner.owns_slot(root.bits()) && joiner.owns_slot(leaf.bits()));
+        assert_eq!(super::super::published_owner(root.bits()), Some(joiner.heap_id()));
+        assert!(joiner.slab_chunk_count() >= chunks);
+        assert_eq!(joiner.live_object_count(), before + live);
+        let root_obj = joiner.find_object_by_addr(root.bits()).expect("the result");
+        assert!(!root_obj.is_xheap(), "not marked shared");
+        assert_eq!(joiner.rc_drop(root), 2, "the result and its string are freed here");
+        assert_eq!(joiner.live_object_count(), before + live - 2);
+        // The joiner allocates into what it took over.
+        let again = joiner.alloc_string("again".to_string());
+        assert!(joiner.owns_slot(again.as_ptr() as *mut u8 as u64));
+    }
+
+    /// A job heap another heap names an object of stays the job's.
+    #[test]
+    fn a_job_heap_with_shared_objects_is_not_taken_over() {
+        let mut job = thread_heap();
+        let s = job.alloc_string("shared".to_string());
+        let (o, _) = (job.find_object_by_addr(s.as_ptr() as *mut u8 as u64).unwrap(), ());
+        o.set_xheap();
+        job.xlive_add(1);
+        assert!(!job.adoptable());
+        o.clear_xheap();
+        job.slab.xlive_sub();
     }
 
     #[test]
