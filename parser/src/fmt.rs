@@ -1345,6 +1345,14 @@ impl<'s> Formatter<'s> {
                 self.push_str(" -> ");
                 self.fmt_output(ret);
             }
+            Expression::TypeFn { params, ret, spelling: FnTypeSpelling::Extern } => {
+                self.push_str("extern fn");
+                self.fmt_paren_arg_list(params);
+                if !matches!(ret.1.as_ref(), Expression::Tuple(items) if items.is_empty()) {
+                    self.push_str(" -> ");
+                    self.fmt_output(ret);
+                }
+            }
             Expression::Forall { params, ty } => {
                 self.push_str("forall ");
                 self.fmt_type_params_list(params);

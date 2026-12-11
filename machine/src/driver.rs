@@ -940,13 +940,20 @@ impl<'a> Driver<'a> {
             common::FFI_OP_ADDR => d.rt.ffi_addr(arg(0), arg(1)),
             common::FFI_OP_CALL => {
                 let n = (operand & 0xFFFF) as usize;
+                // A call through a C function pointer (#3272): its address,
+                // the arguments, then the signature's tags.
+                let at = operand & common::FFI_CALL_AT != 0;
                 let (lib, func) = (arg(0).bits(), arg(1).as_int() as usize);
                 let call_args = args.get(2..2 + n).unwrap_or_default();
-                let tags = (operand & (1 << 16) != 0).then(|| args.get(2 + n..).unwrap_or_default().iter().map(|v| crate::runtime_ffi::ffi_type_from_value(v, &d.rt.heap)).collect::<Vec<_>>());
+                let tags = (operand & (1 << 16) != 0 && !at).then(|| args.get(2 + n..).unwrap_or_default().iter().map(|v| crate::runtime_ffi::ffi_type_from_value(v, &d.rt.heap)).collect::<Vec<_>>());
                 crate::foreign::register(d);
                 let out = d.rooted(ctx, |d| {
                     let me = std::ptr::from_mut(d).cast::<c_void>();
                     let mut callback = |offset: u32, aux: u32| crate::ffi::make_callback(me, offset, aux, Driver::ffi_callback);
+                    if at {
+                        let sig: Vec<u32> = args.get(2 + n..).unwrap_or_default().iter().map(|v| v.bits() as u32).collect();
+                        return d.rt.ffi_call_at(arg(1).bits(), call_args, &sig);
+                    }
                     d.rt.ffi_call(lib, func, call_args, tags.as_deref(), &mut callback)
                 });
                 *panicked = d.panicked;

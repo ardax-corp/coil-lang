@@ -420,7 +420,7 @@ impl Lower<'_> {
             // A bare-class existential: its `[boxed value, dictionary]` pack.
             .or_else(|| matches!(strip_readonly(ty), Ty::Existential { .. }).then_some(MirTy::HeapRef))
             // A foreign `ptr`: a raw address, never a heap word.
-            .or_else(|| (matches!(strip_readonly(ty), Ty::Con(n) if n == "ptr") && !self.cx.is_class(ty)).then_some(MirTy::I64))
+            .or_else(|| (crate::typechecking::ty::is_c_pointer_word(ty) && !self.cx.is_class(ty)).then_some(MirTy::I64))
     }
 
     /// An array element type held as a heap word: a string, class, array,
@@ -4217,6 +4217,13 @@ impl Lower<'_> {
                     _ => return Err("unary operand".into()),
                 };
                 Ok(Val::V(out.map_err(mir)?))
+            }
+            // A `ptr` as a C function pointer type or back (#3272): its word.
+            HirKind::Cast { value }
+                if self.expr_ty(*value).is_some_and(crate::typechecking::ty::is_c_pointer_word)
+                    && self.expr_ty(id).is_some_and(crate::typechecking::ty::is_c_pointer_word) =>
+            {
+                self.value(*value)
             }
             HirKind::Cast { value } => {
                 let names = (self.expr_ty(*value).and_then(classify::primitive), self.expr_ty(id).and_then(classify::primitive));

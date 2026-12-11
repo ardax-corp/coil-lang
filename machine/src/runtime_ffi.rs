@@ -227,6 +227,36 @@ impl Runtime {
         }
     }
 
+    /// A call through the C function pointer `addr` (#3272): `tags` are the
+    /// parameters' encoded FFI tags, then the result's. The C function's
+    /// word, or the error's kind and message.
+    pub(crate) fn ffi_call_at(&mut self, addr: u64, args: &[Value], tags: &[u32]) -> Result<Value, (crate::ffi::FfiErrorKindTag, String)> {
+        let error = |e: crate::ffi::FfiError| (crate::ffi::FfiErrorKindTag::from_ffi_error(&e), e.to_string());
+        let ty = |w: u32| {
+            let (t, aux) = common::decode_tag_operand(w);
+            crate::memory::FfiType::from_tag(t, aux)
+        };
+        let Some((&ret, params)) = tags.split_last() else {
+            return Err(error(crate::ffi::FfiError::Unsupported("a function pointer call without its signature".into())));
+        };
+        if addr == 0 {
+            return Err(error(crate::ffi::FfiError::Unsupported("a call through a null C function pointer".into())));
+        }
+        let sig = crate::ffi::FfiSignature { name: String::new(), args: params.iter().map(|&w| ty(w)).collect(), ret: ty(ret), variadic: false };
+        if !self.ffi.at_calls.contains_key(tags) {
+            let prepared = crate::ffi::prepare_cif(&sig, &self.ffi.struct_layouts).map_err(error)?;
+            self.ffi.at_calls.insert(tags.to_vec(), prepared);
+        }
+        let prepared = self.ffi.at_calls[tags].at(addr);
+        let mut ctx = crate::ffi::InvokeContext::new(self.heap.get_mut() as *mut Heap, &self.ffi.struct_layouts).lending_arrays(self.ffi.closures.is_empty());
+        let mut closure_ptrs = Vec::new();
+        let roots_len = self.ffi_arg_roots.len();
+        self.ffi_arg_roots.extend_from_slice(args);
+        let result = crate::ffi::invoke_via_libffi(&prepared, &sig, args, None, &mut ctx, &mut closure_ptrs);
+        self.ffi_arg_roots.truncate(roots_len);
+        result.map(Option::unwrap_or_default).map_err(error)
+    }
+
     /// [`Runtime::ffi_invoke`]'s call: the C function's word (`0` for a
     /// `void` one), or its error's kind and message.
     pub(crate) fn ffi_call(&mut self, lib_addr: u64, function_id: usize, args: &[Value], arg_types: Option<&[crate::memory::FfiType]>, callback: &mut dyn FnMut(u32, u32) -> Result<crate::ffi::OwnedClosure, crate::ffi::FfiError>) -> Result<Value, (crate::ffi::FfiErrorKindTag, String)> {

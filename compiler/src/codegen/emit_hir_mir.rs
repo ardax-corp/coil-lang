@@ -624,6 +624,15 @@ impl Compiler {
                 let (lookup, fqn) = (lookup.clone(), fqn.clone());
                 self.hir_mir_op_call(hir, id, &[*operand], (class, method, fqn), lookup, t);
             }
+            // A call through a C function pointer (#3272): an extern call at
+            // the value's address.
+            HirKind::Call { callee: Callee::Value(f), args }
+                if let Some(sig) = Self::hir_ty(hir, *f).and_then(|ty| self.checker.extern_fn_sig(&apply_ty_prune(self.checker.subst(), ty))).cloned() =>
+            {
+                if let Some(site) = self.hir_mir_ffi_ptr(hir, emit, *f, args, &sig) {
+                    t.ffi = Some(site);
+                }
+            }
             HirKind::Call { callee: Callee::Value(f), args } => {
                 if query::polyfn_callee(hir, &self.checker, *f) {
                     self.hir_mir_polyfn_call(hir, emit, id, *f, args, t);
@@ -918,6 +927,28 @@ impl Compiler {
             _ => None,
         };
         Some(crate::mir::HirFfi { op, operand, operands, extern_sig: None, owned_free })
+    }
+
+    /// A call through the C function pointer `f` of signature `sig`
+    /// (#3272): an extern call whose address is `f`'s word (no library or
+    /// function id: the runtime's call makes the signature's call at it).
+    fn hir_mir_ffi_ptr(&mut self, hir: &HirBody, emit: &HirEmit, f: HirId, args: &[HirId], sig: &crate::typechecking::infer::ExternFnSig) -> Option<crate::mir::HirFfi> {
+        use crate::mir::{HirFfiOperand as O, MirFfiOp};
+        // A nullary call passes `()`.
+        let args: Vec<HirId> = if sig.params.is_empty() { Vec::new() } else { args.to_vec() };
+        if sig.params.len() != args.len() || 3 + args.len() > crate::mir::EXTERN_CALL_MAX_WORDS {
+            return None;
+        }
+        let mut operands = vec![O::Const(0), O::Const(0), O::Value(f.0)];
+        for a in args {
+            if !self.hir_arg_passes(hir, emit, a, ValueLayout::Boxed) {
+                return None;
+            }
+            operands.push(O::Value(a.0));
+        }
+        let structs = self.extern_struct_layouts(sig.params.iter().chain([&sig.ret]));
+        let extern_sig = crate::mir::MirExternSig { symbol: String::new(), params: sig.params.clone(), ret: sig.ret, variadic: None, structs };
+        Some(crate::mir::HirFfi { op: MirFfiOp::Invoke, operand: 0, operands, extern_sig: Some(extern_sig), owned_free: None })
     }
 
     /// An `#[owned]` extern's free function, as the operand of its address:

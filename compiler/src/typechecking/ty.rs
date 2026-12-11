@@ -636,6 +636,14 @@ pub const FFI_INTS: [&str; 7] = ["int8", "int16", "int32", "uint8", "uint16", "u
 
 /// The FFI pointer type, an opaque `Con` by name.
 pub const FFI_PTR: &str = "ptr";
+/// The name of every `extern fn(...)` C function pointer type begins so
+/// (#3272): one word, an address, like a [`FFI_PTR`].
+pub const EXTERN_FN_PREFIX: &str = "extern fn(";
+
+/// Whether `ty` is a C pointer word: a `ptr` or an `extern fn(...)` type.
+pub fn is_c_pointer_word(ty: &Ty) -> bool {
+    matches!(strip_readonly(ty), Ty::Con(n) if n == FFI_PTR || n.starts_with(EXTERN_FN_PREFIX))
+}
 
 /// Whether `name` is a builtin scalar type ([`BUILTIN_SCALARS`]).
 pub fn is_builtin_scalar(name: &str) -> bool {
