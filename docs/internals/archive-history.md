@@ -298,6 +298,14 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 50 (extern structs by pointer, #3272) adds FFI type tags **22**
+`STRUCT_REF` (`readonly S s`: a `const S *` to a copy of the record in C
+layout), **23** `STRUCT_MUT` (`mut S s`: an `S *` whose bytes go back into
+the record's fields after the call) and **24** `CONST_STRUCTS` (`readonly
+Vec<S>`: a packed `const S *`, nothing written back), each with the struct's
+id in the aux. They were refused as FFI types before, so an 8.49 archive
+loads unchanged.
+
 Minor 49 (arrays of extern structs, #3271) adds FFI type tag **21**,
 `common::tag::STRUCTS`, for an `extern` parameter typed `Vec<S>` with `S` an
 `extern struct`: the call passes a packed C array `S *` (each record in the

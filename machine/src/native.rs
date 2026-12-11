@@ -281,12 +281,14 @@ pub struct NativeHost {
     /// Run the FFI op (`FfiLoad` / `DeclareFFI` / `FfiInvoke`, by opcode
     /// byte) with its operand on `args`, on the runtime.
     pub ffi: MachineHostFn,
-    /// A direct extern call's struct by value ([`coil_native_ffi_struct_in`],
-    /// [`coil_native_ffi_struct_out`]): with the `bool` clear, pack the
-    /// record word into struct id's C bytes at the pointer (`Some(1)`, or
-    /// `Some(0)` when it cannot); set, a new record of the bytes there.
-    /// `None`: nothing ran.
-    pub ffi_struct: unsafe fn(*mut std::ffi::c_void, u32, u64, *mut u8, bool) -> Option<u64>,
+    /// A direct extern call's struct ([`coil_native_ffi_struct_in`],
+    /// [`coil_native_ffi_struct_out`], [`coil_native_ffi_arg`]), by mode:
+    /// [`FFI_STRUCT_PACK`] packs the record word into struct id's C bytes at
+    /// the pointer (`Some(1)`, or `Some(0)` when it cannot);
+    /// [`FFI_STRUCT_NEW`] makes a new record of the bytes there;
+    /// [`FFI_STRUCT_INTO`] writes them into the record word's fields
+    /// (`Some(1)`, or `Some(0)`). `None`: nothing ran.
+    pub ffi_struct: unsafe fn(*mut std::ffi::c_void, u32, u64, *mut u8, u8) -> Option<u64>,
     /// A direct extern call that a C callback may interrupt
     /// ([`coil_native_cb_enter`], [`coil_native_cb_leave`],
     /// [`coil_native_callback`]), by op ([`CB_ENTER`], [`CB_LEAVE`],
@@ -3611,10 +3613,21 @@ pub const FFI_ARG_FLOATS32: u64 = 4;
 /// struct's id in bits 16 to 31 of the kind, its C size from bit 32
 /// ([`ffi_arg_structs`]).
 pub const FFI_ARG_STRUCTS: u64 = 5;
+/// [`FFI_ARG_STRUCTS`] flag: C gets a `const` pointer, nothing goes back.
+pub const FFI_STRUCTS_CONST: u64 = 1 << 9;
+/// [`FFI_ARG_STRUCTS`] flag: the word is one record passed by pointer
+/// (`readonly S` / `mut S`, #3272), not a `Vec` of them.
+pub const FFI_STRUCTS_ONE: u64 = 1 << 10;
 
-/// [`FFI_ARG_STRUCTS`]'s kind for struct `id` of `size` bytes.
-pub const fn ffi_arg_structs(id: u32, size: u32) -> u64 {
-    FFI_ARG_STRUCTS | ((id as u64 & 0xFFFF) << 16) | ((size as u64) << 32)
+/// [`NativeHost::ffi_struct`]'s modes.
+pub const FFI_STRUCT_PACK: u8 = 0;
+pub const FFI_STRUCT_NEW: u8 = 1;
+pub const FFI_STRUCT_INTO: u8 = 2;
+
+/// [`FFI_ARG_STRUCTS`]'s kind for struct `id` of `size` bytes, with
+/// [`FFI_STRUCTS_CONST`] / [`FFI_STRUCTS_ONE`] `flags`.
+pub const fn ffi_arg_structs(id: u32, size: u32, flags: u64) -> u64 {
+    FFI_ARG_STRUCTS | flags | ((id as u64 & 0xFFFF) << 16) | ((size as u64) << 32)
 }
 
 /// [`coil_native_ffi_arg`]'s kind bit: another argument of the call is
@@ -3695,22 +3708,34 @@ unsafe fn ffi_struct_array_arg(ctx: *mut NativeCtx, kind: u64, word: u64, out: *
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return unsafe { bail(ctx) };
     };
-    let elements = match crate::ffi::struct_array_elements(heap, &common::Value::from(word)) {
-        Ok(e) => e,
-        Err(e) => return fail(ctx, e.to_string()),
+    use crate::ffi::StructBack;
+    let one = kind & FFI_STRUCTS_ONE != 0;
+    let back = match (kind & FFI_STRUCTS_CONST != 0, one) {
+        (true, _) => StructBack::Nothing,
+        (false, true) => StructBack::Record,
+        (false, false) => StructBack::Elements,
+    };
+    let elements = if one {
+        vec![common::Value::from(word)]
+    } else {
+        match crate::ffi::struct_array_elements(heap, &common::Value::from(word)) {
+            Ok(e) => e,
+            Err(e) => return fail(ctx, e.to_string()),
+        }
     };
     let c = unsafe { &mut *ctx };
     if c.machine.is_null() {
         return unsafe { bail(ctx) };
     }
-    let mut array = crate::ffi::StructArray::new(word, id, size, elements.len());
+    let mut array = crate::ffi::StructArray::new(word, id, size, elements.len()).with_back(back);
     for (i, e) in elements.iter().enumerate() {
         let at = array.element_mut(i).as_mut_ptr();
         // SAFETY: `machine` is the live machine the host was made for; `at`
         // has the struct's size.
-        let packed = e.bits() != 0 && unsafe { (c.host.ffi_struct)(c.machine, id, e.bits(), at, false) }.unwrap_or(0) != 0;
+        let packed = e.bits() != 0 && unsafe { (c.host.ffi_struct)(c.machine, id, e.bits(), at, FFI_STRUCT_PACK) }.unwrap_or(0) != 0;
         if !packed {
-            return fail(ctx, format!("element {i} of an extern struct array is not a record of its fields"));
+            let what = if one { "an extern struct argument".to_string() } else { format!("element {i} of an extern struct array") };
+            return fail(ctx, format!("{what} is not a record of its fields"));
         }
     }
     array.packed();
@@ -3735,8 +3760,13 @@ pub unsafe extern "C" fn coil_native_ffi_done(ctx: *mut NativeCtx) {
             for mut array in arrays {
                 for i in array.changed() {
                     let at = array.element_mut(i).as_mut_ptr();
+                    if array.back == crate::ffi::StructBack::Record {
+                        // SAFETY: as in `ffi_struct_array_arg`.
+                        let _ = unsafe { (c.host.ffi_struct)(c.machine, array.id, array.addr, at, FFI_STRUCT_INTO) };
+                        continue;
+                    }
                     // SAFETY: as in `ffi_struct_array_arg`.
-                    let Some(record) = (unsafe { (c.host.ffi_struct)(c.machine, array.id, 0, at, true) }) else { continue };
+                    let Some(record) = (unsafe { (c.host.ffi_struct)(c.machine, array.id, 0, at, FFI_STRUCT_NEW) }) else { continue };
                     if let Some(heap) = unsafe { heap(ctx) } {
                         crate::ffi::store_struct_element(heap, array.addr, i, common::Value::from(record));
                     }
@@ -3783,7 +3813,7 @@ pub unsafe extern "C" fn coil_native_ffi_struct_in(ctx: *mut NativeCtx, id: u64,
         return unsafe { bail(ctx) };
     }
     // SAFETY: `machine` is the live machine the host was made for.
-    if word != 0 && unsafe { (c.host.ffi_struct)(c.machine, id as u32, word, buf, false) }.unwrap_or(0) != 0 {
+    if word != 0 && unsafe { (c.host.ffi_struct)(c.machine, id as u32, word, buf, FFI_STRUCT_PACK) }.unwrap_or(0) != 0 {
         return 1;
     }
     if let Some(heap) = unsafe { heap(ctx) } {
@@ -3982,7 +4012,7 @@ pub unsafe extern "C" fn coil_native_ffi_struct_out(ctx: *mut NativeCtx, id: u64
         return unsafe { bail(ctx) };
     }
     // SAFETY: `machine` is the live machine the host was made for.
-    let Some(w) = (unsafe { (c.host.ffi_struct)(c.machine, id as u32, 0, buf, true) }) else {
+    let Some(w) = (unsafe { (c.host.ffi_struct)(c.machine, id as u32, 0, buf, FFI_STRUCT_NEW) }) else {
         return unsafe { bail(ctx) };
     };
     if let Some(heap) = unsafe { heap(ctx) } {

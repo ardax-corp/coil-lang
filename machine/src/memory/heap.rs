@@ -4682,6 +4682,13 @@ pub enum FfiType {
     /// `Vec<S>` of `extern struct` `S` (its id): passed as a packed C array
     /// `S *`, the elements C changed written back (#3271).
     Structs(u32),
+    /// `readonly Vec<S>`: a packed `const S *`, nothing written back.
+    ConstStructs(u32),
+    /// `readonly S`: a `const S *` to a copy of the record.
+    StructRef(u32),
+    /// `mut S`: an `S *` to a copy of the record, C's bytes written back
+    /// into its fields (#3272).
+    StructMut(u32),
     /// A fixed-size C array `elem[len]` in an `extern struct` field: the
     /// element's tag (a number or bool) and the length. Its value is a
     /// coil `[T; len]`.
@@ -4711,6 +4718,9 @@ impl FfiType {
             x if x == t::FLOAT32 => Self::Float32,
             x if x == t::FLOATS32 => Self::Floats32,
             x if x == t::STRUCTS => Self::Structs(aux),
+            x if x == t::CONST_STRUCTS => Self::ConstStructs(aux),
+            x if x == t::STRUCT_REF => Self::StructRef(aux),
+            x if x == t::STRUCT_MUT => Self::StructMut(aux),
             x if x == t::ARRAY => {
                 let (elem, len) = common::decode_array_aux(aux);
                 Self::Array(elem, len)
@@ -4742,13 +4752,21 @@ impl FfiType {
             Self::Float32 => t::FLOAT32,
             Self::Floats32 => t::FLOATS32,
             Self::Structs(_) => t::STRUCTS,
+            Self::ConstStructs(_) => t::CONST_STRUCTS,
+            Self::StructRef(_) => t::STRUCT_REF,
+            Self::StructMut(_) => t::STRUCT_MUT,
             Self::Array(..) => t::ARRAY,
         }
     }
 
     pub fn aux(&self) -> u32 {
         match self {
-            Self::Callback(id) | Self::Struct(id) | Self::Structs(id) => *id,
+            Self::Callback(id)
+            | Self::Struct(id)
+            | Self::Structs(id)
+            | Self::ConstStructs(id)
+            | Self::StructRef(id)
+            | Self::StructMut(id) => *id,
             Self::Array(elem, len) => common::encode_array_aux(*elem, *len).unwrap_or(0),
             _ => 0,
         }

@@ -280,7 +280,13 @@ native code reloads its words.
   `S` (tag `STRUCTS`, #3271) as a packed C array `S *` the runtime makes of the
   records in the struct's C layout (`ffi::StructArray`, the struct's id and size
   in the kind word), whose elements C changed `coil_native_ffi_done` makes new
-  records of and stores back into the `Vec`, any other `ptr` word as it is. When
+  records of and stores back into the `Vec`, one record by pointer (#3272:
+  `readonly S` is tag `STRUCT_REF`, a `const S *`; `mut S` is `STRUCT_MUT`, an
+  `S *` whose bytes `coil_native_ffi_done` writes into the record's fields,
+  nested records in place and a C array field as a new array, through the host's
+  `ffi_struct` mode `FFI_STRUCT_INTO`) and `readonly Vec<S>` (`CONST_STRUCTS`,
+  nothing written back) the same way with the kind's `FFI_STRUCTS_ONE` /
+  `FFI_STRUCTS_CONST` flags, any other `ptr` word as it is. When
   the runtime's call must make one instead (an interior NUL, an empty buffer, a
   buffer that is also another argument, an array that may hold references or
   a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A

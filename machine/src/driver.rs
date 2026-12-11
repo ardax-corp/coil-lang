@@ -998,8 +998,9 @@ impl<'a> Driver<'a> {
     }
 
     /// [`NativeHost::ffi_struct`]: pack the record `word` into struct `id`'s
-    /// bytes at `buf`, or (`unpack`) make a record of them.
-    unsafe fn host_ffi_struct(raw: *mut c_void, id: u32, word: u64, buf: *mut u8, unpack: bool) -> Option<u64> {
+    /// bytes at `buf`, make a record of them, or write them into `word`'s
+    /// fields, by `mode`.
+    unsafe fn host_ffi_struct(raw: *mut c_void, id: u32, word: u64, buf: *mut u8, mode: u8) -> Option<u64> {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
         let rt = &mut *d.rt;
@@ -1008,10 +1009,10 @@ impl<'a> Driver<'a> {
         // SAFETY: native code passes a buffer of the struct's size.
         let bytes = unsafe { std::slice::from_raw_parts_mut(buf, size) };
         let heap = rt.heap.get_mut();
-        if unpack {
-            crate::ffi::unpack_struct_from(heap, id, layouts, bytes).map(|v| v.bits())
-        } else {
-            Some(u64::from(crate::ffi::pack_struct_into(heap, Value::from(word), id, layouts, bytes)))
+        match mode {
+            crate::native::FFI_STRUCT_NEW => crate::ffi::unpack_struct_from(heap, id, layouts, bytes).map(|v| v.bits()),
+            crate::native::FFI_STRUCT_INTO => Some(u64::from(crate::ffi::unpack_struct_into(heap, Value::from(word), id, layouts, bytes))),
+            _ => Some(u64::from(crate::ffi::pack_struct_into(heap, Value::from(word), id, layouts, bytes))),
         }
     }
 
