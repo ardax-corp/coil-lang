@@ -1,0 +1,10 @@
+# man(7) pages: one per module and per item, under man3/, section 3coil.
+# Read one with `man -l man3/io::fs.3coil`, or add the output directory to
+# MANPATH and run `man 3coil io::fs`.
+format = "man"
+extension = "3coil"
+links = "relative"
+
+[files]
+module = "man3/{qualified}"
+item = "man3/{qualified}"

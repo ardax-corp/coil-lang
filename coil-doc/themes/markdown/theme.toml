@@ -1,0 +1,4 @@
+# Plain Markdown: one file per module, item and method, relative links.
+format = "markdown"
+extension = "md"
+links = "relative"

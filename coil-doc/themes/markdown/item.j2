@@ -1,0 +1,142 @@
+{% import "macros.j2" as m %}
+# {{ m.kind_label(item.kind) }} `{{ m.display(item) }}`
+
+In [`{{ module.path }}`]({{ url(library.key ~ "/" ~ module.path) }}).
+
+{% if item.kind != "keyword" %}
+```coil
+{% if item.overloads %}
+{{ item.signature }}
+{% for o in item.overloads %}
+{{ o.signature }}
+{% endfor %}
+{% else %}
+{{ m.signature(item) }}
+{% endif %}
+```
+
+{% endif %}
+{% if item.import %}
+```coil
+{{ item.import }}
+```
+
+{% endif %}
+{% if item.docs.summary_linked %}
+{{ item.docs.summary_linked | docs }}
+
+{% endif %}
+{% if item.docs.body_linked %}
+{{ item.docs.body_linked | docs }}
+
+{% endif %}
+{% set members = item.members %}
+{% set variants = members | selectattr("kind", "eq", "variant") | list %}
+{% if variants %}
+## Variants
+
+{% for v in variants %}
+### `{{ v.signature }}` {{ "{#" ~ v.anchor ~ "}" }}
+
+{% if v.docs.raw %}
+{{ v.docs.summary_linked | docs }}
+
+{% if v.docs.body_linked %}
+{{ v.docs.body_linked | docs }}
+
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% set fields = members | selectattr("kind", "eq", "field") | list %}
+{% if fields %}
+## Fields
+
+| Field | Type | Description |
+|-------|------|-------------|
+{% for f in fields %}
+| `{{ f.name }}` | `{{ f.type | cell }}` | {{ f.docs.raw | inline | cell }} |
+{% endfor %}
+
+{% endif %}
+{% set assoc = members | selectattr("kind", "eq", "associated type") | list %}
+{% if assoc %}
+## Associated types
+
+{% for a in assoc %}
+- `{{ a.signature }}`{% if a.docs.raw %}: {{ a.docs.summary_linked | inline }}{% endif %}
+
+{% endfor %}
+
+{% endif %}
+{% for title, kind in [["Associated functions", "static method"], ["Required methods" if item.kind == "trait" else "Methods", "method"]] %}
+{% set list = members | selectattr("kind", "eq", kind) | list %}
+{% if list %}
+## {{ title }}
+
+| Name | Description |
+|------|-------------|
+{% for x in list %}
+| [`{{ x.name }}`]({{ url(x.id) }}) | {{ x.docs.summary_linked | first_sentence | inline | cell }} |
+{% endfor %}
+
+{% endif %}
+{% endfor %}
+{% if item.kind in ["fn", "macro"] %}
+{% if item.kind == "macro" %}
+Invoke it as `{{ item.name }}!(…)`; the arguments are passed as code (`Expr`), not values.
+
+{% endif %}
+{% if item.overloads %}
+{% for o in [item] + item.overloads %}
+### `{{ o.signature }}`
+
+{% if not loop.first and o.docs.summary_linked %}
+{{ o.docs.summary_linked | docs }}
+
+{% endif %}
+{{ m.callable(o, {"sections": []}, "####") }}
+{% endfor %}
+{% else %}
+{{ m.callable(item, item.docs) }}
+{% endif %}
+{% endif %}
+{% if item.kind == "type" and item.value %}
+## Definition
+
+```coil
+type {{ item.name }} = {{ item.value }};
+```
+
+{% endif %}
+{% if item.trait_impls %}
+## Trait implementations
+
+{% for t in item.trait_impls %}
+- {% if t.trait_id %}[`{{ t.trait }}`]({{ url(t.trait_id) }}){% else %}`{{ t.trait }}`{% endif %} for `{{ t.target }}`{% if t.derived %} (derived){% endif %}
+
+{% endfor %}
+
+{% endif %}
+{% if item.implementors %}
+## Implementors
+
+{% for i in item.implementors %}
+- {% if i.id %}[`{{ i.name }}`]({{ url(i.id) }}){% else %}`{{ i.name }}`{% endif %}
+
+{% endfor %}
+
+{% endif %}
+{% if item.invariants %}
+## Invariants
+
+```coil
+{% for i in item.invariants %}
+invariant {{ i }}
+{% endfor %}
+```
+
+{% endif %}
+{{ m.trailing(item.docs) }}
+{{ m.see_also(item, item.docs, module.items | selectattr("kind", "eq", item.kind) | rejectattr("id", "eq", item.id) | list) }}
+{{ m.source(item) }}

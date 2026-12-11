@@ -1,0 +1,38 @@
+{% extends "layout.j2" %}
+{% import "macros.j2" as m %}
+{% block title %}{{ module.title or module.path }} · {{ title }}{% endblock %}
+{% block description %}{{ module.description or (module.docs.summary | plain) }}{% endblock %}
+{% block content %}
+<p class="kind">Module</p>
+<h1>{{ module.title or module.path }}</h1>
+{{ m.docs_body(module.docs) }}
+{{ m.sections(module.docs) }}
+{% if not module.auto and module.items %}
+{{ m.code("use " ~ module.path ~ "::{" ~ (module.items[:2] | map(attribute="name") | join(", ")) ~ "};") }}
+{% endif %}
+{% if module.submodules %}
+<section><h2 id="modules">Modules</h2><table class="members"><tbody>
+{% for path in module.submodules %}
+{% set sub = lookup(library.key ~ "/" ~ path) %}
+<tr><td><a href="{{ url(library.key ~ '/' ~ path) }}"><code>{{ path }}</code></a></td><td>{{ (sub.description or sub.docs.summary_linked or "") | first_sentence | inline }}</td></tr>
+{% endfor %}
+</tbody></table></section>
+{% endif %}
+{% for group, kinds in [["Types", ["class", "enum", "primitive"]], ["Traits", ["trait"]], ["Type aliases", ["type"]], ["Constants", ["const", "static"]], ["Macros", ["macro"]], ["Functions", ["fn"]], ["Keywords", ["keyword"]]] %}
+{% set items = module.items | selectattr("kind", "in", kinds) | list %}
+{% if items %}
+<section><h2 id="{{ group | anchor }}">{{ group }}</h2><table class="members"><tbody>
+{% for it in items %}
+<tr><td><a href="{{ url(it.id) }}"><code>{{ m.display(it) }}</code></a></td><td>{{ it.docs.summary_linked | first_sentence | inline }}</td></tr>
+{% endfor %}
+</tbody></table></section>
+{% endif %}
+{% endfor %}
+{% if module.reexports %}
+<section><h2 id="re-exports">Re-exports</h2><ul>
+{% for r in module.reexports %}
+<li>{% if r.target %}<a href="{{ url(r.target) }}"><code>{{ r.name }}</code></a>{% else %}<code>{{ r.name }}</code>{% endif %} from <code>{{ r.path }}</code></li>
+{% endfor %}
+</ul></section>
+{% endif %}
+{% endblock %}

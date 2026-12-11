@@ -1,0 +1,14 @@
+# The built-in HTML theme: static pages with a sidebar, search, light and
+# dark colors. Every color and font is a CSS custom property; set them in
+# coil-doc.toml under [theme.vars] (accent = "#7c3aed") or add a stylesheet
+# with --css.
+format = "html"
+extension = "html"
+links = "relative"
+search = true
+
+[vars]
+accent = "#2563eb"
+accent-dark = "#60a5fa"
+font = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+mono = "ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace"
