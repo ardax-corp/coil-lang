@@ -111,3 +111,31 @@ test("map keys of every kind of string hash the same") {
         k = k + 1;
     }
 }
+
+test("short map keys that share a prefix or differ in the last byte stay apart") {
+    let m: HashMap<string, int> = HashMap::new();
+    let keys = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "abcdefgh",
+        "abcdefghi",
+        "abcdefghijklmnopqrstuvwxyz0123",
+        "abcdefghijklmnopqrstuvwxyz0124",
+        "abcdefghijklmnopqrstuvwxyz01234",
+    ];
+    let i = 0;
+    while i < keys.len() {
+        m.insert(keys[i], i);
+        i = i + 1;
+    }
+    assert!(m.len() == keys.len());
+    let k = 0;
+    while k < keys.len() {
+        let built = "" + keys[k];
+        assert!(m.get(built) == Option::Some(k));
+        k = k + 1;
+    }
+    assert!(m.get("abcd") == Option::None);
+}
