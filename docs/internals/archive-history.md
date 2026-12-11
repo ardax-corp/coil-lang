@@ -306,6 +306,20 @@ Vec<S>`: a packed `const S *`, nothing written back), each with the struct's
 id in the aux. They were refused as FFI types before, so an 8.49 archive
 loads unchanged.
 
+Minor 51 (sized integer arrays, #3272) adds FFI type tag **25** `INTS`
+(`Vec<int32>` and the other sized integer element types: a packed C array
+of the element type, written back widened after the call; `readonly Vec<..>`
+is a `const` array, nothing written back). The aux is the element's tag,
+with bit 5 (`INTS_CONST`) for `readonly`. It was refused as an FFI type
+before, so an 8.50 archive loads unchanged.
+
+Minor 52 (struct fields that lend data, #3272) adds FFI type tag **26**
+`STRINGS` (`readonly Vec<string>`: a `const char *const *`), and lets an
+`extern struct` field carry `STRUCT_REF`, `CONST_STRUCTS`, `INTS` (with
+`INTS_CONST`), `CONST_BYTES`, `FLOATS32` or `STRINGS`: a C pointer to data
+the call lends for its duration, `NULL` for an empty `Vec`. Such fields were
+refused before, so an 8.51 archive loads unchanged.
+
 Minor 49 (arrays of extern structs, #3271) adds FFI type tag **21**,
 `common::tag::STRUCTS`, for an `extern` parameter typed `Vec<S>` with `S` an
 `extern struct`: the call passes a packed C array `S *` (each record in the

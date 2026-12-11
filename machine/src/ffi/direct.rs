@@ -23,6 +23,9 @@ pub enum DirectPtr {
     /// A `ptr`: an `int` address, or an `int` array or tuple as a
     /// temporary `int64_t[]` written back.
     Ptr,
+    /// A `Vec<intN>`: a packed C array of the sized integer `aux` names
+    /// ([`common::tag::INTS`]), written back widened unless `readonly`.
+    Ints(u32),
 }
 
 /// The copies the pointer arguments of one direct extern call made, until
@@ -36,6 +39,7 @@ pub struct DirectCopies {
     singles: Vec<Vec<f32>>,
     singles_back: Vec<(u64, usize)>,
     structs: Vec<StructArray>,
+    sized: Vec<SizedInts>,
 }
 
 impl DirectCopies {
@@ -73,6 +77,12 @@ impl DirectCopies {
                 }
                 p as u64
             }
+            DirectPtr::Ints(aux) => {
+                let mut array = SizedInts::pack(heap, &value, aux)?;
+                let p = array.as_mut_ptr() as u64;
+                self.sized.push(array);
+                p
+            }
         })
     }
 
@@ -99,6 +109,7 @@ impl DirectCopies {
         self.singles.clear();
         self.singles_back.clear();
         self.structs.clear();
+        self.sized.clear();
         heap.reset_ffi_strings();
     }
 
@@ -108,6 +119,9 @@ impl DirectCopies {
         copy_array_buffers_back(heap, &self.ints_back, &self.ints);
         copy_byte_buffers_back(heap, &self.bytes_back, &self.bytes);
         copy_singles_buffers_back(heap, &self.singles_back, &self.singles);
+        for array in &self.sized {
+            array.write_back(heap);
+        }
         self.discard(heap);
     }
 }
@@ -385,4 +399,86 @@ pub fn store_struct_element(heap: &mut Heap, addr: u64, i: usize, record: Value)
     heap.rc_retain(record);
     gc.as_mut().set(i, record);
     heap.rc_drop(old);
+}
+
+/// A `Vec<intN>` as the packed C array of the sized integer a call passes
+/// (#3272): each element narrowed to the C type; after the call, unless
+/// `readonly`, the elements go back widened (sign or zero extended) when C
+/// changed any.
+pub struct SizedInts {
+    addr: u64,
+    elem: u32,
+    size: usize,
+    len: usize,
+    back: bool,
+    words: Vec<u64>,
+    before: Vec<u8>,
+}
+
+impl SizedInts {
+    /// The array `value` packed for [`common::tag::INTS`] aux `aux`.
+    pub fn pack(heap: &Heap, value: &Value, aux: u32) -> Result<Self, FfiError> {
+        let elem = aux & (common::INTS_CONST - 1);
+        let size = common::sized_int_bytes(elem).ok_or_else(|| FfiError::Unsupported(format!("not a sized integer tag {elem}")))?;
+        let values: Vec<i64> = match heap.find_object_by_addr(value.bits()) {
+            Some(Object::Array(gc)) => gc.as_ref().iter().map(|v| v.as_int()).collect(),
+            _ => return Err(FfiError::Unsupported("a C array of sized integers must be a Vec<int>".into())),
+        };
+        let len = values.len();
+        let mut array = Self {
+            addr: value.bits(),
+            elem,
+            size,
+            len,
+            back: aux & common::INTS_CONST == 0,
+            words: vec![0u64; (size * len).div_ceil(8).max(1)],
+            before: Vec::new(),
+        };
+        let bytes = array.bytes_mut();
+        for (i, v) in values.iter().enumerate() {
+            bytes[i * size..(i + 1) * size].copy_from_slice(&v.to_ne_bytes()[..size]);
+        }
+        if array.back {
+            array.before = array.bytes_mut().to_vec();
+        }
+        Ok(array)
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the words hold at least `size * len` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.size * self.len) }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: as in `bytes_mut`.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.size * self.len) }
+    }
+
+    /// The C pointer.
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.words.as_mut_ptr().cast::<c_void>()
+    }
+
+    /// After the call: C's values widened back into the array, when it
+    /// changed any and the parameter is not `readonly`.
+    pub fn write_back(&self, heap: &mut Heap) {
+        if !self.back || self.before == self.bytes() {
+            return;
+        }
+        use common::tag;
+        let values: Vec<i64> = self
+            .bytes()
+            .chunks_exact(self.size)
+            .map(|c| match self.elem {
+                tag::INT8 => i64::from(c[0] as i8),
+                tag::UINT8 => i64::from(c[0]),
+                tag::INT16 => i64::from(i16::from_ne_bytes([c[0], c[1]])),
+                tag::UINT16 => i64::from(u16::from_ne_bytes([c[0], c[1]])),
+                tag::INT32 => i64::from(i32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
+                tag::UINT32 => i64::from(u32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
+                _ => i64::from_ne_bytes(c.try_into().unwrap_or([0; 8])),
+            })
+            .collect();
+        heap.update_array_elements(self.addr, &values);
+    }
 }

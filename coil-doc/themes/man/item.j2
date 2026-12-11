@@ -1,0 +1,55 @@
+{% import "macros.j2" as m %}
+{{ m.header(module.path ~ "::" ~ item.name, item.docs.summary | first_sentence) }}
+{% if item.kind != "keyword" %}
+.SH SYNOPSIS
+{% if item.import %}
+.B {{ item.import | roff_text }}
+.br
+{% endif %}
+.EX
+{% if item.kind == "primitive" %}
+type {{ item.name | roff_text }}
+{% else %}
+{{ item.signature | roff_text }}
+{% for o in item.overloads %}
+{{ o.signature | roff_text }}
+{% endfor %}
+{% endif %}
+.EE
+{% endif %}
+.SH DESCRIPTION
+{{ m.docs_of(item) }}
+{{ m.callable(item) }}
+{% for title, kinds in [["VARIANTS", ["variant"]], ["FIELDS", ["field"]], ["ASSOCIATED TYPES", ["associated type"]], ["ASSOCIATED FUNCTIONS", ["static method"]], ["METHODS", ["method"]]] %}
+{% set list = item.members | selectattr("kind", "in", kinds) | list %}
+{% if list %}
+.SH {{ title }}
+{% for x in list %}
+.TP
+.B {{ x.signature | roff_text }}
+{% if x.docs.raw %}
+{{ x.docs.raw | docs }}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% if item.trait_impls %}
+.SH TRAIT IMPLEMENTATIONS
+{% for t in item.trait_impls %}
+.IP \(bu 2
+{{ t.trait | roff_text }} for {{ t.target | roff_text }}
+{% endfor %}
+{% endif %}
+{% if item.implementors %}
+.SH IMPLEMENTORS
+{% for i in item.implementors %}
+.IP \(bu 2
+{{ i.name | roff_text }}
+{% endfor %}
+{% endif %}
+.SH SEE ALSO
+.BR {{ module.path | roff_text }} (3coil)
+{% if item.source.file %}
+.SH SOURCE
+{{ item.source.file | roff_text }}:{{ item.source.line }}
+{% endif %}

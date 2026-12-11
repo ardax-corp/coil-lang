@@ -1,0 +1,43 @@
+{% import "macros.j2" as m %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ title }}{% endblock %}</title>
+<meta name="description" content="{% block description %}{% endblock %}">
+<meta name="generator" content="coil doc">
+<link rel="stylesheet" href="{{ asset('static/coil-doc.css') }}">
+{% for c in css %}
+<link rel="stylesheet" href="{{ asset(c) }}">
+{% endfor %}
+<style>:root { {% for k, v in vars | items %}--{{ k }}: {{ v }}; {% endfor %}}</style>
+<script>document.documentElement.dataset.theme = localStorage.getItem("coil-doc-theme") || "";</script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="{{ asset('index.html') }}">{{ title }}</a>
+  <input id="search" type="search" placeholder="Search (press /)" autocomplete="off" aria-label="Search">
+  <button id="theme-toggle" type="button" aria-label="Toggle dark mode">◐</button>
+  <ul id="search-results" hidden></ul>
+</header>
+<div class="page">
+<nav class="sidebar">
+{% for lib in docset.libraries %}
+  {% if docset.libraries | length > 1 %}<h2>{{ lib.name }}</h2>{% endif %}
+  <ul>
+  {% for mod in lib.modules if mod.has_page %}
+    {% set id = lib.key ~ "/" ~ mod.path %}
+    <li class="depth-{{ mod.path | split('::') | length }}{% if module and library.key == lib.key and module.path == mod.path %} current{% endif %}"><a href="{{ url(id) }}">{{ mod.path | split('::') | last }}</a></li>
+  {% endfor %}
+  </ul>
+{% endfor %}
+</nav>
+<main class="content">
+{% block content %}{% endblock %}
+</main>
+</div>
+<script src="{{ asset('static/search-index.js') }}"></script>
+<script src="{{ asset('static/coil-doc.js') }}" data-root="{{ root }}"></script>
+</body>
+</html>

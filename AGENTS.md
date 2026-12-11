@@ -34,7 +34,7 @@ coil: statically typed `.coil` → typecheck → HIR (optimizations) → MIR (ev
 
 ## Invariants (do not break)
 
-- **Archive version**: `common/src/archive.rs` (`ARCHIVE_MAJOR` / `ARCHIVE_MINOR`). An additive change bumps the minor; any other change to the format the major (reset minor). Today that is 8.50 (`ARCHIVE_MAJOR` 8, `ARCHIVE_MINOR` 50). The MIR section has a format of its own, `FORMAT` in `compiler/src/mir/archive.rs` (31, from `common::MIR_SECTION_UNSIGNED_CMP_FORMAT`; the reader takes no other). Older minors and the history of the major are in [docs/internals/archive-history.md](docs/internals/archive-history.md); a format change adds its entry there.
+- **Archive version**: `common/src/archive.rs` (`ARCHIVE_MAJOR` / `ARCHIVE_MINOR`). An additive change bumps the minor; any other change to the format the major (reset minor). Today that is 8.52 (`ARCHIVE_MAJOR` 8, `ARCHIVE_MINOR` 52). The MIR section has a format of its own, `FORMAT` in `compiler/src/mir/archive.rs` (31, from `common::MIR_SECTION_UNSIGNED_CMP_FORMAT`; the reader takes no other). Older minors and the history of the major are in [docs/internals/archive-history.md](docs/internals/archive-history.md); a format change adds its entry there.
 - **Virtual-module natives** via `HostInvoke`, wired in `machine/`. Frozen ids are the `*_ID` consts in `common/src/host.rs`: never renumber them. Dropped TLS/crypto/regex slots collapsed; virtual-time names stay as panic stubs so later ids do not move.
 - **No PGO.** Removed (#301). Branch layout is heuristic. Do not revive `--pgo-*`, ingest, heat knobs, or `BranchProfile`.
 - **Feature gates**: dissect `feature = "dissect"` (`compiler`), on helper binaries, not default `coil`; `rc-check` (`machine`, through `coil-test`) for count testing only. Release still builds `coil` / `coil-embed` in their own cargo invocation.
@@ -45,7 +45,7 @@ Codegen / match: `.claude/skills/coil-contributor/reference.md`.
 
 ## Binaries
 
-`cargo build` builds `coil` + `coil-debug` / `coil-dissect` / `coil-fmt` / `coil-lsp` / `coil-test` / `coil-verify` / `coil-embed`. `coil test` re-execs `coil-test` and `coil mutate` re-execs `coil-test mutate` (test-only features live there, never in `coil`). `coil-embed` is the JIT runner for packaged apps (`coil package --no-aot`).
+`cargo build` builds `coil` + `coil-debug` / `coil-dissect` / `coil-doc` / `coil-fmt` / `coil-lsp` / `coil-test` / `coil-verify` / `coil-embed`. `coil doc` re-execs `coil-doc` (docs/internals/coil-doc.md). `coil test` re-execs `coil-test` and `coil mutate` re-execs `coil-test mutate` (test-only features live there, never in `coil`). `coil-embed` is the JIT runner for packaged apps (`coil package --no-aot`).
 
 ## Commands (reference; CI runs these)
 

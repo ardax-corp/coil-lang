@@ -563,3 +563,61 @@ void keep_ud_cb(void *ud, ud_cb_t cb) {
 int64_t run_kept(int64_t x) {
     return kept_cb(x, kept_ud);
 }
+
+/* #3272: `Vec<uint32>` / `Vec<int16>` / `Vec<uint8>` as packed C arrays. */
+int64_t ints_sum_u32(const uint32_t *w, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += w[i];
+    return s;
+}
+
+void ints_neg_i16(int16_t *w, int64_t n) {
+    for (int64_t i = 0; i < n; i++) w[i] = (int16_t)-w[i];
+}
+
+void ints_bump_u8(uint8_t *w, int64_t n) {
+    for (int64_t i = 0; i < n; i++) w[i] = (uint8_t)(w[i] + 1);
+}
+
+/* #3272: struct fields that lend coil data for the call. */
+typedef struct {
+    int32_t k;
+} Tail;
+
+typedef struct {
+    const Point *origin;
+    const Point *pts;
+    int64_t npts;
+    const uint32_t *code;
+    int64_t ncode;
+    const char *const *names;
+    int64_t nnames;
+    const uint8_t *bytes;
+    int64_t nbytes;
+    const float *fl;
+    int64_t nfl;
+    const Tail *next;
+} Info;
+
+int64_t info_digest(const Info *info) {
+    int64_t s = info->origin->x + info->origin->y;
+    for (int64_t i = 0; i < info->npts; i++) s += info->pts[i].x + info->pts[i].y;
+    for (int64_t i = 0; i < info->ncode; i++) s += info->code[i];
+    for (int64_t i = 0; i < info->nnames; i++) s += (int64_t)strlen(info->names[i]);
+    for (int64_t i = 0; i < info->nbytes; i++) s += info->bytes[i];
+    float f = 0;
+    for (int64_t i = 0; i < info->nfl; i++) f += info->fl[i];
+    s += (int64_t)f;
+    s += info->next ? info->next->k : -1;
+    return s;
+}
+
+int64_t info_digest_val(Info info) { return info_digest(&info); }
+
+int64_t info_sum(const Info *infos, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += info_digest(&infos[i]);
+    return s;
+}
+
+void info_touch(Info *info) { info->npts += 100; }

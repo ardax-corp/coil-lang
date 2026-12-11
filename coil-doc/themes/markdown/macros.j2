@@ -1,0 +1,128 @@
+{#- Shared pieces of the Markdown theme. -#}
+{% macro kind_label(kind) -%}
+{{ {"fn": "Function", "method": "Method", "static method": "Associated function", "macro": "Macro", "class": "Class", "enum": "Enum", "trait": "Trait", "type": "Type alias", "const": "Constant", "static": "Static", "primitive": "Primitive type", "keyword": "Keyword", "variant": "Variant", "field": "Field", "associated type": "Associated type"}[kind] or kind }}
+{%- endmacro %}
+
+{% macro display(it) -%}
+{{ it.name }}{% if it.kind == "macro" %}!{% endif %}
+{%- endmacro %}
+
+{% macro signature(it) -%}
+{% if it.kind == "primitive" %}type {{ it.name }}{% elif it.kind != "keyword" %}{{ it.signature }}{% endif %}
+{%- endmacro %}
+
+{% macro params(fn, level="##") %}
+{% if fn.params %}
+{% set documented = fn.params | selectattr("doc") | list %}
+{{ level }} Parameters
+
+{% if documented %}
+| Name | Type | Description |
+|------|------|-------------|
+{% for p in fn.params %}
+| `{{ p.name | cell }}` | `{{ p.type | cell }}{% if p.rest %}...{% endif %}` | {{ (p.doc_linked or "") | inline | cell }} |
+{% endfor %}
+{% else %}
+| Name | Type |
+|------|------|
+{% for p in fn.params %}
+| `{{ p.name | cell }}` | `{{ p.type | cell }}{% if p.rest %}...{% endif %}` |
+{% endfor %}
+{% endif %}
+
+{% endif %}
+{% endmacro %}
+
+{% macro callable(fn, docs, level="##") %}
+{{ params(fn, level) }}
+{% set ret = fn.returns if fn.returns and fn.returns != "unit" else none %}
+{% set returns = docs.sections | selectattr("title", "eq", "Returns") | first %}
+{% if ret or returns %}
+{{ level }} Returns
+
+{% if ret %}
+`{{ ret }}`
+
+{% endif %}
+{% if returns %}
+{{ returns.linked | docs }}
+
+{% endif %}
+{% endif %}
+{% for name in ["Errors", "Panics", "Safety"] %}
+{% for s in docs.sections if s.title == name %}
+{{ level }} {{ name }}
+
+{{ s.linked | docs }}
+
+{% endfor %}
+{% endfor %}
+{% set contracts = fn.clauses | selectattr("kind", "in", ["requires", "ensures"]) | list %}
+{% if contracts %}
+{{ level }} Contracts
+
+```coil
+{% for c in contracts %}
+{{ c.kind }} {{ c.text }}
+{% endfor %}
+```
+
+{% endif %}
+{% endmacro %}
+
+{% macro trailing(docs) %}
+{% for s in docs.sections if s.title not in ["Examples", "Returns", "Errors", "Panics", "Safety", "See also"] %}
+## {{ s.title }}
+
+{{ s.linked | docs }}
+
+{% endfor %}
+{% for s in docs.sections if s.title == "Examples" %}
+## Examples
+
+{{ s.linked | docs }}
+
+{% endfor %}
+{% endmacro %}
+
+{% macro see_also(it, docs, related) %}
+{% set explicit = docs.sections | selectattr("title", "eq", "See also") | first %}
+{% if explicit %}
+## See also
+
+{{ explicit.linked | docs }}
+
+{% else %}
+{% set ns = namespace(lines=[], seen=[it.id]) %}
+{% for id in docs.mentions %}
+{% set base = page_of(id) %}
+{% if base not in ns.seen and label(base) %}
+{% set ns.seen = ns.seen + [base] %}
+{% set ns.lines = ns.lines + ["- [`" ~ label(base) ~ "`](" ~ url(base) ~ ")"] %}
+{% endif %}
+{% endfor %}
+{% for r in related %}
+{% if r.id not in ns.seen and ns.lines | length < 8 %}
+{% set ns.seen = ns.seen + [r.id] %}
+{% set summary = r.docs.summary_linked | first_sentence | unlink %}
+{% set ns.lines = ns.lines + ["- [`" ~ label(r.id) ~ "`](" ~ url(r.id) ~ ")" ~ (": " ~ summary | inline if summary else "")] %}
+{% endif %}
+{% endfor %}
+{% if ns.lines %}
+## See also
+
+{% for l in ns.lines %}
+{{ l }}
+{% endfor %}
+
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{% macro source(it) %}
+{% if it.source.url %}
+[Source]({{ it.source.url }})
+{% elif it.source.file %}
+Source: `{{ it.source.file }}:{{ it.source.line }}`
+{% endif %}
+{% endmacro %}

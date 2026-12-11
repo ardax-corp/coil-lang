@@ -1,0 +1,19 @@
+// `#[doc(hidden)]` keeps an item out of `coil doc` output; it changes
+// nothing about how the program compiles or runs.
+use tests::assert;
+
+#[doc(hidden)]
+fn helper(int x) -> int {
+    return x * 2;
+}
+
+#[doc(hidden)]
+class Hidden {
+    pub n: int,
+}
+
+fn main() -> Result<unit, string> {
+    let h = new Hidden(n: helper(21));
+    assert!(h.n == 42);
+    return Ok(());
+}

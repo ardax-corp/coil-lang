@@ -1145,6 +1145,92 @@ fn extern_structs_pass_by_pointer() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sized_int_vecs_pass_as_packed_c_arrays() {
+    // #3272: `readonly Vec<uint32>` is a packed `const uint32_t *`;
+    // `Vec<int16>` and `Vec<uint8>` packed arrays whose elements go back
+    // widened (sign or zero extended) after the call. Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-sized-ints", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = dir.join("libsum.so");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(manifest.join("examples/sum.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("ffi.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern \"sum\" {{\n    fn ints_sum_u32(readonly Vec<uint32> w, int n) -> int;\n    fn ints_neg_i16(Vec<int16> w, int n);\n    fn ints_bump_u8(Vec<uint8> w, int n);\n}}\n\
+             fn main() {{\n  let v = [1, 2, 3, 4000000000];\n  let w = [5, -6, 7];\n  let b = [255, 1];\n\
+               ints_neg_i16(w, 3);\n  ints_bump_u8(b, 2);\n\
+               let _ = println(format(\"%i %i %i %i %i %i\", ints_sum_u32(v, 4), w[0], w[1], w[2], b[0], b[1]));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "4000000006 -5 6 -7 0 2\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn readonly_struct_fields_lend_data_for_the_call() {
+    // #3272: `readonly` fields of an extern struct are C pointers to data
+    // the call lends (a record, `Vec`s of structs, sized ints, bytes,
+    // floats and strings; an empty `Vec` is `NULL`), passed by pointer, by
+    // value and in a `readonly Vec`; `mut` writes back the other fields and
+    // keeps the lent ones. Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-lend-fields", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = dir.join("libsum.so");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(manifest.join("examples/sum.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("ffi.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Point {{\n    x: int32,\n    y: int32,\n}};\n\
+             extern struct Tail {{\n    k: int32,\n}};\n\
+             extern struct Info {{\n    origin: readonly Point,\n    pts: readonly Vec<Point>,\n    npts: int,\n    code: readonly Vec<uint32>,\n    ncode: int,\n    names: readonly Vec<string>,\n    nnames: int,\n    bytes: readonly Vec<byte>,\n    nbytes: int,\n    fl: readonly Vec<float32>,\n    nfl: int,\n    next: readonly Vec<Tail>,\n}};\n\
+             extern \"sum\" {{\n    fn info_digest(readonly Info i) -> int;\n    fn info_digest_val(Info i) -> int;\n    fn info_sum(readonly Vec<Info> v, int n) -> int;\n    fn info_touch(mut Info i);\n}}\n\
+             fn info(Vec<Tail> next) -> Info {{\n  let b: Vec<byte> = [7, 8];\n  let f: Vec<float32> = [1.5, 2.5];\n\
+               return {{ origin: {{ x: 1, y: 2 }}, pts: [{{ x: 10, y: 20 }}, {{ x: 30, y: 40 }}], npts: 2, code: [4000000000, 5], ncode: 2, names: [\"ab\", \"cde\"], nnames: 2, bytes: b, nbytes: 2, fl: f, nfl: 2, next: next }};\n}}\n\
+             fn main() {{\n  let i = info([]);\n  let j = info([{{ k: 50 }}]);\n\
+               let a = info_digest(i);\n  let v = info_digest_val(i);\n  let s = info_sum(Vec::from([i, j]), 2);\n  info_touch(mut i);\n\
+               let _ = println(format(\"%i %i %i %i %i %i\", a, v, info_digest(j), s, i.npts, i.code.len()));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "4000000131 4000000131 4000000182 8000000313 102 2\n",
+            "{engine:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[test]
 fn yield_from_runs_in_native_generator_bodies() {
     // `outer`, `relay` and `talk` delegate natively: values, sends passed
@@ -1193,9 +1279,9 @@ fn vector_loops_and_byte_scans_run_from_native_code() {
     for f in ["sum", "dot", "scale", "find", "copy"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
-    // `find` (a scan, run twice) goes through the interpreter's lane code;
-    // the reduces and `scale` (a store loop) compile to native loops.
-    assert!(vector_ops(&stats) >= 2, "stats: {stats}");
+    // The reduces and `scale` (a store loop) compile to native loops, and
+    // `find` (a scan on bytes) runs in place to its end.
+    assert_eq!(vector_ops(&stats), 0, "stats: {stats}");
 }
 
 #[test]
@@ -1302,7 +1388,7 @@ fn an_archive_carries_generators_and_vector_loops() {
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
     assert_eq!(jit.status.code(), mir.status.code());
     let stats = String::from_utf8_lossy(&jit.stderr);
-    assert!(stats.contains("calls ran natively") && vector_ops(&stats) >= 1, "stats: {stats}");
+    assert!(stats.contains("calls ran natively"), "stats: {stats}");
 }
 
 #[test]

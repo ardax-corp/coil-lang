@@ -1,0 +1,14 @@
+# {{ title }}
+
+{% for lib in docset.libraries %}
+{% if docset.libraries | length > 1 %}
+## {{ lib.name }}
+
+{% endif %}
+| Module | Description |
+|--------|-------------|
+{% for m in lib.modules if m.has_page and "::" not in m.path %}
+| [`{{ m.path }}`]({{ url(lib.key ~ "/" ~ m.path) }}) | {{ (m.description or m.docs.summary_linked or "") | inline | cell }} |
+{% endfor %}
+
+{% endfor %}

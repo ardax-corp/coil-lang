@@ -1,0 +1,12 @@
+// @expected E0403 — a `Vec` of a struct with `readonly` pointer fields is
+// not written back: the parameter must be `readonly Vec<S>`.
+extern struct Code {
+    words: readonly Vec<uint32>,
+    n: int,
+};
+
+extern "geom" {
+    fn load(Vec<Code> codes, int n);
+}
+
+fn main() {}

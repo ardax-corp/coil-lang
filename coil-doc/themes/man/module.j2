@@ -1,0 +1,27 @@
+{% import "macros.j2" as m %}
+{{ m.header(module.path, module.description or module.docs.summary) }}
+{% if not module.auto and module.items %}
+.SH SYNOPSIS
+.B use {{ module.path | roff_text }}::{ {{- module.items[:2] | map(attribute="name") | join(", ") | roff_text -}} };
+{% endif %}
+{% if module.docs.raw %}
+.SH DESCRIPTION
+{{ module.docs.raw | docs }}
+{% endif %}
+{% if module.submodules %}
+.SH MODULES
+{% for path in module.submodules %}
+.TP
+.BR {{ path | roff_text }} (3coil)
+{% set sub = lookup(library.key ~ "/" ~ path) %}
+{{ (sub.description or sub.docs.summary or "") | plain | roff_text }}
+{% endfor %}
+{% endif %}
+{% if module.items %}
+.SH ITEMS
+{% for it in module.items %}
+.TP
+.BR {{ (module.path ~ "::" ~ it.name) | roff_text }} (3coil)
+{{ it.docs.summary | first_sentence | plain | roff_text }}
+{% endfor %}
+{% endif %}

@@ -61,6 +61,39 @@ pub mod tag {
     /// A read-only array of `extern struct`s (`readonly Vec<S>`, archive
     /// 8.50): a packed `const S *` as [`STRUCTS`], with nothing written back.
     pub const CONST_STRUCTS: u32 = 24;
+    /// A `Vec` of a sized integer type (`Vec<int32>`, `Vec<uint16>`, …,
+    /// archive 8.51): passed as a packed C array of that type (`int32_t *`),
+    /// each element narrowed, and written back widened unless the aux's
+    /// [`super::INTS_CONST`] bit says `readonly` (#3272). The aux's low 5
+    /// bits are the element's tag. Never written by name; above [`LAST`].
+    pub const INTS: u32 = 25;
+    /// `readonly Vec<string>` (archive 8.52): a `const char *const *`, each
+    /// string NUL-terminated for the call only (#3272). As a parameter or
+    /// an `extern struct` field. Above [`LAST`], no aux.
+    pub const STRINGS: u32 = 26;
+}
+
+/// Whether `tag` is an `extern struct` field that lends data for the call
+/// only (#3272): `readonly S`, `readonly Vec<..>` of a struct, a sized
+/// integer, `byte`, `float32` or `string`. Such a field is a C pointer; an
+/// empty `Vec` is `NULL`.
+pub fn is_lend_field(tag: u32) -> bool {
+    matches!(tag, tag::STRUCT_REF | tag::CONST_STRUCTS | tag::INTS | tag::CONST_BYTES | tag::FLOATS32 | tag::STRINGS)
+}
+
+/// [`tag::INTS`]'s aux bit: a `readonly Vec<intN>` (`const intN_t *`),
+/// nothing written back.
+pub const INTS_CONST: u32 = 1 << 5;
+
+/// The C size in bytes of a sized integer element tag of [`tag::INTS`].
+pub fn sized_int_bytes(elem: u32) -> Option<usize> {
+    match elem {
+        tag::INT8 | tag::UINT8 => Some(1),
+        tag::INT16 | tag::UINT16 => Some(2),
+        tag::INT32 | tag::UINT32 => Some(4),
+        tag::UINT64 => Some(8),
+        _ => None,
+    }
 }
 
 const _: () = assert!(tag::ARRAY > tag::LAST && tag::ARRAY < (1 << ARRAY_ELEM_BITS));

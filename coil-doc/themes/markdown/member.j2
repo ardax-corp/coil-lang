@@ -1,0 +1,28 @@
+{% import "macros.j2" as m %}
+# {{ m.kind_label(member.kind) }} `{{ item.name }}::{{ member.name }}`
+
+On [`{{ item.name }}`]({{ url(item.id) }}).
+
+```coil
+{{ member.signature }}
+```
+
+{% if member.docs.summary_linked %}
+{{ member.docs.summary_linked | docs }}
+
+{% else %}
+*No documentation yet.*
+
+{% endif %}
+{% if member.docs.body_linked %}
+{{ member.docs.body_linked | docs }}
+
+{% endif %}
+{% if member.kind == "method" and item.kind != "trait" %}
+Called on a `{{ item.name }}` value as `value.{{ member.name }}(…)`.
+
+{% endif %}
+{{ m.callable(member, member.docs) }}
+{{ m.trailing(member.docs) }}
+{{ m.see_also(member, member.docs, [item] + (item.members | selectattr("kind", "in", ["method", "static method"]) | rejectattr("id", "eq", member.id) | list)) }}
+{{ m.source(member) }}

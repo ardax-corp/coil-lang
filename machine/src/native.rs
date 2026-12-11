@@ -3615,6 +3615,10 @@ pub const FFI_ARG_FLOATS32: u64 = 4;
 /// struct's id in bits 16 to 31 of the kind, its C size from bit 32
 /// ([`ffi_arg_structs`]).
 pub const FFI_ARG_STRUCTS: u64 = 5;
+/// A `Vec` of a sized integer type as a packed C array (#3272): the
+/// element tag, with `common::ffi::INTS_CONST` for a `readonly` one, in
+/// bits 16 to 31 of the kind.
+pub const FFI_ARG_INTS: u64 = 6;
 /// [`FFI_ARG_STRUCTS`] flag: C gets a `const` pointer, nothing goes back.
 pub const FFI_STRUCTS_CONST: u64 = 1 << 9;
 /// [`FFI_ARG_STRUCTS`] flag: the word is one record passed by pointer
@@ -3668,6 +3672,7 @@ pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, wor
         FFI_ARG_CONST_BYTES => DirectPtr::ConstBytes,
         FFI_ARG_BYTES => DirectPtr::Bytes,
         FFI_ARG_FLOATS32 => DirectPtr::Floats32,
+        FFI_ARG_INTS => DirectPtr::Ints(((kind >> 16) & 0xFFFF) as u32),
         _ => DirectPtr::Ptr,
     };
     let lend = kind & FFI_ARG_SHARED == 0;

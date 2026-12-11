@@ -22,6 +22,11 @@ pub(crate) fn rich_hover(
     if after.starts_with('!') {
         return macro_hover(state, uri, text, name);
     }
+    if after.starts_with("::")
+        && let Some(markdown) = module_hover(state, text, range)
+    {
+        return Some(markdown);
+    }
     let ast_parsed = parsed::parse(text);
     let ast = ast_parsed.ast().ok();
     match qualifier_before(text, range.start) {
@@ -319,6 +324,33 @@ fn field_decl(field: &Output<'_>, source: &str, name: &str, at: usize) -> Option
 /// `use a::b::name;` for an item of `file`: the module path under the
 /// innermost search root, dropping the file name when it is the item's own
 /// (`geo/Point.coil` holds `geo::Point`).
+/// A module segment of a `use` path (`fs` in `use io::fs::{read}`): the
+/// module's `//!` docs, when a workspace file is that module and has some.
+fn module_hover(state: &ServerState, text: &str, range: &Range<usize>) -> Option<String> {
+    let line_start = text[..range.start].rfind('\n').map_or(0, |n| n + 1);
+    let head = &text[line_start..range.end];
+    let path = head.rsplit_once("use ")?.1.trim();
+    if path.is_empty() || !path.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+        return None;
+    }
+    let segments: Vec<&str> = path.split("::").collect();
+    let root = state.workspace_root.as_ref()?;
+    for module_root in lsp_module_roots(root, &state.extra_roots) {
+        let module_root = if module_root.is_absolute() { module_root } else { root.join(module_root) };
+        let base = segments.iter().fold(module_root, |p, s| p.join(s));
+        for ext in ["coil", "hy"] {
+            let file = base.with_extension(ext);
+            let Ok(source) = std::fs::read_to_string(&file) else { continue };
+            let docs = parser::doc_examples::module_docs(&source);
+            if docs.is_empty() {
+                return None;
+            }
+            return Some(hover_text(&format!("module {path}"), None, Some(&docs)));
+        }
+    }
+    None
+}
+
 fn import_line(state: &ServerState, file: &Path, name: &str) -> Option<String> {
     let root = state.workspace_root.as_ref()?;
     let module = module_roots_of(root, &state.extra_roots)

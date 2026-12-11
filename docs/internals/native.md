@@ -118,6 +118,12 @@ pinned register, sets it to its `ctx` argument for the call of the body and puts
 it back after; a cleanup pad (whose signature is an entry's) does the same around
 its own body.
 
+Cranelift is patched for this (`third_party/cranelift-codegen`, see its README): a
+load or store off the pinned register addresses it directly instead of copying it
+into a temporary first, so the stack check at each entry is `cmp 8(%r15)` against
+`rsp` and the bail test after each call `mov (%r15)` and a branch. Upstream
+Cranelift copies the register on every read of the context.
+
 `machine::native` holds the table of entries. `NativeCtx` is the state native code
 and the runtime share, read at fixed offsets.
 
@@ -286,7 +292,15 @@ native code reloads its words.
   nested records in place and a C array field as a new array, through the host's
   `ffi_struct` mode `FFI_STRUCT_INTO`) and `readonly Vec<S>` (`CONST_STRUCTS`,
   nothing written back) the same way with the kind's `FFI_STRUCTS_ONE` /
-  `FFI_STRUCTS_CONST` flags, any other `ptr` word as it is. When
+  `FFI_STRUCTS_CONST` flags, a `Vec` of a sized integer type (`Vec<int32>`,
+  tag `INTS`, #3272) as a packed array of the C type (`ffi::SizedInts`, the
+  element tag and `INTS_CONST` for `readonly` in the kind word) whose elements
+  `coil_native_ffi_done` widens back into the `Vec` when C changed any, any
+  other `ptr` word as it is. The runtime packs a struct argument for a
+  direct call only when every field is a number or bool; one with a pointer,
+  string or lending field (`readonly S`, `readonly Vec<..>`, #3272: data the
+  call makes and keeps in `ffi::Lends` until it returns) goes through the
+  runtime's call. When
   the runtime's call must make one instead (an interior NUL, an empty buffer, a
   buffer that is also another argument, an array that may hold references or
   a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A
@@ -548,6 +562,15 @@ frame of word slots (slot 0 the loop's `dest`, which a reduce's or push's start 
 fills first, slot 1 its block position, then each operand); native code stores the
 words in a stack slot and the helper runs the body and copies the slots back. A trap
 panics at native code's own site. `COIL_NATIVE_STATS` counts these ops.
+
+A forward `ByteScan` over string and byte-array streams whose scalars are bytes runs in
+place to its end (`scan_in_place`): one group of 16 byte lanes a trip at first, which is
+where a short scan (a field, a word) ends, and from its first miss four groups a trip
+(64 bytes, one branch on the or of their masks) while they fit before the bound and in
+every stream, a limit found once at that miss. Fewer than 16 lanes left are tested one
+at a time. Only a scan whose scalar is no byte or whose stream is neither takes the
+runtime kernel, which costs a call and a lane frame (about 600 instructions) before its
+first byte.
 
 A reduce (with or without stores into word arrays), a store map and a push compile to
 native loops (`native_reduce`, `native_store`, `native_push` in `coil-native/src/lib.rs`) over two

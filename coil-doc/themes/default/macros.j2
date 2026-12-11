@@ -1,0 +1,87 @@
+{% macro kind_label(kind) -%}
+{{ {"fn": "Function", "method": "Method", "static method": "Associated function", "macro": "Macro", "class": "Class", "enum": "Enum", "trait": "Trait", "type": "Type alias", "const": "Constant", "static": "Static", "primitive": "Primitive type", "keyword": "Keyword", "variant": "Variant", "field": "Field", "associated type": "Associated type", "module": "Module"}[kind] or kind }}
+{%- endmacro %}
+
+{% macro display(it) -%}
+{{ it.name }}{% if it.kind == "macro" %}!{% endif %}
+{%- endmacro %}
+
+{% macro code(text) -%}
+<pre class="code signature"><code>{{ text | highlight }}</code></pre>
+{%- endmacro %}
+
+{% macro docs_body(d) %}
+{% if d.summary_linked %}{{ d.summary_linked | docs }}{% endif %}
+{% if d.body_linked %}{{ d.body_linked | docs }}{% endif %}
+{% endmacro %}
+
+{% macro sections(d, skip=[]) %}
+{% for s in d.sections if s.title not in skip and s.title != "Examples" %}
+<section><h2 id="{{ s.title | anchor }}">{{ s.title }}</h2>{{ s.linked | docs }}</section>
+{% endfor %}
+{% for s in d.sections if s.title == "Examples" %}
+<section><h2 id="examples">Examples</h2>{{ s.linked | docs }}</section>
+{% endfor %}
+{% endmacro %}
+
+{% macro params(fn) %}
+{% if fn.params %}
+<section><h2 id="parameters">Parameters</h2>
+{% set documented = fn.params | selectattr("doc") | list %}
+<table class="params"><thead><tr><th>Name</th><th>Type</th>{% if documented %}<th>Description</th>{% endif %}</tr></thead><tbody>
+{% for p in fn.params %}
+<tr><td><code>{{ p.name }}</code></td><td><code>{{ p.type }}{% if p.rest %}...{% endif %}</code></td>{% if documented %}<td>{% if p.doc_linked %}{{ p.doc_linked | inline }}{% endif %}</td>{% endif %}</tr>
+{% endfor %}
+</tbody></table></section>
+{% endif %}
+{% if fn.returns and fn.returns != "unit" %}
+<section><h2 id="returns">Returns</h2><p><code>{{ fn.returns }}</code></p>
+{% for s in fn.docs.sections if s.title == "Returns" %}{{ s.linked | docs }}{% endfor %}
+</section>
+{% endif %}
+{% set contracts = fn.clauses | selectattr("kind", "in", ["requires", "ensures"]) | list %}
+{% if contracts %}
+<section><h2 id="contracts">Contracts</h2>
+<pre class="code"><code>{% for c in contracts %}{{ (c.kind ~ " " ~ c.text) | highlight }}
+{% endfor %}</code></pre></section>
+{% endif %}
+{% endmacro %}
+
+{% macro member_table(title, list) %}
+{% if list %}
+<section><h2 id="{{ title | anchor }}">{{ title }}</h2>
+<table class="members"><tbody>
+{% for x in list %}
+<tr><td><a href="{{ url(x.id) }}"><code>{{ x.name }}</code></a></td><td>{{ x.docs.summary_linked | first_sentence | inline }}</td></tr>
+{% endfor %}
+</tbody></table></section>
+{% endif %}
+{% endmacro %}
+
+{% macro see_also(it, related) %}
+{% set explicit = it.docs.sections | selectattr("title", "eq", "See also") | first %}
+{% if explicit %}
+<section><h2 id="see-also">See also</h2>{{ explicit.linked | docs }}</section>
+{% else %}
+{% set ns = namespace(ids=[], seen=[it.id]) %}
+{% for mention in it.docs.mentions %}
+{% set id = page_of(mention) %}
+{% if id not in ns.seen and label(id) %}{% set ns.seen = ns.seen + [id] %}{% set ns.ids = ns.ids + [id] %}{% endif %}
+{% endfor %}
+{% for r in related if r.id not in ns.seen and ns.ids | length < 8 %}
+{% set ns.seen = ns.seen + [r.id] %}{% set ns.ids = ns.ids + [r.id] %}
+{% endfor %}
+{% if ns.ids %}
+<section><h2 id="see-also">See also</h2><ul class="see-also">
+{% for id in ns.ids %}
+{% set x = lookup(id) %}
+<li><a href="{{ url(id) }}"><code>{{ label(id) }}</code></a>{% if x.docs and x.docs.summary %}: {{ x.docs.summary_linked | first_sentence | unlink | inline }}{% endif %}</li>
+{% endfor %}
+</ul></section>
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{% macro source(it) %}
+{% if it.source.url %}<a class="source" href="{{ it.source.url }}">Source</a>{% elif it.source.file %}<span class="source">{{ it.source.file }}:{{ it.source.line }}</span>{% endif %}
+{% endmacro %}
