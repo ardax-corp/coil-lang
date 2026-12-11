@@ -448,7 +448,7 @@ impl Heap {
     where
         F: Fn(Gc<T>) -> Object,
     {
-        let layout = Layout::new::<GcData<T>>();
+        let layout = data.slot_layout();
         let young = T::NURSERY
             && may_young
             && self.nursery
@@ -472,6 +472,8 @@ impl Heap {
             }
         };
         let (object, content) = Self::init_slot(slot.cast::<GcData<T>>(), data, map);
+        // SAFETY: the slot is of `layout` and written.
+        unsafe { T::settle(slot.cast::<GcData<T>>()) };
         let size = object.size();
         self.counts.alloc_bytes += size;
         self.counts.live_count += 1;
@@ -1502,7 +1504,10 @@ impl Heap {
         const { assert!(size_of::<ObjEnum>() == size_of::<ObjInstance>()) };
         let spilled = match object {
             Object::Enum(e) => e.as_ref().payload.spill_capacity() != 0,
-            Object::Instance(i) => i.as_ref().storage.spill_capacity() != 0,
+            Object::Instance(i) => {
+                debug_assert!(!i.as_ref().slots_trail(), "a wide slot is never held");
+                i.as_ref().storage.spill_capacity() != 0
+            }
             _ => unreachable!("only an enum's or an instance's slot is held"),
         };
         let addr = object.addr();
@@ -1567,7 +1572,7 @@ impl Heap {
         let ptr = unsafe { NonNull::new_unchecked(p as *mut u8) };
         // The slot's class is its kind's layout's (every allocation path
         // takes a slot of that class), so no chunk lookup finds it.
-        let key = Slab::class_of(gc.data_layout());
+        let key = Slab::class_of(gc.as_ref().slot_layout());
         unsafe { gc.recycle() };
         if young {
             self.slab.free_young_in_class(key, ptr);
@@ -2516,6 +2521,12 @@ pub enum Member {
 /// ([`EnumPayload`]).
 pub const INSTANCE_INLINE_FIELDS: usize = ENUM_INLINE_ARITY;
 
+/// Max field count of a *wide* instance: past [`INSTANCE_INLINE_FIELDS`],
+/// its words sit in the tail of a larger slot of their own class
+/// ([`ObjInstance::wide_layout`]), not in a heap buffer, so it costs no
+/// `malloc` and native code allocates it inline. Wider ones spill.
+pub const INSTANCE_WIDE_FIELDS: usize = 8;
+
 /// `type_id` first, so the slots sit at the offset of an [`ObjEnum`]'s
 /// payload: one inline read serves both ([`product_slots`]).
 #[repr(C)]
@@ -2606,6 +2617,30 @@ impl ObjInstance {
     }
 }
 
+impl ObjInstance {
+    /// The slot of a wide instance ([`INSTANCE_WIDE_FIELDS`]): an
+    /// instance's, then room for its words.
+    #[must_use]
+    pub fn wide_layout() -> Layout {
+        let base = Layout::new::<GcData<Self>>();
+        Layout::from_size_align(base.size() + INSTANCE_WIDE_FIELDS * size_of::<Value>(), base.align()).expect("a wide slot's layout")
+    }
+
+    /// Whether it takes a wide slot: more fields than fit inline, few
+    /// enough for the slot's tail.
+    #[inline]
+    fn is_wide(&self) -> bool {
+        let n = self.storage.as_slice().len();
+        !self.storage.is_inline() && n > INSTANCE_INLINE_FIELDS && n <= INSTANCE_WIDE_FIELDS
+    }
+
+    /// Whether its words sit in its slot's tail ([`Self::wide_layout`]).
+    #[inline]
+    pub fn slots_trail(&self) -> bool {
+        self.storage.is_trailing()
+    }
+}
+
 impl GcSized for ObjInstance {
     const NURSERY: bool = true;
 
@@ -2614,9 +2649,23 @@ impl GcSized for ObjInstance {
     }
 
     fn size(&self) -> usize {
-        // Inline slots live in the object; only a spill `Vec` is extra.
-        std::mem::size_of::<Self>()
-            + self.storage.spill_capacity() * std::mem::size_of::<Value>()
+        // Inline slots live in the object; a spill `Vec` is extra, and so
+        // is a wide slot's tail.
+        let tail = if self.storage.is_trailing() { INSTANCE_WIDE_FIELDS } else { 0 };
+        std::mem::size_of::<Self>() + (self.storage.spill_capacity() + tail) * std::mem::size_of::<Value>()
+    }
+
+    fn slot_layout(&self) -> Layout {
+        if self.is_wide() || self.storage.is_trailing() { Self::wide_layout() } else { Layout::new::<GcData<Self>>() }
+    }
+
+    unsafe fn settle(slot: NonNull<GcData<Self>>) {
+        // SAFETY: the caller's: a slot of `slot_layout`, written.
+        let data = unsafe { &mut (*slot.as_ptr()).data };
+        if data.is_wide() {
+            // SAFETY: a wide slot has room for the words past the instance.
+            unsafe { data.storage.trail(slot.cast::<u8>().add(size_of::<GcData<Self>>()).cast::<Value>()) };
+        }
     }
 }
 
@@ -2644,10 +2693,33 @@ enum EnumPayloadInner {
         kinds: common::PackedKinds,
         slots: [Value; ENUM_INLINE_ARITY],
     },
+    /// Words past the inline width: a heap buffer the payload owns
+    /// (`cap` its capacity), or, `cap == 0`, the tail of a wide
+    /// instance's own slot ([`INSTANCE_WIDE_FIELDS`], [`EnumPayload::trail`]),
+    /// which goes with the slot.
     Spill {
-        words: Vec<Value>,
+        ptr: NonNull<Value>,
+        len: usize,
+        cap: usize,
         kinds: common::PackedKinds,
     },
+}
+
+// SAFETY: a spill's words are its own (a buffer it owns, or its object's
+// slot tail), as a `Vec<Value>`'s would be.
+unsafe impl Send for EnumPayload {}
+// SAFETY: as above.
+unsafe impl Sync for EnumPayload {}
+
+impl Drop for EnumPayload {
+    fn drop(&mut self) {
+        if let EnumPayloadInner::Spill { ptr, len, cap, .. } = self.inner
+            && cap != 0
+        {
+            // SAFETY: an owned spill is a `Vec`'s parts ([`Self::from_vec`]).
+            drop(unsafe { Vec::from_raw_parts(ptr.as_ptr(), len, cap) });
+        }
+    }
 }
 
 impl EnumPayload {
@@ -2729,12 +2801,19 @@ impl EnumPayload {
                 },
             }
         } else {
-            Self {
-                inner: EnumPayloadInner::Spill {
-                    words: words.to_vec(),
-                    kinds: 0,
-                },
-            }
+            Self::spill(words.to_vec())
+        }
+    }
+
+    /// Own `words` as a spill.
+    fn spill(words: Vec<Value>) -> Self {
+        let mut words = std::mem::ManuallyDrop::new(words);
+        let (len, cap) = (words.len(), words.capacity());
+        // SAFETY: a `Vec`'s pointer is never null.
+        let ptr = unsafe { NonNull::new_unchecked(words.as_mut_ptr()) };
+        debug_assert!(cap != 0, "a spill holds words");
+        Self {
+            inner: EnumPayloadInner::Spill { ptr, len, cap, kinds: 0 },
         }
     }
 
@@ -2743,9 +2822,7 @@ impl EnumPayload {
         if words.len() <= ENUM_INLINE_ARITY {
             Self::from_slice(&words)
         } else {
-            Self {
-                inner: EnumPayloadInner::Spill { words, kinds: 0 },
-            }
+            Self::spill(words)
         }
     }
 
@@ -2753,7 +2830,8 @@ impl EnumPayload {
     fn as_slice(&self) -> &[Value] {
         match &self.inner {
             EnumPayloadInner::Inline { len, slots, .. } => &slots[..*len as usize],
-            EnumPayloadInner::Spill { words, .. } => words.as_slice(),
+            // SAFETY: a spill's `len` words at `ptr` are its own.
+            EnumPayloadInner::Spill { ptr, len, .. } => unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) },
         }
     }
 
@@ -2761,7 +2839,8 @@ impl EnumPayload {
     fn as_mut_slice(&mut self) -> &mut [Value] {
         match &mut self.inner {
             EnumPayloadInner::Inline { len, slots, .. } => &mut slots[..*len as usize],
-            EnumPayloadInner::Spill { words, .. } => words.as_mut_slice(),
+            // SAFETY: as [`Self::as_slice`].
+            EnumPayloadInner::Spill { ptr, len, .. } => unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *len) },
         }
     }
 
@@ -2804,10 +2883,37 @@ impl EnumPayload {
         matches!(self.inner, EnumPayloadInner::Inline { .. })
     }
 
+    /// Words of the heap buffer a spill owns (`0`: inline, or in its
+    /// object's slot).
     fn spill_capacity(&self) -> usize {
         match &self.inner {
             EnumPayloadInner::Inline { .. } => 0,
-            EnumPayloadInner::Spill { words, .. } => words.capacity(),
+            EnumPayloadInner::Spill { cap, .. } => *cap,
+        }
+    }
+
+    /// Whether the words sit in the tail of their object's slot ([`Self::trail`]).
+    #[inline]
+    fn is_trailing(&self) -> bool {
+        matches!(self.inner, EnumPayloadInner::Spill { cap: 0, .. })
+    }
+
+    /// Move an owned spill's words to `tail`, the rest of a wide slot,
+    /// and free its buffer.
+    ///
+    /// # Safety
+    /// `tail` has room for the words and lives as long as the payload.
+    unsafe fn trail(&mut self, tail: NonNull<Value>) {
+        if let EnumPayloadInner::Spill { ptr, len, cap, .. } = &mut self.inner
+            && *cap != 0
+        {
+            // SAFETY: the caller's; an owned spill is a `Vec`'s parts.
+            unsafe {
+                ptr::copy_nonoverlapping(ptr.as_ptr(), tail.as_ptr(), *len);
+                drop(Vec::from_raw_parts(ptr.as_ptr(), 0, *cap));
+            }
+            *ptr = tail;
+            *cap = 0;
         }
     }
 }
@@ -4839,8 +4945,19 @@ impl fmt::Display for ObjLibrary {
     }
 }
 
-pub trait GcSized {
+pub trait GcSized: Sized {
     fn size(&self) -> usize;
+    /// The slot this object takes (its kind's layout, but for a wide
+    /// instance's, [`ObjInstance::wide_layout`]).
+    fn slot_layout(&self) -> Layout {
+        Layout::new::<GcData<Self>>()
+    }
+    /// Once written into its slot (of [`Self::slot_layout`]): settle what
+    /// lives in the slot itself (a wide instance's words move to its tail).
+    ///
+    /// # Safety
+    /// `slot` is that slot, written.
+    unsafe fn settle(_slot: NonNull<GcData<Self>>) {}
     /// Bump-allocated in a young chunk when the nursery is on.
     const NURSERY: bool = false;
     /// Can hold heap references: an old object of this kind is remembered
@@ -5093,11 +5210,6 @@ pub struct Gc<T> {
 }
 
 impl<T> Gc<T> {
-    /// The layout of the slot an object of this type takes.
-    fn data_layout(&self) -> Layout {
-        Layout::new::<GcData<T>>()
-    }
-
     fn from_slot(ptr: NonNull<GcData<T>>) -> Self {
         Self { ptr }
     }

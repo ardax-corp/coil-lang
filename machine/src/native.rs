@@ -580,7 +580,7 @@ pub const WASM_LAYOUT_LEN: usize = 19;
 /// from the runner); the runner checks them against its own probe before
 /// it runs compiled code, and names the probed values when they differ:
 /// a change to an array's or a product's layout updates them.
-pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 16, 20, 12, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 24, 28];
+pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 16, 20, 12, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
@@ -610,7 +610,9 @@ pub unsafe extern "C" fn coil_native_inline_image(instance: u64, id: u64, kinds:
     let Some(obj) = inline_object(shape) else {
         return 0;
     };
-    if obj.image.len() > WASM_IMAGE_WORDS || obj.slot as usize != obj.image.len() * 8 {
+    // A wide instance's image names its own slot, which wasm code does
+    // not write: the helper allocates it.
+    if obj.image.len() > WASM_IMAGE_WORDS || obj.slot as usize != obj.image.len() * 8 || obj.self_ptr.is_some() {
         return 0;
     }
     let head = [u64::from(obj.class), u64::from(obj.slot), u64::from(obj.size), u64::from(obj.words_at)];

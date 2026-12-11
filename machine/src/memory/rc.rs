@@ -1012,7 +1012,9 @@ impl Heap {
             }
         };
         // An enum with no payload is a shared unit variant.
+        // A wide instance's slot is a class of its own: freed, never kept.
         let keep = (instance || !words.is_empty())
+            && !matches!(&o, Object::Instance(i) if i.as_ref().slots_trail())
             && o.generation() & GEN_YOUNG != 0
             && self.rc_frees
             && o.rc_count() == 1
