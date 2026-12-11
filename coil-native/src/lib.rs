@@ -8718,6 +8718,21 @@ impl<'a> Lower<'a> {
                 self.b.ins().brif(known, join, &[n.into()], helper, &[]);
                 }
                 self.b.switch_to_block(helper);
+                // A string's length in place (no view holds one).
+                let sl = machine::native::string_slots();
+                if sl.inline_view && ty_of(f, *array) == MirTy::HeapRef {
+                    let a = self.coerce(a, types::I64);
+                    let (kind_b, str_b, call_b) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(a, kind_b, &[], call_b, &[]);
+                    self.b.switch_to_block(kind_b);
+                    let kd = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), a, sl.kind_at as i32);
+                    let is = self.b.ins().icmp_imm_s(IntCC::Equal, kd, i64::from(sl.kind));
+                    self.b.ins().brif(is, str_b, &[], call_b, &[]);
+                    self.b.switch_to_block(str_b);
+                    let n = self.inline_str_len(a);
+                    self.b.ins().jump(join, &[n.into()]);
+                    self.b.switch_to_block(call_b);
+                }
                 let call = self.b.ins().call(self.len, &[a]);
                 let w = self.b.inst_results(call)[0];
                 self.b.ins().jump(join, &[w.into()]);
@@ -10776,6 +10791,24 @@ impl<'a> Lower<'a> {
             return;
         }
         let a = self.get(f, v);
+        // No array (a string, an instance, a tuple): no view, as
+        // `coil_native_view` answers, without the call.
+        let l = machine::native::array_slots();
+        let not_array = (l.inline_view && ty_of(f, v) == MirTy::HeapRef).then(|| {
+            let a = self.coerce(a, types::I64);
+            let (kind_b, call_b, none_b, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(a, kind_b, &[], none_b, &[]);
+            self.b.switch_to_block(kind_b);
+            let kd = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), a, l.kind_at as i32);
+            let is = self.b.ins().icmp_imm_s(IntCC::Equal, kd, i64::from(l.kind));
+            self.b.ins().brif(is, call_b, &[], none_b, &[]);
+            self.b.switch_to_block(none_b);
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.def_view_state(vars, zero, zero, zero);
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(call_b);
+            join
+        });
         let store = self.b.ins().iconst(types::I64, i64::from(self.stored.contains(&v)));
         let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
         let call = self.b.ins().call(self.view, &[a, store, out]);
@@ -10783,6 +10816,10 @@ impl<'a> Lower<'a> {
         let p = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0);
         let n = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8);
         self.def_view_state(vars, r, p, n);
+        if let Some(join) = not_array {
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(join);
+        }
     }
 
     /// Whether `v` may be read in the block being lowered or after it
@@ -11229,6 +11266,47 @@ impl<'a> Lower<'a> {
         self.b.ins().stack_addr(types::I64, self.view_slot, 0)
     }
 
+    /// The string object `s`'s length, read in place
+    /// (`machine::native::StringSlots`), as `coil_native_len` does: each
+    /// variant's length loaded from inside the object and chosen by its
+    /// content's tag, no branch.
+    fn inline_str_len(&mut self, s: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let sl = machine::native::string_slots();
+        let t = MemFlagsData::trusted();
+        let tag = self.b.ins().uload8(types::I64, t, s, sl.data_tag_at as i32);
+        let in_len = self.b.ins().uload8(types::I64, t, s, sl.inline_len_at as i32);
+        let own_len = self.b.ins().load(types::I64, t, s, sl.owned_len_at as i32);
+        let sh_len = self.b.ins().uload32(t, s, sl.shared_len_at as i32);
+        let is_inline = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sl.inline_tag));
+        let is_owned = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sl.owned_tag));
+        let n = self.b.ins().select(is_owned, own_len, sh_len);
+        self.b.ins().select(is_inline, in_len, n)
+    }
+
+    /// `(pointer, length)` of the string object `s`'s bytes, read in place,
+    /// as `coil_native_str_view` does ([`Self::inline_str_len`]).
+    fn inline_str_view(&mut self, s: cranelift_codegen::ir::Value) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+        let sl = machine::native::string_slots();
+        let t = MemFlagsData::trusted();
+        let tag = self.b.ins().uload8(types::I64, t, s, sl.data_tag_at as i32);
+        let in_len = self.b.ins().uload8(types::I64, t, s, sl.inline_len_at as i32);
+        let own_ptr = self.b.ins().load(types::I64, t, s, sl.owned_ptr_at as i32);
+        let own_len = self.b.ins().load(types::I64, t, s, sl.owned_len_at as i32);
+        let buf = self.b.ins().load(types::I64, t, s, sl.shared_buf_at as i32);
+        let start = self.b.ins().load(types::I64, t, s, sl.shared_start_at as i32);
+        let sh_len = self.b.ins().uload32(t, s, sl.shared_len_at as i32);
+        let sh_ptr = self.b.ins().iadd(buf, start);
+        let sh_ptr = self.b.ins().iadd_imm_s(sh_ptr, i64::from(sl.shared_bytes_at));
+        let in_ptr = self.b.ins().iadd_imm_s(s, i64::from(sl.inline_bytes_at));
+        let is_inline = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sl.inline_tag));
+        let is_owned = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sl.owned_tag));
+        let p = self.b.ins().select(is_owned, own_ptr, sh_ptr);
+        let n = self.b.ins().select(is_owned, own_len, sh_len);
+        let p = self.b.ins().select(is_inline, in_ptr, p);
+        let n = self.b.ins().select(is_inline, in_len, n);
+        (p, n)
+    }
+
     /// `(pointer, length)` of string `s`'s bytes from its view, filled
     /// first when it is not known (length 0: not a string object itself).
     fn str_bytes(&mut self, f: &MirFunc, s: ValueId) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
@@ -11260,6 +11338,30 @@ impl<'a> Lower<'a> {
         self.b.def_var(len, zero);
         self.b.ins().jump(have, &[]);
         self.b.switch_to_block(call_b);
+        // A string object: its bytes in place, no call.
+        let sl = machine::native::string_slots();
+        if sl.inline_view {
+            let (str_b, helper_b) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(str_b);
+            self.b.set_cold_block(helper_b);
+            let k = self.b.ins().iconst(types::I64, 0);
+            let nonzero = self.b.ins().icmp(IntCC::NotEqual, sw, k);
+            let kd_b = self.b.create_block();
+            self.b.set_cold_block(kd_b);
+            self.b.ins().brif(nonzero, kd_b, &[], helper_b, &[]);
+            self.b.switch_to_block(kd_b);
+            let kd = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), sw, sl.kind_at as i32);
+            let is = self.b.ins().icmp_imm_s(IntCC::Equal, kd, i64::from(sl.kind));
+            self.b.ins().brif(is, str_b, &[], helper_b, &[]);
+            self.b.switch_to_block(str_b);
+            let (p, n) = self.inline_str_view(sw);
+            let one = self.b.ins().iconst(types::I64, 1);
+            self.b.def_var(known, one);
+            self.b.def_var(ptr, p);
+            self.b.def_var(len, n);
+            self.b.ins().jump(have, &[]);
+            self.b.switch_to_block(helper_b);
+        }
         let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
         let call = self.b.ins().call(self.str_view, &[sw, out]);
         let r = self.b.inst_results(call)[0];
@@ -11653,10 +11755,15 @@ impl<'a> Lower<'a> {
         let t = MemFlagsData::trusted();
         let mut bytes = MemFlagsData::new();
         bytes.set_notrap();
-        let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
-        self.b.ins().call(self.str_view, &[s, out]);
-        let p = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0);
-        let n = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8);
+        let (p, n) = if machine::native::string_slots().inline_view {
+            self.inline_str_view(s)
+        } else {
+            let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
+            self.b.ins().call(self.str_view, &[s, out]);
+            let p = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 0);
+            let n = self.b.ins().stack_load(types::I64, types::I64, self.view_slot, 8);
+            (p, n)
+        };
         let cx = self.cx();
         let seed = self.b.ins().load(types::I64, t, cx, machine::native::NATIVE_CTX_HASH_SEED);
         let key = self.b.ins().rotl_imm_u(seed, 32);

@@ -3183,14 +3183,58 @@ pub struct StringSlots {
     /// before.
     pub hash_at: u32,
     pub hash_set: u64,
+    /// The bytes, for `s.len()` and `s[i]` read in place instead of from
+    /// `coil_native_len` / `coil_native_str_view`: the content's
+    /// discriminant byte, and per variant where its pointer and length sit.
+    /// An inline string's length is a byte and its bytes follow in the
+    /// object; an owned one's pointer and length are words; a shared one
+    /// is `buf + shared_bytes_at + start`, its length a `u32`.
+    pub data_tag_at: u32,
+    pub inline_tag: u8,
+    pub inline_len_at: u32,
+    pub inline_bytes_at: u32,
+    pub owned_tag: u8,
+    pub owned_ptr_at: u32,
+    pub owned_len_at: u32,
+    pub shared_tag: u8,
+    pub shared_buf_at: u32,
+    pub shared_start_at: u32,
+    pub shared_len_at: u32,
+    pub shared_bytes_at: u32,
+    /// Native code may read the bytes in place. A debug or rc-check
+    /// runtime checks every access, so its reads take the helpers.
+    pub inline_view: bool,
 }
 
 /// The [`StringSlots`] of this build.
 #[must_use]
 pub fn string_slots() -> StringSlots {
-    let header = GcHeader::new();
-    let kind_at = (header.kind.as_ptr() as usize - std::ptr::from_ref(&header) as usize) as u32;
-    StringSlots { kind_at, kind: KIND_STRING, hash_at: STRING_HASH_OFFSET, hash_set: HASH_SET }
+    static SLOTS: std::sync::OnceLock<StringSlots> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        let header = GcHeader::new();
+        let kind_at = (header.kind.as_ptr() as usize - std::ptr::from_ref(&header) as usize) as u32;
+        let d = (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, data)) as u32;
+        let v = super::strbuf::view_layout();
+        StringSlots {
+            kind_at,
+            kind: KIND_STRING,
+            hash_at: STRING_HASH_OFFSET,
+            hash_set: HASH_SET,
+            data_tag_at: d,
+            inline_tag: v.inline_tag,
+            inline_len_at: d + v.inline_len_at as u32,
+            inline_bytes_at: d + v.inline_bytes_at as u32,
+            owned_tag: v.owned_tag,
+            owned_ptr_at: d + v.owned_ptr_at as u32,
+            owned_len_at: d + v.owned_len_at as u32,
+            shared_tag: v.shared_tag,
+            shared_buf_at: d + v.shared_buf_at as u32,
+            shared_start_at: d + v.shared_start_at as u32,
+            shared_len_at: d + v.shared_len_at as u32,
+            shared_bytes_at: v.shared_bytes_at as u32,
+            inline_view: !cfg!(any(debug_assertions, feature = "rc-check")),
+        }
+    })
 }
 
 /// [`StringSlots::hash_at`], as a constant.

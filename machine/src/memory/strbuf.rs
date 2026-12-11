@@ -393,6 +393,61 @@ pub(crate) fn shared_layout() -> SharedLayout {
     }
 }
 
+/// Where native code reads a string's bytes in place (`string_slots`,
+/// [`super::StringSlots`]): byte offsets in the `StrData` of its
+/// discriminant byte and each variant's pointer and length.
+pub(crate) struct ViewLayout {
+    pub inline_tag: u8,
+    pub inline_len_at: usize,
+    pub inline_bytes_at: usize,
+    pub owned_tag: u8,
+    pub owned_ptr_at: usize,
+    pub owned_len_at: usize,
+    pub shared_tag: u8,
+    pub shared_buf_at: usize,
+    pub shared_start_at: usize,
+    /// A `u32`.
+    pub shared_len_at: usize,
+    /// From a buffer's header to its first byte.
+    pub shared_bytes_at: usize,
+}
+
+/// [`ViewLayout`], probed from a real string of each variant.
+pub(crate) fn view_layout() -> ViewLayout {
+    // SAFETY: `StrData` is `repr(u8)`: the discriminant is its first byte.
+    let tag_of = |d: &StrData| unsafe { *ptr::from_ref(d).cast::<u8>() };
+    let at = |d: &StrData, field: *const u8| field as usize - ptr::from_ref(d) as usize;
+    let inline = StrData::from("ab");
+    let StrData::Inline { len, bytes } = &inline else { unreachable!("a short string is inline") };
+    let (inline_len_at, inline_bytes_at) = (at(&inline, ptr::from_ref(len)), at(&inline, bytes.as_ptr()));
+    let mut text = String::with_capacity(2 * INLINE_MAX + 2);
+    text.push_str(&"x".repeat(INLINE_MAX + 1));
+    let owned = StrData::Owned(text);
+    let StrData::Owned(s) = &owned else { unreachable!("an owned string") };
+    // SAFETY: a `String` is a `Vec<u8>`: three words, its capacity, pointer
+    // and length in some order.
+    let words: [usize; 3] = unsafe { mem::transmute_copy(s) };
+    let find = |w: usize| words.iter().position(|&x| x == w).expect("a String word") * mem::size_of::<usize>();
+    assert!(s.len() != s.capacity());
+    let string_at = at(&owned, ptr::from_ref(s).cast());
+    let (owned_ptr_at, owned_len_at) = (string_at + find(s.as_ptr() as usize), string_at + find(s.len()));
+    let shared = StrData::shared(SharedBuf::with_parts(MIN_SHARED_CAP, &[b"abc"]), 1, 2, MIN_SHARED_CAP).expect("small view");
+    let StrData::Shared { buf, start, len, .. } = &shared else { unreachable!("a shared string") };
+    ViewLayout {
+        inline_tag: tag_of(&inline),
+        inline_len_at,
+        inline_bytes_at,
+        owned_tag: tag_of(&owned),
+        owned_ptr_at,
+        owned_len_at,
+        shared_tag: tag_of(&shared),
+        shared_buf_at: at(&shared, ptr::from_ref(buf).cast()),
+        shared_start_at: at(&shared, ptr::from_ref(start).cast()),
+        shared_len_at: at(&shared, ptr::from_ref(len).cast()),
+        shared_bytes_at: mem::size_of::<Header>(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
