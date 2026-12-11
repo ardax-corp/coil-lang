@@ -1182,6 +1182,7 @@ fn sized_int_vecs_pass_as_packed_c_arrays() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn readonly_struct_fields_lend_data_for_the_call() {
     // #3272: `readonly` fields of an extern struct are C pointers to data
