@@ -500,8 +500,6 @@ fn push_thread_spawn_shared(
     out: &mut Vec<Arc<dyn NativeFn>>,
     register_id: &mut dyn FnMut(&str, usize),
 ) {
-    // A spawn queues a job: its table links the job runner.
-    crate::worker::link_jobs();
     let id = out.len();
     register_id(common::THREAD_SPAWN_SHARED_NATIVE, id);
     out.push(spawn_shared_native(crate::thread::thread_spawn_shared));
@@ -1072,8 +1070,6 @@ impl ThreadKind {
 fn push_thread_natives(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
     use crate::thread;
 
-    // A spawn queues a job: its table links the job runner.
-    crate::worker::link_jobs();
     for &kind in ThreadKind::all() {
         let name = common::HOST_NATIVES[out.len()].name;
         let closure = move |heap: &mut crate::Heap, args: &[Value]| {

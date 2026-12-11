@@ -711,6 +711,89 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `signal::on` handler runs in an AOT executable as under the JIT: a
+/// `Continue` handler keeps the program going, an `Exit` one unwinds `main`
+/// with its `defer` and ends the process with the handler's code (#3281:
+/// the job runner was linked only with the thread natives, so the
+/// handler's call was refused and the signal's default action ended it).
+#[cfg(unix)]
+#[test]
+fn aot_package_runs_signal_handlers() {
+    use std::io::{BufRead, BufReader, Read};
+    let bin = std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)");
+    let rt = build_matching_coil_rt(Path::new(&bin));
+    let dir = std::env::temp_dir().join(format!("coil_aot_signals_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = r#"use signal::{Signal, Action, on};
+use io::sync::println;
+use clock::sleep_ms;
+
+fn main() {
+    let _ = on(Signal::Hangup, fn (Signal s) {
+        let _ = println("hup");
+        return Action::Continue;
+    });
+    let _ = on(Signal::Terminate, fn (Signal s) => Action::Exit(7));
+    defer {
+        let _ = println("deferred");
+    }
+    let _ = println("ready");
+    let i = 0;
+    while i < 3000 {
+        sleep_ms(10);
+        i = i + 1;
+    }
+    let _ = println("not stopped");
+}
+"#;
+    let entry = dir.join("sig.coil");
+    std::fs::write(&entry, src).unwrap();
+    let exe = dir.join("sig");
+    let mut cmd = Command::new(&bin);
+    cmd.arg("package");
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.arg(&entry).arg("-o").arg(&exe).env("COIL_RT_LIB", &rt);
+    let package = cmd.output().expect("spawn coil package");
+    assert_linked_native_code(&package);
+    let mut child = Command::new(&exe)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the package");
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    assert_eq!(first.trim(), "ready", "the program did not start");
+    let pid = child.id().to_string();
+    for sig in ["HUP", "TERM"] {
+        let sent = Command::new("kill").args(["-s", sig, &pid]).status().expect("kill");
+        assert!(sent.success());
+        thread::sleep(Duration::from_millis(300));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(RUN_SECS);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the program did not stop");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    assert_eq!(rest, "hup\ndeferred\n", "stderr: {err}");
+    assert_eq!(err, "");
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Fresh compiles of one program with one `coil` give the same
 /// executable: nothing between MIR and the object file follows a map's
 /// random order (#3189: instruction counts swung by 2% between compiles).
