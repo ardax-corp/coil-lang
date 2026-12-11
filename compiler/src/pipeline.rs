@@ -52,15 +52,26 @@ struct WorkItem {
 pub type KeepFnFilter = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// One file, parsed and expanded in `module`.
-fn parse_and_expand(source: String, module: &str) -> crate::ast_cache::CachedAst {
-    let mut cached = crate::ast_cache::CachedAst::parse(source);
+fn parse_and_expand(
+    file: &Path,
+    source: String,
+    module: &str,
+    memo: Option<&crate::ast_cache::ParseMemo>,
+) -> crate::ast_cache::CachedAst {
+    let mut cached = match memo {
+        Some(memo) => memo.parse(file, source),
+        None => crate::ast_cache::CachedAst::parse(source),
+    };
     let _ = cached.expand_in(module);
     cached
 }
 
 /// [`parse_and_expand`] of `jobs` (a file, its source, its module) on several
 /// threads, as deep as the main thread: an AST's depth follows its source.
-fn parse_all(jobs: Vec<(PathBuf, String, String)>) -> Vec<(PathBuf, crate::ast_cache::CachedAst)> {
+fn parse_all(
+    jobs: Vec<(PathBuf, String, String)>,
+    memo: Option<&crate::ast_cache::ParseMemo>,
+) -> Vec<(PathBuf, crate::ast_cache::CachedAst)> {
     const STACK_BYTES: usize = 8 << 20;
     const MAX_THREADS: usize = 8;
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -70,7 +81,8 @@ fn parse_all(jobs: Vec<(PathBuf, String, String)>) -> Vec<(PathBuf, crate::ast_c
     let work = || {
         let mut done = Vec::new();
         while let Some((file, source, module)) = next() {
-            done.push((file, parse_and_expand(source, &module)));
+            let cached = parse_and_expand(&file, source, &module, memo);
+            done.push((file, cached));
         }
         done
     };
@@ -201,6 +213,8 @@ pub struct Pipeline {
     expansion_program: bool,
     /// Generated-code spans per file, for moving diagnostics to macro sites.
     generated_ranges: Vec<macros::GeneratedRange>,
+    /// Parses kept across sessions (see [`Self::keep_parses`]).
+    parse_memo: Option<crate::ast_cache::ParseMemo>,
     /// Items each derived type already received, to splice in derive order.
     derived_items: HashMap<(PathBuf, parser::SimpleSpan), usize>,
 }
@@ -212,6 +226,12 @@ impl Default for Pipeline {
 }
 
 impl Pipeline {
+    /// Keep each file's parse across typechecks and reuse it while the file's
+    /// text is unchanged (an editor checks the same files on every edit).
+    pub fn keep_parses(&mut self) {
+        self.parse_memo.get_or_insert_with(Default::default);
+    }
+
     /// Override a source file with in-memory text until [`Self::clear_file_text`].
     pub fn set_file_text(&mut self, file: PathBuf, text: String) {
         self.ast_cache.remove(&file);
@@ -634,6 +654,7 @@ impl Pipeline {
             macro_stack: Vec::new(),
             expansion_program: false,
             generated_ranges: Vec::new(),
+            parse_memo: None,
             derived_items: HashMap::new(),
         };
         pipeline.register_standard_host_natives();
@@ -1269,7 +1290,8 @@ impl Pipeline {
             return false;
         };
         let module = self.namespace_for(file);
-        self.keep_ast(file, parse_and_expand(source, &module));
+        let cached = parse_and_expand(file, source, &module, self.parse_memo.as_ref());
+        self.keep_ast(file, cached);
         true
     }
 
@@ -1292,7 +1314,7 @@ impl Pipeline {
             }
         }
         if jobs.len() > 1 {
-            for (file, cached) in parse_all(jobs) {
+            for (file, cached) in parse_all(jobs, self.parse_memo.as_ref()) {
                 self.keep_ast(&file, cached);
             }
         }

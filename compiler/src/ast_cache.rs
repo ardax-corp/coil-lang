@@ -4,8 +4,10 @@
 //! the expanded AST for the rest of the session so `parse → expand → check`
 //! is one function for both compile and `typecheck_project`.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use parser::{Pratt, ast::Output};
 use reporting::Message;
@@ -34,19 +36,66 @@ pub struct CachedAst {
     checked: bool,
     /// Trait method clauses were copied into this file's impls.
     contracts_inherited: bool,
-    source: Pin<Box<str>>,
+    /// The file's text: `ast` borrows it (a shared copy, so trees cloned
+    /// from a [`ParsedSource`] borrow the same text).
+    source: Arc<str>,
+}
+
+/// A file's text and its tree as parsed, before any pass changed it.
+pub struct ParsedSource {
+    /// Borrows `source`. Declared first, so it is dropped first.
+    ast: Result<Output<'static>, Message>,
+    source: Arc<str>,
+}
+
+/// Parses kept across typechecks, per file, for a caller that checks the
+/// same files again and again (the editor). A file is parsed again only
+/// when its text changed.
+#[derive(Clone, Default)]
+pub struct ParseMemo(Arc<Mutex<HashMap<PathBuf, Arc<ParsedSource>>>>);
+
+impl ParseMemo {
+    /// `file`'s tree for `source`, parsed now unless it was parsed before.
+    pub fn parse(&self, file: &Path, source: String) -> CachedAst {
+        let kept = self.lock().get(file).filter(|kept| *kept.source == *source).cloned();
+        let parsed = kept.unwrap_or_else(|| {
+            let source: Arc<str> = Arc::from(source);
+            let ast = Pratt::default().parse(&source);
+            // SAFETY: as in `CachedAst::parse`; `ParsedSource` holds `source`.
+            let ast = unsafe { extend_parse_lifetime(ast) };
+            let parsed = Arc::new(ParsedSource { ast, source });
+            self.lock().insert(file.to_path_buf(), parsed.clone());
+            parsed
+        });
+        CachedAst::from_parsed(&parsed)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Arc<ParsedSource>>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl CachedAst {
     pub fn parse(source: String) -> Self {
-        let source = Pin::from(source.into_boxed_str());
-        match Pratt::default().parse(&source) {
+        let source: Arc<str> = Arc::from(source);
+        let parsed = Pratt::default().parse(&source);
+        // SAFETY: `ast` borrows the shared `source`, whose text never moves
+        // and which this struct holds until after `ast` is dropped.
+        let parsed = unsafe { extend_parse_lifetime(parsed) };
+        Self::from_tree(parsed, source)
+    }
+
+    /// [`Self::parse`] of `parsed`'s text, from a copy of its tree.
+    pub fn from_parsed(parsed: &ParsedSource) -> Self {
+        Self::from_tree(parsed.ast.clone(), parsed.source.clone())
+    }
+
+    /// `parsed` borrows `source`.
+    fn from_tree(parsed: Result<Output<'static>, Message>, source: Arc<str>) -> Self {
+        match parsed {
             Ok(mut ast) => {
                 crate::const_fold::lift_startup_consts(&mut ast);
                 crate::macros::forward_thread_uses(&mut ast);
-                // SAFETY: `ast` borrows the pinned `Box<str>`. The pin is never
-                // moved out of this struct; `ast` is dropped first.
-                let ast = unsafe { extend_ast_lifetime(ast) };
                 Self {
                     ast: Some(ast),
                     variadic_templates: Vec::new(),
@@ -314,4 +363,9 @@ impl AstCache {
 /// SAFETY: caller pins the source `Box<str>` for longer than `ast`.
 unsafe fn extend_ast_lifetime(ast: Output<'_>) -> Output<'static> {
     unsafe { std::mem::transmute(ast) }
+}
+
+/// SAFETY: caller keeps the parsed text alive and unmoved longer than the tree.
+unsafe fn extend_parse_lifetime(parsed: Result<Output<'_>, Message>) -> Result<Output<'static>, Message> {
+    unsafe { std::mem::transmute(parsed) }
 }

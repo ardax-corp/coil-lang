@@ -44,6 +44,8 @@ impl ProjectIndex {
         let mut pipeline =
             Pipeline::with_reporter(reporting::ReportConfig::default(), Box::new(std::io::sink()));
         pipeline.bind_project_root(project_root.clone(), roots);
+        // The same files are checked again after every edit.
+        pipeline.keep_parses();
         Self {
             pipeline,
             project_root,
