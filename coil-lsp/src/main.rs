@@ -343,8 +343,19 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
     let mut queue: VecDeque<Message> = VecDeque::new();
     let mut cancelled: HashSet<RequestId> = HashSet::new();
     loop {
-        if queue.is_empty() {
-            flush_pending_analysis(connection, &mut state)?;
+        if queue.is_empty() && !state.pending_analysis.is_empty() {
+            // Edits wait for a pause in typing before the project is
+            // checked again: one check per burst, and requests that arrive
+            // meanwhile are answered without waiting for it.
+            match connection.receiver.recv_timeout(ANALYSIS_DEBOUNCE) {
+                Ok(message) => queue.push_back(message),
+                Err(error) if error.is_timeout() => {
+                    flush_pending_analysis(connection, &mut state)?;
+                }
+                Err(_) => break,
+            }
+        }
+        if queue.is_empty() && state.pending_analysis.is_empty() {
             // Idle: look at the coverage tracefile every few seconds.
             let message = if state.coverage.enabled() {
                 match connection.receiver.recv_timeout(COVERAGE_POLL) {
@@ -385,7 +396,9 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
                     send_response(connection, request.id, Value::Null)?;
                     continue;
                 }
-                flush_pending_analysis(connection, &mut state)?;
+                if needs_current_analysis(&request.method) {
+                    flush_pending_analysis(connection, &mut state)?;
+                }
                 let method = request.method.clone();
                 match timed(&method, || handle_request(&mut state, &request)) {
                     Ok(Some(value)) => send_response(connection, request.id, value)?,
@@ -420,6 +433,29 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
         }
     }
     Ok(())
+}
+
+/// Quiet time after an edit before the project is checked again.
+const ANALYSIS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Whether answering `method` reads the project check, which must then see
+/// the current text. The rest read the text itself, or a snapshot that may
+/// trail it by the edits since the last pause (completion candidates).
+fn needs_current_analysis(method: &str) -> bool {
+    !matches!(
+        method,
+        "textDocument/completion"
+            | "textDocument/semanticTokens/full"
+            | "textDocument/semanticTokens/full/delta"
+            | "textDocument/semanticTokens/range"
+            | "textDocument/formatting"
+            | "textDocument/rangeFormatting"
+            | "textDocument/documentSymbol"
+            | "textDocument/foldingRange"
+            | "textDocument/selectionRange"
+            | "textDocument/signatureHelp"
+            | "workspace/symbol"
+    )
 }
 
 /// How often an idle server checks whether the tracefile changed.
@@ -1914,11 +1950,14 @@ fn completions(document: &Document, position: Position) -> Vec<CompletionItem> {
         );
     }
 
-    // Prefer a fresh analysis; if the buffer is mid-edit and won't parse, fall
-    // back to sanitized placeholders and finally the last good snapshot.
-    let semantic = analyze_for_completions_at(&document.text, offset)
-        .map(|good| good.candidates)
-        .or_else(|| document.last_good.as_ref().map(|good| good.candidates.clone()));
+    // The snapshot from the last pause in typing (re-analyzing on every
+    // keystroke made completion wait on a parse and check); without one, a
+    // fresh analysis, with sanitized placeholders when the buffer is mid-edit.
+    let semantic = document
+        .last_good
+        .as_ref()
+        .map(|good| good.candidates.clone())
+        .or_else(|| analyze_for_completions_at(&document.text, offset).map(|good| good.candidates));
 
     if let Some(semantic) = semantic {
         for (label, candidate) in semantic {

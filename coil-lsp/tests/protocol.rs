@@ -103,6 +103,19 @@ impl Client {
     }
 
     /// Messages of every `publishDiagnostics` seen so far for `uri`.
+    /// Read until the server publishes diagnostics for `uri`; their messages.
+    fn next_diagnostics(&mut self, uri: &str) -> Vec<String> {
+        loop {
+            let message = self.read();
+            let is_match =
+                message["method"] == "textDocument/publishDiagnostics" && message["params"]["uri"] == uri;
+            self.notifications.push(message);
+            if is_match {
+                return self.diagnostics_for(uri).pop().expect("just read");
+            }
+        }
+    }
+
     fn diagnostics_for(&self, uri: &str) -> Vec<Vec<String>> {
         self.notifications
             .iter()
@@ -579,15 +592,17 @@ fn incremental_edits_are_applied_and_rechecked() {
             }),
         );
     }
+    // Formatting reads only the text: answered at once, on the edited text.
     let response = client.request(
         "textDocument/formatting",
         json!({ "textDocument": { "uri": main }, "options": { "tabSize": 4, "insertSpaces": true } }),
     );
-    let formatted = response["result"][0]["newText"].as_str().map(str::to_owned);
-    let last = client.diagnostics_for(&main).pop().expect("diagnostics after edits");
+    assert_eq!(response["result"], json!([]), "the edited text is formatted");
+    // The check runs once typing pauses, and publishes without a request.
+    let last = client.next_diagnostics(&main);
     assert!(
         last.iter().any(|m| m.contains("int") && m.contains("string")),
-        "expected a type mismatch, got {last:?} (buffer {formatted:?})"
+        "expected a type mismatch, got {last:?}"
     );
 }
 
