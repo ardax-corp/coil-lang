@@ -123,6 +123,11 @@ struct BuildArgs {
     /// that name nothing; exit 1 when there are any
     #[arg(long)]
     check: bool,
+    /// A dependency's module root, `[NAME=]DIR` (repeatable): documented
+    /// alongside, after the builtins and the roots before it, and linked
+    /// from the documentation of the PATHs
+    #[arg(long = "root", value_name = "[NAME=]DIR", value_hint = clap::ValueHint::DirPath)]
+    roots: Vec<String>,
     /// Open the HTML index in a browser afterwards
     #[arg(long)]
     open: bool,
@@ -135,9 +140,10 @@ struct BuildArgs {
 struct ShowArgs {
     /// `Vec`, `Vec::push`, `io::fs::read_file`, `json::Json`, a keyword
     name: String,
-    /// Module roots of the project and its dependencies (repeatable)
-    #[arg(long = "root", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
-    roots: Vec<PathBuf>,
+    /// Module roots of the project and its dependencies, `[NAME=]DIR`
+    /// (repeatable)
+    #[arg(long = "root", value_name = "[NAME=]DIR", value_hint = clap::ValueHint::DirPath)]
+    roots: Vec<String>,
     /// Leave out the compiler's builtin modules
     #[arg(long)]
     no_builtins: bool,
@@ -156,9 +162,10 @@ struct ShowArgs {
 struct SearchArgs {
     /// Words to look for in names and summaries
     query: Vec<String>,
-    /// Module roots of the project and its dependencies (repeatable)
-    #[arg(long = "root", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
-    roots: Vec<PathBuf>,
+    /// Module roots of the project and its dependencies, `[NAME=]DIR`
+    /// (repeatable)
+    #[arg(long = "root", value_name = "[NAME=]DIR", value_hint = clap::ValueHint::DirPath)]
+    roots: Vec<String>,
     /// Leave out the compiler's builtin modules
     #[arg(long)]
     no_builtins: bool,
@@ -315,7 +322,9 @@ fn build(a: BuildArgs) -> Result<i32, String> {
         let name = a.name.clone().unwrap_or_else(dir_name);
         let mut lib = LibraryConfig { key: key_of(&name), name: Some(name), ..LibraryConfig::default() };
         let mut paths = a.paths.clone();
-        if paths.is_empty() && a.builtins.is_none() {
+        // `--builtins` alone documents the builtins; with dependency roots
+        // it is a project build that links to them.
+        if paths.is_empty() && (a.builtins.is_none() || !a.roots.is_empty()) {
             if Path::new("src").is_dir() {
                 paths.push(PathBuf::from("src"));
             } else {
@@ -339,7 +348,24 @@ fn build(a: BuildArgs) -> Result<i32, String> {
         }
         lib.source_url = a.source_url.clone();
         lib.commit = a.commit.clone();
-        libs = vec![lib];
+        libs = vec![];
+        if !a.roots.is_empty() {
+            // The project first (it heads the index), then what it links to:
+            // the builtins as a library of their own, then each root.
+            if let Some(b) = lib.builtins.take() {
+                lib.deps.push("lang".into());
+                libs.push(LibraryConfig { key: "lang".into(), name: Some("Coil".into()), builtins: Some(b), ..LibraryConfig::default() });
+            }
+            let mut taken = vec![lib.key.clone(), "lang".to_owned()];
+            for (i, r) in a.roots.iter().enumerate() {
+                let mut c = root_library(r, i, &taken)?;
+                c.deps = lib.deps.clone();
+                lib.deps.push(c.key.clone());
+                taken.push(c.key.clone());
+                libs.push(c);
+            }
+        }
+        libs.insert(0, lib);
     }
     let single = libs.len() == 1;
     let specs = libs.iter().map(|c| spec_of(c, single, all)).collect::<Result<Vec<_>, _>>()?;
@@ -437,9 +463,30 @@ fn open(path: &Path) {
     }
 }
 
+/// A library for `--root [NAME=]DIR`; the name defaults to the directory
+/// that holds the root (the repository or package), and the key avoids
+/// `taken`.
+fn root_library(arg: &str, i: usize, taken: &[String]) -> Result<LibraryConfig, String> {
+    let (name, dir) = match arg.split_once('=') {
+        Some((n, d)) if !n.is_empty() && !n.contains(['/', '\\']) => (Some(n.to_owned()), PathBuf::from(d)),
+        _ => (None, PathBuf::from(arg)),
+    };
+    if !dir.is_dir() {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
+    let name = name.unwrap_or_else(|| {
+        dir.canonicalize().ok().and_then(|p| p.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| format!("root{i}"))
+    });
+    let mut key = key_of(&name);
+    if taken.contains(&key) {
+        key = format!("{key}-{i}");
+    }
+    Ok(LibraryConfig { key, name: Some(name), root: Some(dir), ..LibraryConfig::default() })
+}
+
 /// The builtins plus one library per root, every one linking to the
 /// builtins and the roots before it.
-fn lookup_set(roots: &[PathBuf], builtins: bool) -> Result<DocSet, String> {
+fn lookup_set(roots: &[String], builtins: bool) -> Result<DocSet, String> {
     let mut specs = Vec::new();
     let mut keys = Vec::new();
     if builtins {
@@ -448,17 +495,10 @@ fn lookup_set(roots: &[PathBuf], builtins: bool) -> Result<DocSet, String> {
         keys.push("lang".to_owned());
     }
     for (i, r) in roots.iter().enumerate() {
-        if !r.is_dir() {
-            return Err(format!("not a directory: {}", r.display()));
-        }
-        let name = r.canonicalize().ok().and_then(|p| p.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| format!("root{i}"));
-        let mut key = key_of(&name);
-        if keys.contains(&key) {
-            key = format!("{key}-{i}");
-        }
-        let c = LibraryConfig { key: key.clone(), name: Some(name), root: Some(r.clone()), deps: keys.clone(), ..LibraryConfig::default() };
+        let mut c = root_library(r, i, &keys)?;
+        c.deps = keys.clone();
+        keys.push(c.key.clone());
         specs.push(spec_of(&c, false, false)?);
-        keys.push(key);
     }
     if specs.is_empty() {
         return Err("nothing to search: give --root or keep the builtins".into());

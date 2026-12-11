@@ -23,7 +23,7 @@ Template context: `docset`, `library`, `module`, `item`, `member`, `file`, `root
 
 ## Terminal
 
-`coil doc show NAME` renders the Markdown theme's page for one item and formats it for the terminal (`markup::to_ansi`), through `$PAGER` (default `less -R`) when stdout is a terminal; `NO_COLOR` turns colors off. `coil doc search WORDS` ranks names and summaries. Both read the builtins plus `--root` directories (spool passes the project's).
+`coil doc show NAME` renders the Markdown theme's page for one item and formats it for the terminal (`markup::to_ansi`), through `$PAGER` (default `less -R`) when stdout is a terminal; `NO_COLOR` turns colors off. `coil doc search WORDS` ranks names and summaries. Both read the builtins plus `--root [NAME=]DIR` directories (spool passes the project's). A build takes `--root` too: each one is a dependency library documented beside the project (after the builtins, as `lang`, when `--builtins` is given), and the project's docs link into them; `spool doc` passes the stdlib and every package this way.
 
 ## Doc-tests
 
