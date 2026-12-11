@@ -298,6 +298,14 @@ element tag in its low 5 bits and the length above them
 17. A struct layout's field may now carry it, which an 8.22 runtime would
 read as a plain `int` field. An 8.22 archive loads unchanged.
 
+Minor 49 (arrays of extern structs, #3271) adds FFI type tag **21**,
+`common::tag::STRUCTS`, for an `extern` parameter typed `Vec<S>` with `S` an
+`extern struct`: the call passes a packed C array `S *` (each record in the
+struct's C layout, the struct's id in the aux as for `STRUCT`) and writes the
+elements C changed back into the `Vec`. Such a parameter was a `ptr` (tag 12)
+before, which passed the records' addresses. An 8.48 archive loads unchanged
+and keeps that behaviour.
+
 Minor 48 (numbers cross threads as words, #3245) appends HostInvoke
 natives **255** (`thread_send_word`), **256** (`thread_try_send_word`),
 **257** (`thread_mutex_word`), **258** (`thread_rwlock_word`), **259**

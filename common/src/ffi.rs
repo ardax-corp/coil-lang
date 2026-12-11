@@ -44,6 +44,12 @@ pub mod tag {
     /// gets it, so it is not a variant of `ffi::types` and sits above
     /// [`LAST`] (bare, with no aux).
     pub const FLOATS32: u32 = 20;
+    /// An array of `extern struct`s (`Vec<S>`, archive 8.49): passed as a
+    /// packed C array `S *` of the struct (id in the aux, as for
+    /// [`STRUCT`]), copied in and written back after the call (#3271).
+    /// Never written by name: an `extern` parameter typed `Vec<S>` gets
+    /// it, so it sits above [`LAST`].
+    pub const STRUCTS: u32 = 21;
 }
 
 const _: () = assert!(tag::ARRAY > tag::LAST && tag::ARRAY < (1 << ARRAY_ELEM_BITS));

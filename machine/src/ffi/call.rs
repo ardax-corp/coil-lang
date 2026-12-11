@@ -8,7 +8,7 @@ use libffi::middle::{Arg, Cif, CodePtr, Type};
 use crate::memory::{CStructLayout, FfiType, Heap, ObjString, Object};
 
 use super::direct::{
-    array_buffer_from_value, byte_arg_from_value, copy_array_buffers_back, copy_byte_buffers_back, copy_singles_buffers_back,
+    StructArray, store_struct_element, struct_array_elements, array_buffer_from_value, byte_arg_from_value, copy_array_buffers_back, copy_byte_buffers_back, copy_singles_buffers_back,
     singles_arg_from_value,
 };
 use super::signature::{FfiError, FfiSignature};
@@ -75,6 +75,7 @@ fn ffi_type_to_libffi(ty: FfiType, layouts: &[CStructLayout]) -> Result<Type, Ff
         | FfiType::Bytes
         | FfiType::ConstBytes
         | FfiType::Floats32
+        | FfiType::Structs(_)
         | FfiType::Callback(_) => {
             Ok(Type::pointer())
         }
@@ -541,6 +542,23 @@ fn unpack_struct(
 }
 
 
+/// After a call that lent packed arrays of structs: the elements C
+/// changed go back into their arrays as new records.
+fn copy_struct_arrays_back(ctx: &mut InvokeContext, arrays: &[StructArray]) -> Result<(), FfiError> {
+    if arrays.is_empty() {
+        return Ok(());
+    }
+    let layouts: Vec<CStructLayout> = ctx.layouts().to_vec();
+    for array in arrays {
+        let Some(layout) = layouts.get(array.id as usize) else { continue };
+        for i in array.changed() {
+            let record = unpack_struct(ctx.heap(), layout, &layouts, array.element(i))?;
+            store_struct_element(ctx.heap(), array.addr, i, record);
+        }
+    }
+    Ok(())
+}
+
 pub fn invoke_via_libffi(
     prepared: &PreparedCall,
     sig: &FfiSignature,
@@ -637,6 +655,7 @@ pub fn invoke_via_libffi(
     let mut singles_buffers: Vec<Vec<f32>> = Vec::new();
     let mut singles_copy_back: Vec<(u64, usize)> = Vec::new();
     let mut struct_bufs: Vec<Vec<u8>> = Vec::new();
+    let mut struct_arrays: Vec<StructArray> = Vec::new();
     let mut slots: Vec<ArgSlot> = Vec::with_capacity(effective_types.len());
 
     fn value_is_stream(heap: &Heap, value: &Value) -> bool {
@@ -746,6 +765,24 @@ pub fn invoke_via_libffi(
                 slots.push(ArgSlot::Ptr(ptr_storage.len()));
                 ptr_storage.push(value.raw() as *mut c_void);
             }
+            FfiType::Structs(id) => {
+                // A packed C array of the records, written back (#3271).
+                let layouts: Vec<CStructLayout> = ctx.layouts().to_vec();
+                let layout = layouts
+                    .get(*id as usize)
+                    .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+                let elements = struct_array_elements(ctx.heap(), value)?;
+                let mut array = StructArray::new(value.bits(), *id, layout.size, elements.len());
+                let mut buf = Vec::new();
+                for (k, e) in elements.iter().enumerate() {
+                    pack_struct(ctx.heap(), e, layout, &layouts, &mut buf)?;
+                    array.element_mut(k).copy_from_slice(&buf);
+                }
+                array.packed();
+                slots.push(ArgSlot::Ptr(ptr_storage.len()));
+                ptr_storage.push(array.as_mut_ptr());
+                struct_arrays.push(array);
+            }
             FfiType::Struct(id) => {
                 let layouts: Vec<CStructLayout> = ctx.layouts().to_vec();
                 let layout = layouts
@@ -786,8 +823,8 @@ pub fn invoke_via_libffi(
         .collect();
 
     match sig.ret {
-        FfiType::Bytes | FfiType::ConstBytes | FfiType::Floats32 => Err(FfiError::Unsupported(
-            "Bytes, ConstBytes and Vec<float32> are argument types; return a Ptr instead".into(),
+        FfiType::Bytes | FfiType::ConstBytes | FfiType::Floats32 | FfiType::Structs(_) => Err(FfiError::Unsupported(
+            "Bytes, ConstBytes, Vec<float32> and Vec of an extern struct are argument types; return a Ptr instead".into(),
         )),
         FfiType::Array(..) => Err(FfiError::Unsupported("a C array is a struct field type, not a result type".into())),
         FfiType::Void => {
@@ -797,6 +834,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             Ok(None)
         }
         FfiType::Int | FfiType::Int32 | FfiType::Int16 | FfiType::Int8 => {
@@ -804,6 +842,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             Ok(Some(Value::from(ret)))
         }
         FfiType::UInt8 | FfiType::UInt16 | FfiType::UInt32 | FfiType::UInt64 => {
@@ -811,6 +850,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             Ok(Some(Value::from(ret as i64)))
         }
         FfiType::Float => {
@@ -818,6 +858,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             Ok(Some(Value::from(ret)))
         }
         FfiType::Float32 => {
@@ -825,6 +866,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             Ok(Some(Value::from(f64::from(ret))))
         }
         FfiType::Bool => {
@@ -832,6 +874,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             Ok(Some(Value::from(ret != 0)))
         }
         FfiType::String => {
@@ -839,6 +882,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             if ret.is_null() {
                 Ok(Some(Value::from(0u64)))
             } else {
@@ -855,6 +899,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             Ok(Some(Value::from(ret as u64)))
         }
         // Opaque function pointer — same representation as Ptr. Re-invoking
@@ -865,6 +910,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             Ok(Some(Value::from(ret as u64)))
         }
         FfiType::Struct(id) => {
@@ -888,6 +934,7 @@ pub fn invoke_via_libffi(
             copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+            copy_struct_arrays_back(ctx, &struct_arrays)?;
             let val = unpack_struct(ctx.heap(), &layout, &layouts, &ret_buf[..nbytes])?;
             Ok(Some(val))
         }

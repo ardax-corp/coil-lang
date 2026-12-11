@@ -4043,6 +4043,8 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             (tag::CONST_BYTES, _) => CArg::Ptr(FFI_ARG_CONST_BYTES),
             (tag::BYTES, _) => CArg::Ptr(FFI_ARG_BYTES),
             (tag::FLOATS32, _) => CArg::Ptr(FFI_ARG_FLOATS32),
+            // A packed C array of structs (#3271), made by the runtime.
+            (tag::STRUCTS, id) if id <= 0xFFFF => CArg::Ptr(machine::native::ffi_arg_structs(id, sig.struct_layout(id)?.size)),
             (tag::PTR, _) => CArg::Ptr(FFI_ARG_PTR),
             (tag::CALLBACK, aux) => CArg::Callback(aux),
             (tag::STRUCT, id) => {

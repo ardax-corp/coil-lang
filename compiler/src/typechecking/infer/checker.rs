@@ -4196,6 +4196,11 @@ impl Checker {
             Some(common::tag::STRUCT) => self.ty_from_ffi_type_expr(t),
             Some(common::tag::FLOAT32) => crate::typechecking::ty::float32(),
             Some(common::tag::FLOATS32) => crate::typechecking::ty::vec_app_ty(crate::typechecking::ty::float32()),
+            // A packed C array of an `extern struct`: a `Vec` of its records.
+            Some(common::tag::STRUCTS) => {
+                let id = self.ffi_type_tag_from_output(t).map_or(0, |(_, id)| id);
+                crate::typechecking::ty::vec_app_ty(self.c_struct_record_ty(id, 0))
+            }
             _ if Self::extern_sized_int(t) => crate::typechecking::ty::int(),
             // A callback: a C `float` parameter or result is a `float`.
             _ => match t.1.as_ref() {
@@ -14147,6 +14152,10 @@ impl Checker {
             {
                 Some((tag::FLOATS32, 0))
             }
+            // A `Vec<S>` of an `extern struct` is a packed C array `S *` (#3271).
+            Expression::TypeApp { name, args } if *name == "Vec" && args.len() == 1 && let Some((tag::STRUCT, id)) = self.ffi_type_tag_from_output(&args[0]) => {
+                Some((tag::STRUCTS, id))
+            }
             // `Vec<T>` is the same heap array a `[T; N]` passes (#890).
             Expression::TypeApp { name, args } if *name == "Vec" && args.len() == 1 => Some((tag::PTR, 0)),
             Expression::Tuple(_) => Some((tag::PTR, 0)),
@@ -17030,6 +17039,9 @@ impl Checker {
                 }
                 self.require_ffi_type_expr(fty);
                 if let Some((tag, aux)) = self.ffi_type_tag_from_output(fty) {
+                    // A `Vec` field is a pointer word, as it was (a packed
+                    // array of structs is an argument type).
+                    let (tag, aux) = if tag == common::tag::STRUCTS { (common::tag::PTR, 0) } else { (tag, aux) };
                     fields.push((fname.clone(), encode_tag_operand(tag, aux)));
                 } else {
                     fields.push((fname.clone(), 0));
