@@ -9672,9 +9672,13 @@ impl<'a> Lower<'a> {
                 let c = self.get(f, *rhs);
                 let c = self.coerce(c, types::I64);
                 let helper = if *strings { self.str_eq } else { self.eq };
-                let cx = self.cx();
-                let call = self.call_checked(helper, &[cx, a, c]);
-                let w = self.b.inst_results(call)[0];
+                let slow = |this: &mut Self| {
+                    let cx = this.cx();
+                    let call = this.call_checked(helper, &[cx, a, c]);
+                    this.b.inst_results(call)[0]
+                };
+                // Two short strings compare in place, no call.
+                let w = if *strings { self.inline_str_eq(a, c, true, slow) } else { slow(self) };
                 let w = if *ne { self.b.ins().bxor_imm_u(w, 1) } else { w };
                 self.set(f, *dest, w);
             }
@@ -11314,17 +11318,59 @@ impl<'a> Lower<'a> {
     /// bytes past the length being zero (`StrData::Inline`). Anything else
     /// (a longer string, a debug or rc-check runtime) calls the helper.
     fn str_eq(&mut self, a: cranelift_codegen::ir::Value, b: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        self.inline_str_eq(a, b, false, |this| {
+            let call = this.b.ins().call(this.map_str_eq, &[a, b]);
+            this.b.inst_results(call)[0]
+        })
+    }
+
+    /// Whether `a` and `b` hold equal strings: two inline strings compare
+    /// their 32 content bytes as four words in place (see [`Self::str_eq`]);
+    /// anything else takes `slow`. With `check_kinds`, the same word, or
+    /// a word that is no string object (`0`, a boxed string), is decided
+    /// first: the same word is equal, the other goes to `slow`.
+    fn inline_str_eq(
+        &mut self,
+        a: cranelift_codegen::ir::Value,
+        b: cranelift_codegen::ir::Value,
+        check_kinds: bool,
+        slow: impl FnOnce(&mut Self) -> cranelift_codegen::ir::Value,
+    ) -> cranelift_codegen::ir::Value {
         let sl = machine::native::string_slots();
         let packed = sl.inline_len_at == sl.data_tag_at + 1 && sl.inline_bytes_at == sl.data_tag_at + 2;
         if !sl.inline_view || !packed || cfg!(target_endian = "big") {
-            let call = self.b.ins().call(self.map_str_eq, &[a, b]);
-            return self.b.inst_results(call)[0];
+            return slow(self);
         }
         let t = MemFlagsData::trusted();
         let join = self.b.create_block();
         self.b.append_block_param(join, types::I64);
-        let (call_b, words_b) = (self.b.create_block(), self.b.create_block());
+        let (call_b, words_b, tags_b) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(call_b);
+        if check_kinds {
+            let one = self.b.ins().iconst(types::I64, 1);
+            let (diff_b, kinds_b) = (self.b.create_block(), self.b.create_block());
+            let same = self.b.ins().icmp(IntCC::Equal, a, b);
+            self.b.ins().brif(same, join, &[one.into()], diff_b, &[]);
+            self.b.switch_to_block(diff_b);
+            let za = self.b.ins().icmp_imm_s(IntCC::Equal, a, 0);
+            let zb = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
+            let tagged = self.b.ins().bor(a, b);
+            let tagged = self.b.ins().band_imm_u(tagged, 7);
+            let tagged = self.b.ins().icmp_imm_s(IntCC::NotEqual, tagged, 0);
+            let odd = self.b.ins().bor(za, zb);
+            let odd = self.b.ins().bor(odd, tagged);
+            self.b.ins().brif(odd, call_b, &[], kinds_b, &[]);
+            self.b.switch_to_block(kinds_b);
+            let ka = self.b.ins().uload8(types::I64, t, a, sl.kind_at as i32);
+            let kb = self.b.ins().uload8(types::I64, t, b, sl.kind_at as i32);
+            let is_a = self.b.ins().icmp_imm_s(IntCC::Equal, ka, i64::from(sl.kind));
+            let is_b = self.b.ins().icmp_imm_s(IntCC::Equal, kb, i64::from(sl.kind));
+            let both = self.b.ins().band(is_a, is_b);
+            self.b.ins().brif(both, tags_b, &[], call_b, &[]);
+        } else {
+            self.b.ins().jump(tags_b, &[]);
+        }
+        self.b.switch_to_block(tags_b);
         let at = sl.data_tag_at as i32;
         let a0 = self.b.ins().load(types::I64, t, a, at);
         let b0 = self.b.ins().load(types::I64, t, b, at);
@@ -11346,8 +11392,7 @@ impl<'a> Lower<'a> {
         let same = self.b.ins().uextend(types::I64, same);
         self.b.ins().jump(join, &[same.into()]);
         self.b.switch_to_block(call_b);
-        let call = self.b.ins().call(self.map_str_eq, &[a, b]);
-        let r = self.b.inst_results(call)[0];
+        let r = slow(self);
         self.b.ins().jump(join, &[r.into()]);
         self.b.switch_to_block(join);
         self.b.block_params(join)[0]
