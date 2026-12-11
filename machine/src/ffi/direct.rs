@@ -35,6 +35,7 @@ pub struct DirectCopies {
     bytes_back: Vec<(u64, usize)>,
     singles: Vec<Vec<f32>>,
     singles_back: Vec<(u64, usize)>,
+    structs: Vec<StructArray>,
 }
 
 impl DirectCopies {
@@ -75,6 +76,19 @@ impl DirectCopies {
         })
     }
 
+    /// Keep a packed array of structs for the call; its C pointer.
+    pub fn struct_array(&mut self, mut array: StructArray) -> u64 {
+        let p = array.as_mut_ptr() as u64;
+        self.structs.push(array);
+        p
+    }
+
+    /// The call's packed arrays of structs, to write back
+    /// ([`StructArray::changed`]) before [`Self::finish`].
+    pub fn take_struct_arrays(&mut self) -> Vec<StructArray> {
+        std::mem::take(&mut self.structs)
+    }
+
     /// A call that does not run after all (an argument failed): drop the
     /// copies without writing them back, with the call's C strings.
     pub fn discard(&mut self, heap: &mut Heap) {
@@ -84,6 +98,7 @@ impl DirectCopies {
         self.bytes_back.clear();
         self.singles.clear();
         self.singles_back.clear();
+        self.structs.clear();
         heap.reset_ffi_strings();
     }
 
@@ -259,4 +274,93 @@ pub(super) fn copy_array_buffers_back(heap: &mut Heap, targets: &[(u64, usize)],
         };
         heap.update_array_elements(addr, buf);
     }
+}
+
+/// A `Vec<S>` of `extern struct` `S` as the packed C array `S *` a call
+/// passes (#3271): each record in the struct's C layout, `size` bytes
+/// apart. C may write it: after the call the elements whose bytes changed
+/// go back into the array as new records ([`Self::changed`],
+/// [`store_struct_element`]).
+pub struct StructArray {
+    /// The coil array the elements came from.
+    pub addr: u64,
+    /// The struct's id.
+    pub id: u32,
+    /// The struct's C size, the array's stride.
+    pub size: usize,
+    /// How many elements.
+    pub len: usize,
+    /// The C bytes, in words so the array is 8-byte aligned (at least one,
+    /// so C never gets a dangling pointer).
+    words: Vec<u64>,
+    /// The bytes as packed, to tell which elements C changed.
+    before: Vec<u8>,
+}
+
+impl StructArray {
+    /// Room for `len` structs of `size` bytes, zeroed.
+    pub fn new(addr: u64, id: u32, size: usize, len: usize) -> Self {
+        let words = vec![0u64; (size * len).div_ceil(8).max(1)];
+        Self { addr, id, size, len, words, before: Vec::new() }
+    }
+
+    /// Element `i`'s bytes.
+    pub fn element_mut(&mut self, i: usize) -> &mut [u8] {
+        let size = self.size;
+        &mut self.bytes_mut()[i * size..(i + 1) * size]
+    }
+
+    /// Element `i`'s bytes.
+    pub fn element(&self, i: usize) -> &[u8] {
+        &self.bytes()[i * self.size..(i + 1) * self.size]
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the words hold at least `size * len` bytes.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.size * self.len) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the words hold at least `size * len` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.size * self.len) }
+    }
+
+    /// Once every element is packed: remember the bytes C is given.
+    pub fn packed(&mut self) {
+        self.before = self.bytes().to_vec();
+    }
+
+    /// The C pointer.
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.words.as_mut_ptr().cast::<c_void>()
+    }
+
+    /// The elements whose bytes C changed.
+    pub fn changed(&self) -> Vec<usize> {
+        let size = self.size.max(1);
+        (0..self.len)
+            .filter(|&i| self.before.get(i * size..(i + 1) * size) != Some(self.element(i)))
+            .collect()
+    }
+}
+
+/// The elements of the array `value`, a `Vec<S>` of an `extern struct`
+/// (#3271): the records a packed C array is made of.
+pub fn struct_array_elements(heap: &Heap, value: &Value) -> Result<Vec<Value>, FfiError> {
+    match heap.find_object_by_addr(value.bits()) {
+        Some(Object::Array(gc)) => Ok(gc.as_ref().iter().collect()),
+        _ => Err(FfiError::Unsupported("an array of extern structs must be a Vec of its records".into())),
+    }
+}
+
+/// After a call that changed element `i` of the packed array the coil
+/// array `addr` was lent as: the new record `record` takes its place (the
+/// array owns it; the old one loses that owner). Nothing when the array
+/// is gone or shorter now (a callback changed it).
+pub fn store_struct_element(heap: &mut Heap, addr: u64, i: usize, record: Value) {
+    let Some(Object::Array(mut gc)) = heap.find_object_by_addr(addr) else { return };
+    let Some(old) = gc.as_ref().get(i) else { return };
+    heap.rc_retain(record);
+    gc.as_mut().set(i, record);
+    heap.rc_drop(old);
 }

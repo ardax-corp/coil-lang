@@ -231,6 +231,25 @@ Flag flag_flip(Flag f) {
     return r;
 }
 
+/* An array of structs (#3271): C gets a packed `Flag[n]`. */
+int64_t flags_sum(const Flag *f, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += f[i].at.x * 100 + f[i].at.y * 10 + f[i].on;
+    }
+    return s;
+}
+
+/* Changes every element but `skip`, which the caller sees after the call. */
+void flags_flip(Flag *f, int64_t n, int64_t skip) {
+    for (int64_t i = 0; i < n; i++) {
+        if (i != skip) {
+            f[i].at.x += 1;
+            f[i].on = !f[i].on;
+        }
+    }
+}
+
 Vec2 vec2_make(double x, double y) {
     Vec2 r = {x, y};
     return r;

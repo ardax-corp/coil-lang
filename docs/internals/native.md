@@ -276,7 +276,11 @@ native code reloads its words.
   (dropped by `coil_native_ffi_done` once the result is read), a byte view or a
   `Vec<byte>` buffer lent in place (C's writes land in it), a `Vec<int>` or
   `Vec<float>` given to a `ptr` lent in place as its words (an `int64_t[]` or
-  `double[]`, one scalar word per element), any other `ptr` word as it is. When
+  `double[]`, one scalar word per element), a `Vec<S>` of an `extern struct`
+  `S` (tag `STRUCTS`, #3271) as a packed C array `S *` the runtime makes of the
+  records in the struct's C layout (`ffi::StructArray`, the struct's id and size
+  in the kind word), whose elements C changed `coil_native_ffi_done` makes new
+  records of and stores back into the `Vec`, any other `ptr` word as it is. When
   the runtime's call must make one instead (an interior NUL, an empty buffer, a
   buffer that is also another argument, an array that may hold references or
   a tuple, which a `ptr` copies), the call goes there (`FFI_OP_CALL`), which also reports the error. A

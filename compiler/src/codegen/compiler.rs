@@ -6494,12 +6494,12 @@ impl Compiler {
     }
 
     /// The C layout of each `extern struct` the tags `words` pass by
-    /// value, once per id, for an `ExternCall` signature.
+    /// value or as a packed array, once per id, for an `ExternCall` signature.
     fn extern_struct_layouts<'a>(&self, words: impl IntoIterator<Item = &'a u32>) -> Vec<crate::mir::MirCStruct> {
         let ids: std::collections::BTreeSet<u32> = words
             .into_iter()
             .map(|&w| common::decode_tag_operand(w))
-            .filter(|&(tag, _)| tag == common::tag::STRUCT)
+            .filter(|&(tag, _)| tag == common::tag::STRUCT || tag == common::tag::STRUCTS)
             .map(|(_, id)| id)
             .collect();
         if ids.is_empty() {
@@ -7716,6 +7716,9 @@ impl Compiler {
                         .returns
                         .as_ref()
                         .and_then(|r| ffi_type_tag_from_output(&self.checker, r))
+                        // A `Vec` of extern structs is an argument type; a
+                        // result is a `ptr`, as it was.
+                        .map(|t| if t.0 == tag::STRUCTS { (tag::PTR, 0) } else { t })
                         .unwrap_or((tag::VOID, 0));
                     // `#[owned]`: C's pointer comes back as is, and the call
                     // site copies and frees it (`ffi_take_c_string`).

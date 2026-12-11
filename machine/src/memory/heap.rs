@@ -4679,6 +4679,9 @@ pub enum FfiType {
     /// `Vec<float32>` buffer, passed as `float *` and copied back unless
     /// its `f32` storage is lent in place.
     Floats32,
+    /// `Vec<S>` of `extern struct` `S` (its id): passed as a packed C array
+    /// `S *`, the elements C changed written back (#3271).
+    Structs(u32),
     /// A fixed-size C array `elem[len]` in an `extern struct` field: the
     /// element's tag (a number or bool) and the length. Its value is a
     /// coil `[T; len]`.
@@ -4707,6 +4710,7 @@ impl FfiType {
             x if x == t::CONST_BYTES => Self::ConstBytes,
             x if x == t::FLOAT32 => Self::Float32,
             x if x == t::FLOATS32 => Self::Floats32,
+            x if x == t::STRUCTS => Self::Structs(aux),
             x if x == t::ARRAY => {
                 let (elem, len) = common::decode_array_aux(aux);
                 Self::Array(elem, len)
@@ -4737,13 +4741,14 @@ impl FfiType {
             Self::ConstBytes => t::CONST_BYTES,
             Self::Float32 => t::FLOAT32,
             Self::Floats32 => t::FLOATS32,
+            Self::Structs(_) => t::STRUCTS,
             Self::Array(..) => t::ARRAY,
         }
     }
 
     pub fn aux(&self) -> u32 {
         match self {
-            Self::Callback(id) | Self::Struct(id) => *id,
+            Self::Callback(id) | Self::Struct(id) | Self::Structs(id) => *id,
             Self::Array(elem, len) => common::encode_array_aux(*elem, *len).unwrap_or(0),
             _ => 0,
         }

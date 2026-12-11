@@ -3607,6 +3607,15 @@ pub const FFI_ARG_CONST_BYTES: u64 = 1;
 pub const FFI_ARG_BYTES: u64 = 2;
 pub const FFI_ARG_PTR: u64 = 3;
 pub const FFI_ARG_FLOATS32: u64 = 4;
+/// A `Vec<S>` of an `extern struct` as a packed C array `S *` (#3271): the
+/// struct's id in bits 16 to 31 of the kind, its C size from bit 32
+/// ([`ffi_arg_structs`]).
+pub const FFI_ARG_STRUCTS: u64 = 5;
+
+/// [`FFI_ARG_STRUCTS`]'s kind for struct `id` of `size` bytes.
+pub const fn ffi_arg_structs(id: u32, size: u32) -> u64 {
+    FFI_ARG_STRUCTS | ((id as u64 & 0xFFFF) << 16) | ((size as u64) << 32)
+}
 
 /// [`coil_native_ffi_arg`]'s kind bit: another argument of the call is
 /// the same word, so a buffer is copied, not lent.
@@ -3633,6 +3642,9 @@ thread_local! {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, word: u64, out: *mut u64) -> u64 {
     use crate::ffi::DirectPtr;
+    if kind & 0xFF == FFI_ARG_STRUCTS {
+        return unsafe { ffi_struct_array_arg(ctx, kind, word, out) };
+    }
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return unsafe { bail(ctx) };
     };
@@ -3661,6 +3673,53 @@ pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, wor
     }
 }
 
+/// [`coil_native_ffi_arg`] of a `Vec<S>` of an `extern struct` (#3271):
+/// each record packed in the struct's C layout into an array the call
+/// keeps until [`coil_native_ffi_done`] writes the elements C changed back.
+///
+/// # Safety
+/// As [`coil_native_ffi_arg`].
+unsafe fn ffi_struct_array_arg(ctx: *mut NativeCtx, kind: u64, word: u64, out: *mut u64) -> u64 {
+    let id = ((kind >> 16) & 0xFFFF) as u32;
+    let size = (kind >> 32) as usize;
+    let fail = |ctx: *mut NativeCtx, msg: String| {
+        if let Some(heap) = unsafe { heap(ctx) } {
+            FFI_COPIES.with_borrow_mut(|c| c.discard(heap));
+        }
+        let c = unsafe { &mut *ctx };
+        c.trap = TRAP_MESSAGE;
+        // SAFETY: `call` set `message` for the call.
+        unsafe { *c.message = msg };
+        unsafe { bail(ctx) }
+    };
+    let Some(heap) = (unsafe { heap(ctx) }) else {
+        return unsafe { bail(ctx) };
+    };
+    let elements = match crate::ffi::struct_array_elements(heap, &common::Value::from(word)) {
+        Ok(e) => e,
+        Err(e) => return fail(ctx, e.to_string()),
+    };
+    let c = unsafe { &mut *ctx };
+    if c.machine.is_null() {
+        return unsafe { bail(ctx) };
+    }
+    let mut array = crate::ffi::StructArray::new(word, id, size, elements.len());
+    for (i, e) in elements.iter().enumerate() {
+        let at = array.element_mut(i).as_mut_ptr();
+        // SAFETY: `machine` is the live machine the host was made for; `at`
+        // has the struct's size.
+        let packed = e.bits() != 0 && unsafe { (c.host.ffi_struct)(c.machine, id, e.bits(), at, false) }.unwrap_or(0) != 0;
+        if !packed {
+            return fail(ctx, format!("element {i} of an extern struct array is not a record of its fields"));
+        }
+    }
+    array.packed();
+    let p = FFI_COPIES.with_borrow_mut(|copies| copies.struct_array(array));
+    // SAFETY: the caller passes a word to write.
+    unsafe { *out = p };
+    1
+}
+
 /// After a direct extern call that passed a pointer: write its copies
 /// back and drop them.
 ///
@@ -3668,6 +3727,23 @@ pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, wor
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_ffi_done(ctx: *mut NativeCtx) {
+    // The elements of packed struct arrays C changed, as new records.
+    let arrays = FFI_COPIES.with_borrow_mut(|c| c.take_struct_arrays());
+    if !arrays.is_empty() {
+        let c = unsafe { &mut *ctx };
+        if !c.machine.is_null() {
+            for mut array in arrays {
+                for i in array.changed() {
+                    let at = array.element_mut(i).as_mut_ptr();
+                    // SAFETY: as in `ffi_struct_array_arg`.
+                    let Some(record) = (unsafe { (c.host.ffi_struct)(c.machine, array.id, 0, at, true) }) else { continue };
+                    if let Some(heap) = unsafe { heap(ctx) } {
+                        crate::ffi::store_struct_element(heap, array.addr, i, common::Value::from(record));
+                    }
+                }
+            }
+        }
+    }
     if let Some(heap) = unsafe { heap(ctx) } {
         FFI_COPIES.with_borrow_mut(|c| c.finish(heap));
     }

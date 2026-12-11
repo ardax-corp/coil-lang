@@ -1064,6 +1064,47 @@ fn a_nested_struct_result_owns_its_inner_record() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_vec_of_extern_structs_passes_a_packed_c_array() {
+    // #3271: a `Vec<Flag>` argument is a C `Flag *` of the records in C
+    // layout (not their addresses), and the elements C changes come back
+    // as new records, while a copy taken before the call keeps its value.
+    // Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-struct-array", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = dir.join("libsum.so");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(manifest.join("examples/sum.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("ffi.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Point {{\n    x: int32,\n    y: int32,\n}};\n\
+             extern struct Flag {{\n    at: Point,\n    on: bool,\n}};\n\
+             extern \"sum\" {{\n    fn flags_sum(Vec<Flag> f, int n) -> int;\n    fn flags_flip(Vec<Flag> f, int n, int skip);\n    fn point_make(int x, int y) -> Point;\n}}\n\
+             fn main() {{\n  let v = Vec::from([{{ at: {{ x: 1, y: 2 }}, on: false }}, {{ at: {{ x: 3, y: 4 }}, on: true }}, {{ at: {{ x: 5, y: 6 }}, on: false }}]);\n\
+               let kept = v[0];\n  let a = flags_sum(v, 3);\n  flags_flip(v, 3, 1);\n  let b = flags_sum(v, 3);\n\
+               let p = point_make(100, 200);\n  let e: Vec<Flag> = Vec::new();\n\
+               let _ = println(format(\"%i %i %i %i %i %i %i %i\", a, b, v[0].at.x, v[1].at.x, v[2].at.x, kept.at.x, p.x, flags_sum(e, 0)));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1021 1223 2 3 6 1 100 0\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 #[test]
 fn yield_from_runs_in_native_generator_bodies() {
     // `outer`, `relay` and `talk` delegate natively: values, sends passed
