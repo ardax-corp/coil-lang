@@ -40,6 +40,26 @@ use serde_json::Value;
 mod coverage;
 mod docs;
 mod hover_docs;
+mod parsed;
+mod text_diff;
+mod token_cache;
+
+/// `COIL_LSP_TRACE=1`: time each step to stderr.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COIL_LSP_TRACE").is_some_and(|v| v != "0"))
+}
+
+/// Run `f`, logging its wall time under `label` when tracing.
+fn timed<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    if !trace_on() {
+        return f();
+    }
+    let start = std::time::Instant::now();
+    let value = f();
+    eprintln!("coil-lsp: {label}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+    value
+}
 
 #[derive(Default)]
 struct Document {
@@ -48,6 +68,9 @@ struct Document {
     /// Last successfully typechecked snapshot for completions/hover when the
     /// current buffer does not parse (e.g. partial identifier while typing).
     last_good: Option<GoodAnalysis>,
+    /// Semantic tokens of this text, and identifier classes kept from the
+    /// last text that parsed.
+    tokens: token_cache::DocumentTokens,
 }
 
 #[derive(Clone)]
@@ -266,7 +289,7 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
                     token_modifiers: Vec::new(),
                 },
                 range: Some(true),
-                full: Some(SemanticTokensFullOptions::Bool(true)),
+                full: Some(SemanticTokensFullOptions::Delta { delta: Some(true) }),
                 ..SemanticTokensOptions::default()
             }
             .into(),
@@ -321,8 +344,22 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
     let mut queue: VecDeque<Message> = VecDeque::new();
     let mut cancelled: HashSet<RequestId> = HashSet::new();
     loop {
-        if queue.is_empty() {
-            flush_pending_analysis(connection, &mut state)?;
+        if queue.is_empty() && !state.pending_analysis.is_empty() {
+            // Edits wait for a pause in typing before the project is
+            // checked again: one check per burst, and requests that arrive
+            // meanwhile are answered without waiting for it.
+            match connection.receiver.recv_timeout(ANALYSIS_DEBOUNCE) {
+                Ok(message) => queue.push_back(message),
+                Err(error) if error.is_timeout() => {
+                    // A keystroke while the project is checked makes that
+                    // check stale: drop it and answer the input first.
+                    let receiver = &connection.receiver;
+                    flush_pending_analysis_unless(connection, &mut state, &|| !receiver.is_empty())?;
+                }
+                Err(_) => break,
+            }
+        }
+        if queue.is_empty() && state.pending_analysis.is_empty() {
             // Idle: look at the coverage tracefile every few seconds.
             let message = if state.coverage.enabled() {
                 match connection.receiver.recv_timeout(COVERAGE_POLL) {
@@ -363,8 +400,11 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
                     send_response(connection, request.id, Value::Null)?;
                     continue;
                 }
-                flush_pending_analysis(connection, &mut state)?;
-                match handle_request(&mut state, &request) {
+                if needs_current_analysis(&request.method) {
+                    flush_pending_analysis(connection, &mut state)?;
+                }
+                let method = request.method.clone();
+                match timed(&method, || handle_request(&mut state, &request)) {
                     Ok(Some(value)) => send_response(connection, request.id, value)?,
                     // Every request needs a reply; silence hangs the client.
                     Ok(None) => send_error(
@@ -397,6 +437,29 @@ fn run(connection: &Connection, options: LspOptions) -> Result<(), Box<dyn std::
         }
     }
     Ok(())
+}
+
+/// Quiet time after an edit before the project is checked again.
+const ANALYSIS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Whether answering `method` reads the project check, which must then see
+/// the current text. The rest read the text itself, or a snapshot that may
+/// trail it by the edits since the last pause (completion candidates).
+fn needs_current_analysis(method: &str) -> bool {
+    !matches!(
+        method,
+        "textDocument/completion"
+            | "textDocument/semanticTokens/full"
+            | "textDocument/semanticTokens/full/delta"
+            | "textDocument/semanticTokens/range"
+            | "textDocument/formatting"
+            | "textDocument/rangeFormatting"
+            | "textDocument/documentSymbol"
+            | "textDocument/foldingRange"
+            | "textDocument/selectionRange"
+            | "textDocument/signatureHelp"
+            | "workspace/symbol"
+    )
 }
 
 /// How often an idle server checks whether the tracefile changed.
@@ -577,11 +640,8 @@ fn handle_request(
                 return Ok(Some(serde_json::to_value(Vec::<TextEdit>::new())?));
             };
             let edits = match format_source(&document.text) {
-                Ok(formatted) if formatted != document.text => vec![TextEdit {
-                    range: full_range(&document.text),
-                    new_text: formatted,
-                }],
-                _ => Vec::new(),
+                Ok(formatted) => text_diff::line_edits(&document.text, &formatted),
+                Err(_) => Vec::new(),
             };
             Some(serde_json::to_value(edits)?)
         }
@@ -746,30 +806,56 @@ fn handle_request(
         }
         "textDocument/semanticTokens/full" => {
             let params: SemanticTokensParams = serde_json::from_value(request.params.clone())?;
-            let tokens = state
-                .documents
-                .get(&params.text_document.uri)
-                .map(|document| {
-                    semantic_tokens(&document.text, uri_path(&params.text_document.uri), None)
-                })
-                .unwrap_or_default();
-            Some(serde_json::to_value(Some(SemanticTokens {
-                result_id: None,
-                data: tokens,
-            }))?)
+            let uri = &params.text_document.uri;
+            let tokens = state.documents.get_mut(uri).map(|document| {
+                let (id, data) = document.tokens.full(&document.text, document.version, uri_path(uri));
+                SemanticTokens {
+                    result_id: Some(id),
+                    data: data.to_vec(),
+                }
+            });
+            Some(serde_json::to_value(tokens.unwrap_or_default())?)
+        }
+        "textDocument/semanticTokens/full/delta" => {
+            let params: lsp_types::SemanticTokensDeltaParams =
+                serde_json::from_value(request.params.clone())?;
+            let uri = &params.text_document.uri;
+            let Some(document) = state.documents.get_mut(uri) else {
+                return Ok(Some(serde_json::to_value(SemanticTokens::default())?));
+            };
+            let result = match document.tokens.delta(
+                &document.text,
+                document.version,
+                uri_path(uri),
+                &params.previous_result_id,
+            ) {
+                Ok((id, edits)) => lsp_types::SemanticTokensFullDeltaResult::TokensDelta(
+                    lsp_types::SemanticTokensDelta {
+                        result_id: Some(id),
+                        edits,
+                    },
+                ),
+                Err((id, data)) => lsp_types::SemanticTokensFullDeltaResult::Tokens(SemanticTokens {
+                    result_id: Some(id),
+                    data,
+                }),
+            };
+            Some(serde_json::to_value(result)?)
         }
         "textDocument/semanticTokens/range" => {
             let params: SemanticTokensRangeParams =
                 serde_json::from_value(request.params.clone())?;
+            let uri = &params.text_document.uri;
             let tokens = state
                 .documents
-                .get(&params.text_document.uri)
+                .get_mut(uri)
                 .and_then(|document| {
                     let byte_range = lsp_range_to_byte_range(&document.text, params.range)?;
-                    Some(semantic_tokens(
+                    Some(document.tokens.range(
                         &document.text,
-                        uri_path(&params.text_document.uri),
-                        Some(byte_range),
+                        document.version,
+                        uri_path(uri),
+                        byte_range,
                     ))
                 })
                 .unwrap_or_default();
@@ -841,6 +927,7 @@ fn handle_notification(
                     text,
                     version: params.text_document.version,
                     last_good,
+                    ..Document::default()
                 },
             );
             if let Some(path) = uri_path(&params.text_document.uri) {
@@ -854,7 +941,7 @@ fn handle_notification(
             let uri = params.text_document.uri;
             if let Some(document) = state.documents.get_mut(&uri) {
                 for change in params.content_changes {
-                    apply_change(&mut document.text, change);
+                    apply_document_change(document, change);
                 }
                 document.version = params.text_document.version;
                 if !state.pending_analysis.contains(&uri) {
@@ -892,11 +979,18 @@ fn handle_notification(
     Ok(())
 }
 
-/// Apply one `didChange` content change: a ranged splice, or the whole text.
-fn apply_change(text: &mut String, change: lsp_types::TextDocumentContentChangeEvent) {
-    match change.range.and_then(|range| lsp_range_to_byte_range(text, range)) {
-        Some(range) => text.replace_range(range, &change.text),
-        None => *text = change.text,
+/// Apply one `didChange` content change, a ranged splice or the whole
+/// text, moving the document's remembered token classes along.
+fn apply_document_change(document: &mut Document, change: lsp_types::TextDocumentContentChangeEvent) {
+    match change.range.and_then(|range| lsp_range_to_byte_range(&document.text, range)) {
+        Some(range) => {
+            document.tokens.edited(range.clone(), change.text.len());
+            document.text.replace_range(range, &change.text);
+        }
+        None => {
+            document.tokens.replaced();
+            document.text = change.text;
+        }
     }
 }
 
@@ -931,18 +1025,39 @@ fn take_cancellations(queue: &mut VecDeque<Message>) -> Vec<RequestId> {
 /// Re-analyze documents edited since the last flush: completion metadata,
 /// the project typecheck, and diagnostics.
 fn flush_pending_analysis(connection: &Connection, state: &mut ServerState) -> Result<(), Box<dyn std::error::Error>> {
-    for uri in std::mem::take(&mut state.pending_analysis) {
-        let Some(document) = state.documents.get_mut(&uri) else {
+    flush_pending_analysis_unless(connection, state, &|| false)
+}
+
+/// [`flush_pending_analysis`], stopped when `cancelled` says so during a
+/// project check (input arrived that makes it stale or that should be
+/// answered first). The documents stay pending, and anything that reads the
+/// check flushes them before it does.
+fn flush_pending_analysis_unless(
+    connection: &Connection,
+    state: &mut ServerState,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pending = std::mem::take(&mut state.pending_analysis);
+    for (at, uri) in pending.iter().enumerate() {
+        let Some(document) = state.documents.get_mut(uri) else {
             continue;
         };
         let offset = document.text.len().saturating_sub(1);
-        if let Some(good) = analyze_for_completions_at(&document.text, Some(offset)) {
+        if let Some(good) = timed("flush: completion index", || {
+            analyze_for_completions_at(&document.text, Some(offset))
+        }) {
             document.last_good = Some(good);
         }
-        if let Some(path) = uri_path(&uri) {
-            refresh_project(state, &path);
+        if let Some(path) = uri_path(uri)
+            && !timed("flush: refresh_project", || refresh_project_unless(state, &path, cancelled))
+        {
+            if trace_on() {
+                eprintln!("coil-lsp: check cancelled by new input");
+            }
+            state.pending_analysis = pending[at..].to_vec();
+            return Ok(());
         }
-        publish_diagnostics(connection, state, &uri)?;
+        timed("flush: publish", || publish_diagnostics(connection, state, uri))?;
     }
     Ok(())
 }
@@ -1089,16 +1204,27 @@ fn lsp_module_roots(workspace: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn refresh_project(state: &mut ServerState, entry: &Path) {
+    refresh_project_unless(state, entry, &|| false);
+}
+
+/// [`refresh_project`], abandoned when `cancelled` says so; false then.
+fn refresh_project_unless(state: &mut ServerState, entry: &Path, cancelled: &dyn Fn() -> bool) -> bool {
     let Some(index) = state.project_index.as_mut() else {
-        return;
+        return true;
     };
     for (uri, document) in &state.documents {
         if let Some(path) = uri_path(uri) {
             index.apply_open_file(path, document.text.clone());
         }
     }
-    state.last_typecheck = index.typecheck_entry(entry);
+    let Some(results) = timed("typecheck_entry", || index.typecheck_entry_unless(entry, cancelled)) else {
+        // The checker is incomplete: the next reader re-runs the check.
+        state.last_entry = None;
+        return false;
+    };
+    state.last_typecheck = results;
     state.last_entry = Some(entry.to_path_buf());
+    true
 }
 
 fn project_diagnostics(state: &ServerState, uri: &Uri, document: &Document) -> Vec<Diagnostic> {
@@ -1290,7 +1416,7 @@ fn qualified_member_definitions(
     };
     for (document_uri, document) in &state.documents {
         let path = uri_path(document_uri).unwrap_or_default();
-        for definition in SymbolIndex::from_source(path, &document.text).definitions(&key) {
+        for definition in symbol_index(path, &document.text).definitions(&key) {
             push(Some(Location {
                 uri: document_uri.clone(),
                 range: byte_range(&document.text, &definition.name_range),
@@ -1329,16 +1455,17 @@ fn trait_instance_method(
         return None;
     }
     let checker = project.checker();
-    let ast = Pratt::default().parse(text).ok()?;
+    let ast_parsed = parsed::parse(text);
+    let ast = ast_parsed.ast().ok()?;
     let offset_of = |source: &str, part: &str| {
         let base = source.as_ptr() as usize;
         let ptr = part.as_ptr() as usize;
         (ptr >= base && ptr + part.len() <= base + source.len()).then(|| ptr - base)
     };
     let mut call = None;
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         if let Expression::Construct { variant_name, .. } = node.1.as_ref()
-            && offset_of(text, variant_name) == Some(member.start)
+            && offset_of(ast_parsed.text(), variant_name) == Some(member.start)
         {
             call = Some(node.0.start..node.0.end);
         }
@@ -1360,17 +1487,18 @@ fn trait_instance_method(
             .filter_map(|p| Some((p.clone(), project.source_for(p)?.to_owned()))),
     );
     for (file, source) in sources {
-        let Ok(ast) = Pratt::default().parse(&source) else {
+        let ast_parsed = parsed::parse(&source);
+        let Ok(ast) = ast_parsed.ast() else {
             continue;
         };
         let mut found = None;
-        visit_nodes(&ast, &mut |node| {
+        visit_nodes(ast, &mut |node| {
             if let Expression::TypeClassImpl { class, methods, .. } = node.1.as_ref()
                 && node.0.start == instance.range.start
                 && node.0.end == instance.range.end
                 && leaf(class) == leaf(&instance.class)
             {
-                found = impl_method_name(methods, name).and_then(|m| offset_of(&source, m));
+                found = impl_method_name(methods, name).and_then(|m| offset_of(ast_parsed.text(), m));
             }
         });
         if let Some(start) = found {
@@ -1397,7 +1525,7 @@ fn impl_method_name<'e>(methods: &[Output<'e>], name: &str) -> Option<&'e str> {
 fn local_definitions(state: &ServerState, name: &str) -> Vec<Location> {
     let mut locations = Vec::new();
     for (document_uri, open_document) in &state.documents {
-        let index = SymbolIndex::from_source(
+        let index = symbol_index(
             uri_path(document_uri).unwrap_or_default(),
             &open_document.text,
         );
@@ -1439,7 +1567,9 @@ fn identifier_locations(
     let document_path = uri_path(uri).unwrap_or_default();
     if let Some(offset) = position_to_byte(&document.text, position)
         && let Some(binding) =
-            compiler::binding_at(&document.text, offset, bare_cases(&document_path))
+            local_bindings(&document.text, bare_cases(&document_path))
+                .into_iter()
+                .find(|binding| binding.contains(offset))
     {
         return binding
             .occurrences()
@@ -1468,7 +1598,7 @@ fn identifier_locations(
 
     let mut visit_index = |path: &Path, source: &str, index: &SymbolIndex| {
         // A local that happens to share the global's name is not a use of it.
-        let local_starts: HashSet<usize> = compiler::local_bindings(source, bare_cases(path))
+        let local_starts: HashSet<usize> = local_bindings(source, bare_cases(path))
             .iter()
             .filter(|binding| binding.name == name)
             .flat_map(|binding| binding.occurrences().map(|r| r.start).collect::<Vec<_>>())
@@ -1515,7 +1645,7 @@ fn identifier_locations(
         {
             continue;
         }
-        let index = SymbolIndex::from_source(path.clone(), &open_document.text);
+        let index = symbol_index(path.clone(), &open_document.text);
         visit_index(&path, &open_document.text, &index);
     }
     locations
@@ -1629,7 +1759,7 @@ fn workspace_symbols(state: &ServerState, query: &str) -> Vec<SymbolInformation>
         {
             continue;
         }
-        let index = SymbolIndex::from_source(path.clone(), &document.text);
+        let index = symbol_index(path.clone(), &document.text);
         for definition in index.all_definitions() {
             push_def(
                 &definition.name,
@@ -1648,34 +1778,19 @@ fn format_requested_range(source: &str, range: Range<usize>) -> Option<Vec<TextE
         return Some(Vec::new());
     }
     let Ok((_, original_root)) = Pratt::default().parse(source) else {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     };
     let Ok((_, formatted_root)) = Pratt::default().parse(&formatted) else {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     };
     let Expression::Program(original_items) = original_root.as_ref() else {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     };
     let Expression::Program(formatted_items) = formatted_root.as_ref() else {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     };
     if original_items.len() != formatted_items.len() {
-        return Some(vec![TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        }]);
+        return Some(text_diff::line_edits(source, &formatted));
     }
     let mut edits = Vec::new();
     for (original, formatted_item) in original_items.iter().zip(formatted_items.iter()) {
@@ -1692,10 +1807,7 @@ fn format_requested_range(source: &str, range: Range<usize>) -> Option<Vec<TextE
         }
     }
     if edits.is_empty() && range == (0..source.len()) {
-        edits.push(TextEdit {
-            range: full_range(source),
-            new_text: formatted,
-        });
+        edits = text_diff::line_edits(source, &formatted);
     }
     Some(edits)
 }
@@ -1705,8 +1817,8 @@ fn selection_ranges(source: &str, positions: &[Position]) -> Vec<SelectionRange>
         .iter()
         .filter_map(|position| {
             let offset = position_to_byte(source, *position)?;
-            let mut spans = if let Ok(ast) = Pratt::default().parse(source) {
-                spans_containing(&ast, offset)
+            let mut spans = if let Ok(ast) = parsed::parse(source).ast() {
+                spans_containing(ast, offset)
             } else {
                 Vec::new()
             };
@@ -1726,7 +1838,8 @@ fn selection_ranges(source: &str, positions: &[Position]) -> Vec<SelectionRange>
 }
 
 fn document_symbols(source: &str) -> Vec<DocumentSymbol> {
-    let Ok((_, root)) = Pratt::default().parse(source) else {
+    let parsed = parsed::parse(source);
+    let Ok((_, root)) = parsed.ast() else {
         return Vec::new();
     };
     let Expression::Program(items) = root.as_ref() else {
@@ -1795,12 +1908,13 @@ fn analyze_for_completions_at(source: &str, offset: Option<usize>) -> Option<Goo
 }
 
 fn build_completion_index(source: &str) -> Option<HashMap<String, CompletionCandidate>> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut by_label: HashMap<String, CompletionCandidate> = HashMap::new();
     collect_decl_candidates(ast.1.as_ref(), &mut by_label);
     let virtual_candidates = virtual_completion_candidates(ast.1.as_ref());
     let mut checker = Checker::new();
-    let _ = checker.check_program(&ast);
+    let _ = checker.check_program(ast);
     for (name, scheme) in checker.env().top().into_iter().flat_map(|frame| frame.bindings()) {
         let detail = format_ty_for_diag(checker.subst(), &scheme.ty);
         by_label
@@ -1876,11 +1990,14 @@ fn completions(document: &Document, position: Position) -> Vec<CompletionItem> {
         );
     }
 
-    // Prefer a fresh analysis; if the buffer is mid-edit and won't parse, fall
-    // back to sanitized placeholders and finally the last good snapshot.
-    let semantic = analyze_for_completions_at(&document.text, offset)
-        .map(|good| good.candidates)
-        .or_else(|| document.last_good.as_ref().map(|good| good.candidates.clone()));
+    // The snapshot from the last pause in typing (re-analyzing on every
+    // keystroke made completion wait on a parse and check); without one, a
+    // fresh analysis, with sanitized placeholders when the buffer is mid-edit.
+    let semantic = document
+        .last_good
+        .as_ref()
+        .map(|good| good.candidates.clone())
+        .or_else(|| analyze_for_completions_at(&document.text, offset).map(|good| good.candidates));
 
     if let Some(semantic) = semantic {
         for (label, candidate) in semantic {
@@ -2509,9 +2626,10 @@ fn project_hover(state: &mut ServerState, uri: &Uri, position: Position) -> Opti
     if let Some(value) = hover_docs::rich_hover(state, uri, position, &text, &range) {
         return Some(markup_hover(&text, &range, value));
     }
-    let ast = Pratt::default().parse(&text).ok()?;
+    let ast_parsed = parsed::parse(&text);
+    let ast = ast_parsed.ast().ok()?;
     let checker = state.project_index.as_ref()?.checker();
-    let ty_text = hover_type(&ast, Some(checker), &text, &name, offset, &range);
+    let ty_text = hover_type(ast, Some(checker), &text, &name, offset, &range);
     let docs = find_param_docs_for_name(ast.1.as_ref(), &name)
         .or_else(|| find_docs_for_name(ast.1.as_ref(), &name))
         .or_else(|| definition_docs(state, uri, position, &name))
@@ -2539,7 +2657,8 @@ fn definition_docs(state: &ServerState, uri: &Uri, position: Position, name: &st
                 .and_then(|index| index.source_for(&path).map(str::to_owned))
                 .or_else(|| std::fs::read_to_string(&path).ok())?,
         };
-        let ast = Pratt::default().parse(&source).ok()?;
+        let ast_parsed = parsed::parse(&source);
+        let ast = ast_parsed.ast().ok()?;
         find_docs_for_name(ast.1.as_ref(), name)
     })
 }
@@ -2701,7 +2820,8 @@ fn inlay_hints(state: &mut ServerState, uri: &Uri, range: LspRange) -> Option<Ve
     let path = uri_path(uri)?;
     let text = state.documents.get(uri)?.text.clone();
     let window = lsp_range_to_byte_range(&text, range).unwrap_or(0..text.len());
-    let ast = Pratt::default().parse(&text).ok()?;
+    let ast_parsed = parsed::parse(&text);
+    let ast = ast_parsed.ast().ok()?;
     if state.project_index.is_some() && state.last_entry.as_ref() != Some(&path) {
         refresh_project(state, &path);
     }
@@ -2727,7 +2847,7 @@ fn inlay_hints(state: &mut ServerState, uri: &Uri, range: LspRange) -> Option<Ve
     let mut hints = Vec::new();
     let in_window = |at: usize| window.start <= at && at <= window.end;
     if let Some(checker) = checker {
-        for (name_end, label) in let_type_hints(&ast, &text, checker) {
+        for (name_end, label) in let_type_hints(ast, &text, checker) {
             if in_window(name_end) {
                 hints.push(lsp_types::InlayHint {
                     position: byte_position(&text, name_end),
@@ -2742,7 +2862,7 @@ fn inlay_hints(state: &mut ServerState, uri: &Uri, range: LspRange) -> Option<Ve
             }
         }
     }
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         let Expression::Call {
             name,
             args: Some(args),
@@ -2930,13 +3050,14 @@ fn code_actions(
         }
     }
     // Refactor: spell out the inferred type of the `let` under the cursor.
-    if let (Some(cursor), Ok(ast)) = (position_to_byte(&text, range.start), Pratt::default().parse(&text)) {
+    let text_parsed = parsed::parse(&text);
+    if let (Some(cursor), Ok(ast)) = (position_to_byte(&text, range.start), text_parsed.ast()) {
         if state.project_index.is_some() && state.last_entry.as_ref() != Some(&path) {
             refresh_project(state, &path);
         }
         if let Some(checker) = state.project_index.as_ref().map(|index| index.checker()) {
             let word = word_range(&text, cursor);
-            for (name_end, label) in let_type_hints(&ast, &text, checker) {
+            for (name_end, label) in let_type_hints(ast, &text, checker) {
                 if word.as_ref().is_some_and(|w| w.end == name_end) {
                     actions.push(edit_action(
                         format!("Add type annotation `: {label}`"),
@@ -3080,9 +3201,10 @@ fn add_use_edit(text: &str, module: &str, name: &str) -> TextEdit {
 
 /// Parameter names of the first `fn name` declared in `source`.
 fn function_parameter_list(source: &str, name: &str) -> Option<Vec<String>> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut found = None;
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         if found.is_none()
             && let Expression::Function { name: fn_name, args, .. } = node.1.as_ref()
             && *fn_name == name
@@ -3122,7 +3244,8 @@ fn receiver_class(
         ";".to_string()
     };
     let repaired = format!("{}{filler}{rest}", &text[..access.start]);
-    let ast = Pratt::default().parse(&repaired).ok()?;
+    let ast_parsed = parsed::parse(&repaired);
+    let ast = ast_parsed.ast().ok()?;
     let index = state.project_index.as_mut()?;
     index.apply_open_file(path.clone(), repaired.clone());
     let _ = index.typecheck_entry(&path);
@@ -3131,7 +3254,7 @@ fn receiver_class(
         // `self` has no typed node: it is the enclosing `impl`'s owner.
         let mut ty = if segments[0] == "self" {
             let mut owner = None;
-            visit_nodes(&ast, &mut |node| {
+            visit_nodes(ast, &mut |node| {
                 if let Expression::Implementation { owner: o, .. } = node.1.as_ref()
                     && (node.0.start..node.0.end).contains(&base_range.start)
                 {
@@ -3141,7 +3264,7 @@ fn receiver_class(
             owner?
         } else {
             hover_type(
-                &ast,
+                ast,
                 Some(checker),
                 &repaired,
                 &segments[0],
@@ -3248,7 +3371,10 @@ fn member_definition(state: &mut ServerState, uri: &Uri, position: Position) -> 
 /// Name span of field `member` in `class Owner` or method `member` in an
 /// `impl Owner` block of `source`.
 fn member_decl_range(source: &str, owner: &str, member: &str) -> Option<Range<usize>> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
+    // Offsets are taken by pointer, from the parsed copy of the text.
+    let source = ast_parsed.text();
     let offset_of = |name: &str| {
         let base = source.as_ptr() as usize;
         let ptr = name.as_ptr() as usize;
@@ -3258,7 +3384,7 @@ fn member_decl_range(source: &str, owner: &str, member: &str) -> Option<Range<us
     // `impl Trait for Owner` methods, used when no field or inherent
     // method has the name and exactly one instance does.
     let mut instance_methods = Vec::new();
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         if found.is_some() {
             return;
         }
@@ -3372,15 +3498,16 @@ fn hover_from_source(
     offset: usize,
     range: Range<usize>,
 ) -> Option<Hover> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut checker = Checker::new();
-    let _ = checker.check_program(&ast);
+    let _ = checker.check_program(ast);
 
     // Name bindings are the most reliable type source for identifier hovers;
     // expression-span tables often record the enclosing statement's type.
     let mut ty = checker.env().lookup(name).map(|scheme| scheme.ty.clone());
     if ty.is_none() {
-        for span in spans_containing(&ast, offset) {
+        for span in spans_containing(ast, offset) {
             if let Some(found) = checker.lookup_for_codegen_span(span.start, span.end) {
                 ty = Some(found);
                 break;
@@ -3402,11 +3529,11 @@ fn hover_from_source(
                 .remove(name)
                 .map(|(_, docs)| docs)
         });
-    let docs = match (fn_effects(&checker, &ast, name), docs) {
+    let docs = match (fn_effects(&checker, ast, name), docs) {
         (Some(fx), Some(docs)) => Some(format!("{fx}\n\n{docs}")),
         (fx, docs) => fx.or(docs),
     };
-    let docs = match (fn_contracts(&ast, name), docs) {
+    let docs = match (fn_contracts(ast, name), docs) {
         (Some(c), Some(docs)) => Some(format!("{c}\n\n{docs}")),
         (c, docs) => c.or(docs),
     };
@@ -3830,9 +3957,10 @@ struct FnSignature {
 
 /// `name(T a, U b) -> R` for the first `fn` / `macro` / `attr` / `derive` of `name`.
 fn function_signature(source: &str, name: &str) -> Option<FnSignature> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut found = None;
-    visit_nodes(&ast, &mut |node| {
+    visit_nodes(ast, &mut |node| {
         if found.is_some() {
             return;
         }
@@ -3960,7 +4088,7 @@ fn signature_help(document: &Document, position: Position) -> Option<SignatureHe
             documentation: None,
         })
         .collect::<Vec<_>>();
-    if let Ok(ast) = Pratt::default().parse(source)
+    if let Ok(ast) = parsed::parse(source).ast()
         && let Some(docs) = function_parameter_docs(ast.1.as_ref(), name) {
             for (parameter, docs) in parameters.iter_mut().zip(docs) {
                 if let Some(docs) = docs {
@@ -4172,10 +4300,6 @@ fn function_parameter_docs(
     }
 }
 
-fn full_range(source: &str) -> LspRange {
-    byte_range(source, &(0..source.len()))
-}
-
 fn byte_range(source: &str, range: &Range<usize>) -> LspRange {
     LspRange {
         start: byte_position(source, range.start),
@@ -4201,6 +4325,39 @@ fn byte_position(source: &str, byte: usize) -> Position {
         .map(|character| character.len_utf16() as u32)
         .sum();
     Position { line, character }
+}
+
+/// [`byte_position`] for ascending offsets, in one pass over the text.
+struct PositionCursor<'s> {
+    source: &'s str,
+    byte: usize,
+    line: u32,
+    line_start: usize,
+}
+
+impl<'s> PositionCursor<'s> {
+    fn new(source: &'s str) -> Self {
+        Self { source, byte: 0, line: 0, line_start: 0 }
+    }
+
+    fn position(&mut self, byte: usize) -> Position {
+        let byte = byte.min(self.source.len());
+        if byte < self.byte {
+            *self = Self::new(self.source);
+        }
+        for (index, character) in self.source[self.byte..byte].char_indices() {
+            if character == '\n' {
+                self.line += 1;
+                self.line_start = self.byte + index + 1;
+            }
+        }
+        self.byte = byte;
+        let character = self.source[self.line_start..byte]
+            .chars()
+            .map(|character| character.len_utf16() as u32)
+            .sum();
+        Position { line: self.line, character }
+    }
 }
 
 fn position_to_byte(source: &str, position: Position) -> Option<usize> {
@@ -4325,16 +4482,18 @@ fn merge_spanned_tokens(mut tokens: Vec<SpannedToken>) -> Vec<SpannedToken> {
             .then(right.priority.cmp(&left.priority))
             .then(right.range.end.cmp(&left.range.end))
     });
+    // Sorted by start, the kept tokens never overlap, so a token overlaps
+    // one of them exactly when it starts before the last one ends. Empty
+    // tokens highlight nothing.
     let mut accepted: Vec<SpannedToken> = Vec::new();
-    'next: for token in tokens {
-        for kept in &accepted {
-            if ranges_overlap(&kept.range, &token.range) {
-                continue 'next;
-            }
+    let mut kept_end = 0;
+    for token in tokens {
+        if token.range.is_empty() || token.range.start < kept_end {
+            continue;
         }
+        kept_end = token.range.end;
         accepted.push(token);
     }
-    accepted.sort_by_key(|token| token.range.start);
     accepted
 }
 
@@ -4422,11 +4581,32 @@ fn reference_token_type_typeaware(
         .unwrap_or_else(|| reference_token_type(index, &site.name))
 }
 
+/// [`compiler::local_bindings`] on the shared parse of `source`.
+fn local_bindings(source: &str, cases: &compiler::BareCases) -> Vec<compiler::LocalBinding> {
+    let parsed = parsed::parse(source);
+    match parsed.ast() {
+        // Ranges are taken by pointer from the parsed copy of the text.
+        Ok(ast) => compiler::local_bindings_in(parsed.text(), ast, cases),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`SymbolIndex::from_source`] on the shared parse of `source`.
+fn symbol_index(file: PathBuf, source: &str) -> SymbolIndex {
+    let parsed = parsed::parse(source);
+    match parsed.ast() {
+        // Name ranges are taken by pointer from the parsed copy of the text.
+        Ok(ast) => SymbolIndex::from_ast(file, parsed.text(), ast),
+        Err(_) => SymbolIndex::default(),
+    }
+}
+
 fn typed_semantic_tokens(source: &str, file: &PathBuf) -> Option<Vec<SpannedToken>> {
-    let ast = Pratt::default().parse(source).ok()?;
+    let ast_parsed = parsed::parse(source);
+    let ast = ast_parsed.ast().ok()?;
     let mut checker = Checker::new();
-    let _ = checker.check_program(&ast);
-    let index = SymbolIndex::from_source(file.clone(), source);
+    let _ = checker.check_program(ast);
+    let index = symbol_index(file.clone(), source);
     let mut tokens = Vec::new();
     for definition in index.all_definitions() {
         if definition.file != *file {
@@ -4452,7 +4632,7 @@ fn typed_semantic_tokens(source: &str, file: &PathBuf) -> Option<Vec<SpannedToke
 }
 
 fn ast_semantic_tokens(source: &str, file: &PathBuf) -> Vec<SpannedToken> {
-    let index = SymbolIndex::from_source(file.clone(), source);
+    let index = symbol_index(file.clone(), source);
     let mut tokens = Vec::new();
     for definition in index.all_definitions() {
         if definition.file != *file {
@@ -4701,8 +4881,9 @@ fn encode_semantic_tokens(source: &str, tokens: &[SpannedToken]) -> Vec<Semantic
     let mut encoded = Vec::new();
     let mut previous_line = 0;
     let mut previous_start = 0;
+    let mut positions = PositionCursor::new(source);
     for token in tokens {
-        let position = byte_position(source, token.range.start);
+        let position = positions.position(token.range.start);
         let length = source[token.range.clone()]
             .encode_utf16()
             .count() as u32;
@@ -4725,27 +4906,18 @@ fn encode_semantic_tokens(source: &str, tokens: &[SpannedToken]) -> Vec<Semantic
     encoded
 }
 
+/// Tokens of `source` (with no earlier version to keep classes from).
+#[cfg(test)]
 fn semantic_tokens(
     source: &str,
     file: Option<PathBuf>,
     filter: Option<Range<usize>>,
 ) -> Vec<SemanticToken> {
-    let file = file.unwrap_or_else(|| PathBuf::from("untitled.coil"));
-    let mut tokens = scan_lexical_tokens(source);
-    if let Some(typed) = typed_semantic_tokens(source, &file) {
-        tokens.extend(typed);
-    } else if Pratt::default().parse(source).is_ok() {
-        tokens.extend(ast_semantic_tokens(source, &file));
+    let mut tokens = token_cache::DocumentTokens::default();
+    match filter {
+        Some(filter) => tokens.range(source, 0, file, filter),
+        None => tokens.full(source, 0, file).1.to_vec(),
     }
-    let merged = merge_spanned_tokens(tokens);
-    let filtered = match filter {
-        Some(filter) => merged
-            .into_iter()
-            .filter(|token| range_intersects(&filter, &token.range))
-            .collect(),
-        None => merged,
-    };
-    encode_semantic_tokens(source, &filtered)
 }
 
 /// True when `line` has a `name!(` function-style macro call.
@@ -4764,7 +4936,10 @@ mod tests {
 
     #[test]
     fn ranged_changes_splice_in_order() {
-        let mut text = "fn main() {\n    let a = 1;\n}\n".to_string();
+        let mut document = Document {
+            text: "fn main() {\n    let a = 1;\n}\n".to_string(),
+            ..Document::default()
+        };
         let change = |range: Option<((u32, u32), (u32, u32))>, new: &str| {
             lsp_types::TextDocumentContentChangeEvent {
                 range: range.map(|((sl, sc), (el, ec))| LspRange {
@@ -4775,12 +4950,12 @@ mod tests {
                 text: new.to_string(),
             }
         };
-        apply_change(&mut text, change(Some(((1, 12), (1, 13))), "42"));
-        apply_change(&mut text, change(Some(((1, 8), (1, 9))), "answer"));
-        apply_change(&mut text, change(Some(((2, 1), (2, 1))), "\n// end"));
-        assert_eq!(text, "fn main() {\n    let answer = 42;\n}\n// end\n");
-        apply_change(&mut text, change(None, "fn main() {}\n"));
-        assert_eq!(text, "fn main() {}\n");
+        apply_document_change(&mut document, change(Some(((1, 12), (1, 13))), "42"));
+        apply_document_change(&mut document, change(Some(((1, 8), (1, 9))), "answer"));
+        apply_document_change(&mut document, change(Some(((2, 1), (2, 1))), "\n// end"));
+        assert_eq!(document.text, "fn main() {\n    let answer = 42;\n}\n// end\n");
+        apply_document_change(&mut document, change(None, "fn main() {}\n"));
+        assert_eq!(document.text, "fn main() {}\n");
     }
 
     #[test]
@@ -4968,6 +5143,7 @@ fn main() {
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let items = completions(
             &document,
@@ -5016,6 +5192,7 @@ fn fib(int n) -> int {
             .into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5038,6 +5215,7 @@ fn fib(int n) -> int {
             text: "fn half(int n) -> int\n    requires n >= 0, \"negative\"\n    ensures result * 2 <= n\n{\n    return n / 2;\n}\n".into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(&document, Position { line: 0, character: 4 }).expect("hover");
         let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
@@ -5069,6 +5247,7 @@ fn add2(int x) -> int {
                 text: text.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             };
             let hover = hover(&document, Position { line, character: 4 }).expect("hover");
             let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
@@ -5099,6 +5278,7 @@ fn main() {
             .into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5132,6 +5312,7 @@ fn fib(
             .into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5154,6 +5335,7 @@ fn fib(
             text: "class Point {\n    pub x: int,\n}\n\nfn total(readonly Point p) -> readonly Point {\n    let q = p;\n    return q;\n}\n".into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let text = |line, character| {
             let hover = hover(&document, Position { line, character }).expect("hover");
@@ -5183,6 +5365,7 @@ fn fib(
             .into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5205,6 +5388,7 @@ fn fib(
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5247,6 +5431,7 @@ fn fib(
             text: text.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let hover = hover(
             &document,
@@ -5314,6 +5499,7 @@ fn main() {
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
             Position {
                 line: 2,
@@ -5344,6 +5530,7 @@ fn main() {
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
             byte_position(source, source.find("twice!(").expect("call") + "twice!(".len()),
         )
@@ -5695,6 +5882,7 @@ fn main() { return f(1); }
                     text,
                     version: 1,
                     last_good: None,
+                    ..Document::default()
                 },
             );
             uris.insert((*name).to_owned(), uri);
@@ -5805,6 +5993,7 @@ fn main() { return f(1); }
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
         );
         let offset = source.rfind("helper()").expect("call");
@@ -5854,6 +6043,7 @@ fn main() { return f(1); }
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let items = completions(
             &document,
@@ -5892,6 +6082,7 @@ fn main() { return f(1); }
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let items = completions(
             &document,
@@ -5913,6 +6104,7 @@ fn main() { return f(1); }
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
             Position {
                 line: 1,
@@ -5945,6 +6137,7 @@ fn main() {
             text: source.into(),
             version: 1,
             last_good: None,
+            ..Document::default()
         };
         let offset = source.find("match value").expect("scrutinee") + "match ".len();
         let hover = hover(&document, byte_position(source, offset)).expect("hover");
@@ -5970,6 +6163,7 @@ fn main() {
                 text: source.into(),
                 version: 1,
                 last_good: None,
+                ..Document::default()
             },
         );
         (state, uri)

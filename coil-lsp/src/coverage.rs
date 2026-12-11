@@ -11,10 +11,7 @@ use std::{
     time::SystemTime,
 };
 
-use parser::{
-    Pratt,
-    ast::{Expression, Output},
-};
+use parser::ast::{Expression, Output};
 
 /// Default tracefile, relative to the workspace.
 pub const DEFAULT_TRACEFILE: &str = "target/coverage/lcov.info";
@@ -193,7 +190,8 @@ impl FnCoverage {
 /// Top-level functions and the methods of `impl` / trait blocks, outermost
 /// first (a nested function's lines also count for its enclosing one).
 pub fn functions(source: &str) -> Vec<FnSpan> {
-    let Ok(ast) = Pratt::default().parse(source) else {
+    let ast_parsed = crate::parsed::parse(source);
+    let Ok(ast) = ast_parsed.ast() else {
         return Vec::new();
     };
     let Expression::Program(items) = ast.1.as_ref() else {

@@ -327,7 +327,30 @@ macro_rules! op {
 
 macro_rules! keyword {
     ($word: literal) => {
-        text::keyword($word).padded_by(trivia())
+        bare_keyword!($word).padded_by(trivia())
+    };
+}
+
+/// `text::keyword($word)` without its per-failure cost: chumsky labels a
+/// failed keyword `TextExpected::Identifier`, which `Rich` turns into a
+/// pattern with `format!("{:?}")` on every alternative tried, a fifth of
+/// all parse time. This one labels it with the same text, spelled once.
+macro_rules! bare_keyword {
+    ($word: literal) => {
+        text::ident()
+            .try_map(|word: &str, span| {
+                if word == $word {
+                    Ok(())
+                } else {
+                    Err(<Rich<'_, char> as chumsky::label::LabelError<&str, _>>::expected_found(
+                        [text::TextExpected::<()>::AnyIdentifier],
+                        None,
+                        span,
+                    ))
+                }
+            })
+            .to_slice()
+            .labelled(concat!("'\"", $word, "\"'"))
     };
 }
 
@@ -1592,7 +1615,7 @@ impl<'pratt> Pratt<'pratt> {
     ) -> impl Parser<'pratt, &'pratt str, Option<&'pratt str>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
         keyword!("gen")
-            .or(text::keyword("async")
+            .or(bare_keyword!("async")
                 .validate(|w, e, emitter| {
                     emitter.emit(Rich::custom(
                         e.span(),
@@ -2238,7 +2261,7 @@ impl<'pratt> Pratt<'pratt> {
         expr: T,
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
-        text::keyword("done")
+        bare_keyword!("done")
             .labelled("done builtin")
             .ignore_then(
                 expr.clone()
