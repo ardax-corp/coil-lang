@@ -10189,8 +10189,15 @@ impl<'a> Lower<'a> {
             this.b.ins().brif(bit, slow, &[], ok, args);
         };
         // A slot `RcReuse` kept, a young enum's or instance's (one layout):
-        // the image goes there, with no bump and no free list.
-        if let Some(slot) = reuse {
+        // the image goes there, with no bump and no free list. A wide
+        // instance's slot is larger: the runtime frees the kept one.
+        if let Some(slot) = reuse
+            && obj.self_ptr.is_some()
+        {
+            let fresh = self.b.create_block();
+            self.b.ins().brif(slot, slow, &[], fresh, &[]);
+            self.b.switch_to_block(fresh);
+        } else if let Some(slot) = reuse {
             let (kept, take, fresh) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
             self.b.ins().brif(slot, kept, &[], fresh, &[]);
             self.b.switch_to_block(kept);
@@ -10240,6 +10247,11 @@ impl<'a> Lower<'a> {
                 Some(&v) => {
                     let x = self.get(f, v);
                     self.coerce(x, types::I64)
+                }
+                // A wide instance's words pointer: its own slot's tail.
+                None if obj.self_ptr.is_some_and(|(at, _)| at as usize == i) => {
+                    let (_, by) = obj.self_ptr.unwrap_or_default();
+                    self.b.ins().iadd_imm_s(at, i64::from(by))
                 }
                 None => self.b.ins().iconst(types::I64, born_image(img, i, born) as i64),
             };

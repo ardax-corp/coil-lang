@@ -25,7 +25,8 @@ Typed class instances use dense slots
 ([#287](https://github.com/ardax-corp/coil-lang/pull/287)); small `ObjEnum`
 payloads can inline ([#290](https://github.com/ardax-corp/coil-lang/pull/290));
 typed instances with ≤4 fields keep those slots in the header
-([#299](https://github.com/ardax-corp/coil-lang/pull/299)). Typed slots are
+([#299](https://github.com/ardax-corp/coil-lang/pull/299)), and those with 5 to 8
+in the tail of a wider slot of their own class (`INSTANCE_WIDE_FIELDS`). Typed slots are
 raw `Value` words, not tagged `Member`s: stores skip the heap probe, and
 the count walks (`rc_dec_children`) and the cycle collector read each word by its kind.
 Enum payloads and tuples are raw words the same way, with up to four inline

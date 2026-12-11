@@ -1,0 +1,117 @@
+// A class with five to eight fields keeps them in its own (wider) slot,
+// not in a separate buffer: its fields read, write, copy and free as a
+// narrow class's do, also when objects of both widths die and are made in
+// one loop.
+use tests::assert;
+use string::format;
+
+class Five {
+    pub a: int,
+    pub b: string,
+    pub c: float,
+    pub d: Vec<int>,
+    pub e: bool,
+}
+
+class Eight {
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+    pub f: string,
+    pub g: Vec<string>,
+    pub h: int,
+}
+
+class Nine {
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+    pub f: int,
+    pub g: int,
+    pub h: int,
+    pub i: string,
+}
+
+enum Shape {
+    Dot(int),
+    Box(Five),
+}
+
+fn five(int i) -> Five {
+    return new Five(i, format("s%i", i), 1.5, [i, i + 1], i % 2 == 0);
+}
+
+test("fields of a five-field class read and write") {
+    let x = five(7);
+    assert!(x.a == 7 && x.b == "s7" && x.c == 1.5 && x.d.len() == 2 && !x.e);
+    x.a = 9;
+    x.b = "nine";
+    x.d.push(3);
+    x.e = true;
+    assert!(x.a == 9 && x.b == "nine" && x.d.len() == 3 && x.e);
+}
+
+test("an eight-field class holds strings and vectors") {
+    let words: Vec<string> = ["a", "b"];
+    let x = new Eight(1, 2, 3, 4, 5, "six", words, 8);
+    assert!(x.a + x.b + x.c + x.d + x.e + x.h == 23);
+    assert!(x.f == "six" && x.g.len() == 2 && x.g[1] == "b");
+    x.g.push("c");
+    assert!(x.g.len() == 3 && words.len() == 2);
+}
+
+test("a nine-field class still works") {
+    let x = new Nine(1, 2, 3, 4, 5, 6, 7, 8, "nine");
+    x.h = 80;
+    assert!(x.a + x.h == 81 && x.i == "nine");
+}
+
+test("a copy of a wide object is its own") {
+    let x = five(2);
+    let y = x;
+    y.a = 20;
+    y.d.push(9);
+    assert!(x.a == 2 && y.a == 20 && x.d.len() == 2 && y.d.len() == 3);
+    let v: Vec<Five> = [five(1), five(2)];
+    let w = v;
+    w[0].a = 100;
+    assert!(v[0].a == 1 && w[0].a == 100);
+}
+
+test("wide objects made and freed in a loop keep their fields") {
+    let total = 0;
+    let keep: Vec<Five> = [];
+    let i = 0;
+    while i < 5000 {
+        let x = five(i);
+        let s = match i % 3 {
+            0 => Shape::Box(x),
+            default => Shape::Dot(i),
+        };
+        total = total + match s {
+            Shape::Box(b) => b.a + b.d.len(),
+            Shape::Dot(n) => n,
+        };
+        if i % 500 == 0 {
+            keep.push(x);
+        }
+        i = i + 1;
+    }
+    assert!(keep.len() == 10);
+    assert!(keep[3].b == "s1500" && keep[3].d[1] == 1501);
+    let want = 0;
+    let j = 0;
+    while j < 5000 {
+        want = want + if j % 3 == 0 {
+            j + 2
+        } else {
+            j
+        };
+        j = j + 1;
+    }
+    assert!(total == want);
+}
