@@ -886,7 +886,19 @@ impl Compiler {
                 HirKind::Make { kind, .. } => {
                     let kind = match kind {
                         MakeKind::Class(name) => MakeKind::Class(self.checker.resolve_class_key(name)?),
-                        MakeKind::Variant { enum_name, .. } if !matches!(enum_name.as_str(), "Option" | "Result") => return None,
+                        // A user enum's variant: named by the enum's
+                        // qualified key, with its tag, which read the same
+                        // in any module that knows the type (#3298).
+                        MakeKind::Variant { enum_name, variant, tag, fields } if !matches!(enum_name.as_str(), "Option" | "Result") => {
+                            self.checker.enum_variants(enum_name)?;
+                            let key = self.checker.registry_enum_key(enum_name);
+                            MakeKind::Variant {
+                                tag: Some(tag.or_else(|| self.checker.tag_for(&key, variant))?),
+                                enum_name: key,
+                                variant: variant.clone(),
+                                fields: fields.clone(),
+                            }
+                        }
                         k => k.clone(),
                     };
                     let HirKind::Make { kind: slot, .. } = &mut out.exprs[i].kind else { unreachable!() };
@@ -901,8 +913,9 @@ impl Compiler {
                         t => classify::primitive(t).is_some(),
                     };
                     if !core {
-                        // A user enum whose arms name only its unit
-                        // variants (a derived `Hash` / `Eq`): each pattern
+                        // A user enum whose arms name its variants, their
+                        // payloads bound or ignored (a derived `Hash` / `Eq`,
+                        // `match self.kids`): each pattern
                         // names the enum by its qualified key, which reads
                         // the same in any module that knows the type (#3217).
                         let HirKind::Match { arms, .. } = &e.kind else { unreachable!() };
@@ -914,12 +927,22 @@ impl Compiler {
                         for arm in arms {
                             pats.push(match &arm.pat {
                                 p @ (HirPat::Wild | HirPat::Bind(_)) => p.clone(),
-                                HirPat::Variant { variant, tag, fields: HirPatFields::Unit, .. } => HirPat::Variant {
-                                    enum_name: key.clone(),
-                                    variant: variant.clone(),
-                                    tag: Some(tag.or_else(|| self.checker.tag_for(&key, variant))?),
-                                    fields: HirPatFields::Unit,
-                                },
+                                // A payload's fields bound or ignored: no
+                                // name of another type in the pattern.
+                                HirPat::Variant { variant, tag, fields, .. }
+                                    if match fields {
+                                        HirPatFields::Unit => true,
+                                        HirPatFields::Tuple(ps) => ps.iter().all(|p| matches!(p, HirPat::Wild | HirPat::Bind(_))),
+                                        HirPatFields::Record(ps) => ps.iter().all(|(_, p)| matches!(p, HirPat::Wild | HirPat::Bind(_))),
+                                    } =>
+                                {
+                                    HirPat::Variant {
+                                        enum_name: key.clone(),
+                                        variant: variant.clone(),
+                                        tag: Some(tag.or_else(|| self.checker.tag_for(&key, variant))?),
+                                        fields: fields.clone(),
+                                    }
+                                }
                                 _ => return None,
                             });
                         }
@@ -1052,6 +1075,17 @@ impl Compiler {
         Some(out)
     }
 
+    /// Whether `name` is a user enum with no type parameters: its type is
+    /// `Con` of its qualified key wherever it is read.
+    fn hir_plain_user_enum(&self, name: &str) -> bool {
+        if common::is_builtin_option_enum(name) || common::is_builtin_result_enum(name) || self.checker.enum_variants(name).is_none() {
+            return false;
+        }
+        let key = self.checker.registry_enum_key(name);
+        let ctors = &self.checker.generics().generic_type_ctors;
+        !ctors.contains_key(name) && !ctors.contains_key(&key)
+    }
+
     /// `ty` with each class name this module's checker knows by another
     /// key (its own classes by their bare name) renamed to that key.
     /// `None` when it holds a type variable or a type named by its shape
@@ -1071,11 +1105,17 @@ impl Compiler {
             Ty::Record { fields } => Ty::Record {
                 fields: fields.iter().map(|(f, t)| Some((f.clone(), self.hir_qualified_ty(t)?))).collect::<Option<_>>()?,
             },
-            Ty::Constructor { owner, tag, arity } => Ty::Constructor {
-                owner: Box::new(self.hir_qualified_ty(owner)?),
-                tag: *tag,
-                arity: *arity,
+            // A non-generic user enum's variant or structural sum: the
+            // enum by its qualified key (#3298), as `nominal_enum` reads it.
+            Ty::Constructor { owner, tag, arity } => match crate::typechecking::ty::nominal_enum((**owner).clone()) {
+                Ty::Con(name) if self.hir_plain_user_enum(&name) => Ty::Con(self.checker.registry_enum_key(&name)),
+                _ => Ty::Constructor {
+                    owner: Box::new(self.hir_qualified_ty(owner)?),
+                    tag: *tag,
+                    arity: *arity,
+                },
             },
+            Ty::Sum { name, .. } if self.hir_plain_user_enum(name) => Ty::Con(self.checker.registry_enum_key(name)),
             Ty::Var(_) | Ty::Existential { .. } | Ty::Sum { .. } => return None,
             other => other.clone(),
         })
