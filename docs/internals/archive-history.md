@@ -327,6 +327,13 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 54 (number operations, #3275) appends host natives **261–266**:
+`num_sqrt`, `num_wrapping_add`, `num_wrapping_sub`, `num_wrapping_mul`,
+`num_wrapping_neg` and `num_mul_fits`, the `prelude::num` module that
+coil-stdlib's `math::sqrt` and `arith` call. Native code and wasm lower them
+to their instruction; the MIR interpreter calls the host function. An 8.53
+archive loads unchanged.
+
 Minor 49 (arrays of extern structs, #3271) adds FFI type tag **21**,
 `common::tag::STRUCTS`, for an `extern` parameter typed `Vec<S>` with `S` an
 `extern struct`: the call passes a packed C array `S *` (each record in the
