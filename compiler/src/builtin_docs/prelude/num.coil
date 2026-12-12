@@ -1,0 +1,33 @@
+// Doc stubs for the builtin `prelude::num` module (hover docs; never compiled).
+//
+// The number operations coil-stdlib builds `math::sqrt` and `arith`'s
+// `Wrapping`, `Checked`, `Saturating` and `Overflowing` forms on. Native
+// code and wasm lower each to one instruction (two for `mul_fits`). Code
+// outside the stdlib calls those instead.
+
+/// The square root of `x`, correctly rounded: NaN when `x` is negative,
+/// `-0.0` for `-0.0`.
+///
+/// # Examples
+///
+/// ```text
+/// use prelude::num::sqrt;
+///
+/// let r = sqrt(2.0);
+/// ```
+fn sqrt(float x) -> float {}
+
+/// `a + b` modulo 2^64.
+fn wrapping_add(int a, int b) -> int {}
+
+/// `a - b` modulo 2^64.
+fn wrapping_sub(int a, int b) -> int {}
+
+/// `a * b` modulo 2^64.
+fn wrapping_mul(int a, int b) -> int {}
+
+/// `-a` modulo 2^64: `INT_MIN` stays `INT_MIN`.
+fn wrapping_neg(int a) -> int {}
+
+/// Whether `a * b` fits an `int`, so that `a * b` does not panic.
+fn mul_fits(int a, int b) -> bool {}

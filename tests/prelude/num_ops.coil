@@ -1,0 +1,64 @@
+// `prelude::num` (#3275): the hardware square root and the wrapping
+// integer operations, the same on every engine, folded or not.
+use tests::assert;
+use prelude::num::{sqrt, wrapping_add, wrapping_sub, wrapping_mul, wrapping_neg, mul_fits};
+
+const INT_MAX = 9223372036854775807;
+
+const INT_MIN = 0 - 9223372036854775807 - 1;
+
+test("sqrt is correctly rounded") {
+    assert!(sqrt(black_box(9.0)) == 3.0);
+    assert!(sqrt(black_box(2.0)) == 1.4142135623730951);
+    assert!(sqrt(2.0) == 1.4142135623730951);
+    assert!(sqrt(black_box(0.0)) == 0.0);
+    let n = sqrt(black_box(-1.0));
+    assert!(n != n);
+    // `-0.0` keeps its sign.
+    assert!(1.0 / sqrt(black_box(-0.0)) < 0.0);
+}
+
+test("sqrt in a loop") {
+    let s = 0.0;
+    let i = 0;
+    while i < 100 {
+        let r = sqrt((i * i) as float);
+        assert!(r == i as float);
+        s = s + r;
+        i = i + 1;
+    }
+    assert!(s == 4950.0);
+}
+
+test("wrapping add, sub, mul and neg wrap modulo 2^64") {
+    assert!(wrapping_add(black_box(INT_MAX), 1) == INT_MIN);
+    assert!(wrapping_add(INT_MAX, 1) == INT_MIN);
+    assert!(wrapping_sub(black_box(INT_MIN), 1) == INT_MAX);
+    assert!(wrapping_mul(black_box(INT_MAX), 2) == -2);
+    assert!(wrapping_mul(black_box(1099511628211), -3750763034362895579) == -5808590958014384161);
+    assert!(wrapping_neg(black_box(INT_MIN)) == INT_MIN);
+    assert!(wrapping_neg(black_box(5)) == -5);
+}
+
+test("mul_fits") {
+    assert!(mul_fits(black_box(3), 4));
+    assert!(!mul_fits(black_box(INT_MAX), 2));
+    assert!(!mul_fits(black_box(INT_MIN), -1));
+    assert!(mul_fits(black_box(INT_MIN), 1));
+}
+
+test("an FNV loop") {
+    let h = -3750763034362895579;
+    let i = 0;
+    while i < 1000 {
+        h = wrapping_mul(h ^ i, 1099511628211);
+        i = i + 1;
+    }
+    let g = -3750763034362895579;
+    let j = 0;
+    while j < 1000 {
+        g = wrapping_mul(g ^ black_box(j), 1099511628211);
+        j = j + 1;
+    }
+    assert!(h == g);
+}
