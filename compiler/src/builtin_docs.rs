@@ -26,6 +26,7 @@ pub const MODULE_SOURCES: &[(&str, &str)] = &[
     ("gc", include_str!("builtin_docs/gc.coil")),
     ("env", include_str!("builtin_docs/env.coil")),
     ("clock", include_str!("builtin_docs/clock.coil")),
+    ("target", include_str!("builtin_docs/target.coil")),
     ("symbol", include_str!("builtin_docs/symbol.coil")),
     ("entropy", include_str!("builtin_docs/entropy.coil")),
     ("key_index", include_str!("builtin_docs/key_index.coil")),

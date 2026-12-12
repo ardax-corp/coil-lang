@@ -18,6 +18,7 @@ Design: the Claude Doc "Coil comptime: compile-time code with IO" (rev 11,
 | `comptime e` | as a hidden const `__comptime_<offset>` | a value | [Compile-time expressions](macros.md#compile-time-expressions) |
 | `comptime { … }` in an expression | as a hidden `fn __comptime_<offset>_body()` read by a hidden const | a value | [Compile-time expressions](macros.md#compile-time-expressions) |
 | `comptime { … }` at the top level | in the expansion stage, before typechecking | `Code`: items that replace the block | [Compile-time blocks](macros.md#compile-time-blocks) |
+| `comptime if COND { … } else …` | right after parsing (`target_gate::gate`) | the taken branch's items, spliced in | [Target gating](#target-gating) |
 | `derive`, `attr`, `macro` | in the expansion stage | `Code` | [Macros](macros.md) |
 | a pure `static let`, a pure call with constant arguments at `-O2`+ | silently, after codegen | a value, or the code unchanged | [Compile-time calls](macros.md#compile-time-calls) |
 
@@ -26,9 +27,30 @@ A macro reads the constant value of an argument with `Expr.int()`,
 Generated code may declare macros and use them; they run in a later
 expansion round ([Pipeline stage](macros.md#pipeline-stage)).
 
+## Target gating
+
+`comptime if` is decided by `compiler/src/target_gate.rs` in
+`CachedAst::from_tree`, before anything else sees the tree: before
+`lift_startup_consts`, macro expansion and module discovery, so an untaken
+branch's `use` items never load a module. A condition is literals, calls of
+the built-in `target` module, `==` `!=` `&&` `||` `!` and parentheses (E0156
+otherwise); no interpreter runs. The taken branch's items replace the
+`comptime if` in its `Program` or `Block` list; the rest are dropped. Every
+other `target::f()` call in the file becomes the literal it names, and the
+file's `use target…` items are removed (their local names are kept for
+macro output: `CachedAst::parse_generated` gates each snippet with them, as
+a macro's arguments are source text).
+
+The facts are `HostGrants::target_facts()`: `TargetFacts::host()` (the
+compiler's own `cfg!`) or `TargetFacts::for_triple` of `HostGrants::target`
+(`coil package --target`), plus `HostGrants::defines` (`--define
+NAME[=VALUE]`, a `HostGrantFlags` flag so a test's `// @flags` line can set
+it). Both are part of `HostGrants`, so the build cache keys on them. `target`
+is not a virtual module: nothing of it reaches the typechecker.
+
 ## Stages
 
-1. Parse. `comptime_expr::hoist` (from `const_fold::lift_startup_consts`)
+1. Parse, then target gating (above). `comptime_expr::hoist` (from `const_fold::lift_startup_consts`)
    turns `comptime e` and value blocks into hidden consts.
 2. Expansion rounds (`Pipeline::expand_user_macros`). Macro calls and
    top-level blocks are grouped into expansion programs, which are compiled by
