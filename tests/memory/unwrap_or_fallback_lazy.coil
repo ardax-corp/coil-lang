@@ -1,0 +1,60 @@
+// `unwrap_or` with a fallback that cannot fail or do anything (a literal,
+// a local, a new object of those) makes the fallback only when it is the
+// result (#3295); with a value the value comes back, made or not.
+use tests::assert;
+
+class Item {
+    pub id: int,
+    pub name: string,
+}
+
+fn pick(Vec<Item> v, int i) -> Option<Item> {
+    if i < v.len() {
+        return Option::Some(v[i]);
+    }
+    return Option::None;
+}
+
+fn parse(int i) -> Result<Item, string> {
+    if i % 2 == 0 {
+        return Result::Ok(new Item(i, "even"));
+    }
+    return Result::Err("odd");
+}
+
+test("an option gives its value, or the new object when it has none") {
+    let v: Vec<Item> = [new Item(7, "a"), new Item(8, "b")];
+    let ids = 0;
+    let names = "";
+    let i = 0;
+    while i < 3 {
+        let it = pick(v, i).unwrap_or(new Item(-1, "none"));
+        ids = ids + it.id;
+        names = names + it.name;
+        i = i + 1;
+    }
+    assert!(ids == 14);
+    assert!(names == "abnone");
+}
+
+test("a result gives its value, or the local when it is an error") {
+    let d = new Item(100, "default");
+    let total = 0;
+    let i = 0;
+    while i < 4 {
+        total = total + parse(i).unwrap_or(d).id;
+        i = i + 1;
+    }
+    assert!(total == 0 + 100 + 2 + 100);
+    assert!(d.id == 100);
+}
+
+fn made(int id) -> Item {
+    return new Item(id, "made");
+}
+
+test("a fallback that runs code gives the same results") {
+    let v: Vec<Item> = [new Item(5, "x")];
+    assert!(pick(v, 0).unwrap_or(made(9)).id == 5);
+    assert!(pick(v, 1).unwrap_or(made(9)).id == 9);
+}
