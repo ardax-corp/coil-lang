@@ -54,6 +54,12 @@ pub struct HostGrants {
     /// Where results of compile-time IO are kept and how they are used
     /// (`--comptime-cache`, `--comptime-offline`, `--comptime-refresh`).
     pub comptime_cache: crate::comptime_cache::CacheConfig,
+    /// Names `comptime if` reads with `target::defined` / `target::value`
+    /// (`--define NAME[=VALUE]`). Not a capability.
+    pub defines: std::collections::BTreeMap<String, String>,
+    /// The triple `comptime if` decides for (`coil package --target`);
+    /// `None` is the compiler's own host. Not a capability.
+    pub target: Option<String>,
 }
 
 /// One compile-time grant: for any module, or only for code in `module`
@@ -195,6 +201,16 @@ impl Default for ComptimeLimits {
 }
 
 impl HostGrants {
+    /// The facts `comptime if` and `target::` calls read.
+    pub fn target_facts(&self) -> crate::target_gate::TargetFacts {
+        let mut facts = match &self.target {
+            Some(triple) => crate::target_gate::TargetFacts::for_triple(triple, Default::default()),
+            None => crate::target_gate::TargetFacts::host(),
+        };
+        facts.defines = self.defines.clone();
+        facts
+    }
+
     /// All capabilities denied; empty dload allow and search paths.
     pub fn deny_all() -> Self {
         Self::default()

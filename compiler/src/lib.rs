@@ -48,6 +48,7 @@ mod static_writes;
 mod strip_tests;
 mod variadic;
 pub mod symbols;
+pub mod target_gate;
 mod typechecking;
 pub mod verify;
 #[macro_use]

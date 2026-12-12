@@ -13,6 +13,7 @@ use parser::{Pratt, ast::Output};
 use reporting::Message;
 
 use crate::attrs::{ExpandResult, expand_source_in};
+use crate::target_gate::TargetFacts;
 use crate::macros::{MacroDecl, PendingMacro};
 
 /// Source plus expanded AST for one file. `ast` borrows pinned `source` (and
@@ -36,6 +37,9 @@ pub struct CachedAst {
     checked: bool,
     /// Trait method clauses were copied into this file's impls.
     contracts_inherited: bool,
+    /// The target facts `comptime if` decided for, and the names the file
+    /// calls `target` functions by: macro output is gated with them too.
+    target: Option<(TargetFacts, crate::target_gate::TargetNames)>,
     /// The file's text: `ast` borrows it (a shared copy, so trees cloned
     /// from a [`ParsedSource`] borrow the same text).
     source: Arc<str>,
@@ -56,7 +60,7 @@ pub struct ParseMemo(Arc<Mutex<HashMap<PathBuf, Arc<ParsedSource>>>>);
 
 impl ParseMemo {
     /// `file`'s tree for `source`, parsed now unless it was parsed before.
-    pub fn parse(&self, file: &Path, source: String) -> CachedAst {
+    pub fn parse(&self, file: &Path, source: String, facts: &TargetFacts) -> CachedAst {
         let kept = self.lock().get(file).filter(|kept| *kept.source == *source).cloned();
         let parsed = kept.unwrap_or_else(|| {
             let source: Arc<str> = Arc::from(source);
@@ -67,7 +71,7 @@ impl ParseMemo {
             self.lock().insert(file.to_path_buf(), parsed.clone());
             parsed
         });
-        CachedAst::from_parsed(&parsed)
+        CachedAst::from_parsed(&parsed, facts)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Arc<ParsedSource>>> {
@@ -76,24 +80,29 @@ impl ParseMemo {
 }
 
 impl CachedAst {
-    pub fn parse(source: String) -> Self {
+    /// Parse `source` and decide its `comptime if`s for `facts`.
+    pub fn parse(source: String, facts: &TargetFacts) -> Self {
         let source: Arc<str> = Arc::from(source);
         let parsed = Pratt::default().parse(&source);
         // SAFETY: `ast` borrows the shared `source`, whose text never moves
         // and which this struct holds until after `ast` is dropped.
         let parsed = unsafe { extend_parse_lifetime(parsed) };
-        Self::from_tree(parsed, source)
+        Self::from_tree(parsed, source, facts)
     }
 
     /// [`Self::parse`] of `parsed`'s text, from a copy of its tree.
-    pub fn from_parsed(parsed: &ParsedSource) -> Self {
-        Self::from_tree(parsed.ast.clone(), parsed.source.clone())
+    pub fn from_parsed(parsed: &ParsedSource, facts: &TargetFacts) -> Self {
+        Self::from_tree(parsed.ast.clone(), parsed.source.clone(), facts)
     }
 
     /// `parsed` borrows `source`.
-    fn from_tree(parsed: Result<Output<'static>, Message>, source: Arc<str>) -> Self {
+    fn from_tree(parsed: Result<Output<'static>, Message>, source: Arc<str>, facts: &TargetFacts) -> Self {
         match parsed {
             Ok(mut ast) => {
+                let target_names = match crate::target_gate::gate(&mut ast, &source, facts) {
+                    Ok(names) => names,
+                    Err(gate_error) => return Self::from_tree(Err(gate_error), source, facts),
+                };
                 crate::const_fold::lift_startup_consts(&mut ast);
                 crate::macros::forward_thread_uses(&mut ast);
                 Self {
@@ -108,6 +117,7 @@ impl CachedAst {
                     expanded: false,
                     checked: false,
                     contracts_inherited: false,
+                    target: Some((facts.clone(), target_names)),
                     source,
                 }
             }
@@ -123,6 +133,7 @@ impl CachedAst {
                 expanded: false,
                 checked: false,
                 contracts_inherited: false,
+                target: None,
                 source,
             },
         }
@@ -271,7 +282,12 @@ impl CachedAst {
         let parsed = Pratt::default().parse_at(&text, offset);
         // SAFETY: the text is pinned in `generated` for as long as the cache
         // entry lives, and `ast` (which takes these nodes) drops first.
-        let parsed = parsed.map(|ast| unsafe { extend_ast_lifetime(ast) });
+        let mut parsed = parsed.map(|ast| unsafe { extend_ast_lifetime(ast) });
+        if let (Ok(ast), Some((facts, names))) = (parsed.as_mut(), self.target.as_ref())
+            && let Err(gate_error) = crate::target_gate::gate_generated(ast, &text, facts, names)
+        {
+            parsed = Err(gate_error);
+        }
         self.generated.push(text);
         parsed.map(|ast| (ast, range))
     }

@@ -57,10 +57,11 @@ fn parse_and_expand(
     source: String,
     module: &str,
     memo: Option<&crate::ast_cache::ParseMemo>,
+    facts: &crate::target_gate::TargetFacts,
 ) -> crate::ast_cache::CachedAst {
     let mut cached = match memo {
-        Some(memo) => memo.parse(file, source),
-        None => crate::ast_cache::CachedAst::parse(source),
+        Some(memo) => memo.parse(file, source, facts),
+        None => crate::ast_cache::CachedAst::parse(source, facts),
     };
     let _ = cached.expand_in(module);
     cached
@@ -71,6 +72,7 @@ fn parse_and_expand(
 fn parse_all(
     jobs: Vec<(PathBuf, String, String)>,
     memo: Option<&crate::ast_cache::ParseMemo>,
+    facts: &crate::target_gate::TargetFacts,
 ) -> Vec<(PathBuf, crate::ast_cache::CachedAst)> {
     const STACK_BYTES: usize = 8 << 20;
     const MAX_THREADS: usize = 8;
@@ -81,7 +83,7 @@ fn parse_all(
     let work = || {
         let mut done = Vec::new();
         while let Some((file, source, module)) = next() {
-            let cached = parse_and_expand(&file, source, &module, memo);
+            let cached = parse_and_expand(&file, source, &module, memo, facts);
             done.push((file, cached));
         }
         done
@@ -1318,7 +1320,8 @@ impl Pipeline {
             return false;
         };
         let module = self.namespace_for(file);
-        let cached = parse_and_expand(file, source, &module, self.parse_memo.as_ref());
+        let facts = self.host_grants.target_facts();
+        let cached = parse_and_expand(file, source, &module, self.parse_memo.as_ref(), &facts);
         self.keep_ast(file, cached);
         true
     }
@@ -1342,7 +1345,7 @@ impl Pipeline {
             }
         }
         if jobs.len() > 1 {
-            for (file, cached) in parse_all(jobs, self.parse_memo.as_ref()) {
+            for (file, cached) in parse_all(jobs, self.parse_memo.as_ref(), &self.host_grants.target_facts()) {
                 self.keep_ast(&file, cached);
             }
         }

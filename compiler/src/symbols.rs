@@ -249,7 +249,8 @@ impl SymbolIndex {
                 | Expression::Fragment(items)
                 | Expression::Array(items)
                 | Expression::Tuple(items)
-                | Expression::If(items) => visit_outputs(index, file, source, items),
+                | Expression::If(items)
+                | Expression::ComptimeIf(items) => visit_outputs(index, file, source, items),
                 Expression::Noop(inner)
                 | Expression::Module(_, inner)
                 | Expression::Spread(inner)

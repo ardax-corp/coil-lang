@@ -132,6 +132,10 @@ pub enum ErrorCode {
     /// A `break` or `continue` outside every loop of its own function (a
     /// lambda body is a function of its own).
     JumpOutsideLoop,
+    /// A `comptime if` condition (or a `target::` call) that cannot be
+    /// decided from the build target's facts, or a `comptime if` where no
+    /// item or statement may stand.
+    TargetGate,
 
     DuplicateEnum,
     DuplicateConstructor,
@@ -270,6 +274,7 @@ impl ErrorCode {
             Self::BareTraitCall => "E0153",
             Self::ImportCycle => "E0154",
             Self::JumpOutsideLoop => "E0155",
+            Self::TargetGate => "E0156",
             Self::DuplicateEnum => "E0200",
             Self::DuplicateConstructor => "E0201",
             Self::UnknownEnum => "E0202",
@@ -385,6 +390,7 @@ impl ErrorCode {
             Self::BareTraitCall => "a trait method called as a free function",
             Self::ImportCycle => "modules import each other",
             Self::JumpOutsideLoop => "`break` or `continue` outside a loop",
+            Self::TargetGate => "`comptime if` cannot be decided for the target",
             Self::DuplicateEnum => "duplicate enum",
             Self::DuplicateConstructor => "duplicate constructor",
             Self::UnknownEnum => "unknown enum",
@@ -508,6 +514,7 @@ mod tests {
             | BareTraitCall
             | ImportCycle
             | JumpOutsideLoop
+            | TargetGate
             | DuplicateEnum
             | DuplicateConstructor
             | UnknownEnum
@@ -613,6 +620,7 @@ mod tests {
             BareTraitCall,
             ImportCycle,
             JumpOutsideLoop,
+            TargetGate,
             DuplicateEnum,
             DuplicateConstructor,
             UnknownEnum,
