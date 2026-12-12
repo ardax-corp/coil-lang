@@ -874,6 +874,9 @@ pub trait LowerCx {
     /// Whether `target` is the entry of a function that never returns
     /// ([`crate::hir::cold::diverges`]): a call to it ends its block.
     fn diverging_target(&self, target: Label) -> bool;
+    /// Whether `target` is the entry of a pure function: a call by name
+    /// or a method call that resolved to one.
+    fn pure_target(&self, target: Label) -> bool;
     /// No finalizer resizes an array ([`MirFunc::lengths_steady`]).
     fn alloc_steady(&self) -> bool;
     /// A function-local `const` table of literals (#1561): the static slot
@@ -6150,20 +6153,26 @@ impl Lower<'_> {
         if self.cx.tail_call(id) && !site.word_ret && niche.is_none() && site.ret_items.is_none() {
             self.b.allow_tail_call(site.target);
         }
-        if let HirKind::Call { callee: Callee::Named { name, .. }, .. } = &self.hir.expr(id).kind {
-            // A pure function's one scalar word: an operator that may trap.
-            if self.cx.pure_fn(name)
-                && !site.word_ret
-                && site.dicts.iter().all(|d| matches!(d, HirDictOp::Kinds(_) | HirDictOp::KindsBit { .. }))
-                && niche.is_none()
-                && dest_hi.is_none()
-                && ret.is_numeric()
-            {
-                self.b.mark_pure_call(dest);
-            }
-            if self.cx.steady_fn(name) {
-                self.b.mark_steady_call(dest);
-            }
+        // A pure function's one scalar word: an operator that may trap.
+        // By name, or by the entry a call (a method's too) resolved to.
+        let pure = match &self.hir.expr(id).kind {
+            HirKind::Call { callee: Callee::Named { name, .. }, .. } => self.cx.pure_fn(name) || self.cx.pure_target(site.target),
+            HirKind::Call { callee: Callee::Method { .. } | Callee::Resolved(_), .. } => self.cx.pure_target(site.target),
+            _ => false,
+        };
+        if pure
+            && !site.word_ret
+            && site.dicts.iter().all(|d| matches!(d, HirDictOp::Kinds(_) | HirDictOp::KindsBit { .. }))
+            && niche.is_none()
+            && dest_hi.is_none()
+            && ret.is_numeric()
+        {
+            self.b.mark_pure_call(dest);
+        }
+        if let HirKind::Call { callee: Callee::Named { name, .. }, .. } = &self.hir.expr(id).kind
+            && self.cx.steady_fn(name)
+        {
+            self.b.mark_steady_call(dest);
         }
         // A shared generic body's object holding its type parameters'
         // values boxed, rebuilt with them unboxed (#1549).

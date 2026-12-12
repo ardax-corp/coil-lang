@@ -59,6 +59,12 @@ impl Compiler {
             Some(label)
         };
         if let Some(label) = label
+            && (crate::pure_call::name_in(&self.pure_fns, name)
+                || self.program_effects.summary_named(name.split("$mono$").next().unwrap_or(name)).is_some_and(|s| s.is_pure()))
+        {
+            self.pure_labels.insert(label);
+        }
+        if let Some(label) = label
             && self.is_cold_fn(name)
         {
             self.cold_labels.insert(label);

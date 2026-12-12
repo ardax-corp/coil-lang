@@ -740,6 +740,9 @@ pub struct Compiler {
     diverging_fns: HashSet<String>,
     /// Entry labels of [`Self::diverging_fns`] calls resolved to.
     diverging_labels: HashSet<crate::bodies::Label>,
+    /// Entry labels of pure functions (this module's `pure_fns`, or an
+    /// earlier module's pure summary) that calls resolved to.
+    pure_labels: HashSet<crate::bodies::Label>,
     /// `#[inline(always)]` functions already reported as not inlined (E0807).
     inline_refused: HashSet<String>,
     /// Hot functions of the program by table key: `#[hot]`, and those a
@@ -966,6 +969,7 @@ impl Default for Compiler {
             cold_labels: HashSet::new(),
             diverging_fns: HashSet::new(),
             diverging_labels: HashSet::new(),
+            pure_labels: HashSet::new(),
             inline_refused: HashSet::new(),
             hot_fns: HashSet::new(),
             outlined: Default::default(),
