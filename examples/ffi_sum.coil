@@ -14,7 +14,7 @@
 // `extern "sum"` resolves to the platform filename via
 // `--ffi-search-path examples`. Every stem needs `--allow-dload STEM` plus
 // `--dload-pin STEM=SHA256` or `--dload-trusted STEM` — including `time` / `crypto` / `tls` /
-// `regex`. `extern "c"` is always denied; an absolute path is not a bypass.
+// `regex`. `extern "c"` needs `--allow-libc`, also when spelled as a path.
 // To load a library chosen while the program runs, use the coil-ffi package.
 //
 // @output (not checked: needs `--allow-dload sum`; see the example_ffi_* pipeline tests)

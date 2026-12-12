@@ -606,7 +606,10 @@ function. The compiler loads the library and declares the functions for you,
 panicking with a clear message if that fails. A trailing bare `...` marks C
 varargs. The library stem is gated: the build needs
 `--allow-dload STEM`, and the run a `--dload-pin` or `--dload-trusted` for
-it; `extern "c"` (libc) is always denied. `extern struct Name { … };`
+it. `extern "c"` binds the C library the process already has (no file,
+no pin) and needs `--allow-libc` instead: C functions reach past every
+other grant. Process-exec symbols (`system`, `execve`, `syscall`, `fork`,
+`dlsym`, …) still need `--allow-ffi-exec`. `extern struct Name { … };`
 declares a C struct passed by value.
 
 ```coil

@@ -1,4 +1,4 @@
-// @expected E0410 — an absolute path to libc is the libc alias, always denied.
+// @expected E0410 — an absolute path to libc is the C library too: it needs `--allow-libc`.
 extern "/lib/x86_64-linux-gnu/libc.so.6" {
     fn abs(int x) -> int;
 }

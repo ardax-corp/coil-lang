@@ -1,5 +1,6 @@
 // A libc binding for tests/compile_fail/extern_libc_in_module_denied.coil:
-// `extern "c"` is always denied, so any program using this module fails.
+// `extern "c"` needs `--allow-libc`, so a program using this module fails
+// to compile without it.
 extern "c" {
     fn strlen(string s) -> int;
 }

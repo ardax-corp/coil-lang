@@ -35,7 +35,7 @@ coil-dissect examples/fib.coil --fn fib
 | `--allow-exit` | Allow reachable `env::exit` (default deny) |
 | `-A`, `--allow-all` | Every capability above plus `--allow-ffi-exec` (not `dload`) |
 | `--allow-ffi-exec` | Allow FFI process-exec symbols (`system`, `execve`, …) |
-| `--allow-dload STEM` | Allow `dload` of STEM (repeatable; `dload("c")` still denied) |
+| `--allow-dload STEM` | Allow `dload` of STEM (repeatable; `c` needs `--allow-libc` instead) |
 | `--ffi-search-path DIR` | Extra FFI lookup directory (repeatable; not a dload grant) |
 | `--dload-pin STEM=SHA256` / `--dload-trusted STEM` | `dload` integrity: expected library hash, or no hash check |
 
