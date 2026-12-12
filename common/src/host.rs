@@ -839,7 +839,10 @@ pub fn host_native_ids() -> impl Iterator<Item = (&'static str, usize)> {
     HOST_NATIVES.iter().map(|e| (e.name, e.id as usize))
 }
 
-/// True when `name` is a libc/CRT process-exec symbol.
+/// True when `name` is a libc/CRT process-exec symbol, or one that reaches
+/// one without naming it: a raw `syscall`, forking or cloning the process,
+/// tracing it, or looking a function up by name at run time
+/// (`dlsym(…, "execve")`, `GetProcAddress`).
 pub fn is_ffi_exec_symbol(name: &str) -> bool {
     let n = name.trim().trim_matches('_').to_ascii_lowercase();
     matches!(
@@ -862,7 +865,28 @@ pub fn is_ffi_exec_symbol(name: &str) -> bool {
             | "popen"
             | "createprocessa"
             | "createprocessw"
+            | "createprocessasusera"
+            | "createprocessasuserw"
+            | "shellexecutea"
+            | "shellexecutew"
+            | "shellexecuteexa"
+            | "shellexecuteexw"
             | "winexec"
+            | "syscall"
+            | "fork"
+            | "vfork"
+            | "clone"
+            | "clone3"
+            | "ptrace"
+            | "dlopen"
+            | "dlmopen"
+            | "dlsym"
+            | "dlvsym"
+            | "loadlibrarya"
+            | "loadlibraryw"
+            | "loadlibraryexa"
+            | "loadlibraryexw"
+            | "getprocaddress"
     )
 }
 
@@ -989,6 +1013,10 @@ mod tests {
         assert!(is_ffi_exec_symbol("system"));
         assert!(is_ffi_exec_symbol("execve"));
         assert!(is_ffi_exec_symbol("_wsystem"));
+        assert!(is_ffi_exec_symbol("syscall"));
+        assert!(is_ffi_exec_symbol("dlsym"));
+        assert!(is_ffi_exec_symbol("GetProcAddress"));
+        assert!(!is_ffi_exec_symbol("inotify_init1"));
         assert!(!is_ffi_exec_symbol("strlen"));
     }
 
