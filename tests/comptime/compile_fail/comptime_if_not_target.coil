@@ -1,0 +1,10 @@
+// @expected E0156 — a `comptime if` condition reads only the build target.
+use target;
+
+fn flag() -> bool {
+    return true;
+}
+
+comptime if flag() {
+    fn main() {}
+}

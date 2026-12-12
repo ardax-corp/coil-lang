@@ -1,0 +1,6 @@
+// @expected E0156 — `target` has no function `vendor`.
+use target;
+
+comptime if target::vendor() == "apple" {
+    fn main() {}
+}
