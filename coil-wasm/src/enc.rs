@@ -316,6 +316,7 @@ pub const I64_AND: u8 = 0x83;
 pub const I64_OR: u8 = 0x84;
 pub const I64_XOR: u8 = 0x85;
 pub const F64_NEG: u8 = 0x9a;
+pub const F64_SQRT: u8 = 0x9f;
 pub const F64_ADD: u8 = 0xa0;
 pub const F64_SUB: u8 = 0xa1;
 pub const F64_MUL: u8 = 0xa2;

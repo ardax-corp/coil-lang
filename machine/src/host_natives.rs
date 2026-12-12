@@ -266,6 +266,8 @@ host_groups! {
     // Append-only after them: the number twins of the thread value natives
     // (8.48, #3245).
     81 => |o, r| push_word_value_natives(o, r);
+    // Append-only after them: `prelude::num` (8.54, #3275).
+    82 => |o, r| push_wiring(o, r, crate::num_ops::NUM_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1399,7 +1401,9 @@ mod tests {
         assert_eq!(names.get(253).map(String::as_str), Some(common::SIGNAL_NUMBER_NATIVE));
         assert_eq!(names.get(254).map(String::as_str), Some(common::SIGNAL_DISPOSITION_NATIVE));
         assert_eq!(names.get(255).map(String::as_str), Some(common::THREAD_SEND_WORD_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::RW_STORE_WORD_NATIVE));
+        assert_eq!(names.get(260).map(String::as_str), Some(common::RW_STORE_WORD_NATIVE));
+        assert_eq!(names.get(261).map(String::as_str), Some(common::NUM_SQRT_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::NUM_MUL_FITS_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1892,7 +1896,11 @@ mod tests {
             registrations.get(end + 124).map(|(n, _)| n.as_str()),
             Some(common::RW_STORE_WORD_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 125);
+        assert_eq!(
+            registrations.get(end + 125).map(|(n, _)| n.as_str()),
+            Some(common::NUM_SQRT_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 131);
     }
 
     #[test]

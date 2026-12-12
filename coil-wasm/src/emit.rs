@@ -1682,6 +1682,36 @@ impl<'a> Lower<'a> {
                 self.check(site);
             }
             MirInst::HostInvoke { dest, native_id, .. } if *native_id == common::UNWIND_RESUME_ID => self.zero(*dest),
+            // `prelude::num` (#3275): the instruction itself.
+            MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. }
+                if matches!(
+                    (*native_id, args.len()),
+                    (common::NUM_SQRT_ID | common::NUM_WRAPPING_NEG_ID, 1)
+                        | (common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID, 2)
+                ) =>
+            {
+                match *native_id {
+                    common::NUM_SQRT_ID => {
+                        self.get(args[0]);
+                        self.c.raw(enc::F64_REINTERPRET_I64).raw(enc::F64_SQRT).raw(enc::I64_REINTERPRET_F64);
+                    }
+                    common::NUM_WRAPPING_NEG_ID => {
+                        self.c.i64_const(0);
+                        self.get(args[0]);
+                        self.c.raw(enc::I64_SUB);
+                    }
+                    id => {
+                        self.get(args[0]);
+                        self.get(args[1]);
+                        self.c.raw(match id {
+                            common::NUM_WRAPPING_ADD_ID => enc::I64_ADD,
+                            common::NUM_WRAPPING_SUB_ID => enc::I64_SUB,
+                            _ => enc::I64_MUL,
+                        });
+                    }
+                }
+                self.set(*dest);
+            }
             MirInst::HostInvoke { dest, dest_hi, native_id, layout, args } => {
                 let site = self.site(loc);
                 if let Some(op) = maps::map_op(f, *native_id, args, dest_hi.is_some()) {

@@ -4264,6 +4264,15 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
     }
 }
 
+/// A `prelude::num` native ([`Lower::lower_num_op`]) with its arity.
+fn num_op(native_id: u16, args: usize) -> bool {
+    match native_id {
+        common::NUM_SQRT_ID | common::NUM_WRAPPING_NEG_ID => args == 1,
+        common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID | common::NUM_MUL_FITS_ID => args == 2,
+        _ => false,
+    }
+}
+
 fn cl_ty(t: MirTy) -> Type {
     if t == MirTy::F64 { types::F64 } else { types::I64 }
 }
@@ -9696,6 +9705,10 @@ impl<'a> Lower<'a> {
             MirInst::HostInvoke { dest, dest_hi: None, native_id: common::HASH_COMBINE_ID, args, .. } if args.len() == 2 => {
                 self.lower_hash_combine(f, *dest, args);
             }
+            // `prelude::num` (#3275): the instruction itself.
+            MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } if num_op(*native_id, args.len()) => {
+                self.lower_num_op(f, *native_id, *dest, args);
+            }
             MirInst::HostInvoke { dest, dest_hi: None, native_id, layout, args } if map_op(f, *native_id, args).is_some() => {
                 let op = map_op(f, *native_id, args).expect("guarded");
                 self.lower_map_op(f, op, *dest, *native_id, *layout, args);
@@ -12233,6 +12246,34 @@ impl<'a> Lower<'a> {
 
     /// `hash_combine(acc, h)` in place, as `machine::hash_seed::combine`
     /// under the seed in the context: no runtime call.
+    /// A `prelude::num` op ([`num_op`]) as its instruction: `sqrt`, or a
+    /// plain (wrapping) `iadd` / `isub` / `imul` / `ineg`, or the overflow
+    /// flag of one multiply.
+    fn lower_num_op(&mut self, f: &MirFunc, native_id: u16, dest: ValueId, args: &[ValueId]) {
+        let ty = if native_id == common::NUM_SQRT_ID { types::F64 } else { types::I64 };
+        let ops: Vec<_> = args
+            .iter()
+            .map(|&a| {
+                let v = self.get(f, a);
+                self.coerce(v, ty)
+            })
+            .collect();
+        let out = match native_id {
+            common::NUM_SQRT_ID => self.b.ins().sqrt(ops[0]),
+            common::NUM_WRAPPING_ADD_ID => self.b.ins().iadd(ops[0], ops[1]),
+            common::NUM_WRAPPING_SUB_ID => self.b.ins().isub(ops[0], ops[1]),
+            common::NUM_WRAPPING_MUL_ID => self.b.ins().imul(ops[0], ops[1]),
+            common::NUM_WRAPPING_NEG_ID => self.b.ins().ineg(ops[0]),
+            common::NUM_MUL_FITS_ID => {
+                let (_, over) = self.b.ins().smul_overflow(ops[0], ops[1]);
+                let fits = self.b.ins().icmp_imm_s(IntCC::Equal, over, 0);
+                self.b.ins().uextend(types::I64, fits)
+            }
+            _ => unreachable!("not a prelude::num op"),
+        };
+        self.set(f, dest, out);
+    }
+
     fn lower_hash_combine(&mut self, f: &MirFunc, dest: ValueId, args: &[ValueId]) {
         use machine::hash_seed::{COMBINE_K, COMBINE_SHIFT, MIX_K};
         let t = MemFlagsData::trusted();

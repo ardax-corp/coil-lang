@@ -86,6 +86,11 @@ pub const PRELUDE_FFI_MODULE: &str = "prelude::ffi";
 /// every tuple, record and derived `Hash`) mixes part hashes with.
 pub const PRELUDE_HASH_MODULE: &str = "prelude::hash";
 
+/// The number operations coil-stdlib's `math::sqrt` and `arith`'s
+/// wrapping, checked, saturating and overflowing forms build on (#3275):
+/// host natives that native code and wasm lower to one instruction.
+pub const PRELUDE_NUM_MODULE: &str = "prelude::num";
+
 /// Prelude callables exported from virtual modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreludeFn {
@@ -984,6 +989,18 @@ impl VirtualModules {
         );
 
         modules.insert(PRELUDE_HASH_MODULE, host_exports(&[("combine", common::HASH_COMBINE_NATIVE)]));
+
+        modules.insert(
+            PRELUDE_NUM_MODULE,
+            host_exports(&[
+                ("sqrt", common::NUM_SQRT_NATIVE),
+                ("wrapping_add", common::NUM_WRAPPING_ADD_NATIVE),
+                ("wrapping_sub", common::NUM_WRAPPING_SUB_NATIVE),
+                ("wrapping_mul", common::NUM_WRAPPING_MUL_NATIVE),
+                ("wrapping_neg", common::NUM_WRAPPING_NEG_NATIVE),
+                ("mul_fits", common::NUM_MUL_FITS_NATIVE),
+            ]),
+        );
 
         modules.insert(
             PRELUDE_PROCESS_MODULE,

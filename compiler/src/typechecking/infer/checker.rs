@@ -1335,6 +1335,10 @@ impl Checker {
             }
             "ffi_f32_bits" => Ty::fun(&[float()], int()),
             "hash_combine" => Ty::fun(&[int(), int()], int()),
+            "num_sqrt" => Ty::fun(&[float()], float()),
+            "num_wrapping_add" | "num_wrapping_sub" | "num_wrapping_mul" => Ty::fun(&[int(), int()], int()),
+            "num_wrapping_neg" => Ty::fun(&[int()], int()),
+            "num_mul_fits" => Ty::fun(&[int(), int()], boolean()),
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
             "thread_buffer_new" | "thread_buffer_get" | "thread_buffer_set" | "thread_buffer_fill"
             | "thread_buffer_to_vec" | "thread_buffer_copy_from" => {
