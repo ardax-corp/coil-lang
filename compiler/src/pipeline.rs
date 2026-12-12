@@ -530,6 +530,12 @@ impl Pipeline {
         self.try_sync_host_caps();
     }
 
+    /// Allow `extern "c"` blocks at typecheck (`--allow-libc`).
+    pub fn grant_libc(&mut self) {
+        self.host_grants.allow_libc = true;
+        self.try_sync_host_caps();
+    }
+
     /// Replace host grants (CLI / embedders).
     pub fn set_host_grants(&mut self, grants: HostGrants) {
         self.host_grants = grants;

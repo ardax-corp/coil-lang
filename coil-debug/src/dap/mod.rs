@@ -581,6 +581,9 @@ fn merge_launch_grants(cli: &HostGrants, args: &Value) -> HostGrants {
     if args.get("allowFfiExec").and_then(|v| v.as_bool()) == Some(true) {
         grants.allow_ffi_exec = true;
     }
+    if args.get("allowLibc").and_then(|v| v.as_bool()) == Some(true) {
+        grants.allow_libc = true;
+    }
     for (key, name) in [("allowRead", "read"), ("allowWrite", "write"), ("allowNet", "net"), ("allowEnv", "env")] {
         if args.get(key).and_then(|v| v.as_bool()) == Some(true) {
             grants.grant_named(name);

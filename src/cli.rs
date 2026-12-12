@@ -132,12 +132,12 @@ Program arguments follow `--`: `coil FILE -- a b` and `coil run X.ccoil -- a b` 
 with `env::args()` == [FILE, a, b]; coil's own flags are never visible to the program.\n\
 Default diagnostics: pretty reports on stderr.\n\
 `--root DIR` is repeatable extra `use`/`mod` search (default is `src` under cwd).\n\
-Host grants (`--allow-exec`, `--allow-exit`, `--allow-ffi-exec`,\n\
+Host grants (`--allow-exec`, `--allow-exit`, `--allow-ffi-exec`, `--allow-libc`,\n\
 `--allow-dload STEM`) are CLI / Pipeline API for compile and typecheck.\n\
 `coil run out.ccoil` and coil-embed do\n\
 not re-apply allow flags; if the archive has the call, it runs. `--ffi-search-path` is\n\
 lookup only. `--dload-pin STEM=SHA256` / `--dload-trusted STEM` are the dload integrity.\n\
-`dload(\"c\")` stays denied even if flagged."
+`--allow-dload c` grants nothing: `extern \"c\"` needs `--allow-libc`."
 )]
 struct RawCli {
     #[command(flatten)]
