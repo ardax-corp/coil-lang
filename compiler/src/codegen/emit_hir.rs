@@ -2332,6 +2332,16 @@ impl Compiler {
                 resolved = None;
             }
         }
+        // `opt.unwrap_or(e)` of an `e` that cannot fail or do anything:
+        // `e` computed in the arm that returns it (#3295).
+        if self.opt_options.algebraic && quiet {
+            let at = body.as_ref().unwrap_or(hir);
+            let checker = &self.checker;
+            if let Some(next) = crate::hir::lazy_fallback::lazy_fallbacks(at, |e, v| checker.tag_for(e, v), |t| crate::typechecking::subst::apply_ty_prune(checker.subst(), t)) {
+                body = Some(next);
+                resolved = None;
+            }
+        }
         // Local enums split into a tag and field locals, and local tuples
         // into element locals.
         if self.opt_options.escape_analysis && quiet {

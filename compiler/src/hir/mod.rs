@@ -34,6 +34,7 @@ pub mod synth;
 pub mod fold;
 pub mod bounds;
 pub mod unroll;
+pub mod lazy_fallback;
 pub mod sink_return;
 pub mod tuple_sroa;
 pub mod readonly_sroa;
