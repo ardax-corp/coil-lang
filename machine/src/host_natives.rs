@@ -268,6 +268,8 @@ host_groups! {
     81 => |o, r| push_word_value_natives(o, r);
     // Append-only after them: `prelude::num` (8.54, #3275).
     82 => |o, r| push_wiring(o, r, crate::num_ops::NUM_WIRING);
+    // Append-only after them: `io::wait_fd` / `io::wait_handle` (8.55).
+    83 => |o, r| push_io_wait_raw(o, r);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -795,6 +797,29 @@ fn push_io_wait_ready(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn Fn
     register(out, register_id, "wait_ready", FfiType::Int, |sig| {
         HostClosureFn::new(sig, |heap, _args| Ok(Some(crate::io::io_wait_ready(heap))))
     });
+}
+
+/// `io::wait_fd` / `io::wait_handle`: park (or block) until a handle the
+/// program holds as a number has input.
+fn push_io_wait_raw(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
+    use crate::io::{as_result_unit, raw_await_readable};
+    use crate::io_handle::WaitHandle;
+    type HandleOf = fn(i64) -> Option<WaitHandle>;
+    let specs: [(&str, HandleOf); 2] = [
+        (common::IO_WAIT_FD_NATIVE, WaitHandle::from_raw_number),
+        (common::IO_WAIT_HANDLE_NATIVE, WaitHandle::from_raw_waitable),
+    ];
+    for (name, handle_of) in specs {
+        register(out, register_id, name, FfiType::Int, |sig| {
+            HostClosureFn::new(sig, move |heap, args| {
+                Ok(match raw_await_readable(handle_of(args[0].as_int()), args[1].as_int()) {
+                    Ok(Some(())) => Some(as_result_unit(heap, Ok(()))),
+                    Ok(None) => None,
+                    Err(tag) => Some(as_result_unit(heap, Err(tag))),
+                })
+            })
+        });
+    }
 }
 
 /// Write `buf[offset..]` without allocating a Coil suffix array.
@@ -1403,7 +1428,9 @@ mod tests {
         assert_eq!(names.get(255).map(String::as_str), Some(common::THREAD_SEND_WORD_NATIVE));
         assert_eq!(names.get(260).map(String::as_str), Some(common::RW_STORE_WORD_NATIVE));
         assert_eq!(names.get(261).map(String::as_str), Some(common::NUM_SQRT_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::NUM_MUL_FITS_NATIVE));
+        assert_eq!(names.get(266).map(String::as_str), Some(common::NUM_MUL_FITS_NATIVE));
+        assert_eq!(names.get(267).map(String::as_str), Some(common::IO_WAIT_FD_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::IO_WAIT_HANDLE_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1900,7 +1927,11 @@ mod tests {
             registrations.get(end + 125).map(|(n, _)| n.as_str()),
             Some(common::NUM_SQRT_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 131);
+        assert_eq!(
+            registrations.get(end + 131).map(|(n, _)| n.as_str()),
+            Some(common::IO_WAIT_FD_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 133);
     }
 
     #[test]

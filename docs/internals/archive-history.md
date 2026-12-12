@@ -327,6 +327,13 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 55 (raw handle waits, for event-based file watching) appends host
+natives **267** (`io_wait_fd`) and **268** (`io_wait_handle`), the `io`
+module's `wait_fd` and `wait_handle`: `wait_readable` for a descriptor or a
+Windows waitable handle the program holds as a number (from `extern "c"`).
+A task parks on it, a lone thread blocks, a `signal` stop ends the wait. An
+8.54 archive loads unchanged.
+
 Minor 54 (number operations, #3275) appends host natives **261–266**:
 `num_sqrt`, `num_wrapping_add`, `num_wrapping_sub`, `num_wrapping_mul`,
 `num_wrapping_neg` and `num_mul_fits`, the `prelude::num` module that
