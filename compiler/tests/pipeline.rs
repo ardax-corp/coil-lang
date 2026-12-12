@@ -1122,30 +1122,34 @@ fn example_ffi_sum_prints_42() {
     let output = run_ffi_example_with_lib("examples/ffi_sum.coil", &libsum);
     assert_eq!(output, "42", "sum(40, 2) through an extern block should print 42");
 }
-/// `extern "c"` (a libc alias) is denied even when `c` is granted.
+/// `extern "c"` (a libc alias) needs `--allow-libc`: a `dload` grant of
+/// `c` is not it.
 #[test]
-fn extern_c_is_denied_even_when_granted() {
-    let mut pipeline = test_pipeline();
-    pipeline.grant_dload_stem("c");
-    let result = pipeline.compile_src(
-        r#"
+fn extern_c_needs_allow_libc() {
+    let src = r#"
 extern "c" {
     fn strlen(string s) -> int;
 }
 fn main() {
     let _ = strlen("hello");
 }
-"#,
-    );
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.grant_dload_stem("c");
+    let result = pipeline.compile_src(src);
     assert!(result.is_err());
     assert!(
         pipeline
             .messages()
             .iter()
-            .any(|m| m.code() == Some(compiler::ErrorCode::HostDloadDenied)),
-        "expected HostDloadDenied, got {:?}",
+            .any(|m| m.code() == Some(compiler::ErrorCode::HostDloadDenied) && m.message().contains("--allow-libc")),
+        "expected HostDloadDenied naming --allow-libc, got {:?}",
         pipeline.messages()
     );
+
+    let mut pipeline = test_pipeline();
+    pipeline.grant_libc();
+    assert!(pipeline.compile_src(src).is_ok(), "{:?}", pipeline.messages());
 }
 
 #[test]

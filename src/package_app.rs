@@ -85,7 +85,10 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         .into_iter()
         .filter_map(|(lib, sym)| {
             let stem = machine::dload_request_stem(&lib);
-            (link.statics.iter().any(|s| s.stem == stem) || link.shared.iter().any(|s| s.stem == stem)).then_some((stem, sym))
+            // `extern "c"`: every executable links the C library, so the
+            // linker binds its functions like a linked library's.
+            let libc = machine::is_libc_alias(&lib) || machine::is_libc_alias(&stem);
+            (libc || link.statics.iter().any(|s| s.stem == stem) || link.shared.iter().any(|s| s.stem == stem)).then_some((stem, sym))
         })
         .collect();
     for s in &link.statics {

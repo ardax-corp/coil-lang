@@ -151,7 +151,8 @@ impl CompileProfileFlags {
 /// Capabilities are checked at **compile** (`E0406`–`E0411`, `E0414`).
 /// `coil run out.ccoil` and coil-embed do not re-apply these flags; the artifact
 /// is the grant. `--ffi-search-path` is lookup, not a dload grant.
-/// `dload("c")` stays denied even with `--allow-dload c`.
+/// `dload("c")` stays denied even with `--allow-dload c`; `extern "c"`
+/// blocks need `--allow-libc`.
 #[derive(Args, Clone, Debug, Default)]
 pub struct HostGrantFlags {
     /// Allow env::exit
@@ -163,6 +164,10 @@ pub struct HostGrantFlags {
     /// Allow FFI process-exec symbols (system, execve, …)
     #[arg(long)]
     pub allow_ffi_exec: bool,
+    /// Allow `extern "c"` blocks: C library functions, which reach past
+    /// every other grant (not part of `--allow-all`)
+    #[arg(long)]
+    pub allow_libc: bool,
     /// Allow opening files for reading and inspecting the file system
     #[arg(long)]
     pub allow_read: bool,
@@ -273,6 +278,7 @@ impl HostGrantFlags {
         self.allow_exit
             || self.allow_exec
             || self.allow_ffi_exec
+            || self.allow_libc
             || self.allow_read
             || self.allow_write
             || self.allow_net
@@ -327,6 +333,7 @@ impl HostGrantFlags {
         grants.allow_exec |= extra.allow_exec;
         grants.allow_exit |= extra.allow_exit;
         grants.allow_ffi_exec |= extra.allow_ffi_exec;
+        grants.allow_libc |= extra.allow_libc;
         grants.allow_read |= extra.allow_read;
         grants.allow_write |= extra.allow_write;
         grants.allow_net |= extra.allow_net;
@@ -353,6 +360,7 @@ impl HostGrantFlags {
             allow_exec: self.allow_exec,
             allow_exit: self.allow_exit,
             allow_ffi_exec: self.allow_ffi_exec,
+            allow_libc: self.allow_libc,
             allow_read: self.allow_read,
             allow_write: self.allow_write,
             allow_net: self.allow_net,

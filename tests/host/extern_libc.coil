@@ -1,0 +1,20 @@
+// @needs ffi
+// @flags --allow-libc
+// `extern "c"` calls the C library the process already has: no file to
+// find, no pin; compiling it needs `--allow-libc`.
+use tests::assert;
+
+extern "c" {
+    fn strlen(string s) -> int;
+    fn labs(int x) -> int;
+}
+
+test("a C library function takes a string") {
+    assert!(strlen("hello") == 5);
+    assert!(strlen("") == 0);
+}
+
+test("and an int") {
+    assert!(labs(-7) == 7);
+    assert!(labs(42) == 42);
+}

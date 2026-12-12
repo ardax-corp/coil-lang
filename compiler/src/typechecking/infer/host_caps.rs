@@ -58,17 +58,31 @@ impl Checker {
         );
     }
 
-    pub(super) fn gate_dload_stem(&mut self, raw: &str, range: Range<usize>) {
+    /// An `extern` block's library: `extern "c"` (and the other libc
+    /// aliases) needs `--allow-libc`; any other library the `dload` grant.
+    pub(super) fn gate_extern_library(&mut self, raw: &str, range: Range<usize>) {
         let stem = common::dload_request_stem(raw);
-        if common::is_libc_alias(raw) || common::is_libc_alias(&stem) {
-            let _ = self.error_with_help(
-                ErrorCode::HostDloadDenied,
-                format!("`dload(\"{raw}\")` is always denied (libc alias)"),
-                range,
-                Some("`dload(\"c\")` and libc aliases cannot be granted".to_string()),
-            );
+        if !(common::is_libc_alias(raw) || common::is_libc_alias(&stem)) {
+            self.gate_dload_stem(raw, range);
             return;
         }
+        if self.host_grants.allow_libc {
+            return;
+        }
+        let _ = self.error_with_help(
+            ErrorCode::HostDloadDenied,
+            format!("`extern \"{raw}\"` (the C library) requires `--allow-libc`"),
+            range,
+            Some(
+                "C library functions reach past every other grant: pass `--allow-libc` \
+                 (spool: `libc = true` under `[permissions]`) only for code you trust"
+                    .to_string(),
+            ),
+        );
+    }
+
+    fn gate_dload_stem(&mut self, raw: &str, range: Range<usize>) {
+        let stem = common::dload_request_stem(raw);
         if self.dload_stem_granted(&stem) {
             return;
         }

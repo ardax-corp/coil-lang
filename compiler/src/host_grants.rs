@@ -9,8 +9,8 @@ use std::path::PathBuf;
 /// Deny-by-default host capabilities (`dload`, running programs, env exit,
 /// and read / write / net / env).
 ///
-/// The default denies everything. `dload("c")` /
-/// libc aliases stay denied even when listed in [`Self::allow_dload`].
+/// The default denies everything. libc aliases stay out of
+/// [`Self::allow_dload`]: an `extern "c"` block needs [`Self::allow_libc`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostGrants {
     /// Running a program (`process`).
@@ -19,6 +19,9 @@ pub struct HostGrants {
     pub allow_exit: bool,
     /// FFI process-exec symbols (`system`, `execve`, …).
     pub allow_ffi_exec: bool,
+    /// `extern "c"` blocks (`--allow-libc`): C library functions, which
+    /// reach past every other grant. Never part of `--allow-all`.
+    pub allow_libc: bool,
     /// Open files for reading, inspect the file system (`--allow-read`).
     pub allow_read: bool,
     /// Open files for writing, create / remove / rename (`--allow-write`).
@@ -234,6 +237,7 @@ impl HostGrants {
             "exec" => &mut self.allow_exec,
             "exit" => &mut self.allow_exit,
             "ffi-exec" => &mut self.allow_ffi_exec,
+            "libc" => &mut self.allow_libc,
             _ => return false,
         };
         *flag = true;

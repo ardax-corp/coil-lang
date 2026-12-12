@@ -4342,7 +4342,7 @@ impl Checker {
         declarations: &[ExternFunction],
         range: Range<usize>,
     ) -> Ty {
-        self.gate_dload_stem(library, range.clone());
+        self.gate_extern_library(library, range.clone());
         for decl in declarations {
             let sym = decl.symbol.unwrap_or(decl.name);
             self.gate_ffi_exec_symbol(sym, decl.name, decl.args.0.into_range());

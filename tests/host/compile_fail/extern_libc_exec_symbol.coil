@@ -1,0 +1,10 @@
+// @expected E0409 — `--allow-libc` does not cover process-exec symbols: a raw
+// `syscall` (it can run `execve`) still needs `--allow-ffi-exec`.
+// @flags --allow-libc
+extern "c" {
+    fn syscall(int number) -> int;
+}
+
+fn main() {
+    let _ = syscall(39);
+}

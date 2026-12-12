@@ -1,5 +1,5 @@
-// @expected E0410 — an `extern "c"` block in an imported module is
-// denied like one in the entry file.
+// @expected E0410 — an `extern "c"` block in an imported module needs
+// `--allow-libc` like one in the entry file.
 use libc_extern::c_strlen;
 
 fn main() {
