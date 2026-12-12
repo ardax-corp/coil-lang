@@ -13529,6 +13529,10 @@ impl crate::mir::LowerCx for HirLowerCx<'_> {
         self.c().diverging_labels.contains(&target)
     }
 
+    fn pure_target(&self, target: crate::bodies::Label) -> bool {
+        self.c().pure_labels.contains(&target)
+    }
+
     fn alloc_steady(&self) -> bool {
         self.c().alloc_steady
     }

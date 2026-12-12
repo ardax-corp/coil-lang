@@ -289,8 +289,9 @@ fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo) -> usize {
 ///
 /// Every use of the result, and of each word read out of it (a field, an
 /// element, a payload) unless that word is a number, must be a read: a
-/// load, a length, a compare, arithmetic, a word cast, a scan. Anything
-/// else (a call, a store, a phi, a return, another check) keeps it. The
+/// load, a length, a compare, arithmetic, a word cast, a scan, a call of a
+/// pure function. Anything else (another call, a store, a phi, a return,
+/// another check) keeps it. The
 /// source's own names (back through casts, barriers and shares to a
 /// parameter, a phi or a load) must only be read too: a check may be the
 /// copy that lets another name be written in place (`for x in v { v[2] =
@@ -337,6 +338,10 @@ pub fn drop_read_only_uniques(func: &mut MirFunc) -> usize {
                     MirInst::MatchPayload { dest: d, scrutinee, .. } if *scrutinee == v => Some(*d),
                     MirInst::Index { dest: d, array, index, .. } if *array == v && *index != v => Some(*d),
                     MirInst::ArrayLen { .. } | MirInst::StrEq { .. } | MirInst::Cmp { .. } | MirInst::Unary { .. } => None,
+                    // A pure function writes nothing its caller sees: its
+                    // arguments are only read (`v.len()` on a lambda's
+                    // parameter that is not inlined).
+                    MirInst::Call { dest: d, dest_hi: None, .. } if func.pure_calls.contains(d) => None,
                     // The end of a name, and counts: no write to the object.
                     MirInst::ClearWord { .. } | MirInst::RcInc { .. } | MirInst::RcDec { .. } | MirInst::HomeStore { .. } => None,
                     // Another name, with checks of its own.
@@ -542,6 +547,24 @@ bb3:
         assert_eq!(drop_read_only_uniques(&mut f), 1);
         let uniques = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MirInst::Cow { unique: true, .. })).count();
         assert_eq!(uniques, 0);
+    }
+
+    /// A payload's unique passed to a call stays, unless the call is of a
+    /// pure function, which only reads it (#3294).
+    #[test]
+    fn unique_read_by_a_pure_call_dropped() {
+        let src = "func @f(v0: heapref) -> i64 {\nbb0:\n    v1 = cow.share v0\n    v2 = cow.unique v0\n    v3 = gcbarrier.safepoint v2\n    v4 = call.i64 7 v3\n    return v4\n}\n";
+        let mut impure = body(src);
+        assert_eq!(drop_read_only_uniques(&mut impure), 0);
+        let mut pure = body(src);
+        pure.pure_calls.insert(ValueId(4));
+        assert_eq!(drop_read_only_uniques(&mut pure), 1);
+        pure.verify().unwrap();
+        let call_arg = pure.blocks.iter().flat_map(|b| &b.insts).find_map(|i| match i {
+            MirInst::Call { args, .. } => Some(args[0]),
+            _ => None,
+        });
+        assert_eq!(call_arg, Some(ValueId(0)), "{pure}");
     }
 
     /// A unique whose result is stored into, or whose source is written
