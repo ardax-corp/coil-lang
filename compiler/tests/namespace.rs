@@ -1119,6 +1119,85 @@ fn main() {
     assert_entry_chain_dissolves("entry_chain_cross_file", &files);
 }
 
+/// Another module's static method that builds an object holding one of
+/// that module's enum variants, and a method matching on it, splice into
+/// the caller like any other kept body: the variant is named by its
+/// enum's qualified key there (#3298).
+#[test]
+fn cross_module_enum_variant_bodies_splice() {
+    let files = [
+        (
+            "src/val.coil",
+            r#"
+enum Kids {
+    None,
+    Many(Vec<int>),
+}
+
+class Val {
+    pub kind: int,
+    pub kids: Kids,
+}
+
+impl Val {
+    pub static fn null() -> Val {
+        return new Val(0, Kids::None);
+    }
+
+    pub static fn of(Vec<int> xs) -> Val {
+        return new Val(1, Kids::Many(xs));
+    }
+
+    pub fn number() -> int {
+        return self.kind;
+    }
+
+    pub fn count() -> int {
+        return match self.kids {
+            Kids::Many(xs) => xs.len(),
+            Kids::None => 0,
+        };
+    }
+}
+"#,
+        ),
+        (
+            "src/main.coil",
+            r#"
+use val::{Val};
+
+fn main() {
+    let total = 0;
+    let i = 0;
+    while i < 100 {
+        let v = Val::null();
+        let w = Val::of([i, i]);
+        total = total + v.number() + v.count() + w.number() + w.count();
+        i = i + 1;
+    }
+    if total != 300 {
+        panic "total";
+    }
+}
+"#,
+        ),
+    ];
+    let (root, entry) = build_project("enum_variant_bodies_cross_file", &manifest_src_and_stdlib(), &files, "src/main.coil");
+    with_project_cwd(&root, || {
+        let mut pipeline = Pipeline::new();
+        bind_ns_pipeline(&mut pipeline, &[]);
+        let Ok(compiled) = compile_file(&mut pipeline, entry.to_str().unwrap()) else {
+            for msg in pipeline.messages() {
+                eprintln!("PIPELINE ERROR: {}", msg.message());
+            }
+            panic!("compile failed");
+        };
+        let calls = compiled.insts("main").filter(|i| matches!(i, MirInst::Call { .. })).count();
+        assert_eq!(calls, 0, "`main` keeps a call of a `val` method");
+        let _ = run_compiled(compiled, &pipeline);
+    });
+}
+
 /// The same chain with a generic key, at `string`: the key reaches the
 /// view through a copy-on-write op, which does nothing to a string.
 #[test]
