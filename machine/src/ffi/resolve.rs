@@ -240,6 +240,12 @@ pub fn resolve_library(
     if super::static_library(name).is_some() {
         return this_process().map(Arc::new);
     }
+    // `extern "c"`: the C library the process already has. Compiling the
+    // block took the grant (`--allow-libc`); there is no file to pin.
+    #[cfg(not(target_family = "wasm"))]
+    if is_libc_alias(name) || is_libc_alias(&library_stem(name)) {
+        return c_library().map(Arc::new);
+    }
     let stem = gate.check_request(name)?;
     let candidates = library_candidates(name, base_dir, search_paths);
     let mut errors = Vec::new();
@@ -273,6 +279,27 @@ pub fn resolve_library(
         tried: candidates.iter().map(|p| p.display().to_string()).collect(),
         detail: errors.join("; "),
     })
+}
+
+/// The C library the process runs on: on Unix the process itself (its
+/// global symbols include libc's), on Windows the C runtime DLL.
+#[cfg(not(target_family = "wasm"))]
+fn c_library() -> Result<Library, FfiError> {
+    #[cfg(unix)]
+    return this_process();
+    #[cfg(windows)]
+    {
+        let tried = libc_platform_candidates();
+        let mut errors = Vec::new();
+        for name in &tried {
+            // SAFETY: a system DLL the process already depends on.
+            match unsafe { Library::new(name) } {
+                Ok(lib) => return Ok(lib),
+                Err(e) => errors.push(format!("{name}: {e}")),
+            }
+        }
+        Err(FfiError::LibraryNotFound { name: "c".into(), tried, detail: errors.join("; ") })
+    }
 }
 
 /// The running executable as a library handle.
@@ -437,10 +464,6 @@ mod tests {
     #[test]
     fn resolve_library_deny_all_does_not_dlopen() {
         let deny = DloadGate::deny_all();
-        match resolve_library("c", None, &[], &deny) {
-            Err(FfiError::LibraryDenied { .. }) => {}
-            other => panic!("expected LibraryDenied, got {other:?}"),
-        }
         match resolve_library("sum", None, &[], &deny) {
             Err(FfiError::LibraryDenied { .. }) => {}
             other => panic!("expected LibraryDenied, got {other:?}"),
@@ -485,10 +508,17 @@ mod tests {
         }
     }
 
+    /// `extern "c"`: no grant at run time (compiling took `--allow-libc`),
+    /// and never a file found by search: the process's own C library.
     #[test]
-    fn dload_libc_aliases_are_denied() {
+    fn libc_aliases_resolve_to_the_c_library() {
+        let gate = DloadGate::deny_all();
         for name in ["c", "libc", "libc.so.6", "libsystem", "ucrtbase", "msvcrt"] {
-            assert_denied(name);
+            assert!(gate.check_request(name).is_err(), "pins and trust never cover {name:?}");
+            let lib = resolve_library(name, None, &[], &gate).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+            // SAFETY: looking a symbol up does not call it.
+            let strlen = unsafe { lib.get::<unsafe extern "C" fn(*const std::ffi::c_char) -> usize>(b"strlen\0") };
+            assert!(strlen.is_ok(), "{name:?} has strlen");
         }
     }
 
@@ -504,7 +534,7 @@ mod tests {
         let path = if cfg!(windows) {
             r"C:\Windows\System32\kernel32.dll"
         } else {
-            "/lib/x86_64-linux-gnu/libc.so.6"
+            "/usr/lib/x86_64-linux-gnu/libz.so.1"
         };
         assert_denied(path);
         assert_eq!(
@@ -588,12 +618,14 @@ mod tests {
 
     #[test]
     fn allowlisted_trusted_c_is_library_denied() {
+        // Trust never covers the C library: only `--allow-libc` at compile
+        // time does (`extern "c"` then binds the process's own).
         let gate = DloadGate::from_consumer_trusted(&[], ["c"]);
-        match resolve_library("c", None, &[], &gate) {
+        match gate.check_request("c") {
             Err(FfiError::LibraryDenied { stem, .. }) => assert_eq!(stem, "c"),
             other => panic!("expected LibraryDenied for trusted allow-listed c, got {other:?}"),
         }
-        match resolve_library("libc", None, &[], &gate) {
+        match gate.check_request("libc") {
             Err(FfiError::LibraryDenied { .. }) => {}
             other => panic!("expected LibraryDenied for libc, got {other:?}"),
         }
@@ -632,9 +664,9 @@ mod tests {
             Err(FfiError::LibraryNotFound { name, .. }) => assert_eq!(name, path),
             other => panic!("expected LibraryNotFound for trusted time, got {other:?}"),
         }
-        match resolve_library("c", None, &[], &gate) {
+        match gate.check_request("c") {
             Err(FfiError::LibraryDenied { stem, .. }) => assert_eq!(stem, "c"),
-            other => panic!("time trusted must never grant dload(c), got {other:?}"),
+            other => panic!("time trusted must never grant c, got {other:?}"),
         }
     }
 
@@ -684,7 +716,7 @@ mod tests {
     #[test]
     fn allowlisted_trusted_libc_is_library_denied() {
         let gate = DloadGate::from_consumer_trusted(&[], ["libc"]);
-        match resolve_library("libc", None, &[], &gate) {
+        match gate.check_request("libc") {
             Err(FfiError::LibraryDenied { stem, .. }) => assert_eq!(stem, "c"),
             other => panic!("expected LibraryDenied for trusted allow-listed libc, got {other:?}"),
         }
