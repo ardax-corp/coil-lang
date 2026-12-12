@@ -60,3 +60,49 @@ test("a lambda that writes a field's vector writes a copy") {
     assert!(m == 3);
     assert!(v[0].items.len() == 2);
 }
+
+impl Holder {
+    // Kept out of line, so the lambda calls it with the payload (#3294).
+    #[inline(never)]
+    pub fn weight() -> int {
+        return self.tag + self.items.len();
+    }
+
+    #[inline(never)]
+    pub fn bumped() -> int {
+        let h = mut self;
+        h.tag = h.tag + 10;
+        h.items.push(h.tag);
+        return h.tag + h.items.len();
+    }
+}
+
+#[inline(never)]
+fn bump(Holder h) -> int {
+    h.tag = h.tag + 1;
+    return h.tag;
+}
+
+test("a lambda that calls a method that only reads the payload sees it") {
+    let v: Vec<Holder> = [new Holder(3, [1, 2]), new Holder(4, [])];
+    let total = 0;
+    for k in 0..2 {
+        for i in 0..3 {
+            total += find(v, i).map_or(0, fn (Holder h) => h.weight());
+        }
+    }
+    assert!(total == 18);
+    assert!(v[0].tag == 3 && v[0].items.len() == 2);
+}
+
+test("a lambda that calls a function or method that writes the payload writes a copy") {
+    let v: Vec<Holder> = [new Holder(3, [1, 2])];
+    let total = 0;
+    for k in 0..3 {
+        total += find(v, 0).map_or(0, fn (Holder h) => bump(h));
+        total += find(v, 0).map_or(0, fn (Holder h) => h.bumped());
+    }
+    assert!(total == 3 * (4 + 16));
+    assert!(v[0].tag == 3);
+    assert!(v[0].items.len() == 2);
+}
