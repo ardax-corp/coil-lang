@@ -586,6 +586,23 @@ host_natives! {
     259 "lock_store_word" (2) THREAD_R, NO_CAP => LOCK_STORE_WORD_ID, LOCK_STORE_WORD_NATIVE;
     /// `prelude::thread::rw_store(l, v)` of a number (archive 8.48).
     260 "rw_store_word" (2) THREAD_R, NO_CAP => RW_STORE_WORD_ID, RW_STORE_WORD_NATIVE;
+    /// `prelude::num::sqrt(x)` (archive 8.54, #3275): the correctly
+    /// rounded square root of a `float`. Native code and wasm lower it to
+    /// the hardware instruction; coil-stdlib's `math::sqrt` calls it.
+    261 "num_sqrt" (1) PURE, NO_CAP, LEAF => NUM_SQRT_ID, NUM_SQRT_NATIVE;
+    /// `prelude::num::wrapping_add(a, b)` (archive 8.54): `a + b` modulo
+    /// 2^64, one `add` in native code (`arith::Wrapping for int`).
+    262 "num_wrapping_add" (2) PURE, NO_CAP, LEAF => NUM_WRAPPING_ADD_ID, NUM_WRAPPING_ADD_NATIVE;
+    /// `prelude::num::wrapping_sub(a, b)` (archive 8.54): `a - b` modulo 2^64.
+    263 "num_wrapping_sub" (2) PURE, NO_CAP, LEAF => NUM_WRAPPING_SUB_ID, NUM_WRAPPING_SUB_NATIVE;
+    /// `prelude::num::wrapping_mul(a, b)` (archive 8.54): `a * b` modulo 2^64.
+    264 "num_wrapping_mul" (2) PURE, NO_CAP, LEAF => NUM_WRAPPING_MUL_ID, NUM_WRAPPING_MUL_NATIVE;
+    /// `prelude::num::wrapping_neg(a)` (archive 8.54): `-a` modulo 2^64.
+    265 "num_wrapping_neg" (1) PURE, NO_CAP, LEAF => NUM_WRAPPING_NEG_ID, NUM_WRAPPING_NEG_NATIVE;
+    /// `prelude::num::mul_fits(a, b)` (archive 8.54): whether `a * b` fits
+    /// an `int` (the overflow flag of one multiply in native code), for
+    /// `arith`'s checked, saturating and overflowing forms.
+    266 "num_mul_fits" (2) PURE, NO_CAP, LEAF => NUM_MUL_FITS_ID, NUM_MUL_FITS_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -723,7 +740,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 261);
+    assert!(HOST_NATIVES.len() == 267);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

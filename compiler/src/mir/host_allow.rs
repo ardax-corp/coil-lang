@@ -73,6 +73,11 @@ pub fn host_spec(id: u16) -> Option<HostSpec> {
         // `Float32Buf`'s C float bits: a float in, its bits out, and back.
         common::FFI_F32_BITS_ID => (MATH1, I64),
         common::FFI_F32_FROM_BITS_ID => (I64_1, F64),
+        // `prelude::num` (#3275): numbers in, a number (or a `bool`) out.
+        common::NUM_SQRT_ID => (MATH1, F64),
+        common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID => (I64_2, I64),
+        common::NUM_WRAPPING_NEG_ID => (I64_1, I64),
+        common::NUM_MUL_FITS_ID => (I64_2, MirTy::Bool),
         _ => return None,
     };
     let name = HOST_NATIVES.get(id as usize)?.name;
