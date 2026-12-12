@@ -662,6 +662,14 @@ pub enum Expression<'expr> {
     /// the body alone: it is not code of the enclosing function.
     ComptimeBlock(Output<'expr>),
 
+    /// `comptime if COND { … } else if … else { … }`: the branches are
+    /// `Branch`es as in `If`, each body a `Block` of items (declarations at
+    /// the top level, statements in a body). The target gate
+    /// (`compiler::target_gate`) evaluates the conditions right after
+    /// parsing and splices the taken branch's items into the enclosing
+    /// list; the others are parsed and formatted but never typechecked.
+    ComptimeIf(Vec<Output<'expr>>),
+
 
     /// Top-level `enum` declaration.
     EnumDecl {
@@ -929,6 +937,7 @@ impl Clone for Expression<'_> {
             },
             E::Branch(a0, a1) => E::Branch(Clone::clone(a0), Clone::clone(a1)),
             E::If(a0) => E::If(Clone::clone(a0)),
+            E::ComptimeIf(a0) => E::ComptimeIf(Clone::clone(a0)),
             E::Call { name, args } => E::Call { name: Clone::clone(name), args: Clone::clone(args) },
             E::NamedArg(a0, a1) => E::NamedArg(Clone::clone(a0), Clone::clone(a1)),
             E::Break => E::Break,
@@ -2403,7 +2412,8 @@ impl<'expr> Expression<'expr> {
             | E::Block(items)
             | E::Program(items)
             | E::Tuple(items)
-            | E::If(items) => items.iter().for_each(f),
+            | E::If(items)
+            | E::ComptimeIf(items) => items.iter().for_each(f),
             E::Defer { body, .. } => f(body),
             E::Dict(fields) => fields.iter().for_each(|field| f(&field.value)),
             E::StaticDecl { ty, init, .. } => {
@@ -2646,7 +2656,8 @@ impl<'expr> Expression<'expr> {
             | E::Block(items)
             | E::Program(items)
             | E::Tuple(items)
-            | E::If(items) => items.iter_mut().for_each(f),
+            | E::If(items)
+            | E::ComptimeIf(items) => items.iter_mut().for_each(f),
             E::Defer { body, .. } => f(body),
             E::Dict(fields) => fields.iter_mut().for_each(|field| f(&mut field.value)),
             E::StaticDecl { ty, init, .. } => {
@@ -2909,6 +2920,7 @@ impl Expression<'_> {
             | E::ExternBlock { .. }
             | E::Branch(..)
             | E::If(..)
+            | E::ComptimeIf(..)
             | E::Call { .. }
             | E::NamedArg(..)
             | E::Break

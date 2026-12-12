@@ -831,6 +831,10 @@ impl<'s> Formatter<'s> {
             Expression::Program(items) => self.fmt_program(items),
 
             Expression::If(branches) => self.fmt_if(branches),
+            Expression::ComptimeIf(branches) => {
+                self.push_str("comptime ");
+                self.fmt_if(branches);
+            }
             Expression::Branch(cond, body) => {
                 if let Some(c) = cond {
                     self.push_str("if ");
@@ -3151,6 +3155,7 @@ fn stmt_needs_semicolon(expr: &Expression<'_>) -> bool {
         expr,
         Expression::ExprStatement(_)
             | Expression::If(_)
+            | Expression::ComptimeIf(_)
             | Expression::Block(_)
             | Expression::Loop { .. }
             | Expression::IfLet { .. }
