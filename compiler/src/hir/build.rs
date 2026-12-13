@@ -2552,7 +2552,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                         "expect_return" => Some(("Returned", result, "expected completion, generator yielded")),
                         _ => None,
                     }
-                    && matches!(ty, Ty::Con(n) if matches!(n.as_str(), "int" | "bool" | "float"))
+                    && matches!(ty, Ty::Con(_))
                 {
                     let span = span_of(node);
                     let local = b.temp("payload", Some(ty.clone()));

@@ -350,7 +350,7 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             Ok(())
         }
         MirInst::Yield { dest, value, from, receive, missing } => {
-            let op = if *from { "yieldfrom" } else { "yield" };
+            let op = if *from && *receive && func.ty(*dest) == MirTy::I64 { "yieldfrom.word" } else if *from { "yieldfrom" } else { "yield" };
             let recv = if *receive { ".recv" } else { "" };
             write!(f, "{dest}")?;
             if let Some(flag) = missing { write!(f, ", {flag}")?; }
@@ -774,7 +774,7 @@ impl<'a> Parser<'a> {
                 send,
             });
         }
-        if op == "yield" || op == "yield.recv" || op == "yieldfrom" || op == "yieldfrom.recv" {
+        if op == "yield" || op == "yield.recv" || op == "yieldfrom" || op == "yieldfrom.recv" || op == "yieldfrom.word.recv" {
             let value = self.value()?;
             let receive = op.ends_with(".recv");
             ensure_ty(types, dest, if op == "yieldfrom.recv" { MirTy::HeapRef } else if receive { MirTy::I64 } else { MirTy::Bool });
