@@ -42,6 +42,15 @@ the default build stays identical to `main` until a program picks another strate
    capabilities (`counts`, `frees`) switch count insertion, reuse and early
    frees; the runtime takes the strategy from the program; the archive records it
    and a mismatch is refused. `none` is the experimental arena without frees.
+   Done: `common::MemoryStrategy`, archive 8.58. Under `none` the compiler
+   emits no count operations or reuse and always frees early (a scope's end is
+   where a `drop` runs); every heap that runs the program's code takes the
+   strategy, keeps no counts and frees nothing; copy-on-write keeps the sticky
+   shared flag. Known limits until step 4: a `drop` object that leaves its
+   scope (returned, stored, matched out) runs its `drop` at exit, since
+   decision 4's counts for resource types are not there yet; and heaps are not
+   given back when they end, so a program that forks many heaps (auto-par)
+   can run out of heap ids.
 1. Raw memory intrinsics and the `#[no_alloc]` checker.
 2. `mem::Strategy` trait, `#[memory(...)]` registration, `coil.toml` key via
    spool, `region { }` with `#[memory(X)]`, library grants; runtime natives
@@ -49,6 +58,7 @@ the default build stays identical to `main` until a program picks another strate
 3. Counting as `mem::rc::Counting`: fast paths in Coil, inlined, matching the
    hand-written native code; `rc.rs`, `cycles.rs`, `slab.rs` move to the
    strategy's library.
-4. `mem::arena`: bump per heap, sticky COW, frees at region and heap end.
+4. `mem::arena`: bump per heap, sticky COW, frees at region and heap end;
+   counts for resource types (decision 4) under strategies that count nothing.
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
 6. Tooling and docs.
