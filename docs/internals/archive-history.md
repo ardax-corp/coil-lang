@@ -327,6 +327,11 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 56 adds a receiving `yield from`. The existing MIR Yield fields now
+allow both `from` and `receive` with a heap-reference destination for the
+completion step. Older verifiers reject this combination. The byte layout
+of MIR section 31 is unchanged.
+
 Minor 55 (raw handle waits, for event-based file watching) appends host
 natives **267** (`io_wait_fd`) and **268** (`io_wait_handle`), the `io`
 module's `wait_fd` and `wait_handle`: `wait_readable` for a descriptor or a
