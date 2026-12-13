@@ -4,13 +4,15 @@
 # Not a hard CI gate: prints poop stats for the fair cross-lang perf subset so
 # regressions are easy to spot before/after compiler changes. Requires `poop`.
 # Times `coil run` on a precompiled archive (not in-memory compile+run).
-# Flagship mandelbrot/nsieve/tak/binary_trees do not emit IPA; fib is compiled
-# with --auto-par off so this row stays sequential. For IPA vs seq counters
-# see docs/internals/auto-par-branch-misses.md.
+# All five workloads run sequentially. See perf_matrix.sh for parallel comparisons.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+stdlib=.deps/coil-stdlib/src
+if [[ ! -d "$stdlib" ]]; then
+    stdlib=../coil-stdlib/src
+fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 BIN="${BIN:-$CARGO_TARGET_DIR/release/coil}"
 DURATION_MS="${DURATION_MS:-6000}"
@@ -37,11 +39,7 @@ for path in "${BENCHES[@]}"; do
     name="$(basename "$path" .coil)"
     hyc="$OUT_DIR/${name}.ccoil"
     echo "== compile ${path} -> ${hyc} =="
-    if [[ "$name" == "fib" ]]; then
-        "$BIN" compile --fold-calls off --auto-par off "$path" -o "$hyc" >/dev/null
-    else
-        "$BIN" compile --fold-calls off "$path" -o "$hyc" >/dev/null
-    fi
+    "$BIN" compile --root "$stdlib" --fold-calls off --auto-par off "$path" -o "$hyc" >/dev/null
     echo "== poop -d ${DURATION_MS} coil run ${name}.ccoil =="
     poop -d "$DURATION_MS" "$BIN run $hyc"
 done

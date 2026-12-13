@@ -4,6 +4,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+stdlib=.deps/coil-stdlib/src
+if [[ ! -d "$stdlib" ]]; then
+    stdlib=../coil-stdlib/src
+fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 BIN="${BIN:-$CARGO_TARGET_DIR/release/coil}"
@@ -28,7 +32,7 @@ declare -A EXPECTED=(
     [array_mut]=2000
     [match_enum_loop]=133334146666
     [nbody]=1274223866
-    [dict_count]=232740
+    [dict_count]=201308
     [for_in_sum]=12884115456
     [for_in_range]=12884115456
     [gc_churn]=62499500000
@@ -126,7 +130,7 @@ compile_perf() {
     local archive="$2"
     # Sequential baseline row: keep auto-par off so Coil matches the naive
     # Lua/Node ports rather than fork-join specializations (fib(32) especially).
-    "$BIN" compile --fold-calls off --auto-par off "examples/perf/${name}.coil" -o "$archive" >/dev/null
+    "$BIN" compile --root "$stdlib" --fold-calls off --auto-par off "examples/perf/${name}.coil" -o "$archive" >/dev/null
 }
 
 for name in "${CROSS_LANG[@]}"; do
@@ -143,7 +147,7 @@ for name in "${CROSS_LANG[@]}"; do
 
     # Default IPA on — evidence that principle-based auto-par helps when sites exist.
     archive_par="$OUT_DIR/${name}_autopar.ccoil"
-    "$BIN" compile --fold-calls off "examples/perf/${name}.coil" -o "$archive_par" >/dev/null
+    "$BIN" compile --root "$stdlib" --fold-calls off --auto-par on "examples/perf/${name}.coil" -o "$archive_par" >/dev/null
     touch "$archive_par"
     got_par="$("$BIN" run "$archive_par")"
     if [[ "$got_par" != "${EXPECTED[$name]}" ]]; then
@@ -163,9 +167,13 @@ for name in "${CROSS_LANG[@]}"; do
     fi
 done
 
-for name in "${AOT_ONLY[@]}"; do
+for name in "${AOT_ONLY[@]}"; do (
+    # dict_count includes process-seeded string hashes in its checksum.
+    if [[ "$name" == dict_count ]]; then
+        export COIL_HASH_SEED=0
+    fi
     archive="$OUT_DIR/${name}.ccoil"
-    "$BIN" compile --fold-calls off "examples/perf/${name}.coil" -o "$archive" >/dev/null
+    "$BIN" compile --root "$stdlib" --fold-calls off "examples/perf/${name}.coil" -o "$archive" >/dev/null
     touch "$archive"
     check_archive "$name" "$archive"
     run_pooped "$name" "$BIN run $archive"
@@ -176,6 +184,7 @@ for name in "${AOT_ONLY[@]}"; do
             --massif-out-file="$OUT_DIR/${name}.massif.out" \
             "$BIN" run "$archive" >/dev/null 2>&1 || true
     fi
+)
 done
 
 echo "Performance artifacts written to $OUT_DIR"
