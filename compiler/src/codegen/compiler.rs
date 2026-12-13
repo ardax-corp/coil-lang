@@ -2586,10 +2586,32 @@ impl Compiler {
     }
 
     /// Whether clone `req` of another module's method takes a dictionary
-    /// for a type this module declares: its body calls that type's
-    /// instance methods, which compile with this module's bodies.
+    /// for a type this module declares (one the method's module does not
+    /// know): its body calls that type's instance methods, which compile
+    /// with this module's bodies.
     fn clone_waits_for_module(&self, req: &InstClone) -> bool {
-        self.checker.dict_arity_for(&req.src) > 0 && req.lookup.iter().any(|t| self.ty_declared_here(t))
+        let Some(src) = self.inst_clone_srcs.get(&req.src) else {
+            return false;
+        };
+        let Some(ctx) = self.module_ctxs.get(&src.program) else {
+            return false;
+        };
+        if self.checker.dict_arity_for(&req.src) == 0 {
+            return false;
+        }
+        // The class's type arguments its bounds constrain (`K` of
+        // `impl HashMap<K: Eq + Hash, V>`), from the method's receiver; any
+        // when that is not spelled so.
+        let class = self.checker.resolve_class_key(&src.class).unwrap_or_else(|| src.class.clone());
+        let bounded: Option<Vec<bool>> = self.checker.inherent_method_scheme(&class, &src.method).and_then(|scheme| {
+            let Ty::Fun(recv, _) = &scheme.ty else { return None };
+            let Ty::App(_, args) = crate::typechecking::ty::strip_readonly(recv) else { return None };
+            let vars: HashSet<_> = scheme.constraints.iter().flat_map(|c| c.args.iter().flat_map(crate::typechecking::ty::ftv_ty)).collect();
+            Some(args.iter().map(|a| crate::typechecking::ty::ftv_ty(a).iter().any(|v| vars.contains(v))).collect())
+        });
+        req.lookup.iter().enumerate().any(|(i, t)| {
+            bounded.as_ref().is_none_or(|b| b.get(i).copied().unwrap_or(true)) && !ctx.knows_tys(std::slice::from_ref(t)) && self.ty_declared_here(t)
+        })
     }
 
     /// Whether `ty` names a class or enum the module compiling now declares.

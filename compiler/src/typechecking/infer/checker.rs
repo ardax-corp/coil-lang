@@ -6796,6 +6796,12 @@ impl Checker {
         view(fun_ty, self.trait_readonly_params(class, method))
     }
 
+    /// Inherent method `method` of the class or enum keyed `owner`: its
+    /// scheme.
+    pub fn inherent_method_scheme(&self, owner: &str, method: &str) -> Option<&Scheme> {
+        self.methods.get(owner)?.get(method).map(|(_, scheme)| scheme)
+    }
+
     pub fn typeclass_method_scheme(&self, class: &str, method: &str) -> Option<&Scheme> {
         self.typeclass_method_schemes
             .get(&(class.to_string(), method.to_string()))
