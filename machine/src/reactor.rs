@@ -162,6 +162,9 @@ pub struct Reactor {
     join_parks: AtomicUsize,
     /// Live spare threads started by [`Self::help_off_stack`].
     spares: AtomicUsize,
+    /// The root run panicked and is joining workers. A worker waiting
+    /// on an empty channel can no longer count on a send from main.
+    main_panicked: AtomicBool,
     shutdown: AtomicBool,
     worker_handles: Mutex<Vec<crate::host_threads::Joiner>>,
 }
@@ -187,9 +190,18 @@ impl Reactor {
             join_timeouts: AtomicUsize::new(0),
             join_parks: AtomicUsize::new(0),
             spares: AtomicUsize::new(0),
+            main_panicked: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             worker_handles: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn report_main_panic(&self) {
+        self.main_panicked.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn main_panicked(&self) -> bool {
+        self.main_panicked.load(Ordering::Acquire)
     }
 
     pub fn worker_count(&self) -> usize {

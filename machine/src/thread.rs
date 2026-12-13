@@ -2476,8 +2476,10 @@ fn try_host_recv(heap: &mut Heap, rx: Value) -> Result<Value, ThreadErrorTag> {
         if inner.is_closed() {
             return Err(ThreadErrorTag::Disconnected);
         }
-        if stopping() {
-            // A `signal` stop: the call unwinds as `recv` returns.
+        // A signal stops every run. A panic in main releases only this
+        // run's workers so shutdown can join them (#3332). A worker
+        // already asleep checks again within HELP_SLICE.
+        if stopping() || HOST_STATE.with_borrow(|s| s.as_ref().and_then(|h| h.cpu_reactor.as_ref()).is_some_and(|r| r.main_panicked())) {
             return Err(ThreadErrorTag::Disconnected);
         }
         if inner.waiters.park_current() {
