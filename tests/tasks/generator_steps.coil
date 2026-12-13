@@ -1,0 +1,125 @@
+use tests::assert;
+
+gen fn prompt() -> coroutine<string, int, bool> {
+    let reply = yield "Continue?";
+    let accepted = match reply {
+        Some(n) => n > 0,
+        None => false,
+    };
+    return accepted;
+}
+
+test("a question yields a string and completes with a bool") {
+    let h = prompt();
+    let question = match resume h {
+        GeneratorStep::Yielded(text) => text,
+        GeneratorStep::Returned(_) => panic "missing question",
+    };
+    assert!(question == "Continue?");
+    let answer = match resume h with 1 {
+        GeneratorStep::Yielded(_) => panic "unexpected question",
+        GeneratorStep::Returned(value) => value,
+    };
+    assert!(answer);
+    assert!(done(h));
+}
+
+gen fn zero() {
+    yield 0;
+    return 0;
+}
+
+test("identical payloads have distinct tags") {
+    let h = zero();
+    let item = match resume h {
+        GeneratorStep::Yielded(v) => v,
+        GeneratorStep::Returned(_) => panic "early completion",
+    };
+    let final_value = match resume h {
+        GeneratorStep::Yielded(_) => panic "expected completion",
+        GeneratorStep::Returned(v) => v,
+    };
+    assert!(item == 0 && final_value == 0);
+}
+
+gen fn nullable() -> coroutine<Option<int>, Option<int>, string> {
+    let reply = yield None;
+    let status = match reply {
+        None => "absent",
+        Some(None) => "explicit none",
+        Some(Some(n)) => if n == 0 {
+            "zero"
+        } else {
+            "other"
+        },
+    };
+    return status;
+}
+
+fn status(GeneratorStep<Option<int>, string> step) -> string {
+    return match step {
+        GeneratorStep::Yielded(_) => panic "expected completion",
+        GeneratorStep::Returned(text) => text,
+    };
+}
+
+test("no send, sending None, and sending zero stay distinct") {
+    let a = nullable();
+    let b = nullable();
+    let c = nullable();
+    let item = match resume a {
+        GeneratorStep::Yielded(v) => v,
+        GeneratorStep::Returned(_) => panic "early completion",
+    };
+    assert!(item.is_none());
+    resume b;
+    resume c;
+    assert!(status(resume a) == "absent");
+    assert!(status(resume b with None) == "explicit none");
+    assert!(status(resume c with Some(0)) == "zero");
+}
+
+gen fn numbers() {
+    yield 1;
+    yield 2;
+}
+
+test("fallthrough is a unit return and iteration skips it") {
+    let n = 0;
+    for x in numbers() {
+        n += x;
+    }
+    assert!(n == 3);
+    let g = numbers();
+    resume g;
+    resume g;
+    match resume g {
+        GeneratorStep::Yielded(_) => panic "extra item",
+        GeneratorStep::Returned(_) => {},
+    }
+}
+
+gen fn forward() {
+    let accepted = yield from prompt();
+    return if accepted {
+        2
+    } else {
+        1
+    };
+}
+
+test("a delegator can use its child's return and forward its sends") {
+    let g = forward();
+    resume g;
+    let n = match resume g with 1 {
+        GeneratorStep::Yielded(_) => panic "missing result",
+        GeneratorStep::Returned(v) => v,
+    };
+    assert!(n == 2);
+}
+
+test("the caller can require a particular step") {
+    let g = prompt();
+    assert!((resume g).expect_yield() == "Continue?");
+    assert!(!(resume g).expect_return());
+}
