@@ -1,0 +1,78 @@
+use tests::assert;
+
+gen fn countdown() {
+    yield 2;
+    yield 1;
+    return 0;
+}
+
+test("a single resume reports completion without a separate query") {
+    let h = countdown();
+    let sum = 0;
+    while true {
+        match resume h {
+            GeneratorStep::Yielded(x) => {
+                sum += x;
+            },
+            GeneratorStep::Returned(n) => {
+                assert!(sum == 3 && n == 0);
+                break;
+            },
+        }
+    }
+}
+
+gen fn identical() {
+    yield 0;
+    return 0;
+}
+
+test("a saved step keeps its tag across completion") {
+    let h = identical();
+    let first = resume h;
+    let last = resume h;
+    let a = match first {
+        GeneratorStep::Yielded(n) => n,
+        GeneratorStep::Returned(_) => panic "lost the first tag",
+    };
+    let b = match last {
+        GeneratorStep::Yielded(_) => panic "lost the last tag",
+        GeneratorStep::Returned(n) => n,
+    };
+    assert!(a == 0 && b == 0);
+}
+
+gen fn exchange() -> coroutine<float, int, bool> {
+    let reply = yield -3.25;
+    return match reply {
+        Some(n) => n == 0,
+        None => false,
+    };
+}
+
+test("interleaved handles preserve float bits and distinguish a sent zero") {
+    let a = exchange();
+    let b = exchange();
+    assert!((resume a).expect_yield() == -3.25);
+    assert!((resume b).expect_yield() == -3.25);
+    assert!((resume a with 0).expect_return());
+    assert!(!(resume b).expect_return());
+}
+
+gen fn shared() {
+    yield -17;
+    return 42;
+}
+
+fn first_step() -> GeneratorStep<int, int> {
+    let h = shared();
+    return resume h;
+}
+
+test("one producer supports both escaping and locally matched steps") {
+    let h = shared();
+    let saved = first_step();
+    assert!((resume h).expect_yield() == -17);
+    assert!((resume h).expect_return() == 42);
+    assert!(saved.expect_yield() == -17);
+}
