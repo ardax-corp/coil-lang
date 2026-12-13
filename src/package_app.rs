@@ -127,7 +127,6 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
 /// `cc` links on a Mac ([`framework_link_args`]). Any other is bound when
 /// the program starts, from where the system keeps it, and is an error
 /// when called on a system without it.
-#[cfg(not(target_family = "wasm"))]
 fn links_system_library(target: Target, lib: &str) -> bool {
     use crate::target::Os;
     let named = common::system_library(lib).or_else(|| common::system_library(&machine::dload_request_stem(lib)));
@@ -141,7 +140,6 @@ fn links_system_library(target: Target, lib: &str) -> bool {
 
 /// `-framework NAME` for each macOS framework an `extern` block names, when
 /// the executable links them ([`links_system_library`]).
-#[cfg(not(target_family = "wasm"))]
 fn framework_link_args(target: Target, externs: &[(String, String)]) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     for (lib, _) in externs {
