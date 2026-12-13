@@ -188,12 +188,14 @@ fn a_stop_wakes_a_sleep_and_reaches_other_threads() {
     let src = r#"use signal::{Signal, Action};
 use io::sync::println;
 use clock::sleep_ms;
-use thread::{spawn, join};
+use thread::spawn;
 
 fn busy() -> int {
     defer {
         let _ = println("worker defer");
     }
+    // Let the harness send SIGINT only once both defers are armed.
+    let _ = println("ready");
     let i = 0;
     while i >= 0 {
         i += 1;
@@ -206,8 +208,7 @@ fn main() {
     defer {
         let _ = println("main defer");
     }
-    let t = spawn(busy);
-    let _ = println("ready");
+    let t = spawn(busy)?;
     sleep_ms(60000);
     let _ = println("slept");
 }
