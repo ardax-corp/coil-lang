@@ -6,7 +6,8 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::resolve::{dload_request_stem, is_libc_alias};
+use super::resolve::dload_request_stem;
+use common::is_system_library;
 use super::signature::FfiError;
 
 /// Default-deny integrity check for opening shared libraries.
@@ -14,7 +15,8 @@ use super::signature::FfiError;
 /// Code that `dload`s a stem still needs a matching `--dload-pin` sha256,
 /// unless the stem is `--dload-trusted` (honor-only skip of the hash).
 /// `--allow-dload` is compile-time only. Host [`Self::grant_file`] / [`Self::grant_stem`] remain test-only
-/// and do not restore a first-party exemption. Libc aliases stay denied.
+/// and do not restore a first-party exemption. Libc aliases and the other
+/// system libraries ([`common::SystemLibrary`]) stay denied.
 #[derive(Clone, Debug, Default)]
 pub struct DloadGate {
     hashes_by_stem: HashMap<String, HashSet<[u8; 32]>>,
@@ -48,7 +50,7 @@ impl DloadGate {
     ) -> Self {
         let mut gate = Self::deny_all();
         for (pkg, hex) in native_pins {
-            if is_libc_alias(pkg) {
+            if is_system_library(pkg) {
                 continue;
             }
             if dload_request_stem(pkg) != pkg.as_str() {
@@ -63,7 +65,7 @@ impl DloadGate {
         }
         for stem in trusted {
             let stem = stem.as_ref();
-            if is_libc_alias(stem) {
+            if is_system_library(stem) {
                 continue;
             }
             if dload_request_stem(stem) != stem {
@@ -106,12 +108,13 @@ impl DloadGate {
     /// Stem check before candidate search. Absolute paths use the filename stem.
     pub fn check_request(&self, name: &str) -> Result<String, FfiError> {
         let stem = dload_request_stem(name);
-        // Consumer pins/trusted never grant libc. Host `grant_stem` may, for fixtures.
-        if (is_libc_alias(name) || is_libc_alias(&stem)) && !self.host_unhashed.contains(&stem) {
+        // Consumer pins/trusted never grant libc or another system library
+        // (`--allow-libc` does, at compile time). Host `grant_stem` may, for fixtures.
+        if is_system_library(name) && !self.host_unhashed.contains(&stem) {
             return Err(FfiError::LibraryDenied {
                 name: name.to_string(),
                 stem: stem.clone(),
-                reason: "libc aliases cannot be dloaded".into(),
+                reason: "system libraries cannot be dloaded".into(),
             });
         }
         if self.stem_granted(&stem) {
