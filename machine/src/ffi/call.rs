@@ -69,6 +69,16 @@ impl InvokeContext {
     fn layouts(&self) -> &[CStructLayout] {
         unsafe { std::slice::from_raw_parts(self.struct_layouts, self.struct_layouts_len) }
     }
+
+    /// The struct layouts, not tied to a borrow of `self`, so a call can
+    /// hold them while it borrows the heap through `self` (#3321: copying
+    /// the whole table per struct argument made each call cost O(every
+    /// struct in the program)).
+    fn layouts_for_call<'a>(&self) -> &'a [CStructLayout] {
+        // SAFETY: the runtime keeps its layout table alive and unchanged
+        // for the whole call (the same assumption `layouts` makes).
+        unsafe { std::slice::from_raw_parts(self.struct_layouts, self.struct_layouts_len) }
+    }
 }
 
 fn ffi_type_to_libffi(ty: FfiType, layouts: &[CStructLayout]) -> Result<Type, FfiError> {
@@ -698,15 +708,15 @@ fn copy_struct_arrays_back(ctx: &mut InvokeContext, arrays: &[StructArray], size
     if arrays.is_empty() {
         return Ok(());
     }
-    let layouts: Vec<CStructLayout> = ctx.layouts().to_vec();
+    let layouts: &[CStructLayout] = ctx.layouts_for_call();
     for array in arrays {
         let Some(layout) = layouts.get(array.id as usize) else { continue };
         for i in array.changed() {
             if array.back == StructBack::Record {
-                unpack_struct_into(ctx.heap(), Value::from(array.addr), array.id, &layouts, array.element(i));
+                unpack_struct_into(ctx.heap(), Value::from(array.addr), array.id, layouts, array.element(i));
                 continue;
             }
-            let record = unpack_struct(ctx.heap(), layout, &layouts, array.element(i))?;
+            let record = unpack_struct(ctx.heap(), layout, layouts, array.element(i))?;
             store_struct_element(ctx.heap(), array.addr, i, record);
         }
     }
@@ -938,7 +948,7 @@ pub fn invoke_via_libffi(
             FfiType::Structs(id) | FfiType::ConstStructs(id) | FfiType::StructRef(id) | FfiType::StructMut(id) => {
                 // A packed C array of the records (#3271), or one record by
                 // pointer (#3272), and what goes back after the call.
-                let layouts: Vec<CStructLayout> = ctx.layouts().to_vec();
+                let layouts: &[CStructLayout] = ctx.layouts_for_call();
                 let layout = layouts
                     .get(*id as usize)
                     .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
@@ -951,7 +961,7 @@ pub fn invoke_via_libffi(
                 let mut array = StructArray::new(value.bits(), *id, layout.size, elements.len()).with_back(back);
                 let mut buf = Vec::new();
                 for (k, e) in elements.iter().enumerate() {
-                    pack_struct(ctx.heap(), e, layout, &layouts, &mut buf, &mut lends)?;
+                    pack_struct(ctx.heap(), e, layout, layouts, &mut buf, &mut lends)?;
                     array.element_mut(k).copy_from_slice(&buf);
                 }
                 array.packed();
@@ -960,13 +970,13 @@ pub fn invoke_via_libffi(
                 struct_arrays.push(array);
             }
             FfiType::Struct(id) => {
-                let layouts: Vec<CStructLayout> = ctx.layouts().to_vec();
+                let layouts: &[CStructLayout] = ctx.layouts_for_call();
                 let layout = layouts
                     .get(*id as usize)
                     .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?
                     .clone();
                 let mut buf = Vec::new();
-                pack_struct(ctx.heap(), value, &layout, &layouts, &mut buf, &mut lends)?;
+                pack_struct(ctx.heap(), value, &layout, layouts, &mut buf, &mut lends)?;
                 struct_bufs.push(buf);
                 slots.push(ArgSlot::Struct(struct_bufs.len() - 1));
             }
@@ -1098,12 +1108,12 @@ pub fn invoke_via_libffi(
             Ok(Some(Value::from(ret as u64)))
         }
         FfiType::Struct(id) => {
-            let layouts: Vec<CStructLayout> = ctx.layouts().to_vec();
+            let layouts: &[CStructLayout] = ctx.layouts_for_call();
             let layout = layouts
                 .get(id as usize)
                 .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?
                 .clone();
-            let nbytes = struct_byte_size(&layout, &layouts)?;
+            let nbytes = struct_byte_size(&layout, layouts)?;
             // libffi may write at least a full register; pad the buffer.
             let buf_len = nbytes.max(16);
             let mut ret_buf = vec![0u8; buf_len];
@@ -1119,7 +1129,7 @@ pub fn invoke_via_libffi(
             copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
             copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
             copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            let val = unpack_struct(ctx.heap(), &layout, &layouts, &ret_buf[..nbytes])?;
+            let val = unpack_struct(ctx.heap(), &layout, layouts, &ret_buf[..nbytes])?;
             Ok(Some(val))
         }
     }
