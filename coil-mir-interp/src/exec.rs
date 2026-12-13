@@ -157,6 +157,9 @@ unsafe fn resume(ctx: *mut NativeCtx) -> u64 {
                         let dest = f.blocks[top.block as usize].insts[top.ip as usize].dest();
                         let regs = act.regs.as_mut_ptr().add(top.base);
                         set_word(f, regs, dest, word);
+                        if let MirInst::Yield { missing: Some(flag), .. } = f.blocks[top.block as usize].insts[top.ip as usize] {
+                            set_word(f, regs, flag, (*ctx).ret_hi);
+                        }
                     }
                     run::<false>(&raw mut act)
                 }
@@ -907,12 +910,12 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let w = rt::coil_native_coro_done(ctx, get!(*handle));
                 set_word(f, regs, *dest, w);
             }
-            MirInst::Yield { dest, value, from: true, receive } => {
+            MirInst::Yield { dest, value, from: true, receive, .. } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
                 let mut send = (*act).send.take().unwrap_or(0);
                 let result = loop {
-                    let w = rt::coil_native_resume(ctx, get!(*value), send, 1);
+                    let w = rt::coil_native_resume(ctx, get!(*value), send, u64::from(send != 0));
                     check!();
                     if rt::coil_native_coro_done(ctx, get!(*value)) != 0 {
                         break w;
@@ -924,9 +927,10 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 };
                 set_word(f, regs, *dest, if *receive { result } else { 0 });
             }
-            MirInst::Yield { dest, value, .. } => {
+            MirInst::Yield { dest, value, missing, .. } => {
                 let w = yield_word(act, ctx, regs, get!(*value));
                 check!();
+                if let Some(flag) = missing { set_word(f, regs, *flag, (*ctx).ret_hi); }
                 set_word(f, regs, *dest, w);
             }
             MirInst::ByteScan { .. } | MirInst::VecLoop { .. } => {

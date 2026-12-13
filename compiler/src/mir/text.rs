@@ -349,10 +349,12 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
             }
             Ok(())
         }
-        MirInst::Yield { dest, value, from, receive } => {
+        MirInst::Yield { dest, value, from, receive, missing } => {
             let op = if *from { "yieldfrom" } else { "yield" };
             let recv = if *receive { ".recv" } else { "" };
-            write!(f, "{dest} = {op}{recv} {value}")
+            write!(f, "{dest}")?;
+            if let Some(flag) = missing { write!(f, ", {flag}")?; }
+            write!(f, " = {op}{recv} {value}")
         }
         MirInst::DoneCoro { dest, handle } => write!(f, "{dest} = donecoro {handle}"),
         MirInst::LoadStatic { dest, slot } => write!(f, "{dest} = loadstatic {slot}"),
@@ -593,7 +595,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(MirInst::LaneIndex { dest, dest_hi: hi, dest_more, array, index, shape });
         }
-        if dest_hi.is_some() && !op.starts_with("call.") && !op.starts_with("callind.") && !op.starts_with("host.") {
+        if dest_hi.is_some() && op != "yield.recv" && !op.starts_with("call.") && !op.starts_with("callind.") && !op.starts_with("host.") {
             return Err(ParseError("pair dest is call-only".into()));
         }
         if let Some(rest) = op.strip_prefix("iconst.") {
@@ -776,7 +778,9 @@ impl<'a> Parser<'a> {
             let value = self.value()?;
             let receive = op.ends_with(".recv");
             ensure_ty(types, dest, if op == "yieldfrom.recv" { MirTy::HeapRef } else if receive { MirTy::I64 } else { MirTy::Bool });
+            if let Some(flag) = dest_hi { ensure_ty(types, flag, MirTy::Bool); }
             return Ok(MirInst::Yield {
+                missing: dest_hi,
                 dest,
                 value,
                 from: op.starts_with("yieldfrom"),

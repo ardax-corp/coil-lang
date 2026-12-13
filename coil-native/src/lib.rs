@@ -8793,7 +8793,7 @@ impl<'a> Lower<'a> {
                 self.set(f, *dest, w);
                 self.view_of(f, *dest);
             }
-            MirInst::Yield { dest, value, from: true, receive } => {
+            MirInst::Yield { dest, value, from: true, receive, .. } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
                 let (lp, more, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -8804,7 +8804,8 @@ impl<'a> Lower<'a> {
                 let send = self.b.block_params(lp)[0];
                 let h = self.get(f, *value);
                 let h = self.coerce(h, types::I64);
-                let has = self.b.ins().iconst(types::I64, 1);
+                let has = self.b.ins().icmp_imm_s(IntCC::NotEqual, send, 0);
+                let has = self.b.ins().uextend(types::I64, has);
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
                 let cx = self.cx();
@@ -8836,7 +8837,7 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(exit);
                 self.set_word(f, *dest, if *receive { w } else { zero });
             }
-            MirInst::Yield { dest, value, .. } => {
+            MirInst::Yield { dest, value, missing, .. } => {
                 // The fiber suspends here; the resumer forwards the frame's
                 // words while it is away (they are this call's roots).
                 let v = self.get(f, *value);
@@ -8848,6 +8849,11 @@ impl<'a> Lower<'a> {
                 let call = self.b.ins().call(self.gen_yield, &[cx, v]);
                 self.pop_call(prev);
                 let w = self.b.inst_results(call)[0];
+                if let Some(flag) = missing {
+                    let cx = self.cx();
+                    let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
+                    self.set(f, *flag, hi);
+                }
                 self.epoch_check(roots);
                 // A close unwinds from the yield (`coil_native_yield`).
                 self.bail_on_helper();

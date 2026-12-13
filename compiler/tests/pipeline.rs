@@ -5914,3 +5914,16 @@ fn main() {
     // `fail` and `SharedBuffer::get`'s out-of-range panic.
     assert_eq!(calls, 2, "{body}");
 }
+
+#[test]
+fn scalar_generator_replies_do_not_allocate_options() {
+    let src = include_str!("../../examples/perf/coro_send.coil");
+    let compiled = compile(&mut test_pipeline(), src).expect("scalar generator replies");
+    assert!(compiled.insts("total").any(|i| matches!(i, MirInst::Yield { missing: Some(_), .. })));
+    for name in ["main", "total"] {
+        assert!(
+            !compiled.insts(name).any(|i| matches!(i, MirInst::Alloc { kind: MirAllocKind::Enum { .. }, .. })),
+            "unexpected step or reply allocation in {name}"
+        );
+    }
+}

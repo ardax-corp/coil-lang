@@ -1061,6 +1061,8 @@ pub const RESUME_RETRY: u64 = 2;
 pub const RESUME_CLOSE: u64 = 3;
 /// Unwind from it: a task cancelled.
 pub const RESUME_CANCEL: u64 = 4;
+/// Resume a parked yield without an explicit reply.
+pub(crate) const RESUME_MISSING: u64 = 5;
 
 /// A call that stopped at a yield or a wait with its frames on the heap, for
 /// an engine that keeps them there (the interpreter): what a fiber is where
@@ -1164,7 +1166,9 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
     if let Some((state, word, how)) = resume {
         ctx.resume = state;
         ctx.resume_word = word;
-        ctx.resume_how = how;
+        // A parked yield completes with the same pair as a fiber yield.
+        ctx.ret_hi = u64::from(how == RESUME_MISSING);
+        ctx.resume_how = if how == RESUME_MISSING { RESUME_VALUE } else { how };
     }
     ctx.entry_data = entry.data as u64;
     // SAFETY: the driver keeps the code for the whole run.
@@ -3300,7 +3304,7 @@ pub unsafe extern "C" fn coil_native_resume(ctx: *mut NativeCtx, handle: u64, se
     // SAFETY: the context's heap is the machine's.
     let refused = match unsafe { &*c.heap }.find_object_by_addr(handle) {
         Some(crate::Object::Coroutine(gc)) if gc.as_ref().state == crate::CoroState::Done => Some("resumed after completion"),
-        Some(crate::Object::Coroutine(gc)) if has_send != 0 && send != 0 && !gc.as_ref().started => Some("cannot send before the first yield"),
+        Some(crate::Object::Coroutine(gc)) if has_send != 0 && !gc.as_ref().started => Some("cannot send before the first yield"),
         Some(crate::Object::Coroutine(_)) => None,
         _ => Some("resumed invalid coroutine handle"),
     };
@@ -3529,7 +3533,8 @@ pub unsafe extern "C" fn coil_native_yield(ctx: *mut NativeCtx, value: u64) -> u
         c.bail = BAIL_PANIC;
         return 0;
     }
-    send
+    c.ret_hi = u64::from(send.is_none());
+    send.unwrap_or_default()
 }
 
 thread_local! {
@@ -3542,15 +3547,15 @@ thread_local! {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn gen_suspend(ctx: *mut NativeCtx, value: u64) -> u64 {
-    let y = GEN_YIELDER.get().cast::<corosensei::Yielder<u64, (u64, usize)>>();
+fn gen_suspend(ctx: *mut NativeCtx, value: u64) -> Option<u64> {
+    let y = GEN_YIELDER.get().cast::<corosensei::Yielder<Option<u64>, (u64, usize)>>();
     assert!(!y.is_null(), "a yield outside a generator's fiber");
     // SAFETY: the running generator fiber set its yielder.
     unsafe { (*y).suspend((value, ctx as usize)) }
 }
 
 #[cfg(target_family = "wasm")]
-fn gen_suspend(_ctx: *mut NativeCtx, _value: u64) -> u64 {
+fn gen_suspend(_ctx: *mut NativeCtx, _value: u64) -> Option<u64> {
     unreachable!("no generator fibers on wasm")
 }
 
@@ -3564,7 +3569,7 @@ thread_local! {
 /// send it a word, a yield gives back the yielded word and the parked
 /// call's context, and it returns the body's outcome.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) type GenCoro = corosensei::Coroutine<u64, (u64, usize), NativeOutcome, corosensei::stack::DefaultStack>;
+pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, usize), NativeOutcome, corosensei::stack::DefaultStack>;
 
 /// The native side of a generator whose body runs natively: owned by its
 /// `ObjCoroutine` while it is suspended (`gen_fiber.rs`).
