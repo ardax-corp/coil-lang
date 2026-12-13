@@ -1,0 +1,71 @@
+// @flags --define coil_gate_on --define coil_gate_level=3
+// `comptime if` keeps the items of the first branch whose condition holds
+// for the build target and drops the others before anything resolves them:
+// an untaken branch may name functions and modules that do not exist.
+use target;
+use target::{defined, value as define_value};
+use tests::assert;
+
+comptime if target::family() == "windows" {
+    fn separator() -> string {
+        return "\\";
+    }
+} else if target::family() == "unix" || target::family() == "wasm" {
+    fn separator() -> string {
+        return "/";
+    }
+} else {
+    fn separator() -> string {
+        return no_such_function();
+    }
+}
+
+comptime if target::os() == "an-os-that-is-not" {
+    use no::such::module;
+
+    fn never() -> int {
+        return module::value();
+    }
+}
+
+comptime if defined("coil_gate_on") && define_value("coil_gate_level") == "3" {
+    const LEVEL: int = 3;
+} else {
+    const LEVEL: int = 0;
+}
+
+test("a top-level comptime if keeps the taken branch's items") {
+    let sep = separator();
+    assert!(sep == "/" || sep == "\\");
+    assert!(LEVEL == 3);
+}
+
+test("a statement comptime if splices into the body") {
+    let n = 1;
+    comptime if target::pointer_width() == 64 || target::pointer_width() == 32 {
+        let m = n + 1;
+    } else {
+        let m = undefined_value;
+    }
+    assert!(m == 2);
+}
+
+test("target calls are literals anywhere") {
+    let width = target::pointer_width();
+    assert!(width == 32 || width == 64);
+    assert!(target::endian() == "little" || target::endian() == "big");
+    assert!(!defined("coil_gate_off"));
+    assert!(define_value("coil_gate_missing") == "");
+}
+
+test("nested comptime if") {
+    let picked = 0;
+    comptime if !defined("coil_gate_off") {
+        comptime if defined("coil_gate_on") {
+            picked = 2;
+        } else {
+            picked = 1;
+        }
+    }
+    assert!(picked == 2);
+}

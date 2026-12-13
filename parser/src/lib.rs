@@ -2478,6 +2478,7 @@ impl<'pratt> Pratt<'pratt> {
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
         choice((
+            self.comptime_if(stmt.clone(), expr.clone()),
             self.break_(),
             self.continue_(),
             self.for_(stmt.clone(), expr.clone()),
@@ -2819,6 +2820,7 @@ impl<'pratt> Pratt<'pratt> {
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
         let stmt = self.statement();
+        let expr = self.expr();
 
         // `enum_decl` is registered before `variable()` (which lives
         // inside `stmt`) so a leading `enum` keyword is not
@@ -2830,7 +2832,7 @@ impl<'pratt> Pratt<'pratt> {
         //  - `trait_impl_for_block` (`impl Trait for T` / `impl Trait<A,B> for T`)
         //    is the only trait-instance form.
         //  - `impl_block` is inherent impls only (`impl Cell`, `impl Cell<T>`).
-        choice((
+        let base = choice((
             self.static_decl(),
             self.class(),
             self.typeclass_decl(stmt.clone()),
@@ -2853,6 +2855,11 @@ impl<'pratt> Pratt<'pratt> {
             self.orphan_doc_comment(),
             stmt.clone(),
         ))
+        .boxed();
+        // `comptime if` bodies hold declarations, so it recurses into this
+        // parser. Only it sits inside `recursive`, with the rest boxed once:
+        // wrapping the whole choice grew the crate by about a tenth.
+        recursive(move |decl| choice((self.comptime_if(decl, expr.clone()), base.clone())))
     }
 
     /// `test("description") { … }` — harness test case declaration.
@@ -2887,6 +2894,63 @@ impl<'pratt> Pratt<'pratt> {
             .ignore_then(self.block(stmt))
             .map_with(|body, e| (e.span(), Box::new(Expression::ComptimeBlock(body))))
             .labelled("comptime block")
+    }
+
+    /// `comptime if COND { … } else if COND { … } else { … }`, each body
+    /// a list of `item`s: declarations at the top level, statements in a
+    /// body. An `Expression::ComptimeIf` of `Branch`es, as `If` holds.
+    fn comptime_if<
+        T: Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>>
+            + Clone
+            + 'pratt,
+        E: Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>>
+            + Clone
+            + 'pratt,
+    >(
+        &self,
+        item: T,
+        expr: E,
+    ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
+    {
+        // Boxed: the item and expression parsers are large generic types, and
+        // this form is spliced into both the statement and declaration
+        // choices, so unboxed it multiplies the parser crate's code size.
+        let item = item.boxed();
+        let expr = expr.boxed();
+        let body = item
+            .repeated()
+            .collect::<Vec<_>>()
+            .map_with(output!(Block))
+            .delimited_by(op!('{'), op!('}'))
+            .labelled("block `{ ... }`");
+        let chain = recursive(|chain| {
+            keyword!("if")
+                .ignore_then(expr.clone().labelled("condition"))
+                .then(body.clone())
+                .then(
+                    keyword!("else")
+                        .ignore_then(choice((
+                            chain.map(Err),
+                            body.clone().map(Ok),
+                        )))
+                        .or_not(),
+                )
+                .map_with(|((cond, then), els), e| {
+                    let mut branches: Vec<Output<'pratt>> =
+                        vec![(e.span(), Box::new(Expression::Branch(Some(cond), then)))];
+                    match els {
+                        Some(Err(more)) => branches.extend::<Vec<Output<'pratt>>>(more),
+                        Some(Ok(body)) => branches.push((body.0, Box::new(Expression::Branch(None, body)))),
+                        None => {}
+                    }
+                    branches
+                })
+        });
+        keyword!("comptime")
+            .ignore_then(chain)
+            .map_with(|branches, e| (e.span(), Box::new(Expression::ComptimeIf(branches))))
+            .labelled("comptime if")
+            .boxed()
     }
 
     /// `type Name = T;` — type alias declaration.

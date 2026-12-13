@@ -462,6 +462,41 @@ fn main() {
 }
 ```
 
+`comptime if COND { … } else if COND { … } else { … }` compiles only the
+branch whose condition holds for the build target. The condition reads the
+`target` module (`target::os()`, `target::arch()`, `target::family()`,
+`target::env()`, `target::pointer_width()`, `target::endian()`,
+`target::defined("name")`, `target::value("name")`) with literals, `==`,
+`!=`, `&&`, `||`, `!` and parentheses. At the top level the branches hold
+declarations; in a body, statements. The taken branch's items take the
+`comptime if`'s place, with no scope of their own; the other branches must
+parse, but nothing in them is resolved or checked, so they may use what only
+another target has. The facts are the compiler's host unless `coil package
+--target` names another triple; `--define name[=value]` sets the names.
+
+```coil
+use target;
+
+comptime if target::family() == "windows" {
+    fn separator() -> string {
+        return "\\";
+    }
+} else {
+    fn separator() -> string {
+        return "/";
+    }
+}
+
+fn main() {
+    comptime if target::defined("verbose") {
+        let level = 2;
+    } else {
+        let level = 0;
+    }
+    let s = separator();
+}
+```
+
 ## enum
 
 Declares a sum type: a value is exactly one of its variants.

@@ -792,7 +792,7 @@ impl RawCli {
                         crate::package_app::Emit::Lib => format!("lib{stem}.a"),
                     }
                 });
-                CliArgs {
+                let mut cli = CliArgs {
                     debug_level: debug.level(),
                     ..cli_from(
                         Command::Package {
@@ -811,7 +811,12 @@ impl RawCli {
                         grants,
                         roots.root,
                     )
+                };
+                // `comptime if` decides for the target the package is for.
+                if !target.is_host() {
+                    cli.host_grants.target = Some(target.triple.to_string());
                 }
+                cli
             }
             Some(RawCommand::Natives {
                 action: NativesAction::Dump {

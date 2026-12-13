@@ -831,6 +831,10 @@ impl<'s> Formatter<'s> {
             Expression::Program(items) => self.fmt_program(items),
 
             Expression::If(branches) => self.fmt_if(branches),
+            Expression::ComptimeIf(branches) => {
+                self.push_str("comptime ");
+                self.fmt_if(branches);
+            }
             Expression::Branch(cond, body) => {
                 if let Some(c) = cond {
                     self.push_str("if ");
@@ -1696,13 +1700,25 @@ impl<'s> Formatter<'s> {
             Expression::Statement(s) => self.fmt_statement_line(s),
             other => {
                 let tail = is_last && !self.src.is_empty() && !self.semicolon_after(item.0);
-                let semi = stmt_needs_semicolon(other) && !tail;
+                let semi = stmt_needs_semicolon(other) && !tail && !self.closes_with_brace(item.0);
                 self.with_trailing(usize::from(semi), |f| f.fmt_expression(other));
                 if semi {
                     self.push_str(";");
                 }
             }
         }
+    }
+
+    /// Whether the source of the node at `span` ends with `}` and no `;`
+    /// follows: an item (`fn`, `class`, `extern "c" { … }`) in a `comptime
+    /// if` body, which takes none, or a block-like statement written
+    /// without one. Gaining a `;` would not parse in the first case.
+    fn closes_with_brace(&self, span: SimpleSpan) -> bool {
+        if self.src.is_empty() || self.semicolon_after(span) {
+            return false;
+        }
+        let end = self.content_end(span);
+        end > 0 && self.src.as_bytes().get(end - 1) == Some(&b'}')
     }
 
     /// Whether the source has a `;` ending the node at `span`.
@@ -2218,6 +2234,7 @@ impl<'s> Formatter<'s> {
                 f.newline();
             }
         });
+        self.write_indent();
         self.push_str("};");
     }
 
@@ -3151,6 +3168,7 @@ fn stmt_needs_semicolon(expr: &Expression<'_>) -> bool {
         expr,
         Expression::ExprStatement(_)
             | Expression::If(_)
+            | Expression::ComptimeIf(_)
             | Expression::Block(_)
             | Expression::Loop { .. }
             | Expression::IfLet { .. }
@@ -3163,6 +3181,9 @@ fn stmt_needs_semicolon(expr: &Expression<'_>) -> bool {
             | Expression::Use { .. }
             | Expression::AssocTypeDecl { .. }
             | Expression::AssocTypeDef { .. }
+            | Expression::ExternStruct(_)
+            // Ends in `}`: an item, not a statement (in a `comptime if` body).
+            | Expression::ExternBlock { .. }
     )
 }
 
@@ -3241,6 +3262,15 @@ mod tests {
     fn comptime_block_round_trips() {
         let src = "use gen::adder;\n\ncomptime {\n    let n = 40;\n    return adder(\"f\", n);\n}\n\nfn main() {}\n";
         assert_eq!(format_source(src).unwrap(), src);
+    }
+
+    /// `extern` blocks and structs in a `comptime if` body stay items: no
+    /// `;` after the block's `}`.
+    #[test]
+    fn comptime_if_keeps_extern_items() {
+        let src = "comptime if target::os() == \"linux\" {\n    extern struct P {\n        x: int32,\n    };\n\n    extern \"c\" {\n        fn labs(int x) -> int;\n    }\n\n    fn s() -> string {\n        return \"/\";\n    }\n\n    // A note.\n    fn f() -> int {\n        return labs(-1);\n    }\n} else {\n    fn f() -> int {\n        return 1;\n    }\n}\n";
+        assert_eq!(format_source(src).unwrap(), src);
+        round_trip(src);
     }
 
     #[test]

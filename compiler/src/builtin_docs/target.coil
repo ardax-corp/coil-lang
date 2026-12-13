@@ -1,0 +1,111 @@
+// Doc stubs for the builtin `target` module (hover docs; never compiled).
+//
+// Each call is a fact of the build target, decided while compiling: the
+// compiler's own host, or the triple `coil package --target` names, and the
+// names `--define` sets. A call becomes the literal it names; in a
+// `comptime if` condition it picks which branch is compiled.
+
+/// Returns the operating system the program is built for: `"linux"`,
+/// `"macos"`, `"windows"`, `"freebsd"` or `"wasi"`.
+///
+/// # Examples
+///
+/// ```
+/// use target;
+/// comptime if target::os() == "windows" {
+///     let separator = "\\";
+/// } else {
+///     let separator = "/";
+/// }
+/// ```
+fn os() -> string {}
+
+/// Returns the CPU architecture the program is built for: `"x86_64"`,
+/// `"aarch64"`, `"wasm32"`, ….
+///
+/// # Examples
+///
+/// ```
+/// use target;
+/// # use tests::assert;
+/// assert!(target::arch() != "");
+/// ```
+fn arch() -> string {}
+
+/// Returns the target family: `"unix"` (Linux, macOS, the BSDs),
+/// `"windows"` or `"wasm"`.
+///
+/// # Examples
+///
+/// ```
+/// use target;
+/// comptime if target::family() == "unix" {
+///     let shell = "/bin/sh";
+/// }
+/// ```
+fn family() -> string {}
+
+/// Returns the C environment of the target: `"gnu"`, `"musl"`, `"msvc"`,
+/// or `""` when the triple names none (macOS, wasm).
+///
+/// # Examples
+///
+/// ```
+/// use target;
+/// comptime if target::env() == "musl" {
+///     let static_libc = true;
+/// }
+/// ```
+fn env() -> string {}
+
+/// Returns the width of a pointer on the target, in bits: `64` or `32`.
+///
+/// # Examples
+///
+/// ```
+/// use target;
+/// # use tests::assert;
+/// let width = target::pointer_width();
+/// assert!(width == 64 || width == 32);
+/// ```
+fn pointer_width() -> int {}
+
+/// Returns the byte order of the target: `"little"` or `"big"`.
+///
+/// # Examples
+///
+/// ```
+/// use target;
+/// # use tests::assert;
+/// assert!(target::endian() == "little" || target::endian() == "big");
+/// ```
+fn endian() -> string {}
+
+/// Returns whether `--define NAME` (or `--define NAME=VALUE`) was given.
+/// `name` must be a string literal.
+///
+/// # Examples
+///
+/// ```
+/// use target;
+/// comptime if target::defined("trace_io") {
+///     let tracing = true;
+/// } else {
+///     let tracing = false;
+/// }
+/// ```
+fn defined(string name) -> bool {}
+
+/// Returns the value `--define NAME=VALUE` gave `name`: `""` when the name
+/// was defined without a value or not at all. `name` must be a string
+/// literal.
+///
+/// # Examples
+///
+/// ```
+/// use target;
+/// # use tests::assert;
+/// let level = target::value("log_level");
+/// assert!(level == "" || level != "");
+/// ```
+fn value(string name) -> string {}

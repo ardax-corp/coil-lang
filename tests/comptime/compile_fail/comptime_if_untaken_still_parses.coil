@@ -1,0 +1,8 @@
+// @expected E0001 — an untaken branch is skipped, but it must still parse.
+use target;
+
+comptime if target::os() == "an-os-that-is-not" {
+    fn broken( {
+}
+
+fn main() {}

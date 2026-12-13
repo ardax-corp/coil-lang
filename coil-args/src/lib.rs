@@ -243,6 +243,10 @@ pub struct HostGrantFlags {
     /// program again, and report which changed
     #[arg(long = "comptime-refresh")]
     pub comptime_refresh: bool,
+    /// Define NAME for `comptime if` (repeatable): `target::defined("NAME")`
+    /// is true and `target::value("NAME")` is VALUE (or "")
+    #[arg(long = "define", value_name = "NAME[=VALUE]", action = clap::ArgAction::Append)]
+    pub define: Vec<String>,
 }
 
 /// Parse grant and compile-time limit flags from `words` (a test file's
@@ -299,6 +303,7 @@ impl HostGrantFlags {
             || self.comptime_cache.is_some()
             || self.comptime_offline
             || self.comptime_refresh
+            || !self.define.is_empty()
     }
 
     /// The `--comptime-read` / `-write` / `-env` / `-net` grants.
@@ -346,6 +351,7 @@ impl HostGrantFlags {
         }
         grants.dload_pins.extend(extra.dload_pins);
         grants.dload_trusted.extend(extra.dload_trusted);
+        grants.defines.extend(extra.defines);
         grants.comptime = ComptimeLimits {
             steps: steps.unwrap_or(limits.steps),
             heap_bytes: mem.map_or(limits.heap_bytes, |m| m << 20),
@@ -381,6 +387,8 @@ impl HostGrantFlags {
                 refresh: self.comptime_refresh,
                 replay: false,
             },
+            defines: self.define.iter().map(|d| compiler::target_gate::parse_define(d)).collect(),
+            target: None,
         };
         if self.allow_all {
             grants.grant_all();

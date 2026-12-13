@@ -1,0 +1,6 @@
+// @expected E0156 — `target::pointer_width()` is an int, not a string.
+use target;
+
+comptime if target::pointer_width() == "64" {
+    fn main() {}
+}

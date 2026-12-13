@@ -18081,6 +18081,8 @@ impl Checker {
             }
             // Expanded before this runs; its body is the expansion program's.
             Expression::ComptimeBlock(_) => {}
+            // Decided right after parsing (`target_gate`).
+            Expression::ComptimeIf(_) => {}
 
             Expression::Branch(cond, body) => {
                 if let Some(c) = cond {

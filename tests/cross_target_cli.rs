@@ -94,6 +94,40 @@ fn an_object_for_every_cross_target() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `comptime if` decides for the package's `--target`, not for the host:
+/// each target compiles only its own branch (the others name nothing).
+#[test]
+fn comptime_if_decides_for_the_package_target() {
+    let dir = temp_dir("comptime_if");
+    let none = dir.join("no-kits");
+    let entry = dir.join("gated.coil");
+    std::fs::write(
+        &entry,
+        "use target;\n\
+         comptime if target::os() == \"windows\" && target::env() == \"gnu\" {\n    fn main() { windows_only(); }\n    fn windows_only() {}\n\
+         } else if target::os() == \"macos\" && target::arch() == \"aarch64\" {\n    fn main() { mac_only(); }\n    fn mac_only() {}\n\
+         } else {\n    fn main() { not_defined_anywhere(); }\n}\n",
+    )
+    .unwrap();
+    for (triple, ok) in [("x86_64-pc-windows-gnu", true), ("aarch64-apple-darwin", true), ("x86_64-unknown-linux-musl", false)] {
+        let out = dir.join(format!("{triple}.o"));
+        let o = isolated(&dir, &none)
+            .arg("package")
+            .arg(&entry)
+            .arg("-o")
+            .arg(&out)
+            .args(["--target", triple, "--emit", "obj"])
+            .output()
+            .expect("spawn coil package");
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.success(), ok, "{triple}: {stderr}");
+        if !ok {
+            assert!(stderr.contains("not_defined_anywhere"), "{triple}: {stderr}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A link for another target without its kit says where kits are looked
 /// for and how to get one; `--no-aot` needs the kit's runner the same way.
 #[test]

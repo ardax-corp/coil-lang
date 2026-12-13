@@ -1420,6 +1420,8 @@ where
         }
         // Expanded before this runs; its body is the expansion program's.
         Expression::ComptimeBlock(_) => {}
+        // Decided right after parsing (`target_gate`).
+        Expression::ComptimeIf(_) => {}
         Expression::TypeApp { args, .. } => {
             for arg in args {
                 f(arg);
