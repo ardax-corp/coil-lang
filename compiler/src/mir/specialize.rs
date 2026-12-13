@@ -153,7 +153,7 @@ fn asks(value: Option<&std::ffi::OsStr>) -> bool {
 /// Debug builds, and any build under `COIL_MIR_VERIFY`, verify the MIR
 /// after each pass, so a pass that breaks SSA is named where it does
 /// instead of surfacing as a bad emit (#1869).
-fn check_after(func: &crate::mir::MirFunc, pass: &str) {
+pub(super) fn check_after(func: &crate::mir::MirFunc, pass: &str) {
     if cfg!(debug_assertions) || verify_asked() {
         verify_or_panic(func, pass);
     }

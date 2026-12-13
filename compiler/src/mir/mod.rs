@@ -71,6 +71,7 @@ pub use range_fold::range_fold;
 mod native_alloc;
 pub use native_alloc::{AllocCall, alloc_call};
 mod native_capture;
+mod generator_protocol;
 pub mod coverage;
 pub mod native_expand;
 pub use frame_words::{allocates, barrier_pairs, heap_word, is_generator, numeric, opaque_words, pointer_words, root_handles, scalar, ty_of, used_params, word_kind, maybe_obj_words};

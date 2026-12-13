@@ -8344,6 +8344,20 @@ impl<'a> Lower<'a> {
                 continue;
             }
             self.lower_inst(f, inst, covered, None, viewed, edge_bound)?;
+            // A successful resume validated and rooted this handle. Snapshot
+            // its tag before another call can advance it. The payload already
+            // arrived in the return register.
+            if let MirInst::ResumeCoro { handle, .. } = inst
+                && let Some(MirInst::DoneCoro { dest, handle: queried }) = blk.insts.get(ii + 1)
+                && handle == queried
+            {
+                let h = self.get(f, *handle);
+                let state = self.b.ins().load(types::I8, MemFlagsData::trusted(), h, machine::CORO_STATE_OFFSET);
+                let done = self.b.ins().icmp_imm_s(IntCC::Equal, state, machine::CoroState::Done as i64);
+                let word = self.b.ins().uextend(types::I64, done);
+                self.set(f, *dest, word);
+                ii += 1;
+            }
             ii += 1;
         }
         self.at(None);

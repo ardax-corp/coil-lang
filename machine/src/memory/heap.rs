@@ -1960,12 +1960,17 @@ pub type RefEnum = Gc<ObjEnum>;
 pub type RefLibrary = Gc<ObjLibrary>;
 pub type RefCoroutine = Gc<ObjCoroutine>;
 
+/// State byte read by native code immediately after a successful resume.
+pub const CORO_STATE_OFFSET: i32 =
+    (std::mem::offset_of!(GcData<ObjCoroutine>, data) + std::mem::offset_of!(ObjCoroutine, state)) as i32;
+
 /// Lifecycle of a heap-allocated coroutine.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoroState {
     /// Created but never resumed, or suspended at a `yield`.
     Suspended,
-    /// Body returned; further `resume` is a no-op (returns default).
+    /// Body returned. Further resumes panic.
     Done,
 }
 
