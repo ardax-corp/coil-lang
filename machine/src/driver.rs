@@ -734,7 +734,10 @@ impl<'a> Driver<'a> {
             return true;
         }
         let mode = crate::memory::early_free_mode();
-        if !self.rt.finalizer_by_type.is_empty() && mode == crate::memory::EarlyFreeMode::Free {
+        // A strategy that frees nothing still runs the `drop`s a scope's
+        // end owes, and gives no memory back.
+        let frees = self.rt.heap.memory().frees();
+        if !self.rt.finalizer_by_type.is_empty() && (mode == crate::memory::EarlyFreeMode::Free || !frees) {
             let Some(drops) = self.rt.heap.early_drops(v, deep, &|_| false) else {
                 return true;
             };
@@ -742,7 +745,7 @@ impl<'a> Driver<'a> {
                 return false;
             }
         }
-        if mode != crate::memory::EarlyFreeMode::Off {
+        if frees && mode != crate::memory::EarlyFreeMode::Off {
             self.rt.heap.free_early(v, deep, mode == crate::memory::EarlyFreeMode::Check, &|_| false);
         }
         true

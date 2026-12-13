@@ -108,6 +108,7 @@ fn run_on(rt: &mut Runtime, job: Job) {
         // The job's own heap (#2908): values cross to and from it by
         // pointer (B2.3).
         rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+        rt.heap.owned_mut().set_memory(program.memory);
         rt.heap.owned_mut().publish_for_threads();
         rt.live_threads = Arc::clone(&live_threads);
         rt.reactor = Arc::clone(&reactor);

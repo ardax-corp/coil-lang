@@ -142,6 +142,7 @@ fn runtime_for(program: &ThreadProgram, start: NativeStart) -> Runtime {
     }
     Arc::make_mut(&mut rt.ffi.struct_layouts).extend(start.struct_layouts);
     rt.heap.set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+    rt.heap.set_memory(program.memory);
     crate::collect::STATIC_KINDS.with_borrow_mut(|k| *k = Arc::clone(&program.static_word_kinds));
     rt.statics = vec![Value::default(); program.static_slot_count as usize];
     rt.program_strings = Arc::clone(&program.strings);
