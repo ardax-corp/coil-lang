@@ -106,15 +106,11 @@ impl IoReactor {
         // Short slices keep help responsive without spinning.
         const SLICE: Duration = Duration::from_millis(1);
         loop {
+            // A deadline already past still gets one zero-time look, so a
+            // zero timeout is a non-blocking check, not a sure `TimedOut`.
             let slice = match deadline {
                 None => Some(SLICE),
-                Some(end) => {
-                    let now = Instant::now();
-                    if now >= end {
-                        return Err(IoErrorTag::TimedOut);
-                    }
-                    Some((end - now).min(SLICE))
-                }
+                Some(end) => Some(end.saturating_duration_since(Instant::now()).min(SLICE)),
             };
             match poll_one(handle, interest, slice) {
                 Ok(()) => return Ok(()),
