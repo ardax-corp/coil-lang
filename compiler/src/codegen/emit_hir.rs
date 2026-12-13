@@ -5555,8 +5555,11 @@ impl Compiler {
         if !known(&key) && !self.namespace.is_empty() && !key.contains("::") {
             key = format!("{}::{}", self.namespace, key);
         }
-        // An `extern` function; a C variadic passes per-call type tags.
-        if let Some((lib, func)) = self.lookup_extern_runtime(&key) {
+        // Extern lookup falls back to the bare name for module bindings.
+        // Never let that fallback override a resolved Coil body (#3322).
+        if !known(&key)
+            && let Some((lib, func)) = self.lookup_extern_runtime(&key)
+        {
             // The declaration says: the checker's set names only the
             // current module's externs, by their bare name, so a module's
             // own call (`m::f`) would miss it (#3317).
