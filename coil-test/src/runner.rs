@@ -1167,9 +1167,11 @@ fn run_pipeline(config: &ReportConfig, options: &TestOptions, reporter: Box<dyn 
     if let Some(on) = options.auto_par {
         pipeline.set_auto_par(on);
     }
-    // Every file sets it: the strategy is this thread's, and the thread
-    // compiles other files too.
-    pipeline.set_memory(options.memory.unwrap_or_default());
+    // The flag, when given; each compile then sets this thread's strategy
+    // from it or from the file's `#[memory(...)]` on `fn main`.
+    if let Some(memory) = options.memory {
+        pipeline.set_memory(memory);
+    }
     pipeline.set_host_grants(options.grants.clone());
     // Same search path CI passes with `--root`: examples and a sibling
     // coil-stdlib checkout, when those directories exist.
