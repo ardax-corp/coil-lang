@@ -4277,6 +4277,17 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
     }
 }
 
+/// A `mem::raw` native native code makes in place ([`Lower::lower_raw_mem`])
+/// with its arity. `copy` stays a runtime call (`memmove`).
+fn raw_mem_op(native_id: u16, args: usize) -> bool {
+    match native_id {
+        common::MEM_LOAD8_ID | common::MEM_LOAD16_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID => args == 1,
+        common::MEM_STORE8_ID | common::MEM_STORE16_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID => args == 2,
+        common::MEM_CAS64_ID => args == 3,
+        _ => false,
+    }
+}
+
 /// A `prelude::num` native ([`Lower::lower_num_op`]) with its arity.
 fn num_op(native_id: u16, args: usize) -> bool {
     match native_id {
@@ -8793,7 +8804,7 @@ impl<'a> Lower<'a> {
                 self.set(f, *dest, w);
                 self.view_of(f, *dest);
             }
-            MirInst::Yield { dest, value, from: true, receive } => {
+            MirInst::Yield { dest, value, from: true, receive, .. } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
                 let (lp, more, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -8804,7 +8815,8 @@ impl<'a> Lower<'a> {
                 let send = self.b.block_params(lp)[0];
                 let h = self.get(f, *value);
                 let h = self.coerce(h, types::I64);
-                let has = self.b.ins().iconst(types::I64, 1);
+                let has = self.b.ins().icmp_imm_s(IntCC::NotEqual, send, 0);
+                let has = self.b.ins().uextend(types::I64, has);
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
                 let cx = self.cx();
@@ -8836,7 +8848,7 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(exit);
                 self.set_word(f, *dest, if *receive { w } else { zero });
             }
-            MirInst::Yield { dest, value, .. } => {
+            MirInst::Yield { dest, value, missing, .. } => {
                 // The fiber suspends here; the resumer forwards the frame's
                 // words while it is away (they are this call's roots).
                 let v = self.get(f, *value);
@@ -8848,6 +8860,11 @@ impl<'a> Lower<'a> {
                 let call = self.b.ins().call(self.gen_yield, &[cx, v]);
                 self.pop_call(prev);
                 let w = self.b.inst_results(call)[0];
+                if let Some(flag) = missing {
+                    let cx = self.cx();
+                    let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
+                    self.set(f, *flag, hi);
+                }
                 self.epoch_check(roots);
                 // A close unwinds from the yield (`coil_native_yield`).
                 self.bail_on_helper();
@@ -9732,6 +9749,11 @@ impl<'a> Lower<'a> {
             }
             MirInst::HostInvoke { dest, dest_hi: None, native_id: common::HASH_COMBINE_ID, args, .. } if args.len() == 2 => {
                 self.lower_hash_combine(f, *dest, args);
+            }
+            // `mem::raw` (memory strategies, step 1): the load, store or
+            // atomic itself.
+            MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } if raw_mem_op(*native_id, args.len()) => {
+                self.lower_raw_mem(f, *native_id, *dest, args);
             }
             // `prelude::num` (#3275): the instruction itself.
             MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } if num_op(*native_id, args.len()) => {
@@ -12335,6 +12357,49 @@ impl<'a> Lower<'a> {
     /// cells address never changes while the object lives, so its load may
     /// move out of a loop (#3204). A `float32` element is its `f32` in the
     /// cells and its `f64` word in a register.
+    /// A `mem::raw` op ([`raw_mem_op`]) as its instruction: a load
+    /// (zero-extended), a store of the low bytes, or a sequentially
+    /// consistent compare-and-swap or add of the word. The address is the
+    /// program's: nothing says what it aliases, so the flags are plain.
+    fn lower_raw_mem(&mut self, f: &MirFunc, native_id: u16, dest: ValueId, args: &[ValueId]) {
+        let m = MemFlagsData::new();
+        let ops: Vec<_> = args
+            .iter()
+            .map(|&a| {
+                let v = self.get(f, a);
+                self.coerce(v, types::I64)
+            })
+            .collect();
+        let at = ops[0];
+        let unit = |this: &mut Self| this.b.ins().iconst(types::I64, 0);
+        let out = match native_id {
+            common::MEM_LOAD8_ID => self.b.ins().uload8(types::I64, m, at, 0),
+            common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, m, at, 0),
+            common::MEM_LOAD32_ID => self.b.ins().uload32(m, at, 0),
+            common::MEM_LOAD64_ID => self.b.ins().load(types::I64, m, at, 0),
+            common::MEM_STORE8_ID => {
+                self.b.ins().istore8(m, ops[1], at, 0);
+                unit(self)
+            }
+            common::MEM_STORE16_ID => {
+                self.b.ins().istore16(m, ops[1], at, 0);
+                unit(self)
+            }
+            common::MEM_STORE32_ID => {
+                self.b.ins().istore32(m, ops[1], at, 0);
+                unit(self)
+            }
+            common::MEM_STORE64_ID => {
+                self.b.ins().store(m, ops[1], at, 0);
+                unit(self)
+            }
+            common::MEM_CAS64_ID => self.b.ins().atomic_cas(m, at, ops[1], ops[2]),
+            common::MEM_FETCH_ADD64_ID => self.b.ins().atomic_rmw(types::I64, m, AtomicRmwOp::Add, at, ops[1]),
+            _ => unreachable!("not a mem::raw op"),
+        };
+        self.set(f, dest, out);
+    }
+
     fn lower_cells_op(&mut self, f: &MirFunc, op: CellsOp, dest: ValueId, args: &[ValueId]) {
         let t = MemFlagsData::trusted();
         let arg = |this: &mut Self, i: usize| {

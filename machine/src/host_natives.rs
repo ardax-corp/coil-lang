@@ -270,6 +270,8 @@ host_groups! {
     82 => |o, r| push_wiring(o, r, crate::num_ops::NUM_WIRING);
     // Append-only after them: `io::wait_fd` / `io::wait_handle` (8.55).
     83 => |o, r| push_io_wait_raw(o, r);
+    // Append-only after them: `mem::raw` (8.60).
+    84 => |o, r| push_wiring(o, r, crate::raw_mem::RAW_MEM_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1430,7 +1432,9 @@ mod tests {
         assert_eq!(names.get(261).map(String::as_str), Some(common::NUM_SQRT_NATIVE));
         assert_eq!(names.get(266).map(String::as_str), Some(common::NUM_MUL_FITS_NATIVE));
         assert_eq!(names.get(267).map(String::as_str), Some(common::IO_WAIT_FD_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::IO_WAIT_HANDLE_NATIVE));
+        assert_eq!(names.get(268).map(String::as_str), Some(common::IO_WAIT_HANDLE_NATIVE));
+        assert_eq!(names.get(269).map(String::as_str), Some(common::MEM_LOAD8_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::MEM_COPY_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1931,7 +1935,11 @@ mod tests {
             registrations.get(end + 131).map(|(n, _)| n.as_str()),
             Some(common::IO_WAIT_FD_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 133);
+        assert_eq!(
+            registrations.get(end + 133).map(|(n, _)| n.as_str()),
+            Some(common::MEM_LOAD8_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 144);
     }
 
     #[test]

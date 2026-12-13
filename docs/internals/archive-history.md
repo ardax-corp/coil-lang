@@ -327,12 +327,24 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
-Minor 58 (memory strategies, step 0 of `memory-strategy.md`) adds
+Minor 60 (raw memory, step 1 of `memory-strategy.md`) appends host natives
+**269** to **279**, the `mem::raw` module: `load8` / `load16` / `load32` /
+`load64`, `store8` / `store16` / `store32` / `store64`, `cas64`,
+`fetch_add64` and `copy`, each through an address held as an `int`. Native
+code lowers each to its instruction; the MIR interpreter calls the host
+forms. A module that names them needs `--allow-memory`. An 8.59 archive loads
+unchanged.
+
+Minor 59 (memory strategies, step 0 of `memory-strategy.md`) adds
 `ArchivedProgram::memory`, the memory strategy the bodies were compiled for
 (`common::MemoryStrategy::code`: **0** reference counts, **1** none, which
 counts and frees nothing). The runtime runs the program under it, and refuses
 an archive whose code it does not know. The rkyv layout of the program
-changes, so an 8.57 archive no longer decodes: rebuild it.
+changes, so an 8.58 archive no longer decodes: rebuild it.
+
+Minor 58 adds MIR instruction tag 67 for a receiving yield with a scalar
+payload and a separate missing-reply bit. Existing tags and MIR section
+version 31 stay unchanged.
 
 Minor 57 adds a receiving `yield from`. The existing MIR Yield fields now
 allow both `from` and `receive` with a heap-reference destination for the

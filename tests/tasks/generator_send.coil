@@ -1,0 +1,68 @@
+use tests::assert;
+
+gen fn replies() -> coroutine<int, int, int> {
+    let a = yield 4;
+    let b = yield 5;
+    let c = yield 6;
+    let first = match a {
+        Some(n) => n,
+        None => panic "missing first",
+    };
+    let second = match b {
+        Some(_) => panic "extra reply",
+        None => 7,
+    };
+    return first + second + match c {
+        Some(n) => n,
+        None => panic "missing last",
+    };
+}
+
+test("reply presence survives later suspensions") {
+    let h = replies();
+    assert!((resume h).expect_yield() == 4);
+    assert!((resume h with 0).expect_yield() == 5);
+    assert!((resume h).expect_yield() == 6);
+    assert!((resume h with -10).expect_return() == -3);
+}
+
+gen fn floats() -> coroutine<int, float, float> {
+    let reply = yield 0;
+    return match reply {
+        Some(x) => x,
+        None => 42.0,
+    };
+}
+
+test("floating point replies retain their bits") {
+    let h = floats();
+    resume h;
+    assert!((resume h with -1.25).expect_return() == -1.25);
+    let g = floats();
+    resume g;
+    assert!((resume g with 0.0).expect_return() == 0.0);
+    let a = floats();
+    resume a;
+    assert!((resume a).expect_return() == 42.0);
+}
+
+gen fn flags() -> coroutine<int, bool, int> {
+    let reply = yield 1;
+    return match reply {
+        Some(v) => if v {
+            1
+        } else {
+            0
+        },
+        None => -1,
+    };
+}
+
+test("false and no reply have different tags") {
+    let a = flags();
+    let b = flags();
+    resume a;
+    resume b;
+    assert!((resume a with false).expect_return() == 0);
+    assert!((resume b).expect_return() == -1);
+}

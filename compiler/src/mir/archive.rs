@@ -250,6 +250,7 @@ const I_SET_FIELD_OWNED_FROM: u8 = 65;
 /// A `VecLoop` that stops at a lane that would trap (`stop`, archive 8.35,
 /// #2860): tag 40's layout, then `stop`.
 const I_VEC_LOOP_STOP: u8 = 66;
+const I_YIELD_SCALAR: u8 = 67;
 
 const FFI_OPS: [MirFfiOp; 4] = [MirFfiOp::Load, MirFfiOp::Declare, MirFfiOp::Invoke, MirFfiOp::Addr];
 /// Deepest lane / vector expression tree a reader takes (a corrupt section
@@ -844,7 +845,14 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.v(*dest);
             w.v(*handle);
         }
-        MirInst::Yield { dest, value, from, receive } => {
+        MirInst::Yield { dest, value, from, receive, missing } => {
+            if let Some(flag) = missing {
+                w.u8(I_YIELD_SCALAR);
+                w.v(*dest);
+                w.v(*value);
+                w.v(*flag);
+                return;
+            }
             w.u8(I_YIELD);
             w.v(*dest);
             w.v(*value);
@@ -1364,7 +1372,8 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
         I_RC_DEC => MirInst::RcDec { dest: r.v()?, src: r.v()?, guard: r.opt_v()? },
         I_RESUME => MirInst::ResumeCoro { dest: r.v()?, handle: r.v()?, send: r.opt_v()? },
         I_DONE => MirInst::DoneCoro { dest: r.v()?, handle: r.v()? },
-        I_YIELD => MirInst::Yield { dest: r.v()?, value: r.v()?, from: r.u8()? != 0, receive: r.u8()? != 0 },
+        I_YIELD_SCALAR => MirInst::Yield { dest: r.v()?, value: r.v()?, missing: Some(r.v()?), from: false, receive: true },
+        I_YIELD => MirInst::Yield { missing: None, dest: r.v()?, value: r.v()?, from: r.u8()? != 0, receive: r.u8()? != 0 },
         I_FFI => {
             let (op, operand) = (r.pick(&FFI_OPS, "FFI op")?, r.u32()?);
             MirInst::Ffi { op, operand, dest: r.v()?, args: r.vs()? }

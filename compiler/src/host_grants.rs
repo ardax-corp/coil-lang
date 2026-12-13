@@ -22,6 +22,10 @@ pub struct HostGrants {
     /// `extern "c"` blocks (`--allow-libc`): C library functions, which
     /// reach past every other grant. Never part of `--allow-all`.
     pub allow_libc: bool,
+    /// Raw memory, `mem::raw` (`--allow-memory [MODULE]`): `""` for every
+    /// module, else a module and the modules under it. Reaches past every
+    /// other grant, so never part of `--allow-all`.
+    pub allow_memory: Vec<String>,
     /// Open files for reading, inspect the file system (`--allow-read`).
     pub allow_read: bool,
     /// Open files for writing, create / remove / rename (`--allow-write`).
@@ -294,6 +298,13 @@ impl HostGrants {
         self.allow_dload
             .iter()
             .any(|s| common::dload_request_stem(s) == key)
+    }
+
+    /// Whether code in `module` may name `mem::raw` (`--allow-memory`).
+    pub fn allows_memory(&self, module: &str) -> bool {
+        self.allow_memory.iter().any(|m| {
+            m.is_empty() || module == m || module.strip_prefix(m.as_str()).is_some_and(|rest| rest.starts_with("::"))
+        })
     }
 
     /// Append an FFI lookup directory (not a dload grant).

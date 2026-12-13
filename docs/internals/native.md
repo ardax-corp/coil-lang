@@ -528,18 +528,30 @@ snapshots the tag immediately at resume, so a saved step remains valid
 across later resumes. Native code reads the validated handle's state
 byte directly for an adjacent resume and tag read.
 
-An escaping handle, a step needed as an object, delegation or an unsupported
-payload keeps the boxed convention for the entire entry. The send side
-uses the same `Option<S>` representation in both conventions.
+The two directions specialize independently. An escaping handle or
+delegation keeps the general convention. A step needed as an object
+can still have an unboxed reply, and a boxed reply can still accompany
+a scalar step.
 
 A `for` checks completion before extracting a yielded item. Delegation forwards
 the child's yielded steps unchanged. When the child finishes, a receiving
 `yield from` reads the return payload from its completion step.
 
-The first resume starts the body without sending a value. Later resumes carry
-`Some(value)` for an explicit send. For a plain resume the runtime passes
-a null word and MIR constructs `None` if the option layout needs an object.
-This distinguishes a missing reply from a sent zero or a sent `None`.
+The first resume starts the body without sending a value. Later resumes
+deliver `Some(value)` for an explicit send and `None` for a plain resume.
+When every sender supplies a fresh scalar `Some` or no reply, and each
+receiving yield only tests the tag or projects the scalar, MIR removes
+both the sender's allocation and the receiver's `None` construction.
+A two-result `yield.recv` receives the raw word and a missing-reply bit.
+Fibers carry `Option<u64>` across suspension. Parked frames distinguish
+a missing reply when resuming the call. Both paths deliver the bit in
+`NativeCtx.ret_hi`, so sending zero, false or a zero float is unambiguous.
+
+When the option itself escapes or contains an object, the general path
+still uses the option layout and fills in `None` for a missing reply.
+A sent `None` remains distinct from an absent reply. See
+[`coro_send.coil`](../../examples/perf/coro_send.coil) for a loop alternating
+explicit and absent replies.
 Open generic generators still use per-type clones at ground calls, including
 method calls and calls past the clone budget (#2738, #2748).
 
