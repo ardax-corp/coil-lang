@@ -399,7 +399,7 @@ impl BodyBuilder {
                     }
                     // `f(mut place)` of an extern's `mut S` parameter: C
                     // writes the struct back into that record (#3272).
-                    HirKind::Call { callee: Callee::Named { name, .. }, args } if checker.is_extern_fn(name) => {
+                    HirKind::Call { callee: Callee::Named { name, .. }, args } if checker.is_extern_fn(name) || checker.is_imported_extern_with_mut(name) => {
                         for (i, &a) in args.iter().enumerate() {
                             if self.mut_marks.contains(&a) && checker.is_extern_mut_param(name, i) {
                                 consumed.insert(a);

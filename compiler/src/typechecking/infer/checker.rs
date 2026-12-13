@@ -278,11 +278,15 @@ impl Checker {
             yield_receives_used: false,
             c_structs: Vec::new(),
             pre_registered_c_structs: Vec::new(),
+            c_structs_this_module: HashSet::new(),
+            imported_c_structs: HashMap::new(),
             extern_fns: HashSet::new(),
             extern_variadic: HashSet::new(),
             extern_variadic_nfixed: HashMap::new(),
             extern_const_bytes: HashMap::new(),
             extern_mut_params: HashMap::new(),
+            extern_mut_params_by_key: HashMap::new(),
+            imported_extern_mut_params: HashMap::new(),
             extern_fn_types: HashMap::new(),
             extern_callbacks: HashMap::new(),
             module_extern_callbacks: HashMap::new(),
@@ -1729,7 +1733,9 @@ impl Checker {
         self.field_value_calls_by_span.clear();
         self.static_method_values_by_span.clear();
         self.bare_patterns_by_span.clear();
-        self.c_structs.clear();
+        // `extern struct`s stay for later modules, which name them through
+        // `use` (their ids index one table for the whole program).
+        self.c_structs_this_module.clear();
         self.extern_fns.clear();
         self.extern_variadic.clear();
         self.extern_variadic_nfixed.clear();
@@ -1794,6 +1800,8 @@ impl Checker {
         self.import_locals.clear();
         self.imported_enum_keys.clear();
         self.imported_class_keys.clear();
+        self.imported_c_structs.clear();
+        self.imported_extern_mut_params.clear();
         self.local_defs.clear();
         self.def_ids_by_node.clear();
         self.in_bounds_index.clear();
@@ -4292,7 +4300,16 @@ impl Checker {
     /// Whether parameter `index` of `extern` `name` is a `mut S` (#3272):
     /// its `mut place` argument is the record C writes back into.
     pub(crate) fn is_extern_mut_param(&self, name: &str, index: usize) -> bool {
-        self.extern_mut_params.get(name).is_some_and(|ps| ps.contains(&index))
+        self.extern_mut_params
+            .get(name)
+            .or_else(|| self.imported_extern_mut_params.get(name))
+            .is_some_and(|ps| ps.contains(&index))
+    }
+
+    /// Whether `name` is another module's `extern` function with a `mut S`
+    /// parameter, under its `use` name.
+    pub(crate) fn is_imported_extern_with_mut(&self, name: &str) -> bool {
+        !self.extern_fns.contains(name) && self.imported_extern_mut_params.contains_key(name)
     }
 
     /// Whether parameter `index` of `extern` `name` is a callback.
@@ -4384,6 +4401,9 @@ impl Checker {
                     .filter(|(_, t)| self.ffi_type_tag_from_output(t).map(|(tag, _)| tag) == Some(common::tag::STRUCT_MUT))
                     .map(|(i, _)| i)
                     .collect();
+                if !mut_params.is_empty() {
+                    self.extern_mut_params_by_key.insert(self.qualify_module_name(decl.name), mut_params.clone());
+                }
                 self.extern_mut_params.insert(decl.name.to_string(), mut_params);
                 if !const_bytes.is_empty() {
                     let entry = self.extern_const_bytes.entry(decl.name.to_string()).or_default();
@@ -4502,7 +4522,7 @@ impl Checker {
     /// place` (C writes the struct back into that record), and `mut` on any
     /// other parameter borrows nothing.
     fn check_extern_mut_args(&mut self, name: &str, args: &[Output]) {
-        let muts = self.extern_mut_params.get(name).cloned().unwrap_or_default();
+        let muts = self.extern_mut_params.get(name).or_else(|| self.imported_extern_mut_params.get(name)).cloned().unwrap_or_default();
         for (i, arg) in args.iter().enumerate() {
             let place = match unwrap_expr_wrappers(arg).1.as_ref() {
                 Expression::Call { name, args: Some(a) } if matches!(name.1.as_ref(), Expression::Identifier("__mut")) && a.len() == 1 => Some(&a[0]),
@@ -6519,7 +6539,7 @@ impl Checker {
             }
         };
 
-        if self.extern_fns.contains(ident.as_str()) {
+        if self.extern_fns.contains(ident.as_str()) || self.is_imported_extern_with_mut(&ident) {
             self.check_extern_mut_args(&ident, args.as_deref().unwrap_or(&[]));
         }
         // C-varargs extern: accept `>= nfixed` args; only unify the fixed prefix.
@@ -14406,11 +14426,14 @@ impl Checker {
         None
     }
 
+    /// The id of the `extern struct` `name` names here: this module's own,
+    /// another module's under its `use` name, or one by its qualified name.
     pub fn c_struct_id(&self, name: &str) -> Option<u32> {
-        self.c_structs
-            .iter()
-            .position(|s| s.name == name)
-            .map(|i| i as u32)
+        let find = |key: &str| self.c_structs.iter().position(|s| s.key == key).map(|i| i as u32);
+        let own = self.qualify_module_name(name);
+        find(&own)
+            .or_else(|| self.imported_c_structs.get(name).and_then(|key| find(key)))
+            .or_else(|| if name.contains("::") { find(name) } else { None })
     }
 
     pub fn c_structs(&self) -> &[CStructDef] {
@@ -17001,6 +17024,10 @@ impl Checker {
                     self.type_aliases[0].insert(local, ty);
                 } else if let Some(def) = self.qualified_generic_aliases.get(&fqn).cloned() {
                     self.generic_aliases.insert(local, def);
+                } else if self.c_structs.iter().any(|d| d.key == fqn) {
+                    self.imported_c_structs.insert(local, fqn);
+                } else if let Some(ps) = self.extern_mut_params_by_key.get(&fqn).cloned() {
+                    self.imported_extern_mut_params.insert(local, ps);
                 } else if self.enum_tags.contains_key(&fqn) {
                     self.imported_enum_keys.insert(local, fqn);
                 } else if self.classes.contains_key(&fqn) {
@@ -17318,7 +17345,8 @@ impl Checker {
         use common::encode_tag_operand;
         let Expression::ExternStruct(decl) = expr.1.as_ref() else { return };
         let span = expr.0.into_range();
-        if self.c_structs.iter().any(|s| s.name == decl.name) {
+        let key = self.qualify_module_name(decl.name);
+        if !self.c_structs_this_module.insert(key.clone()) {
             self.messages.push(Message::error(
                 ErrorCode::GenericTypeError,
                 format!("Duplicate extern struct `{}`", decl.name),
@@ -17359,10 +17387,17 @@ impl Checker {
                 }
                 let _ = self.infer(fty);
             }
-            self.c_structs.push(CStructDef {
+            let def = CStructDef {
                 name: decl.name.to_string(),
+                key: key.clone(),
                 fields,
-            });
+            };
+            // A later check of the same module (comptime, a re-check)
+            // redeclares it in place, so its id stays.
+            match self.c_structs.iter().position(|d| d.key == key) {
+                Some(i) => self.c_structs[i] = def,
+                None => self.c_structs.push(def),
+            }
         }
     }
 

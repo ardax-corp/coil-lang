@@ -722,6 +722,12 @@ pub struct Checker {
     /// Top-level `extern struct`s registered before the main walk, which
     /// then skips them.
     pre_registered_c_structs: Vec<String>,
+    /// The keys of the `extern struct`s this module's check declared (a
+    /// second one of a key is an error; one from an earlier check of the
+    /// module is redeclared in place).
+    c_structs_this_module: HashSet<String>,
+    /// `use m::{S}` of another module's `extern struct`: local name to key.
+    imported_c_structs: HashMap<String, String>,
 
     /// Functions declared in `extern` blocks: a `Vec<T>` param there
     /// also takes a fixed `[T; N]`, passed as the same pointer.
@@ -740,6 +746,12 @@ pub struct Checker {
     /// Per extern fn: the indices of its `mut S` parameters (#3272), whose
     /// arguments are written `mut place`.
     extern_mut_params: HashMap<String, Vec<usize>>,
+    /// Every module's `extern` functions with a `mut S` parameter, by
+    /// qualified name, for the modules that `use` them.
+    extern_mut_params_by_key: HashMap<String, Vec<usize>>,
+    /// `use m::{f}` of another module's `extern` function with a `mut S`
+    /// parameter: local name to those parameters.
+    imported_extern_mut_params: HashMap<String, Vec<usize>>,
     /// The `extern fn(...)` C function pointer types (#3272), by the name
     /// their `Ty::Con` carries (their signature as written).
     extern_fn_types: HashMap<String, ExternFnSig>,
@@ -895,7 +907,11 @@ pub struct ExternFnSig {
 /// C-layout struct registered via `extern struct Name { ... }`.
 #[derive(Clone, Debug)]
 pub struct CStructDef {
+    /// The C name (`Vec2`), as `--emit` headers declare it.
     pub name: String,
+    /// The module-qualified name (`geom::Vec2`; bare in the entry file):
+    /// another module names the struct through it (`use geom::{Vec2}`).
+    pub key: String,
     pub fields: Vec<(String, u32)>,
 }
 
