@@ -3841,6 +3841,11 @@ fn main() { return; }
     }
 
     #[test]
+    fn hidden_bindings_round_trip() {
+        stable("/// Limit.\n#[doc(hidden)]\nconst LIMIT: int = 4;\n\n#[doc(hidden)]\nstatic let COUNT: int = 0;\n");
+    }
+
+    #[test]
     fn static_decl_and_fixed_array_types_round_trip() {
         stable("static let hits: int = 0;\n\nfn sum3([int; 3] xs) -> int {\n    return xs[0];\n}\n");
     }
