@@ -760,6 +760,7 @@ impl Compiler {
                         .map(|ty| ty.to_string())
                         .collect::<Vec<_>>()
                         .join("_");
+                    self.note_tag_eq_instance(class, &arg_tys, methods);
                     for method in methods {
                         if let Some(method_name) = Self::impl_method_name(method) {
                             let fqn = format!("{}__{}__{}", class, ty_part, method_name);
@@ -793,6 +794,7 @@ impl Compiler {
             let class = self.checker.impl_trait_key(class);
             let arg_tys: Vec<Ty> = args.iter().map(|arg| self.codegen_instance_head_ty(arg)).collect();
             let ty_part = arg_tys.iter().map(|ty| ty.to_string()).collect::<Vec<_>>().join("_");
+            self.note_tag_eq_instance(class, &arg_tys, methods);
             for method in methods {
                 if let Some(method_name) = Self::impl_method_name(method) {
                     let fqn = format!("{}__{}__{}", class, ty_part, method_name);
@@ -802,6 +804,38 @@ impl Compiler {
                     self.reserve_function_entry(fqn);
                 }
             }
+        }
+    }
+
+    /// Note `impl Eq for E` in [`Self::tag_eq_enums`] when `E` is an enum
+    /// whose variants all carry nothing and its `eq` is the derived one:
+    /// `match a { E::V => match b { E::V => true, default => false }, …,
+    /// default => false }` with an arm for each variant, and `ne` (when
+    /// written) `!(a == b)`. Its `==` then holds exactly when the tags are
+    /// equal.
+    fn note_tag_eq_instance(&mut self, class: &str, arg_tys: &[Ty], methods: &[Output]) {
+        let [Ty::Con(key)] = arg_tys else {
+            return;
+        };
+        if class != "Eq" || self.tag_eq_enums.contains(key) {
+            return;
+        }
+        let Some(variants) = self.checker.enum_variants(key) else {
+            return;
+        };
+        if variants.is_empty() || variants.iter().any(|(_, _, payload)| !payload.is_empty()) {
+            return;
+        }
+        let short = key.rsplit("::").next().unwrap_or(key);
+        let names: Vec<&str> = variants.iter().map(|(name, _, _)| name.as_str()).collect();
+        let method = |name: &str| {
+            methods
+                .iter()
+                .filter_map(Self::impl_method_fn)
+                .find(|f| matches!(f.1.as_ref(), Expression::Function { name: n, .. } if *n == name))
+        };
+        if method("eq").is_some_and(|f| derived_unit_eq(f, short, &names)) && method("ne").is_none_or(derived_ne) {
+            self.tag_eq_enums.insert(key.clone());
         }
     }
 
@@ -9387,3 +9421,99 @@ fn pure_static_inits(checker: &crate::typechecking::infer::Checker, hir: &crate:
 #[cfg(test)]
 #[path = "lib.tests.rs"]
 mod tests;
+
+/// Whether function `f` is the derived `eq` of an enum `short` whose
+/// variants, `variants`, all carry nothing ([`Compiler::note_tag_eq_instance`]).
+fn derived_unit_eq(f: &Output, short: &str, variants: &[&str]) -> bool {
+    use parser::ast::{Pattern, PatternPayload};
+    let Some((a, b, m)) = two_param_return(f) else {
+        return false;
+    };
+    let is_ident = |e: &Output, n: &str| matches!(peel(e).1.as_ref(), Expression::Identifier(x) if *x == n);
+    let is_bool = |e: &Output, v: bool| matches!(peel(e).1.as_ref(), Expression::Bool(x) if *x == v);
+    // `E::V` with nothing bound, as the pattern of variant `V`.
+    fn unit_variant<'a>(p: &Pattern<'a>, short: &str) -> Option<&'a str> {
+        match p {
+            Pattern::Constructor { enum_name, variant_name, payload: PatternPayload::Unit } if *enum_name == short => Some(variant_name),
+            _ => None,
+        }
+    }
+    let Expression::Match { scrutinee, arms } = m.1.as_ref() else {
+        return false;
+    };
+    let Some((last, arms)) = arms.split_last() else {
+        return false;
+    };
+    if !is_ident(scrutinee, a) || !matches!(last.pattern.1, Pattern::Default) || !is_bool(&last.body, false) || arms.len() != variants.len() {
+        return false;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for arm in arms {
+        let Some(v) = unit_variant(&arm.pattern.1, short) else {
+            return false;
+        };
+        let Expression::Match { scrutinee, arms: inner } = peel(&arm.body).1.as_ref() else {
+            return false;
+        };
+        let [same, other] = inner.as_slice() else {
+            return false;
+        };
+        if seen.contains(&v)
+            || !variants.contains(&v)
+            || !is_ident(scrutinee, b)
+            || unit_variant(&same.pattern.1, short) != Some(v)
+            || !is_bool(&same.body, true)
+            || !matches!(other.pattern.1, Pattern::Default)
+            || !is_bool(&other.body, false)
+        {
+            return false;
+        }
+        seen.push(v);
+    }
+    true
+}
+
+/// `e` past the nodes that only wrap one expression: a statement, an
+/// expression statement, parentheses, a one-item group or block.
+fn peel<'a, 'b>(mut e: &'b Output<'a>) -> &'b Output<'a> {
+    loop {
+        e = match e.1.as_ref() {
+            Expression::Statement(inner) | Expression::Expr(inner) | Expression::Group(inner) => inner,
+            Expression::Fragment(items) | Expression::Block(items) if items.len() == 1 => &items[0],
+            _ => return e,
+        };
+    }
+}
+
+/// Function `f`'s two parameters and the expression its body only
+/// returns (`fn f(T a, T b) -> R { return e; }`).
+fn two_param_return<'a, 'b>(f: &'b Output<'a>) -> Option<(&'a str, &'a str, &'b Output<'a>)> {
+    let Expression::Function { args, body: Some(body), .. } = f.1.as_ref() else {
+        return None;
+    };
+    let Expression::Fragment(params) = args.1.as_ref() else {
+        return None;
+    };
+    let [a, b] = params.as_slice() else {
+        return None;
+    };
+    let (Expression::Argument { name: a, is_rest: false, .. }, Expression::Argument { name: b, is_rest: false, .. }) = (a.1.as_ref(), b.1.as_ref()) else {
+        return None;
+    };
+    let Expression::Return(e) = peel(body).1.as_ref() else {
+        return None;
+    };
+    Some((a, b, peel(e)))
+}
+
+/// Whether function `f` is the derived `ne`: `!(a == b)`.
+fn derived_ne(f: &Output) -> bool {
+    let Some((a, b, e)) = two_param_return(f) else {
+        return false;
+    };
+    let Expression::LogicalNot(inner) = e.1.as_ref() else {
+        return false;
+    };
+    let is_ident = |e: &Output, n: &str| matches!(peel(e).1.as_ref(), Expression::Identifier(x) if *x == n);
+    matches!(peel(inner).1.as_ref(), Expression::Eq(l, r) if is_ident(l, a) && is_ident(r, b))
+}
