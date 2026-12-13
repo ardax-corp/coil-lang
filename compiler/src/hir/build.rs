@@ -2540,6 +2540,30 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             // typed it (#2472), and takes the last arm.
             E::Access(recv, method) if matches!(name.1.as_ref(), E::Access(..)) => {
                 let mut recv = self.expr(b, recv);
+                // Expose an immediate step projection to the same lowering
+                // as an explicit match. A shared generic method would need
+                // to reconstruct the enum just to take it apart again.
+                if args.is_empty() && matches!(b.body.expr(recv).kind, HirKind::Resume { .. })
+                    && let Some(Ty::App(head, slots)) = self.ty_at(b, recv)
+                    && matches!(head.as_ref(), Ty::Con(n) if n == "GeneratorStep")
+                    && let [item, result] = slots.as_slice()
+                    && let Some((variant, ty, message)) = match *method {
+                        "expect_yield" => Some(("Yielded", item, "expected a yield, generator finished")),
+                        "expect_return" => Some(("Returned", result, "expected completion, generator yielded")),
+                        _ => None,
+                    }
+                    && matches!(ty, Ty::Con(n) if matches!(n.as_str(), "int" | "bool" | "float"))
+                {
+                    let span = span_of(node);
+                    let local = b.temp("payload", Some(ty.clone()));
+                    let pat = self.variant_pat("GeneratorStep", variant, HirPatFields::Tuple(vec![HirPat::Bind(local)]));
+                    let body = self.synth(b, span, HirKind::Local(local), Some(ty.clone()));
+                    let text = self.synth(b, span, HirKind::Lit(Lit::Str(message.into())), Some(coil_ty::string()));
+                    let kind = HirKind::Builtin { op: Builtin::Panic { explicit: true }, args: vec![text] };
+                    let panic = self.synth(b, span, kind, Some(coil_ty::never()));
+                    let arms = vec![HirArm { pat, body }, HirArm { pat: HirPat::Wild, body: panic }];
+                    return self.emit(b, node, HirKind::Match { scrutinee: recv, arms });
+                }
                 let mut args = self.exprs(b, args);
                 let mut stmts = self.named_args_in_source_order(b, span_of(node), &mut args);
                 // The receiver still runs first: one that is not a plain

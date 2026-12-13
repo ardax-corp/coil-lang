@@ -80,6 +80,7 @@ pub fn peek_native_capture() -> Vec<NativeBody> {
 fn finished(mut bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
     if !raw {
         super::wide_ret::wide_call_twins(&mut bodies);
+        super::generator_protocol::specialize(&mut bodies);
     }
     super::native_expand::apply_all(bodies.iter_mut().map(|b| &mut b.mir));
     // Frames own their words (reference counts plan step 4); a tail call
