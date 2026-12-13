@@ -55,6 +55,19 @@ test("a wait returns once input is there") {
     close(listener)?;
 }
 
+test("a zero timeout reports input that is already there") {
+    let pair = connected_pair()?;
+    let (client, server, listener) = (pair[0], pair[1], pair[2]);
+    let fd = server.fd()?;
+    write(client, to_bytes("x"))?;
+    wait_fd(fd, 5000)?;
+    // A non-blocking look: the byte is still unread.
+    wait_fd(fd, 0)?;
+    close(client)?;
+    close(server)?;
+    close(listener)?;
+}
+
 test("a task parks on the wait while another writes") {
     let pair = connected_pair()?;
     let (client, server, listener) = (pair[0], pair[1], pair[2]);

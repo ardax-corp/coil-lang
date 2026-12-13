@@ -106,15 +106,11 @@ impl IoReactor {
         // Short slices keep help responsive without spinning.
         const SLICE: Duration = Duration::from_millis(1);
         loop {
+            // A deadline already past still gets one zero-time look, so a
+            // zero timeout is a non-blocking check, not a sure `TimedOut`.
             let slice = match deadline {
                 None => Some(SLICE),
-                Some(end) => {
-                    let now = Instant::now();
-                    if now >= end {
-                        return Err(IoErrorTag::TimedOut);
-                    }
-                    Some((end - now).min(SLICE))
-                }
+                Some(end) => Some(end.saturating_duration_since(Instant::now()).min(SLICE)),
             };
             match poll_one(handle, interest, slice) {
                 Ok(()) => return Ok(()),
@@ -628,6 +624,22 @@ mod tests {
             Some(Duration::from_millis(50)),
         )
         .expect("socket with data should be readable");
+        drop(r);
+        drop(w);
+    }
+
+    /// A zero timeout still looks once: ready input is reported, not
+    /// `TimedOut` (`io::wait_fd(fd, 0)` as a non-blocking check).
+    #[test]
+    fn wait_fd_helping_zero_timeout_sees_ready_data() {
+        let (r, mut w) = tcp_pair();
+        w.write_all(b"x").expect("write");
+        let io = IoReactor::new();
+        // Let the byte arrive before the zero-time look.
+        io.wait_fd(wait_of(&r), Interest::Readable, Some(Duration::from_secs(5)))
+            .expect("socket with data should be readable");
+        io.wait_fd_helping(wait_of(&r), Interest::Readable, Some(Duration::ZERO), || {})
+            .expect("a zero timeout must still see ready data");
         drop(r);
         drop(w);
     }
