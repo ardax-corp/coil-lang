@@ -270,7 +270,7 @@ host_groups! {
     82 => |o, r| push_wiring(o, r, crate::num_ops::NUM_WIRING);
     // Append-only after them: `io::wait_fd` / `io::wait_handle` (8.55).
     83 => |o, r| push_io_wait_raw(o, r);
-    // Append-only after them: `mem::raw` (8.59).
+    // Append-only after them: `mem::raw` (8.60).
     84 => |o, r| push_wiring(o, r, crate::raw_mem::RAW_MEM_WIRING);
 }
 

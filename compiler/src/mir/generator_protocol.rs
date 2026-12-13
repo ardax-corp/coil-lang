@@ -4,7 +4,7 @@
 
 use super::frame_words::ty_of;
 use super::func::MirFunc;
-use super::inst::{MirAllocKind, MirCastKind, MirConst, MirInst, Terminator, ValueId};
+use super::inst::{MirAllocKind, MirCastKind, MirCmpOp, MirConst, MirInst, Terminator, ValueId};
 use super::native_capture::NativeBody;
 use super::ty::MirTy;
 
@@ -27,9 +27,9 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
                 kind: MirAllocKind::Coro { target },
                 ..
             } = inst
-                && let Some(plan) = Consumer::analyze(f, *dest)
+                && local_resumes(f, *dest).is_some()
             {
-                consumers.entry(*target).or_insert_with(Vec::new).push((i, *dest, plan));
+                consumers.entry(*target).or_insert_with(Vec::new).push((i, *dest));
             }
         }
     }
@@ -46,13 +46,34 @@ pub(super) fn specialize(bodies: &mut [NativeBody]) {
         if let Some(target) = bodies[i].entry
             && let Some(sites) = consumers.remove(&target)
             && sites.len() == references[&target]
-            && let Some(mir) = producer(&bodies[i].mir)
         {
-            super::specialize::check_after(&mir, "generator producer");
-            bodies[i].mir = mir;
-            for (j, h, plan) in sites {
-                plan.apply(&mut bodies[j].mir, h);
-                super::specialize::check_after(&bodies[j].mir, "generator consumer");
+            // The two directions are independent. An escaping step may
+            // still have a scalar reply and vice versa.
+            if let Some(plans) = sites.iter().map(|&(j, h)| sends(&bodies[j].mir, h)).collect::<Option<Vec<_>>>()
+                && let Some(mir) = receiver(&bodies[i].mir, plans.iter().any(|plan| !plan.is_empty()))
+            {
+                bodies[i].mir = mir;
+                for (&(j, _), plan) in sites.iter().zip(plans) {
+                    let f = &mut bodies[j].mir;
+                    f.replace_uses(&plan);
+                    for block in &mut f.blocks {
+                        block.insts.retain(|inst| !plan.contains_key(&inst.dest()));
+                    }
+                    super::specialize::check_after(f, "generator send");
+                }
+            }
+            if let Some(plans) = sites
+                .iter()
+                .map(|&(j, h)| Consumer::analyze(&bodies[j].mir, local_resumes(&bodies[j].mir, h)?))
+                .collect::<Option<Vec<_>>>()
+                && let Some(mir) = producer(&bodies[i].mir)
+            {
+                super::specialize::check_after(&mir, "generator producer");
+                bodies[i].mir = mir;
+                for (&(j, h), plan) in sites.iter().zip(plans) {
+                    plan.apply(&mut bodies[j].mir, h);
+                    super::specialize::check_after(&bodies[j].mir, "generator consumer");
+                }
             }
         }
     }
@@ -178,27 +199,31 @@ struct Consumer {
     matched: HashSet<ValueId>,
 }
 
-impl Consumer {
-    fn analyze(f: &MirFunc, h: ValueId) -> Option<Self> {
-        let mut steps = HashSet::new();
-        for b in &f.blocks {
-            for i in &b.insts {
-                match i {
-                    MirInst::ResumeCoro { dest, handle, send } if *handle == h && *send != Some(h) => {
-                        steps.insert(*dest);
-                    }
-                    MirInst::DoneCoro { .. } | MirInst::FreeEarly { .. } | MirInst::ClearWord { .. } => {}
-                    _ if i.operands().contains(&h) => return None,
-                    _ => {}
+fn local_resumes(f: &MirFunc, h: ValueId) -> Option<HashSet<ValueId>> {
+    let mut steps = HashSet::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            match i {
+                MirInst::ResumeCoro { dest, handle, send } if *handle == h && *send != Some(h) => {
+                    steps.insert(*dest);
                 }
-            }
-            if b.term.as_ref()?.uses().any(|v| v == h) {
-                return None;
+                MirInst::DoneCoro { .. } | MirInst::FreeEarly { .. } | MirInst::ClearWord { .. } => {}
+                _ if i.operands().contains(&h) => return None,
+                _ => {}
             }
         }
-        if steps.is_empty() {
+        if b.term.as_ref()?.uses().any(|v| v == h) {
             return None;
         }
+    }
+    if steps.is_empty() {
+        return None;
+    }
+    Some(steps)
+}
+
+impl Consumer {
+    fn analyze(f: &MirFunc, steps: HashSet<ValueId>) -> Option<Self> {
         let mut payloads = HashMap::new();
         let mut matched = HashSet::new();
         for b in &f.blocks {
@@ -222,25 +247,12 @@ impl Consumer {
         Some(Self { steps, payloads, matched })
     }
 
-    fn apply(mut self, f: &mut MirFunc, h: ValueId) {
+    fn apply(self, f: &mut MirFunc, h: ValueId) {
         let mut tags = HashMap::new();
         for b in &mut f.blocks {
             let mut out = Vec::with_capacity(b.insts.len());
             for i in std::mem::take(&mut b.insts) {
                 let v = i.dest();
-                if let Some(&src) = self.payloads.get(&v) {
-                    let to = f.types[v.index()];
-                    if to != MirTy::I64 {
-                        self.payloads.remove(&v);
-                        out.push(MirInst::Cast {
-                            dest: v,
-                            kind: MirCastKind::Word,
-                            to,
-                            src,
-                        });
-                    }
-                    continue;
-                }
                 out.push(i);
                 if self.steps.contains(&v) {
                     f.types[v.index()] = MirTy::I64;
@@ -255,7 +267,28 @@ impl Consumer {
             }
             b.insts = out;
         }
+        self.project(f, &tags, 1);
+    }
+
+    /// The tag bit means Returned for steps and None for replies.
+    fn project(mut self, f: &mut MirFunc, tags: &HashMap<ValueId, ValueId>, true_tag: u32) {
         for b in &mut f.blocks {
+            b.insts.retain_mut(|inst| {
+                let dest = inst.dest();
+                let Some(&src) = self.payloads.get(&dest) else { return true };
+                let to = f.types[dest.index()];
+                if to == MirTy::I64 {
+                    return false;
+                }
+                self.payloads.remove(&dest);
+                *inst = MirInst::Cast {
+                    dest,
+                    kind: MirCastKind::Word,
+                    to,
+                    src,
+                };
+                true
+            });
             if let Some(Terminator::JumpIfMatch {
                 scrutinee,
                 tag,
@@ -265,10 +298,151 @@ impl Consumer {
             }) = b.term
                 && let Some(&cond) = tags.get(&scrutinee)
             {
-                let (taken, not_taken) = if tag == 1 { (taken, not_taken) } else { (not_taken, taken) };
+                let (taken, not_taken) = if tag == true_tag { (taken, not_taken) } else { (not_taken, taken) };
                 b.term = Some(Terminator::Br { cond, taken, not_taken });
             }
         }
         f.replace_uses(&self.payloads);
     }
+}
+
+/// Only erase a fresh Some whose sole use is this resume. In particular
+/// a nested option's pointer is never treated as scalar data.
+fn sends(f: &MirFunc, h: ValueId) -> Option<HashMap<ValueId, ValueId>> {
+    let defs = f.defs();
+    let mut plan = HashMap::new();
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let MirInst::ResumeCoro { handle, send: Some(v), .. } = inst
+            && *handle == h
+        {
+            let MirInst::Alloc {
+                kind: MirAllocKind::Enum { tag: 1 },
+                elems,
+                kinds,
+                ..
+            } = defs.get(v)?.1
+            else {
+                return None;
+            };
+            let [src] = elems.as_slice() else { return None };
+            if *kinds != common::PackedKinds::from(common::WORD_SCALAR) || !scalar(f.ty(*src)) {
+                return None;
+            }
+            plan.insert(*v, *src);
+        }
+    }
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if matches!(inst, MirInst::ResumeCoro { handle, .. } if *handle == h) {
+                continue;
+            }
+            if inst.operands().iter().any(|v| plan.contains_key(v)) {
+                return None;
+            }
+        }
+        if block.term.as_ref()?.uses().any(|v| plan.contains_key(&v)) {
+            return None;
+        }
+    }
+    Some(plan)
+}
+
+/// Recognize the null test and None fill emitted by yield_reply. Keep
+/// control flow intact, replacing the null test with the missing bit.
+/// Only an option consumed by tag tests and scalar projections qualifies.
+fn receiver(f: &MirFunc, has_sends: bool) -> Option<MirFunc> {
+    if f.debug_keep {
+        return None;
+    }
+    let defs = f.defs();
+    let mut flags = HashMap::new();
+    let mut replies = HashMap::new();
+    let mut removed = HashSet::new();
+    let mut private = HashSet::new();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            let MirInst::Yield { dest, from, receive, .. } = inst else { continue };
+            if *from {
+                return None;
+            }
+            if !receive {
+                continue;
+            }
+            let Terminator::Br { cond, taken, not_taken } = b.term.as_ref()? else {
+                return None;
+            };
+            let MirInst::Cmp {
+                op: MirCmpOp::Eq, lhs, rhs, ..
+            } = defs.get(cond)?.1
+            else {
+                return None;
+            };
+            if super::func::const_i64(&defs, *rhs) != Some(0) || !matches!(defs.get(lhs)?.1, MirInst::Cast { src, kind: MirCastKind::Word, .. } if src == dest)
+            {
+                return None;
+            }
+            let fill = f.block(*taken);
+            if f.preds_of(*taken) != [b.id] || !matches!(fill.term, Some(Terminator::Jump { dest: d }) if d == *not_taken) {
+                return None;
+            }
+            let [
+                MirInst::Alloc {
+                    dest: none,
+                    kind: MirAllocKind::Enum { tag: 0 },
+                    elems,
+                    ..
+                },
+                MirInst::GcBarrier { dest: barrier, object, .. },
+            ] = fill.insts.as_slice()
+            else {
+                return None;
+            };
+            if !elems.is_empty() || object != none {
+                return None;
+            }
+            let phi = f.block(*not_taken).insts.iter().find_map(|i| match i {
+                MirInst::Phi { dest: p, args, .. } if args.len() == 2 && args.contains(&(b.id, *dest)) && args.contains(&(*taken, *barrier)) => Some(*p),
+                _ => None,
+            })?;
+            flags.insert(*dest, *cond);
+            replies.insert(phi, *dest);
+            removed.extend([*lhs, *cond, *none, *barrier, phi]);
+            private.extend([*dest, *lhs, *none, *barrier]);
+        }
+    }
+    if replies.is_empty() {
+        // No yield reads the reply. A send still needs the runtime's
+        // first-resume check, but its wrapper has no observer.
+        return has_sends.then(|| f.clone());
+    }
+    let mut uses = Consumer::analyze(f, replies.keys().copied().collect())?;
+    let mut g = f.clone();
+    for b in &mut g.blocks {
+        b.insts.retain(|i| !removed.contains(&i.dest()));
+        for inst in &mut b.insts {
+            if let MirInst::Yield { dest, missing, .. } = inst
+                && let Some(&flag) = flags.get(dest)
+            {
+                *missing = Some(flag);
+                g.types[dest.index()] = MirTy::I64;
+                g.scalar_words.insert(*dest);
+            }
+        }
+        // Reject any additional use of the raw pointer or fill objects.
+        if b.insts
+            .iter()
+            .flat_map(MirInst::operands)
+            .chain(b.term.iter().flat_map(Terminator::uses))
+            .any(|v| private.contains(&v))
+        {
+            return None;
+        }
+    }
+    let tags = replies.iter().map(|(&phi, raw)| (phi, flags[raw])).collect();
+    for src in uses.payloads.values_mut() {
+        *src = replies[src];
+    }
+    uses.project(&mut g, &tags, 0);
+    super::specialize::check_after(&g, "generator reply");
+    Some(g)
 }

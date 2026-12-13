@@ -648,6 +648,8 @@ pub enum MirInst {
     /// otherwise a `bool` unit token.
     Yield {
         dest: ValueId,
+        /// Scalar replies use a second result to distinguish silence from zero.
+        missing: Option<ValueId>,
         value: ValueId,
         from: bool,
         receive: bool,
@@ -1480,6 +1482,7 @@ impl MirInst {
             Self::Call {
                 dest_hi: Some(h), ..
             } => Some(h),
+            Self::Yield { missing, .. } => missing,
             Self::VecLoop { pos: Some(p), .. } => Some(p),
             Self::CallIndirect { pair: Some((h, _)), .. } => Some(h),
             Self::HostInvoke { dest_hi: Some(h), .. } => Some(h),
@@ -1515,7 +1518,7 @@ impl MirInst {
                     *s = map(*s);
                 }
             }
-            Self::CallIndirect { pair: Some((h, _)), .. } => *h = map(*h),
+            Self::Yield { missing: Some(h), .. } | Self::CallIndirect { pair: Some((h, _)), .. } => *h = map(*h),
             Self::HostInvoke { dest_hi: Some(h), .. } => *h = map(*h),
             Self::LaneIndex { dest_hi, dest_more, .. } => {
                 *dest_hi = map(*dest_hi);
