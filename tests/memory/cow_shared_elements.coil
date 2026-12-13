@@ -1,0 +1,120 @@
+// The vector has value semantics in both cases. Its element type determines
+// whether a write through one path is visible through another.
+use tests::assert;
+
+class Value {
+    pub n: int,
+}
+
+shared class Counter {
+    pub n: int,
+}
+
+trait Increment<T> {
+    fn increment(T x) {}
+}
+
+impl Increment for Value {
+    fn increment(Value x) {
+        x.n += 1;
+    }
+}
+
+impl Increment for Counter {
+    fn increment(Counter x) {
+        x.n += 1;
+    }
+}
+
+fn first<T>(Vec<T> xs) -> T {
+    return xs[0];
+}
+
+fn increment_first<T: Increment>(Vec<T> xs) {
+    xs[0].increment();
+}
+
+test("a write through a vector detaches a value element from both aliases") {
+    let xs = Vec::from([new Value(1)]);
+    let snapshot = xs;
+    let held = first(xs);
+    increment_first(xs);
+    assert!(xs[0].n == 2);
+    assert!(snapshot[0].n == 1);
+    assert!(held.n == 1);
+    held.increment();
+    held.increment();
+    assert!(held.n == 3);
+    assert!(xs[0].n == 2);
+    assert!(snapshot[0].n == 1);
+}
+
+test("a shared element stays shared until its vector slot is replaced") {
+    let xs = Vec::from([new Counter(1)]);
+    let snapshot = xs;
+    let held = first(xs);
+    increment_first(xs);
+    assert!(xs[0].n == 2);
+    assert!(snapshot[0].n == 2);
+    assert!(held.n == 2);
+    xs[0] = new Counter(10);
+    held.increment();
+    assert!(held.n == 3);
+    assert!(snapshot[0].n == 3);
+    assert!(xs[0].n == 10);
+}
+
+test("a bound result detaches only the value when written first") {
+    let values = Vec::from([new Value(4)]);
+    let counters = Vec::from([new Counter(4)]);
+    let value = first(values);
+    let counter = first(counters);
+    value.increment();
+    counter.increment();
+    assert!(value.n == 5);
+    assert!(counter.n == 5);
+    assert!(values[0].n == 4);
+    assert!(counters[0].n == 5);
+}
+
+test("a generic call result preserves the identity of only a shared element") {
+    let values = Vec::from([new Value(4)]);
+    let counters = Vec::from([new Counter(4)]);
+    let _ = first(values).increment();
+    let _ = first(counters).increment();
+    assert!(values[0].n == 4);
+    assert!(counters[0].n == 5);
+}
+
+class Row {
+    pub value: Value,
+    pub counter: Counter,
+}
+
+test("copying a row detaches its value field but preserves its shared field") {
+    let rows = Vec::from([new Row(new Value(3), new Counter(7))]);
+    let original = rows;
+    rows[0].value.increment();
+    rows[0].counter.increment();
+    assert!(original[0].value.n == 3);
+    assert!(rows[0].value.n == 4);
+    assert!(original[0].counter.n == 8);
+    assert!(rows[0].counter.n == 8);
+    rows[0].counter = new Counter(20);
+    assert!(original[0].counter.n == 8);
+    assert!(rows[0].counter.n == 20);
+}
+
+shared class Shelf {
+    pub values: Vec<Value>,
+}
+
+test("aliases of a shared owner see a write while a saved vector keeps its value") {
+    let shelf = new Shelf(Vec::from([new Value(5)]));
+    let alias = shelf;
+    let snapshot = shelf.values;
+    increment_first(alias.values);
+    assert!(alias.values[0].n == 6);
+    assert!(shelf.values[0].n == 6);
+    assert!(snapshot[0].n == 5);
+}

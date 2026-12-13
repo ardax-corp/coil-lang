@@ -344,8 +344,10 @@ pub fn drop_read_only_uniques(func: &mut MirFunc) -> usize {
                     MirInst::Call { dest: d, dest_hi: None, .. } if func.pure_calls.contains(d) => None,
                     // The end of a name, and counts: no write to the object.
                     MirInst::ClearWord { .. } | MirInst::RcInc { .. } | MirInst::RcDec { .. } | MirInst::HomeStore { .. } => None,
-                    // Another name, with checks of its own.
-                    MirInst::Cow { unique: false, field: None, .. } if Some(v) != barrier_of => None,
+                    // A share of the source has its own checks. A share of
+                    // the result (even through a barrier or cast) can feed
+                    // a write protected by this very unique.
+                    MirInst::Cow { unique: false, field: None, .. } if barrier_of.is_none() => None,
                     _ => return false,
                 };
                 if let Some(d) = derived
