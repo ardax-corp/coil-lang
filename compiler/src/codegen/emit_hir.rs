@@ -808,7 +808,7 @@ impl Compiler {
     /// of a module other modules import, which they may splice as a kept
     /// clone ([`Self::hir_resolved_clones`]).
     fn hir_keeps_plain_body(&self) -> bool {
-        !self.namespace.is_empty()
+        (!self.namespace.is_empty() || self.keep_module_bodies)
             && self.inline_cost.inline_across_modules
             && !self.debugger_attached
             && self.current_function_table_key.as_deref().is_some_and(|key| !self.checker.is_generic_fn(key) && self.checker.dict_arity_for(key) == 0)
@@ -1667,6 +1667,21 @@ impl Compiler {
         .or_else(|| self.hir_unit_fn_nested(&module, hir))
         .map_or_else(|| self.plan_hir_body(hir), Err)
         .and_then(|mut emit| self.plan_hir_lambdas(&module, hir, &mut emit).map(|()| emit));
+        // User operators that call an instance's raw method, as calls the
+        // inliner splices (#3217); as before when that does not plan.
+        let opcalled = base.as_ref().ok().and_then(|emit| self.hir_operator_calls(hir, emit));
+        let planned = self.planned_method_clones.borrow().clone();
+        let (hir, base) = match opcalled.as_ref().map(|called| {
+            self.planned_method_clones.borrow_mut().clear();
+            self.plan_hir_body(called).and_then(|mut emit| self.plan_hir_lambdas(&module, called, &mut emit).map(|()| emit))
+        }) {
+            Some(Ok(emit)) => (opcalled.as_ref().unwrap_or(hir), Ok(emit)),
+            Some(Err(_)) => {
+                *self.planned_method_clones.borrow_mut() = planned;
+                (hir, base)
+            }
+            None => (hir, base),
+        };
         // The HIR passes rewrite the body, resolving its calls as they go,
         // and the result is planned once. A rewrite that does not plan is
         // made again with less in it ([`HirPasses`]), each time counted.
@@ -5289,6 +5304,96 @@ impl Compiler {
             }
         }
         (out, n)
+    }
+
+    /// `hir` with each user operator `emit` planned as a call of a
+    /// non-generic instance's raw method (`a != b` on a derived `Eq`)
+    /// rewritten to the [`Callee::Resolved`] call `a.ne(b)` plans as, which
+    /// the inliner splices and a kept body carries to other modules
+    /// (#3217). `None` when there is none.
+    fn hir_operator_calls(&mut self, hir: &HirBody, emit: &HirEmit) -> Option<HirBody> {
+        let mut ops: Vec<(u32, Ty, String, &'static str, &'static str)> = emit
+            .plan
+            .ops
+            .iter()
+            .filter_map(|(&id, op)| match op {
+                HirOp::Call { lookup, fqn, class, method } => Some((id, lookup.clone(), fqn.clone(), *class, *method)),
+                _ => None,
+            })
+            .collect();
+        if ops.is_empty() {
+            return None;
+        }
+        ops.sort_unstable_by_key(|(id, ..)| *id);
+        let mut out = hir.clone();
+        let mut n = 0;
+        for (id, lookup, fqn, class, method) in ops {
+            let args = match &hir.expr(HirId(id)).kind {
+                HirKind::Bin { op: BinOp::Overloaded(_), lhs, rhs } => vec![*lhs, *rhs],
+                HirKind::Un { operand, .. } => vec![*operand],
+                _ => continue,
+            };
+            // A ground, non-generic instance whose method takes the
+            // operands' own words and returns one: the operator's plain
+            // call, as `hir_mir_op_call_tys` makes it.
+            let plain_ty = match &lookup {
+                Ty::Con(name) => !self.checker.generics().generic_type_ctors.contains_key(name),
+                _ => false,
+            };
+            if !plain_ty
+                || Self::is_eq_glue(&fqn)
+                || Self::is_default_method_fqn(class, method, &fqn)
+                || !self.trait_method_own_bounds(class, method).is_empty()
+                || !self.raw_instance_methods.contains(&fqn)
+                || self.two_word_return_kind(&fqn).is_some()
+                || !(self.functions.contains_key(&fqn) || self.fn_entry_labels.contains_key(&fqn))
+                || self.instance_clone(&fqn, std::slice::from_ref(&lookup)).is_some_and(|c| c != fqn)
+            {
+                continue;
+            }
+            let tys: Option<Vec<Ty>> = args.iter().map(|&a| Self::hir_ty(hir, a).map(|t| apply_ty_prune(self.checker.subst(), t))).collect();
+            let Some(tys) = tys.filter(|tys| tys.iter().all(|t| !t.has_var())) else { continue };
+            let Some(ret_ty) = Self::hir_ty(hir, HirId(id)).map(|t| apply_ty_prune(self.checker.subst(), t)).filter(|t| !t.has_var()) else {
+                continue;
+            };
+            let sig = self.trait_method_boundary_sig(class, method, std::slice::from_ref(&lookup), false);
+            let params = tys
+                .iter()
+                .enumerate()
+                .map(|(i, t)| sig.as_ref().and_then(|s| s.params.get(i).copied().flatten()).unwrap_or_else(|| self.value_layout(t)))
+                .collect();
+            let ret = sig.as_ref().and_then(|s| s.ret).unwrap_or_else(|| self.value_layout(&ret_ty));
+            let call = HirCall {
+                key: fqn.clone(),
+                pair: None,
+                params,
+                ret,
+                method: true,
+                mono: false,
+                builtin: None,
+                generic: None,
+                instance: Some(Box::new(HirInstanceCall {
+                    class: class.to_string(),
+                    args: vec![lookup],
+                    recv_box: Some(Self::show_lookup_ty_for_instance(&tys[0])),
+                    ground: None,
+                })),
+                ranges: Vec::new(),
+                mono_of: None,
+                own_dicts: Vec::new(),
+            };
+            let plan = {
+                let mut plans = self.resolved_plans.borrow_mut();
+                plans.push(call);
+                (plans.len() - 1) as u32
+            };
+            out.exprs[id as usize].kind = HirKind::Call {
+                callee: Callee::Resolved(Box::new(crate::hir::ResolvedCall { key: fqn, plan, host: None })),
+                args,
+            };
+            n += 1;
+        }
+        (n > 0).then_some(out)
     }
 
     /// The [`Callee::Resolved`] form of a planned call, its plan kept in
