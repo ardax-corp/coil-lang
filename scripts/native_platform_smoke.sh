@@ -43,8 +43,8 @@ gen fn squares(int n) {
 fn main() {
     let g = squares(5);
     let t = 0;
-    while !done(g) {
-        t = t + resume g;
+    for item in g {
+        t = t + item;
     }
     let ch: Channel<int> = task::channel(1);
     let r = scope(fn (Scope s) use (ch) {

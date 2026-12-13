@@ -8,11 +8,14 @@ gen fn counter() -> coroutine<int> {
 }
 
 gen fn ping() -> coroutine<string, string> {
-    let a = yield "ready";
+    let a = match yield "ready" {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     yield "pong " + a;
 }
 
-gen fn plain() -> int {
+gen fn plain() -> coroutine<int> {
     yield 9;
 }
 
@@ -21,12 +24,12 @@ gen fn quiet() -> coroutine<int, int> {
 }
 
 fn first(coroutine<int> h) -> int {
-    return resume h;
+    return (resume h).expect_yield();
 }
 
 fn reply(coroutine<string, string> h, string msg) -> string {
     let _ = resume h;
-    return resume h with msg;
+    return (resume h with msg).expect_yield();
 }
 
 fn make() -> coroutine<int> {
@@ -45,7 +48,7 @@ test("a coroutine with a send type is a parameter") {
 
 test("a coroutine handle is a return type and a let annotation") {
     let h: coroutine<int> = make();
-    let v = resume h;
+    let v = (resume h).expect_yield();
     assert!(v == 0);
 }
 
@@ -58,9 +61,9 @@ test("a coroutine handle is a Vec element") {
     assert!(first(hs[1]) == 0);
 }
 
-test("a bare yield type still works, and a declared send type need not be used") {
+test("a declared send type need not be used") {
     assert!(first(plain()) == 9);
     let q = quiet();
-    let v = resume q with 1;
+    let v = (resume q).expect_yield();
     assert!(v == 4);
 }

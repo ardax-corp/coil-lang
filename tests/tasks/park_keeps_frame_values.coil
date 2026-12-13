@@ -59,7 +59,7 @@ fn guarded(Channel<int> ch) -> int {
     return a + b;
 }
 
-gen fn grid(int n) -> int {
+gen fn grid(int n) -> coroutine<int, unit, int> {
     let label = "cell";
     let i = 0;
     while i < n {
@@ -75,7 +75,7 @@ gen fn grid(int n) -> int {
     return -1;
 }
 
-gen fn armed() -> int {
+gen fn armed() -> coroutine<int, unit, int> {
     defer {
         push(5);
     }
@@ -153,7 +153,7 @@ test("a generator yields from nested loops") {
     let seen = "";
     let n = 0;
     while n < 9 {
-        let v = resume g;
+        let v = (resume g).expect_yield();
         seen = seen + " " + v.show();
         n = n + 1;
     }

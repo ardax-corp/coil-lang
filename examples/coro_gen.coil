@@ -13,7 +13,7 @@ gen fn counter() {
 
 fn main() {
     let h = counter();
-    let _ = print(format("%i", resume h));
-    let _ = print(format("%i", resume h));
-    let _ = print(format("%i", resume h));
+    let _ = print(format("%i", (resume h).expect_yield()));
+    let _ = print(format("%i", (resume h).expect_yield()));
+    let _ = print(format("%i", (resume h).expect_yield()));
 }

@@ -88,7 +88,7 @@ fn format_ty_fqn_inner(ty: &Ty, nominal_modules: &HashMap<String, String>) -> Op
             };
             if let Ty::Con(name) = c.as_ref()
                 && name == "coroutine"
-                && args.len() == 2
+                && args.len() == 3 && matches!(&args[2], Ty::Con(n) if n == "unit")
             {
                 let y = format_ty_fqn_inner(&args[0], nominal_modules)?;
                 if matches!(&args[1], Ty::Con(n) if n == "unit") {
@@ -170,7 +170,7 @@ fn format_ty_renamed(ty: &Ty, rename: &mut HashMap<TyVarId, String>, next: &mut 
             if args.is_empty() {
                 format_ty_renamed(c, rename, next)
             } else if let Ty::Con(name) = c.as_ref() {
-                if name == "coroutine" && args.len() == 2 {
+                if name == "coroutine" && args.len() == 3 && matches!(&args[2], Ty::Con(n) if n == "unit") {
                     let y = format_ty_renamed(&args[0], rename, next);
                     let s = format_ty_renamed(&args[1], rename, next);
                     if matches!(&args[1], Ty::Con(n) if n == "unit") {
@@ -335,7 +335,7 @@ impl fmt::Display for Ty {
                 if args.is_empty() {
                     write!(f, "{}", c)
                 } else if let Ty::Con(name) = c.as_ref() {
-                    if name == "coroutine" && args.len() == 2 {
+                    if name == "coroutine" && args.len() == 3 && matches!(&args[2], Ty::Con(n) if n == "unit") {
                         let y = &args[0];
                         let s = &args[1];
                         if matches!(s, Ty::Con(n) if n == "unit") {

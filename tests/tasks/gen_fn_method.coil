@@ -9,14 +9,14 @@ impl Counter {
     // Calls a `gen fn` method declared in a later `impl` (#787).
     pub fn sum_pair() -> int {
         let g = self.pair();
-        let a = resume g;
-        let b = resume g;
+        let a = (resume g).expect_yield();
+        let b = (resume g).expect_return();
         return a + b;
     }
 }
 
 impl Counter {
-    pub gen fn count() -> int {
+    pub gen fn count() -> coroutine<int, unit, int> {
         yield self.n;
         yield self.n + 1;
         return self.n + 2;
@@ -26,14 +26,14 @@ impl Counter {
 test("gen fn method yields through its receiver") {
     let c = new Counter(5);
     let g = c.count();
-    let a = resume g;
-    let b = resume g;
-    let d = resume g;
+    let a = (resume g).expect_yield();
+    let b = (resume g).expect_yield();
+    let d = (resume g).expect_return();
     assert!(a == 5 && b == 6 && d == 7);
 }
 
 impl Counter {
-    pub gen fn pair() -> int {
+    pub gen fn pair() -> coroutine<int, unit, int> {
         yield self.n;
         return self.n + 1;
     }

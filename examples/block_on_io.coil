@@ -6,7 +6,7 @@ use io::sync::print;
 use string::format;
 use task::block_on;
 
-gen fn greet() -> int {
+gen fn greet() -> coroutine<int, unit, int> {
     yield 1;
     return 2;
 }

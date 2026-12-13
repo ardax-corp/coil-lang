@@ -3300,6 +3300,7 @@ pub unsafe extern "C" fn coil_native_resume(ctx: *mut NativeCtx, handle: u64, se
     // SAFETY: the context's heap is the machine's.
     let refused = match unsafe { &*c.heap }.find_object_by_addr(handle) {
         Some(crate::Object::Coroutine(gc)) if gc.as_ref().state == crate::CoroState::Done => Some("resumed after completion"),
+        Some(crate::Object::Coroutine(gc)) if has_send != 0 && send != 0 && !gc.as_ref().started => Some("cannot send before the first yield"),
         Some(crate::Object::Coroutine(_)) => None,
         _ => Some("resumed invalid coroutine handle"),
     };

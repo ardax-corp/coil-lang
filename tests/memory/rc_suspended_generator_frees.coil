@@ -24,7 +24,7 @@ gen fn holds(int k) {
 
 fn abandon_one(int k) -> int {
     let g = holds(k);
-    return resume g;
+    return (resume g).expect_yield();
 }
 
 test("an abandoned generator frees what its frame holds") {

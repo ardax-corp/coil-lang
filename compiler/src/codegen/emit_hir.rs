@@ -10210,7 +10210,7 @@ impl Compiler {
             return None;
         }
         let ret = apply_ty_prune(self.checker.subst(), &self.checker.fn_return_ty(&resolved)?);
-        let (_, send) = crate::typechecking::infer::Checker::coroutine_parts(crate::typechecking::ty::strip_readonly(&ret))?;
+        let (_, send, _) = crate::typechecking::infer::Checker::coroutine_parts(crate::typechecking::ty::strip_readonly(&ret))?;
         send.has_var().then(|| name.to_string())
     }
 

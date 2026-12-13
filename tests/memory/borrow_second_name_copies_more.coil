@@ -197,9 +197,9 @@ test("a generator given the borrowed object") {
     let a = new C(1);
     let w = mut a;
     let g = twice(a);
-    let first = resume g;
+    let first = (resume g).expect_yield();
     w.x += 10;
-    let second = resume g;
+    let second = (resume g).expect_yield();
     assert!(first == 1);
     assert!(second == 1);
     assert!(a.x == 11);

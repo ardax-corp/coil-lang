@@ -665,7 +665,7 @@ gen fn squares(int n) { let i = 0; while i < n { yield i * i; i = i + 1; } }
 #[inline(never)]
 fn words(int n) -> string { let parts: Vec<string> = []; let i = 0; while i < n { parts.push(format("w%i", i)); i = i + 1; } return parts[n - 1]; }
 #[inline(never)]
-fn drain(int n) -> int { let g = squares(n); let t = 0; while !done(g) { t = t + resume g; } return t; }
+fn drain(int n) -> int { let g = squares(n); let t = 0; for x in g { t = t + x; } return t; }
 #[inline(never)]
 fn put(Channel<int> ch, int v) { match ch.send(v) { Result::Ok(_) => {}, Result::Err(_) => panic "closed", } }
 #[inline(never)]

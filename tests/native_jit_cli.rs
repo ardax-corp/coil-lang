@@ -772,15 +772,15 @@ fn native_code_resumes_generators_as_the_interpreter_does() {
     // generator that panics, and a resume after it finished.
     let defs = format!(
         "{HEADER}gen fn count(int n) {{ let i = 0; while i < n {{ yield i * i; i = i + 1; }} return 1000; }}\n\
-         gen fn echo() {{ let x = yield 0; let y = yield x * 2; return x + y; }}\n\
+         gen fn echo() {{ let x = (yield 0).unwrap_or(0); let y = (yield x * 2).unwrap_or(0); return x + y; }}\n\
          gen fn inner() {{ yield 7; yield 8; }}\n\
          gen fn outer() {{ yield 6; yield from inner(); yield 9; }}\n\
          gen fn bad() {{ yield 1; let z = 0; yield 10 / z; }}\n\
-         #[inline(never)]\nfn drain(int n) -> int {{ let g = count(n); let t = 0; while !done(g) {{ t = t + resume g; }} return t; }}\n\
-         #[inline(never)]\nfn talk() -> int {{ let g = echo(); let a = resume g; let b = resume g with 5; let c = resume g with 3; return a * 10000 + b * 100 + c; }}\n\
-         #[inline(never)]\nfn nest() -> int {{ let g = outer(); let t = 0; let i = 0; while i < 4 {{ t = t * 10 + resume g; i = i + 1; }} return t; }}\n\
-         #[inline(never)]\nfn twice() -> int {{ let g = count(0); let a = resume g; return a + resume g; }}\n\
-         #[inline(never)]\nfn boom() -> int {{ let g = bad(); let a = resume g; let _ = println(\"first\"); return a + resume g; }}\n"
+         #[inline(never)]\nfn drain(int n) -> int {{ let g = count(n); let t = 0; while !done(g) {{ t = t + (match resume g {{ GeneratorStep::Yielded(x) => x, GeneratorStep::Returned(x) => x, }}); }} return t; }}\n\
+         #[inline(never)]\nfn talk() -> int {{ let g = echo(); let a = (resume g).expect_yield(); let b = (resume g with 5).expect_yield(); let c = (resume g with 3).expect_return(); return a * 10000 + b * 100 + c; }}\n\
+         #[inline(never)]\nfn nest() -> int {{ let g = outer(); let t = 0; let i = 0; while i < 4 {{ t = t * 10 + (resume g).expect_yield(); i = i + 1; }} return t; }}\n\
+         #[inline(never)]\nfn twice() -> int {{ let g = count(0); let a = (resume g).expect_return(); return a + (resume g).expect_return(); }}\n\
+         #[inline(never)]\nfn boom() -> int {{ let g = bad(); let a = (resume g).expect_yield(); let _ = println(\"first\"); return a + (resume g).expect_yield(); }}\n"
     );
     let ok = format!("{defs}fn main() {{ let _ = println(format(\"%i %i %i\", drain(10), talk(), nest())); }}\n");
     let stats = same_as_mir("native_resume", &ok);
@@ -842,16 +842,16 @@ fn generator_bodies_run_natively() {
     // generator delegating to one, and a panic after a yield.
     let defs = format!(
         "{HEADER}gen fn count(int n) {{ let i = 0; while i < n {{ yield i * i; i = i + 1; }} return 1000; }}\n\
-         gen fn echo() {{ let x = yield 0; let y = yield x * 2; return x + y; }}\n\
+         gen fn echo() {{ let x = (yield 0).unwrap_or(0); let y = (yield x * 2).unwrap_or(0); return x + y; }}\n\
          gen fn words(int n) {{ let s = \"w\"; let i = 0; while i < n {{ s = format(\"%s%i\", s, i % 10); yield s.len(); i = i + 1; }} return s.len(); }}\n\
          gen fn outer() {{ yield 6; yield from count(3); yield 9; }}\n\
          gen fn bad() {{ yield 1; let z = 0; yield 10 / z; }}\n\
-         #[inline(never)]\nfn drain(int n) -> int {{ let g = count(n); let t = 0; while !done(g) {{ t = t + resume g; }} return t; }}\n\
-         #[inline(never)]\nfn talk() -> int {{ let g = echo(); let a = resume g; let b = resume g with 5; let c = resume g with 3; return a * 10000 + b * 100 + c; }}\n\
-         #[inline(never)]\nfn churn() -> int {{ let g = words(300); let t = 0; while !done(g) {{ let junk = format(\"%i-%i\", t, t); let r = resume g; t = t + r + junk.len() - junk.len(); }} return t; }}\n\
+         #[inline(never)]\nfn drain(int n) -> int {{ let g = count(n); let t = 0; while !done(g) {{ t = t + (match resume g {{ GeneratorStep::Yielded(x) => x, GeneratorStep::Returned(x) => x, }}); }} return t; }}\n\
+         #[inline(never)]\nfn talk() -> int {{ let g = echo(); let a = (resume g).expect_yield(); let b = (resume g with 5).expect_yield(); let c = (resume g with 3).expect_return(); return a * 10000 + b * 100 + c; }}\n\
+         #[inline(never)]\nfn churn() -> int {{ let g = words(300); let t = 0; while !done(g) {{ let junk = format(\"%i-%i\", t, t); let r = (match resume g {{ GeneratorStep::Yielded(x) => x, GeneratorStep::Returned(x) => x, }}); t = t + r + junk.len() - junk.len(); }} return t; }}\n\
          #[inline(never)]\nfn early() -> int {{ let t = 0; for x in count(100) {{ if x > 50 {{ break; }} t = t + x; }} return t; }}\n\
-         #[inline(never)]\nfn nest() -> int {{ let g = outer(); let t = 0; while !done(g) {{ t = t * 10 + resume g; }} return t; }}\n\
-         #[inline(never)]\nfn boom() -> int {{ let g = bad(); let a = resume g; let _ = println(\"first\"); return a + resume g; }}\n"
+         #[inline(never)]\nfn nest() -> int {{ let g = outer(); let t = 0; while !done(g) {{ t = t * 10 + (match resume g {{ GeneratorStep::Yielded(x) => x, GeneratorStep::Returned(x) => 0, }}); }} return t; }}\n\
+         #[inline(never)]\nfn boom() -> int {{ let g = bad(); let a = (resume g).expect_yield(); let _ = println(\"first\"); return a + (resume g).expect_yield(); }}\n"
     );
     let ok = format!("{defs}fn main() {{ let _ = println(format(\"%i %i %i %i %i\", drain(10), talk(), churn(), early(), nest())); }}\n");
     let stats = same_as_mir("native_gen", &ok);
@@ -1367,13 +1367,13 @@ fn yield_from_runs_in_native_generator_bodies() {
     // nesting.
     let src = format!(
         "{HEADER}gen fn count(int n) {{ let i = 0; while i < n {{ yield i; i = i + 1; }} return 99; }}\n\
-         gen fn echo() {{ let x = yield 1; let y = yield x + 1; return x + y; }}\n\
+         gen fn echo() {{ let x = (yield 1).unwrap_or(0); let y = (yield x + 1).unwrap_or(0); return x + y; }}\n\
          gen fn talk() {{ yield from echo(); return 0; }}\n\
          gen fn slow() {{ defer {{ let _ = println(\"slow done\"); }} yield 50; yield 51; return 0; }}\n\
          gen fn outer() {{ yield 7; yield from count(3); yield from slow(); yield 8; return 0; }}\n\
          gen fn relay() {{ yield from outer(); return 0; }}\n\
-         #[inline(never)]\nfn walk() -> int {{ let g = relay(); let t = 0; while !done(g) {{ t = t * 3 + resume g; }} return t; }}\n\
-         #[inline(never)]\nfn chat() -> int {{ let g = talk(); let a = resume g; let b = resume g with 10; let c = resume g with 2; return a * 10000 + b * 100 + c; }}\n\
+         #[inline(never)]\nfn walk() -> int {{ let g = relay(); let t = 0; while !done(g) {{ t = t * 3 + (match resume g {{ GeneratorStep::Yielded(x) => x, GeneratorStep::Returned(x) => x, }}); }} return t; }}\n\
+         #[inline(never)]\nfn chat() -> int {{ let g = talk(); let a = (resume g).expect_yield(); let b = (resume g with 10).expect_yield(); let c = (resume g with 2).expect_return(); return a * 10000 + b * 100 + c; }}\n\
          fn main() {{ let _ = println(format(\"%i %i\", walk(), chat())); }}\n"
     );
     let stats = same_as_mir("native_yield_from", &src);
@@ -1505,7 +1505,7 @@ fn an_archive_carries_generators_and_vector_loops() {
     let src = format!(
         "{HEADER}gen fn count(int n) {{ let i = 0; while i < n {{ yield i; i = i + 1; }} return 99; }}\n\
          gen fn outer() {{ yield 7; yield from count(3); return 0; }}\n\
-         #[inline(never)]\nfn walk() -> int {{ let g = outer(); let t = 0; while !done(g) {{ t = t * 3 + resume g; }} return t; }}\n\
+         #[inline(never)]\nfn walk() -> int {{ let g = outer(); let t = 0; while !done(g) {{ t = t * 3 + (match resume g {{ GeneratorStep::Yielded(x) => x, GeneratorStep::Returned(x) => x, }}); }} return t; }}\n\
          #[inline(never)]\nfn sum(Vec<int> xs) -> int {{ let s = 0; let i = 0; while i < xs.len() {{ s = s + xs[i]; i = i + 1; }} return s; }}\n\
          #[inline(never)]\nfn find(Vec<byte> s, byte b) -> int {{ let i = 0; while i < s.len() {{ if s[i] == b {{ return i; }} i = i + 1; }} return -1; }}\n\
          fn main() {{\n  let xs: Vec<int> = Vec::new(); let bs: Vec<byte> = Vec::new(); let j = 0;\n  while j < 300 {{ xs.push(j); bs.push((97 + j % 26) as byte); j = j + 1; }}\n  bs[250] = 59 as byte;\n  let _ = println(format(\"%i %i %i\", walk(), sum(xs), find(bs, 59 as byte)));\n}}\n"

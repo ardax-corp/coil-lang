@@ -96,7 +96,7 @@ fn send_late(int port) -> int {
     return send_and_wait_close(port, "late data");
 }
 
-gen fn read_all(Stream c) -> int {
+gen fn read_all(Stream c) -> coroutine<int, unit, int> {
     yield body_len(c);
     return -1;
 }
@@ -130,7 +130,7 @@ test("IO inside a generator suspends the task, not the generator") {
             let g = read_all(accept_one(listener));
             // The read parks inside the generator; the first value it yields
             // is the real length, not a placeholder.
-            resume g
+            (resume g).expect_yield()
         });
         s.spawn(fn () use (port) => send_later(port, 20, "twelve bytes"));
         ok_or(reader.join(), -100)
@@ -143,7 +143,7 @@ test("IO inside a generator without tasks parks the VM until data arrives") {
     let port = local_addr(listener)?[1];
     let peer = spawn(send_late, port)?;
     let g = read_all(accept_one(listener));
-    let n = resume g;
+    let n = (resume g).expect_yield();
     join(peer)?;
     assert!(n == 9);
 }

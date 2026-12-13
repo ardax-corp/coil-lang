@@ -1,12 +1,5 @@
-// A generic `gen fn` method (of a generic class, with type parameters of
-// its own, a static one) and a free generic generator called from a
-// method's per-type clone take the generator's per-type clone, so the value
-// nobody produced (an unsent binding `yield`, a completion with no value)
-// is decided by the type they run at (coil-lang#2748, #2717, #2738).
 use tests::assert;
 use string::format;
-use text::Searchable;
-use task::{scope, Scope, TaskError};
 
 #[derive(Show)]
 class Pt {
@@ -15,7 +8,9 @@ class Pt {
 
 gen fn echo<T>(T x) -> coroutine<T, T> {
     let r = yield x;
-    yield r;
+    if let Some(v) = r {
+        let _ = yield v;
+    }
 }
 
 class Bx<T> {
@@ -25,7 +20,9 @@ class Bx<T> {
 impl Bx<T> {
     pub gen fn echo() -> coroutine<T, T> {
         let r = yield self.v;
-        yield r;
+        if let Some(v) = r {
+            let _ = yield v;
+        }
     }
 
     pub gen fn once() -> coroutine<T> {
@@ -34,7 +31,9 @@ impl Bx<T> {
 
     pub gen fn tag<U>(U x) -> coroutine<U, U> {
         let r = yield x;
-        yield r;
+        if let Some(v) = r {
+            let _ = yield v;
+        }
     }
 
     pub fn relay() -> coroutine<T, T> {
@@ -59,12 +58,16 @@ class Plain {
 impl Plain {
     pub gen fn echo<U>(U x) -> coroutine<U, U> {
         let r = yield x;
-        yield r;
+        if let Some(v) = r {
+            let _ = yield v;
+        }
     }
 
     pub gen static fn make<U>(U x) -> coroutine<U, U> {
         let r = yield x;
-        yield r;
+        if let Some(v) = r {
+            let _ = yield v;
+        }
     }
 
     pub gen fn once<U>(U x) -> coroutine<U> {
@@ -88,85 +91,37 @@ fn joined<T: Show>(coroutine<T, T> h) -> string {
     return out;
 }
 
-fn message(Result<int, TaskError> r) -> string {
-    return match r {
-        Result::Ok(_) => "ok",
-        Result::Err(TaskError::Panicked(m)) => m,
-        Result::Err(_) => "other",
-    };
-}
-
-// Run `body` as a child task: its panic message, or "ok".
-fn outcome(unit -> int body) -> string {
-    return message(scope(fn (Scope s) use (body) {
-        let _ = s.spawn(body);
-        0
-    }));
-}
-
-test("a generic class's gen method gives an unsent binding yield the zero") {
-    assert!(joined(new Bx("e").echo()) == "[e][]");
-    assert!(joined(new Bx(Option::Some(3)).echo()) == "[Some(3)][None]");
-    assert!(joined(new Bx((3, 4)).echo()) == "[(3, 4)][(0, 0)]");
-    assert!(joined(new Bx(7).echo()) == "[7][0]");
-    assert!(new Bx("s").shown() == "[s][]");
+test("a generic class's gen method receives None without a send") {
+    assert!(joined(new Bx("e").echo()) == "[e]");
+    assert!(joined(new Bx(Option::Some(3)).echo()) == "[Some(3)]");
+    assert!(joined(new Bx((3, 4)).echo()) == "[(3, 4)]");
+    assert!(joined(new Bx(7).echo()) == "[7]");
+    assert!(new Bx("s").shown() == "[s]");
 }
 
 test("a gen method's own type parameter, on a plain and a generic class") {
-    assert!(joined(new Plain(1).echo("e")) == "[e][]");
-    assert!(joined(new Plain(1).echo(Option::Some(3))) == "[Some(3)][None]");
-    assert!(joined(new Bx(1).tag("t")) == "[t][]");
+    assert!(joined(new Plain(1).echo("e")) == "[e]");
+    assert!(joined(new Plain(1).echo(Option::Some(3))) == "[Some(3)]");
+    assert!(joined(new Bx(1).tag("t")) == "[t]");
 }
 
 test("a static generic gen method") {
-    assert!(joined(Plain::make("m")) == "[m][]");
-    assert!(joined(Plain::make(Option::Some(2))) == "[Some(2)][None]");
+    assert!(joined(Plain::make("m")) == "[m]");
+    assert!(joined(Plain::make(Option::Some(2))) == "[Some(2)]");
 }
 
 test("a free generic generator called from a method's clone") {
-    assert!(new Plain(1).run("e") == "[e][]");
-    assert!(new Plain(1).run(Option::Some(3)) == "[Some(3)][None]");
-    assert!(joined(new Bx("r").relay()) == "[r][]");
-    assert!(joined(new Bx(Option::Some(4)).relay()) == "[Some(4)][None]");
+    assert!(new Plain(1).run("e") == "[e]");
+    assert!(new Plain(1).run(Option::Some(3)) == "[Some(3)]");
+    assert!(joined(new Bx("r").relay()) == "[r]");
+    assert!(joined(new Bx(Option::Some(4)).relay()) == "[Some(4)]");
 }
 
-test("a gen method's completion with no value at a type with a zero") {
+test("a gen method completes with unit") {
     let h = new Bx("z").once();
     let _ = resume h;
-    assert!((resume h) == "");
+    assert!((resume h).expect_return() == ());
     let k = new Plain(1).once(Option::Some(5));
     let _ = resume k;
-    assert!(format("%v", resume k) == "None");
-}
-
-fn send_none_pt() -> int {
-    let n = 0;
-    for v in new Bx(new Pt(1)).echo() {
-        n = n + v.a;
-    }
-    return n;
-}
-
-fn relay_none_pt() -> int {
-    let n = 0;
-    for v in new Bx(new Pt(1)).relay() {
-        n = n + v.a;
-    }
-    return n;
-}
-
-fn complete_pt() -> int {
-    let h = new Plain(1).once(new Pt(2));
-    let _ = resume h;
-    let v = resume h;
-    return v.a;
-}
-
-test("a type with no zero panics where a gen method's value is read") {
-    let m = outcome(fn () => send_none_pt());
-    assert!(m.contains("resumed without a value of Pt"), m);
-    let m = outcome(fn () => relay_none_pt());
-    assert!(m.contains("resumed without a value of Pt"), m);
-    let m = outcome(fn () => complete_pt());
-    assert!(m.contains("the generator finished without a value of Pt"), m);
+    assert!((resume k).expect_return() == ());
 }

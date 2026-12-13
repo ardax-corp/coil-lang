@@ -18,7 +18,7 @@ fn first<T>(Vec<T> xs) -> Option<T> {
 }
 
 #[fn_info]
-gen fn ticks() -> int {
+gen fn ticks() -> coroutine<int> {
     yield 1;
 }
 
@@ -71,7 +71,7 @@ test("a generic function's type parameters") {
 
 test("a gen fn is marked") {
     let s = ticks_info();
-    assert!(s == "ticks() -> int tparams= pub=n static=n gen=y owner= args=", s);
+    assert!(s == "ticks() -> coroutine<int> tparams= pub=n static=n gen=y owner= args=", s);
 }
 
 test("a method knows its class; a static method is marked") {

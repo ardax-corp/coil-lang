@@ -1779,7 +1779,11 @@ impl Driver<'_> {
     /// (which fails the task) and the `defer`s it unwound.
     fn task_body_done(&mut self, out: NativeOutcome) {
         match out {
-            NativeOutcome::Done(_) => {}
+            // The task handle owns the user result. The driver consumes
+            // the generator step returned by the task body itself.
+            NativeOutcome::Done(result) => {
+                self.rt.heap.rc_drop(Value::from(result.lo));
+            }
             NativeOutcome::Panicked(p) => self.native_panic(p),
             NativeOutcome::Parked(..) => self.report("native driver: a task could not start", None, Vec::new(), false),
         }

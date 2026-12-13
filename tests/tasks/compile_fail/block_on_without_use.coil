@@ -1,6 +1,6 @@
 // @expected E0101 — `block_on` is no prelude builtin any more; it is
 // `task::block_on` (help names `use task::block_on;`).
-gen fn one() -> int {
+gen fn one() -> coroutine<unit, unit, int> {
     return 1;
 }
 

@@ -326,11 +326,11 @@ fn an_index_in_a_call_argument_reports_its_own_column() {
 fn a_resume_in_a_call_argument_reports_its_own_column() {
     let dir = scratch("resumecol");
     let file = dir.join("resumecol.coil");
-    std::fs::write(&file, "use io::sync::println;\nuse string::format;\n\ngen fn g(int n) -> int {\n    yield n;\n}\n\nfn main() {\n    let h = g(3);\n    let _ = println(format(\"%i\", resume h));\n    let _ = resume h;\n    let _ = println(format(\"%i\", resume h));\n}\n").expect("write source");
+    std::fs::write(&file, "use io::sync::println;\nuse string::format;\n\ngen fn g(int n) -> coroutine<int> {\n    yield n;\n}\n\nfn main() {\n    let h = g(3);\n    let _ = println(format(\"%i\", (resume h).expect_yield()));\n    let _ = resume h;\n    let _ = println(format(\"%i\", (resume h).expect_yield()));\n}\n").expect("write source");
     for opt in ["0", "2"] {
         for mir in [false, true] {
             let got = run_source(&file, opt, mir);
-            assert!(got.lines().next().unwrap().ends_with("resumecol.coil:12:33"), "-O{opt} mir={mir}:\n{got}");
+            assert!(got.lines().next().unwrap().ends_with("resumecol.coil:12:34"), "-O{opt} mir={mir}:\n{got}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

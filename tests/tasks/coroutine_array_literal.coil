@@ -14,11 +14,11 @@ gen fn from(int start) {
 
 test("a literal of handles, resumed by index") {
     let hs = [counter(), counter()];
-    let a = resume hs[0];
+    let a = (resume hs[0]).expect_yield();
     assert!(a == 0);
-    let b = resume hs[0];
+    let b = (resume hs[0]).expect_yield();
     assert!(b == 1);
-    let c = resume hs[1];
+    let c = (resume hs[1]).expect_yield();
     assert!(c == 0);
 }
 
@@ -26,7 +26,7 @@ test("handles with arguments, resumed in a loop") {
     let hs = [from(10), from(20), from(30)];
     let total = 0;
     for i in 0..3 {
-        total += resume hs[i];
+        total += (resume hs[i]).expect_yield();
     }
     assert!(total == 60);
 }

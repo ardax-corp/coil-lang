@@ -887,6 +887,10 @@ fn main() {
 
 Declares a generator function (a coroutine): `gen fn name(…) { … }`.
 
+The type `coroutine<Y, S, R>` gives the yielded item, sent value and final
+return type in order. Trailing types default to `unit` in annotations.
+Omit the whole annotation to infer all three. Iteration binds only yields.
+
 Calling it allocates a suspended coroutine handle and runs nothing. Each
 `resume` runs it to the next `yield` (or its `return`), and `for` can iterate
 it. `gen` is only a keyword directly before `fn` (or `static fn`).
@@ -916,67 +920,68 @@ the `task` module and threads.
 
 ## yield
 
-Suspends a generator and hands a value to the code that resumed it.
-
-`yield v` produces `v` as the result of the `resume`. Used as an expression
-(`let msg = yield v;`) it also receives the value sent with
-`resume h with x`. `yield from other()` delegates to another coroutine.
+`yield v` suspends the generator. Its caller gets `GeneratorStep::Yielded(v)`.
+When the caller resumes it, the expression evaluates to `Some(x)` for
+`resume h with x` and `None` for `resume h` or iteration. A statement
+`yield v;` discards that reply.
 
 ```coil
-gen fn echo() {
-    let msg = yield "ready";
-    yield msg;
+gen fn prompt() -> coroutine<string, int, bool> {
+    let reply = yield "Continue?";
+    return match reply {
+        Some(n) => n > 0,
+        None => false,
+    };
 }
 
 fn main() {
-    let h = echo();
-    let first = resume h; // "ready"
-    let second = resume h with "hello"; // "hello"
+    let h = prompt();
+    let question = (resume h).expect_yield();
+    let accepted = (resume h with 1).expect_return();
 }
 ```
 
 ## resume
 
-Runs a coroutine until its next `yield` or its end, and gives the yielded or returned value.
-
-`resume h with v` also sends `v`, which becomes the value of the `yield`
-expression the coroutine is suspended at. Resuming a finished coroutine
-panics; check with `done(h)`.
+Each resume of a `coroutine<Y, S, R>` produces a `GeneratorStep<Y, R>`.
+Match both variants when the next step is unknown. A bare return or
+falling off the end produces `Returned(())`. Resuming after completion
+panics. Use `done(h)` to check a handle before resuming it.
 
 ```coil
 gen fn steps() {
     yield 10;
-    yield 20;
-    return 30;
+    return "done";
 }
 
 fn main() {
     let h = steps();
-    let a = resume h; // 10
-    let b = resume h; // 20
-    let c = resume h; // 30
+    while !done(h) {
+        match resume h {
+            GeneratorStep::Yielded(n) => { let item = n; },
+            GeneratorStep::Returned(s) => { let result = s; },
+        }
+    }
 }
 ```
 
 ## with
 
-Sends a value into a coroutine as part of `resume`: `resume h with value`.
-
-The value becomes the result of the `yield` the coroutine is suspended at.
+Start a generator with `resume h`. Once it has yielded, `resume h with x`
+delivers `Some(x)` to the suspended yield. Sending before the first yield
+panics. When the protocol guarantees a particular step, `expect_yield()`
+and `expect_return()` extract its payload and panic on the other variant.
 
 ```coil
-gen fn adder() {
-    let total = 0;
-    while true {
-        let n = yield total;
-        total = total + n;
-    }
+gen fn adder() -> coroutine<int, int, int> {
+    let n = yield 0;
+    return n.unwrap_or(0) + 1;
 }
 
 fn main() {
     let h = adder();
     resume h;
-    let now = resume h with 5; // 5
+    let six = (resume h with 5).expect_return();
 }
 ```
 
@@ -1201,7 +1206,8 @@ fn main() {
 Delegates a generator to another coroutine: `yield from other()`.
 
 Each value the inner coroutine yields is yielded by the outer one, and sent
-values pass through to it.
+values pass through to it. The expression `yield from other()` evaluates to
+the inner generator’s completion value.
 
 ```coil
 gen fn inner() {

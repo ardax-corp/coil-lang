@@ -1,0 +1,20 @@
+// @output Continue?\naccepted\n
+use io::sync::println;
+
+gen fn prompt() -> coroutine<string, int, bool> {
+    let reply = yield "Continue?";
+    return match reply {
+        Some(n) => n > 0,
+        None => false,
+    };
+}
+
+fn main() {
+    let h = prompt();
+    let question = (resume h).expect_yield();
+    let _ = println(question);
+    let accepted = (resume h with 1).expect_return();
+    if accepted {
+        let _ = println("accepted");
+    }
+}

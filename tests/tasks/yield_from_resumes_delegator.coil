@@ -20,7 +20,7 @@ gen fn chained() {
     yield keep.v * 2;
 }
 
-gen fn finishes_at_once() -> int {
+gen fn finishes_at_once() -> coroutine<int, unit, int> {
     return 5;
 }
 
@@ -47,7 +47,7 @@ test("delegator continues after the delegate finishes") {
     let got = [0, 0, 0, 0, 0, 0];
     let i = 0;
     while i < 6 {
-        got[i] = resume h;
+        got[i] = (resume h).expect_yield();
         i = i + 1;
     }
     assert!(got[0] == 10);
@@ -66,8 +66,9 @@ test("the resumer keeps running after a delegate finishes") {
     let sum = 0;
     let steps = 0;
     while !done(h) {
-        let v = resume h;
-        sum = sum + v;
+        if let GeneratorStep::Yielded(v) = resume h {
+            sum = sum + v;
+        }
         steps = steps + 1;
     }
     assert!(steps == 7);
@@ -76,22 +77,22 @@ test("the resumer keeps running after a delegate finishes") {
 
 test("a delegate that finishes without yielding") {
     let h = delegate_to_empty();
-    let r1 = resume h;
+    let r1 = (resume h).expect_yield();
     assert!(r1 == 1);
-    let r2 = resume h;
+    let r2 = (resume h).expect_yield();
     assert!(r2 == 2);
 }
 
 test("nested delegation resumes each level") {
     let h = nested();
-    let r3 = resume h;
+    let r3 = (resume h).expect_yield();
     assert!(r3 == 100);
-    let r4 = resume h;
+    let r4 = (resume h).expect_yield();
     assert!(r4 == 200);
-    let r5 = resume h;
+    let r5 = (resume h).expect_yield();
     assert!(r5 == 201);
-    let r6 = resume h;
+    let r6 = (resume h).expect_yield();
     assert!(r6 == 300);
-    let r7 = resume h;
+    let r7 = (resume h).expect_yield();
     assert!(r7 == 9);
 }

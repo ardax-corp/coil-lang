@@ -19,7 +19,7 @@ fn main() {
     let acc = 0;
     let i = 0;
     while i < 500 {
-        acc += resume h;
+        acc += (resume h).expect_yield();
         i = i + 1;
     }
     let _ = write_all(stdout(), to_bytes(format("%i", acc)));

@@ -181,8 +181,8 @@ test("a generator method's own parameter") {
     let a: Option<string> = Option::Some("s");
     let s = new Src(1);
     let h = s.two(a, Option::None);
-    let x = resume h;
-    let y = resume h;
+    let x = (resume h).expect_yield();
+    let y = (resume h).expect_yield();
     assert!(show(x) == "Some(s)");
     assert!(show(y) == "None");
     let seen = Vec::new();
@@ -192,7 +192,7 @@ test("a generator method's own parameter") {
     assert!(seen.len() == 2 && seen[0] == "Some(s)" && seen[1] == "Some(s)");
     let b = new Bx(7);
     let k = b.each(a);
-    assert!(show(resume k) == "(7, Some(s))");
+    assert!(show((resume k).expect_yield()) == "(7, Some(s))");
 }
 
 test("the method's own parameter at immediate and two-word types") {

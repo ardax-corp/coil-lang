@@ -4,7 +4,9 @@
 // clone serves the read (#2748).
 gen fn echo<T>(T x) -> coroutine<T, T> {
     let r = yield x;
-    yield r;
+    if let Some(v) = r {
+        let _ = yield v;
+    }
 }
 
 fn twice(forall T. T -> coroutine<T, T> mk) -> int {

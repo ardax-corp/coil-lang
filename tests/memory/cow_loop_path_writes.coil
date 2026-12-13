@@ -231,7 +231,7 @@ test("a generator runs between the writes") {
     let i = 0;
     while i < f.blocks[0].insts.len() {
         f.blocks[0].insts[i] = 50;
-        got.push(resume g);
+        got.push((resume g).expect_yield());
         i = i + 1;
     }
     assert!(got == Vec::from([0, 1, 2, 3]));
@@ -242,8 +242,8 @@ test("a generator runs between the writes") {
         f.blocks[0].insts[j] = j;
         j = j + 1;
     }
-    let x0 = resume later;
-    let x1 = resume later;
+    let x0 = (resume later).expect_yield();
+    let x1 = (resume later).expect_yield();
     assert!(x0 == 50 && x1 == 50);
     assert!(f.blocks[0].insts == Vec::from([0, 1, 2, 3]));
 

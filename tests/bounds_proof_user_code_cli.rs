@@ -114,7 +114,7 @@ impl Iterator for Count {
     ),
     Route {
         name: "for-in over a generator",
-        decls: "gen fn ticks() -> int {
+        decls: "gen fn ticks() -> coroutine<int> {
     while true {
         shrink();
         yield 1;

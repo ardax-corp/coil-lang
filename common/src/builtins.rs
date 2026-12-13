@@ -122,6 +122,7 @@ pub const BUILTIN_FFI_ERROR_VARIANT: &str = "Error";
 /// True when `name` is a reserved built-in enum (`Option`, `Result`, `IoError`,
 /// `Error` / `ErrorKind`, or `FFIType`).
 pub fn is_builtin_enum(name: &str) -> bool {
+    name == "GeneratorStep" ||
     is_builtin_option_enum(name)
         || is_builtin_result_enum(name)
         || is_builtin_io_error_enum(name)
@@ -173,6 +174,7 @@ pub fn is_poly_builtin_enum(name: &str) -> bool {
 /// by their bare name in every module: a user `class` or `enum` cannot take
 /// one of these names (#1654).
 pub const BUILTIN_RESERVED_TYPE_NAMES: &[&str] = &[
+    "GeneratorStep",
     "Range",
     "RangeInclusive",
     "ArrayIter",

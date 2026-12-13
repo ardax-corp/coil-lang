@@ -1083,8 +1083,8 @@ impl MirBuilder {
         if !vt.is_word_lane() || (from && vt != MirTy::HeapRef) {
             return Err(MirError::msg(format!("Yield value is {vt}")));
         }
-        if from && receive.is_some() {
-            return Err(MirError::msg("YieldFrom receives nothing"));
+        if from && receive.is_some_and(|ty| ty != MirTy::HeapRef) {
+            return Err(MirError::msg("YieldFrom receives a completion step"));
         }
         let dest_ty = receive.unwrap_or(MirTy::Bool);
         if !dest_ty.is_word_lane() {

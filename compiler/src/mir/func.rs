@@ -1020,7 +1020,7 @@ impl MirFunc {
                 if !self.vty(*value).is_word_lane() || (*from && self.vty(*value) != MirTy::HeapRef) {
                     return Err(format!("{dest} Yield value type"));
                 }
-                if (*from && *receive) || (!*receive && self.vty(*dest) != MirTy::Bool) || !self.vty(*dest).is_word_lane() {
+                if (*from && *receive && self.vty(*dest) != MirTy::HeapRef) || (!*receive && self.vty(*dest) != MirTy::Bool) || !self.vty(*dest).is_word_lane() {
                     return Err(format!("{dest} Yield dest type"));
                 }
             }

@@ -13,22 +13,22 @@ class Maker {
 
 fn caller() -> int {
     let g = later(4);
-    return resume g;
+    return (resume g).expect_return();
 }
 
 impl Maker {
     pub fn make<R>(unit -> R body) -> int {
         let h = new Holder(Option::None);
         let g = fill(h, body);
-        return resume g;
+        return (resume g).expect_return();
     }
 }
 
-gen fn later(int x) -> int {
+gen fn later(int x) -> coroutine<unit, unit, int> {
     return x + 1;
 }
 
-gen fn fill<R>(Holder<R> h, unit -> R body) -> int {
+gen fn fill<R>(Holder<R> h, unit -> R body) -> coroutine<unit, unit, int> {
     h.value = Option::Some(body());
     return 7;
 }

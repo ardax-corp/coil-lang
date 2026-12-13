@@ -8779,7 +8779,7 @@ impl<'a> Lower<'a> {
                 self.set(f, *dest, w);
                 self.view_of(f, *dest);
             }
-            MirInst::Yield { dest, value, from: true, .. } => {
+            MirInst::Yield { dest, value, from: true, receive } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
                 let (lp, more, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -8820,8 +8820,7 @@ impl<'a> Lower<'a> {
                 self.drop_views();
                 self.b.ins().jump(lp, &[sent.into()]);
                 self.b.switch_to_block(exit);
-                let zero = self.b.ins().iconst(types::I64, 0);
-                self.set_word(f, *dest, zero);
+                self.set_word(f, *dest, if *receive { w } else { zero });
             }
             MirInst::Yield { dest, value, .. } => {
                 // The fiber suspends here; the resumer forwards the frame's
