@@ -293,3 +293,26 @@ fn cells_pack_tag_and_slot_in_one_word() {
         assert_eq!(t.find(&mut heap, k * 13), if k == 5 { -1 } else { k }, "key {}", k * 13);
     }
 }
+
+#[test]
+fn tag_keys_match_by_word_or_by_tag() {
+    use crate::memory::{EnumPayload, ObjEnum};
+    let mut heap = Heap::default();
+    let unit = |heap: &mut Heap, tag: u32| {
+        let (obj, _) = heap.alloc(ObjEnum::new(tag, EnumPayload::empty()), Object::Enum);
+        Value::from(obj.addr())
+    };
+    // Two objects of tag 1 (unit variants of separate heaps), one of tag 2.
+    let (a, b1, b2) = (unit(&mut heap, 0), unit(&mut heap, 1), unit(&mut heap, 1));
+    let ix = host_map_table(&mut heap, &[Value::from(4i64)]);
+    for (s, h) in [(0i64, 10i64), (1, 11)] {
+        assert_eq!(host_map_add(&mut heap, &[ix, Value::from(h)]).as_int(), s);
+    }
+    let (keys, _) = heap.alloc(ObjArray::new(vec![a, b1]), Object::Array);
+    let keys = Value::from(keys.addr());
+    let find = |heap: &mut Heap, h: i64, k: Value, mode: i64| host_map_find(heap, &[ix, keys, Value::from(h), k, Value::from(mode)]).as_int();
+    assert_eq!(find(&mut heap, 11, b1, common::KEY_EQ_TAG), 1);
+    assert_eq!(find(&mut heap, 11, b2, common::KEY_EQ_TAG), 1);
+    assert_eq!(find(&mut heap, 11, b2, common::KEY_EQ_WORD), -1);
+    assert_eq!(find(&mut heap, 10, b2, common::KEY_EQ_TAG), -1);
+}

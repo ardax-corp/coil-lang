@@ -1,0 +1,82 @@
+// A `HashMap` keyed by an enum whose variants carry nothing and whose `Eq`
+// is derived: its `==` compares tags, so the map's probe compares the keys
+// itself (`key_index::eq_mode` is `KEY_EQ_TAG`). A unit variant is one
+// object per heap: one made before a thread starts and one made after are
+// two words of the same tag, and must find each other. An enum of the same
+// shape with an `Eq` of its own keeps comparing through it.
+use tests::assert;
+use collections::map::HashMap;
+use thread::{join, spawn};
+
+#[derive(Eq, Hash)]
+enum Dir {
+    North,
+    East,
+    South,
+    West,
+}
+
+enum Loose {
+    One,
+    Two,
+}
+
+// Every `Loose` is equal to every other.
+impl Eq for Loose {
+    pub fn eq(Loose a, Loose b) -> bool {
+        return true;
+    }
+    pub fn ne(Loose a, Loose b) -> bool {
+        return false;
+    }
+}
+
+impl Hash for Loose {
+    pub fn hash(Loose l) -> int {
+        return 1;
+    }
+}
+
+fn dirs() -> Vec<Dir> {
+    return [Dir::North, Dir::East, Dir::South, Dir::West];
+}
+
+test("derived Eq keys: insert, find, replace, remove") {
+    let m: HashMap<Dir, int> = HashMap::new();
+    let ds = dirs();
+    let i = 0;
+    while i < ds.len() {
+        assert!(m.insert(ds[i], i));
+        i = i + 1;
+    }
+    assert!(m.len() == 4);
+    assert!(m.get_or(Dir::South, -1) == 2 && m.get_or(Dir::West, -1) == 3);
+    assert!(!m.insert(Dir::East, 10) && m.get_or(Dir::East, 0) == 10);
+    assert!(m.or_insert(Dir::North, 7) == 0);
+    assert!(m.remove(Dir::North) && !m.contains(Dir::North) && m.len() == 3);
+    assert!(m.or_insert(Dir::North, 7) == 7 && m.get_or(Dir::North, 0) == 7);
+}
+
+test("a key made before a thread starts finds one made after") {
+    let m: HashMap<Dir, int> = HashMap::new();
+    assert!(m.insert(Dir::South, 3));
+    let t = match spawn(fn () => dirs().len()) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    let n = match join(t) {
+        Result::Ok(n) => n,
+        Result::Err(_) => panic "thread failed",
+    };
+    assert!(n == 4);
+    let ds = dirs();
+    assert!(m.get_or(ds[2], -1) == 3 && m.contains(Dir::South));
+    assert!(!m.insert(ds[2], 30) && m.len() == 1 && m.get_or(Dir::South, 0) == 30);
+}
+
+test("an Eq of its own is still called") {
+    let m: HashMap<Loose, int> = HashMap::new();
+    assert!(m.insert(Loose::One, 1));
+    assert!(!m.insert(Loose::Two, 2));
+    assert!(m.len() == 1 && m.get_or(Loose::One, 0) == 2);
+}

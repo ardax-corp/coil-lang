@@ -1,0 +1,16 @@
+// @needs ffi unix
+// @flags --allow-libc
+// A module's calls of its own variadic `extern "c"` function pass the
+// arguments after `...` as C's variadic ones (#3317): `fcntl`'s third
+// argument reaches it on Apple arm64 too, where those go on the stack.
+use tests::assert;
+use libc_variadic::{close_fd, dup_at_least, set_fd_flags};
+
+test("a module's variadic extern gets its variadic argument") {
+    let fd = dup_at_least(2, 40);
+    assert!(fd >= 40);
+    // `FD_CLOEXEC`.
+    assert!(set_fd_flags(fd, 1) == 1);
+    assert!(set_fd_flags(fd, 0) == 0);
+    assert!(close_fd(fd) == 0);
+}

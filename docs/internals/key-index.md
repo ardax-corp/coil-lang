@@ -45,6 +45,7 @@ For keys whose `==` the runtime runs itself, `find` compares too and a lookup is
 | `0` (`KEY_EQ_COIL`) | anything else, and any type a body is generic in | nothing: the caller uses `probe` and `==` |
 | `1` (`KEY_EQ_WORD`) | `int` | words |
 | `2` (`KEY_EQ_STRING`) | `string` | contents |
+| `3` (`KEY_EQ_TAG`) | an enum whose variants carry nothing, with the derived `Eq` | the same word, else the tags |
 
 The compiler folds `eq_mode(k)` to its constant in every body it plans (`hir_fold_key_eq_modes` in `codegen/emit_hir.rs`, run before the body's other rewrites): by the argument's type where it is ground, `0` where it still has type variables. The native answers `0` for a call left unfolded. So `KeyIndex::find_hashed` writes
 
@@ -56,7 +57,9 @@ if mode > 0 {
 // probe + `==` loop
 ```
 
-and each clone keeps only one side. Floats, tuples, enums and classes stay on mode `0`: float `==` is IEEE (`NaN`, `-0.0`), and an aggregate may hold a user `Eq`.
+and each clone keeps only one side. Floats, tuples, enums with payloads and classes stay on mode `0`: float `==` is IEEE (`NaN`, `-0.0`), and an aggregate may hold a user `Eq`.
+
+Mode `3` is for an enum with unit variants only whose `impl Eq` is the one `#[derive(Eq)]` writes (`Compiler::note_tag_eq_instance` matches the derived `eq` and `ne` bodies; a hand-written `Eq` stays on mode `0`, whatever it does). A unit variant is one immortal object per heap, so the same word is the common hit; two words of one tag still meet when a key was made before a thread published the heap and another after (`Heap::publish_for_threads` moves later variants to the frozen arena), so a word miss compares the objects' tags.
 
 ## Users
 

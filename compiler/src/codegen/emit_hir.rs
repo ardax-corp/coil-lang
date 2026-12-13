@@ -4278,7 +4278,8 @@ impl Compiler {
 
     /// `key_index::eq_mode(k)` as the constant it stands for
     /// (`common::KEY_EQ_*`): `int` keys compare words, `string` keys
-    /// contents, any other type (and a type this body is generic in)
+    /// contents, an enum of unit variants with the derived `Eq` tags
+    /// ([`Self::tag_eq_enums`]), any other type (and a type this body is generic in)
     /// through its own `==`. The branch a caller takes on it then folds
     /// away.
     fn hir_fold_key_eq_modes(&self, hir: &HirBody) -> Option<HirBody> {
@@ -4306,6 +4307,7 @@ impl Compiler {
                 _ if !ftv_ty(&ty).is_empty() => common::KEY_EQ_COIL,
                 Ty::Con(n) if n == INT => common::KEY_EQ_WORD,
                 Ty::Con(n) if n == STRING => common::KEY_EQ_STRING,
+                Ty::Con(n) if self.tag_eq_enums.contains(n) => common::KEY_EQ_TAG,
                 _ => common::KEY_EQ_COIL,
             };
             out.get_or_insert_with(|| hir.clone()).exprs[i].kind = HirKind::Lit(crate::hir::Lit::Int(mode));
@@ -5555,7 +5557,10 @@ impl Compiler {
         }
         // An `extern` function; a C variadic passes per-call type tags.
         if let Some((lib, func)) = self.lookup_extern_runtime(&key) {
-            let variadic = self.checker.is_extern_variadic(&key);
+            // The declaration says: the checker's set names only the
+            // current module's externs, by their bare name, so a module's
+            // own call (`m::f`) would miss it (#3317).
+            let variadic = self.extern_signatures.get(&func).map_or_else(|| self.checker.is_extern_variadic(&key), |(sig, _)| sig.variadic.is_some());
             if variadic && self.hir_variadic_tags(node.span).is_none() {
                 return Err("callee-variadic");
             }

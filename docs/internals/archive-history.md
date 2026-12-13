@@ -327,10 +327,16 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
-Minor 56 adds a receiving `yield from`. The existing MIR Yield fields now
+Minor 57 adds a receiving `yield from`. The existing MIR Yield fields now
 allow both `from` and `receive` with a heap-reference destination for the
 completion step. Older verifiers reject this combination. The byte layout
 of MIR section 31 is unchanged.
+
+Minor 56 (tag-compared map keys) adds key mode **3** (`KEY_EQ_TAG`) to
+`map_find`, `map_upsert`, `map_put` and `key_index::find`: keys equal as
+the same word or as enum objects of one tag, what `eq_mode` folds to for an
+enum of unit variants with the derived `Eq`. An older runtime would find
+nothing under mode 3, hence the bump. An 8.55 archive loads unchanged.
 
 Minor 55 (raw handle waits, for event-based file watching) appends host
 natives **267** (`io_wait_fd`) and **268** (`io_wait_handle`), the `io`
