@@ -1,0 +1,136 @@
+use io::sync::println;
+use string::format;
+
+// A stereo resample-filter-mix loop: 12 float32 values carried between
+// iterations (2 gains, a filter coefficient, 4 filter states, 4 send gains,
+// plus their steps), two outputs and four optional send buffers.
+fn run(
+    Vec<float32> out0,
+    Vec<float32> rev0,
+    Vec<float32> src,
+    int n,
+    float step,
+    bool looping,
+    bool live0,
+    bool live1,
+    bool live2,
+    bool live3,
+) -> float32 {
+    let out = mut out0;
+    let rev = mut rev0;
+    let frames = src.len() / 2;
+    let limit = (frames - 1) as float;
+    let pos = 0.0;
+    let gl: float32 = 0.5;
+    let gr: float32 = 0.4;
+    let a: float32 = 0.3;
+    let dl: float32 = 0.0001;
+    let dr: float32 = 0.0002;
+    let da: float32 = 0.00001;
+    let lp00: float32 = 0.0;
+    let lp01: float32 = 0.0;
+    let lp10: float32 = 0.0;
+    let lp11: float32 = 0.0;
+    let gs0: float32 = 0.1;
+    let gs1: float32 = 0.2;
+    let gs2: float32 = 0.3;
+    let gs3: float32 = 0.4;
+    let ds0: float32 = 0.00001;
+    let ds1: float32 = 0.00002;
+    let ds2: float32 = 0.00003;
+    let ds3: float32 = 0.00004;
+    let send_any = live0 || live1 || live2 || live3;
+    let ended = false;
+    let f = 0;
+    while f < n && !ended {
+        if pos >= limit && !looping {
+            ended = true;
+        } else {
+            if pos >= limit {
+                pos = pos - limit;
+            }
+            let i = pos as int;
+            let t = (pos - (i as float)) as float32;
+            gl = gl + dl;
+            gr = gr + dr;
+            a = a + da;
+            let j = i + i;
+            let a0 = src[j];
+            let a1 = src[j + 1];
+            let b0 = src[j + 2];
+            let b1 = src[j + 3];
+            let xl: float32 = a0 + (b0 - a0) * t;
+            let xr: float32 = a1 + (b1 - a1) * t;
+            lp00 = lp00 + a * (xl - lp00);
+            lp01 = lp01 + a * (lp00 - lp01);
+            lp10 = lp10 + a * (xr - lp10);
+            lp11 = lp11 + a * (lp10 - lp11);
+            let q = f * 2;
+            out[q] = out[q] + lp01 * gl;
+            out[q + 1] = out[q + 1] + lp11 * gr;
+            if send_any {
+                let m: float32 = 0.5 * (lp01 + lp11);
+                gs0 = gs0 + ds0;
+                gs1 = gs1 + ds1;
+                gs2 = gs2 + ds2;
+                gs3 = gs3 + ds3;
+                if live0 {
+                    rev[f] = rev[f] + m * gs0;
+                }
+                if live1 {
+                    rev[n + f] = rev[n + f] + m * gs1;
+                }
+                if live2 {
+                    rev[2 * n + f] = rev[2 * n + f] + m * gs2;
+                }
+                if live3 {
+                    rev[3 * n + f] = rev[3 * n + f] + m * gs3;
+                }
+            }
+            pos = pos + step;
+            f += 1;
+        }
+    }
+    return lp01 + lp11 + gs0 + gs1 + gs2 + gs3 + gl + gr;
+}
+
+fn main() {
+    let n = 1024;
+    let frames = 4096;
+    let src: Vec<float32> = Vec::with_capacity(frames * 2);
+    let k = 0;
+    while k < frames * 2 {
+        src.push(((k % 17) as float32) * 0.01);
+        k += 1;
+    }
+    let out: Vec<float32> = Vec::with_capacity(2 * n);
+    k = 0;
+    while k < 2 * n {
+        out.push(0.0 as float32);
+        k += 1;
+    }
+    let rev: Vec<float32> = Vec::with_capacity(4 * n);
+    k = 0;
+    while k < 4 * n {
+        rev.push(0.0 as float32);
+        k += 1;
+    }
+    let s: float32 = 0.0;
+    let r = 0;
+    while r < 8000 {
+        s = s + run(
+            out,
+            rev,
+            src,
+            n,
+            0.9 + ((r % 7) as float) * 0.1,
+            true,
+            true,
+            r % 2 == 0,
+            true,
+            r % 4 != 3,
+        );
+        r += 1;
+    }
+    let _ = println(format("%f", s as float));
+}
