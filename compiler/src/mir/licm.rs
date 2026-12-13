@@ -1677,7 +1677,7 @@ bb5:
         let wrapper = parse_func("func @wrap(v0: heapref, v1: i64) -> i64 {\nbb0:\n    v2 = call.i64 8 v0, v1\n    return v2\n}\n").unwrap();
         for (op, stays) in [
             ("host.thread_buffer_get v0, v1, v1", false),
-            ("heapsetfield.num v0, v1, 0", true),
+            ("heapsetfield.slot v0, v1, 0", true),
         ] {
             let leaf = parse_func(&format!("func @leaf(v0: heapref, v1: i64) -> i64 {{\nbb0:\n    v2 = {op}\n    return v2\n}}\n")).unwrap();
             start_native_capture();
