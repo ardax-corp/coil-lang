@@ -335,9 +335,9 @@ fn system_library(name: &str, lib: common::SystemLibrary) -> Result<Library, Ffi
                 use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
                 let file = format!("{d}.dll");
                 // SAFETY: a DLL the system ships, from System32 only.
-                return unsafe { WinLibrary::load_with_flags(&file, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                unsafe { WinLibrary::load_with_flags(&file, LOAD_LIBRARY_SEARCH_SYSTEM32) }
                     .map(Into::into)
-                    .map_err(|e| FfiError::LibraryNotFound { name: name.to_string(), tried: vec![file], detail: e.to_string() });
+                    .map_err(|e| FfiError::LibraryNotFound { name: name.to_string(), tried: vec![file], detail: e.to_string() })
             }
             #[cfg(not(windows))]
             Err(not_here(&format!("the system DLL `{d}`")))
