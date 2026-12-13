@@ -1,0 +1,27 @@
+// @needs ffi unix
+// @flags --allow-libc
+// A variadic `extern "c"` function declared with `...` (#3317): the
+// arguments after the declared ones are C's variadic ones, which Apple
+// arm64 passes on the stack.
+use tests::assert;
+
+extern "c" {
+    fn fcntl(int32 fd, int32 cmd, ...) -> int;
+    fn close(int32 fd) -> int;
+}
+
+test("no variadic argument") {
+    // `F_GETFD` of a fresh duplicate: no `FD_CLOEXEC`.
+    let fd = fcntl(2, 0, 60);
+    assert!(fd >= 60);
+    assert!(fcntl(fd, 1) == 0);
+    assert!(close(fd) == 0);
+}
+
+test("an int as the variadic argument") {
+    let fd = fcntl(2, 0, 70);
+    assert!(fd >= 70);
+    assert!(fcntl(fd, 2, 1) == 0);
+    assert!(fcntl(fd, 1) == 1);
+    assert!(close(fd) == 0);
+}
