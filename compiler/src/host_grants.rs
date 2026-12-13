@@ -284,9 +284,10 @@ impl HostGrants {
         }
     }
 
-    /// Compile-time `dload` check: libc aliases are never granted.
+    /// Compile-time `dload` check: libc aliases and the other system
+    /// libraries are never granted (they take `--allow-libc`).
     pub fn allows_dload_stem(&self, stem: &str) -> bool {
-        if common::is_libc_alias(stem) {
+        if common::is_system_library(stem) {
             return false;
         }
         let key = common::dload_request_stem(stem);

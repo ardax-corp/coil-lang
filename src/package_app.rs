@@ -86,9 +86,10 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         .filter_map(|(lib, sym)| {
             let stem = machine::dload_request_stem(&lib);
             // `extern "c"`: every executable links the C library, so the
-            // linker binds its functions like a linked library's.
-            let libc = machine::is_libc_alias(&lib) || machine::is_libc_alias(&stem);
-            (libc || link.statics.iter().any(|s| s.stem == stem) || link.shared.iter().any(|s| s.stem == stem)).then_some((stem, sym))
+            // linker binds its functions like a linked library's; so are
+            // the system libraries it links for the target.
+            let system = links_system_library(link.target, &lib);
+            (system || link.statics.iter().any(|s| s.stem == stem) || link.shared.iter().any(|s| s.stem == stem)).then_some((stem, sym))
         })
         .collect();
     for s in &link.statics {
@@ -117,6 +118,40 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
         refused_exit(&object.refused);
     }
     Ok(object)
+}
+
+/// Whether an executable for `target` links the system library an
+/// `extern "lib"` block names ([`common::SystemLibrary`]), so the linker
+/// binds its functions: the C library always; a Windows system DLL on
+/// Windows (the runtime links `kernel32` already); a macOS framework when
+/// `cc` links on a Mac ([`framework_link_args`]). Any other is bound when
+/// the program starts, from where the system keeps it, and is an error
+/// when called on a system without it.
+fn links_system_library(target: Target, lib: &str) -> bool {
+    use crate::target::Os;
+    let named = common::system_library(lib).or_else(|| common::system_library(&machine::dload_request_stem(lib)));
+    match named {
+        Some(common::SystemLibrary::C) => true,
+        Some(common::SystemLibrary::WindowsDll(_)) => target.os == Os::Windows,
+        Some(common::SystemLibrary::Framework(_)) => target.os == Os::Macos && target.is_host(),
+        None => false,
+    }
+}
+
+/// `-framework NAME` for each macOS framework an `extern` block names, when
+/// the executable links them ([`links_system_library`]).
+fn framework_link_args(target: Target, externs: &[(String, String)]) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    for (lib, _) in externs {
+        if let Some(common::SystemLibrary::Framework(f)) = common::system_library(lib)
+            && links_system_library(target, lib)
+            && !args.iter().any(|a| a == f)
+        {
+            args.push("-framework".to_string());
+            args.push(f.to_string());
+        }
+    }
+    args
 }
 
 /// What an executable linked with the runtime library `rt` stubs of
@@ -1276,6 +1311,7 @@ pub fn cmd_package(
         };
         with_shared = link.clone();
         with_shared.shared = shared;
+        with_shared.args.extend(framework_link_args(target, &pipeline.extern_symbols()));
         &with_shared
     } else {
         link

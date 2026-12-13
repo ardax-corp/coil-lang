@@ -246,6 +246,15 @@ pub fn resolve_library(
     if is_libc_alias(name) || is_libc_alias(&library_stem(name)) {
         return c_library().map(Arc::new);
     }
+    // `extern "CoreServices"`, `extern "kernel32"`: a library the system
+    // ships, from where the system keeps it (never found by search, so no
+    // file beside the program can stand in for it). The same grant. Only
+    // the bare name an `extern` block gives: a path to such a file (say
+    // `C:\Windows\System32\kernel32.dll`) is a dload, which the gate refuses.
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(lib) = common::system_library(name).filter(|_| !name.contains(['/', '\\'])) {
+        return system_library(name, lib).map(Arc::new);
+    }
     let stem = gate.check_request(name)?;
     let candidates = library_candidates(name, base_dir, search_paths);
     let mut errors = Vec::new();
@@ -299,6 +308,42 @@ fn c_library() -> Result<Library, FfiError> {
             }
         }
         Err(FfiError::LibraryNotFound { name: "c".into(), tried, detail: errors.join("; ") })
+    }
+}
+
+/// A macOS system framework or a Windows system DLL
+/// ([`common::SystemLibrary`]), loaded from the system's own directory.
+/// On another system there is none: an error when a function is bound.
+#[cfg(not(target_family = "wasm"))]
+fn system_library(name: &str, lib: common::SystemLibrary) -> Result<Library, FfiError> {
+    let not_here = |what: &str| FfiError::LibraryNotFound {
+        name: name.to_string(),
+        tried: Vec::new(),
+        detail: format!("{what} exists only on {}", if what.contains("framework") { "macOS" } else { "Windows" }),
+    };
+    match lib {
+        common::SystemLibrary::C => c_library(),
+        common::SystemLibrary::Framework(f) => {
+            if !cfg!(target_os = "macos") {
+                return Err(not_here(&format!("the system framework `{f}`")));
+            }
+            let path = format!("/System/Library/Frameworks/{f}.framework/{f}");
+            // SAFETY: a framework the system ships; its initialisers are the system's.
+            unsafe { Library::new(&path) }.map_err(|e| FfiError::LibraryNotFound { name: name.to_string(), tried: vec![path], detail: e.to_string() })
+        }
+        common::SystemLibrary::WindowsDll(d) => {
+            #[cfg(windows)]
+            {
+                use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
+                let file = format!("{d}.dll");
+                // SAFETY: a DLL the system ships, from System32 only.
+                unsafe { WinLibrary::load_with_flags(&file, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                    .map(Into::into)
+                    .map_err(|e| FfiError::LibraryNotFound { name: name.to_string(), tried: vec![file], detail: e.to_string() })
+            }
+            #[cfg(not(windows))]
+            Err(not_here(&format!("the system DLL `{d}`")))
+        }
     }
 }
 
@@ -543,6 +588,19 @@ mod tests {
         );
     }
 
+    /// A path to a system library's file is a dload, not an `extern`
+    /// block's system library: the gate refuses it, on every system.
+    #[test]
+    fn system_library_paths_are_denied() {
+        for path in [
+            r"C:\Windows\System32\kernel32.dll",
+            "/opt/lib/kernel32.dll",
+            "/System/Library/Frameworks/CoreServices.framework/CoreServices",
+        ] {
+            assert_denied(path);
+        }
+    }
+
     #[test]
     fn extra_stems_need_hash_or_trusted() {
         let gate = DloadGate::deny_all();
@@ -613,6 +671,38 @@ mod tests {
         match resolve_library(&path, None, &[], &gate) {
             Err(FfiError::LibraryNotFound { name, .. }) => assert_eq!(name, path),
             other => panic!("expected LibraryNotFound for trusted extra, got {other:?}"),
+        }
+    }
+
+    /// A system framework or DLL: never through a pin or trust, loaded
+    /// from the system's own directory, and on another system an error
+    /// that says where it exists.
+    #[test]
+    fn system_libraries_load_from_the_system() {
+        let gate = DloadGate::from_consumer_trusted(&[("kernel32".to_string(), "00".repeat(32))], ["kernel32", "CoreServices"]);
+        for name in ["kernel32", "kernel32.dll", "CoreServices", "CoreFoundation"] {
+            assert!(gate.check_request(name).is_err(), "pins and trust never cover {name:?}");
+        }
+        let symbol = |name: &str, sym: &[u8]| {
+            let lib = resolve_library(name, None, &[], &gate).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+            // SAFETY: looking a symbol up does not call it.
+            assert!(unsafe { lib.get::<unsafe extern "C" fn()>(sym) }.is_ok(), "{name:?}");
+        };
+        let missing = |name: &str, system: &str| match resolve_library(name, None, &[], &gate) {
+            Err(e @ FfiError::LibraryNotFound { .. }) => assert!(e.to_string().contains(system), "{name:?}: {e}"),
+            Err(e) => panic!("{name:?}: expected LibraryNotFound, got {e}"),
+            Ok(_) => panic!("{name:?} loaded off its system"),
+        };
+        if cfg!(windows) {
+            symbol("kernel32", b"GetCurrentProcessId\0");
+        } else {
+            missing("kernel32", "Windows");
+        }
+        if cfg!(target_os = "macos") {
+            symbol("CoreFoundation", b"CFRelease\0");
+            symbol("CoreServices", b"FSEventStreamCreate\0");
+        } else {
+            missing("CoreServices", "macOS");
         }
     }
 
