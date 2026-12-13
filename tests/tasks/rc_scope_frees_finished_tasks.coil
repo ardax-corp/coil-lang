@@ -60,3 +60,25 @@ test("a loop of finished scopes keeps the heap flat") {
     collect();
     assert!(heap_bytes() - before < 4000);
 }
+
+// A task stores the user's result on its handle. The scheduler separately
+// owns the generator's completion step, even when the result is never read.
+fn unread_text() {
+    let _ = scope(fn (Scope s) {
+        let _ = s.spawn(fn () => "task result");
+        return 0;
+    });
+}
+
+test("unread task results and completion steps are released") {
+    unread_text();
+    collect();
+    let before = heap_bytes();
+    let i = 0;
+    while i < 200 {
+        unread_text();
+        i += 1;
+    }
+    collect();
+    assert!(heap_bytes() - before < 4000);
+}
