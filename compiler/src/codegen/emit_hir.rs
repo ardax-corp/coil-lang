@@ -5557,7 +5557,10 @@ impl Compiler {
         }
         // An `extern` function; a C variadic passes per-call type tags.
         if let Some((lib, func)) = self.lookup_extern_runtime(&key) {
-            let variadic = self.checker.is_extern_variadic(&key);
+            // The declaration says: the checker's set names only the
+            // current module's externs, by their bare name, so a module's
+            // own call (`m::f`) would miss it (#3317).
+            let variadic = self.extern_signatures.get(&func).map_or_else(|| self.checker.is_extern_variadic(&key), |(sig, _)| sig.variadic.is_some());
             if variadic && self.hir_variadic_tags(node.span).is_none() {
                 return Err("callee-variadic");
             }
