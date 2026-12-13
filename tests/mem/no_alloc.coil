@@ -1,6 +1,7 @@
 // `#[no_alloc]` (memory strategies, step 1): a function that works on
 // numbers and addresses compiles, also when it calls another such
 // function, recurses, or is inlined at every call.
+// @needs ffi
 // @flags --allow-memory --allow-libc
 use tests::assert;
 use mem::raw::{load64, store64, fetch_add64};

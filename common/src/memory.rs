@@ -31,6 +31,22 @@ impl MemoryStrategy {
         }
     }
 
+    /// The name `#[memory(Name)]` on `fn main` gives it.
+    pub fn type_name(self) -> &'static str {
+        match self {
+            Self::Counting => "Counting",
+            Self::NoFree => "NoFree",
+        }
+    }
+
+    /// The strategy `#[memory(Name)]` names.
+    pub fn from_type_name(s: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|m| m.type_name() == s).ok_or_else(|| {
+            let names: Vec<String> = Self::ALL.iter().map(|m| format!("`{}`", m.type_name())).collect();
+            format!("unknown memory strategy `{s}` (expected {})", names.join(" or "))
+        })
+    }
+
     /// The strategy `--memory NAME` names.
     pub fn parse(s: &str) -> Result<Self, String> {
         Self::ALL.into_iter().find(|m| m.name() == s).ok_or_else(|| {
@@ -77,6 +93,10 @@ mod tests {
             assert_eq!(MemoryStrategy::from_code(m.code()), Some(m));
         }
         assert!(MemoryStrategy::parse("gc").is_err());
+        for m in MemoryStrategy::ALL {
+            assert_eq!(MemoryStrategy::from_type_name(m.type_name()), Ok(m));
+        }
+        assert!(MemoryStrategy::from_type_name("rc").is_err());
         assert_eq!(MemoryStrategy::from_code(200), None);
     }
 }

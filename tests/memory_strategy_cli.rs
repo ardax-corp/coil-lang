@@ -110,3 +110,42 @@ fn memory_rejects_other_values() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--memory"), "stderr={err}");
 }
+
+/// The program, with `#[memory(name)]` on its `fn main` (plan step 2).
+fn program_with(name: &str, strategy: &str) -> PathBuf {
+    let file = program(name);
+    let src = std::fs::read_to_string(&file).expect("read source");
+    let src = src.replacen("fn main() {", &format!("#[memory({strategy})]\nfn main() {{"), 1);
+    std::fs::write(&file, src).expect("write source");
+    file
+}
+
+#[test]
+fn main_chooses_the_strategy() {
+    ensure_coil_dissect();
+    let none = program_with("attr-none", "NoFree");
+    assert_eq!(count_ops(&none, &[]), 0, "#[memory(NoFree)] counts nothing");
+    assert_eq!(count_ops(&none, &["--memory", "none"]), 0, "the flag may name the same strategy");
+    let rc = program_with("attr-rc", "Counting");
+    assert!(count_ops(&rc, &[]) > 0);
+    let plain = program("attr-plain");
+    assert_eq!(ok(coil(&[none.as_os_str()]), "NoFree"), ok(coil(&[plain.as_os_str()]), "rc"));
+}
+
+#[test]
+fn main_and_flag_must_agree() {
+    let file = program_with("attr-conflict", "NoFree");
+    let out = coil(&["--memory".as_ref(), "rc".as_ref(), file.as_os_str()]);
+    assert!(!out.status.success(), "a disagreeing flag must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("E0416") && err.contains("--memory rc"), "stderr={err}");
+}
+
+#[test]
+fn main_names_a_known_strategy() {
+    let file = program_with("attr-unknown", "Tracing");
+    let out = coil(&[file.as_os_str()]);
+    assert!(!out.status.success(), "an unknown strategy must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("E0416") && err.contains("Tracing"), "stderr={err}");
+}

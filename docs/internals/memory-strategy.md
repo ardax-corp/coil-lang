@@ -69,6 +69,14 @@ the default build stays identical to `main` until a program picks another strate
 2. `mem::Strategy` trait, `#[memory(...)]` registration, `coil.toml` key via
    spool, `region { }` with `#[memory(X)]`, library grants; runtime natives
    through a strategy table.
+   Registration done: `#[memory(Counting)]` or `#[memory(NoFree)]` on the
+   entry module's `fn main` chooses the program's strategy (Dimitar,
+   2026-12-13: the same argument form as a region's). `--memory` may name the
+   same strategy, not another; another module's `fn main`, any other
+   function, or a name the build does not know is refused (E0416). The
+   pipeline reads it after discovery (`Pipeline::choose_program_memory`),
+   before anything lowers. The names are the built-in strategies' until
+   step 3 makes them `mem::Strategy` types a program imports.
 3. Counting as `mem::rc::Counting`: fast paths in Coil, inlined, matching the
    hand-written native code; `rc.rs`, `cycles.rs`, `slab.rs` move to the
    strategy's library.

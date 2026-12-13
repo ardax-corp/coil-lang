@@ -171,6 +171,9 @@ pub struct Pipeline {
     early_free: Option<bool>,
     /// `--memory`: the strategy the program's bodies are compiled for.
     memory: common::MemoryStrategy,
+    /// `--memory` as given ([`Self::set_memory`]): `#[memory(...)]` on the
+    /// entry module's `fn main` may name the same strategy, no other.
+    memory_flag: Option<common::MemoryStrategy>,
     /// Host/test `dload` grants (stem + file to hash). Not set from CLI flags.
     extra_dload_grants: Vec<(String, PathBuf)>,
     /// Host/test extra stems with no lock hash (`set_dload_allowlist`).
@@ -667,6 +670,7 @@ impl Pipeline {
             hir_inline: None,
             early_free: None,
             memory: common::MemoryStrategy::Counting,
+            memory_flag: None,
             extra_dload_grants: Vec::new(),
             extra_dload_stems: Vec::new(),
             host_grants: HostGrants::deny_all(),
@@ -742,6 +746,46 @@ impl Pipeline {
         }
         for v in found {
             self.emit_located(&v.file, v.message());
+        }
+        self.failed = true;
+        false
+    }
+
+    /// The program's strategy: `#[memory(Name)]` on the entry module's
+    /// `fn main`, else `--memory`, else counting. Another module's `fn main`
+    /// may not name one (decision 3 of `memory-strategy.md`), nor may the
+    /// attribute disagree with the flag. `false` when it refused.
+    fn choose_program_memory(&mut self, entry: &Path) -> bool {
+        let mut errors: Vec<(PathBuf, Message)> = Vec::new();
+        let mut chosen = None;
+        for (path, cached) in self.ast_cache.iter() {
+            let Some((name, span)) = cached.ast().and_then(crate::attrs::program_memory) else { continue };
+            let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
+            if !same(path, entry) {
+                let text = "`#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it".to_string();
+                errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
+                continue;
+            }
+            match common::MemoryStrategy::from_type_name(name) {
+                Ok(m) => match self.memory_flag {
+                    Some(flag) if flag != m => {
+                        let text = format!("`#[memory({name})]` disagrees with `--memory {}`", flag.name());
+                        let mut msg = Message::error(ErrorCode::MemoryStrategy, text, span.into_range());
+                        msg.with_help(format!("drop the flag, or pass `--memory {}`", m.name()));
+                        errors.push((path.clone(), msg));
+                    }
+                    _ => chosen = Some(m),
+                },
+                Err(text) => errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range()))),
+            }
+        }
+        let fallback = self.memory_flag.unwrap_or_default();
+        self.use_memory(chosen.unwrap_or(fallback));
+        if errors.is_empty() {
+            return true;
+        }
+        for (path, message) in errors {
+            self.emit_located(&path.to_string_lossy(), message);
         }
         self.failed = true;
         false
@@ -2020,6 +2064,10 @@ impl Pipeline {
 
         // Discovery + dependency-ordered compile (see `compile`).
         self.discover_all();
+        let entry = self.entry_file.clone().unwrap_or_default();
+        if !self.choose_program_memory(&entry) {
+            return Err(CompileFail);
+        }
         self.expand_user_macros();
         self.compile_discovered_modules();
         // Every module is compiled, foreign clones included: nothing past
@@ -2162,6 +2210,12 @@ impl Pipeline {
     /// the ownership events its capabilities ask for, and the archive
     /// records it for the runtime.
     pub fn set_memory(&mut self, memory: common::MemoryStrategy) {
+        self.memory_flag = Some(memory);
+        self.use_memory(memory);
+    }
+
+    /// Compile for `memory` from here on, as the flag or the program chose.
+    fn use_memory(&mut self, memory: common::MemoryStrategy) {
         self.memory = memory;
         crate::mir::set_native_memory(memory);
         if let Some(on) = self.early_free_setting()

@@ -191,6 +191,9 @@ pub enum ErrorCode {
     /// A `#[no_alloc]` function allocates, counts, copies on write, frees,
     /// or calls code that may.
     NoAllocViolation,
+    /// `#[memory(...)]`: an unknown strategy, one outside the entry
+    /// module's `fn main`, or one that disagrees with `--memory`.
+    MemoryStrategy,
 
     UnknownExpression,
     CodegenError,
@@ -313,6 +316,7 @@ impl ErrorCode {
             Self::EffectMismatch => "E0413",
             Self::HostCapDenied => "E0414",
             Self::NoAllocViolation => "E0415",
+            Self::MemoryStrategy => "E0416",
             Self::UnknownExpression => "E0800",
             Self::CodegenError => "E0801",
             Self::UnboundedRecursion => "E0802",
@@ -430,6 +434,7 @@ impl ErrorCode {
             Self::EffectMismatch => "effects exceed the declaration",
             Self::HostCapDenied => "host call needs a capability that was not granted",
             Self::NoAllocViolation => "a `#[no_alloc]` function allocates or may",
+            Self::MemoryStrategy => "the program's memory strategy is not one it can use",
             Self::UnknownExpression => "unknown expression in codegen",
             Self::CodegenError => "codegen error",
             Self::UnboundedRecursion => "unbounded recursion depth",
@@ -555,6 +560,7 @@ mod tests {
             | EffectMismatch
             | HostCapDenied
             | NoAllocViolation
+            | MemoryStrategy
             | UnknownExpression
             | CodegenError
             | UnboundedRecursion
@@ -662,6 +668,7 @@ mod tests {
             EffectMismatch,
             HostCapDenied,
             NoAllocViolation,
+            MemoryStrategy,
             UnknownExpression,
             CodegenError,
             UnboundedRecursion,

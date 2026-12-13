@@ -2,6 +2,7 @@
 // an address held as an `int`, on memory from the C library. Native code
 // lowers each to its instruction; the interpreter calls the runtime's forms.
 // Both must read back what was written.
+// @needs ffi
 // @flags --allow-memory --allow-libc
 use tests::assert;
 use mem::raw::{load8, load16, load32, load64, store8, store16, store32, store64, cas64, fetch_add64, copy};
