@@ -327,6 +327,10 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 58 adds MIR instruction tag 67 for a receiving yield with a scalar
+payload and a separate missing-reply bit. Existing tags and MIR section
+version 31 stay unchanged.
+
 Minor 57 adds a receiving `yield from`. The existing MIR Yield fields now
 allow both `from` and `receive` with a heap-reference destination for the
 completion step. Older verifiers reject this combination. The byte layout

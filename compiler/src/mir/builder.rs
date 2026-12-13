@@ -1092,6 +1092,7 @@ impl MirBuilder {
         }
         let dest = self.alloc(dest_ty);
         self.push(MirInst::Yield {
+            missing: None,
             dest,
             value: self.resolve(value),
             from,

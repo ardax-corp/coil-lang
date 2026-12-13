@@ -1016,7 +1016,12 @@ impl MirFunc {
                         return Err(format!("{dest} ResumeCoro send type"));
                     }
             }
-            MirInst::Yield { dest, value, from, receive } => {
+            MirInst::Yield { dest, value, from, receive, missing } => {
+                if let Some(flag) = missing
+                    && (*from || !*receive || self.vty(*dest) != MirTy::I64 || self.vty(*flag) != MirTy::Bool)
+                {
+                    return Err(format!("{dest} invalid scalar reply"));
+                }
                 if !self.vty(*value).is_word_lane() || (*from && self.vty(*value) != MirTy::HeapRef) {
                     return Err(format!("{dest} Yield value type"));
                 }

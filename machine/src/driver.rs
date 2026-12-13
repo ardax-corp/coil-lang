@@ -469,7 +469,7 @@ impl<'a> Driver<'a> {
 
     /// Resume generator `handle` with `send`: the word it yields or
     /// returns, `None` when it panicked.
-    fn resume(&mut self, handle: Value, send: Value) -> Option<Value> {
+    fn resume(&mut self, handle: Value, send: Option<u64>) -> Option<Value> {
         let Some(crate::memory::Object::Coroutine(gc)) = self.rt.heap.find_object_by_addr(handle.bits()) else {
             self.report("resumed invalid coroutine handle", None, Vec::new(), false);
             return None;
@@ -863,7 +863,7 @@ impl<'a> Driver<'a> {
             *panicked = true;
             return 0;
         }
-        let out = d.rooted(ctx, |d| d.resume(Value::from(handle), send.map_or_else(|| Value::from(0_i64), Value::from)));
+        let out = d.rooted(ctx, |d| d.resume(Value::from(handle), send));
         if std::mem::take(&mut d.gen_waiting) {
             // SAFETY: the running call's context.
             unsafe { (*ctx).park = crate::native::PARK_BELOW };

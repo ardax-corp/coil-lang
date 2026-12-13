@@ -1442,6 +1442,11 @@ impl<'a> Lower<'a> {
                     s.ctx();
                     s.c.i64_load(s.env.park[park_at::RESUME_WORD]);
                     s.set_word(dest);
+                    if let MirInst::Yield { missing: Some(flag), .. } = inst {
+                        s.ctx();
+                        s.c.i64_load(s.env.ctx_ret_hi);
+                        s.set_word(*flag);
+                    }
                     if let Some(h) = hi {
                         s.zero(h);
                     }
@@ -2328,7 +2333,7 @@ impl<'a> Lower<'a> {
                 self.c.local_get(self.t0);
                 self.set_word(*dest);
             }
-            MirInst::Yield { dest, value, from: true, receive } => {
+            MirInst::Yield { dest, value, from: true, receive, .. } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
                 let site = self.site(loc);
@@ -2339,7 +2344,7 @@ impl<'a> Lower<'a> {
                 self.ctx.push(Frame::If);
                 self.ctx();
                 self.get(*value);
-                self.c.local_get(send).i64_const(1);
+                self.c.local_get(send).local_get(send).i64_const(0).raw(enc::I64_NE).raw(enc::I64_EXTEND_I32_U);
                 self.push_call(site);
                 self.call_helper("coil_native_resume");
                 self.pop_call();

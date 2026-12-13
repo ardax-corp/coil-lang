@@ -74,7 +74,7 @@ fn run_fiber<H: GenHost + ?Sized>(
     h: &mut H,
     gc: RefCoroutine,
     fiber: &mut crate::native::GenFiber,
-    send: u64,
+    send: Option<u64>,
     closing: bool,
 ) -> corosensei::CoroutineResult<(u64, usize), crate::native::NativeOutcome> {
     h.gen_running().push(Value::from(gc.as_ptr() as u64));
@@ -95,7 +95,7 @@ fn run_fiber<H: GenHost + ?Sized>(
 /// Resume generator `gc` with `send` when its body runs natively: `None`
 /// when the host's other engine runs it (no native body, started there,
 /// or the body bailed before its first yield).
-pub(crate) fn step<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Value) -> Option<GenStep> {
+pub(crate) fn step<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Option<u64>) -> Option<GenStep> {
     if crate::native::parks() {
         return step_parked(h, gc, send);
     }
@@ -119,7 +119,7 @@ fn run_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, go: impl FnOnce(
 
 /// [`step`] where generators park: a resume runs the body until a yield
 /// leaves its frames on the heap.
-fn step_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Value) -> Option<GenStep> {
+fn step_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Option<u64>) -> Option<GenStep> {
     let parked = gc.payload_mut().native.take().and_then(|mut f| f.call.take());
     if parked.is_some() {
         gc.payload_mut().frame = (0, 0);
@@ -129,7 +129,7 @@ fn step_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Value) ->
         Some(call) => {
             let wake = h.pending_wake().and_then(|w| if call.kind == crate::native::PARK_WAIT { w.take() } else { *w });
             let (word, how) = match (call.kind, wake) {
-                (crate::native::PARK_YIELD, _) => (send.bits(), crate::native::RESUME_VALUE),
+                (crate::native::PARK_YIELD, _) => (send.unwrap_or_default(), if send.is_some() { crate::native::RESUME_VALUE } else { crate::native::RESUME_MISSING }),
                 (crate::native::PARK_WAIT, Some(wake)) => wake,
                 (_, Some(_)) => (0, crate::native::RESUME_RETRY),
                 (_, None) => {
@@ -215,7 +215,7 @@ fn close_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Vec<
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn step_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Value) -> Option<GenStep> {
+fn step_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Option<u64>) -> Option<GenStep> {
     let mut fiber = match gc.payload_mut().native.take() {
         Some(f) => f,
         None => new_fiber(h, gc)?,
@@ -225,7 +225,7 @@ fn step_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Value) -> 
         c.frame = (0, 0);
     });
     crate::native::GEN_FRAME.set((0, 0));
-    match run_fiber(h, gc, &mut fiber, send.bits(), false) {
+    match run_fiber(h, gc, &mut fiber, send, false) {
         corosensei::CoroutineResult::Yield((v, ctx)) => {
             let ctx = ctx as *mut crate::native::NativeCtx;
             fiber.parked = ctx;
@@ -332,7 +332,7 @@ fn close_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Vec<c
         finish(gc);
         return None;
     }
-    let out = run_fiber(h, gc, &mut fiber, 0, true);
+    let out = run_fiber(h, gc, &mut fiber, None, true);
     finish(gc);
     let pads = match out {
         corosensei::CoroutineResult::Return(crate::native::NativeOutcome::Panicked(p)) => {
