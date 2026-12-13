@@ -1,0 +1,54 @@
+# Memory strategies (plan)
+
+Work on `feature/memory-strategy`. A program's memory management becomes a
+*strategy* chosen at compile time: the compiler emits ownership events and type
+metadata, and the strategy decides what each event costs. The strategy owns the
+allocator, the counts, any collector and the roots; the core runtime keeps no
+memory code beyond OS memory and the object layouts. The assessment and its
+measurements are in the project's "Pluggable global memory strategy for Coil" doc.
+
+## Decisions (2026-12-13)
+
+| # | Decision | Answer |
+|---|----------|--------|
+| 0 | Architecture | The strategy owns all memory; the compiler emits events and metadata |
+| 1 | Scope | The contract, counting as the default, an arena and a tracing GC |
+| 2 | Fast paths | Written in Coil (raw memory intrinsics, checked `#[no_alloc]`), inlined; no per-backend fallback |
+| 3 | Registration | Program strategy only from the entry module or `coil.toml`; a library's own `#[memory(X)] region { }` needs a grant (`--allow-memory <package>`) |
+| 4 | `drop` | Resource types (`drop` classes, streams, coroutines) keep counts under every strategy |
+| 5 | Arena frees | At a region's end and when its heap (thread, fork) ends; no `reset()` |
+| 6 | GC roots | Conservative scan of thread and fiber stacks first |
+| 7 | Archives | Record the strategy, refuse a mismatch |
+| 8 | Mixing | Program strategy plus `#[memory(X)] region { }` blocks only |
+
+## Events
+
+| Event | MIR today |
+|-------|-----------|
+| `alloc(shape)` | `Alloc`, `AllocAt` |
+| `retain` / `release` | `RcInc` / `RcDec` |
+| `last_use` / `scope_end` | `FreeEarly` |
+| `share` / `unique` | `Cow`, `CowIndex`, `CowPin` |
+| `store(holder, w)` | `HeapFieldStore`, `StoreIndex`, `ArrayPush` |
+| `reuse(dying, shape)` | `RcReuse` |
+| `safepoint` | polls, `GcBarrier` |
+
+## Steps
+
+Each step is one PR into `feature/memory-strategy`, gated by local verification;
+the default build stays identical to `main` until a program picks another strategy.
+
+0. **Strategy selection and capabilities.** `--memory rc|none` (default `rc`);
+   capabilities (`counts`, `frees`) switch count insertion, reuse and early
+   frees; the runtime takes the strategy from the program; the archive records it
+   and a mismatch is refused. `none` is the experimental arena without frees.
+1. Raw memory intrinsics and the `#[no_alloc]` checker.
+2. `mem::Strategy` trait, `#[memory(...)]` registration, `coil.toml` key via
+   spool, `region { }` with `#[memory(X)]`, library grants; runtime natives
+   through a strategy table.
+3. Counting as `mem::rc::Counting`: fast paths in Coil, inlined, matching the
+   hand-written native code; `rc.rs`, `cycles.rs`, `slab.rs` move to the
+   strategy's library.
+4. `mem::arena`: bump per heap, sticky COW, frees at region and heap end.
+5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
+6. Tooling and docs.
