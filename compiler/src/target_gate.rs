@@ -388,6 +388,12 @@ impl<'f> Gate<'f> {
 
     /// Splice lists and rewrite `target::` calls everywhere under `node`.
     fn walk(&self, node: &mut Output<'static>) -> Result<(), Message> {
+        // A tree is as deep as its source (a long operator chain): grow the
+        // stack rather than overflow it.
+        stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.walk_node(node))
+    }
+
+    fn walk_node(&self, node: &mut Output<'static>) -> Result<(), Message> {
         match node.1.as_mut() {
             Expression::Program(items) | Expression::Block(items) => self.splice(items)?,
             Expression::ComptimeIf(_) => {
@@ -472,8 +478,13 @@ fn record_use(gate: &mut Gate<'_>, (function, local): (Option<String>, String)) 
 }
 
 /// Does the tree mention `comptime if`, `target` or a `use target`?
+/// Cheap text test before walking a tree: `use target`, a `target::`
+/// path, or `comptime` followed by `if`. A file without any of them has
+/// nothing to gate (most files, and the deep generated ones).
 fn mentions_target(source: &str) -> bool {
-    source.contains("target") || source.contains("comptime")
+    source.contains("target::")
+        || source.contains("use target")
+        || source.match_indices("comptime").any(|(at, word)| source[at + word.len()..].trim_start().starts_with("if"))
 }
 
 /// Decide every `comptime if` of a parsed file and rewrite its `target::`
