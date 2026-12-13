@@ -2222,6 +2222,7 @@ impl<'s> Formatter<'s> {
                 f.newline();
             }
         });
+        self.write_indent();
         self.push_str("};");
     }
 
@@ -3168,6 +3169,9 @@ fn stmt_needs_semicolon(expr: &Expression<'_>) -> bool {
             | Expression::Use { .. }
             | Expression::AssocTypeDecl { .. }
             | Expression::AssocTypeDef { .. }
+            | Expression::ExternStruct(_)
+            // Ends in `}`: an item, not a statement (in a `comptime if` body).
+            | Expression::ExternBlock { .. }
     )
 }
 
@@ -3246,6 +3250,15 @@ mod tests {
     fn comptime_block_round_trips() {
         let src = "use gen::adder;\n\ncomptime {\n    let n = 40;\n    return adder(\"f\", n);\n}\n\nfn main() {}\n";
         assert_eq!(format_source(src).unwrap(), src);
+    }
+
+    /// `extern` blocks and structs in a `comptime if` body stay items: no
+    /// `;` after the block's `}`.
+    #[test]
+    fn comptime_if_keeps_extern_items() {
+        let src = "comptime if target::os() == \"linux\" {\n    extern struct P {\n        x: int32,\n    };\n\n    extern \"c\" {\n        fn labs(int x) -> int;\n    }\n\n    fn f() -> int {\n        return labs(-1);\n    }\n} else {\n    fn f() -> int {\n        return 1;\n    }\n}\n";
+        assert_eq!(format_source(src).unwrap(), src);
+        round_trip(src);
     }
 
     #[test]
