@@ -105,13 +105,19 @@ gen fn vecs() {
 }
 
 gen fn echo_tuple() {
-    let got = yield ("first", 0);
+    let got = match yield ("first", 0) {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     let (s, n) = got;
     yield (s, n + 1);
 }
 
 gen fn echo_nested() {
-    let got = yield Option::None;
+    let got = match yield Option::None {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     yield got;
 }
 
@@ -122,9 +128,9 @@ gen fn repeat<T>(T x) {
 
 test("heap tuples resumed by hand and by for") {
     let g = heap_tuples();
-    let (s, i) = resume g;
+    let (s, i) = (resume g).expect_yield();
     assert!(s == "a" && i == 1);
-    let p = resume g;
+    let p = (resume g).expect_yield();
     assert!(p == ("b", 2));
     let total = 0;
     for t in heap_tuples() {
@@ -133,22 +139,22 @@ test("heap tuples resumed by hand and by for") {
     }
     assert!(total == 3);
     let h = class_tuples();
-    let (pt, k) = resume h;
+    let (pt, k) = (resume h).expect_yield();
     assert!(pt.x == 3 && k == 4);
     let t3 = triples();
-    assert!((resume t3) == (1, 2, 3));
+    assert!((resume t3).expect_yield() == (1, 2, 3));
 }
 
 test("boxed and nested enums") {
     let g = nested();
-    assert!((resume g) == Option::Some(Option::Some(9)));
-    assert!((resume g) == Option::Some(Option::None));
-    assert!((resume g) == Option::None);
+    assert!((resume g).expect_yield() == Option::Some(Option::Some(9)));
+    assert!((resume g).expect_yield() == Option::Some(Option::None));
+    assert!((resume g).expect_yield() == Option::None);
     let m = mixed();
-    assert!((resume m) == Option::Some((1, 2)));
-    assert!((resume m) == Option::None);
+    assert!((resume m).expect_yield() == Option::Some((1, 2)));
+    assert!((resume m).expect_yield() == Option::None);
     let w = twos();
-    let first = match resume w {
+    let first = match (resume w).expect_yield() {
         Two::Both(n, s) => n + s.len(),
         Two::Neither => 0,
     };
@@ -162,78 +168,78 @@ test("boxed and nested enums") {
 
 test("niche and two-slot values") {
     let n = niches();
-    assert!((resume n) == Option::Some("n"));
-    assert!((resume n) == Option::None);
+    assert!((resume n).expect_yield() == Option::Some("n"));
+    assert!((resume n).expect_yield() == Option::None);
     let r = results();
-    assert!((resume r) == Result::Ok("ok"));
-    assert!((resume r) == Result::Err("bad"));
+    assert!((resume r).expect_yield() == Result::Ok("ok"));
+    assert!((resume r).expect_yield() == Result::Err("bad"));
     let u = unit_results();
-    assert!((resume u) == Result::Ok(()));
-    assert!((resume u) == Result::Err("e"));
+    assert!((resume u).expect_yield() == Result::Ok(()));
+    assert!((resume u).expect_yield() == Result::Err("e"));
     let p = pairs();
-    let (a, b) = resume p;
+    let (a, b) = (resume p).expect_yield();
     assert!(a == 7 && b == 8);
-    assert!((resume p) == (9, 10));
+    assert!((resume p).expect_yield() == (9, 10));
     let f = float_pairs();
-    assert!((resume f) == (1, 0.5));
+    assert!((resume f).expect_yield() == (1, 0.5));
     let o = options();
-    assert!((resume o) == Option::Some(11));
+    assert!((resume o).expect_yield() == Option::Some(11));
     let ir = int_results();
-    assert!((resume ir) == Result::Ok(12));
-    assert!((resume ir) == Result::Err("no"));
+    assert!((resume ir).expect_yield() == Result::Ok(12));
+    assert!((resume ir).expect_yield() == Result::Err("no"));
     let on = ones();
-    let num = match resume on {
+    let num = match (resume on).expect_yield() {
         One::Num(v) => v,
         One::Off => 0,
     };
     assert!(num == 6);
     let pt = points();
-    let q = resume pt;
+    let q = (resume pt).expect_yield();
     assert!(q.a == 13 && q.b == 14);
     let sp = spans();
     let sum = 0;
-    for i in resume sp {
+    for i in (resume sp).expect_yield() {
         sum = sum + i;
     }
     assert!(sum == 3);
     let vs = vecs();
-    assert!((resume vs) == Vec::from([1, 2]));
+    assert!((resume vs).expect_yield() == Vec::from([1, 2]));
 }
 
 test("values sent with resume .. with") {
     let g = echo_tuple();
-    let first = resume g;
+    let first = (resume g).expect_yield();
     assert!(first == ("first", 0));
-    let back = resume g with ("sent", 4);
+    let back = (resume g with ("sent", 4)).expect_yield();
     assert!(back == ("sent", 5));
     let h = echo_nested();
     resume h;
-    let got = resume h with Option::Some(Option::Some(2));
+    let got = (resume h with Option::Some(Option::Some(2))).expect_yield();
     assert!(got == Option::Some(Option::Some(2)));
 }
 
 test("a generic generator at each shape") {
     let a = repeat(("s", 1));
-    assert!((resume a) == ("s", 1));
-    let (s, n) = resume a;
+    assert!((resume a).expect_yield() == ("s", 1));
+    let (s, n) = (resume a).expect_yield();
     assert!(s == "s" && n == 1);
     let b = repeat((new Pt(2), 3));
-    let (p, k) = resume b;
+    let (p, k) = (resume b).expect_yield();
     assert!(p.x == 2 && k == 3);
     let c = repeat(Option::Some(Option::Some(1)));
-    assert!((resume c) == Option::Some(Option::Some(1)));
+    assert!((resume c).expect_yield() == Option::Some(Option::Some(1)));
     let d = repeat(Option::Some((4, 5)));
-    assert!((resume d) == Option::Some((4, 5)));
+    assert!((resume d).expect_yield() == Option::Some((4, 5)));
     let e = repeat(Two::Both(1, "x"));
-    let is_both = match resume e {
+    let is_both = match (resume e).expect_yield() {
         Two::Both(_, _) => true,
         Two::Neither => false,
     };
     assert!(is_both);
     let f = repeat(Result::Ok("r"));
-    assert!((resume f) == Result::Ok("r"));
+    assert!((resume f).expect_yield() == Result::Ok("r"));
     let g = repeat((1, 2, 3));
-    assert!((resume g) == (1, 2, 3));
+    assert!((resume g).expect_yield() == (1, 2, 3));
     let total = 0;
     for t in repeat(("z", 2)) {
         let (_, m) = t;

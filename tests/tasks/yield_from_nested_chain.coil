@@ -32,8 +32,8 @@ gen fn deep() {
 
 test("values pass through a three-level chain and it completes") {
     let h = top();
-    let a = resume h;
-    let b = resume h;
+    let a = (resume h).expect_yield();
+    let b = (resume h).expect_yield();
     assert!(a == 1);
     assert!(b == 2);
     assert!(!done(h));

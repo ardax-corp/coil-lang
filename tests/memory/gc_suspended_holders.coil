@@ -38,7 +38,7 @@ fn run_paused_generator() -> int {
     let _ = resume h;
     collect();
     let before = drops;
-    let v = resume h;
+    let v = (resume h).expect_yield();
     return before * 100 + v;
 }
 

@@ -611,7 +611,7 @@ fn removed_string_trait_points_at_show() {
 fn bare_block_on_names_task_import() {
     let msgs = check_messages(
         r#"
-gen fn one() -> int {
+gen fn one() -> coroutine<unit, unit, int> {
     return 1;
 }
 fn main() {

@@ -11,7 +11,7 @@ use io::sync::print;
 use io::sync::read_to_end;
 use string::format;
 
-gen fn slurp(string path) -> Result<int, IoError> {
+gen fn slurp(string path) -> coroutine<unit, unit, Result<int, IoError>> {
     let s = open(path, "r")?;
     wait_readable(s)?;
     let bytes = read_to_end(s)?;

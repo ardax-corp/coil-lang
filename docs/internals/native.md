@@ -510,56 +510,23 @@ which suspends the fiber with the value and its call's context, and the
 the frame's counts; the generator's saved words are cleared once it starts, and only an
 unstarted generator owns its arguments. The next resume sends its word. A resume of a finished or invalid handle panics at native code's own
 site. `yield from h` in a native body is a loop of resume, done check and yield, the
-sends passed through. Two-word returns are refused.
+sends passed through.
 
-### A value nobody produced (#2717)
+### Generator steps
 
-Two places read a value no one gave: the `resume` that completes a body ending
-without `return e` (falling off its end, a bare `return;`, in a `Result` yield type
-too), and a binding `yield` resumed without `with` (a `for` sends nothing). Both
-read the word `0`, and the MIR lowering (`Lower::missing_value`) decides what that
-is by the type (`layout::zero_of`), the same on every engine:
+A handle has type `coroutine<Y, S, R>`. HIR wraps yields and returns in
+`GeneratorStep<Y, R>` after checking their payloads. Every outward transfer
+carries one boxed enum, including `Returned(())` at a bare return or fallthrough.
+A `for` checks completion before extracting a yielded item. Delegation forwards
+the child's yielded steps unchanged. When the child finishes, a receiving
+`yield from` reads the return payload from its completion step.
 
-- a type with a **zero** (numbers, `byte`, `bool`, `()`, `string`, `Option`, `Vec`,
-  and tuples, records and fixed arrays of such) reads its zero: the `0` word itself
-  where that is the zero (`0`, `0.0`, `false`, a niche `None`), else the zero
-  object, built from literal nodes the `Resume` / `Yield` holds (`zero`, made by
-  `hir::synth::zero_value`, at a generic generator's per-type clone in
-  `hir_instance`);
-- a type with **no zero** (a class, `Result`, an enum other than `Option`, a
-  function, an existential, a range, a product holding one) panics, `the generator
-  finished without a value of T` / `resumed without a value of T`, at the read;
-- a **statement** (`resume h;`, an unbound `yield e;`, a block's tail lowered for
-  its effect) reads nothing: no zero, no panic, no pair unpacked; a `for` binds its
-  variable only once the generator is known to have yielded.
-
-Where the word `0` is itself a value of a type with no zero (`Result<(), E>`'s
-`Ok(())`, a scalar enum backed by `0`), another word stands for no value
-(`HirSite::missing`, `hir_missing_word`: `1`, or a backing no variant has): a gen
-fn's no-value completion returns it, a `resume` without `with` and a `for` send it
-where the receive type is such a type, and the read compares with it. A
-`bool`-backed enum with both variants leaves no word free and reads `0` as `false`'s
-variant. A shared generic body cannot tell a value nobody produced from a word of
-its bare `T` (the word `0` is an `int`'s value), nor make `T`'s zero, nor knows the
-word that stands for no value at `Result<(), E>` (#2738). So a free generic
-generator whose yield or receive type is open in its type parameters
-(`layout::open_coroutine`), and a generic function calling one by name, are
-clone-only in the mono plan (`mark_open_coroutines`, as a keyed function is): every
-ground call takes its per-type clone, past the clone budget too. Methods do the same
-through their inherent clones (#2748): a generic `gen fn` method (of a generic
-class, with type parameters of its own, a static one) and a generator called from a
-method's per-type clone are clone sources (`note_method_clone_src`,
-`note_fn_clone_src`), `fn_sig_split` makes them, and a generic method or function
-calling one by name or on `self` (`note_open_coroutine_callers`), clone-only, and
-`hir_method_clone` takes a generator's clone only where it compiles from its body (a
-thunk calling the shared entry would make the shared body's coroutine). The clone
-is a generator (`is_coro_key`: its call is `MakeCoro`, never a tail call, its
-arguments one word each), and neither it nor a method calling such a generator is
-spliced into its caller (`hir_method_clone_body`). A generic generator whose receive
-type is open, passed as a `PolyFn` (a `forall` argument), is E0127: no clone serves
-that read and its shared body would hand an unsent binding `yield`'s word on. A
-call at open types (polymorphic recursion, which the checker does not type for a
-generator today) would still take the shared body, which moves the word as it is.
+The first resume starts the body without sending a value. Later resumes carry
+`Some(value)` for an explicit send. For a plain resume the runtime passes
+a null word and MIR constructs `None` if the option layout needs an object.
+This distinguishes a missing reply from a sent zero or a sent `None`.
+Open generic generators still use per-type clones at ground calls, including
+method calls and calls past the clone budget (#2738, #2748).
 
 A generator body with `defer`s compiles (`NativeEntry::cleanup`, `AotEntry` byte
 `cleanup`). A close resumes the fiber with `GEN_CLOSING` set; `coil_native_yield` sees

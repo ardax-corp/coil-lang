@@ -12,8 +12,8 @@ gen fn counter() {
 fn main() {
     let h = counter();
     let _ = write(stdout(), to_bytes(format("%z,", done(h))));
-    let _ = write(stdout(), to_bytes(format("%i,", resume h)));
+    let _ = write(stdout(), to_bytes(format("%i,", (resume h).expect_yield())));
     let _ = write(stdout(), to_bytes(format("%z,", done(h))));
-    let _ = write(stdout(), to_bytes(format("%i,", resume h)));
+    let _ = write(stdout(), to_bytes(format("%i,", (resume h).expect_return())));
     let _ = write(stdout(), to_bytes(format("%z", done(h))));
 }

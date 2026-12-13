@@ -11,8 +11,11 @@ gen fn counter(int n) {
     }
 }
 
-gen fn echo() -> int {
-    let got = yield 0;
+gen fn echo() {
+    let got = match yield 0 {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     let _ = println(format("got:%s", got));
     return 10;
 }
@@ -38,6 +41,6 @@ fn main() {
     }
     let h = echo();
     let _ = resume h;
-    let r = resume h with "hi";
+    let r = (resume h with "hi").expect_return();
     let _ = println(format("%s| %s| %i %z", s, s2, r, done(h)));
 }

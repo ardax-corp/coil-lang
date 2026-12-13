@@ -529,6 +529,8 @@ impl Generics {
             vec!["T".into(), "E".into()],
         );
         self.register_nominal_type(common::BUILTIN_RESULT_ENUM, BUILTIN_MODULE);
+        self.generic_type_ctors.insert("GeneratorStep".into(), vec!["Y".into(), "R".into()]);
+        self.register_nominal_type("GeneratorStep", BUILTIN_MODULE);
         // Lazy ranges (`a..b` / `a..=b`) — element type must satisfy `Ord`.
         self.generic_type_ctors
             .insert("Range".into(), vec!["T".into()]);

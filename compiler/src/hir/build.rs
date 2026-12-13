@@ -944,6 +944,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         entry.extend(self.old_values(&mut b, &ensures));
         let root = self.expr(&mut b, body);
         self.implicit_ok_return(&mut b, root);
+        let root = self.generator_steps(&mut b, root);
         if let HirKind::Block { stmts, .. } = &mut b.body.exprs[root.0 as usize].kind {
             stmts.splice(0..0, entry);
         }
@@ -1879,9 +1880,12 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             }
             E::Resume(handle, value) => {
                 let handle = self.expr(b, handle);
-                let value = value.as_ref().map(|v| self.expr(b, v));
-                let zero = self.ty_of(node).and_then(|t| self.zero_value(b, &t));
-                self.emit(b, node, HirKind::Resume { handle, value, zero })
+                let value = value.as_ref().map(|v| {
+                    let x = self.expr(b, v);
+                    let ty = self.ty_at(b, x).map(coil_ty::option_ty);
+                    self.synth_variant(b, span_of(v), common::BUILTIN_OPTION_ENUM, "Some", vec![x], ty)
+                });
+                self.emit(b, node, HirKind::Resume { handle, value, zero: None })
             }
 
             E::TypeOf(inner) => self.builtin(b, node, Builtin::TypeOf, std::slice::from_ref(inner)),
@@ -2755,6 +2759,43 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         super::synth::zero_value(self.checker, &mut b.body.exprs, &ty)
     }
 
+    /// Wrap every completion, including returns introduced by ? and raise.
+    /// The public handle keeps all three parameters. Its body returns one
+    /// ordinary enum object on both suspension and completion.
+    fn generator_steps(&self, b: &mut BodyBuilder, root: HirId) -> HirId {
+        if !b.body.is_coro {
+            return root;
+        }
+        let Some((y, _, r)) = b.body.ret.as_ref().and_then(Checker::coroutine_parts) else {
+            return root;
+        };
+        let ty = coil_ty::generator_step(y, r.clone());
+        for i in 0..b.body.exprs.len() {
+            let e = &b.body.exprs[i];
+            let span = e.span;
+            match e.kind {
+                HirKind::Return(v) => {
+                    let v = v.unwrap_or_else(|| self.synth(b, span, HirKind::Make { kind: MakeKind::Tuple, args: vec![] }, Some(coil_ty::unit())));
+                    let step = self.synth_variant(b, span, "GeneratorStep", "Returned", vec![v], Some(ty.clone()));
+                    b.body.exprs[i].kind = HirKind::Return(Some(step));
+                }
+                HirKind::Yield { value, from: false, zero } => {
+                    let step = self.synth_variant(b, span, "GeneratorStep", "Yielded", vec![value], Some(ty.clone()));
+                    b.body.exprs[i].kind = HirKind::Yield { value: step, from: false, zero };
+                }
+                _ => {}
+            }
+        }
+        if !crate::layout::is_unit(&r) {
+            return root;
+        }
+        let span = b.body.expr(root).span;
+        let unit = self.synth(b, span, HirKind::Make { kind: MakeKind::Tuple, args: vec![] }, Some(coil_ty::unit()));
+        let step = self.synth_variant(b, span, "GeneratorStep", "Returned", vec![unit], Some(ty));
+        let ret = self.synth(b, span, HirKind::Return(Some(step)), Some(coil_ty::never()));
+        self.synth(b, span, HirKind::Block { stmts: vec![root, ret], tail: None }, Some(coil_ty::never()))
+    }
+
     fn synth_variant(&self, b: &mut BodyBuilder, span: Span, enum_name: &str, variant: &str, args: Vec<HirId>, ty: Option<Ty>) -> HirId {
         let tag = self.checker.tag_for(enum_name, variant);
         self.synth(
@@ -3032,7 +3073,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                     .ty_at(b, v)
                     .is_some_and(|t| !matches!(t, Ty::Never) && result_ok_err(&t).is_none()));
         let v = if wrap {
-            // A coroutine's `return` gives its final value (the yielded type).
+            // A coroutine's `return` gives its independent completion value.
             let ret = miss_ret(b);
             let span = span_of(value);
             self.synth_variant(b, span, common::BUILTIN_RESULT_ENUM, "Ok", vec![v], ret)
@@ -3943,7 +3984,7 @@ mod tests;
 
 
 /// The type a `?` miss returns: the function's own return type, or a
-/// coroutine's yielded type (its final value).
+/// coroutine's completion type.
 /// The program's `main` in result mode: it returns a `Result` no caller
 /// sees.
 fn is_result_main(b: &BodyBuilder) -> bool {
@@ -3956,8 +3997,8 @@ fn miss_ret(b: &BodyBuilder) -> Option<Ty> {
         return ret;
     }
     match ret.as_ref().map(strip_readonly) {
-        Some(Ty::App(head, args)) if matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") && args.len() == 2 => {
-            Some(args[0].clone())
+        Some(Ty::App(head, args)) if matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") && args.len() == 3 => {
+            Some(args[2].clone())
         }
         _ => ret,
     }

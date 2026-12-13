@@ -31,11 +31,11 @@ fn outcome(unit -> int body) -> string {
 
 fn resume_twice() -> int {
     let h = counter();
-    let first = resume h;
+    let first = (resume h).expect_return();
     if first != 42 {
         return -1;
     }
-    let again = resume h;
+    let again = (resume h).expect_return();
     return again;
 }
 
@@ -43,13 +43,12 @@ fn send_after_done() -> int {
     let h = sink();
     let _ = resume h;
     let _ = resume h with 10;
-    let _ = resume h;
-    return resume h with 99;
+    return (resume h with 99).expect_return();
 }
 
 test("first resume returns the completion value") {
     let h = counter();
-    let v = resume h;
+    let v = (resume h).expect_return();
     assert!(v == 42);
 }
 
@@ -61,4 +60,12 @@ test("resume after completion panics") {
 test("resume with a value after completion panics") {
     let m = outcome(fn () => send_after_done());
     assert!(m.contains("resumed after completion"), m);
+}
+
+test("a send requires a suspended yield") {
+    let m = outcome(fn () {
+        let h = sink();
+        (resume h with 0).expect_yield()
+    });
+    assert!(m.contains("cannot send before the first yield"), m);
 }

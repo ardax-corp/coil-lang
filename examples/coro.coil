@@ -13,7 +13,7 @@ gen fn coro() {
 
 fn main() {
     let h = coro();
-    let x = resume h;
+    let x = (resume h).expect_yield();
     let _ = print(format("%i", x));
     resume h;
 }

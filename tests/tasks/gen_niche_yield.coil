@@ -4,7 +4,7 @@
 use string::format;
 use tests::assert;
 
-gen fn names(int n) -> Option<string> {
+gen fn names(int n) -> coroutine<Option<string>> {
     let i = 0;
     while i < n {
         if i % 2 == 0 {
@@ -16,7 +16,7 @@ gen fn names(int n) -> Option<string> {
     }
 }
 
-gen fn parsed(Vec<string> xs) -> Result<string, string> {
+gen fn parsed(Vec<string> xs) -> coroutine<Result<string, string>> {
     for x in xs {
         if x.len() > 1 {
             yield Ok(x);
@@ -27,13 +27,19 @@ gen fn parsed(Vec<string> xs) -> Result<string, string> {
 }
 
 gen fn echo() -> coroutine<Option<string>, Option<string>> {
-    let got = yield None;
+    let got = match yield None {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     while true {
-        got = yield got;
+        got = match yield got {
+            Some(v) => v,
+            None => panic "expected a send",
+        };
     }
 }
 
-gen fn relay(int n) -> Option<string> {
+gen fn relay(int n) -> coroutine<Option<string>> {
     yield from names(n);
 }
 
@@ -86,17 +92,17 @@ test("a for loop takes Result<string, string> words") {
 
 test("resume takes the yielded word") {
     let h = names(3);
-    assert!((resume h) == Some("n0"));
-    assert!((resume h) == None);
-    assert!((resume h) == Some("n2"));
+    assert!((resume h).expect_yield() == Some("n0"));
+    assert!((resume h).expect_yield() == None);
+    assert!((resume h).expect_yield() == Some("n2"));
 }
 
 test("resume with sends a niche word in") {
     let h = echo();
-    assert!((resume h) == None);
-    assert!((resume h with Some("a")) == Some("a"));
-    assert!((resume h with None) == None);
-    assert!((resume h with Some("b")) == Some("b"));
+    assert!((resume h).expect_yield() == None);
+    assert!((resume h with Some("a")).expect_yield() == Some("a"));
+    assert!((resume h with None).expect_yield() == None);
+    assert!((resume h with Some("b")).expect_yield() == Some("b"));
 }
 
 test("yield from passes the words through") {

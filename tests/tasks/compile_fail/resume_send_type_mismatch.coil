@@ -2,7 +2,9 @@
 // send type (`int` here, from `n + 1`).
 gen fn adder() {
     let n = yield 0;
-    yield n + 1;
+    if let Some(v) = n {
+        yield v + 1;
+    }
 }
 
 fn main() {

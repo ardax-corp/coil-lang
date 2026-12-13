@@ -635,7 +635,7 @@ pub fn word_kind(checker: &Checker, ty: &Ty) -> u8 {
         return common::WORD_POINTER;
     }
     // A `Root<T>` / `Weak<T>` word is its pin or weak object, a
-    // `coroutine<Y, R>` its coroutine object.
+    // `coroutine<Y, S, R>` its coroutine object.
     if let Ty::App(head, _) = ty
         && let Ty::Con(name) = strip_readonly(head)
         && matches!(name.as_str(), crate::typechecking::ty::ROOT | crate::typechecking::ty::WEAK | "coroutine")

@@ -20,13 +20,17 @@ gen fn span(int a, int b) {
 }
 
 gen fn echo_s(string s) -> coroutine<string, string> {
-    let r = yield s;
-    yield r;
+    let reply = yield s;
+    if let Some(r) = reply {
+        let _ = yield r;
+    }
 }
 
 gen fn echo<T>(T x) -> coroutine<T, T> {
-    let r = yield x;
-    yield r;
+    let reply = yield x;
+    if let Some(r) = reply {
+        let _ = yield r;
+    }
 }
 
 gen fn rep<T>(T x, int n) -> coroutine<T> {
@@ -110,8 +114,8 @@ test("a gen fn's value through a local, a parameter, a field and a return") {
 test("a gen fn's value resumed by hand") {
     let mk = count;
     let c = mk(4);
-    let a = resume c;
-    let b = resume c;
+    let a = (resume c).expect_yield();
+    let b = (resume c).expect_yield();
     assert!(a == 4 && b == 5);
 }
 
@@ -130,7 +134,7 @@ test("a gen fn partially applied") {
 }
 
 test("a gen fn with a receive type through a function-typed parameter") {
-    assert!(joined(echo_s) == "[w][]");
+    assert!(joined(echo_s) == "[w]");
 }
 
 test("gen methods' values: a static one, and a partial of an instance one") {
@@ -142,18 +146,18 @@ test("gen methods' values: a static one, and a partial of an instance one") {
 }
 
 test("a generic gen fn's value at ground types takes its clone") {
-    assert!(joined(echo) == "[w][]");
+    assert!(joined(echo) == "[w]");
     let w = new Words(echo);
-    assert!(joined(w.mk) == "[w][]");
+    assert!(joined(w.mk) == "[w]");
     let lam = fn (string s) => echo(s);
-    assert!(joined(lam) == "[w][]");
+    assert!(joined(lam) == "[w]");
     let e = echo;
     let seen: Vec<string> = [];
     for v in e(Option::Some(3)) {
         seen.push(format("%v", v));
     }
-    assert!(seen.len() == 2);
-    assert!(seen[0] == "Some(3)" && seen[1] == "None");
+    assert!(seen.len() == 1);
+    assert!(seen[0] == "Some(3)");
 }
 
 test("a generic gen fn's value through a forall parameter") {

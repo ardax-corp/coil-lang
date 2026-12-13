@@ -21,7 +21,7 @@ fn connected_pair() -> Result<(Stream, Stream, Stream), IoError> {
     return Result::Ok((client, server, listener));
 }
 
-gen fn http_read_after_wait(Stream c) -> int {
+gen fn http_read_after_wait(Stream c) -> coroutine<unit, unit, int> {
     let z: byte = 0;
     let buf = Vec::from([z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]);
     let got = 0;
@@ -63,7 +63,7 @@ test("200 sequential Connection-close GETs park then discard") {
         let r = scope(fn (Scope sc) use (c, s) {
             let reader = sc.spawn(fn () use (c) {
                 let g = http_read_after_wait(c);
-                resume g
+                (resume g).expect_return()
             });
             sc.spawn(fn () use (s) {
                 match write(

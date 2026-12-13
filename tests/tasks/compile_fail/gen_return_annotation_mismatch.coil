@@ -1,6 +1,5 @@
-// @expected E0102 — a `gen fn` return annotation is its yield type; `yield 1`
-// is not a `string`.
-gen fn c() -> string {
+// @expected E0102 — yield must match the declared item type.
+gen fn c() -> coroutine<string> {
     yield 1;
 }
 

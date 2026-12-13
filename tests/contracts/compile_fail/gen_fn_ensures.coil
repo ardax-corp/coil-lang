@@ -1,5 +1,5 @@
 // @expected E0119 — a `gen fn` cannot have an `ensures` yet.
-gen fn count(int n) -> int
+gen fn count(int n) -> coroutine<int, unit, int>
     ensures result > 0
 {
     yield n;

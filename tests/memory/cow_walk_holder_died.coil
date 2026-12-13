@@ -241,9 +241,9 @@ test("a generator suspended in the middle of its walk walks the old map") {
     let m = one();
     let _ = m.insert(2, 20);
     let g = values(m);
-    let a = resume g;
+    let a = (resume g).expect_yield();
     let _ = m.insert(3, 30);
-    let b = resume g;
+    let b = (resume g).expect_yield();
     let _ = m.insert(4, 40);
     assert!(a + b == 30);
     assert!(m.len() == 4);

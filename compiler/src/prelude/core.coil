@@ -11,6 +11,31 @@
 // `Option` and `Result` hash as derived enums do, with the seeded combiner.
 use prelude::hash::combine;
 
+/// A single resumption either yields an item or returns the final result.
+#[lang(generator_step)]
+enum GeneratorStep<Y, R> {
+    Yielded(Y),
+    Returned(R),
+}
+
+impl GeneratorStep<Y, R> {
+    /// Returns the yielded item. Panics if the generator finished.
+    pub fn expect_yield() -> Y {
+        return match self {
+            GeneratorStep::Yielded(item) => item,
+            GeneratorStep::Returned(_) => panic "expected a yield, generator finished",
+        };
+    }
+
+    /// Returns the completion value. Panics if the generator yielded.
+    pub fn expect_return() -> R {
+        return match self {
+            GeneratorStep::Returned(value) => value,
+            GeneratorStep::Yielded(_) => panic "expected completion, generator yielded",
+        };
+    }
+}
+
 /// An optional value: either `Some(value)` or `None`.
 #[lang(option)]
 enum Option<T> {

@@ -2399,7 +2399,7 @@ fn is_thread_sendable_ty_rejects_stream_coroutine_and_functions() {
     assert!(!c.is_thread_sendable_ty(&Ty::Fun(Box::new(unit_ty()), Box::new(int()))));
     assert!(!c.is_thread_sendable_ty(&Ty::App(
         Box::new(Ty::Con("coroutine".into())),
-        vec![int(), unit_ty()]
+        vec![int(), unit_ty(), unit_ty()]
     )));
     assert!(!c.is_thread_sendable_ty(&array(stream_ty())));
     assert!(!c.is_thread_sendable_ty(&tuple_ty(vec![int(), stream_ty()])));

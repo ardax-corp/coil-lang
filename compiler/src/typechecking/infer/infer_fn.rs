@@ -552,31 +552,24 @@ impl Checker {
             .insert(program_key, (arg_tys.len() - usize::from(has_rest), has_rest));
         self.fn_tuple_rest.insert(template_key.clone(), has_tuple_rest);
         let mut declared_send_ty = false;
+        let completion = if is_coro { Ty::Var(self.counter.fresh()) } else { unit_ty() };
         let (ret_ty, yield_slot, send_slot) = if is_coro {
             let yield_ty = Ty::Var(self.counter.fresh());
             let send_ty = Ty::Var(self.counter.fresh());
-            // Honor `gen fn -> T`: unify declared T with the yield/
-            // return slot so annotation mismatches are diagnosed.
             if let Some(r) = returns {
                 let declared = self.parse_type_name(r);
-                // `-> coroutine<Y, S>` spells the whole handle type;
-                // a bare `-> T` is the yield type.
-                let (declared_yield, declared_send) = match Self::coroutine_parts(&declared) {
-                    Some((y, s)) => (y, Some(s)),
-                    None => (declared, None),
-                };
-                self.unify(
-                    &yield_ty,
-                    &declared_yield,
-                    &r.0.into_range(),
-                    "gen fn return type",
-                );
-                if let Some(s) = declared_send {
-                    self.unify(&send_ty, &s, &r.0.into_range(), "gen fn send type");
+                if let Some((y, s, result)) = Self::coroutine_parts(&declared) {
+                    self.unify(&yield_ty, &y, range, "gen fn yield type");
+                    self.unify(&send_ty, &s, range, "gen fn send type");
+                    self.unify(&completion, &result, range, "gen fn completion type");
                     declared_send_ty = true;
+                } else {
+                    self.messages.push(Message::error(ErrorCode::GenericTypeError,
+                        "a generator signature needs `coroutine<Yield, Send, Return>` or an inferred result".into(),
+                        r.0.into_range()));
                 }
             }
-            let coro = self.coroutine_type(yield_ty.clone(), send_ty.clone());
+            let coro = self.coroutine_type(yield_ty.clone(), send_ty.clone(), completion.clone());
             (coro, Some(yield_ty), Some(send_ty))
         } else {
             (
@@ -629,7 +622,7 @@ impl Checker {
         // A nested function or lambda is not the test body itself.
         let prev_in_test = std::mem::replace(&mut self.in_test_case, false);
         let return_slot = if is_coro {
-            yield_slot.clone().unwrap_or_else(unit_ty)
+            completion.clone()
         } else if let Some((ok, err)) = result_ok_err(&ret_ty) {
             self.fn_result_mode = Some((ok.clone(), err));
             ok
@@ -725,7 +718,7 @@ impl Checker {
                 body.1.as_ref(),
                 Expression::Block(stmts) if stmts.is_empty()
             ) || matches!(body.1.as_ref(), Expression::Noop(_)));
-        if !is_coro && !body_is_stub {
+        if !body_is_stub {
             let lookup = |name: &str| self.const_fold_env.get(name).copied();
             let cf = crate::typechecking::control_flow::analyze_fn_body(body, &lookup);
             let handlers = self.program_signal_handlers;
@@ -794,14 +787,16 @@ impl Checker {
             if let (Some(yield_ty), Some(send_ty)) =
                 (self.current_yield_ty.take(), self.current_send_ty.take())
             {
+                if !declared_send_ty && apply_ty_prune(&self.subst, &yield_ty) == yield_ty { self.unify(&yield_ty, &unit_ty(), range, "unused generator yield type"); }
                 let resolved_yield = apply_ty_prune(&self.subst, &yield_ty);
                 let mut resolved_send = apply_ty_prune(&self.subst, &send_ty);
-                if !self.yield_receives_used {
+                if !self.yield_receives_used && resolved_send == send_ty {
                     self.unify(&resolved_send, &unit_ty(), range, "coroutine send type");
                     resolved_send = unit_ty();
                 }
                 fun_ty = {
-                    let mut ft = self.coroutine_type(resolved_yield, resolved_send);
+                    let result = apply_ty_prune(&self.subst, &completion);
+                    let mut ft = self.coroutine_type(resolved_yield, resolved_send, result);
                     for (_, arg_ty) in arg_tys.iter().rev() {
                         ft = Ty::Fun(Box::new(arg_ty.clone()), Box::new(ft));
                     }

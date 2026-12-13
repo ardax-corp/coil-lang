@@ -772,14 +772,14 @@ impl<'a> Parser<'a> {
                 send,
             });
         }
-        if op == "yield" || op == "yield.recv" || op == "yieldfrom" {
+        if op == "yield" || op == "yield.recv" || op == "yieldfrom" || op == "yieldfrom.recv" {
             let value = self.value()?;
-            let receive = op == "yield.recv";
-            ensure_ty(types, dest, if receive { MirTy::I64 } else { MirTy::Bool });
+            let receive = op.ends_with(".recv");
+            ensure_ty(types, dest, if op == "yieldfrom.recv" { MirTy::HeapRef } else if receive { MirTy::I64 } else { MirTy::Bool });
             return Ok(MirInst::Yield {
                 dest,
                 value,
-                from: op == "yieldfrom",
+                from: op.starts_with("yieldfrom"),
                 receive,
             });
         }

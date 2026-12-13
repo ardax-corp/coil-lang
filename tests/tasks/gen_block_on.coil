@@ -4,18 +4,18 @@
 use task::block_on;
 use tests::assert;
 
-gen fn three() -> int {
+gen fn three() -> coroutine<int, unit, int> {
     yield 1;
     yield 2;
     return 3;
 }
 
-gen fn word() -> string {
+gen fn word() -> coroutine<string, unit, string> {
     yield "a";
     return "done";
 }
 
-gen fn half(float x) -> float {
+gen fn half(float x) -> coroutine<unit, unit, float> {
     return x / 2.0;
 }
 

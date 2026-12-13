@@ -74,7 +74,7 @@ test("for over a generator of ()") {
 test("resume by hand and done") {
     let g = units(2);
     resume g;
-    let u = resume g;
+    let u = (resume g).expect_yield();
     assert!(u == ());
     assert!(!done(g));
     resume g;
@@ -86,14 +86,14 @@ test("resume by hand and done") {
 
 test("a () sent with resume .. with") {
     let g = takes_units();
-    assert!((resume g) == 1);
-    assert!((resume g with ()) == 2);
-    assert!((resume g with ()) == 3);
+    assert!((resume g).expect_yield() == 1);
+    assert!((resume g with ()).expect_yield() == 2);
+    assert!((resume g with ()).expect_yield() == 3);
 }
 
 test("a generic generator and consumers at ()") {
     let g = repeat((), 3);
-    assert!((resume g) == ());
+    assert!((resume g).expect_yield() == ());
     assert!(count(repeat((), 4)) == 4);
     assert!(count(units(5)) == 5);
     let v = drain(units(2));

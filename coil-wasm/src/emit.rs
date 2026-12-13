@@ -2328,7 +2328,7 @@ impl<'a> Lower<'a> {
                 self.c.local_get(self.t0);
                 self.set_word(*dest);
             }
-            MirInst::Yield { dest, value, from: true, .. } => {
+            MirInst::Yield { dest, value, from: true, receive } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
                 let site = self.site(loc);
@@ -2362,7 +2362,12 @@ impl<'a> Lower<'a> {
                 self.c.end();
                 self.ctx.pop();
                 self.c.end();
-                self.zero(*dest);
+                if *receive {
+                    self.c.local_get(self.t0);
+                    self.set_word(*dest);
+                } else {
+                    self.zero(*dest);
+                }
             }
             other => return Err(format!("{other:?} is not compiled")),
         }
