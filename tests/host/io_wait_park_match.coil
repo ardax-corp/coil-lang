@@ -19,7 +19,7 @@ fn connected_pair() -> Result<(Stream, Stream, Stream), IoError> {
     return Result::Ok((client, server, listener));
 }
 
-gen fn http_read_after_wait(Stream c) -> int {
+gen fn http_read_after_wait(Stream c) -> coroutine<unit, unit, int> {
     let z: byte = 0;
     let buf = Vec::from([z, z, z, z, z, z, z, z]);
     match read(c, buf) {
@@ -40,7 +40,7 @@ gen fn http_read_after_wait(Stream c) -> int {
     };
 }
 
-gen fn http_write_response(Stream s) -> int {
+gen fn http_write_response(Stream s) -> coroutine<unit, unit, int> {
     return match write(s, to_bytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")) {
         Result::Ok(_) => 0,
         Result::Err(_) => panic "server write",
@@ -57,11 +57,11 @@ test("wait_readable match Ok after WouldBlock park") {
     let r = scope(fn (Scope sc) use (c, s) {
         let reader = sc.spawn(fn () use (c) {
             let g = http_read_after_wait(c);
-            resume g
+            (resume g).expect_return()
         });
         sc.spawn(fn () use (s) {
             let g = http_write_response(s);
-            resume g
+            (resume g).expect_return()
         });
         match reader.join() {
             Result::Ok(n) => n,

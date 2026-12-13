@@ -42,24 +42,24 @@ test("return; stops a generator consumed by for") {
 test("return; before any yield finishes on the first resume") {
     let h = stop_before(-1);
     assert!(done(h) == false);
-    let v = resume h;
-    assert!(v == 0);
+    let v = (resume h).expect_return();
+    assert!(v == ());
     assert!(done(h) == true);
     let g = stop_before(7);
-    assert!((resume g) == 7);
+    assert!((resume g).expect_yield() == 7);
     assert!(done(g) == false);
 }
 
 test("return; after a yield agrees with falling off the end") {
     let h = take_while(Vec::from([1, 10]), fn (int x) => x < 5);
-    assert!((resume h) == 1);
-    let fin = resume h;
-    assert!(fin == 0);
+    assert!((resume h).expect_yield() == 1);
+    let fin = (resume h).expect_return();
+    assert!(fin == ());
     assert!(done(h) == true);
     let g = runs_off();
-    assert!((resume g) == 1);
-    let off = resume g;
-    assert!(off == 0);
+    assert!((resume g).expect_yield() == 1);
+    let off = (resume g).expect_return();
+    assert!(off == ());
     assert!(done(g) == true);
 }
 

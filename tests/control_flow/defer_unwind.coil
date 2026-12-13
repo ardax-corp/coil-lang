@@ -63,7 +63,7 @@ fn generic<T>(T value) -> T {
     panic "generic";
 }
 
-gen fn producer() -> int {
+gen fn producer() -> coroutine<int> {
     defer {
         push(7);
     }

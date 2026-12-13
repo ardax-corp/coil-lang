@@ -3,7 +3,10 @@
 use tests::assert;
 
 gen fn inner() {
-    let a = yield 1;
+    let a = match yield 1 {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     yield a + 10;
 }
 
@@ -16,8 +19,14 @@ gen fn top() {
 }
 
 gen fn echo_twice() {
-    let a = yield 0;
-    let b = yield a;
+    let a = match yield 0 {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
+    let b = match yield a {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     yield a + b;
 }
 
@@ -29,27 +38,27 @@ gen fn wrapped() {
 
 test("a send reaches the delegate") {
     let h = outer();
-    let x = resume h;
-    let y = resume h with 5;
+    let x = (resume h).expect_yield();
+    let y = (resume h with 5).expect_yield();
     assert!(x == 1);
     assert!(y == 15);
 }
 
 test("a send passes through two levels of delegation") {
     let h = top();
-    let x = resume h;
-    let y = resume h with 7;
+    let x = (resume h).expect_yield();
+    let y = (resume h with 7).expect_yield();
     assert!(x == 1);
     assert!(y == 17);
 }
 
 test("sends reach a delegate between the delegator's own yields") {
     let h = wrapped();
-    let a = resume h;
-    let b = resume h with 0;
-    let c = resume h with 3;
-    let d = resume h with 4;
-    let e = resume h with 0;
+    let a = (resume h).expect_yield();
+    let b = (resume h with 0).expect_yield();
+    let c = (resume h with 3).expect_yield();
+    let d = (resume h with 4).expect_yield();
+    let e = (resume h with 0).expect_yield();
     assert!(a == 100);
     assert!(b == 0);
     assert!(c == 3);

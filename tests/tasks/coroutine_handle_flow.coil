@@ -11,7 +11,7 @@ gen fn naturals(int from) {
     }
 }
 
-gen fn three(int base) -> int {
+gen fn three(int base) -> coroutine<int> {
     yield base;
     yield base + 1;
     yield base + 2;
@@ -19,9 +19,9 @@ gen fn three(int base) -> int {
 
 test("a lambda capturing a handle advances it") {
     let h = naturals(1);
-    let next = fn () use (h) => resume h;
+    let next = fn () use (h) => (resume h).expect_yield();
     assert!(next() + next() + next() == 6);
-    assert!((resume h) == 4);
+    assert!((resume h).expect_yield() == 4);
 }
 
 test("a for loop that breaks leaves the rest for later") {
@@ -34,7 +34,7 @@ test("a for loop that breaks leaves the rest for later") {
         seen += 1;
     }
     assert!(seen == 3);
-    assert!((resume h) == 4);
+    assert!((resume h).expect_yield() == 4);
 }
 
 test("continue in a for loop over a coroutine") {
@@ -52,8 +52,8 @@ test("handles in a Vec advance independently") {
     let hs = Vec::from([naturals(0), naturals(100)]);
     let _ = resume hs[0];
     let _ = resume hs[0];
-    assert!((resume hs[0]) == 2);
-    assert!((resume hs[1]) == 100);
+    assert!((resume hs[0]).expect_yield() == 2);
+    assert!((resume hs[1]).expect_yield() == 100);
 }
 
 test("done follows the last yield of a fall-off coroutine") {

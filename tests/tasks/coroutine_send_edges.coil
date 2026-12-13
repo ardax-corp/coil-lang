@@ -4,36 +4,51 @@
 use tests::assert;
 
 gen fn echo() {
-    let got = yield 0;
+    let got = match yield 0 {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     while got != -1 {
-        got = yield got * 2;
+        got = match yield got * 2 {
+            Some(v) => v,
+            None => panic "expected a send",
+        };
     }
     return 100;
 }
 
 gen fn accumulate() {
     let total = 0;
-    let n = yield total;
+    let n = match yield total {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     while n > 0 {
         total += n;
-        n = yield total;
+        n = match yield total {
+            Some(v) => v,
+            None => panic "expected a send",
+        };
     }
     return total;
 }
 
 gen fn names() {
-    let who = yield "ready";
+    let who = match yield "ready" {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     yield "hello " + who;
     return "bye " + who;
 }
 
 test("a binding yield in a loop doubles each sent value") {
     let h = echo();
-    assert!((resume h) == 0);
-    assert!((resume h with 3) == 6);
-    assert!((resume h with 21) == 42);
+    assert!((resume h).expect_yield() == 0);
+    assert!((resume h with 3).expect_yield() == 6);
+    assert!((resume h with 21).expect_yield() == 42);
     assert!(done(h) == false);
-    assert!((resume h with -1) == 100);
+    assert!((resume h with -1).expect_return() == 100);
     assert!(done(h));
 }
 
@@ -42,17 +57,17 @@ test("the completion value sums every value sent") {
     let _ = resume h;
     let _ = resume h with 5;
     let _ = resume h with 7;
-    let after = resume h with 30;
+    let after = (resume h with 30).expect_yield();
     assert!(after == 42);
-    let last = resume h with 0;
+    let last = (resume h with 0).expect_return();
     assert!(last == 42 && done(h));
 }
 
 test("string yields and sends") {
     let h = names();
-    assert!((resume h) == "ready");
-    assert!((resume h with "ada") == "hello ada");
-    assert!((resume h) == "bye ada");
+    assert!((resume h).expect_yield() == "ready");
+    assert!((resume h with "ada").expect_yield() == "hello ada");
+    assert!((resume h).expect_return() == "bye ada");
     assert!(done(h));
 }
 
@@ -63,6 +78,6 @@ test("two handles keep separate sent state") {
     let _ = resume b;
     let _ = resume a with 1;
     let _ = resume b with 100;
-    assert!((resume a with 2) == 3);
-    assert!((resume b with 200) == 300);
+    assert!((resume a with 2).expect_yield() == 3);
+    assert!((resume b with 200).expect_yield() == 300);
 }

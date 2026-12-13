@@ -7,7 +7,10 @@ use io::sync::print;
 use string::format;
 
 gen fn ping() {
-    let msg = yield "ready";
+    let msg = match yield "ready" {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     let _ = print(format("%s", msg));
 }
 

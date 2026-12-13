@@ -4,7 +4,7 @@
 // as that type and panicked (#2309).
 use tests::assert;
 
-gen fn evens(int n) -> Option<int> {
+gen fn evens(int n) -> coroutine<Option<int>> {
     let i = 0;
     while i < n {
         if i % 2 == 0 {
@@ -14,7 +14,7 @@ gen fn evens(int n) -> Option<int> {
     }
 }
 
-gen fn some_or_none(int n) -> Option<int> {
+gen fn some_or_none(int n) -> coroutine<Option<int>> {
     let i = 0;
     while i < n {
         if i % 2 == 0 {
@@ -26,7 +26,7 @@ gen fn some_or_none(int n) -> Option<int> {
     }
 }
 
-gen fn checked(int n) -> Result<int, string> {
+gen fn checked(int n) -> coroutine<Result<int, string>> {
     let i = 0;
     while i < n {
         if i % 3 == 0 {
@@ -38,7 +38,7 @@ gen fn checked(int n) -> Result<int, string> {
     }
 }
 
-gen fn pairs(int n) -> (int, int) {
+gen fn pairs(int n) -> coroutine<(int, int)> {
     let i = 0;
     while i < n {
         if i > 0 {

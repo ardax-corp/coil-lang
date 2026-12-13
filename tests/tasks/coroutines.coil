@@ -8,7 +8,10 @@ gen fn counter() {
 }
 
 gen fn sender() {
-    let x = yield 0;
+    let x = match yield 0 {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     yield x;
     return x + 1;
 }
@@ -31,11 +34,11 @@ gen fn parameterized(int base) {
 
 test("resume yields then return then done sentinel") {
     let h = counter();
-    let a = resume h;
+    let a = (resume h).expect_yield();
     assert!(a == 1);
-    let b = resume h;
+    let b = (resume h).expect_yield();
     assert!(b == 2);
-    let c = resume h;
+    let c = (resume h).expect_return();
     assert!(c == 42);
     assert!(done(h) == true);
 }
@@ -51,38 +54,38 @@ test("done builtin") {
 
 test("resume with send") {
     let h = sender();
-    let a = resume h;
+    let a = (resume h).expect_yield();
     assert!(a == 0);
-    let b = resume h with 10;
+    let b = (resume h with 10).expect_yield();
     assert!(b == 10);
-    let c = resume h;
+    let c = (resume h).expect_return();
     assert!(c == 11);
 }
 
 test("yield from delegates") {
     let h = outer();
-    let a = resume h;
+    let a = (resume h).expect_yield();
     assert!(a == 0);
-    let b = resume h;
+    let b = (resume h).expect_yield();
     assert!(b == 1);
-    let c = resume h;
+    let c = (resume h).expect_yield();
     assert!(c == 2);
 }
 
 test("parameterized interleaved handles") {
     let a = parameterized(10);
     let b = parameterized(100);
-    let a0 = resume a;
+    let a0 = (resume a).expect_yield();
     assert!(a0 == 10);
-    let b0 = resume b;
+    let b0 = (resume b).expect_yield();
     assert!(b0 == 100);
-    let a1 = resume a;
+    let a1 = (resume a).expect_yield();
     assert!(a1 == 11);
-    let b1 = resume b;
+    let b1 = (resume b).expect_yield();
     assert!(b1 == 101);
-    let a2 = resume a;
+    let a2 = (resume a).expect_yield();
     assert!(a2 == 12);
-    let b2 = resume b;
+    let b2 = (resume b).expect_yield();
     assert!(b2 == 102);
 }
 
@@ -106,7 +109,7 @@ test("done false before first resume") {
 test("immediate return gen completes on first resume") {
     let h = once();
     assert!(done(h) == false);
-    let v = resume h;
+    let v = (resume h).expect_return();
     assert!(v == 99);
     assert!(done(h) == true);
 }

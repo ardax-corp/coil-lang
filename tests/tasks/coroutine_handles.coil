@@ -12,21 +12,27 @@ gen fn upto(int n) {
 }
 
 gen fn echo() {
-    let x = yield 0;
+    let x = match yield 0 {
+        Some(v) => v,
+        None => panic "expected a send",
+    };
     while true {
-        x = yield x * 2;
+        x = match yield x * 2 {
+            Some(v) => v,
+            None => panic "expected a send",
+        };
     }
 }
 
 fn sum_upto(int n) -> int {
     let h = upto(n);
     let acc = 0;
-    let v = resume h;
     while !done(h) {
-        if v >= 0 {
-            acc = acc + v;
+        if let GeneratorStep::Yielded(v) = resume h {
+            if v >= 0 {
+                acc = acc + v;
+            }
         }
-        v = resume h;
     }
     return acc;
 }
@@ -34,8 +40,8 @@ fn sum_upto(int n) -> int {
 fn doubled(int a, int b) -> int {
     let h = echo();
     resume h;
-    let x = resume h with a;
-    let y = resume h with b;
+    let x = (resume h with a).expect_yield();
+    let y = (resume h with b).expect_yield();
     return x + y;
 }
 

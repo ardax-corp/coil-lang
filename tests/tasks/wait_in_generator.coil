@@ -18,28 +18,28 @@ fn take(Channel<int> ch) -> int {
     };
 }
 
-gen fn takes(Channel<int> ch) -> int {
+gen fn takes(Channel<int> ch) -> coroutine<int, unit, int> {
     yield 1;
     yield take(ch);
     return take(ch) + 1;
 }
 
-gen fn delegates(Channel<int> ch) -> int {
+gen fn delegates(Channel<int> ch) -> coroutine<int, unit, int> {
     yield from takes(ch);
     return 9;
 }
 
-gen fn no_yield(Channel<int> ch) -> int {
+gen fn no_yield(Channel<int> ch) -> coroutine<unit, unit, int> {
     return take(ch);
 }
 
-gen fn through_closure(Channel<int> ch) -> int {
+gen fn through_closure(Channel<int> ch) -> coroutine<int, unit, int> {
     let f = fn () use (ch) => take(ch);
     yield f();
     return 0;
 }
 
-gen fn guarded(Channel<int> ch) -> int {
+gen fn guarded(Channel<int> ch) -> coroutine<int, unit, int> {
     defer {
         push(1);
     }
@@ -54,9 +54,9 @@ test("a wait in a generator suspends only its task") {
     let total = scope(fn (Scope s) use (ch) {
         let t = s.spawn(fn () use (ch) {
             let g = takes(ch);
-            let a = resume g;
-            let b = resume g;
-            let c = resume g;
+            let a = (resume g).expect_yield();
+            let b = (resume g).expect_yield();
+            let c = (resume g).expect_return();
             a * 100 + b * 10 + c
         });
         task::yield_now();
@@ -76,9 +76,9 @@ test("the wake goes down a yield from") {
     let total = scope(fn (Scope s) use (ch) {
         let t = s.spawn(fn () use (ch) {
             let g = delegates(ch);
-            let a = resume g;
-            let b = resume g;
-            let c = resume g;
+            let a = (resume g).expect_yield();
+            let b = (resume g).expect_yield();
+            let c = (resume g).expect_return();
             a * 100 + b * 10 + c
         });
         task::yield_now();
@@ -98,7 +98,7 @@ test("a body with no yield waits too") {
     let got = scope(fn (Scope s) use (ch) {
         let t = s.spawn(fn () use (ch) {
             let g = no_yield(ch);
-            resume g
+            (resume g).expect_return()
         });
         task::yield_now();
         let _ = ch.send(5);
@@ -115,7 +115,7 @@ test("a closure in a generator waits") {
     let got = scope(fn (Scope s) use (ch) {
         let t = s.spawn(fn () use (ch) {
             let g = through_closure(ch);
-            resume g
+            (resume g).expect_yield()
         });
         task::yield_now();
         let _ = ch.send(6);
@@ -133,7 +133,7 @@ test("a cancel unwinds the generator its task waits in") {
     let stopped = scope(fn (Scope s) use (ch) {
         let t = s.spawn(fn () use (ch) {
             let g = guarded(ch);
-            resume g
+            (resume g).expect_yield()
         });
         task::yield_now();
         t.cancel();
@@ -154,7 +154,7 @@ test("the root waits in a generator while a task runs") {
             0
         });
         let g = no_yield(ch);
-        resume g
+        (resume g).expect_return()
     });
     assert!(got == Result::Ok(8));
 }

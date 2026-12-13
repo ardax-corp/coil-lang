@@ -17,10 +17,10 @@ fn main() {
     let b = counter(100);
 
     // Interleave resumes: a, b, b, a, a, b
-    let _ = print(format("%i,", resume a));
-    let _ = print(format("%i,", resume b));
-    let _ = print(format("%i,", resume b));
-    let _ = print(format("%i,", resume a));
-    let _ = print(format("%i,", resume a));
-    let _ = print(format("%i", resume b));
+    let _ = print(format("%i,", (resume a).expect_yield()));
+    let _ = print(format("%i,", (resume b).expect_yield()));
+    let _ = print(format("%i,", (resume b).expect_yield()));
+    let _ = print(format("%i,", (resume a).expect_yield()));
+    let _ = print(format("%i,", (resume a).expect_yield()));
+    let _ = print(format("%i", (resume b).expect_yield()));
 }

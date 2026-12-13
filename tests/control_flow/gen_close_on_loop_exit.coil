@@ -96,7 +96,7 @@ test("a loop over a held generator leaves it open") {
         break;
     }
     assert!(LOG == "", LOG);
-    assert!((resume h) == 1);
+    assert!((resume h).expect_yield() == 1);
     assert!(LOG == "[0]", LOG);
 }
 

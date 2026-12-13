@@ -10,11 +10,12 @@ gen fn inner() {
 
 gen fn outer() {
     yield from inner();
+    return 0;
 }
 
 fn main() {
     let h = outer();
-    let _ = write(stdout(), to_bytes(format("%i,", resume h)));
-    let _ = write(stdout(), to_bytes(format("%i,", resume h)));
-    let _ = write(stdout(), to_bytes(format("%i", resume h)));
+    let _ = write(stdout(), to_bytes(format("%i,", (resume h).expect_yield())));
+    let _ = write(stdout(), to_bytes(format("%i,", (resume h).expect_yield())));
+    let _ = write(stdout(), to_bytes(format("%i", (resume h).expect_return())));
 }
