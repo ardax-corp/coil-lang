@@ -1,0 +1,55 @@
+// Four workers update disjoint ranges through a mutable kernel (#3333).
+// Holding the buffer once per loop avoids contention on its reference count.
+use thread::{spawn, join, SharedBuffer, Thread};
+use io::sync::println;
+use string::format;
+use math::sin;
+
+trait Kernel<T> {
+    fn run(T k, int from, int to) -> int {}
+}
+
+class Wave {
+    pub b: SharedBuffer<float>,
+}
+
+impl Kernel for Wave {
+    pub fn run(Wave k, int from, int to) -> int {
+        let i = from;
+        while i < to {
+            k.b.set(i, sin(k.b.get(i)) + 1.0);
+            i += 1;
+        }
+        return to - from;
+    }
+}
+
+fn sweep<K: Kernel>(K kernel, int n) {
+    let ts: Vec<Thread<int>> = Vec::new();
+    let chunk = n / 4;
+    let w = 0;
+    while w < 4 {
+        ts.push(
+            spawn(
+                fn (int p) use (kernel, chunk) => Kernel::run(kernel, p * chunk, (p + 1) * chunk),
+                w,
+            )
+                .ok() ??
+            panic "spawn",
+        );
+        w += 1;
+    }
+    for t in ts {
+        let _ = join(t);
+    }
+}
+
+fn main() {
+    let n = 1000000;
+    let b: SharedBuffer<float> = SharedBuffer::new(n);
+    let wave = new Wave(b);
+    for _ in 0..10 {
+        sweep(wave, n);
+    }
+    let _ = println(format("%f", b.get(n - 1)));
+}
