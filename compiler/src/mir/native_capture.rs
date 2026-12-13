@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::MirFunc;
 use crate::bodies::Label;
@@ -153,6 +153,7 @@ pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<L
     NATIVE_CAPTURE.with(|c| {
         if let Some(capture) = c.borrow_mut().as_mut() {
             let raw = capture.raw;
+            let first = capture.bodies.len();
             capture.bodies.extend(bodies.map(|(name, entry, mir)| {
                 let mut mir = mir.clone();
                 super::specialize::check_lowered(&mir);
@@ -161,8 +162,61 @@ pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<L
                 }
                 NativeBody { name: name.to_string(), entry, mir }
             }));
+            if !raw && opts.mir_loop {
+                hoist_across_calls(&mut capture.bodies[first..]);
+            }
         }
     });
+}
+
+/// A field may stay unchanged even when its value is used by impure
+/// code (#3333). Find the direct callees that never replace a field on
+/// return. Their calls stay in place, but the caller can load a buffer
+/// handle (and take its reference count) just once before a loop.
+fn hoist_across_calls(bodies: &mut [NativeBody]) {
+    use super::{MirInst, Terminator};
+
+    // A finalizer can write through a static at an allocation or release.
+    if bodies.iter().any(|b| b.name.ends_with("::drop")) {
+        return;
+    }
+    let mut preserves: HashSet<_> = bodies.iter().filter_map(|b| b.entry).collect();
+    let mut callers: HashMap<Label, Vec<Label>> = HashMap::new();
+    let mut writes = Vec::new();
+    for body in bodies.iter() {
+        let Some(entry) = body.entry else { continue };
+        let f = &body.mir;
+        let calls = f.call_facts();
+        // An out-of-range panic cannot reach the caller's next iteration.
+        let mut returning = f.blocks.iter().filter(|b| !matches!(b.term, Some(Terminator::Unreachable)));
+        if f.cleanup.is_some() || !optimizable(f) || returning.any(|b| b.insts.iter().any(|i| match i {
+            MirInst::Call { target, .. } if preserves.contains(target) => {
+                callers.entry(*target).or_default().push(entry);
+                false
+            }
+            // Appending never replaces a field, even when it moves the elements.
+            MirInst::ArrayPush { .. } => false,
+            _ => i.writes_fields(&calls),
+        })) {
+            writes.push(entry);
+        }
+    }
+    while let Some(entry) = writes.pop() {
+        if preserves.remove(&entry) {
+            writes.extend(callers.remove(&entry).unwrap_or_default());
+        }
+    }
+    for body in bodies {
+        let f = &mut body.mir;
+        let insts = f.blocks.iter().flat_map(|b| &b.insts);
+        if insts.clone().any(|i| matches!(i, MirInst::ProductLoad { .. }))
+            && insts.clone().any(|i| matches!(i, MirInst::Call { target, .. } if preserves.contains(target)))
+            && optimizable(f)
+        {
+            super::licm::licm_with_callees(f, true, &preserves);
+            super::specialize::check_after(f, "licm_with_callees");
+        }
+    }
 }
 
 /// Whether native code takes `func` through the dense passes.
