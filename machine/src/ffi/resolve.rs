@@ -586,6 +586,19 @@ mod tests {
         );
     }
 
+    /// A path to a system library's file is a dload, not an `extern`
+    /// block's system library: the gate refuses it, on every system.
+    #[test]
+    fn system_library_paths_are_denied() {
+        for path in [
+            r"C:\Windows\System32\kernel32.dll",
+            "/opt/lib/kernel32.dll",
+            "/System/Library/Frameworks/CoreServices.framework/CoreServices",
+        ] {
+            assert_denied(path);
+        }
+    }
+
     #[test]
     fn extra_stems_need_hash_or_trusted() {
         let gate = DloadGate::deny_all();
