@@ -608,8 +608,13 @@ varargs. The library stem is gated: the build needs
 `--allow-dload STEM`, and the run a `--dload-pin` or `--dload-trusted` for
 it. `extern "c"` binds the C library the process already has (no file,
 no pin) and needs `--allow-libc` instead: C functions reach past every
-other grant. Process-exec symbols (`system`, `execve`, `syscall`, `fork`,
-`dlsym`, …) still need `--allow-ffi-exec`. `extern struct Name { … };`
+other grant. The same grant covers the system libraries the OS ships:
+macOS frameworks (`extern "CoreFoundation"`, `extern "CoreServices"`) and
+Windows system DLLs (`extern "kernel32"`), loaded from the system's own
+directory. A block for another system's library fails when the program
+starts, so gate it with `comptime if`. Process-exec symbols (`system`,
+`execve`, `syscall`, `fork`, `dlsym`, `WinExec`, `LSOpen…`, …) still need
+`--allow-ffi-exec`. `extern struct Name { … };`
 declares a C struct passed by value.
 
 ```coil

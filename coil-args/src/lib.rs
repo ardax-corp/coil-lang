@@ -164,8 +164,9 @@ pub struct HostGrantFlags {
     /// Allow FFI process-exec symbols (system, execve, …)
     #[arg(long)]
     pub allow_ffi_exec: bool,
-    /// Allow `extern "c"` blocks: C library functions, which reach past
-    /// every other grant (not part of `--allow-all`)
+    /// Allow `extern "c"` blocks and the system libraries the OS ships
+    /// (`CoreServices`, `kernel32`, …), which reach past every other grant
+    /// (not part of `--allow-all`)
     #[arg(long)]
     pub allow_libc: bool,
     /// Allow opening files for reading and inspecting the file system
