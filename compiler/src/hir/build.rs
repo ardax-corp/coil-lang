@@ -291,6 +291,7 @@ impl BodyBuilder {
                 stated_escape: None,
                 hints: Default::default(),
                 realtime: false,
+                no_alloc: false,
                 contract_spans: Vec::new(),
                 locals: Vec::new(),
                 exprs: Vec::new(),
@@ -853,6 +854,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         b.body.stated_escape = stated_escape(attrs, span_of(node));
         b.body.hints = opt_hints(attrs);
         b.body.realtime = attrs.iter().any(|a| a.name == "realtime") && !is_coro;
+        b.body.no_alloc = attrs.iter().any(|a| a.name == "no_alloc") && !is_coro;
         b.body.contract_spans = contracts.iter().map(|c| (c.span.start, c.span.end)).collect();
         b.body.is_generic = !type_params.is_empty();
         // A trait's default method body has only the trait method's scheme.

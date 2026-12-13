@@ -43,6 +43,7 @@ impl<'a> Synth<'a> {
                 stated_escape: None,
                 hints: Default::default(),
                 realtime: false,
+                no_alloc: false,
                 contract_spans: Vec::new(),
                 locals: Vec::new(),
                 exprs: Vec::new(),

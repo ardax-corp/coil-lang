@@ -166,6 +166,10 @@ pub struct HirBody {
     /// it enters and leaves the runtime's realtime watch
     /// (`machine/src/realtime.rs`).
     pub realtime: bool,
+    /// `#[no_alloc]` on the function: the compile refuses it when its final
+    /// MIR allocates, counts, copies on write or frees, or calls code that
+    /// may (`codegen/no_alloc.rs`).
+    pub no_alloc: bool,
     /// The function's `requires` / `ensures` clauses: what runs inside one
     /// must have no visible effect.
     pub contract_spans: Vec<Span>,
