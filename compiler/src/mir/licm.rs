@@ -1657,6 +1657,35 @@ bb5:
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::ProductLoad { .. })), 1);
     }
 
+    /// #3333: a call may change buffer cells without replacing the field
+    /// that owns the buffer. A store through an alias still blocks motion.
+    #[test]
+    fn field_read_across_a_direct_call_depends_on_its_writes() {
+        use crate::bodies::Label;
+        use crate::mir::{capture_native_bodies, parse_func, start_native_capture, take_native_capture};
+
+        let caller = counted(
+            "v0: i64, v1: heapref",
+            "    v11 = productload v1, 0\n    v6 = call.i64 7 v1, v11",
+        );
+        let wrapper = parse_func("func @wrap(v0: heapref, v1: i64) -> i64 {\nbb0:\n    v2 = call.i64 8 v0, v1\n    return v2\n}\n").unwrap();
+        for (op, stays) in [
+            ("host.thread_buffer_get v0, v1, v1", false),
+            ("heapsetfield.num v0, v1, 0", true),
+        ] {
+            let leaf = parse_func(&format!("func @leaf(v0: heapref, v1: i64) -> i64 {{\nbb0:\n    v2 = {op}\n    return v2\n}}\n")).unwrap();
+            start_native_capture();
+            capture_native_bodies(
+                [("f", Some(Label(6)), &caller), ("wrap", Some(Label(7)), &wrapper), ("leaf", Some(Label(8)), &leaf)].into_iter(),
+                &Default::default(),
+            );
+            let bodies = take_native_capture();
+            let f = &bodies[0].mir;
+            assert_eq!(in_loop(f, |i| matches!(i, MirInst::ProductLoad { .. })), usize::from(stays), "{f}");
+            assert_eq!(in_loop(f, |i| matches!(i, MirInst::Call { .. })), 1, "{f}");
+        }
+    }
+
     #[test]
     fn readonly_class_field_read_moves_past_field_stores() {
         // #1560: no store changes a readonly class instance's field.
