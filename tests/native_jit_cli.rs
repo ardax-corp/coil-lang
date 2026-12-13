@@ -1147,6 +1147,91 @@ fn extern_structs_pass_by_pointer() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn extern_structs_are_named_from_another_module() {
+    // A module's `extern struct` is a type in the modules that `use` it:
+    // annotations, class fields, function signatures and their own `extern`
+    // blocks name it, and its id means the same struct in every module.
+    // Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-struct-modules", std::process::id()));
+    std::fs::create_dir_all(dir.join("geom")).expect("temp dir");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = dir.join("libsum.so");
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(manifest.join("examples/sum.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    std::fs::write(
+        dir.join("geom/shapes.coil"),
+        "extern struct Point {\n    x: int32,\n    y: int32,\n};\n\
+         extern struct Flag {\n    at: Point,\n    on: bool,\n};\n\
+         extern \"sum\" {\n    fn flag_fill(mut Flag f, int x);\n}\n\
+         fn origin() -> Flag {\n    return { at: { x: 0, y: 0 }, on: false };\n}\n",
+    )
+    .expect("write module");
+    let file = dir.join("main.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}use geom::shapes::{{Flag, Point, flag_fill, origin}};\n\
+             extern struct Local {{\n    a: int32,\n}};\n\
+             extern \"sum\" {{\n    fn flag_code_at(readonly Flag f) -> int;\n    fn flags_sum(readonly Vec<Flag> f, int n) -> int;\n}}\n\
+             class Holder {{\n    pub flag: Flag,\n}}\n\
+             fn moved(Point p, int dx) -> Point {{\n  return {{ x: p.x + dx, y: p.y }};\n}}\n\
+             fn main() {{\n  let f: Flag = origin();\n  flag_fill(mut f, 7);\n  let h = new Holder(f);\n\
+               let p: Point = moved(h.flag.at, 1);\n  let v: Vec<Flag> = [f, f];\n  let l: Local = {{ a: 2 }};\n\
+               let _ = println(format(\"%i %i %i %i\", flag_code_at(h.flag), p.x, flags_sum(v, 2), l.a));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).arg("--root").arg(&dir).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "781 8 1562 2\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn callbacks_in_runtime_extern_calls_run_on_the_callers_driver() {
+    // #3312: a C callback that C calls during an extern call the runtime
+    // makes (its struct has a lent field, so it is not a direct call) runs
+    // on the caller's driver: its writes to a static are the program's.
+    // Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-runtime-callback", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("main.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Holder {{\n    a: uint8,\n    b: uint8,\n    c: uint8,\n    d: uint8,\n    name: string,\n}};\n\
+             extern \"c\" {{\n    #[symbol(\"memcpy\")]\n    fn cb_address(fn(ptr a, ptr b) -> int cb, int src, int n) -> int;\n\
+               #[symbol(\"qsort\")]\n    fn qsort_holder(readonly Holder base, int n, int size, int cmp);\n}}\n\
+             static let calls: int = 0;\n\
+             fn cmp(ptr a, ptr b) -> int {{\n  calls = calls + 1;\n  return 0;\n}}\n\
+             fn main() {{\n  let h: Holder = {{ a: 4, b: 3, c: 2, d: 1, name: \"x\" }};\n\
+               qsort_holder(h, 4, 1, cb_address(cmp, 0, 0));\n  let _ = println(format(\"%i\", calls));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-libc"]).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        let calls: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(-1);
+        assert!(calls > 0, "{engine:?}: callback writes lost: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn sized_int_vecs_pass_as_packed_c_arrays() {
     // #3272: `readonly Vec<uint32>` is a packed `const uint32_t *`;
     // `Vec<int16>` and `Vec<uint8>` packed arrays whose elements go back
