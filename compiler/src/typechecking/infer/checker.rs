@@ -1424,6 +1424,21 @@ impl Checker {
         self.param_reqs.record_use(prop, kind, ty, range.clone());
     }
 
+    /// Only the declaration itself proves that a function value has no
+    /// environment to copy. A local of exactly the same type can shadow it.
+    fn transferable_function(&self, name: &str) -> bool {
+        let globals = if self.lambda_uncaptured_outer.is_some() { 0 } else { self.module_frame };
+        self.env.lookup_frame(name) == Some(globals)
+            && self.def_id_of(name).and_then(|id| self.def_interner.info(id)).is_some_and(|info| info.kind == DefKind::Fn)
+            && self.env.lookup(name).is_some_and(|s| s.bounds.is_empty() && s.constraints.is_empty())
+            && !self.fn_has_rest(name)
+            && !self.is_overloaded(name)
+    }
+
+    fn is_named_job(&self, value: Option<&Output>) -> bool {
+        matches!(value.map(|v| v.1.as_ref()), Some(Expression::Identifier(name)) if self.transferable_function(name))
+    }
+
     /// A spawned closure's `use` captures are copied to the thread like its
     /// argument, so each must be `Send` too.
     fn check_spawn_captures_sendable(&mut self, work: Option<&Output>, range: &Range<usize>) {
@@ -1446,7 +1461,11 @@ impl Checker {
                 continue;
             };
             let ty = if scheme.bounds.is_empty() { scheme.ty.clone() } else { self.instantiate_ty(&scheme) };
-            self.require_sendable(kind(cap.to_string()), ty, range);
+            let use_kind = kind(cap.to_string());
+            if matches!(use_kind, requirements::UseKind::SpawnCapture(_)) && self.transferable_function(cap) {
+                continue;
+            }
+            self.require_sendable(use_kind, ty, range);
         }
     }
 
@@ -1465,9 +1484,10 @@ impl Checker {
     /// `send` / `try_send` copy their value to the channel and `mutex` /
     /// `rwlock` copy theirs into the lock, so like a `spawn` argument the
     /// value must be `Send`. Checked here so the runtime never reports it.
-    fn check_thread_value_sendable(&mut self, ident: &str, arg_tys: &[Ty], range: &Range<usize>) {
+    fn check_thread_value_sendable(&mut self, ident: &str, arg_tys: &[Ty], args: &[Output], range: &Range<usize>) {
         use requirements::UseKind;
         let (kind, arg) = match self.thread_fn_in_scope(ident) {
+            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) if self.is_named_job(args.get(1)) => return,
             Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) => (UseKind::Sent(ident.to_string()), arg_tys.get(1)),
             Some(ThreadBuiltin::Mutex | ThreadBuiltin::Rwlock) => (UseKind::Locked(ident.to_string()), arg_tys.first()),
             _ => return,
@@ -1529,7 +1549,9 @@ impl Checker {
                     "spawn argument",
                 );
                 self.check_spawn_captures_sendable(arg_exprs.and_then(|a| a.first()), &range);
-                self.require_sendable(requirements::UseKind::SpawnArg, arg_tys[1].clone(), &range);
+                if !self.is_named_job(arg_exprs.and_then(|a| a.get(1))) {
+                    self.require_sendable(requirements::UseKind::SpawnArg, arg_tys[1].clone(), &range);
+                }
                 self.require_sendable(requirements::UseKind::SpawnResult, Ty::Var(t), &range);
                 res_thread(t)
             }
@@ -6559,7 +6581,7 @@ impl Checker {
             id,
             range.clone(),
         );
-        self.check_thread_value_sendable(&ident, &arg_tys, &range);
+        self.check_thread_value_sendable(&ident, &arg_tys, &flat_args, &range);
         if self.is_signal_handler_call(&ident) {
             let handler = flat_args.get(1);
             self.check_captures_sendable(handler, &range, requirements::UseKind::SignalCapture);
@@ -6916,6 +6938,9 @@ impl Checker {
         for (local, scheme) in rebinds {
             self.env.insert_top(local, scheme);
         }
+        // Keep the rebound globals in frame zero. Parameters and captures
+        // shadowing them must remain distinguishable in an isolated lambda.
+        self.env.push();
     }
 
     /// Process a [`Expression::Fragment`] (the body of a `let x = expr`

@@ -84,7 +84,7 @@ impl NotThreadSafeWhy {
     pub fn help(self, prop: ThreadProp) -> &'static str {
         match (self, prop) {
             (Self::Resource, _) => "streams, coroutines, thread handles, libraries, `gc::Weak`, `gc::Root` and FFI pointers belong to the thread that made them",
-            (Self::Function, _) => "pass a lambda or a named function directly, so its captures can be checked",
+            (Self::Function, _) => "pass a fixed-arity, non-generic top-level function directly to `send`, `try_send` or `spawn`; a closure can be the worker itself",
             (Self::MutableIdentity, ThreadProp::Send) => {
                 "an instance of a `shared`, `view` or `drop` class is one identity: sending it would let two threads write it. Make every field `readonly`, or hold the mutable state in a `Mutex`"
             }
@@ -119,7 +119,7 @@ impl Checker {
     }
 
     fn thread_safety_in(&self, prop: ThreadProp, ty: &Ty, walk: &mut Walk) -> Result<(), NotThreadSafe> {
-        use crate::typechecking::ty::{FFI_INTS, THREAD, THREAD_HANDLES, is_builtin_scalar};
+        use crate::typechecking::ty::{FFI_INTS, RECEIVER, SENDER, THREAD, THREAD_HANDLES, is_builtin_scalar};
         let fail = |why| Err(NotThreadSafe { part: self.diag_ty(ty), why });
         match ty {
             Ty::Var(v) => {
@@ -152,6 +152,11 @@ impl Checker {
                 }
                 // A lock or a channel end is one shared handle whatever it
                 // carries, and what goes in or out of it is `Send`.
+                // Only a named function can be enqueued. The channel ends
+                // carry the queue handle, never an arbitrary closure.
+                if matches!(name.as_str(), SENDER | RECEIVER) && matches!(args.as_slice(), [Ty::Fun(_, _)]) {
+                    return Ok(());
+                }
                 if THREAD_HANDLES.contains(&name.as_str()) {
                     for a in args {
                         self.thread_safety_in(ThreadProp::Send, a, walk)?;

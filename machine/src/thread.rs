@@ -264,6 +264,8 @@ pub fn take_pending_panic() -> Option<String> {
 #[derive(Clone)]
 pub enum PortableValue {
     Immediate(u64),
+    /// A plain function, identified within the program shared by both threads.
+    Function { entry: u32, arity: u32 },
     String(String),
     /// An array's elements and its element kind (`common::WORD_*`).
     Array(Vec<PortableValue>, u8),
@@ -389,6 +391,7 @@ impl std::fmt::Debug for PortableValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Immediate(v) => write!(f, "Immediate({v})"),
+            Self::Function { entry, arity } => write!(f, "Function({entry}, {arity})"),
             Self::String(s) => write!(f, "String({s:?})"),
             Self::Array(a, k) => f.debug_tuple("Array").field(a).field(k).finish(),
             Self::Bytes(b) => f.debug_tuple("Bytes").field(b).finish(),
@@ -433,6 +436,7 @@ impl PartialEq for PortableValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Immediate(a), Self::Immediate(b)) => a == b,
+            (Self::Function { entry: a, arity: n }, Self::Function { entry: b, arity: m }) => a == b && n == m,
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Array(a, ka), Self::Array(b, kb)) => a == b && ka == kb,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
@@ -1666,7 +1670,7 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 /// reaches an object that cannot be shared: one written in place by design
 /// (an identity class, a pinned object), an immortal one of a heap that may
 /// go before the receiver (a thread's constant from before its first
-/// spawn), or a kind no copy takes either (a function, a stream). The main
+/// spawn), or a kind no copy takes either (a closure, a stream). The main
 /// heap's constants cross unmarked ([`Heap::constant_for_threads`]), and a
 /// heap that shares objects takes its constants from the frozen arena.
 ///
@@ -1851,10 +1855,16 @@ fn encode_object(heap: &Heap, obj: Object, cx: &mut Encode) -> Result<PortableVa
                 kinds: inst.own_kinds(),
             })
         }
+        Object::Fn(gc) => {
+            let f = gc.as_ref();
+            if f.is_rest || !f.captured_args.is_empty() || f.filled_mask != 0 || f.dicts.is_some() || !f.captures.is_empty() {
+                return Err(ThreadErrorTag::NotSendable);
+            }
+            Ok(PortableValue::Function { entry: f.entry, arity: f.arity })
+        }
         Object::Stream(_)
         | Object::Thread(_)
         | Object::Coroutine(_)
-        | Object::Fn(_)
         | Object::Library(_)
         | Object::Root(_)
         | Object::Weak(_) => Err(ThreadErrorTag::NotSendable),
@@ -1905,6 +1915,9 @@ fn portable_to_arg(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
 fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErrorTag> {
     match p {
         PortableValue::Immediate(raw) => Ok(Value::from(raw)),
+        PortableValue::Function { entry, arity } => {
+            spawn_arg_to_value(heap, SpawnArg::Fn { entry, arity, captures: Vec::new() })
+        }
         PortableValue::String(s) => {
             let gc = heap.alloc_string(s);
             Ok(Value::from(gc.as_ptr() as *mut u8 as u64))
@@ -3377,7 +3390,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_rejects_fn_object() {
+    fn portable_rejects_captured_function() {
         let mut heap = Heap::default();
         let pfn = ObjFn {
             entry: 0,
@@ -3385,7 +3398,7 @@ mod tests {
             is_rest: false,
             filled_mask: 0,
             captured_args: vec![],
-            captures: vec![],
+            captures: vec![Value::from(1_i64)],
             dicts: None,
             word_kinds: 0,
         };
