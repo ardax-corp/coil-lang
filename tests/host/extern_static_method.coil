@@ -1,0 +1,22 @@
+// @needs ffi
+// @flags --allow-libc
+// The imported module calls libc's strlen. Only its wrapper is in scope
+// here, and Holder::strlen has its own body (#3322).
+use libc_extern::c_strlen;
+use tests::assert;
+
+class Holder {
+    pub value: int,
+}
+
+impl Holder {
+    pub static fn strlen() -> Holder {
+        return new Holder(7);
+    }
+}
+
+test("a static method can share its name with another module's extern") {
+    assert!(c_strlen("hello") == 5);
+    let h = Holder::strlen();
+    assert!(h.value == 7);
+}
