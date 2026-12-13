@@ -1345,6 +1345,26 @@ impl Checker {
             "num_wrapping_add" | "num_wrapping_sub" | "num_wrapping_mul" => Ty::fun(&[int(), int()], int()),
             "num_wrapping_neg" => Ty::fun(&[int()], int()),
             "num_mul_fits" => Ty::fun(&[int(), int()], boolean()),
+            "mem_load8" | "mem_load16" | "mem_load32" | "mem_load64" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], int())
+            }
+            "mem_store8" | "mem_store16" | "mem_store32" | "mem_store64" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], unit_ty())
+            }
+            "mem_cas64" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int(), int()], int())
+            }
+            "mem_fetch_add64" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], int())
+            }
+            "mem_copy" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int(), int()], unit_ty())
+            }
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
             "thread_buffer_new" | "thread_buffer_get" | "thread_buffer_set" | "thread_buffer_fill"
             | "thread_buffer_to_vec" | "thread_buffer_copy_from" => {

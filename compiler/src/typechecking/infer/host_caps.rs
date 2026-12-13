@@ -87,6 +87,26 @@ impl Checker {
         );
     }
 
+    /// A reference to `mem::raw`: code in this module must hold
+    /// `--allow-memory` (for every module, or for this one).
+    pub(super) fn gate_raw_memory(&mut self, range: Range<usize>) {
+        let module = self.current_module().to_string();
+        if self.host_grants.allows_memory(&module) {
+            return;
+        }
+        let shown = if module.is_empty() { "the entry module".to_string() } else { format!("module `{module}`") };
+        let _ = self.error_with_help(
+            ErrorCode::HostCapDenied,
+            format!("raw memory (`mem::raw`) in {shown} requires `--allow-memory`"),
+            range,
+            Some(
+                "raw loads and stores reach past every other grant: pass `--allow-memory` \
+                 (or `--allow-memory MODULE` for one module) only for code you trust"
+                    .to_string(),
+            ),
+        );
+    }
+
     fn gate_dload_stem(&mut self, raw: &str, range: Range<usize>) {
         let stem = common::dload_request_stem(raw);
         if self.dload_stem_granted(&stem) {

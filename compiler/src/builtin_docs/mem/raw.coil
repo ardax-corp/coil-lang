@@ -1,0 +1,66 @@
+// Doc stubs for the builtin `mem::raw` module (hover docs; never compiled).
+//
+// Loads, stores and atomics through an address held as an `int`: what a
+// memory strategy written in Coil reads and writes object headers with
+// (docs/internals/memory-strategy.md). Native code lowers each to its
+// instruction. Nothing checks an address: one the program did not get from
+// memory it owns (an `extern "c"` `malloc` or `mmap`, a strategy's own
+// chunk) is undefined behaviour, as in C. So a module that names `mem::raw`
+// needs `--allow-memory` (every module) or `--allow-memory MODULE` (that
+// module and the modules under it), which `--allow-all` does not include.
+
+/// The byte at `addr`, zero-extended.
+///
+/// # Examples
+///
+/// ```text
+/// use mem::raw::{load8, store8};
+///
+/// store8(p, 255);
+/// let b = load8(p); // 255
+/// ```
+fn load8(int addr) -> int {}
+
+/// The two bytes at `addr` (native byte order), zero-extended. `addr` need
+/// not be aligned.
+fn load16(int addr) -> int {}
+
+/// The four bytes at `addr` (native byte order), zero-extended. `addr` need
+/// not be aligned.
+fn load32(int addr) -> int {}
+
+/// The word at `addr`. `addr` need not be aligned.
+fn load64(int addr) -> int {}
+
+/// Store the low byte of `v` at `addr`.
+fn store8(int addr, int v) {}
+
+/// Store the low two bytes of `v` at `addr`.
+fn store16(int addr, int v) {}
+
+/// Store the low four bytes of `v` at `addr`.
+fn store32(int addr, int v) {}
+
+/// Store the word `v` at `addr`.
+fn store64(int addr, int v) {}
+
+/// If the word at `addr` is `expected`, replace it with `new`, atomically
+/// and sequentially consistent. Returns the word that was there: equal to
+/// `expected` when the swap happened. `addr` must be a multiple of 8.
+///
+/// # Examples
+///
+/// ```text
+/// use mem::raw::cas64;
+///
+/// let won = cas64(lock, 0, 1) == 0;
+/// ```
+fn cas64(int addr, int expected, int new) -> int {}
+
+/// Add `delta` to the word at `addr`, wrapping, atomically and sequentially
+/// consistent. Returns the word before. `addr` must be a multiple of 8.
+fn fetch_add64(int addr, int delta) -> int {}
+
+/// Copy `n` bytes from `src` to `dst`. The ranges may overlap; `n <= 0`
+/// copies nothing.
+fn copy(int dst, int src, int n) {}

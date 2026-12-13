@@ -91,6 +91,12 @@ pub const PRELUDE_HASH_MODULE: &str = "prelude::hash";
 /// host natives that native code and wasm lower to one instruction.
 pub const PRELUDE_NUM_MODULE: &str = "prelude::num";
 
+/// Loads, stores and atomics through an address held as an `int`
+/// (`docs/internals/memory-strategy.md`, step 1): what a memory strategy
+/// written in Coil works with. A module that names it needs
+/// `--allow-memory`.
+pub const MEM_RAW_MODULE: &str = "mem::raw";
+
 /// Prelude callables exported from virtual modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreludeFn {
@@ -1001,6 +1007,23 @@ impl VirtualModules {
                 ("wrapping_mul", common::NUM_WRAPPING_MUL_NATIVE),
                 ("wrapping_neg", common::NUM_WRAPPING_NEG_NATIVE),
                 ("mul_fits", common::NUM_MUL_FITS_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            MEM_RAW_MODULE,
+            host_exports(&[
+                ("load8", common::MEM_LOAD8_NATIVE),
+                ("load16", common::MEM_LOAD16_NATIVE),
+                ("load32", common::MEM_LOAD32_NATIVE),
+                ("load64", common::MEM_LOAD64_NATIVE),
+                ("store8", common::MEM_STORE8_NATIVE),
+                ("store16", common::MEM_STORE16_NATIVE),
+                ("store32", common::MEM_STORE32_NATIVE),
+                ("store64", common::MEM_STORE64_NATIVE),
+                ("cas64", common::MEM_CAS64_NATIVE),
+                ("fetch_add64", common::MEM_FETCH_ADD64_NATIVE),
+                ("copy", common::MEM_COPY_NATIVE),
             ]),
         );
 
