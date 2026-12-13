@@ -18,7 +18,7 @@ use reporting::{ErrorCode, Message};
 
 use crate::macros::{CallPosition, MacroDecl, MacroKind, PendingMacro};
 
-const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "doc"];
+const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "memory", "doc"];
 
 /// Optimizer hints: speed only, never behaviour (`docs/internals/opt-hints.md`).
 const OPT_HINTS: &[&str] = &["inline", "cold", "hot"];
@@ -354,6 +354,13 @@ fn validate_attrs<'x, 'a>(
                 span.into_range(),
             ));
         }
+        if attr.name == "memory" && !matches!(&attr.args, AttrArgs::Idents(names) if names.len() == 1) {
+            messages.push(Message::error(
+                ErrorCode::GenericTypeError,
+                "`#[memory(Strategy)]` names one memory strategy".to_string(),
+                span.into_range(),
+            ));
+        }
         if matches!(attr.name, "realtime" | "no_alloc") && target != "function" {
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
@@ -509,6 +516,19 @@ fn disc_lit_kind(expr: &Expression<'_>) -> Option<&'static str> {
 
 /// The lang item an enum declares with `#[lang(name)]` (`option`,
 /// `result`): the core prelude's hook for the enums the compiler builds on.
+/// The strategy `#[memory(Strategy)]` on a program's top-level `fn main`
+/// names, with the function's span.
+pub fn program_memory<'a>(ast: &Output<'a>) -> Option<(&'a str, SimpleSpan)> {
+    let Expression::Program(children) = ast.1.as_ref() else { return None };
+    children.iter().find_map(|d| match d.1.as_ref() {
+        Expression::Function { name: "main", attrs, .. } => attrs.iter().find(|a| a.name == "memory").and_then(|a| match &a.args {
+            AttrArgs::Idents(names) => names.first().map(|n| (*n, d.0)),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
 pub(crate) fn lang_item<'a>(attrs: &[Attribute<'a>]) -> Option<&'a str> {
     attrs.iter().find_map(|attr| match &attr.args {
         AttrArgs::Idents(ids) if attr.name == "lang" && ids.len() == 1 => Some(ids[0]),
@@ -573,8 +593,15 @@ fn expand_decls<'a>(decls: &mut Vec<Output<'a>>, pending: &mut Vec<PendingMacro>
         // Attribute macros expand outermost first: only an item's first one
         // runs now; the rest stay on the item it is given and expand in the
         // next round (in the macro's output).
-        if let Expression::Function { attrs, body, is_coro, .. } = decls[i].1.as_mut() {
+        if let Expression::Function { attrs, body, is_coro, name, .. } = decls[i].1.as_mut() {
             let is_ffi_sig = body.is_none();
+            if *name != "main" && attrs.iter().any(|a| a.name == "memory") {
+                messages.push(Message::error(
+                    ErrorCode::MemoryStrategy,
+                    "`#[memory(...)]` on a function chooses the program's memory strategy: it goes on the entry module's `fn main`".to_string(),
+                    span.into_range(),
+                ));
+            }
             if *is_coro && let Some(a) = attrs.iter().find(|a| matches!(a.name, "realtime" | "no_alloc")) {
                 messages.push(Message::error(
                     ErrorCode::GenericTypeError,
