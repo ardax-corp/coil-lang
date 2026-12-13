@@ -6,7 +6,7 @@
 // instruction. Nothing checks an address: one the program did not get from
 // memory it owns (an `extern "c"` `malloc` or `mmap`, a strategy's own
 // chunk) is undefined behaviour, as in C. So a module that names `mem::raw`
-// needs `--allow-memory` (every module) or `--allow-memory MODULE` (that
+// needs `--allow-memory` (every module) or `--allow-memory=MODULE` (that
 // module and the modules under it), which `--allow-all` does not include.
 
 /// The byte at `addr`, zero-extended.

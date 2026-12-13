@@ -59,7 +59,7 @@ the default build stays identical to `main` until a program picks another strate
    269 to 279 (`machine/src/raw_mem.rs` for the interpreter); native code
    lowers all but `copy` to the instruction (`Lower::lower_raw_mem`). A
    module that names `mem::raw` needs `--allow-memory` (every module) or
-   `--allow-memory MODULE` (that module and the modules under it), the grant
+   `--allow-memory=MODULE` (that module and the modules under it), the grant
    of decision 3, outside `--allow-all`. Memory comes from `extern "c"`
    (`mmap`, `malloc`) under `--allow-libc`.
 2. `mem::Strategy` trait, `#[memory(...)]` registration, `coil.toml` key via

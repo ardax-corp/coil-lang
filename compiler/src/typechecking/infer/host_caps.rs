@@ -101,7 +101,7 @@ impl Checker {
             range,
             Some(
                 "raw loads and stores reach past every other grant: pass `--allow-memory` \
-                 (or `--allow-memory MODULE` for one module) only for code you trust"
+                 (or `--allow-memory=MODULE` for one module) only for code you trust"
                     .to_string(),
             ),
         );

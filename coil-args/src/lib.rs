@@ -174,9 +174,10 @@ pub struct HostGrantFlags {
     /// (not part of `--allow-all`)
     #[arg(long)]
     pub allow_libc: bool,
-    /// Allow raw memory (`mem::raw`) in every module, or with MODULE in that
-    /// module and the modules under it (repeatable; not part of `--allow-all`)
-    #[arg(long = "allow-memory", value_name = "MODULE", num_args = 0..=1, default_missing_value = "", action = clap::ArgAction::Append)]
+    /// Allow raw memory (`mem::raw`) in every module, or with `=MODULE` in
+    /// that module and the modules under it (repeatable; not part of
+    /// `--allow-all`)
+    #[arg(long = "allow-memory", value_name = "MODULE", num_args = 0..=1, require_equals = true, default_missing_value = "", action = clap::ArgAction::Append)]
     pub allow_memory: Vec<String>,
     /// Allow opening files for reading and inspecting the file system
     #[arg(long)]
