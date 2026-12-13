@@ -1123,7 +1123,7 @@ impl Pass {
                         }
                         // A coroutine hands its resumer the word it yields
                         // or returns with an owner.
-                        MirInst::ResumeCoro { .. } => {
+                        MirInst::ResumeCoro { .. } | MirInst::Yield { from: true, receive: true, .. } => {
                             owned_at_def.insert(dest);
                         }
                         _ => {}
