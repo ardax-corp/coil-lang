@@ -277,7 +277,7 @@ impl WaitHandle {
         {
             // A real handle is positive: 0 is none, and the negative ones
             // are INVALID_HANDLE_VALUE and pseudo-handles.
-            (n > 0).then(|| Self { inner: WaitInner::File(n as usize) })
+            (n > 0).then_some(Self { inner: WaitInner::File(n as usize) })
         }
     }
 
