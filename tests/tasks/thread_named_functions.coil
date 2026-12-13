@@ -36,3 +36,14 @@ test("a spawned closure can refer to a named function") {
     let t = spawn(fn (int n) use (mul) => mul(2, n), 21)?;
     assert!(join(t)? == 42);
 }
+
+test("a worker can enqueue a named job for another thread") {
+    let (tx, rx) = channel()?;
+    let t = spawn(fn (int n) use (tx) {
+        let _ = send(tx, add);
+        return n;
+    }, 1)?;
+    assert!(join(t)? == 1);
+    let job = recv(rx)?;
+    assert!(job(40, 2) == 42);
+}

@@ -1,0 +1,12 @@
+// @expected E0119 — a generic function may require call-site evidence.
+use thread::{channel, send, Sender};
+
+fn identity<T>(T value) -> T {
+    return value;
+}
+
+fn main() {
+    let (tx, rx) = channel()?;
+    let jobs: Sender<fn(int) -> int> = tx;
+    let _ = send(jobs, identity);
+}
