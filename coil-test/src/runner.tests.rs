@@ -27,6 +27,7 @@ fn options(root: &Path, fail_fast: bool) -> TestOptions {
         fold_calls: None,
         early_free: None,
         auto_par: None,
+        memory: None,
         contract_runs: 0,
         grants: HostGrants::deny_all(),
         extra_roots: Vec::new(),

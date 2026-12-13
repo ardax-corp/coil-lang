@@ -397,6 +397,7 @@ fn assemble(parts: RunParts) -> Result<(ReportConfig, Box<TestOptions>), String>
             fold_calls: parts.opt.fold_calls,
             early_free: parts.opt.early_free,
             auto_par: parts.opt.auto_par,
+            memory: parts.opt.memory,
             contract_runs: parts.contract_runs,
             grants: parts.grants.into_grants(),
             extra_roots: parts.roots.root,

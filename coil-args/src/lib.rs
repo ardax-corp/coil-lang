@@ -9,7 +9,7 @@ pub mod completion;
 use std::path::PathBuf;
 
 use clap::{ArgMatches, Args, Command, FromArgMatches};
-use compiler::{ComptimeGrants, ComptimeLimits, ContractLevel, DebugLevel, EarlyFree, HostGrants, OptLevel, Scoped};
+use compiler::{ComptimeGrants, ComptimeLimits, ContractLevel, DebugLevel, EarlyFree, HostGrants, MemoryStrategy, OptLevel, Scoped};
 
 /// SARIF / LSP diagnostic stream (commands that report through the compiler).
 #[derive(Args, Clone, Debug, Default)]
@@ -51,6 +51,11 @@ pub struct OptLevelFlags {
     /// (default) or off
     #[arg(long, value_name = "on|off", value_parser = parse_auto_par, action = clap::ArgAction::Set)]
     pub auto_par: Option<bool>,
+    /// Memory strategy the program is compiled for: rc (reference counts
+    /// and the cycle collector, default) or none (nothing is counted or
+    /// freed; experimental)
+    #[arg(long, value_name = "rc|none", value_parser = MemoryStrategy::parse)]
+    pub memory: Option<MemoryStrategy>,
 }
 
 impl OptLevelFlags {
