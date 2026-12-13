@@ -1,0 +1,3 @@
+// @expected E0119 — `#[memory(...)]` names one strategy.
+#[memory(Counting, NoFree)]
+fn main() {}
