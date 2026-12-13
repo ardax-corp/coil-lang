@@ -6,6 +6,29 @@ copy at the first write to a shared object) is described in the user
 docs under `language/memory`. View classes are covered in
 [view-classes.md](view-classes.md).
 
+## Which aliases observe a write?
+
+Take `let snapshot = xs` and `let held = first(xs)`, where `first<T>`
+returns `xs[0]` by value. Each row starts with those bindings.
+The element is either an ordinary copy-on-write class or a `shared class`.
+
+| Operation | Ordinary element | Shared element |
+|---|---|---|
+| A generic callee calls `xs[0].increment()` | Only `xs` sees the increment | `xs`, `snapshot` and `held` all see it |
+| `held.increment()` | Only `held` changes | All three see it |
+| `first(xs).increment()` | The temporary changes and is discarded | All three see it |
+| Replace `xs[0]` | Only `xs` sees the replacement | Only `xs` sees the replacement |
+
+The vector owns the slot. Replacing the slot leaves other copies of the
+vector alone, even when the old element has shared identity. Conversely,
+two names for a shared owner see the same vector field, while a vector
+saved separately before the write keeps its old slots.
+
+[The mixed element tests](../../tests/memory/cow_shared_elements.coil)
+exercise both directions, including a row with one field of each kind.
+Run them on both engines with the default clone budget and again with
+`--clone-budget 0`. Specialization must preserve which aliases see a write.
+
 ## Summary bits
 
 `hir/effects.rs` `Summary` carries, per parameter `i`:
