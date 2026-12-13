@@ -2822,7 +2822,6 @@ impl<'pratt> Pratt<'pratt> {
         let stmt = self.statement();
         let expr = self.expr();
 
-        recursive(move |decl| {
         // `enum_decl` is registered before `variable()` (which lives
         // inside `stmt`) so a leading `enum` keyword is not
         // mis-parsed as `let`.
@@ -2833,14 +2832,13 @@ impl<'pratt> Pratt<'pratt> {
         //  - `trait_impl_for_block` (`impl Trait for T` / `impl Trait<A,B> for T`)
         //    is the only trait-instance form.
         //  - `impl_block` is inherent impls only (`impl Cell`, `impl Cell<T>`).
-        choice((
+        let base = choice((
             self.static_decl(),
             self.class(),
             self.typeclass_decl(stmt.clone()),
             self.trait_impl_for_block(stmt.clone()),
             self.impl_block(stmt.clone()),
             self.test_case(stmt.clone()),
-            self.comptime_if(decl, expr.clone()),
             self.comptime_block(stmt.clone()),
             self.attr_decl(),
             self.derive_decl(),
@@ -2857,7 +2855,11 @@ impl<'pratt> Pratt<'pratt> {
             self.orphan_doc_comment(),
             stmt.clone(),
         ))
-        })
+        .boxed();
+        // `comptime if` bodies hold declarations, so it recurses into this
+        // parser. Only it sits inside `recursive`, with the rest boxed once:
+        // wrapping the whole choice grew the crate by about a tenth.
+        recursive(move |decl| choice((self.comptime_if(decl, expr.clone()), base.clone())))
     }
 
     /// `test("description") { … }` — harness test case declaration.
@@ -2910,6 +2912,11 @@ impl<'pratt> Pratt<'pratt> {
         expr: E,
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
+        // Boxed: the item and expression parsers are large generic types, and
+        // this form is spliced into both the statement and declaration
+        // choices, so unboxed it multiplies the parser crate's code size.
+        let item = item.boxed();
+        let expr = expr.boxed();
         let body = item
             .repeated()
             .collect::<Vec<_>>()
@@ -2943,6 +2950,7 @@ impl<'pratt> Pratt<'pratt> {
             .ignore_then(chain)
             .map_with(|branches, e| (e.span(), Box::new(Expression::ComptimeIf(branches))))
             .labelled("comptime if")
+            .boxed()
     }
 
     /// `type Name = T;` — type alias declaration.
