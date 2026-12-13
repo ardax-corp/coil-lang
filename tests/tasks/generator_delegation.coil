@@ -1,0 +1,114 @@
+use tests::assert;
+use gc::collect;
+
+gen fn answers() -> coroutine<int, int, int> {
+    let a = yield 1;
+    let first = match a {
+        Some(n) => n,
+        None => -1,
+    };
+    let b = yield first;
+    return match b {
+        Some(n) => n,
+        None => 42,
+    };
+}
+
+gen fn relay() -> coroutine<int, int, int> {
+    let result = yield from answers();
+    return result + 1;
+}
+
+gen fn nested() -> coroutine<int, int, int> {
+    let result = yield from relay();
+    return result * 2;
+}
+
+test("nested delegation forwards an explicit zero and resets presence on a plain resume") {
+    let h = nested();
+    assert!((resume h).expect_yield() == 1);
+    let saved = resume h with 0;
+    assert!((resume h).expect_return() == 86);
+    assert!(saved.expect_yield() == 0);
+    let g = nested();
+    assert!((resume g).expect_yield() == 1);
+    assert!((resume g).expect_yield() == -1);
+    assert!((resume g with 0).expect_return() == 2);
+}
+
+static let drops: int = 0;
+
+class Item {
+    pub n: int,
+}
+
+impl Item {
+    fn drop() {
+        drops += 1;
+    }
+}
+
+gen fn items() {
+    yield new Item(9);
+    return new Item(12);
+}
+
+gen fn proxy() {
+    let final_item = yield from items();
+    return final_item;
+}
+
+gen fn ignore_result() {
+    yield from proxy();
+}
+
+fn keep_first() -> int {
+    let h = ignore_result();
+    let item = (resume h).expect_yield();
+    resume h;
+    collect();
+    return item.n;
+}
+
+test("a forwarded object outlives completion and both owners are released") {
+    drops = 0;
+    assert!(keep_first() == 9);
+    collect();
+    assert!(drops == 2);
+}
+
+gen fn tuples() {
+    yield ("alpha", 1);
+    yield ("beta", 2);
+}
+
+test("tuple payloads survive the next resume") {
+    let h = tuples();
+    let a = (resume h).expect_yield();
+    let b = (resume h).expect_yield();
+    collect();
+    assert!(a == ("alpha", 1) && b == ("beta", 2));
+}
+
+gen fn shared_child() {
+    yield 11;
+    return 17;
+}
+
+gen fn through() {
+    let v = yield from shared_child();
+    return v + 1;
+}
+
+fn escape() -> GeneratorStep<int, int> {
+    let h = shared_child();
+    return resume h;
+}
+
+test("a child with an escaping step also works through a parent") {
+    let step = escape();
+    let h = through();
+    assert!((resume h).expect_yield() == 11);
+    assert!((resume h).expect_return() == 18);
+    assert!(step.expect_yield() == 11);
+}

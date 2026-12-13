@@ -18,7 +18,7 @@ use reporting::{ErrorCode, Message};
 
 use crate::macros::{CallPosition, MacroDecl, MacroKind, PendingMacro};
 
-const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "doc"];
+const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "doc"];
 
 /// Optimizer hints: speed only, never behaviour (`docs/internals/opt-hints.md`).
 const OPT_HINTS: &[&str] = &["inline", "cold", "hot"];
@@ -354,16 +354,16 @@ fn validate_attrs<'x, 'a>(
                 span.into_range(),
             ));
         }
-        if attr.name == "realtime" && target != "function" {
+        if matches!(attr.name, "realtime" | "no_alloc") && target != "function" {
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
-                format!("`#[realtime]` applies to a function or method, not a {}", target),
+                format!("`#[{}]` applies to a function or method, not a {}", attr.name, target),
                 span.into_range(),
             ));
-        } else if attr.name == "realtime" && attr.args != AttrArgs::Empty {
+        } else if matches!(attr.name, "realtime" | "no_alloc") && attr.args != AttrArgs::Empty {
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
-                "`#[realtime]` takes no arguments".to_string(),
+                format!("`#[{}]` takes no arguments", attr.name),
                 span.into_range(),
             ));
         }
@@ -575,10 +575,10 @@ fn expand_decls<'a>(decls: &mut Vec<Output<'a>>, pending: &mut Vec<PendingMacro>
         // next round (in the macro's output).
         if let Expression::Function { attrs, body, is_coro, .. } = decls[i].1.as_mut() {
             let is_ffi_sig = body.is_none();
-            if *is_coro && attrs.iter().any(|a| a.name == "realtime") {
+            if *is_coro && let Some(a) = attrs.iter().find(|a| matches!(a.name, "realtime" | "no_alloc")) {
                 messages.push(Message::error(
                     ErrorCode::GenericTypeError,
-                    "`#[realtime]` applies to a function, not a generator".to_string(),
+                    format!("`#[{}]` applies to a function, not a generator", a.name),
                     span.into_range(),
                 ));
             }

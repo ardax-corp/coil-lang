@@ -1,0 +1,23 @@
+// Retain the row allocation, measure the cost of wrapping each row in a step.
+use io::sync::print;
+use string::format;
+
+class Row {
+    pub value: int,
+}
+
+gen fn rows(int n) {
+    let i = 0;
+    while i < n {
+        yield new Row(i);
+        i += 1;
+    }
+}
+
+fn main() {
+    let sum = 0;
+    for row in rows(1000) {
+        sum += row.value;
+    }
+    let _ = print(format("%i", sum));
+}

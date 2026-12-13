@@ -677,6 +677,11 @@ pub struct Compiler {
     hir_mir: Option<crate::mir::MirFunc>,
     /// Why the body just emitted did not lower straight to MIR.
     hir_mir_why: Option<String>,
+    /// The function's own location when the body lowered last is
+    /// `#[no_alloc]`; [`Self::attach_hir_mir`] files it with that body.
+    hir_no_alloc: Option<DebugLoc>,
+    /// What the `#[no_alloc]` check found when the bodies were finalized.
+    no_alloc_found: Vec<compiler::no_alloc::NoAllocViolation>,
     /// The dictionaries of the function whose body
     /// [`Compiler::try_lower_hir_function`] lowers next, when its compile
     /// path records its entry words (arguments and dictionaries).
@@ -959,6 +964,8 @@ impl Default for Compiler {
             inlined_bodies: Vec::new(),
             hir_mir: None,
             hir_mir_why: None,
+            hir_no_alloc: None,
+            no_alloc_found: Vec::new(),
             hir_frame_dicts: None,
             param_name_spans: HashMap::new(),
             hir_body_frame: None,

@@ -8,6 +8,8 @@ pub(super) const STATIC_INIT_FN_PREFIX: &str = "__static_init$";
 
 #[path = "capabilities.rs"]
 mod capabilities;
+#[path = "no_alloc.rs"]
+pub(super) mod no_alloc;
 #[path = "emit_call.rs"]
 mod emit_call;
 #[path = "emit_hir.rs"]
@@ -8889,6 +8891,9 @@ impl Compiler {
 
     fn finalize_bodies_inner(&mut self) {
         self.emit_module_setup();
+        // Before the dead bodies go: a `#[no_alloc]` function inlined at
+        // every call is checked too.
+        self.no_alloc_found = self.no_alloc_violations(crate::mir::native_memory());
 
         // Drop unused function bodies (eager builtin thunks, unreferenced user
         // fns). Without a `main`, snippet / unit-test compiles keep their
@@ -9066,6 +9071,7 @@ impl Compiler {
         self.check_and_lower_module(module, ast, false);
         self.report_capability_violations();
         self.finalize_bodies();
+        self.report_no_alloc_violations();
     }
 
     /// Compile one module's bodies into the shared body table (multi-file

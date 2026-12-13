@@ -615,34 +615,34 @@ host_natives! {
     /// the Windows waitable `HANDLE` (an event, a change notification) is
     /// signalled; on Unix a descriptor, as `io::wait_fd`.
     268 "io_wait_handle" (2) SUSPEND, NO_CAP => IO_WAIT_HANDLE_ID, IO_WAIT_HANDLE_NATIVE;
-    /// `mem::raw::load8(addr)` (archive 8.60): the byte at address `addr`,
+    /// `mem::raw::load8(addr)` (archive 8.61): the byte at address `addr`,
     /// zero-extended. Raw memory (`docs/internals/memory-strategy.md`,
     /// step 1) is what a memory strategy written in Coil reads and writes
     /// headers with; native code lowers each op to its instruction. A
     /// module that names `mem::raw` needs `--allow-memory`.
     269 "mem_load8" (1) HOST, NO_CAP, LEAF => MEM_LOAD8_ID, MEM_LOAD8_NATIVE;
-    /// `mem::raw::load16(addr)` (archive 8.60): two bytes, zero-extended.
+    /// `mem::raw::load16(addr)` (archive 8.61): two bytes, zero-extended.
     270 "mem_load16" (1) HOST, NO_CAP, LEAF => MEM_LOAD16_ID, MEM_LOAD16_NATIVE;
-    /// `mem::raw::load32(addr)` (archive 8.60): four bytes, zero-extended.
+    /// `mem::raw::load32(addr)` (archive 8.61): four bytes, zero-extended.
     271 "mem_load32" (1) HOST, NO_CAP, LEAF => MEM_LOAD32_ID, MEM_LOAD32_NATIVE;
-    /// `mem::raw::load64(addr)` (archive 8.60): the word at `addr`.
+    /// `mem::raw::load64(addr)` (archive 8.61): the word at `addr`.
     272 "mem_load64" (1) HOST, NO_CAP, LEAF => MEM_LOAD64_ID, MEM_LOAD64_NATIVE;
-    /// `mem::raw::store8(addr, v)` (archive 8.60): the low byte of `v`.
+    /// `mem::raw::store8(addr, v)` (archive 8.61): the low byte of `v`.
     273 "mem_store8" (2) RAW_WRITE, NO_CAP, LEAF => MEM_STORE8_ID, MEM_STORE8_NATIVE;
-    /// `mem::raw::store16(addr, v)` (archive 8.60): the low two bytes.
+    /// `mem::raw::store16(addr, v)` (archive 8.61): the low two bytes.
     274 "mem_store16" (2) RAW_WRITE, NO_CAP, LEAF => MEM_STORE16_ID, MEM_STORE16_NATIVE;
-    /// `mem::raw::store32(addr, v)` (archive 8.60): the low four bytes.
+    /// `mem::raw::store32(addr, v)` (archive 8.61): the low four bytes.
     275 "mem_store32" (2) RAW_WRITE, NO_CAP, LEAF => MEM_STORE32_ID, MEM_STORE32_NATIVE;
-    /// `mem::raw::store64(addr, v)` (archive 8.60): the word.
+    /// `mem::raw::store64(addr, v)` (archive 8.61): the word.
     276 "mem_store64" (2) RAW_WRITE, NO_CAP, LEAF => MEM_STORE64_ID, MEM_STORE64_NATIVE;
-    /// `mem::raw::cas64(addr, expected, new)` (archive 8.60): a
+    /// `mem::raw::cas64(addr, expected, new)` (archive 8.61): a
     /// sequentially consistent compare-and-swap of the word at `addr`; the
     /// word before (equal to `expected` when the swap happened).
     277 "mem_cas64" (3) RAW_WRITE, NO_CAP, LEAF => MEM_CAS64_ID, MEM_CAS64_NATIVE;
-    /// `mem::raw::fetch_add64(addr, delta)` (archive 8.60): a sequentially
+    /// `mem::raw::fetch_add64(addr, delta)` (archive 8.61): a sequentially
     /// consistent add, wrapping; the word before.
     278 "mem_fetch_add64" (2) RAW_WRITE, NO_CAP, LEAF => MEM_FETCH_ADD64_ID, MEM_FETCH_ADD64_NATIVE;
-    /// `mem::raw::copy(dst, src, n)` (archive 8.60): `n` bytes from `src`
+    /// `mem::raw::copy(dst, src, n)` (archive 8.61): `n` bytes from `src`
     /// to `dst`; the ranges may overlap (`memmove`).
     279 "mem_copy" (3) RAW_WRITE, NO_CAP, LEAF => MEM_COPY_ID, MEM_COPY_NATIVE;
 }

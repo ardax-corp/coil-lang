@@ -7347,9 +7347,14 @@ impl Lower<'_> {
     fn yield_(&mut self, id: HirId, value: HirId, from: bool, receive: bool) -> Result<Val, Refusal> {
         let ty = self.expr_ty(id).ok_or("yield type")?.clone();
         let receive = receive && !is_unit(&ty);
-        if from && receive {
+        if from {
             let Some(handle) = self.word(value)? else { return Ok(Val::Never) };
+            // The child transfers one owner even when the parent ignores
+            // completion. Give count insertion a destination to release.
             let step = self.b.ins_yield(handle, true, Some(MirTy::HeapRef)).map_err(mir)?;
+            if !receive {
+                return Ok(Val::Unit);
+            }
             let pair = self.pair_tys(id);
             let lane = if pair.is_some() { MirTy::HeapRef } else { self.payload_word_ty(&ty)? };
             let result = self.b.ins_match_payload(step, 0, lane).map_err(mir)?;
@@ -7368,7 +7373,7 @@ impl Lower<'_> {
         let Some(v) = self.word_or_boxed(value)? else {
             return Ok(Val::Never);
         };
-        let out = self.b.ins_yield(v, from, recv_ty).map_err(mir)?;
+        let out = self.b.ins_yield(v, false, recv_ty).map_err(mir)?;
         if !receive {
             return Ok(Val::Unit);
         }

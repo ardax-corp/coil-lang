@@ -53,7 +53,7 @@ impl CapViolation {
 }
 
 /// `module::f`, `Owner::m`, `f$mono$…` as the user would name them.
-fn shown_fn(name: &str) -> String {
+pub(super) fn shown_fn(name: &str) -> String {
     if let Some(rest) = name.strip_prefix("__static_init$") {
         let static_name = rest.split('$').next().unwrap_or(rest);
         return format!("the initializer of static `{static_name}`");

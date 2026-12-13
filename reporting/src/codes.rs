@@ -188,6 +188,9 @@ pub enum ErrorCode {
     /// A host call reachable from `main` / tests needs `--allow-read`,
     /// `--allow-write`, `--allow-net` or `--allow-env`.
     HostCapDenied,
+    /// A `#[no_alloc]` function allocates, counts, copies on write, frees,
+    /// or calls code that may.
+    NoAllocViolation,
 
     UnknownExpression,
     CodegenError,
@@ -309,6 +312,7 @@ impl ErrorCode {
             Self::FixedArrayGrow => "E0412",
             Self::EffectMismatch => "E0413",
             Self::HostCapDenied => "E0414",
+            Self::NoAllocViolation => "E0415",
             Self::UnknownExpression => "E0800",
             Self::CodegenError => "E0801",
             Self::UnboundedRecursion => "E0802",
@@ -425,6 +429,7 @@ impl ErrorCode {
             Self::FixedArrayGrow => "[T; N] cannot grow",
             Self::EffectMismatch => "effects exceed the declaration",
             Self::HostCapDenied => "host call needs a capability that was not granted",
+            Self::NoAllocViolation => "a `#[no_alloc]` function allocates or may",
             Self::UnknownExpression => "unknown expression in codegen",
             Self::CodegenError => "codegen error",
             Self::UnboundedRecursion => "unbounded recursion depth",
@@ -549,6 +554,7 @@ mod tests {
             | FixedArrayGrow
             | EffectMismatch
             | HostCapDenied
+            | NoAllocViolation
             | UnknownExpression
             | CodegenError
             | UnboundedRecursion
@@ -655,6 +661,7 @@ mod tests {
             FixedArrayGrow,
             EffectMismatch,
             HostCapDenied,
+            NoAllocViolation,
             UnknownExpression,
             CodegenError,
             UnboundedRecursion,

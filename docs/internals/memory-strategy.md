@@ -42,7 +42,7 @@ the default build stays identical to `main` until a program picks another strate
    capabilities (`counts`, `frees`) switch count insertion, reuse and early
    frees; the runtime takes the strategy from the program; the archive records it
    and a mismatch is refused. `none` is the experimental arena without frees.
-   Done: `common::MemoryStrategy`, archive 8.59. Under `none` the compiler
+   Done: `common::MemoryStrategy`, archive 8.60. Under `none` the compiler
    emits no count operations or reuse and always frees early (a scope's end is
    where a `drop` runs); every heap that runs the program's code takes the
    strategy, keeps no counts and frees nothing; copy-on-write keeps the sticky
@@ -52,7 +52,7 @@ the default build stays identical to `main` until a program picks another strate
    given back when they end, so a program that forks many heaps (auto-par)
    can run out of heap ids.
 1. Raw memory intrinsics and the `#[no_alloc]` checker.
-   Raw memory done (archive 8.60): the virtual module `mem::raw` has
+   Raw memory done (archive 8.61): the virtual module `mem::raw` has
    `load8` / `load16` / `load32` / `load64`, `store8` to `store64`, `cas64`,
    `fetch_add64` (sequentially consistent, on an aligned word) and `copy`
    (`memmove`), each on an address held as an `int`. They are host natives
@@ -62,6 +62,10 @@ the default build stays identical to `main` until a program picks another strate
    `--allow-memory=MODULE` (that module and the modules under it), the grant
    of decision 3, outside `--allow-all`. Memory comes from `extern "c"`
    (`mmap`, `malloc`) under `--allow-libc`.
+   The `#[no_alloc]` check is done too ([no-alloc.md](no-alloc.md)): a
+   function marked with it, and every function it calls, must be free of
+   the events above for the build's strategy, or the compile fails with
+   E0415. The user documentation for both comes with step 6.
 2. `mem::Strategy` trait, `#[memory(...)]` registration, `coil.toml` key via
    spool, `region { }` with `#[memory(X)]`, library grants; runtime natives
    through a strategy table.

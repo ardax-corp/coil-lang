@@ -277,8 +277,9 @@ impl HirModule {
             if !matches!(body.kind, BodyKind::Function | BodyKind::Method) {
                 continue;
             }
-            // A `#[realtime]` function never waits on the worker pool.
-            if body.realtime {
+            // A `#[realtime]` function never waits on the worker pool; a
+            // `#[no_alloc]` one never forks (a fork allocates its tasks).
+            if body.realtime || body.no_alloc {
                 continue;
             }
             let mut ints: IntLocals = body
