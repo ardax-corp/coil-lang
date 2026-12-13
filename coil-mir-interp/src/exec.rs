@@ -907,22 +907,22 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let w = rt::coil_native_coro_done(ctx, get!(*handle));
                 set_word(f, regs, *dest, w);
             }
-            MirInst::Yield { dest, value, from: true, .. } => {
+            MirInst::Yield { dest, value, from: true, receive } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
                 let mut send = (*act).send.take().unwrap_or(0);
-                loop {
+                let result = loop {
                     let w = rt::coil_native_resume(ctx, get!(*value), send, 1);
                     check!();
                     if rt::coil_native_coro_done(ctx, get!(*value)) != 0 {
-                        break;
+                        break w;
                     }
                     (*act).rerun_op = rt::parks();
                     send = yield_word(act, ctx, regs, w);
                     // A close unwinds from the yield.
                     check!();
-                }
-                set_word(f, regs, *dest, 0);
+                };
+                set_word(f, regs, *dest, if *receive { result } else { 0 });
             }
             MirInst::Yield { dest, value, .. } => {
                 let w = yield_word(act, ctx, regs, get!(*value));

@@ -1108,15 +1108,6 @@ pub struct HirSite {
     /// String table index of a `string` literal, a `const` global folded
     /// to a string, a `typeof` name or a string index's panic message.
     pub string: Option<u32>,
-    /// A generator's value nobody produced, at a type the word `0` is a
-    /// value of (`Result<(), E>`, a number-backed scalar enum, #2717): the
-    /// word standing for it. A `resume` or binding `yield` compares the word
-    /// it reads with it; a gen fn's `return;` (and its body's end) returns
-    /// it.
-    pub missing: Option<i64>,
-    /// The word a `resume` without `with`, or a `for` over a generator,
-    /// sends where its receive type is such a type.
-    pub missing_send: Option<i64>,
     /// A `format` call with only word arguments, or string `+` (as
     /// `"%s%s"`): the format string's index.
     pub format: Option<u32>,
@@ -1616,7 +1607,7 @@ fn is_record(ty: &Ty) -> bool {
 
 /// A coroutine handle type, `coroutine<Y, R>`: one heap word.
 fn is_coroutine(ty: &Ty) -> bool {
-    matches!(strip_readonly(ty), Ty::App(head, args) if args.len() == 2 && matches!(head.as_ref(), Ty::Con(n) if n == "coroutine"))
+    matches!(strip_readonly(ty), Ty::App(head, args) if args.len() == 3 && matches!(head.as_ref(), Ty::Con(n) if n == "coroutine"))
 }
 
 fn is_stream(ty: &Ty) -> bool {
@@ -1823,8 +1814,12 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
     let root = hir.root.ok_or("no root")?;
     let ret = hir.ret.as_ref().ok_or("return type")?;
     // A `gen fn` returns its final value as its coroutine's last resume.
+    let step;
     let ret = match strip_readonly(ret) {
-        Ty::App(_, args) if hir.is_coro && is_coroutine(ret) => &args[0],
+        Ty::App(_, args) if hir.is_coro && is_coroutine(ret) => {
+            step = crate::typechecking::ty::generator_step(args[0].clone(), args[2].clone());
+            &step
+        }
         _ => ret,
     };
     let mut b = MirBuilder::new(hir.name.clone());
@@ -2008,7 +2003,7 @@ fn lower_in(hir: &HirBody, cx: &dyn LowerCx, frame: &LocalFrame, sites: &Sites) 
         // nothing) and falling off its end returns `0` as its last
         // resume's word, as HIR emission's epilogue.
         if lower.effect(root)? {
-            lower.ret_missing(root)?;
+            lower.ret_zero()?;
         }
     } else {
         match lower.value(root)? {
@@ -4813,7 +4808,7 @@ impl Lower<'_> {
                 iterable,
                 body,
                 kind: Some(ForInKind::Coroutine),
-            } => self.for_coroutine(id, pat, *iterable, *body),
+            } => self.for_coroutine(pat, *iterable, *body),
             HirKind::Match { scrutinee, arms } => {
                 if self.stmt_matches.remove(&id) && !returned {
                     self.discard_arms.extend(arms.iter().map(|a| a.body));
@@ -5002,7 +4997,7 @@ impl Lower<'_> {
                         if !self.effect(*v)? {
                             return Ok(Val::Never);
                         }
-                        self.ret_missing(id)?;
+                        self.ret_zero()?;
                     }
                     Some(v) => {
                         self.ret_tail = true;
@@ -5011,7 +5006,7 @@ impl Lower<'_> {
                             val => self.ret(val)?,
                         }
                     }
-                    None if self.ret_pair.is_none() => self.ret_missing(id)?,
+                    None if self.ret_pair.is_none() => self.ret_zero()?,
                     None => return Err("return value".into()),
                 }
                 Ok(Val::Never)
@@ -5119,7 +5114,7 @@ impl Lower<'_> {
     /// matches).
     /// `for x in h` over a coroutine, as HIR emission's: resume into `x`,
     /// stop once the handle is done (its completion value is never bound).
-    fn for_coroutine(&mut self, id: HirId, pat: &HirPat, iterable: HirId, body: HirId) -> Result<Val, Refusal> {
+    fn for_coroutine(&mut self, pat: &HirPat, iterable: HirId, body: HirId) -> Result<Val, Refusal> {
         // A destructuring pattern reads its parts from each yielded tuple's
         // box (#2317).
         let (ty, item) = match pat {
@@ -5129,7 +5124,7 @@ impl Lower<'_> {
             HirPat::Bind(local) => (self.local_ty(*local)?, None),
             HirPat::Tuple(_) => {
                 let item = match self.expr_ty(iterable).map(strip_readonly) {
-                    Some(Ty::App(head, args)) if matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") && args.len() == 2 => args[0].clone(),
+                    Some(Ty::App(head, args)) if matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") && args.len() == 3 => args[0].clone(),
                     _ => return Err("for in coroutine pattern".into()),
                 };
                 // A tuple (two-word ones too) comes back as its box.
@@ -5152,13 +5147,14 @@ impl Lower<'_> {
         let exit = self.b.create_block();
         self.jump(head)?;
         self.switch(head);
-        let send = self.missing_send(id)?;
-        let x = self.b.ins_resume_coro(h, send, ty).map_err(mir)?;
+        let send = None;
+        let step = self.b.ins_resume_coro(h, send, MirTy::HeapRef).map_err(mir)?;
         let done = self.b.ins_done_coro(h).map_err(mir)?;
         self.b.branch(done, exit, body_b).map_err(mir)?;
         self.switch(body_b);
-        // Bound once the generator is known to have yielded: the completing
-        // resume's word is no value of the type (#2717).
+        // Only a yielded step carries an item. Never read a returned
+        // result as the element type.
+        let x = self.b.ins_match_payload(step, 0, ty).map_err(mir)?;
         if let HirPat::Bind(local) = pat
             && !self.unit_local(*local)
         {
@@ -7310,9 +7306,7 @@ impl Lower<'_> {
         Ok(Val::V(self.b.ins_cmp(cmp, l, r).map_err(mir)?))
     }
 
-    /// `resume h` / `resume h with v`: the coroutine runs to its next
-    /// `yield`, whose word is the value. Read (`read`), a `0` word is the
-    /// value nobody produced ([`Self::missing_value`]).
+    /// Resume returns a boxed GeneratorStep, including on completion.
     fn resume(&mut self, id: HirId, handle: HirId, value: Option<HirId>, read: bool) -> Result<Val, Refusal> {
         let ty = self.expr_ty(id).ok_or("resume type")?.clone();
         let unit = is_unit(&ty);
@@ -7329,7 +7323,7 @@ impl Lower<'_> {
                 Some(w) => Some(w),
                 None => return Ok(Val::Never),
             },
-            None => self.missing_send(id)?,
+            None => None,
         };
         let Some(h) = self.word(handle)? else {
             return Ok(Val::Never);
@@ -7339,9 +7333,6 @@ impl Lower<'_> {
         if !read {
             return Ok(Val::Unit);
         }
-        let Some(out) = self.missing_value(id, out)? else {
-            return Ok(Val::Never);
-        };
         match pair {
             _ if unit => Ok(Val::Unit),
             Some((lo_ty, hi_ty)) => self.unbox_word(&ty, out, lo_ty, hi_ty),
@@ -7355,7 +7346,18 @@ impl Lower<'_> {
     /// `resume .. with` sends.
     fn yield_(&mut self, id: HirId, value: HirId, from: bool, receive: bool) -> Result<Val, Refusal> {
         let ty = self.expr_ty(id).ok_or("yield type")?.clone();
-        let receive = receive && !from && !is_unit(&ty);
+        let receive = receive && !is_unit(&ty);
+        if from && receive {
+            let Some(handle) = self.word(value)? else { return Ok(Val::Never) };
+            let step = self.b.ins_yield(handle, true, Some(MirTy::HeapRef)).map_err(mir)?;
+            let pair = self.pair_tys(id);
+            let lane = if pair.is_some() { MirTy::HeapRef } else { self.payload_word_ty(&ty)? };
+            let result = self.b.ins_match_payload(step, 0, lane).map_err(mir)?;
+            return match pair {
+                Some((lo, hi)) => self.unbox_word(&ty, result, lo, hi),
+                None => Ok(Val::V(result)),
+            };
+        }
         let recv_ty = if !receive {
             None
         } else if self.pair_tys(id).is_some() {
@@ -7370,65 +7372,24 @@ impl Lower<'_> {
         if !receive {
             return Ok(Val::Unit);
         }
-        let Some(out) = self.missing_value(id, out)? else {
-            return Ok(Val::Never);
-        };
+        let out = self.yield_reply(id, out)?;
         match self.pair_tys(id) {
             Some((lo_ty, hi_ty)) => self.unbox_word(&ty, out, lo_ty, hi_ty),
             None => Ok(Val::V(out)),
         }
     }
 
-    /// What a `resume` without `with` or a `for` (`id`) sends: nothing, or
-    /// the word standing for no value at a receive type `0` is a value of.
-    fn missing_send(&mut self, id: HirId) -> Result<Option<ValueId>, Refusal> {
-        match self.site(id).missing_send {
-            Some(word) => Ok(Some(self.b.ins_const(MirConst::I64(word)).map_err(mir)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// A gen fn's completion with no value (`return;`, its body's end): the
-    /// word `0`, or the one its site plans for a yield type `0` is a value
-    /// of (#2717).
-    fn ret_missing(&mut self, id: HirId) -> Result<(), Refusal> {
-        let Some(word) = self.site(id).missing.filter(|_| self.hir.is_coro) else {
-            return self.ret_zero();
+    /// The runtime uses a null word when no reply was sent. Materialize
+    /// None for Option layouts that need a boxed value.
+    fn yield_reply(&mut self, id: HirId, w: ValueId) -> Result<ValueId, Refusal> {
+        let HirKind::Yield { zero: Some(zero), .. } = self.hir.expr(id).kind else {
+            return Ok(w);
         };
-        let ty = self.b.func().ret_ty.ok_or("return value")?;
-        let w = self.b.ins_const(MirConst::I64(word)).map_err(mir)?;
-        let w = self.fit(w, ty)?;
-        self.ret_word(w)
-    }
-
-    /// The word `w` a `resume` or binding `yield` (`id`) read, where a `0`
-    /// is the value nobody produced (#2717): the type's zero (its `zero`
-    /// node, an object) in its place, or, for a type with no zero, the panic
-    /// the site's message names. A zero that is the word `0` itself, and a
-    /// type variable's word, stay as they are.
-    fn missing_value(&mut self, id: HirId, w: ValueId) -> Result<Option<ValueId>, Refusal> {
-        let zero = match self.hir.expr(id).kind {
-            HirKind::Resume { zero, .. } | HirKind::Yield { zero, .. } => zero,
-            _ => None,
-        };
-        let msg = self.site(id).string;
-        if zero.is_none() && msg.is_none() {
-            return Ok(Some(w));
-        }
         let ty = self.b.value_ty(w);
         let bits = if ty == MirTy::I64 { w } else { self.b.ins_cast(MirCastKind::Word, MirTy::I64, w).map_err(mir)? };
-        let none = self.b.ins_const(MirConst::I64(self.site(id).missing.unwrap_or(0))).map_err(mir)?;
+        let none = self.b.ins_const(MirConst::I64(0)).map_err(mir)?;
         let missing = self.b.ins_cmp(MirCmpOp::Eq, bits, none).map_err(mir)?;
         let (fill, join) = (self.b.create_block(), self.b.create_block());
-        let Some(zero) = zero else {
-            let msg = msg.ok_or("missing value message")?;
-            self.b.branch(missing, fill, join).map_err(mir)?;
-            self.switch(fill);
-            let text = self.at_expr(id, |l| l.b.ins_string(msg).map_err(mir))?;
-            self.at_expr(id, |l| l.b.panic(text).map_err(mir))?;
-            self.switch(join);
-            return Ok(Some(w));
-        };
         let t = self.temp();
         self.b.def_local(t, w).map_err(mir)?;
         self.b.branch(missing, fill, join).map_err(mir)?;
@@ -7440,7 +7401,7 @@ impl Lower<'_> {
         self.b.def_local(t, z).map_err(mir)?;
         self.jump(join)?;
         self.switch(join);
-        Ok(Some(self.b.use_local(t, ty).map_err(mir)?))
+        self.b.use_local(t, ty).map_err(mir)
     }
 
     /// HIR `Clear` of `local` past its last use, as HIR emission's zero

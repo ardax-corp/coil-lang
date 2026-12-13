@@ -139,7 +139,7 @@ fn classify_in(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> Option<Val
             };
             // A coroutine handle: one heap word, only moved, resumed and
             // tested with `done`.
-            if name == "coroutine" && args.len() == 2 {
+            if name == "coroutine" && args.len() == 3 {
                 return Some(ValueClass::Opaque);
             }
             // A GC `Root<T>` / `Weak<T>` handle: one host word, only moved
@@ -548,7 +548,7 @@ fn generic_user_enum(checker: &Checker, name: &str, args: &[Ty], seen: &mut Vec<
     }
     // Open only in type parameters: a shared generic body's instance,
     // each parameter one boxed word.
-    if !args.iter().all(params_closed) {
+    if !args.iter().all(|t| params_closed(t) || mono_fun(checker, t, seen)) {
         return None;
     }
     let key = format!("{name}<{args:?}>");

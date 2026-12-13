@@ -770,7 +770,7 @@ pub fn nested_fn_in_result(checker: &Checker, ty: &Ty, top: bool) -> bool {
 /// takes its per-type clone, which decides by the type.
 pub fn open_coroutine(ty: &Ty) -> bool {
     crate::typechecking::infer::Checker::coroutine_parts(crate::typechecking::ty::strip_readonly(ty))
-        .is_some_and(|(y, s)| y.has_var() || s.has_var())
+        .is_some_and(|(y, s, r)| y.has_var() || s.has_var() || r.has_var())
 }
 
 /// Whether a parameter or result of declared type `ty` holds a function

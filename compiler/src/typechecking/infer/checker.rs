@@ -788,6 +788,7 @@ impl Checker {
             let (name, expected) = match decl.lang.as_str() {
                 "option" => (BUILTIN_OPTION_ENUM, BUILTIN_OPTION_VARIANTS),
                 "result" => (BUILTIN_RESULT_ENUM, BUILTIN_RESULT_VARIANTS),
+                "generator_step" => ("GeneratorStep", &["Yielded", "Returned"][..]),
                 other => panic!("core prelude: unknown lang item `{other}`"),
             };
             let variant_names: Vec<String> = decl.variants.iter().map(|(v, _)| v.clone()).collect();
@@ -2413,18 +2414,18 @@ impl Checker {
         self.env.is_const(name)
     }
 
-    fn coroutine_type(&self, yield_ty: Ty, send_ty: Ty) -> Ty {
+    fn coroutine_type(&self, yield_ty: Ty, send_ty: Ty, result_ty: Ty) -> Ty {
         Ty::App(
             Box::new(Ty::Con("coroutine".to_string())),
-            vec![yield_ty, send_ty],
+            vec![yield_ty, send_ty, result_ty],
         )
     }
 
-    /// The yield and send types of a `coroutine<Y, S>` annotation.
-    pub(crate) fn coroutine_parts(ty: &Ty) -> Option<(Ty, Ty)> {
+    /// The item, send and completion types of a generator.
+    pub(crate) fn coroutine_parts(ty: &Ty) -> Option<(Ty, Ty, Ty)> {
         match ty {
-            Ty::App(head, args) if args.len() == 2 && matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") => {
-                Some((args[0].clone(), args[1].clone()))
+            Ty::App(head, args) if args.len() == 3 && matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") => {
+                Some((args[0].clone(), args[1].clone(), args[2].clone()))
             }
             _ => None,
         }
@@ -3037,20 +3038,6 @@ impl Checker {
                 if let Expression::Index(arr, None) = name.1.as_ref() {
                     return self.infer_array_append_assign(arr, value, range);
                 }
-                // `x = resume x` overwrites the coroutine handle with the yield value.
-                if let (Expression::Identifier(var_name), Expression::Resume(target, None)) =
-                    (name.1.as_ref(), value.1.as_ref())
-                    && let Expression::Identifier(target_name) = target.1.as_ref()
-                        && var_name == target_name {
-                            let val_ty = self.infer(value);
-                            if self.env.lookup(var_name).is_some() {
-                                self.env
-                                    .insert_top(var_name.to_string(), Scheme::mono(val_ty.clone()));
-                                self.record_codegen_var_type(var_name.to_string(), val_ty.clone());
-                            }
-                            return val_ty;
-                        }
-
                 if is_yield_expression(value) {
                     self.yield_receives_used = true;
                 }
@@ -3270,13 +3257,6 @@ impl Checker {
                 }
             }
             Expression::Return(e) | Expression::ImplicitReturn(e) => {
-                // A bare `return;` in a `gen fn` finishes the coroutine
-                // whatever it yields: its last `resume` gives the yield
-                // type's default, as falling off the end does (#2088).
-                if self.coro_body && matches!(expr.1.as_ref(), Expression::Return(_)) && Self::expr_is_bare_return(e) {
-                    let _ = self.infer(e);
-                    return never();
-                }
                 // Pin expected return for Into; Result mode: bare return → Ok payload, explicit Result → full type.
                 let prev_expected = self.current_expected.take();
                 let flat_explicit_result = self.fn_result_mode.as_ref().is_some_and(|(ok, _)| {
@@ -3548,7 +3528,8 @@ impl Checker {
                 let handle_ty = self.infer(handle);
                 let y_var = Ty::Var(self.counter.fresh());
                 let s_var = Ty::Var(self.counter.fresh());
-                let coro_ty = self.coroutine_type(y_var, s_var);
+                let r_var = Ty::Var(self.counter.fresh());
+                let coro_ty = self.coroutine_type(y_var, s_var, r_var);
                 self.unify(&handle_ty, &coro_ty, &range, "done argument");
                 boolean()
             }
@@ -3709,7 +3690,7 @@ impl Checker {
                     self.unify(&yield_ty, &ty, &e.0.into_range(), "yield value");
                 }
                 if let Some(send_ty) = self.current_send_ty.clone() {
-                    apply_ty_prune(&self.subst, &send_ty)
+                    option_ty(apply_ty_prune(&self.subst, &send_ty))
                 } else {
                     unit_ty()
                 }
@@ -3725,7 +3706,8 @@ impl Checker {
                 }
                 let inner_ty = self.infer(e);
                 let (y_var, s_var) = (Ty::Var(self.counter.fresh()), Ty::Var(self.counter.fresh()));
-                let expected = self.coroutine_type(y_var.clone(), s_var.clone());
+                let r_var = Ty::Var(self.counter.fresh());
+                let expected = self.coroutine_type(y_var.clone(), s_var.clone(), r_var.clone());
                 self.unify(&inner_ty, &expected, &range, "yield from target");
                 if let Some(yield_ty) = self.current_yield_ty.clone() {
                     self.unify(&yield_ty, &y_var, &range, "yield from yield type");
@@ -3740,19 +3722,20 @@ impl Checker {
                         self.yield_receives_used = true;
                     }
                 }
-                unit_ty()
+                apply_ty_prune(&self.subst, &r_var)
             }
             Expression::Resume(target, arg) => {
                 let target_ty = self.infer(target);
                 let y_var = Ty::Var(self.counter.fresh());
                 let s_var = Ty::Var(self.counter.fresh());
-                let coro_ty = self.coroutine_type(y_var.clone(), s_var.clone());
+                let r_var = Ty::Var(self.counter.fresh());
+                let coro_ty = self.coroutine_type(y_var.clone(), s_var.clone(), r_var.clone());
                 self.unify(&target_ty, &coro_ty, &range, "resume target");
                 if let Some(a) = arg {
                     let v_ty = self.infer(a);
                     self.unify(&v_ty, &s_var, &a.0.into_range(), "resume send value");
                 }
-                apply_ty_prune(&self.subst, &y_var)
+                crate::typechecking::ty::generator_step(apply_ty_prune(&self.subst, &y_var), apply_ty_prune(&self.subst, &r_var))
             }
 
             Expression::Default(_) => self
@@ -10575,14 +10558,6 @@ impl Checker {
         matches!(ty, Ty::Con(n) if n == crate::typechecking::ty::STRING)
     }
 
-    /// True when `node` is the value of a bare `return;` (the parser's
-    /// empty tuple).
-    fn expr_is_bare_return(node: &Output) -> bool {
-        matches!(
-            unwrap_expr_wrappers(node).1.as_ref(),
-            Expression::Tuple(items) if items.is_empty()
-        )
-    }
 
     /// True when `node` is `raise …`, including a parenthesized
     /// `Group(Fragment([Raise]))` form from `(raise err)`.
@@ -13271,19 +13246,15 @@ impl Checker {
             && !self.generics.generic_type_ctors.contains_key(name)
         {
             let mut arg_tys = arg_tys;
-            match arg_tys.len() {
-                1 => arg_tys.push(unit_ty()),
-                2 => {}
-                n => {
-                    self.messages.push(Message::error(
-                        ErrorCode::GenericTypeError,
-                        format!("Type constructor `coroutine` expects 1 or 2 type arguments, got {n}"),
-                        range,
-                    ));
-                    arg_tys.resize_with(2, || Ty::Var(self.counter.fresh()));
-                }
+            if !(1..=3).contains(&arg_tys.len()) {
+                self.messages.push(Message::error(
+                    ErrorCode::GenericTypeError,
+                    format!("Type constructor `coroutine` expects 1 to 3 type arguments, got {}", arg_tys.len()),
+                    range,
+                ));
             }
-            return self.coroutine_type(arg_tys[0].clone(), arg_tys[1].clone());
+            arg_tys.resize_with(3, unit_ty);
+            return Ty::App(Box::new(Ty::Con("coroutine".into())), arg_tys);
         }
 
         // A generic class of this file the main walk has not registered yet
@@ -16935,9 +16906,10 @@ impl Checker {
                 Some(r) => self.parse_type_name(r),
                 None => Ty::Var(self.counter.fresh()),
             };
-            if *is_coro {
+            if *is_coro && Self::coroutine_parts(&fun_ty).is_none() {
                 let send_ty = Ty::Var(self.counter.fresh());
-                fun_ty = self.coroutine_type(fun_ty, send_ty);
+                let result = Ty::Var(self.counter.fresh());
+                fun_ty = self.coroutine_type(fun_ty, send_ty, result);
             }
             for (_, arg_ty) in arg_tys.iter().rev() {
                 fun_ty = Ty::Fun(Box::new(arg_ty.clone()), Box::new(fun_ty));
@@ -17277,7 +17249,8 @@ impl Checker {
                 ret_ty
             } else {
                 let send_ty = Ty::Var(self.counter.fresh());
-                self.coroutine_type(ret_ty, send_ty)
+                let result = Ty::Var(self.counter.fresh());
+                self.coroutine_type(ret_ty, send_ty, result)
             }
         } else {
             ret_ty
@@ -20062,12 +20035,6 @@ impl Checker {
         self.scalar_value_ty(&name)
     }
 
-    /// Every variant's backing word when `ty` is a scalar-backed enum.
-    pub(crate) fn scalar_backings_of(&self, ty: &Ty) -> Option<&[crate::typechecking::ty::ScalarBacking]> {
-        let resolved = apply_ty_prune(&self.subst, ty);
-        let name = Self::enum_name_of_resolved(&resolved)?;
-        self.enum_scalar.get(&self.registry_enum_key(&name)).map(Vec::as_slice)
-    }
 
     /// `Status` in an `int` (etc.) position: one-way coerce to the backing word.
     fn coerce_scalar_enum_to_backing(&self, expected: &Ty, actual: &Ty) -> Option<Ty> {
@@ -20675,7 +20642,7 @@ impl Checker {
 
     /// `Option` / `Result`: the core prelude's lang enums, keyed bare.
     pub(super) fn is_lang_enum_key(name: &str) -> bool {
-        common::is_builtin_option_enum(name) || common::is_builtin_result_enum(name)
+        name == "GeneratorStep" || common::is_builtin_option_enum(name) || common::is_builtin_result_enum(name)
     }
 
     fn qualify_module_name(&self, name: &str) -> String {
@@ -21869,7 +21836,7 @@ impl Checker {
                 self.homogeneous_types(elems, range, "tuple").map(|item| (item, ForInKind::Tuple { arity: elems.len() }))
             }
             Ty::App(head, args) => {
-                if matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") && args.len() == 2 {
+                if matches!(head.as_ref(), Ty::Con(n) if n == "coroutine") && args.len() == 3 {
                     return Some((args[0].clone(), ForInKind::Coroutine));
                 }
                 if matches!(head.as_ref(), Ty::Con(n) if n == RANGE) && args.len() == 1 {

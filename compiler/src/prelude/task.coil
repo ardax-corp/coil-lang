@@ -61,7 +61,7 @@ shared class Task<R> {
     pub __value: Option<R>,
 }
 
-gen fn __task_body<R>(Task<R> t, unit -> R body) -> int {
+gen fn __task_body<R>(Task<R> t, unit -> R body) -> coroutine<unit, unit, int> {
     t.__value = Option::Some(body());
     return 0;
 }
@@ -192,7 +192,7 @@ fn yield_now() {
 
 // Cancels task `id` after `ms` milliseconds (unless cancelled first). A
 // plain `gen fn`, not a `spawn` closure: coil-lang#787.
-gen fn __task_timer(int id, int ms) -> int {
+gen fn __task_timer(int id, int ms) -> coroutine<unit, unit, int> {
     task_sleep(ms);
     task_cancel(id);
     return 0;
@@ -445,10 +445,13 @@ fn blocking_with<A, T>(A -> T work, A arg) -> Result<T, ThreadError> {
 /// Resumes the coroutine `handle` until it is done and returns its completion value; values it yields are discarded.
 ///
 /// Deprecated: call the work directly, or run concurrent work as tasks with `scope`.
-fn block_on<Y>(coroutine<Y> handle) -> Y {
-    let value = resume handle;
-    while !done(handle) {
-        value = resume handle;
+fn block_on<Y, S, R>(coroutine<Y, S, R> handle) -> R {
+    while true {
+        match resume handle {
+            GeneratorStep::Yielded(_) => {},
+            GeneratorStep::Returned(value) => {
+                return value;
+            },
+        }
     }
-    return value;
 }

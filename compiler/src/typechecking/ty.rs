@@ -841,6 +841,11 @@ pub fn option_ty(inner: Ty) -> Ty {
     )
 }
 
+/// The two outcomes of one generator resumption.
+pub fn generator_step(item: Ty, result: Ty) -> Ty {
+    Ty::App(Box::new(Ty::Con("GeneratorStep".into())), vec![item, result])
+}
+
 /// `Result<T, E>`, as [`option_ty`].
 pub fn result_ty(ok: Ty, err: Ty) -> Ty {
     Ty::App(
