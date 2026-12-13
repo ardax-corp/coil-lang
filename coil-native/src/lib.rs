@@ -8798,14 +8798,14 @@ impl<'a> Lower<'a> {
                 // resumer sent) and yield what it yields until it is done.
                 let (lp, more, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 self.b.append_block_param(lp, types::I64);
+                self.b.append_block_param(lp, types::I64);
                 let zero = self.b.ins().iconst(types::I64, 0);
-                self.b.ins().jump(lp, &[zero.into()]);
+                self.b.ins().jump(lp, &[zero.into(), zero.into()]);
                 self.b.switch_to_block(lp);
                 let send = self.b.block_params(lp)[0];
+                let has = self.b.block_params(lp)[1];
                 let h = self.get(f, *value);
                 let h = self.coerce(h, types::I64);
-                let has = self.b.ins().icmp_imm_s(IntCC::NotEqual, send, 0);
-                let has = self.b.ins().uextend(types::I64, has);
                 let roots = self.epoch_mark();
                 let prev = self.push_call();
                 let cx = self.cx();
@@ -8829,11 +8829,13 @@ impl<'a> Lower<'a> {
                 let call = self.b.ins().call(self.gen_yield, &[cx, w]);
                 self.pop_call(prev);
                 let sent = self.b.inst_results(call)[0];
+                let missing = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
+                let has = self.b.ins().bxor_imm_u(missing, 1);
                 self.epoch_check(roots);
                 // A close unwinds from the yield (`coil_native_yield`).
                 self.bail_on_helper();
                 self.drop_views();
-                self.b.ins().jump(lp, &[sent.into()]);
+                self.b.ins().jump(lp, &[sent.into(), has.into()]);
                 self.b.switch_to_block(exit);
                 self.set_word(f, *dest, if *receive { w } else { zero });
             }
