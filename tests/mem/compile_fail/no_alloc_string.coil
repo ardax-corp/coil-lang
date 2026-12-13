@@ -1,0 +1,9 @@
+// @expected E0415 — nor build a string.
+#[no_alloc]
+fn label(int n) -> string {
+    return n.show();
+}
+
+fn main() {
+    let _ = label(3);
+}
