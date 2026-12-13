@@ -3548,6 +3548,13 @@ impl<'pratt> Pratt<'pratt> {
             .labelled("class field (`name: Type`)")
     }
 
+    /// Only the documentation attribute applies to bindings.
+    fn binding_attrs(
+        &self,
+    ) -> impl Parser<'pratt, &'pratt str, Vec<Attribute<'pratt>>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt {
+        self.attr_list().filter(|attrs| attrs.iter().all(Attribute::is_doc_hidden)).boxed()
+    }
+
     /// Top-level `static let` / `static const` singleton binding
     /// (`static const` is deprecated: write `const`, #1558).
     fn static_decl(
@@ -3555,6 +3562,7 @@ impl<'pratt> Pratt<'pratt> {
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
         self.docs_prefix()
+            .then(self.binding_attrs())
             .then_ignore(just("static").padded_by(trivia()))
             .then(choice((
                 keyword!("const").to(true),
@@ -3565,11 +3573,12 @@ impl<'pratt> Pratt<'pratt> {
             .then_ignore(op!("="))
             .then(self.expr())
             .then_ignore(op!(";"))
-            .map_with(|((((docs, is_const), name), ty), init), e| {
+            .map_with(|(((((docs, attrs), is_const), name), ty), init), e| {
                 (
                     e.span(),
                     Box::new(Expression::StaticDecl {
                         docs,
+                        attrs,
                         is_const,
                         name,
                         ty,
@@ -4050,13 +4059,14 @@ impl<'pratt> Pratt<'pratt> {
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
         self.docs_prefix()
+            .then(self.binding_attrs())
             .then_ignore(keyword!("const"))
             .then(text::ident().map_with(output!(Identifier)))
             .then(op!(":").ignore_then(self.type_annotation()).or_not())
             .then_ignore(op!("="))
             .then(expr)
-            .map_with(|(((docs, name), ty), val), e| {
-                let result = vec![(e.span(), Box::new(Expression::Constant(name, ty, docs))), val];
+            .map_with(|((((docs, attrs), name), ty), val), e| {
+                let result = vec![(e.span(), Box::new(Expression::Constant(name, ty, docs, attrs))), val];
                 (e.span(), Box::new(Expression::Fragment(result)))
             })
     }

@@ -1106,8 +1106,9 @@ impl<'s> Formatter<'s> {
                     self.fmt_type(t);
                 }
             }
-            Expression::Constant(name, ty, docs) => {
+            Expression::Constant(name, ty, docs, attrs) => {
                 self.fmt_docs(docs);
+                self.fmt_member_attrs(attrs);
                 self.push_str("const ");
                 self.fmt_output(name);
                 if let Some(t) = ty {
@@ -1123,6 +1124,7 @@ impl<'s> Formatter<'s> {
             }
             Expression::StaticDecl {
                 docs,
+                attrs,
                 is_const,
                 name,
                 ty,
@@ -1130,6 +1132,7 @@ impl<'s> Formatter<'s> {
                 ..
             } => {
                 self.fmt_docs(docs);
+                self.fmt_attrs(attrs);
                 // `static const` is spelled `const` (#1558): a module
                 // `const` that does not fold is set once at startup.
                 if *is_const {
@@ -1999,8 +2002,9 @@ impl<'s> Formatter<'s> {
                     self.fmt_value(val);
                 }
             }
-            Expression::Constant(name, ty, docs) => {
+            Expression::Constant(name, ty, docs, attrs) => {
                 self.fmt_docs(docs);
+                self.fmt_member_attrs(attrs);
                 self.push_str("const ");
                 self.fmt_output(name);
                 if let Some(t) = ty {
