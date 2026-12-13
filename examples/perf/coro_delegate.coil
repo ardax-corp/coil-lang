@@ -1,0 +1,40 @@
+// A delegated generator with a final result and alternating replies.
+use io::sync::print;
+use string::format;
+
+gen fn accumulate() -> coroutine<int, int, int> {
+    let sum = 0;
+    while true {
+        let reply = yield sum;
+        match reply {
+            Some(n) => {
+                if n < 0 {
+                    break;
+                }
+                sum += n;
+            },
+            None => {
+                sum += 1;
+            },
+        }
+    }
+    return sum;
+}
+
+gen fn forward() -> coroutine<int, int, int> {
+    let total = yield from accumulate();
+    return total;
+}
+
+fn main() {
+    let h = forward();
+    resume h;
+    let i = 0;
+    while i < 1000 {
+        resume h with i;
+        resume h;
+        i += 1;
+    }
+    let sum = (resume h with -1).expect_return();
+    let _ = print(format("%i", sum));
+}

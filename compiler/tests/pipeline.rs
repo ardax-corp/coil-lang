@@ -163,7 +163,6 @@ fn run_through_archive(compiled: Compiled, pipeline: &Pipeline) -> Run {
         debug: loaded.debug_bundle(),
         class_word_kinds: machine::class_kind_table(&loaded.class_word_kinds),
         static_word_kinds: Arc::new(loaded.static_word_kinds.clone()),
-        memory: common::MemoryStrategy::from_code(loaded.memory).expect("a known memory strategy"),
     };
     run_with_code(Arc::new(program), code, start)
 }
@@ -5926,5 +5925,21 @@ fn scalar_generator_replies_do_not_allocate_options() {
             !compiled.insts(name).any(|i| matches!(i, MirInst::Alloc { kind: MirAllocKind::Enum { .. }, .. })),
             "unexpected step or reply allocation in {name}"
         );
+    }
+}
+
+#[test]
+fn generator_protocol_removes_step_wrappers_for_delegation_and_objects() {
+    for (src, names) in [
+        (include_str!("../../examples/perf/coro_delegate.coil"), &["accumulate", "forward", "main"][..]),
+        (include_str!("../../examples/perf/coro_objects.coil"), &["rows", "main"][..]),
+    ] {
+        let compiled = compile(&mut test_pipeline(), src).expect("generator protocol");
+        for name in names {
+            assert!(
+                !compiled.insts(name).any(|i| matches!(i, MirInst::Alloc { kind: MirAllocKind::Enum { tag: 0 | 1 }, .. })),
+                "unexpected generator wrapper in {name}"
+            );
+        }
     }
 }

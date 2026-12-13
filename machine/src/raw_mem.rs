@@ -1,4 +1,4 @@
-//! `mem::raw` (archive 8.60, `docs/internals/memory-strategy.md` step 1):
+//! `mem::raw` (archive 8.61, `docs/internals/memory-strategy.md` step 1):
 //! loads, stores and atomics through an address held as an `int`, what a
 //! memory strategy written in Coil reads and writes object headers with.
 //! Native code lowers each to its instruction; these are the MIR

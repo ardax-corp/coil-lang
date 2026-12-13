@@ -149,7 +149,7 @@ unsafe fn resume(ctx: *mut NativeCtx) -> u64 {
                 _ => {
                     let word = (*ctx).resume_word;
                     if std::mem::take(&mut act.rerun_op) {
-                        act.send = Some(word);
+                        act.send = ((*ctx).ret_hi == 0).then_some(word);
                         act.rerun = true;
                     } else {
                         let top = act.frames.last().expect("a parked frame");
@@ -913,15 +913,16 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             MirInst::Yield { dest, value, from: true, receive, .. } => {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
-                let mut send = (*act).send.take().unwrap_or(0);
+                let mut send = (*act).send.take();
                 let result = loop {
-                    let w = rt::coil_native_resume(ctx, get!(*value), send, u64::from(send != 0));
+                    let w = rt::coil_native_resume(ctx, get!(*value), send.unwrap_or_default(), u64::from(send.is_some()));
                     check!();
                     if rt::coil_native_coro_done(ctx, get!(*value)) != 0 {
                         break w;
                     }
                     (*act).rerun_op = rt::parks();
-                    send = yield_word(act, ctx, regs, w);
+                    let reply = yield_word(act, ctx, regs, w);
+                    send = ((*ctx).ret_hi == 0).then_some(reply);
                     // A close unwinds from the yield.
                     check!();
                 };

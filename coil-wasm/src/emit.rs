@@ -365,6 +365,7 @@ struct Park {
     prec: u32,
     /// An `i64` local: what `yield from` sends.
     send: u32,
+    has_send: u32,
     /// An `i32` local: the frame's `[next, site]` record on the shadow
     /// stack, which a call that may reach the runtime links into
     /// `NativeCtx::calls` while it runs, as native code does.
@@ -538,6 +539,7 @@ impl<'a> Lower<'a> {
             ps: alloc(enc::I32, &mut locals),
             prec: alloc(enc::I32, &mut locals),
             send: alloc(enc::I64, &mut locals),
+            has_send: alloc(enc::I64, &mut locals),
             calls: alloc(enc::I32, &mut locals),
             sites: ps.len() as u32,
             site_of,
@@ -1415,7 +1417,7 @@ impl<'a> Lower<'a> {
     /// cancel.
     fn parked_op(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
         let Some(p) = &self.park else { return self.inst_op(block, k, inst) };
-        let (rp, send) = (p.rp, p.send);
+        let (rp, send, has_send) = (p.rp, p.send, p.has_send);
         let f = self.f;
         match inst {
             MirInst::Call { .. } | MirInst::CallIndirect { .. } => {
@@ -1423,10 +1425,12 @@ impl<'a> Lower<'a> {
                 self.inst_op(block, k, inst)
             }
             MirInst::Yield { from: true, .. } => {
-                self.c.i64_const(0).local_set(send);
+                self.c.i64_const(0).local_set(send).i64_const(0).local_set(has_send);
                 self.resume_how(|s| {
                     s.ctx();
                     s.c.i64_load(s.env.park[park_at::RESUME_WORD]).local_set(send);
+                    s.ctx();
+                    s.c.i64_load(s.env.ctx_ret_hi).i64_eqz().raw(enc::I64_EXTEND_I32_U).local_set(has_send);
                     false
                 }, inst);
                 self.inst_op(block, k, inst)
@@ -2337,14 +2341,15 @@ impl<'a> Lower<'a> {
                 // `yield from h`: resume `h` (sending what this generator's
                 // resumer sent) and yield what it yields until it is done.
                 let site = self.site(loc);
-                let send = self.park.as_ref().ok_or("a yield outside a body that parks")?.send;
+                let park = self.park.as_ref().ok_or("a yield outside a body that parks")?;
+                let (send, has_send) = (park.send, park.has_send);
                 self.c.block();
                 self.ctx.push(Frame::If);
                 self.c.loop_();
                 self.ctx.push(Frame::If);
                 self.ctx();
                 self.get(*value);
-                self.c.local_get(send).local_get(send).i64_const(0).raw(enc::I64_NE).raw(enc::I64_EXTEND_I32_U);
+                self.c.local_get(send).local_get(has_send);
                 self.push_call(site);
                 self.call_helper("coil_native_resume");
                 self.pop_call();
@@ -2362,6 +2367,8 @@ impl<'a> Lower<'a> {
                 self.pop_call();
                 self.c.local_set(send);
                 self.check(site);
+                self.ctx();
+                self.c.i64_load(self.env.ctx_ret_hi).i64_eqz().raw(enc::I64_EXTEND_I32_U).local_set(has_send);
                 self.c.br(0);
                 self.ctx.pop();
                 self.c.end();

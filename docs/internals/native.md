@@ -528,14 +528,25 @@ snapshots the tag immediately at resume, so a saved step remains valid
 across later resumes. Native code reads the validated handle's state
 byte directly for an adjacent resume and tag read.
 
-The two directions specialize independently. An escaping handle or
-delegation keeps the general convention. A step needed as an object
-can still have an unboxed reply, and a boxed reply can still accompany
-a scalar step.
+When all payloads are heap references, the resume word can instead
+carry the payload's existing reference. The caller takes one owner.
+This removes the step wrapper around a class, string or boxed tuple.
+The underlying object still exists, including a tuple used to transport
+a multiword value. A `for` checks completion before extracting an item.
 
-A `for` checks completion before extracting a yielded item. Delegation forwards
-the child's yielded steps unchanged. When the child finishes, a receiving
-`yield from` reads the return payload from its completion step.
+A `yield from` forwards each yielded word unchanged. The pass groups
+producers connected by delegation and checks every use before choosing
+a common representation for the group. An unknown child or an escaping
+handle keeps the general convention. Mixing scalar and reference
+payloads also keeps the step wrapper. A delegated completion transfers
+one owner when it carries an object. Even an ignored completion gets
+a destination so count insertion can release it.
+
+The two directions specialize independently. A step needed as an object
+can still have an unboxed reply. Delegators forward the presence flag
+with the reply word, including through parked frames. See
+[`coro_delegate.coil`](../../examples/perf/coro_delegate.coil) and
+[`coro_objects.coil`](../../examples/perf/coro_objects.coil).
 
 The first resume starts the body without sending a value. Later resumes
 deliver `Some(value)` for an explicit send and `None` for a plain resume.
