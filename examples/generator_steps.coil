@@ -1,5 +1,4 @@
-// @output Continue?
-// @output accepted
+// @output Continue?\naccepted\n
 use io::sync::println;
 
 gen fn prompt() -> coroutine<string, int, bool> {

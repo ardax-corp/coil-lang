@@ -1,0 +1,9 @@
+// @expected E0119 — an explicit generator signature must describe the handle.
+gen fn bad() -> int {
+    yield 1;
+}
+
+fn main() {
+    let h = bad();
+    resume h;
+}

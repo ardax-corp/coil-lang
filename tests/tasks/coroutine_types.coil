@@ -1,6 +1,4 @@
-// A `gen fn` call is a `coroutine<Y>` of its yield type: `resume` gives a
-// yielded value, `for … in` binds each yield, and `resume h with v` sends a
-// value of the `yield` expression's type.
+// The handle records yielded items, replies and completion independently.
 use tests::assert;
 
 gen fn coro() {
@@ -21,7 +19,7 @@ test("a gen fn call has a coroutine type") {
     assert!((typeof h) == "coroutine<int>");
 }
 
-test("resume gives the yield type") {
+test("expect_yield extracts the item type") {
     let h = coro();
     let x = (resume h).expect_yield();
     assert!((typeof x) == "int");
@@ -59,7 +57,7 @@ gen fn annotated() -> coroutine<int, unit, int> {
     return 2;
 }
 
-test("return in a gen fn has the yield type") {
+test("yield and return can carry the same type") {
     let h = yields_then_returns();
     assert!((resume h).expect_yield() == 1);
     assert!((resume h).expect_return() == 42);

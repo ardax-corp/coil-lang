@@ -1,0 +1,9 @@
+// @expected E0111 — a non-unit completion requires a return on every path.
+gen fn bad() -> coroutine<string, int, bool> {
+    yield "ready";
+}
+
+fn main() {
+    let h = bad();
+    resume h;
+}

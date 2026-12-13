@@ -98,6 +98,8 @@ test("a loop over a held generator leaves it open") {
     assert!(LOG == "", LOG);
     assert!((resume h).expect_yield() == 1);
     assert!(LOG == "[0]", LOG);
+    // Keep the handle live through the log check, even across the method call.
+    assert!(!done(h));
 }
 
 fn pick(Option<int> o) -> Option<int> {

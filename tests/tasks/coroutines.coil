@@ -32,7 +32,7 @@ gen fn parameterized(int base) {
     yield base + 2;
 }
 
-test("resume yields then return then done sentinel") {
+test("resume yields then returns and marks the handle done") {
     let h = counter();
     let a = (resume h).expect_yield();
     assert!(a == 1);

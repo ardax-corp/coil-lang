@@ -3073,7 +3073,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                     .ty_at(b, v)
                     .is_some_and(|t| !matches!(t, Ty::Never) && result_ok_err(&t).is_none()));
         let v = if wrap {
-            // A coroutine's `return` gives its final value (the yielded type).
+            // A coroutine's `return` gives its independent completion value.
             let ret = miss_ret(b);
             let span = span_of(value);
             self.synth_variant(b, span, common::BUILTIN_RESULT_ENUM, "Ok", vec![v], ret)
@@ -3984,7 +3984,7 @@ mod tests;
 
 
 /// The type a `?` miss returns: the function's own return type, or a
-/// coroutine's yielded type (its final value).
+/// coroutine's completion type.
 /// The program's `main` in result mode: it returns a `Result` no caller
 /// sees.
 fn is_result_main(b: &BodyBuilder) -> bool {

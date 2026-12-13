@@ -1605,7 +1605,7 @@ fn is_record(ty: &Ty) -> bool {
     matches!(strip_readonly(ty), Ty::Record { .. })
 }
 
-/// A coroutine handle type, `coroutine<Y, R>`: one heap word.
+/// A coroutine handle type, `coroutine<Y, S, R>`: one heap word.
 fn is_coroutine(ty: &Ty) -> bool {
     matches!(strip_readonly(ty), Ty::App(head, args) if args.len() == 3 && matches!(head.as_ref(), Ty::Con(n) if n == "coroutine"))
 }

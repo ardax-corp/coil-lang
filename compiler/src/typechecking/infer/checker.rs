@@ -13239,8 +13239,7 @@ impl Checker {
             return self.expand_generic_alias(&def, &arg_tys);
         }
 
-        // `coroutine<Y>` (send type `unit`) / `coroutine<Y, S>`: the type a
-        // `gen fn` returns, unless a user type takes the name.
+        // Omitted send and completion types default to unit.
         if name == "coroutine"
             && self.resolve_class_key(name).is_none()
             && !self.generics.generic_type_ctors.contains_key(name)
@@ -17242,8 +17241,7 @@ impl Checker {
             Some(r) => self.parse_type_name(r),
             None => Ty::Var(self.counter.fresh()),
         };
-        // A `gen fn` returns its coroutine, as `infer_function_expr` types it:
-        // `-> T` is the yield / return slot.
+        // Forward calls need a handle even before the body binds the three slots.
         let ret_ty = if is_coro {
             if Self::coroutine_parts(&ret_ty).is_some() {
                 ret_ty

@@ -1,6 +1,4 @@
-// A bare `return;` in a `gen fn` finishes the coroutine whatever it
-// yields: `done(h)` turns true and the finishing `resume` evaluates to
-// the default of the yield type, as falling off the end does (#2088).
+// A bare return and falling off the end both complete with Returned(()) (#2088).
 use tests::assert;
 
 gen fn take_while(Vec<int> xs, fn(int) -> bool p) {
