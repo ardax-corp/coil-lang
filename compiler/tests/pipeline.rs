@@ -1113,6 +1113,30 @@ fn ensure_ffi_libsum_built() -> std::path::PathBuf {
 
 #[cfg(unix)]
 #[test]
+fn example_ffi_parallel_readers_see_complete_libsum() {
+    // Run this test alone without a prebuilt library to exercise first use (#3307).
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| {
+                start.wait();
+                std::fs::read(ensure_ffi_libsum_built())
+            }))
+            .collect();
+        let mut results = readers.into_iter().map(|reader| reader.join().unwrap());
+        let Ok(first) = results.next().unwrap() else {
+            ffi_soft_skip("libsum unavailable to first reader");
+            return;
+        };
+        assert!(first.len() >= 256, "truncated libsum");
+        for result in results {
+            assert_eq!(result.unwrap(), first);
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn example_ffi_sum_prints_42() {
     let libsum = ensure_ffi_libsum_built();
     if !libsum.exists() {
