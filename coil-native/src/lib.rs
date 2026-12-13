@@ -4168,14 +4168,26 @@ enum MapOp {
     /// cell with the key's tag, for keys the probe cannot compare itself
     /// (an enum, a class), whose candidates the caller compares with `==`.
     Probe,
-    /// `map_find` with keys compared as words, or as strings.
-    Find { string: bool },
+    /// `map_find` with keys compared as `key` says.
+    Find { key: KeyCmp },
     /// `map_upsert`, likewise.
-    Upsert { string: bool },
+    Upsert { key: KeyCmp },
     /// `map_put`, keys likewise; `object` when the value word may name an
     /// object (counted as it is stored), `replace` when a found key's value
     /// is overwritten.
-    Put { string: bool, object: bool, replace: bool },
+    Put { key: KeyCmp, object: bool, replace: bool },
+}
+
+/// How an in-place map probe compares a candidate key with the one it
+/// looks for, by the constant `eq_mode` (`common::KEY_EQ_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyCmp {
+    /// The words (`int`).
+    Word,
+    /// The same word, else the string contents.
+    String,
+    /// The same word, else the enum tags (an enum of unit variants).
+    Tag,
 }
 
 /// The constant `v` holds, when a `Const` defines it.
@@ -4231,12 +4243,13 @@ fn cells_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<CellsOp> {
 
 /// Which map table op host call `native_id(args)` is, when native code
 /// runs it in place: a find or upsert only with its key mode a constant the
-/// probe compares itself (word or string), and an upsert only where pushes
+/// probe compares itself (word, string or tag), and an upsert only where pushes
 /// may be written in place (`ArraySlots::inline_push`).
 fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
     let mode = |at: usize| match args.get(at).and_then(|&m| const_i64(f, m)) {
-        Some(common::KEY_EQ_WORD) => Some(false),
-        Some(common::KEY_EQ_STRING) => Some(true),
+        Some(common::KEY_EQ_WORD) => Some(KeyCmp::Word),
+        Some(common::KEY_EQ_STRING) => Some(KeyCmp::String),
+        Some(common::KEY_EQ_TAG) => Some(KeyCmp::Tag),
         _ => None,
     };
     match (native_id, args.len()) {
@@ -4244,10 +4257,10 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
         (common::MAP_LEN_ID, 1) => Some(MapOp::Len),
         (common::MAP_LIVE_ID, 2) => Some(MapOp::Live),
         (common::MAP_PROBE_ID, 3) => Some(MapOp::Probe),
-        (common::MAP_FIND_ID, 5) => mode(4).map(|string| MapOp::Find { string }),
-        (common::MAP_UPSERT_ID, 5) if machine::native::array_slots().inline_push => mode(4).map(|string| MapOp::Upsert { string }),
+        (common::MAP_FIND_ID, 5) => mode(4).map(|key| MapOp::Find { key }),
+        (common::MAP_UPSERT_ID, 5) if machine::native::array_slots().inline_push => mode(4).map(|key| MapOp::Upsert { key }),
         (common::MAP_PUT_ID, 7) if machine::native::array_slots().inline_push => {
-            let string = mode(4)?;
+            let key = mode(4)?;
             let object = match const_i64(f, args[5])? {
                 common::WORD_MODE_NUMBER => false,
                 common::WORD_MODE_OBJECT => true,
@@ -4258,7 +4271,7 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
                 1 => true,
                 _ => return None,
             };
-            Some(MapOp::Put { string, object, replace })
+            Some(MapOp::Put { key, object, replace })
         }
         _ => None,
     }
@@ -12519,7 +12532,7 @@ impl<'a> Lower<'a> {
                 let none = self.b.ins().iconst(types::I64, -1);
                 self.b.ins().jump(join, &[none.into()]);
             }
-            MapOp::Find { string } | MapOp::Upsert { string } | MapOp::Put { string, .. } => {
+            MapOp::Find { key } | MapOp::Upsert { key } | MapOp::Put { key, .. } => {
                 let upsert = !matches!(op, MapOp::Find { .. });
                 let l = machine::native::array_slots();
                 // `map_put`: the map object's three fields, each a word
@@ -12613,11 +12626,21 @@ impl<'a> Lower<'a> {
                 let eq = self.b.ins().icmp(IntCC::Equal, kw, k);
                 let hit = self.b.create_block();
                 self.b.append_block_param(hit, types::I64);
-                if string {
+                if key != KeyCmp::Word {
+                    // Another word: equal strings, or unit variants of
+                    // the same tag from separate heaps.
                     let cmp = self.b.create_block();
+                    if key == KeyCmp::Tag {
+                        self.b.set_cold_block(cmp);
+                    }
                     self.b.ins().brif(eq, hit, &[s.into()], cmp, &[]);
                     self.b.switch_to_block(cmp);
-                    let same = self.str_eq(kw, k);
+                    let same = if key == KeyCmp::String {
+                        self.str_eq(kw, k)
+                    } else {
+                        let (a, b) = (self.enum_tag(kw), self.enum_tag(k));
+                        self.b.ins().icmp(IntCC::Equal, a, b)
+                    };
                     self.b.ins().brif(same, hit, &[s.into()], next, &[i.into(), seen.into(), tomb.into()]);
                 } else {
                     self.b.ins().brif(eq, hit, &[s.into()], next, &[i.into(), seen.into(), tomb.into()]);
@@ -12715,7 +12738,7 @@ impl<'a> Lower<'a> {
                     if let Some((vals, v, object, _, vp, vlen, _)) = put {
                         // The key and the value appended, as `ArrayPush`
                         // appends: each gains an owner when it may name one.
-                        for (a, ap, alen, w, counted) in [(keys, kp, klen, k, string), (vals, vp, vlen, v, object)] {
+                        for (a, ap, alen, w, counted) in [(keys, kp, klen, k, key != KeyCmp::Word), (vals, vp, vlen, v, object)] {
                             let off = self.b.ins().ishl_imm_u(alen, 3);
                             let at = self.b.ins().iadd(ap, off);
                             self.b.ins().store(t, w, at, 0);

@@ -126,8 +126,9 @@ fn probe(table: &[Value], hashes: &[Value], cap: usize, h: i64, after: i64) -> i
 
 /// `key_index::find(table, hashes, keys, h, k, mode) -> int`: the live
 /// slot whose hash is `h` and whose key in `keys` equals `k`, or `-1`.
-/// `mode` says how keys compare ([`common::KEY_EQ_WORD`] or
-/// [`common::KEY_EQ_STRING`], what `eq_mode` gave the caller); any other
+/// `mode` says how keys compare ([`common::KEY_EQ_WORD`],
+/// [`common::KEY_EQ_STRING`] or [`common::KEY_EQ_TAG`], what `eq_mode`
+/// gave the caller); any other
 /// mode finds nothing, so the caller compares with `probe` itself.
 pub fn host_find(heap: &mut Heap, args: &[Value]) -> Value {
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::from(0i64));
@@ -144,6 +145,7 @@ pub fn host_find(heap: &mut Heap, args: &[Value]) -> Value {
     let same = |x: Value| match mode {
         common::KEY_EQ_WORD => x.bits() == k.bits(),
         common::KEY_EQ_STRING => x.bits() == k.bits() || string_eq(heap, x, k),
+        common::KEY_EQ_TAG => x.bits() == k.bits() || tag_eq(heap, x, k),
         _ => false,
     };
     let mask = cap - 1;
@@ -168,6 +170,15 @@ pub fn host_find(heap: &mut Heap, args: &[Value]) -> Value {
 fn string_eq(heap: &Heap, a: Value, b: Value) -> bool {
     match (heap.find_object_by_addr(a.bits()), heap.find_object_by_addr(b.bits())) {
         (Some(Object::String(ga)), Some(Object::String(gb))) => ga.as_ref().data == gb.as_ref().data,
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` are enum objects with the same tag
+/// ([`common::KEY_EQ_TAG`]: unit variants of separate heaps).
+pub(crate) fn tag_eq(heap: &Heap, a: Value, b: Value) -> bool {
+    match (heap.find_object_by_addr(a.bits()), heap.find_object_by_addr(b.bits())) {
+        (Some(Object::Enum(ga)), Some(Object::Enum(gb))) => ga.as_ref().tag == gb.as_ref().tag,
         _ => false,
     }
 }

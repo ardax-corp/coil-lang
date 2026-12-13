@@ -144,6 +144,7 @@ fn same_key(heap: &Heap, mode: i64, a: Value, b: Value) -> bool {
     match mode {
         common::KEY_EQ_WORD => a.bits() == b.bits(),
         common::KEY_EQ_STRING => a.bits() == b.bits() || string_eq(heap, a, b),
+        common::KEY_EQ_TAG => a.bits() == b.bits() || crate::key_index::tag_eq(heap, a, b),
         _ => false,
     }
 }
@@ -478,7 +479,7 @@ fn push_counted(heap: &mut Heap, mut gc: Gc<ObjArray>, v: Value) {
 }
 
 /// `key_index::map_put(m, h, k, v, mode, vmode, replace) -> int`: finds `k`
-/// (hash `h`, compared by `mode`, `1` or `2` as `eq_mode` gives them) in the
+/// (hash `h`, compared by `mode`, `1`, `2` or `3` as `eq_mode` gives them) in the
 /// map object `m` and returns its slot `s`, storing `v` as its value first
 /// when `replace`; or, when `k` is absent, adds it with value `v` in a new
 /// slot `s` (the number of slots so far) and returns `-1 - s`. Each field
@@ -490,7 +491,7 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
     let malformed = Value::from(-1i64);
     let m = arg(args, 0);
     let (h, k, v, mode, replace) = (arg(args, 1).as_int(), arg(args, 2), arg(args, 3), arg(args, 4).as_int(), arg(args, 6).as_int() != 0);
-    if !matches!(mode, common::KEY_EQ_WORD | common::KEY_EQ_STRING) {
+    if !matches!(mode, common::KEY_EQ_WORD | common::KEY_EQ_STRING | common::KEY_EQ_TAG) {
         return malformed;
     }
     let Some([t, kv, vv]) = map_fields(heap, m) else {

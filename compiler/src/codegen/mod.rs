@@ -530,6 +530,10 @@ pub struct Compiler {
     /// bodies ([`Compiler::queue_early_foreign_clones`]): the entry module's
     /// bodies are kept for it to splice, as another module's are.
     keep_module_bodies: bool,
+    /// Enums whose variants carry nothing and whose `Eq` is the derived
+    /// one, by key: `==` on them is a tag compare, so `key_index::eq_mode`
+    /// folds to `KEY_EQ_TAG` for them ([`Self::note_tag_eq_instance`]).
+    tag_eq_enums: HashSet<String>,
     /// Set while a body with no dictionaries of its own plans the ground
     /// method clone bodies spliced into it: their bound calls resolve to
     /// ground instances and their forwarded dictionaries are dropped, as
@@ -890,6 +894,7 @@ impl Default for Compiler {
             method_clone_plans: Default::default(),
             planning_for_clones: false,
             keep_module_bodies: false,
+            tag_eq_enums: HashSet::new(),
             hir_ground_splice: Default::default(),
             mono_var_tys: Vec::new(),
             comptime_consts: Vec::new(),
