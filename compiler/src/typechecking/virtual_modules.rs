@@ -759,6 +759,8 @@ impl VirtualModules {
         io_exports.extend(host_exports(&[
             ("capture_begin", common::IO_CAPTURE_BEGIN_NATIVE),
             ("capture_end", common::IO_CAPTURE_END_NATIVE),
+            ("wait_fd", common::IO_WAIT_FD_NATIVE),
+            ("wait_handle", common::IO_WAIT_HANDLE_NATIVE),
         ]));
         modules.insert(IO_MODULE, io_exports);
 

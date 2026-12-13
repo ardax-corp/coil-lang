@@ -1270,6 +1270,7 @@ impl Checker {
             }
             "io_capture_begin" => Ty::fun(&[], unit_ty()),
             "io_capture_end" => Ty::fun(&[], tuple_ty(vec![string(), string()])),
+            "io_wait_fd" | "io_wait_handle" => Ty::fun(&[int(), int()], res_unit_io.clone()),
 
             "tty_is_tty" | "tty_is_raw" | "tty_enable_vt" => Ty::fun(&[stream_ty()], boolean()),
             "tty_size" => Ty::fun(&[stream_ty()], res_size_tty),

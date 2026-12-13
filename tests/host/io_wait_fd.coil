@@ -1,0 +1,98 @@
+// @needs sockets
+// `io::wait_fd` waits on a descriptor held as a number, as `wait_readable`
+// waits on a `Stream`: at once when input is there, `TimedOut` after the
+// limit, and a task parks on it while another task runs.
+use tests::assert;
+use io::close;
+use io::read;
+use io::wait_fd;
+use io::write;
+use io::net::tcp::accept;
+use io::net::tcp::connect;
+use io::net::tcp::listen;
+use io::net::tcp::local_addr;
+use string::to_bytes;
+use task::{scope, Scope, sleep};
+
+fn connected_pair() -> Result<(Stream, Stream, Stream), IoError> {
+    let listener = listen("127.0.0.1", 0)?;
+    let addr = local_addr(listener)?;
+    let client = connect("127.0.0.1", addr[1])?;
+    let server = accept(listener)?;
+    return Result::Ok((client, server, listener));
+}
+
+fn timed_out(Result<(), IoError> r) -> bool {
+    return match r {
+        Result::Err(IoError::TimedOut) => true,
+        default => false,
+    };
+}
+
+test("a wait with nothing to read times out") {
+    let pair = connected_pair()?;
+    let (client, server, listener) = (pair[0], pair[1], pair[2]);
+    let fd = server.fd()?;
+    assert!(timed_out(wait_fd(fd, 0)));
+    assert!(timed_out(wait_fd(fd, 20)));
+    close(client)?;
+    close(server)?;
+    close(listener)?;
+}
+
+test("a wait returns once input is there") {
+    let pair = connected_pair()?;
+    let (client, server, listener) = (pair[0], pair[1], pair[2]);
+    let fd = server.fd()?;
+    write(client, to_bytes("x"))?;
+    wait_fd(fd, 5000)?;
+    let z: byte = 0;
+    let buf = Vec::from([z, z]);
+    let got = read(server, buf)?;
+    assert!(got == Option::Some(1));
+    close(client)?;
+    close(server)?;
+    close(listener)?;
+}
+
+test("a task parks on the wait while another writes") {
+    let pair = connected_pair()?;
+    let (client, server, listener) = (pair[0], pair[1], pair[2]);
+    let c = client;
+    let fd = server.fd()?;
+    let r = scope(fn (Scope sc) use (c, fd) {
+        let waiter = sc.spawn(fn () use (fd) {
+            match wait_fd(fd, -1) {
+                Result::Ok(_) => 1,
+                Result::Err(_) => -1,
+            }
+        });
+        sc.spawn(fn () use (c) {
+            sleep(10);
+            match write(c, to_bytes("y")) {
+                Result::Ok(_) => 0,
+                Result::Err(_) => -1,
+            }
+        });
+        match waiter.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    let n = match r {
+        Result::Ok(n) => n,
+        Result::Err(_) => -1,
+    };
+    assert!(n == 1);
+    close(client)?;
+    close(server)?;
+    close(listener)?;
+}
+
+test("a negative descriptor is invalid input") {
+    let bad = match wait_fd(-5, 0) {
+        Result::Err(IoError::InvalidInput) => true,
+        default => false,
+    };
+    assert!(bad);
+}

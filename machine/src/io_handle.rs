@@ -253,6 +253,34 @@ impl WaitHandle {
         }
     }
 
+    /// A descriptor the program holds as a number (`io::wait_fd`): a file
+    /// descriptor, or a socket on Windows.
+    pub(crate) fn from_raw_number(n: i64) -> Option<Self> {
+        #[cfg(any(unix, target_os = "wasi"))]
+        {
+            std::os::fd::RawFd::try_from(n).ok().filter(|fd| *fd >= 0).map(|fd| Self { inner: WaitInner::Fd(fd) })
+        }
+        #[cfg(windows)]
+        {
+            u64::try_from(n).ok().map(|s| Self { inner: WaitInner::Socket(s) })
+        }
+    }
+
+    /// A waitable handle the program holds as a number
+    /// (`io::wait_handle`): a Windows `HANDLE`; on Unix a descriptor.
+    pub(crate) fn from_raw_waitable(n: i64) -> Option<Self> {
+        #[cfg(any(unix, target_os = "wasi"))]
+        {
+            Self::from_raw_number(n)
+        }
+        #[cfg(windows)]
+        {
+            // A real handle is positive: 0 is none, and the negative ones
+            // are INVALID_HANDLE_VALUE and pseudo-handles.
+            (n > 0).then_some(Self { inner: WaitInner::File(n as usize) })
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn as_raw_socket(self) -> Option<std::os::windows::io::RawSocket> {
         match self.inner {

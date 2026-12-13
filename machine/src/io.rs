@@ -776,6 +776,23 @@ fn stream_await_interest(
     }
 }
 
+/// `io::wait_fd` / `io::wait_handle`: [`stream_await_readable`] for a
+/// handle the program holds as a number. `Ok(None)` when a park was
+/// requested; a negative `timeout_ms` waits without a limit.
+pub fn raw_await_readable(handle: Option<WaitHandle>, timeout_ms: i64) -> Result<Option<()>, IoErrorTag> {
+    let handle = handle.ok_or(IoErrorTag::InvalidInput)?;
+    let timeout = u64::try_from(timeout_ms).ok().map(Duration::from_millis);
+    match reactor_wait_fd(handle, Interest::Readable, Some(Duration::ZERO)) {
+        Ok(()) => Ok(Some(())),
+        Err(IoErrorTag::TimedOut) if timeout == Some(Duration::ZERO) => Err(IoErrorTag::TimedOut),
+        Err(IoErrorTag::TimedOut) => {
+            request_io_park(IoParkRequest { handle, interest: Interest::Readable, timeout });
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Drive registered async waiters once (cooperative).
 pub fn io_drive(_heap: &mut Heap) -> Value {
     let n = crate::thread::host_io_drive();

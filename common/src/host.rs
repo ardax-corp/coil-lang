@@ -603,6 +603,16 @@ host_natives! {
     /// an `int` (the overflow flag of one multiply in native code), for
     /// `arith`'s checked, saturating and overflowing forms.
     266 "num_mul_fits" (2) PURE, NO_CAP, LEAF => NUM_MUL_FITS_ID, NUM_MUL_FITS_NATIVE;
+    /// `io::wait_fd(fd, timeout_ms)` (archive 8.55): wait until the OS
+    /// descriptor `fd` (a socket on Windows) has input, as `wait_readable`
+    /// waits for a `Stream`: a task parks, a lone thread blocks, a `signal`
+    /// stop ends the wait. `Err(TimedOut)` after `timeout_ms` (negative:
+    /// no limit). For descriptors a program opened through `extern "c"`.
+    267 "io_wait_fd" (2) SUSPEND, NO_CAP => IO_WAIT_FD_ID, IO_WAIT_FD_NATIVE;
+    /// `io::wait_handle(handle, timeout_ms)` (archive 8.55): wait until
+    /// the Windows waitable `HANDLE` (an event, a change notification) is
+    /// signalled; on Unix a descriptor, as `io::wait_fd`.
+    268 "io_wait_handle" (2) SUSPEND, NO_CAP => IO_WAIT_HANDLE_ID, IO_WAIT_HANDLE_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -740,7 +750,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 267);
+    assert!(HOST_NATIVES.len() == 269);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
