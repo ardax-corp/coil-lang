@@ -62,6 +62,10 @@ the default build stays identical to `main` until a program picks another strate
    `--allow-memory=MODULE` (that module and the modules under it), the grant
    of decision 3, outside `--allow-all`. Memory comes from `extern "c"`
    (`mmap`, `malloc`) under `--allow-libc`.
+   The `#[no_alloc]` check is done too ([no-alloc.md](no-alloc.md)): a
+   function marked with it, and every function it calls, must be free of
+   the events above for the build's strategy, or the compile fails with
+   E0415. The user documentation for both comes with step 6.
 2. `mem::Strategy` trait, `#[memory(...)]` registration, `coil.toml` key via
    spool, `region { }` with `#[memory(X)]`, library grants; runtime natives
    through a strategy table.
