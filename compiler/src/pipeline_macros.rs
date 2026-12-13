@@ -2347,6 +2347,7 @@ fn encode_program(program: &CompiledProgram) -> Option<Vec<u8>> {
         main: None,
         exports: Vec::new(),
         fn_locals: Vec::new(),
+        memory: common::MemoryStrategy::Counting.code(),
     };
     archive.set_debug(e.program_debug.clone(), common::DebugLevel::Full);
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&archive).ok()?;

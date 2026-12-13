@@ -327,6 +327,13 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 58 (memory strategies, step 0 of `memory-strategy.md`) adds
+`ArchivedProgram::memory`, the memory strategy the bodies were compiled for
+(`common::MemoryStrategy::code`: **0** reference counts, **1** none, which
+counts and frees nothing). The runtime runs the program under it, and refuses
+an archive whose code it does not know. The rkyv layout of the program
+changes, so an 8.57 archive no longer decodes: rebuild it.
+
 Minor 57 adds a receiving `yield from`. The existing MIR Yield fields now
 allow both `from` and `receive` with a heap-reference destination for the
 completion step. Older verifiers reject this combination. The byte layout
