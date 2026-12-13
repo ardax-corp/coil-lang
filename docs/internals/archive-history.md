@@ -327,6 +327,14 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 59 (raw memory, step 1 of `memory-strategy.md`) appends host natives
+**269** to **279**, the `mem::raw` module: `load8` / `load16` / `load32` /
+`load64`, `store8` / `store16` / `store32` / `store64`, `cas64`,
+`fetch_add64` and `copy`, each through an address held as an `int`. Native
+code lowers each to its instruction; the MIR interpreter calls the host
+forms. A module that names them needs `--allow-memory`. An 8.58 archive loads
+unchanged.
+
 Minor 58 (memory strategies, step 0 of `memory-strategy.md`) adds
 `ArchivedProgram::memory`, the memory strategy the bodies were compiled for
 (`common::MemoryStrategy::code`: **0** reference counts, **1** none, which
