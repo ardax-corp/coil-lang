@@ -1198,6 +1198,117 @@ fn main() {
     });
 }
 
+/// A generic class of another module whose method compares keys with
+/// `!=`, cloned at a fieldless enum with a derived `Eq`: the clone splices
+/// the enum's `ne` and the `eq` it calls, whether the enum is the entry
+/// module's own (the clone waits for its bodies) or a third module's
+/// (#3217).
+#[test]
+fn foreign_clone_splices_key_eq() {
+    let bag = (
+        "src/bag.coil",
+        r#"
+class Bag<K> {
+    pub ks: Vec<K>,
+}
+
+impl Bag<K: Eq> {
+    pub fn find(K k) -> int {
+        let i = 0;
+        while i < self.ks.len() && self.ks[i] != k {
+            i = i + 1;
+        }
+        return i;
+    }
+}
+"#,
+    );
+    let main = |tag: &str| {
+        format!(
+            r#"
+use bag::{{Bag}};
+{tag}
+fn main() {{
+    let b: Bag<Tag> = new Bag([Tag::A, Tag::B]);
+    let total = 0;
+    let i = 0;
+    while i < 100 {{
+        total = total + b.find(Tag::B);
+        i = i + 1;
+    }}
+    if total != 100 {{
+        panic "total";
+    }}
+}}
+"#
+        )
+    };
+    // As `#[derive(Eq)]` writes it (no macro host here).
+    let tag = r#"
+enum Tag {
+    A,
+    B,
+}
+
+impl Eq for Tag {
+    pub fn eq(Tag a, Tag b) -> bool {
+        return match a {
+            Tag::A => match b {
+                Tag::A => true,
+                default => false,
+            },
+            Tag::B => match b {
+                Tag::B => true,
+                default => false,
+            },
+        };
+    }
+
+    pub fn ne(Tag a, Tag b) -> bool {
+        return !(a == b);
+    }
+}
+"#;
+    let entry_main = main(tag);
+    let split_main = main("use tags::{Tag};\n");
+    let cases: [(&str, Vec<(&str, &str)>); 2] = [
+        (
+            "foreign_clone_key_eq_entry",
+            vec![bag, ("src/main.coil", &entry_main)],
+        ),
+        (
+            "foreign_clone_key_eq_split",
+            vec![bag, ("src/tags.coil", tag), ("src/main.coil", &split_main)],
+        ),
+    ];
+    for (name, files) in cases {
+        let (root, entry) =
+            build_project(name, &manifest_src_and_stdlib(), &files, "src/main.coil");
+        with_project_cwd(&root, || {
+            let mut pipeline = Pipeline::new();
+            bind_ns_pipeline(&mut pipeline, &[]);
+            let Ok(compiled) = compile_file(&mut pipeline, entry.to_str().unwrap()) else {
+                for msg in pipeline.messages() {
+                    eprintln!("PIPELINE ERROR: {}", msg.message());
+                }
+                panic!("{name}: compile failed");
+            };
+            // The clone, or `main` where the clone was spliced into it.
+            let clone = compiled
+                .bodies
+                .iter()
+                .find(|b| b.name.starts_with("bag::Bag::find$inst$"))
+                .map_or_else(|| "main".to_string(), |b| b.name.clone());
+            let calls = compiled
+                .insts(&clone)
+                .filter(|i| matches!(i, MirInst::Call { .. }))
+                .count();
+            assert_eq!(calls, 0, "{name}: `{clone}` keeps a call of the key's `Eq`");
+            let _ = run_compiled(compiled, &pipeline);
+        });
+    }
+}
+
 /// The same chain with a generic key, at `string`: the key reaches the
 /// view through a copy-on-write op, which does nothing to a string.
 #[test]

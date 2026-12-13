@@ -526,6 +526,10 @@ pub struct Compiler {
     /// module's calls ahead of its bodies' emission: a call of one of its own
     /// functions, whose entry is not reserved yet, plans as known.
     planning_for_clones: bool,
+    /// Set when a clone of another module's method waits for this module's
+    /// bodies ([`Compiler::queue_early_foreign_clones`]): the entry module's
+    /// bodies are kept for it to splice, as another module's are.
+    keep_module_bodies: bool,
     /// Set while a body with no dictionaries of its own plans the ground
     /// method clone bodies spliced into it: their bound calls resolve to
     /// ground instances and their forwarded dictionaries are dropped, as
@@ -885,6 +889,7 @@ impl Default for Compiler {
             planned_method_clones: Default::default(),
             method_clone_plans: Default::default(),
             planning_for_clones: false,
+            keep_module_bodies: false,
             hir_ground_splice: Default::default(),
             mono_var_tys: Vec::new(),
             comptime_consts: Vec::new(),
