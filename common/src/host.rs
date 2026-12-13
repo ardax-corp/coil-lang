@@ -859,7 +859,9 @@ pub fn host_native_ids() -> impl Iterator<Item = (&'static str, usize)> {
 /// True when `name` is a libc/CRT process-exec symbol, or one that reaches
 /// one without naming it: a raw `syscall`, forking or cloning the process,
 /// tracing it, or looking a function up by name at run time
-/// (`dlsym(…, "execve")`, `GetProcAddress`).
+/// (`dlsym(…, "execve")`, `GetProcAddress`). With the system libraries of
+/// [`SystemLibrary`] also `LoadModule`, Launch Services' `LSOpen…` and the
+/// `CFBundle` loaders, which start or load a program the same way.
 pub fn is_ffi_exec_symbol(name: &str) -> bool {
     let n = name.trim().trim_matches('_').to_ascii_lowercase();
     matches!(
@@ -904,6 +906,22 @@ pub fn is_ffi_exec_symbol(name: &str) -> bool {
             | "loadlibraryexa"
             | "loadlibraryexw"
             | "getprocaddress"
+            | "loadpackagedlibrary"
+            | "loadmodule"
+            | "createprocessinternalw"
+            | "lsopencfurlref"
+            | "lsopenfromurlspec"
+            | "lsopenurlswithrole"
+            | "lsopenfsref"
+            | "lsopenfromrefspec"
+            | "lsopenapplication"
+            | "lsopenitemswithrole"
+            | "cfbundleloadexecutable"
+            | "cfbundleloadexecutableandreturnerror"
+            | "cfbundlegetfunctionpointerforname"
+            | "cfbundlegetfunctionpointersfornames"
+            | "cfbundlegetdatapointerforname"
+            | "cfbundlegetdatapointersfornames"
     )
 }
 
@@ -931,6 +949,48 @@ pub fn is_libc_alias(name: &str) -> bool {
     }
 }
 
+/// A library an `extern` block may name under `--allow-libc` alone, with
+/// no pin: one the operating system ships, loaded from where the system
+/// keeps it and never found by search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemLibrary {
+    /// The C library (`extern "c"`, [`is_libc_alias`]).
+    C,
+    /// A macOS system framework (`extern "CoreServices"`), in
+    /// `/System/Library/Frameworks`; the name as the framework spells it.
+    Framework(&'static str),
+    /// A Windows system DLL (`extern "kernel32"`), from `System32`; the
+    /// file stem.
+    WindowsDll(&'static str),
+}
+
+/// The macOS frameworks an `extern` block may name ([`SystemLibrary::Framework`]).
+pub const SYSTEM_FRAMEWORKS: &[&str] = &["CoreFoundation", "CoreServices"];
+
+/// The Windows DLLs an `extern` block may name ([`SystemLibrary::WindowsDll`]).
+pub const SYSTEM_DLLS: &[&str] = &["kernel32"];
+
+/// The system library `name` refers to, if any: a libc alias, a framework
+/// in [`SYSTEM_FRAMEWORKS`] (`CoreServices`, `CoreServices.framework`) or a
+/// DLL in [`SYSTEM_DLLS`] (`kernel32`, `kernel32.dll`), case ignored.
+pub fn system_library(name: &str) -> Option<SystemLibrary> {
+    if is_libc_alias(name) {
+        return Some(SystemLibrary::C);
+    }
+    let lower = name.to_ascii_lowercase();
+    let framework = lower.strip_suffix(".framework").unwrap_or(&lower);
+    if let Some(f) = SYSTEM_FRAMEWORKS.iter().find(|f| f.eq_ignore_ascii_case(framework)) {
+        return Some(SystemLibrary::Framework(f));
+    }
+    let dll = lower.strip_suffix(".dll").unwrap_or(&lower);
+    SYSTEM_DLLS.iter().find(|d| d.eq_ignore_ascii_case(dll)).map(|d| SystemLibrary::WindowsDll(d))
+}
+
+/// Whether `name` (or its stem) is a [`SystemLibrary`].
+pub fn is_system_library(name: &str) -> bool {
+    system_library(name).is_some() || system_library(&dload_request_stem(name)).is_some()
+}
+
 /// Strip a known shared-library suffix and optional `lib` prefix.
 pub fn library_stem(name: &str) -> String {
     let mut stem = name.to_string();
@@ -953,6 +1013,20 @@ pub fn library_stem(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_libraries_by_name() {
+        assert_eq!(system_library("c"), Some(SystemLibrary::C));
+        assert_eq!(system_library("libc.so.6"), Some(SystemLibrary::C));
+        assert_eq!(system_library("Kernel32.DLL"), Some(SystemLibrary::WindowsDll("kernel32")));
+        assert_eq!(system_library("coreservices"), Some(SystemLibrary::Framework("CoreServices")));
+        assert_eq!(system_library("CoreFoundation.framework"), Some(SystemLibrary::Framework("CoreFoundation")));
+        assert_eq!(system_library("user32"), None);
+        assert_eq!(system_library("sum"), None);
+        assert!(is_system_library("/System/Library/Frameworks/CoreServices.framework/CoreServices"));
+        assert!(is_ffi_exec_symbol("WinExec") && is_ffi_exec_symbol("LoadModule") && is_ffi_exec_symbol("LSOpenCFURLRef"));
+        assert!(is_ffi_exec_symbol("CFBundleGetFunctionPointerForName"));
+    }
 
     #[test]
     fn a_boxed_layout_carries_its_payload_kinds() {

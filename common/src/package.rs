@@ -582,8 +582,12 @@ pub fn append_package_payload_with_natives(
     out
 }
 
-/// True when `name` refers to the portable C library (never bundled / fetched).
+/// True when `name` refers to the portable C library or another system
+/// library ([`crate::SystemLibrary`]): never bundled or fetched.
 pub fn is_system_ffi_stem(name: &str) -> bool {
+    if crate::is_system_library(name) {
+        return true;
+    }
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
