@@ -2538,6 +2538,7 @@ impl Compiler {
     /// when this module's bodies inline. Resolving here only fills
     /// `method_clone_plans`; its results are dropped.
     fn queue_early_foreign_clones(&mut self) {
+        self.keep_module_bodies = false;
         if !self.inline_cost.inline_across_modules || !self.opt_options.hir_inline_heap || self.debugger_attached {
             return;
         }
@@ -2569,11 +2570,44 @@ impl Compiler {
                     self.ctx_knows_tys(ctx, &req.lookup)
                         && (ctx.layout_safe(src.span) || self.fn_sig_split(&req.src) || self.fn_flat_split(&req.src, &req.lookup))
                 });
-            if foreign {
+            // A clone whose bounds this module's own types meet calls their
+            // instance methods (`HashMap<Tag, int>::get_or` calls `Tag`'s
+            // `hash` and `ne`): it waits for this module's bodies, which
+            // are kept for it to splice then (#3217).
+            if foreign && self.clone_waits_for_module(&req) {
+                self.keep_module_bodies = true;
+                self.inst_clone_queue.push_back(req);
+            } else if foreign {
                 self.foreign_clone_queue.push(req);
             } else {
                 self.inst_clone_queue.push_back(req);
             }
+        }
+    }
+
+    /// Whether clone `req` of another module's method takes a dictionary
+    /// for a type this module declares: its body calls that type's
+    /// instance methods, which compile with this module's bodies.
+    fn clone_waits_for_module(&self, req: &InstClone) -> bool {
+        self.checker.dict_arity_for(&req.src) > 0 && req.lookup.iter().any(|t| self.ty_declared_here(t))
+    }
+
+    /// Whether `ty` names a class or enum the module compiling now declares.
+    fn ty_declared_here(&self, ty: &Ty) -> bool {
+        match crate::typechecking::ty::strip_readonly(ty) {
+            Ty::Con(name) => {
+                let key = if self.checker.enum_variants(name).is_some() && !common::is_builtin_option_enum(name) && !common::is_builtin_result_enum(name) {
+                    self.checker.registry_enum_key(name)
+                } else if let Some(key) = self.checker.resolve_class_key(name) {
+                    key
+                } else {
+                    return false;
+                };
+                key.rsplit_once("::").map_or("", |(module, _)| module) == self.namespace
+            }
+            Ty::App(head, args) => self.ty_declared_here(head) || args.iter().any(|a| self.ty_declared_here(a)),
+            Ty::Tuple(items) => items.iter().any(|a| self.ty_declared_here(a)),
+            _ => false,
         }
     }
 
