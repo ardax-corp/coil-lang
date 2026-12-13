@@ -390,7 +390,10 @@ native code reloads its words.
   a callback and run it during a later call, `may_call_back`), every direct extern call goes through a trampoline
   per call shape, `coil_cb_call_<k>`: it calls `coil_native_cb_enter` (which makes
   this thread's context the one a callback runs on), calls C, and then
-  `coil_native_cb_leave`, which reports a panic in a callback as the call's. The
+  `coil_native_cb_leave`, which reports a panic in a callback as the call's. An extern
+  call the runtime makes (one that is not direct: a struct with a lent field, say)
+  sets the same context around it in `coil_native_ffi`, so a callback's native thunk
+  runs on the caller's driver there too (#3312), not on the foreign runtime below. The
   shape carries the special parameters (a struct copied onto the stack,
   `StructArgument`, and a struct result's hidden pointer, `StructReturn`), which the
   trampoline forwards as they are. A buffer argument there is a copy

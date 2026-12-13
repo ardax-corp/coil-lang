@@ -3606,7 +3606,16 @@ impl Drop for GenFiber {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_ffi(ctx: *mut NativeCtx, op: u64, operand: u64, args: *const u64, n: u64) -> u64 {
     let ffi = unsafe { (*ctx).host.ffi };
-    unsafe { host_on_machine(ctx, ffi, op, operand, args, n) }
+    if op as u8 != common::FFI_OP_CALL {
+        return unsafe { host_on_machine(ctx, ffi, op, operand, args, n) };
+    }
+    // A C callback during the call (a native thunk's) runs in this call's
+    // context, as in a direct call's trampoline (#3312); the runtime's call
+    // saves and reports the driver's panic flag itself.
+    let prev = CB_CTX.replace(ctx);
+    let r = unsafe { host_on_machine(ctx, ffi, op, operand, args, n) };
+    CB_CTX.set(prev);
+    r
 }
 
 /// How a direct extern call passes an argument ([`coil_native_ffi_arg`]).
