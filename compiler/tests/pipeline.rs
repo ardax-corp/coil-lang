@@ -1126,7 +1126,7 @@ fn example_ffi_parallel_readers_see_complete_libsum() {
         };
         assert!(first.len() >= 256, "truncated libsum");
         for result in results {
-            assert_eq!(result.unwrap(), first);
+            assert!(result.unwrap() == first, "libsum changed while being read");
         }
     });
 }
