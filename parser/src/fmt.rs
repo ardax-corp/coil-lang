@@ -1700,13 +1700,25 @@ impl<'s> Formatter<'s> {
             Expression::Statement(s) => self.fmt_statement_line(s),
             other => {
                 let tail = is_last && !self.src.is_empty() && !self.semicolon_after(item.0);
-                let semi = stmt_needs_semicolon(other) && !tail;
+                let semi = stmt_needs_semicolon(other) && !tail && !self.closes_with_brace(item.0);
                 self.with_trailing(usize::from(semi), |f| f.fmt_expression(other));
                 if semi {
                     self.push_str(";");
                 }
             }
         }
+    }
+
+    /// Whether the source of the node at `span` ends with `}` and no `;`
+    /// follows: an item (`fn`, `class`, `extern "c" { … }`) in a `comptime
+    /// if` body, which takes none, or a block-like statement written
+    /// without one. Gaining a `;` would not parse in the first case.
+    fn closes_with_brace(&self, span: SimpleSpan) -> bool {
+        if self.src.is_empty() || self.semicolon_after(span) {
+            return false;
+        }
+        let end = self.content_end(span);
+        end > 0 && self.src.as_bytes().get(end - 1) == Some(&b'}')
     }
 
     /// Whether the source has a `;` ending the node at `span`.
@@ -3256,7 +3268,7 @@ mod tests {
     /// `;` after the block's `}`.
     #[test]
     fn comptime_if_keeps_extern_items() {
-        let src = "comptime if target::os() == \"linux\" {\n    extern struct P {\n        x: int32,\n    };\n\n    extern \"c\" {\n        fn labs(int x) -> int;\n    }\n\n    fn f() -> int {\n        return labs(-1);\n    }\n} else {\n    fn f() -> int {\n        return 1;\n    }\n}\n";
+        let src = "comptime if target::os() == \"linux\" {\n    extern struct P {\n        x: int32,\n    };\n\n    extern \"c\" {\n        fn labs(int x) -> int;\n    }\n\n    fn s() -> string {\n        return \"/\";\n    }\n\n    // A note.\n    fn f() -> int {\n        return labs(-1);\n    }\n} else {\n    fn f() -> int {\n        return 1;\n    }\n}\n";
         assert_eq!(format_source(src).unwrap(), src);
         round_trip(src);
     }
