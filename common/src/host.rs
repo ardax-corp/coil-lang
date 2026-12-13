@@ -655,6 +655,7 @@ pub const KEY_EQ_STRING: i64 = 2;
 /// nothing, with the derived `Eq`): each value is its variant's one
 /// object in a heap, so the same word is equal and two words of separate
 /// heaps compare their tags.
+/// Archive 8.56.
 pub const KEY_EQ_TAG: i64 = 3;
 
 /// `map_word_mode`: the type's value is not one word in a `Vec` (a lane or
