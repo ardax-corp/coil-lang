@@ -30,6 +30,22 @@ struct Capture {
 
 thread_local! {
     static NATIVE_CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+    /// The memory strategy [`take_native_capture`] finishes bodies for
+    /// ([`set_native_memory`]).
+    static NATIVE_MEMORY: std::cell::Cell<common::MemoryStrategy> = const { std::cell::Cell::new(common::MemoryStrategy::Counting) };
+}
+
+/// The memory strategy the program's bodies are compiled for (`--memory`):
+/// its capabilities decide whether [`take_native_capture`] inserts count
+/// operations and reuse. Compile-time evaluation ([`peek_native_capture`])
+/// always counts, as the compiler's own heap does.
+pub fn set_native_memory(memory: common::MemoryStrategy) {
+    NATIVE_MEMORY.with(|m| m.set(memory));
+}
+
+/// The strategy [`set_native_memory`] set on this thread.
+pub fn native_memory() -> common::MemoryStrategy {
+    NATIVE_MEMORY.with(std::cell::Cell::get)
 }
 
 /// Start capturing for a backend that optimizes (drops an earlier capture).
@@ -63,7 +79,7 @@ pub(crate) fn capture_open() -> bool {
 /// End the capture and return its bodies.
 pub fn take_native_capture() -> Vec<NativeBody> {
     let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).map(|c| (c.bodies, c.raw)).unwrap_or_default();
-    finished(bodies, raw)
+    finished(bodies, raw, native_memory())
 }
 
 /// The bodies captured so far, as [`take_native_capture`] would return
@@ -71,13 +87,14 @@ pub fn take_native_capture() -> Vec<NativeBody> {
 /// middle of a compile.
 pub fn peek_native_capture() -> Vec<NativeBody> {
     let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow().as_ref().map(|c| (c.bodies.clone(), c.raw))).unwrap_or_default();
-    finished(bodies, raw)
+    finished(bodies, raw, common::MemoryStrategy::Counting)
 }
 
 /// `bodies` as an engine runs them. A raw capture keeps every call's
 /// one-word result object; an optimized one passes and returns small
-/// objects of immediates in registers ([`super::wide_ret`]).
-fn finished(mut bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
+/// objects of immediates in registers ([`super::wide_ret`]). A `memory`
+/// strategy that keeps no counts gets no count operations and no reuse.
+fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrategy) -> Vec<NativeBody> {
     if !raw {
         super::wide_ret::wide_call_twins(&mut bodies);
         super::generator_protocol::specialize(&mut bodies);
@@ -85,8 +102,10 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
     super::native_expand::apply_all(bodies.iter_mut().map(|b| &mut b.mir));
     // Frames own their words (reference counts plan step 4); a tail call
     // enters its callee's twin that owns its parameters.
-    let owning = super::rc_insert::owning_tail_twins(&mut bodies);
-    super::rc_insert::insert_rc_all(bodies.iter_mut().map(|b| (b.entry, &mut b.mir)), &owning);
+    if memory.counts() {
+        let owning = super::rc_insert::owning_tail_twins(&mut bodies);
+        super::rc_insert::insert_rc_all(bodies.iter_mut().map(|b| (b.entry, &mut b.mir)), &owning);
+    }
     // Read by the count insertion only, and not in the archive: a cleanup
     // pad's too.
     for body in &mut bodies {
@@ -97,7 +116,7 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
         }
     }
     // A dead enum's slot goes to the enum built next to its death.
-    for body in &mut bodies {
+    for body in bodies.iter_mut().filter(|_| memory.counts()) {
         super::rc_reuse::insert_reuse(&mut body.mir);
     }
     for body in &bodies {
@@ -125,10 +144,12 @@ impl ComptimeCapture {
         Self { owner }
     }
 
-    /// End the capture and return its bodies.
+    /// End the capture and return its bodies, counted: compile-time
+    /// evaluation runs on the compiler's heap, which counts.
     pub fn take(mut self) -> Vec<NativeBody> {
         self.owner = false;
-        take_native_capture()
+        let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).map(|c| (c.bodies, c.raw)).unwrap_or_default();
+        finished(bodies, raw, common::MemoryStrategy::Counting)
     }
 }
 

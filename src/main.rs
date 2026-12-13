@@ -233,6 +233,7 @@ fn cache_options(cli: &CliArgs) -> Option<String> {
             cli.fold_calls,
             cli.early_free.map(compiler::EarlyFree::compiles),
             cli.auto_par,
+            cli.memory,
             &cli.host_grants,
             &cli.module_roots,
             (cli.log_json, cli.log_lsp),
@@ -661,6 +662,7 @@ fn run_cached(pipeline: &mut Pipeline, filename: &str, loaded: &LoadedArchive) {
             struct_layouts: &loaded.struct_layouts,
             class_word_kinds: loaded.class_word_kinds.clone(),
             static_word_kinds: loaded.static_word_kinds.clone(),
+            memory: loaded.memory,
         },
         Some(entry.as_path()),
     );
@@ -712,6 +714,11 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str) {
             pipeline,
             ErrorCode::IoError,
             format!("archive `{archive}` is corrupt or from an older coil: rebuild it"),
+        ),
+        Err(LoadErr::Memory(code)) => fail_and_exit(
+            pipeline,
+            ErrorCode::ArchiveVersionMismatch,
+            format!("archive `{archive}` was compiled for a memory strategy (code {code}) this runtime does not know: rebuild it"),
         ),
         Err(LoadErr::Version(v)) => fail_and_exit(
             pipeline,
@@ -941,6 +948,9 @@ fn main() {
             }
             if let Some(on) = cli.auto_par {
                 pipeline.set_auto_par(on);
+            }
+            if let Some(memory) = cli.memory {
+                pipeline.set_memory(memory);
             }
             if cli.opt_stats || cli.opt_stats_json {
                 pipeline.set_collect_opt_stats(true);

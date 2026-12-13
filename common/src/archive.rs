@@ -16,7 +16,7 @@ use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 pub const ARCHIVE_MAJOR: u16 = 8;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 57;
+pub const ARCHIVE_MINOR: u16 = 58;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -487,6 +487,9 @@ pub struct ArchivedProgram {
     /// Each function's named locals, for a native debugger
     /// (`crate::ProgramDebug::fn_locals`).
     pub fn_locals: Vec<crate::debug::FnDebugLocals>,
+    /// The memory strategy the bodies were compiled for
+    /// ([`crate::MemoryStrategy::code`]); the runtime runs them under it.
+    pub memory: u8,
 }
 
 /// An `extern fn` as an archive keeps it ([`crate::ExportedFn`]).
@@ -649,6 +652,7 @@ mod tests {
             native_mir: vec![1, 2],
             exports: Vec::new(),
             fn_locals: Vec::new(),
+            memory: 0,
         };
         rkyv::to_bytes::<rkyv::rancor::Error>(&p).unwrap().to_vec()
     }

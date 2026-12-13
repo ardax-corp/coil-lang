@@ -58,6 +58,7 @@ pub fn thread_program(pipeline: &Pipeline, program: CompiledProgram<'_>) -> Thre
         debug: program.debug,
         class_word_kinds: machine::class_kind_table(&pipeline.class_word_kinds()),
         static_word_kinds: Arc::new(pipeline.static_word_kinds()),
+        memory: pipeline.memory(),
     }
 }
 
@@ -104,6 +105,8 @@ pub struct CachedProgram<'a> {
     pub struct_layouts: &'a [common::CStructLayout],
     pub class_word_kinds: Vec<common::ClassWordKinds>,
     pub static_word_kinds: Vec<u8>,
+    /// The strategy the archive's code was compiled for.
+    pub memory: common::MemoryStrategy,
 }
 
 /// Run a cached program from `main` as [`execute_pipeline`] runs a fresh
@@ -121,6 +124,7 @@ pub fn execute_cached(pipeline: &Pipeline, program: CachedProgram<'_>, entry: Op
             debug: program.debug,
             class_word_kinds: machine::class_kind_table(&program.class_word_kinds),
             static_word_kinds: Arc::new(program.static_word_kinds),
+            memory: program.memory,
         },
         start,
     )

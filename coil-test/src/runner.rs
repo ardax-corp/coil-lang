@@ -66,6 +66,8 @@ pub struct TestOptions {
     pub early_free: Option<compiler::EarlyFree>,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
+    /// `--memory rc|none`; `None` counts.
+    pub memory: Option<compiler::MemoryStrategy>,
     /// `--contract-runs`: calls per generated contract test (0: none).
     pub contract_runs: u32,
     pub grants: HostGrants,
@@ -1165,6 +1167,9 @@ fn run_pipeline(config: &ReportConfig, options: &TestOptions, reporter: Box<dyn 
     if let Some(on) = options.auto_par {
         pipeline.set_auto_par(on);
     }
+    // Every file sets it: the strategy is this thread's, and the thread
+    // compiles other files too.
+    pipeline.set_memory(options.memory.unwrap_or_default());
     pipeline.set_host_grants(options.grants.clone());
     // Same search path CI passes with `--root`: examples and a sibling
     // coil-stdlib checkout, when those directories exist.

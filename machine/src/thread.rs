@@ -160,6 +160,9 @@ pub struct ThreadProgram {
     pub class_word_kinds: Arc<Vec<Box<[u8]>>>,
     /// Per static slot word kind (`common::WORD_*`); empty = all ambiguous.
     pub static_word_kinds: Arc<Vec<u8>>,
+    /// The memory strategy the program's code was compiled for: the heaps
+    /// keep and free what it asks ([`crate::memory::Heap::set_memory`]).
+    pub memory: common::MemoryStrategy,
 }
 
 /// Why a `thread` native failed, before it is reported as the module's

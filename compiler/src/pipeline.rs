@@ -169,6 +169,8 @@ pub struct Pipeline {
     hir_inline: Option<bool>,
     /// `--early-free on|off`; `None` follows the opt level.
     early_free: Option<bool>,
+    /// `--memory`: the strategy the program's bodies are compiled for.
+    memory: common::MemoryStrategy,
     /// Host/test `dload` grants (stem + file to hash). Not set from CLI flags.
     extra_dload_grants: Vec<(String, PathBuf)>,
     /// Host/test extra stems with no lock hash (`set_dload_allowlist`).
@@ -281,7 +283,7 @@ impl Pipeline {
             if let Some(on) = self.hir_inline {
                 c.set_hir_inline(on);
             }
-            if let Some(on) = self.early_free {
+            if let Some(on) = self.early_free_setting() {
                 c.set_early_free(on);
             }
             c.set_include_tests(self.include_tests);
@@ -664,6 +666,7 @@ impl Pipeline {
             par_loop_grain_cap: None,
             hir_inline: None,
             early_free: None,
+            memory: common::MemoryStrategy::Counting,
             extra_dload_grants: Vec::new(),
             extra_dload_stems: Vec::new(),
             host_grants: HostGrants::deny_all(),
@@ -2131,6 +2134,32 @@ impl Pipeline {
         }
     }
 
+    /// Compile the program for `memory` (`--memory`): the bodies this
+    /// thread's capture hands over ([`crate::mir::take_native_capture`]) get
+    /// the ownership events its capabilities ask for, and the archive
+    /// records it for the runtime.
+    pub fn set_memory(&mut self, memory: common::MemoryStrategy) {
+        self.memory = memory;
+        crate::mir::set_native_memory(memory);
+        if let Some(on) = self.early_free_setting()
+            && self.compiler.get().is_some()
+        {
+            self.compiler_lazy_mut().set_early_free(on);
+        }
+    }
+
+    /// The early frees `--early-free` asks for; with none asked, a strategy
+    /// that counts nothing turns them on at every level: a scope's end is
+    /// then the only place a `drop` runs.
+    fn early_free_setting(&self) -> Option<bool> {
+        self.early_free.or((!self.memory.counts()).then_some(true))
+    }
+
+    /// The strategy [`Self::set_memory`] set (counting by default).
+    pub fn memory(&self) -> common::MemoryStrategy {
+        self.memory
+    }
+
     pub fn set_opt_level(&mut self, level: crate::OptLevel) {
         self.opt_level = level;
         if self.compiler.get().is_some() {
@@ -2243,6 +2272,7 @@ impl Pipeline {
             main: self.main_offset(),
             exports: self.exports().iter().filter_map(common::ArchivedExport::new).collect(),
             fn_locals: Vec::new(),
+            memory: self.memory.code(),
         };
         program.set_debug(debug, self.debug_level());
         program

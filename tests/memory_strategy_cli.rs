@@ -1,0 +1,112 @@
+//! `--memory rc|none` (docs/internals/memory-strategy.md, step 0): the
+//! strategy's capabilities decide which ownership events the compiler
+//! lowers, the archive records the strategy, and the runtime runs the
+//! program under it.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn coil_bin() -> String {
+    std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)")
+}
+
+fn ensure_coil_dissect() {
+    // Once per test binary: tests run in parallel, and a second
+    // `cargo build` can relink the helper while another test runs it
+    // (#2116).
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    BUILT.call_once(|| {
+        let coil = PathBuf::from(coil_bin());
+        let helper = coil_cli::sibling_bin(&coil, "coil-dissect");
+        let release: &[&str] = match coil.parent().and_then(Path::file_name) {
+            Some(dir) if dir == "release" => &["--release"],
+            _ => &[],
+        };
+        let status = Command::new("cargo")
+            .args(["build", "-q", "-p", "coil-dissect"])
+            .args(release)
+            .status()
+            .expect("spawn cargo build -p coil-dissect");
+        assert!(status.success() && helper.is_file(), "coil-dissect missing at {}", helper.display());
+    });
+}
+
+/// A directory of this test's own, holding the program.
+fn program(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("coil-memory-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("memory_strategy.coil");
+    std::fs::write(&file, include_str!("memory_strategy.coil.in")).expect("write source");
+    file
+}
+
+fn coil(args: &[&std::ffi::OsStr]) -> Output {
+    let mut cmd = Command::new(coil_bin());
+    cmd.args(args).arg("--no-build-cache");
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.output().expect("spawn coil")
+}
+
+fn ok(out: Output, what: &str) -> String {
+    assert!(out.status.success(), "{what}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `rc.inc` / `rc.dec` lines `coil dissect` prints for `flags`.
+fn count_ops(file: &Path, flags: &[&str]) -> usize {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["dissect".as_ref()];
+    args.extend(flags.iter().map(std::ffi::OsStr::new));
+    args.push(file.as_os_str());
+    let text = ok(coil(&args), &format!("dissect {flags:?}"));
+    text.lines().filter(|l| l.contains("= rc.inc") || l.contains("= rc.dec")).count()
+}
+
+#[test]
+fn count_ops_follow_the_strategy() {
+    ensure_coil_dissect();
+    let file = program("dissect");
+    assert!(count_ops(&file, &[]) > 0, "counting is the default");
+    assert!(count_ops(&file, &["--memory", "rc"]) > 0);
+    assert_eq!(count_ops(&file, &["--memory", "none"]), 0, "none counts nothing");
+}
+
+#[test]
+fn none_prints_what_rc_prints() {
+    let file = program("run");
+    let file = file.as_os_str();
+    let rc = ok(coil(&[file]), "rc");
+    assert!(rc.contains("open 1\ndrop 1\nopen 2\ndrop 2\ndrops 2\n"), "{rc}");
+    for flags in [&["--memory", "none"][..], &["--memory", "none", "-O0"], &["--memory", "none", "--mir"]] {
+        let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
+        args.push(file);
+        assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
+    }
+}
+
+#[test]
+fn an_archive_runs_under_its_strategy() {
+    let file = program("archive");
+    let rc = ok(coil(&[file.as_os_str()]), "rc");
+    let archive = file.with_extension("ccoil");
+    let compile: [&std::ffi::OsStr; 6] =
+        ["compile".as_ref(), "--memory".as_ref(), "none".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()];
+    ok(coil(&compile), "compile --memory none");
+    let bytes = std::fs::read(&archive).expect("read archive");
+    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+    assert_eq!(loaded.memory, compiler::MemoryStrategy::NoFree);
+    // `coil run` takes no `--root`: the archive holds every module.
+    let run = Command::new(coil_bin()).arg("run").arg(&archive).output().expect("spawn coil run");
+    assert_eq!(ok(run, "run"), rc);
+}
+
+#[test]
+fn memory_rejects_other_values() {
+    let file = program("reject");
+    let out = coil(&["--memory".as_ref(), "gc".as_ref(), file.as_os_str()]);
+    assert!(!out.status.success(), "--memory gc must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--memory"), "stderr={err}");
+}

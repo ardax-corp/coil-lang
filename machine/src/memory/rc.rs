@@ -196,6 +196,23 @@ impl Heap {
         self.rc_on && self.finalizer_types.is_empty() && self.rc_due.is_empty()
     }
 
+    /// Run the program's code under `memory`: counts are kept when its
+    /// code counts, and objects are freed when it frees. Every heap that
+    /// runs the program's code takes the program's strategy, and a heap made
+    /// from this one ([`Self::emptied`]) keeps it.
+    pub fn set_memory(&mut self, memory: common::MemoryStrategy) {
+        self.memory = memory;
+        self.rc_on = memory.counts();
+        self.rc_frees = memory.frees();
+        self.sync_free_gate();
+    }
+
+    /// The strategy [`Self::set_memory`] set (counting by default).
+    #[inline]
+    pub fn memory(&self) -> common::MemoryStrategy {
+        self.memory
+    }
+
     /// Keep counts in this heap, or not (tests that count by hand).
     pub fn set_rc_counting(&mut self, on: bool) {
         self.rc_on = on;

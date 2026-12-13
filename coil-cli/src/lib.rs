@@ -20,6 +20,9 @@ pub enum LoadErr {
     Missing,
     Corrupt,
     Version(u32),
+    /// The archive's code was compiled for a memory strategy (its code)
+    /// this runtime does not know.
+    Memory(u8),
 }
 
 /// Owned archive payload restored by CLI and packaged execute.
@@ -38,6 +41,8 @@ pub struct LoadedArchive {
     pub native_mir: Vec<u8>,
     /// The program's `extern fn`s.
     pub exports: Vec<common::ArchivedExport>,
+    /// The memory strategy its code was compiled for.
+    pub memory: common::MemoryStrategy,
 }
 
 /// Deserialize an `ArchivedProgram` blob (from `.ccoil` or an embedded slice).
@@ -57,8 +62,12 @@ fn decode_archive(buffer: &[u8]) -> Result<LoadedArchive, LoadErr> {
         ArchiveDecodeError::Corrupt => LoadErr::Corrupt,
         ArchiveDecodeError::Version(v) => LoadErr::Version(v),
     })?;
+    // Code compiled for a strategy this runtime does not know would run
+    // under the wrong one: refused.
+    let memory = common::MemoryStrategy::from_code(program.memory).ok_or(LoadErr::Memory(program.memory))?;
     let debug = program.debug_bundle();
     Ok(LoadedArchive {
+        memory,
         constants: program.constants,
         strings: program.strings,
         static_slots: program.static_slot_count,
@@ -116,6 +125,7 @@ fn program_start(
         debug: loaded.debug.clone(),
         class_word_kinds: machine::class_kind_table(&loaded.class_word_kinds),
         static_word_kinds: std::sync::Arc::new(loaded.static_word_kinds.clone()),
+        memory: loaded.memory,
     });
     let start = machine::NativeStart {
         base_dir,

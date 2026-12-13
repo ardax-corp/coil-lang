@@ -276,6 +276,7 @@ impl Launch {
             debug: pipeline.program_debug_full(),
             class_word_kinds: machine::class_kind_table(&pipeline.class_word_kinds()),
             static_word_kinds: Arc::new(pipeline.static_word_kinds()),
+            memory: pipeline.memory(),
         });
         let mut gate = machine::DloadGate::from_consumer_trusted(&pipeline.dload_native_pins(), pipeline.dload_trusted_stems());
         for stem in pipeline.extra_dload_stems() {

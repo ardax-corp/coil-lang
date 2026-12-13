@@ -109,6 +109,8 @@ pub(crate) struct CliArgs {
     pub mir: bool,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
+    /// `--memory rc|none`; `None` counts.
+    pub memory: Option<compiler::MemoryStrategy>,
     pub opt_stats: bool,
     pub opt_stats_json: bool,
     /// Reuse and fill the build cache (off with `--no-build-cache`).
@@ -488,6 +490,7 @@ fn parse_coil_args(args: &[String]) -> Result<CliArgs, String> {
             cow_report: false,
             mir: false,
             auto_par: None,
+            memory: None,
             opt_stats: false,
             opt_stats_json: false,
             build_cache: false,
@@ -553,6 +556,7 @@ fn cli_from(
         cow_report: false,
         mir: false,
         auto_par: opt.auto_par,
+        memory: opt.memory,
         opt_stats: profile.opt_stats,
         opt_stats_json: profile.opt_stats_json,
         build_cache: !profile.no_build_cache,

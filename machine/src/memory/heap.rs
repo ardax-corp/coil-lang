@@ -250,6 +250,8 @@ pub struct Heap {
     rc_on: bool,
     /// A count that reaches zero frees its object ([`Self::set_rc_frees`]).
     rc_frees: bool,
+    /// The program's memory strategy ([`Self::set_memory`]).
+    memory: common::MemoryStrategy,
     /// Non-zero while native code may free a string inline when its count
     /// reaches zero ([`super::string_free`]): counts are kept and free,
     /// inline allocation's gate is open, and no host-side zero waits in
@@ -336,6 +338,7 @@ impl Default for Heap {
             freed_early: false,
             rc_on: true,
             rc_frees: true,
+            memory: common::MemoryStrategy::Counting,
             rc_pending: std::cell::RefCell::new(Vec::new()),
             free_gate: Cell::new(0),
             rc_stack: Vec::new(),
@@ -1311,6 +1314,7 @@ impl Heap {
         let mut heap = Self::default();
         heap.set_nursery(self.nursery);
         heap.set_byte_cap(self.byte_cap);
+        heap.memory = self.memory;
         heap.rc_on = self.rc_on;
         heap.rc_frees = self.rc_frees;
         heap.sync_free_gate();
