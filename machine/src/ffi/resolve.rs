@@ -248,9 +248,11 @@ pub fn resolve_library(
     }
     // `extern "CoreServices"`, `extern "kernel32"`: a library the system
     // ships, from where the system keeps it (never found by search, so no
-    // file beside the program can stand in for it). The same grant.
+    // file beside the program can stand in for it). The same grant. Only
+    // the bare name an `extern` block gives: a path to such a file (say
+    // `C:\Windows\System32\kernel32.dll`) is a dload, which the gate refuses.
     #[cfg(not(target_family = "wasm"))]
-    if let Some(lib) = common::system_library(name).or_else(|| common::system_library(&dload_request_stem(name))) {
+    if let Some(lib) = common::system_library(name).filter(|_| !name.contains(['/', '\\'])) {
         return system_library(name, lib).map(Arc::new);
     }
     let stem = gate.check_request(name)?;
