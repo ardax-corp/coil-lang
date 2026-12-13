@@ -118,11 +118,9 @@ pinned register, sets it to its `ctx` argument for the call of the body and puts
 it back after; a cleanup pad (whose signature is an entry's) does the same around
 its own body.
 
-Cranelift is patched for this (`third_party/cranelift-codegen`, see its README): a
-load or store off the pinned register addresses it directly instead of copying it
-into a temporary first, so the stack check at each entry is `cmp 8(%r15)` against
-`rsp` and the bail test after each call `mov (%r15)` and a branch. Upstream
-Cranelift copies the register on every read of the context.
+Coil enables the pinned register through upstream Cranelift's
+`enable_pinned_reg` setting. The backend may copy the pointer into a
+temporary when addressing a field of the context.
 
 A loop keeps its values in registers only if nothing in it clobbers them, and a
 call into the runtime clobbers every caller-saved register even on a path that
@@ -130,10 +128,9 @@ never runs. Each call to a runtime helper in a cold block of a loop (a free, a s
 push, a bounds or error path) therefore goes through a per-helper wrapper,
 `coil_quiet_<helper>`, with `CallConv::PreserveAll`: the wrapper saves what the
 helper clobbers, and only when the cold path runs; the helper's word comes back
-through a stack slot (`quiet_cold_calls`). A stack slot's address is
-rematerialized in each block (the patch's `remat.isle` rule) rather than held
-across the loop, and a string parameter that the body reads bytes of gets its
-byte view once on entry and keeps it, since a string's bytes never move.
+through a stack slot (`quiet_cold_calls`). A string parameter whose bytes
+the body reads gets its byte view once on entry and keeps it, since a
+string's bytes never move.
 
 `machine::native` holds the table of entries. `NativeCtx` is the state native code
 and the runtime share, read at fixed offsets.
