@@ -1,0 +1,8 @@
+// @expected E0414 — `--allow-memory MODULE` grants that module and the ones
+// under it only: the entry module is not `allocator`.
+// @flags --allow-memory allocator
+use mem::raw::store64;
+
+fn main() {
+    store64(0, 1);
+}

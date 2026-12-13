@@ -52,6 +52,16 @@ the default build stays identical to `main` until a program picks another strate
    given back when they end, so a program that forks many heaps (auto-par)
    can run out of heap ids.
 1. Raw memory intrinsics and the `#[no_alloc]` checker.
+   Raw memory done (archive 8.59): the virtual module `mem::raw` has
+   `load8` / `load16` / `load32` / `load64`, `store8` to `store64`, `cas64`,
+   `fetch_add64` (sequentially consistent, on an aligned word) and `copy`
+   (`memmove`), each on an address held as an `int`. They are host natives
+   269 to 279 (`machine/src/raw_mem.rs` for the interpreter); native code
+   lowers all but `copy` to the instruction (`Lower::lower_raw_mem`). A
+   module that names `mem::raw` needs `--allow-memory` (every module) or
+   `--allow-memory MODULE` (that module and the modules under it), the grant
+   of decision 3, outside `--allow-all`. Memory comes from `extern "c"`
+   (`mmap`, `malloc`) under `--allow-libc`.
 2. `mem::Strategy` trait, `#[memory(...)]` registration, `coil.toml` key via
    spool, `region { }` with `#[memory(X)]`, library grants; runtime natives
    through a strategy table.
