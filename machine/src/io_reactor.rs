@@ -632,6 +632,22 @@ mod tests {
         drop(w);
     }
 
+    /// A zero timeout still looks once: ready input is reported, not
+    /// `TimedOut` (`io::wait_fd(fd, 0)` as a non-blocking check).
+    #[test]
+    fn wait_fd_helping_zero_timeout_sees_ready_data() {
+        let (r, mut w) = tcp_pair();
+        w.write_all(b"x").expect("write");
+        let io = IoReactor::new();
+        // Let the byte arrive before the zero-time look.
+        io.wait_fd(wait_of(&r), Interest::Readable, Some(Duration::from_secs(5)))
+            .expect("socket with data should be readable");
+        io.wait_fd_helping(wait_of(&r), Interest::Readable, Some(Duration::ZERO), || {})
+            .expect("a zero timeout must still see ready data");
+        drop(r);
+        drop(w);
+    }
+
     #[test]
     fn wait_fd_helping_invokes_help_until_timeout() {
         let (r, w) = tcp_pair();
