@@ -77,6 +77,7 @@ pub mod native_expand;
 pub use frame_words::{allocates, barrier_pairs, heap_word, is_generator, numeric, opaque_words, pointer_words, root_handles, scalar, ty_of, used_params, word_kind, maybe_obj_words};
 pub(crate) use native_capture::capture_open;
 pub use native_capture::{ComptimeCapture, ConstArg, ConstCall, ConstResult, NativeBody, VectorOp, ffi_use, capture_const_calls, replace_const_calls, capture_native_bodies, vector_op, peek_native_capture, start_native_capture, start_raw_capture, take_native_capture, without_native_capture, set_native_memory, native_memory};
+pub(crate) use native_capture::finish_for_check;
 pub use instcombine::{instcombine, };
 pub use licm::{licm, mark_frozen_arrays, spin_headers};
 pub use cow_motion::{dedup_cow_checks, drop_read_only_uniques, hoist_cow_checks};

@@ -128,6 +128,13 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
     bodies
 }
 
+/// `bodies` as lowered, finished for `memory` as [`take_native_capture`]
+/// finishes an optimized capture's, without the MIR passes: what the
+/// `#[no_alloc]` check reads, the same at every optimization level.
+pub(crate) fn finish_for_check(bodies: Vec<NativeBody>, memory: common::MemoryStrategy) -> Vec<NativeBody> {
+    finished(bodies, false, memory)
+}
+
 /// A raw capture for compile-time evaluation, closed when this drops, so a
 /// compile that fails or panics leaves none open. With a capture already
 /// open this does nothing, and evaluation reads that one.

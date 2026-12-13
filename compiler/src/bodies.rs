@@ -18,6 +18,8 @@ pub struct Body {
     pub mir: Option<Box<crate::mir::MirFunc>>,
     /// Why it did not lower (`--opt-stats`).
     pub mir_why: Option<String>,
+    /// `#[no_alloc]`: the function's location, where its check reports.
+    pub no_alloc: Option<common::DebugLoc>,
 }
 
 /// The bodies compiled so far. Each takes a position as it starts; the
@@ -81,7 +83,7 @@ impl BodyTable {
     }
 
     pub fn record(&mut self, name: impl Into<String>, entry: Option<Label>) {
-        self.bodies.push(Body { name: name.into(), entry, mir: None, mir_why: None });
+        self.bodies.push(Body { name: name.into(), entry, mir: None, mir_why: None, no_alloc: None });
     }
 
     /// Attach the MIR of the last recorded body.
@@ -92,6 +94,12 @@ impl BodyTable {
     }
 
     /// Record why the last recorded body did not lower.
+    pub fn set_last_no_alloc(&mut self, loc: common::DebugLoc) {
+        if let Some(body) = self.bodies.last_mut() {
+            body.no_alloc = Some(loc);
+        }
+    }
+
     pub fn set_last_mir_why(&mut self, why: String) {
         if let Some(body) = self.bodies.last_mut() {
             body.mir_why = Some(why);

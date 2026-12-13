@@ -741,7 +741,30 @@ impl Pipeline {
             return true;
         }
         for v in found {
-            let rel = PathBuf::from(&v.file);
+            self.emit_located(&v.file, v.message());
+        }
+        self.failed = true;
+        false
+    }
+
+    /// The `#[no_alloc]` check (`codegen/no_alloc.rs`) over the linked
+    /// bodies, for the build's memory strategy. `false` when it refused.
+    fn check_no_alloc(&mut self) -> bool {
+        let found = self.compiler_lazy_mut().take_no_alloc_violations();
+        if found.is_empty() {
+            return true;
+        }
+        for v in found {
+            self.emit_located(&v.file, v.message());
+        }
+        self.failed = true;
+        false
+    }
+
+    /// Emit `message`, located in `file` as codegen recorded it.
+    fn emit_located(&mut self, file: &str, message: Message) {
+        {
+            let rel = PathBuf::from(file);
             let path = if rel.is_absolute() || self.ast_cache.get(&rel).is_some() {
                 rel.clone()
             } else {
@@ -756,11 +779,9 @@ impl Pipeline {
                 .or_else(|| std::fs::read_to_string(&path).ok())
                 .unwrap_or_default();
             let file_id = self.sink.register_source(&path, &src);
-            self.compiler_lazy_mut().push_message(v.message());
+            self.compiler_lazy_mut().push_message(message);
             self.emit_new_messages_for(file_id, &path);
         }
-        self.failed = true;
-        false
     }
 
     /// Emit compiler messages that have not yet been forwarded to the sink.
@@ -2017,8 +2038,10 @@ impl Pipeline {
         // Link every module's bodies once: tree-shake and resolve labels.
         self.step(CompileStep::Link);
         self.compiler_lazy_mut().finalize_bodies();
+        if !self.check_no_alloc() {
+            return Err(CompileFail);
+        }
         self.compute_consts(None);
-
 
         // Warnings are kept for callers to inspect; only hard errors fail.
         if self.had_errors() {

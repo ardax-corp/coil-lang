@@ -1904,6 +1904,9 @@ impl Compiler {
         if let Some(why) = self.hir_mir_why.take() {
             self.bodies.set_last_mir_why(why);
         }
+        if let Some(loc) = self.hir_no_alloc.take() {
+            self.bodies.set_last_no_alloc(loc);
+        }
     }
 
     /// `hir` lowered straight to MIR, when this phase covers it: plain
@@ -1926,6 +1929,7 @@ impl Compiler {
     fn hir_lower_mir_in(&mut self, hir: &HirBody, emit: &HirEmit, dict_params: bool) -> Option<crate::mir::MirFunc> {
         // What is decided over the whole body before it lowers: the values
         // it packs, the residue lint, and whether it reads a dictionary.
+        self.hir_no_alloc = hir.no_alloc.then(|| self.loc_from_span(SimpleSpan::from(hir.span.0..hir.span.1)));
         let reach = self.hir_mir_reach(hir, emit);
         let mut packs = self.hir_mir_packs(hir, emit, &reach);
         packs.unit_fns = self.hir_mir_unit_fns(hir, &reach);
@@ -4448,6 +4452,7 @@ impl Compiler {
             stated_escape: body.stated_escape.clone(),
             hints: body.hints,
             realtime: body.realtime,
+            no_alloc: body.no_alloc,
             contract_spans: body.contract_spans.clone(),
             locals: body
                 .locals
