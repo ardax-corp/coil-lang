@@ -1,0 +1,13 @@
+// @expected E0119 — a local that shadows a top-level function can have captures.
+use thread::{channel, send};
+
+fn job(int n) -> int {
+    return n + 1;
+}
+
+fn main() {
+    let (tx, rx) = channel()?;
+    let delta = 2;
+    let job = fn (int n) use (delta) => n + delta;
+    let _ = send(tx, job);
+}

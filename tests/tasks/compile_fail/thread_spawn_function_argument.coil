@@ -1,0 +1,11 @@
+// @expected E0119 — passing a closure as data is different from spawning it.
+use thread::spawn;
+
+fn run(fn(int) -> int f) -> int {
+    return f(1);
+}
+
+fn main() {
+    let delta = 2;
+    let _ = spawn(run, fn (int n) use (delta) => n + delta);
+}
