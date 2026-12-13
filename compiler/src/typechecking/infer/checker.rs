@@ -1427,8 +1427,12 @@ impl Checker {
     /// Only the declaration itself proves that a function value has no
     /// environment to copy. A local of exactly the same type can shadow it.
     fn transferable_function(&self, name: &str) -> bool {
-        let globals = if self.lambda_uncaptured_outer.is_some() { 0 } else { self.module_frame };
-        self.env.lookup_frame(name) == Some(globals)
+        let global = if self.lambda_uncaptured_outer.is_some() {
+            self.env.lookup_frame(name) == Some(0) && self.env.is_rebound_global(name)
+        } else {
+            self.env.lookup_frame(name) == Some(self.module_frame)
+        };
+        global
             && self.def_id_of(name).and_then(|id| self.def_interner.info(id)).is_some_and(|info| info.kind == DefKind::Fn)
             && self.env.lookup(name).is_some_and(|s| s.bounds.is_empty() && s.constraints.is_empty())
             && !self.fn_has_rest(name)
@@ -6938,9 +6942,7 @@ impl Checker {
         for (local, scheme) in rebinds {
             self.env.insert_top(local, scheme);
         }
-        // Keep the rebound globals in frame zero. Parameters and captures
-        // shadowing them must remain distinguishable in an isolated lambda.
-        self.env.push();
+        self.env.finish_rebinding();
     }
 
     /// Process a [`Expression::Fragment`] (the body of a `let x = expr`
