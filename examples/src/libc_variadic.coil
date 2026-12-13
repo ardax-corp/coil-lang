@@ -1,0 +1,24 @@
+// A variadic libc binding for tests/host/extern_variadic_in_module.coil: a
+// module's own calls of its `...` extern pass their arguments' types, as
+// the entry module's do (#3317).
+extern "c" {
+    fn fcntl(int32 fd, int32 cmd, ...) -> int;
+    fn close(int32 fd) -> int;
+}
+
+// `F_DUPFD`, `F_GETFD` and `F_SETFD` are 0, 1 and 2 on Linux and macOS.
+
+/// The lowest free descriptor at or above `min` that duplicates `fd`.
+fn dup_at_least(int fd, int min) -> int {
+    return fcntl(fd, 0, min);
+}
+
+/// Set `fd`'s descriptor flags and read them back.
+fn set_fd_flags(int fd, int flags) -> int {
+    let _ = fcntl(fd, 2, flags);
+    return fcntl(fd, 1);
+}
+
+fn close_fd(int fd) -> int {
+    return close(fd);
+}
