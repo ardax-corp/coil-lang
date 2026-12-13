@@ -5060,6 +5060,7 @@ fn build_entry(
 // Body lowering
 
 struct Lower<'a> {
+    x64: bool,
     b: FunctionBuilder<'a>,
     module_refs: HashMap<usize, FuncRef>,
     fmod: FuncRef,
@@ -5456,6 +5457,7 @@ impl<'a> Lower<'a> {
         // takes it as its first param instead (see `body`).
         let ctx = b.ins().get_pinned_reg(types::I64);
         Self {
+            x64: module.isa().triple().architecture == target_lexicon::Architecture::X86_64,
             b,
             module_refs,
             fmod,
@@ -13595,6 +13597,14 @@ impl<'a> Lower<'a> {
             }
             Terminator::Br { cond, taken, not_taken } => {
                 let c = self.get(f, *cond);
+                // On x64 a branch on a spilled flag lowers to test r,r,
+                // reloading the same slot for each operand. Compare the
+                // canonical boolean parameter against one instead.
+                let c = if self.x64 && ty_of(f, *cond) == MirTy::Bool && f.params.contains(cond) {
+                    self.b.ins().icmp_imm_s(IntCC::Equal, c, 1)
+                } else {
+                    c
+                };
                 // One block per edge, so a φ move on one edge never
                 // reaches the other successor.
                 let et = self.b.create_block();
