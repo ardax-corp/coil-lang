@@ -403,6 +403,8 @@ pub fn layout_fingerprint() -> u64 {
     for n in 1..=INSTANCE_WIDE_FIELDS as u8 {
         inline_object(InlineShape::Instance { type_id: 0x0607_0809, kinds: 0x5a, n }).hash(&mut h);
     }
+    CORO_STATE_OFFSET.hash(&mut h);
+    (CoroState::Done as u8).hash(&mut h);
     let counts = [
         std::mem::offset_of!(HeapCounts, inline_gate),
         std::mem::offset_of!(HeapCounts, fin_words),

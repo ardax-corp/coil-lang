@@ -515,8 +515,23 @@ sends passed through.
 ### Generator steps
 
 A handle has type `coroutine<Y, S, R>`. HIR wraps yields and returns in
-`GeneratorStep<Y, R>` after checking their payloads. Every outward transfer
-carries one boxed enum, including `Returned(())` at a bare return or fallthrough.
+`GeneratorStep<Y, R>` after checking their payloads. A bare return or
+fallthrough produces `Returned(())`. Matching the step tells the caller
+whether to stop. No separate `done` query is required.
+
+Before count insertion, `mir/generator_protocol.rs` checks all references
+to each generator entry. If every handle stays local and its steps are
+only inspected or discarded, the producer can transfer an integer,
+boolean or float in the resume word. A unit completion needs only the
+tag. Word casts preserve the payload bits, including zero. The consumer
+snapshots the tag immediately at resume, so a saved step remains valid
+across later resumes. Native code reads the validated handle's state
+byte directly for an adjacent resume and tag read.
+
+An escaping handle, a step needed as an object, delegation or an unsupported
+payload keeps the boxed convention for the entire entry. The send side
+uses the same `Option<S>` representation in both conventions.
+
 A `for` checks completion before extracting a yielded item. Delegation forwards
 the child's yielded steps unchanged. When the child finishes, a receiving
 `yield from` reads the return payload from its completion step.
