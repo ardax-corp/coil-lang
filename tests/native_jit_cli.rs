@@ -1197,6 +1197,41 @@ fn extern_structs_are_named_from_another_module() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn callbacks_in_runtime_extern_calls_run_on_the_callers_driver() {
+    // #3312: a C callback that C calls during an extern call the runtime
+    // makes (its struct has a lent field, so it is not a direct call) runs
+    // on the caller's driver: its writes to a static are the program's.
+    // Both engines.
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-runtime-callback", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("main.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Holder {{\n    a: uint8,\n    b: uint8,\n    c: uint8,\n    d: uint8,\n    name: string,\n}};\n\
+             extern \"c\" {{\n    #[symbol(\"memcpy\")]\n    fn cb_address(fn(ptr a, ptr b) -> int cb, int src, int n) -> int;\n\
+               #[symbol(\"qsort\")]\n    fn qsort_holder(readonly Holder base, int n, int size, int cmp);\n}}\n\
+             static let calls: int = 0;\n\
+             fn cmp(ptr a, ptr b) -> int {{\n  calls = calls + 1;\n  return 0;\n}}\n\
+             fn main() {{\n  let h: Holder = {{ a: 4, b: 3, c: 2, d: 1, name: \"x\" }};\n\
+               qsort_holder(h, 4, 1, cb_address(cmp, 0, 0));\n  let _ = println(format(\"%i\", calls));\n}}\n"
+        ),
+    )
+    .expect("write source");
+    for engine in [&["--mir"][..], &[]] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--allow-libc"]).args(engine);
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.output().expect("spawn coil");
+        let calls: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(-1);
+        assert!(calls > 0, "{engine:?}: callback writes lost: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn sized_int_vecs_pass_as_packed_c_arrays() {
     // #3272: `readonly Vec<uint32>` is a packed `const uint32_t *`;
     // `Vec<int16>` and `Vec<uint8>` packed arrays whose elements go back
