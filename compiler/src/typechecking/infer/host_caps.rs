@@ -59,22 +59,28 @@ impl Checker {
     }
 
     /// An `extern` block's library: `extern "c"` (and the other libc
-    /// aliases) needs `--allow-libc`; any other library the `dload` grant.
+    /// aliases) and the system libraries of [`common::SystemLibrary`]
+    /// (`CoreServices`, `kernel32`, …) need `--allow-libc`; any other
+    /// library the `dload` grant.
     pub(super) fn gate_extern_library(&mut self, raw: &str, range: Range<usize>) {
-        let stem = common::dload_request_stem(raw);
-        if !(common::is_libc_alias(raw) || common::is_libc_alias(&stem)) {
+        if !common::is_system_library(raw) {
             self.gate_dload_stem(raw, range);
             return;
         }
         if self.host_grants.allow_libc {
             return;
         }
+        let what = if common::is_libc_alias(raw) || common::is_libc_alias(&common::dload_request_stem(raw)) {
+            "the C library"
+        } else {
+            "a system library"
+        };
         let _ = self.error_with_help(
             ErrorCode::HostDloadDenied,
-            format!("`extern \"{raw}\"` (the C library) requires `--allow-libc`"),
+            format!("`extern \"{raw}\"` ({what}) requires `--allow-libc`"),
             range,
             Some(
-                "C library functions reach past every other grant: pass `--allow-libc` \
+                "C and system library functions reach past every other grant: pass `--allow-libc` \
                  (spool: `libc = true` under `[permissions]`) only for code you trust"
                     .to_string(),
             ),
@@ -100,7 +106,7 @@ impl Checker {
         }
         self.dload_host_stems
             .iter()
-            .any(|s| !common::is_libc_alias(s) && common::dload_request_stem(s) == stem)
+            .any(|s| !common::is_system_library(s) && common::dload_request_stem(s) == stem)
     }
 }
 
@@ -159,6 +165,23 @@ fn main() { let _ = abs(1); }
         g.grant_dload_allow("c");
         let codes = check_codes(src, g, &["c"]);
         assert!(codes.contains(&ErrorCode::HostDloadDenied), "{codes:?}");
+    }
+
+    /// A system framework or DLL takes `--allow-libc`, on any system (the
+    /// library is bound when the program loads it), never `--allow-dload`.
+    #[test]
+    fn extern_system_libraries_take_allow_libc() {
+        for lib in ["kernel32", "Kernel32.dll", "CoreServices", "CoreFoundation.framework"] {
+            let src = format!("extern \"{lib}\" {{\n    fn f() -> int;\n}}\nfn main() {{ let _ = f(); }}\n");
+            let mut g = crate::HostGrants::deny_all();
+            g.grant_dload_allow(lib);
+            let codes = check_codes(&src, g, &[lib]);
+            assert!(codes.contains(&ErrorCode::HostDloadDenied), "{lib}: {codes:?}");
+            let mut g = crate::HostGrants::deny_all();
+            g.allow_libc = true;
+            let codes = check_codes(&src, g, &[]);
+            assert!(!codes.contains(&ErrorCode::HostDloadDenied), "{lib}: {codes:?}");
+        }
     }
 
     #[test]

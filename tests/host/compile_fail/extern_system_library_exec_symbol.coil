@@ -1,0 +1,11 @@
+// @expected E0409 — `--allow-libc` does not cover a system library's
+// process-exec symbols: `WinExec` runs a program and still needs
+// `--allow-ffi-exec`.
+// @flags --allow-libc
+extern "kernel32" {
+    fn WinExec(string cmd, int show) -> int;
+}
+
+fn main() {
+    let _ = WinExec("calc", 1);
+}

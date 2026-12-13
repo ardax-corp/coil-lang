@@ -1,0 +1,10 @@
+// @expected E0410 — a system library (`kernel32`, `CoreServices`, …) needs
+// `--allow-libc` like `extern "c"`; `--allow-dload` does not cover it.
+// @flags --allow-dload kernel32
+extern "kernel32" {
+    fn GetCurrentProcessId() -> int;
+}
+
+fn main() {
+    let _ = GetCurrentProcessId();
+}
