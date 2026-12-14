@@ -203,8 +203,37 @@ impl Heap {
     pub fn set_memory(&mut self, memory: common::MemoryStrategy) {
         self.memory = memory;
         self.counting.on = memory.counts();
-        self.counting.frees = memory.frees();
+        // A last owner releases its object under every strategy that
+        // counts: under the arena only resource objects have one.
+        self.counting.frees = memory.counts();
+        self.counting.resources_only = memory.counts() && !memory.counts_all();
+        self.counting.born_header = super::super::header_word(if self.counting.resources_only { crate::COUNT_IMMORTAL } else { 0 });
         self.sync_free_gate();
+    }
+
+    /// Whether `obj`, just made, is born with the immortal count: under a
+    /// strategy that counts only resource objects, any but an instance of a
+    /// class with a `drop`, a coroutine, a stream or a handle. No count
+    /// change touches it and nothing frees it before its heap ends.
+    #[inline]
+    pub(crate) fn born_uncounted(&self, obj: Object) -> bool {
+        self.counting.resources_only
+            && match obj {
+                Object::String(_) | Object::Array(_) | Object::Enum(_) | Object::Fn(_) => true,
+                Object::Instance(gc) => !self.has_finalizer(gc.as_ref().type_id),
+                _ => false,
+            }
+    }
+
+    /// Makes a new object immortal when [`Self::born_uncounted`] says so,
+    /// for a kind that may be a resource ([`GcSized::BORN`] `Decide`): out
+    /// of line, behind one flag test.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn born_in_arena(&self, obj: Object) {
+        if self.born_uncounted(obj) {
+            obj.rc_set_immortal();
+        }
     }
 
     /// The strategy [`Self::set_memory`] set (counting by default).
