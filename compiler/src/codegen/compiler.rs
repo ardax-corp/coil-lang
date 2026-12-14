@@ -152,11 +152,42 @@ impl Compiler {
     }
 
     /// Take attribute-expansion diagnostics (and any macro left unresolved).
-    pub(crate) fn apply_expand_result(&mut self, expand: crate::attrs::ExpandResult) {
+    pub(crate) fn apply_expand_result(&mut self, expand: crate::attrs::ExpandResult, module: &str) {
         self.messages.extend(expand.messages);
+        self.check_regions(&expand.regions, module);
         // User macros the pipeline did not resolve (or no pipeline ran).
         self.messages
             .extend(expand.pending.iter().map(crate::attrs::unresolved_macro_message));
+    }
+
+    /// `#[memory(Strategy)] region { … }` in `module`: the strategy must be
+    /// one the build knows; until a second strategy can run beside the
+    /// program's (plan step 4, the arena) it must be the program's; and
+    /// outside the entry module it needs `--allow-memory=MODULE`
+    /// (decision 3 of `memory-strategy.md`).
+    fn check_regions(&mut self, regions: &[(String, SimpleSpan)], module: &str) {
+        let program = crate::mir::native_memory();
+        for (name, span) in regions {
+            let text = match common::MemoryStrategy::from_type_name(name) {
+                Err(text) => Some(text),
+                Ok(m) if m != program => Some(format!(
+                    "`#[memory({name})]` on a region differs from the program's strategy `{}`: a region of its own strategy comes with the arena (plan step 4)",
+                    program.type_name()
+                )),
+                Ok(_) => None,
+            };
+            if let Some(text) = text {
+                self.messages.push(Message::error(ErrorCode::MemoryStrategy, text, span.into_range()));
+            } else if !module.is_empty() && !self.checker.host_grants().allows_memory(module) {
+                let mut message = Message::error(
+                    ErrorCode::HostCapDenied,
+                    format!("`#[memory({name})]` on a region in module `{module}` requires `--allow-memory`"),
+                    span.into_range(),
+                );
+                message.with_help(format!("pass `--allow-memory={module}` for a library you trust"));
+                self.messages.push(message);
+            }
+        }
     }
 
     /// Expand `#[derive]` then typecheck. Does not parse or emit.
@@ -166,7 +197,7 @@ impl Compiler {
         ast: &mut (SimpleSpan, Box<Expression<'a>>),
     ) {
         let expand = crate::attrs::expand_source_in(ast, module);
-        self.apply_expand_result(expand);
+        self.apply_expand_result(expand, module);
         self.typecheck_module(module, ast);
     }
 

@@ -1481,10 +1481,10 @@ impl Pipeline {
         }
         if cached.expanded() {
             let expand = cached.take_expand();
-            compiler.apply_expand_result(expand);
+            compiler.apply_expand_result(expand, module);
         } else if let Some(ast) = cached.ast_mut() {
             let expand = crate::attrs::expand_source_in(ast, module);
-            compiler.apply_expand_result(expand);
+            compiler.apply_expand_result(expand, module);
         }
         if let Some(ast) = cached.ast_mut() {
             let templates = compiler.typecheck_module_with(module, ast, &foreign);
