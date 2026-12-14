@@ -296,7 +296,7 @@ and the `default`, `O0`, `leak-smoke`, `native` and `mir` cells in release; on W
 `.github/workflows/ci-extended.yml`, only when asked: the label `ci:extended` on a pull
 request, Actions > CI extended > Run workflow on any branch, or nightly on main. That is
 `rc-check` (Linux, and macOS with `ci:macos` too), `auto-par`, `mir-opt`, `mir-verify`,
-`mir-parked`, `clone-budget-0`, `memory-arena`, debug `O0` and `leak-smoke`, and the corpus-wide Rust
+`mir-parked`, `clone-budget-0`, `memory-arena`, `memory-gc`, debug `O0` and `leak-smoke`, and the corpus-wide Rust
 tests on Windows. macOS (the workspace suite and the `default` cell in debug and release)
 runs there too, only when asked: the label `ci:macos` or the `macos` input of Run workflow
 (macOS runners are capped, and queued jobs held runs for hours).
@@ -315,6 +315,7 @@ refer to; a `coil test` cell passes it as `--cell NAME`:
 | `auto-par` | `scripts/auto_par_diff.py --release -- …` (its own script, not `coil test`) | auto-par on against off: every program with a `main`, both ways, on 8 workers |
 | `rc-check` | the `rc-check` build of `coil-test` (`--harness`), `--engine native --cell rc-check …`, then `-O 0`, a code image, `--engine mir` and parked frames | the cycle collector at every safepoint, after `Heap::rc_check`: no heap word names a freed object, no count is below the heap words that own it |
 | `memory-arena` | `--engine native --memory arena --cell memory-arena …`, then `--engine mir` | a program of the `Arena` strategy: only resource objects counted, the rest freed at heap end; a file about counting (weaks, frees, the cycle collector) says why on `// @skip memory-arena <why>` |
+| `memory-gc` | `--engine native --memory gc --cell memory-gc …`, then `--engine mir` | a program of the `MarkSweep` strategy: only resource objects counted, the rest freed by the tracing collector, which reads stacks conservatively; a file about counting (weaks clearing at a given collect, memory given back at once, the cycle collector) says why on `// @skip memory-gc <why>` |
 
 ```bash
 scripts/test_corpora.py --release -- --engine native --clone-budget 0 --cell clone-budget-0 \

@@ -109,6 +109,15 @@ cell() {
       for engine in native mir; do
         $run -- --engine $engine --memory arena --cell memory-arena $FLAGS
       done ;;
+    # Every corpus in a program of the `MarkSweep` strategy: only resource
+    # objects are counted, and the tracing collector frees the rest, reading
+    # stacks conservatively. A file about counting (weaks that clear at a
+    # given collect, memory given back at once, the cycle collector) says
+    # why on its `// @skip memory-gc <why>` line.
+    memory-gc)
+      for engine in native mir; do
+        $run -- --engine $engine --memory gc --cell memory-gc $FLAGS
+      done ;;
     clone-budget-0)
       for engine in native mir; do
         $run -- --engine $engine --clone-budget 0 --cell clone-budget-0 $FLAGS
