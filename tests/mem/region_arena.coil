@@ -1,4 +1,5 @@
 // @skip memory-arena about regions of a Counting program; in an Arena program a region is a plain block
+// @skip memory-gc about regions and strategy checks of a Counting program
 // Arena regions in a counting program (memory strategies, step 4c): a
 // `#[memory(Arena)] region { }` makes in chunks of its own the objects
 // nothing reaches once it ends, born immortal, and gives them all back at

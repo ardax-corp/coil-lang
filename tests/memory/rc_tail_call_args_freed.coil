@@ -1,4 +1,5 @@
 // @skip memory-arena checks that counts give memory back; an Arena program frees at heap end
+// @skip memory-gc checks that counts give memory back at once; a MarkSweep program frees at a collection, and a stale stack word may keep an object
 // A tail call hands its callee the frame, so the caller releases nothing
 // after it. The objects it passed were once never released: every `Cell`
 // `count` built stayed allocated. The callee's twin now owns its

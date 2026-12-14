@@ -1,4 +1,5 @@
 // @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program (the interpreter keeps these tuples in heap objects)
+// @skip memory-gc a drop class held by an uncounted object drops at the next collection in a MarkSweep program
 // A nested tuple flattens to its leaf words by one rule at any depth, so
 // `((int, int), int)`, `(((int, int), int), int)` and a tuple of an
 // `Option` of a tuple cross a direct call as their words when they fit in

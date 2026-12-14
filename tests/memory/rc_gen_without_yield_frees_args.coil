@@ -1,4 +1,5 @@
 // @skip memory-arena checks that counts give memory back; an Arena program frees at heap end
+// @skip memory-gc checks that counts give memory back at once; a MarkSweep program frees at a collection, and a stale stack word may keep an object
 // A `gen fn` whose body never yields still runs on its coroutine, which
 // owns the arguments it was made with: the body takes them over and
 // releases them, so a loop of such generators keeps the heap flat.

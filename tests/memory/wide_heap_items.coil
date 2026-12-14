@@ -1,4 +1,5 @@
 // @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program (the interpreter keeps these tuples in heap objects)
+// @skip memory-gc a drop class held by an uncounted object drops at the next collection in a MarkSweep program, and a stale stack word may keep its holder
 // A three- or four-word tuple holding heap words (a string, an object)
 // crosses a direct call as its words: the heap words are counted as any
 // parameter or result of their type, so each object lives exactly as long

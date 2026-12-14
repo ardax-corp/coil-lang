@@ -1,4 +1,5 @@
 // @skip memory-arena checks that counts give memory back; an Arena program frees at heap end
+// @skip memory-gc checks that counts give memory back at once; a MarkSweep program frees at a collection, and a stale stack word may keep an object
 // @skip rc-check the heap check at every safepoint walks the 100k-node list each time
 // A local the early-free pass frees goes after the statement that last
 // names it, not at the end of its block: a big structure does not live on

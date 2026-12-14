@@ -1,4 +1,5 @@
 // @skip memory-arena checks that counts give memory back; an Arena program frees at heap end
+// @skip memory-gc checks that counts give memory back at once; a MarkSweep program frees at a collection, and a stale stack word may keep an object
 // Thread handles, channel ends and thread locks are freed when their last
 // owner goes: no collector sweeps them, so a loop of them keeps the heap
 // flat.
