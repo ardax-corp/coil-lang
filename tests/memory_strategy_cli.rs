@@ -1,5 +1,5 @@
-//! `--memory rc|arena|none` (docs/internals/memory-strategy.md, steps 0
-//! and 4a): the
+//! `--memory rc|arena|gc|none` (docs/internals/memory-strategy.md, steps 0,
+//! 4a and 5a): the
 //! strategy's capabilities decide which ownership events the compiler
 //! lowers, the archive records the strategy, and the runtime runs the
 //! program under it.
@@ -104,6 +104,45 @@ fn arena_prints_what_rc_prints() {
 }
 
 #[test]
+fn gc_prints_what_rc_prints() {
+    ensure_coil_dissect();
+    let file = program("gc");
+    assert!(count_ops(&file, &["--memory", "gc"]) > 0, "the tracing collector counts resource objects");
+    let file = file.as_os_str();
+    let rc = ok(coil(&[file]), "rc");
+    for flags in [&["--memory", "gc"][..], &["--memory", "gc", "-O0"], &["--memory", "gc", "--mir"]] {
+        let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
+        args.push(file);
+        assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
+    }
+    let attr = program_with("gc-attr", "MarkSweep");
+    assert_eq!(ok(coil(&[attr.as_os_str()]), "#[memory(MarkSweep)]"), rc);
+}
+
+#[test]
+fn a_gc_archive_carries_the_gc_hooks() {
+    let file = program("gc-archive");
+    let rc = ok(coil(&[file.as_os_str()]), "rc");
+    let archive = file.with_extension("ccoil");
+    let compile: [&std::ffi::OsStr; 6] =
+        ["compile".as_ref(), "--memory".as_ref(), "gc".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()];
+    ok(coil(&compile), "compile --memory gc");
+    let bytes = std::fs::read(&archive).expect("read archive");
+    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+    assert_eq!(loaded.memory, compiler::MemoryStrategy::MarkSweep);
+    let (bodies, _) = compiler::native_mir::archive::decode(&loaded.native_mir).expect("decode the MIR section");
+    for hook in compiler::macros::MEM_GC_HOOKS {
+        assert!(bodies.iter().any(|b| b.name == hook), "the archive carries `{hook}`");
+    }
+    let others = compiler::macros::MEM_RC_HOOKS.iter().chain(&compiler::macros::MEM_ARENA_HOOKS);
+    for hook in others {
+        assert!(!bodies.iter().any(|b| b.name == *hook), "and not `{hook}`");
+    }
+    let run = Command::new(coil_bin()).arg("run").arg(&archive).output().expect("spawn coil run");
+    assert_eq!(ok(run, "run"), rc);
+}
+
+#[test]
 fn an_arena_archive_carries_the_arena_hooks() {
     let file = program("arena-archive");
     let rc = ok(coil(&[file.as_os_str()]), "rc");
@@ -142,8 +181,8 @@ fn an_archive_runs_under_its_strategy() {
 #[test]
 fn memory_rejects_other_values() {
     let file = program("reject");
-    let out = coil(&["--memory".as_ref(), "gc".as_ref(), file.as_os_str()]);
-    assert!(!out.status.success(), "--memory gc must fail");
+    let out = coil(&["--memory".as_ref(), "marksweep".as_ref(), file.as_os_str()]);
+    assert!(!out.status.success(), "--memory marksweep must fail");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--memory"), "stderr={err}");
 }
