@@ -77,6 +77,16 @@ the default build stays identical to `main` until a program picks another strate
    pipeline reads it after discovery (`Pipeline::choose_program_memory`),
    before anything lowers. The names are the built-in strategies' until
    step 3 makes them `mem::Strategy` types a program imports.
+   Regions done: `region { … }` parses as a statement and may carry
+   `#[memory(X)]` (any other attribute is E0119). Attribute expansion
+   (`attrs::lower_regions`) records each named strategy with its span and
+   replaces the region with its block, so every later stage sees a plain
+   block. `Compiler::check_regions` refuses a name the build does not know
+   and, until the arena (step 4) lets a second strategy run beside the
+   program's, any strategy but the program's (E0416). A region that names
+   its strategy outside the entry module needs `--allow-memory=MODULE` (or
+   the bare flag), else E0414; a bare `region { }` names nothing and needs
+   no grant.
 3. Counting as `mem::rc::Counting`: fast paths in Coil, inlined, matching the
    hand-written native code; `rc.rs`, `cycles.rs`, `slab.rs` move to the
    strategy's library.
