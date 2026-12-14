@@ -1,11 +1,12 @@
-// @expected E0119 — passing a closure as data is different from spawning it.
+// @expected E0119 — a job argument cannot capture a thread-local root.
 use thread::spawn;
+use gc::root;
 
 fn run(fn(int) -> int f) -> int {
     return f(1);
 }
 
 fn main() {
-    let delta = 2;
-    let _ = spawn(run, fn (int n) use (delta) => n + delta);
+    let r = root("x");
+    let _ = spawn(run, fn (int n) use (r) => n);
 }

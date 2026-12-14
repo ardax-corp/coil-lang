@@ -9,7 +9,7 @@ use parser::ast::{
 use reporting::{ErrorCode, Label, Message};
 
 use crate::typechecking::def_id::{DefId, DefKind};
-use crate::typechecking::env::{Env, TyVarCounter, instantiate_with_kinds};
+use crate::typechecking::env::{ClosureJob, Env, TyVarCounter, instantiate_with_kinds};
 use crate::typechecking::generics::{
     AssocTypeDecl, AssocTypeValue, Generics, InstanceDef, TypeClassDef,
 };
@@ -1439,35 +1439,65 @@ impl Checker {
             && !self.is_overloaded(name)
     }
 
-    fn captureless_job(value: &Output) -> bool {
-        let Expression::Lambda { args, captures, .. } = unwrap_expr_wrappers(value).1.as_ref() else {
-            return false;
+    /// Keep a closure's evidence separate from its ordinary function type.
+    /// Snapshot types here, before the binding can shadow a captured name.
+    fn closure_job(&mut self, value: &Output) -> Option<ClosureJob> {
+        use requirements::Capture;
+        let Expression::Lambda { args, captures, borrows, .. } = unwrap_expr_wrappers(value).1.as_ref() else {
+            return None;
         };
-        captures.is_empty() && !matches!(args.1.as_ref(), Expression::Fragment(params)
+        if !borrows.is_empty() || matches!(args.1.as_ref(), Expression::Fragment(params)
             if params.iter().any(|p| matches!(p.1.as_ref(), Expression::Argument { is_rest: true, .. })))
+        {
+            return None;
+        }
+        let mut dependencies = Vec::with_capacity(captures.len());
+        for &name in captures {
+            if let Some(job) = self.env.closure_job(name) {
+                dependencies.push(Capture::Job(job));
+            } else if !self.transferable_function(name) {
+                let scheme = self.env.lookup(name)?;
+                dependencies.push(Capture::Value(name.to_owned(), scheme.ty.clone()));
+            }
+        }
+        Some(self.param_reqs.job(dependencies))
     }
 
-    fn check_job(&mut self, value: Option<&Output>) -> bool {
-        match value.map(|v| unwrap_expr_wrappers(v).1.as_ref()) {
-            Some(Expression::Identifier(name)) => self.check_job_binding(name),
-            _ => value.is_some_and(Self::captureless_job),
-        }
+    /// A copied binding may be assigned independently of the original.
+    fn copy_job(&mut self, name: &str) -> Option<ClosureJob> {
+        let source = self.env.closure_job(name)?;
+        Some(self.param_reqs.job(vec![requirements::Capture::Job(source)]))
     }
 
-    fn check_job_binding(&mut self, name: &str) -> bool {
-        if self.transferable_function(name) {
-            return true;
+    fn check_job(&mut self, value: Option<&Output>, range: &Range<usize>) -> bool {
+        let Some(value) = value else { return false };
+        if let Some(name) = identifier_name(value) {
+            return self.check_job_binding(name, range);
         }
-        let Some(Some(job)) = self.env.closure_job_mut(name) else {
-            return false;
-        };
-        job.transferred = true;
-        true
+        self.closure_job(value).is_some_and(|job| self.param_reqs.transfer_job(job, range))
+    }
+
+    fn check_job_binding(&mut self, name: &str, range: &Range<usize>) -> bool {
+        self.transferable_function(name)
+            || self.env.closure_job(name).is_some_and(|job| self.param_reqs.transfer_job(job, range))
     }
 
     /// A spawned closure's `use` captures are copied to the thread like its
     /// argument, so each must be `Send` too.
     fn check_spawn_captures_sendable(&mut self, work: Option<&Output>, range: &Range<usize>) {
+        if let Some(name) = work.and_then(identifier_name)
+            && let Some(job) = self.env.closure_job(name)
+        {
+            if !self.param_reqs.transfer_job(job, range) {
+                self.error_with_help(
+                    ErrorCode::GenericTypeError,
+                    format!("cannot verify the captures of worker `{name}` after reassignment"),
+                    range.clone(),
+                    Some("bind the new closure to a fresh local".to_string()),
+                );
+            }
+            return;
+        }
         self.check_captures_sendable(work, range, requirements::UseKind::SpawnCapture);
     }
 
@@ -1479,7 +1509,7 @@ impl Checker {
         range: &Range<usize>,
         kind: fn(String) -> requirements::UseKind,
     ) {
-        let Some(Expression::Lambda { captures, .. }) = work.map(|w| w.1.as_ref()) else {
+        let Some(Expression::Lambda { captures, .. }) = work.map(|w| unwrap_expr_wrappers(w).1.as_ref()) else {
             return;
         };
         for cap in captures {
@@ -1488,7 +1518,7 @@ impl Checker {
             };
             let ty = if scheme.bounds.is_empty() { scheme.ty.clone() } else { self.instantiate_ty(&scheme) };
             let use_kind = kind(cap.to_string());
-            if matches!(use_kind, requirements::UseKind::SpawnCapture(_)) && self.check_job_binding(cap) {
+            if matches!(use_kind, requirements::UseKind::SpawnCapture(_)) && self.check_job_binding(cap, range) {
                 continue;
             }
             self.require_sendable(use_kind, ty, range);
@@ -1513,7 +1543,7 @@ impl Checker {
     fn check_thread_value_sendable(&mut self, ident: &str, arg_tys: &[Ty], args: &[Output], range: &Range<usize>) {
         use requirements::UseKind;
         let (kind, arg) = match self.thread_fn_in_scope(ident) {
-            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) if self.check_job(args.get(1)) => return,
+            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) if self.check_job(args.get(1), range) => return,
             Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) => (UseKind::Sent(ident.to_string()), arg_tys.get(1)),
             Some(ThreadBuiltin::Mutex | ThreadBuiltin::Rwlock) => (UseKind::Locked(ident.to_string()), arg_tys.first()),
             _ => return,
@@ -1575,7 +1605,7 @@ impl Checker {
                     "spawn argument",
                 );
                 self.check_spawn_captures_sendable(arg_exprs.and_then(|a| a.first()), &range);
-                if !self.check_job(arg_exprs.and_then(|a| a.get(1))) {
+                if !self.check_job(arg_exprs.and_then(|a| a.get(1)), &range) {
                     self.require_sendable(requirements::UseKind::SpawnArg, arg_tys[1].clone(), &range);
                 }
                 self.require_sendable(requirements::UseKind::SpawnResult, Ty::Var(t), &range);
@@ -7047,9 +7077,16 @@ impl Checker {
                         }
                         let val_ty = self.infer(next);
                         self.current_expected = prev_expected;
+                        // Module frames outlive this module's capture table.
+                        let local = self.lambda_uncaptured_outer.is_some() || self.env.depth() > self.module_frame + 1;
+                        let job = if local && matches!(val_ty, Ty::Fun(..) | Ty::Var(_)) {
+                            self.closure_job(next).or_else(|| self.copy_job(identifier_name(next)?))
+                        } else {
+                            None
+                        };
                         bind(self);
-                        if Self::captureless_job(next) {
-                            *self.env.closure_job_mut(name).unwrap() = Some(Default::default());
+                        if let Some(job) = job {
+                            *self.env.closure_job_mut(name).unwrap() = Some(job);
                         }
                         self.coerce_or_unify(
                             &var_ty,
@@ -8412,7 +8449,7 @@ impl Checker {
             Expression::Identifier(n) => {
                 // A later write can precede this transfer on the next loop
                 // iteration. Only trust bindings that are never reassigned.
-                if self.env.closure_job_mut(n).and_then(Option::take).is_some_and(|job| job.transferred) {
+                if self.env.closure_job_mut(n).and_then(Option::take).is_some_and(|job| self.param_reqs.reassign_job(job)) {
                     self.error_with_help(
                         ErrorCode::GenericTypeError,
                         format!("cannot reassign `{n}` because it is transferred to another thread"),

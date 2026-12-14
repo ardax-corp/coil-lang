@@ -38,12 +38,9 @@ impl TyVarCounter {
     }
 }
 
-/// Evidence about one local closure binding, independent of its signature.
-/// It travels with the binding through shadowing and scope restoration.
-#[derive(Debug, Default, Clone)]
-pub(super) struct ClosureJob {
-    pub transferred: bool,
-}
+/// A local closure's entry in the module's pending capture checks.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ClosureJob(pub usize);
 
 /// A single scope's bindings, in insertion order, with an index of each
 /// name's latest (shadowing) binding: a module frame holds every top-level
@@ -264,6 +261,11 @@ impl Env {
             }
         }
         None
+    }
+
+    pub(super) fn closure_job(&self, name: &str) -> Option<ClosureJob> {
+        let frame = &self.frames[self.lookup_frame(name)?];
+        frame.bindings[frame.latest[name]].3
     }
 
     pub(super) fn closure_job_mut(&mut self, name: &str) -> Option<&mut Option<ClosureJob>> {

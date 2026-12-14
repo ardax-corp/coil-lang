@@ -264,8 +264,9 @@ pub fn take_pending_panic() -> Option<String> {
 #[derive(Clone)]
 pub enum PortableValue {
     Immediate(u64),
-    /// A plain function, identified within the program shared by both threads.
-    Function { entry: u32, arity: u32 },
+    /// Both threads run the same program. Copy only the environment, never
+    /// the sending heap's function object.
+    Function { entry: u32, arity: u32, captures: Vec<PortableValue>, kinds: common::PackedKinds },
     String(String),
     /// An array's elements and its element kind (`common::WORD_*`).
     Array(Vec<PortableValue>, u8),
@@ -391,7 +392,7 @@ impl std::fmt::Debug for PortableValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Immediate(v) => write!(f, "Immediate({v})"),
-            Self::Function { entry, arity } => write!(f, "Function({entry}, {arity})"),
+            Self::Function { entry, arity, captures, .. } => write!(f, "Function({entry}, {arity}, {captures:?})"),
             Self::String(s) => write!(f, "String({s:?})"),
             Self::Array(a, k) => f.debug_tuple("Array").field(a).field(k).finish(),
             Self::Bytes(b) => f.debug_tuple("Bytes").field(b).finish(),
@@ -436,7 +437,10 @@ impl PartialEq for PortableValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Immediate(a), Self::Immediate(b)) => a == b,
-            (Self::Function { entry: a, arity: n }, Self::Function { entry: b, arity: m }) => a == b && n == m,
+            (
+                Self::Function { entry: a, arity: n, captures: x, kinds: k },
+                Self::Function { entry: b, arity: m, captures: y, kinds: l },
+            ) => a == b && n == m && x == y && k == l,
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Array(a, ka), Self::Array(b, kb)) => a == b && ka == kb,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
@@ -486,12 +490,6 @@ pub enum SpawnArg {
     Receiver(Arc<ChannelInner>),
     Mutex(Arc<MutexInner>),
     RwLock(Arc<RwLockInner>),
-    /// A function value; its `use` captures are copied like arguments.
-    Fn {
-        entry: u32,
-        arity: u32,
-        captures: Vec<SpawnArg>,
-    },
 }
 
 /// Join state for a spawned worker.
@@ -1670,7 +1668,7 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 /// reaches an object that cannot be shared: one written in place by design
 /// (an identity class, a pinned object), an immortal one of a heap that may
 /// go before the receiver (a thread's constant from before its first
-/// spawn), or a kind no copy takes either (a closure, a stream). The main
+/// spawn), or a kind that requires a copy or refusal (closure, stream). The main
 /// heap's constants cross unmarked ([`Heap::constant_for_threads`]), and a
 /// heap that shares objects takes its constants from the frozen arena.
 ///
@@ -1857,10 +1855,20 @@ fn encode_object(heap: &Heap, obj: Object, cx: &mut Encode) -> Result<PortableVa
         }
         Object::Fn(gc) => {
             let f = gc.as_ref();
-            if !is_fixed_callback(f) || !f.captures.is_empty() {
+            if !is_fixed_callback(f) {
                 return Err(ThreadErrorTag::NotSendable);
             }
-            Ok(PortableValue::Function { entry: f.entry, arity: f.arity })
+            // Keep the enclosing walk's path so a capture pointing back to
+            // this closure is refused, while repeated sibling values are fine.
+            let mut captures = Vec::with_capacity(f.captures.len());
+            for (i, &v) in f.captures.iter().enumerate() {
+                captures.push(if common::packed_word_kind(f.word_kinds, i) == common::WORD_SCALAR {
+                    PortableValue::Immediate(v.bits())
+                } else {
+                    encode_value(heap, v, cx)?
+                });
+            }
+            Ok(PortableValue::Function { entry: f.entry, arity: f.arity, captures, kinds: f.word_kinds })
         }
         Object::Stream(_)
         | Object::Thread(_)
@@ -1915,8 +1923,20 @@ fn portable_to_arg(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
 fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErrorTag> {
     match p {
         PortableValue::Immediate(raw) => Ok(Value::from(raw)),
-        PortableValue::Function { entry, arity } => {
-            spawn_arg_to_value(heap, SpawnArg::Fn { entry, arity, captures: Vec::new() })
+        PortableValue::Function { entry, arity, captures, kinds } => {
+            let captures = captures.into_iter().map(|c| decode_portable(heap, c)).collect::<Result<_, _>>()?;
+            let f = ObjFn {
+                entry,
+                arity,
+                is_rest: false,
+                filled_mask: 0,
+                captured_args: Vec::new(),
+                captures,
+                dicts: None,
+                word_kinds: kinds,
+            };
+            let (obj, _) = heap.alloc(f, Object::Fn);
+            Ok(Value::from(obj.addr()))
         }
         PortableValue::String(s) => {
             let gc = heap.alloc_string(s);
@@ -2025,14 +2045,6 @@ fn is_fixed_callback(f: &ObjFn) -> bool {
 /// `use` captures (sendable values, copied). Partial applications and rest
 /// functions are not sendable.
 fn spawn_fn_from_value(heap: &Heap, v: Value) -> Result<(u32, u32, Vec<SpawnArg>), ThreadErrorTag> {
-    spawn_fn_parts(heap, v, false)
-}
-
-fn spawn_fn_parts(
-    heap: &Heap,
-    v: Value,
-    statics: bool,
-) -> Result<(u32, u32, Vec<SpawnArg>), ThreadErrorTag> {
     let Some(Object::Fn(gc)) = heap.find_object_by_addr(v.bits()) else {
         return Err(ThreadErrorTag::NotSendable);
     };
@@ -2043,7 +2055,7 @@ fn spawn_fn_parts(
     let captures = f
         .captures
         .iter()
-        .map(|c| spawn_arg_from(heap, *c, statics))
+        .map(|c| value_to_spawn_arg(heap, *c))
         .collect::<Result<_, _>>()?;
     Ok((f.entry, f.arity, captures))
 }
@@ -2076,14 +2088,6 @@ fn spawn_arg_from(heap: &Heap, v: Value, statics: bool) -> Result<SpawnArg, Thre
             Object::RwLock(gc) => {
                 return Ok(SpawnArg::RwLock(Arc::clone(&gc.as_ref().inner)));
             }
-            Object::Fn(_) => {
-                let (entry, arity, captures) = spawn_fn_parts(heap, v, statics)?;
-                return Ok(SpawnArg::Fn {
-                    entry,
-                    arity,
-                    captures,
-                });
-            }
             _ => {}
         }
     }
@@ -2108,28 +2112,6 @@ pub(crate) fn spawn_arg_to_value(heap: &mut Heap, arg: SpawnArg) -> Result<Value
         }
         SpawnArg::RwLock(inner) => {
             let (obj, _) = heap.alloc(ObjRwLock { inner }, Object::RwLock);
-            Ok(Value::from(obj.addr()))
-        }
-        SpawnArg::Fn {
-            entry,
-            arity,
-            captures,
-        } => {
-            let captures = captures
-                .into_iter()
-                .map(|c| spawn_arg_to_value(heap, c))
-                .collect::<Result<_, _>>()?;
-            let f = ObjFn {
-                entry,
-                arity,
-                is_rest: false,
-                filled_mask: 0,
-                captured_args: Vec::new(),
-                captures,
-                dicts: None,
-                word_kinds: 0,
-            };
-            let (obj, _) = heap.alloc(f, Object::Fn);
             Ok(Value::from(obj.addr()))
         }
     }
@@ -3397,6 +3379,38 @@ mod tests {
     }
 
     #[test]
+    fn portable_closure_keeps_scalar_bits_and_rebuilds_heap_captures() {
+        let mut heap = Heap::default();
+        let data = heap.intern("payload".into());
+        let addr = Value::from(data.as_ptr() as *mut u8 as u64);
+        // Same bits, different kinds. Only the second names a string.
+        let kinds = common::pack_word_kinds([common::WORD_SCALAR, common::WORD_POINTER]);
+        let f = ObjFn {
+            entry: 7,
+            arity: 1,
+            is_rest: false,
+            filled_mask: 0,
+            captured_args: vec![],
+            captures: vec![addr, addr],
+            word_kinds: kinds,
+            dicts: None,
+        };
+        let (obj, _) = heap.alloc(f, Object::Fn);
+        let value = Value::from(obj.addr());
+        let mut receiver = Heap::default();
+        let job = value_to_portable(&heap, value).unwrap();
+        let copy = portable_to_value(&mut receiver, job).unwrap();
+        let Some(Object::Fn(gc)) = receiver.find_object_by_addr(copy.bits()) else {
+            panic!("expected a closure");
+        };
+        let f = gc.as_ref();
+        assert_eq!((f.entry, f.arity, f.word_kinds), (7, 1, kinds));
+        assert_eq!(f.captures[0].bits(), addr.bits());
+        assert_ne!(f.captures[1].bits(), addr.bits());
+        assert_eq!(value_to_portable(&receiver, f.captures[1]).unwrap(), PortableValue::String("payload".into()));
+    }
+
+    #[test]
     fn portable_rejects_functions_with_extra_state() {
         let mut heap = Heap::default();
         let plain = || ObjFn {
@@ -3409,8 +3423,9 @@ mod tests {
             dicts: None,
             word_kinds: 0,
         };
+        let root = crate::gc_handles::host_gc_root(&mut heap, &[Value::from(1_i64)]);
         for f in [
-            ObjFn { captures: vec![Value::from(1_i64)], ..plain() },
+            ObjFn { captures: vec![root], ..plain() },
             ObjFn { is_rest: true, ..plain() },
             ObjFn { filled_mask: 1, captured_args: vec![Value::from(1_i64)], ..plain() },
             ObjFn::poly(0, 0, vec![None]),
