@@ -35,7 +35,7 @@ pub use ffi::*;
 pub use host::*;
 pub use interner::*;
 pub use lane::*;
-pub use memory::MemoryStrategy;
+pub use memory::{MemoryStrategy, layout as memory_layout};
 pub use package::*;
 pub use seekable_iter::*;
 pub use snapshot::*;
