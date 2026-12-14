@@ -13370,7 +13370,8 @@ impl<'a> Lower<'a> {
             for inst in &bb.insts {
                 let v = |id: &ValueId| *vals.get(id).unwrap_or_else(|| panic!("hook {}: {id:?} has no value", hook.name));
                 let out = match inst {
-                    MirInst::Phi { .. } => continue,
+                    // A coverage probe: the hooks are no program's lines.
+                    MirInst::Phi { .. } | MirInst::Probe { .. } => continue,
                     MirInst::Const { dest, c } => {
                         let k = match *c {
                             MirConst::I64(k) => k,
