@@ -100,3 +100,27 @@ mod tests {
         assert_eq!(MemoryStrategy::from_code(200), None);
     }
 }
+
+/// The runtime's object header and heap layout as a strategy written in
+/// Coil reads it (`docs/internals/memory-strategy.md`, step 3a): the
+/// compiler writes these numbers into the counting hooks' source. The
+/// runtime (`machine`) asserts each equals its own offset on 64-bit
+/// targets, the ones native code runs on, so a layout change there fails
+/// to build until these follow.
+pub mod layout {
+    /// Byte offset of an object header's 32-bit count.
+    pub const HEADER_COUNT: i64 = 4;
+    /// Byte offset of an object header's flag byte.
+    pub const HEADER_FLAGS: i64 = 1;
+    /// The flag of an object another thread's heap may name.
+    pub const FLAG_XHEAP: i64 = 64;
+    /// The count of an object no count change touches.
+    pub const COUNT_IMMORTAL: i64 = u32::MAX as i64;
+    /// Byte offset in a heap of its slab span's first address.
+    pub const HEAP_SLAB_LO: i64 = 424;
+    /// Byte offset in a heap of its slab span's end.
+    pub const HEAP_SLAB_HI: i64 = 432;
+    /// Byte offset in a heap of the pointer to the span it published to
+    /// other threads (`[lo, hi)`).
+    pub const HEAP_PUBLISHED_SPAN: i64 = 34544;
+}

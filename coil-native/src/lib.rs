@@ -702,7 +702,9 @@ pub fn uses_ffi(bodies: &[NativeBody]) -> bool {
 /// The host-native groups (by number) `bodies` call, with the core ones, in order.
 pub fn used_host_groups(bodies: &[NativeBody]) -> Vec<usize> {
     let mut groups: std::collections::BTreeSet<usize> = machine::core_host_groups().into_iter().collect();
-    for inst in bodies.iter().flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts)) {
+    // The counting hooks' natives are emitted in place, never called.
+    let called = bodies.iter().filter(|b| !compiler::macros::MEM_RC_HOOKS.contains(&b.name.as_str()));
+    for inst in called.flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts)) {
         if let MirInst::HostInvoke { native_id, .. } = inst
             && let Some(g) = machine::host_group_of(usize::from(*native_id))
         {
@@ -1084,6 +1086,12 @@ struct Plan {
     /// those to the runtime's atomic ones, and the object test takes words
     /// in the published heaps' span too. Without one neither test is made.
     shares: bool,
+    /// The counting hooks written in Coil (`mem_rc::retain`, `release`;
+    /// memory strategies step 3a), when the program carries them
+    /// (`COIL_MEM_HOOKS=coil`): each count change of a word that is an
+    /// object or null is their body emitted in place ([`Lower::emit_hook`])
+    /// rather than the hand-written [`Lower::emit_rc`].
+    hooks: Option<[MirFunc; 2]>,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -1986,12 +1994,19 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
         }));
     }
     let speculative = if handles_signals(bodies) { (0..bodies.len()).collect() } else { speculative_reach(bodies, &by_label) };
-    let mut compile: Vec<usize> = ok.into_keys().collect();
+    // The counting hooks ([`Plan::hooks`]) are emitted at each count
+    // change, never called.
+    let mut compile: Vec<usize> = ok.into_keys().filter(|&i| !compiler::macros::MEM_RC_HOOKS.contains(&bodies[i].name.as_str())).collect();
     compile.sort_unstable();
     let pins = pin_reach(bodies, &by_label);
     let ffi_callbacks = may_call_back(bodies);
     let shares = may_share(bodies);
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares }
+    let hook = |name: &str| bodies.iter().find(|b| b.name == name).map(|b| b.mir.clone());
+    let hooks = match compiler::macros::MEM_RC_HOOKS.map(hook) {
+        [Some(retain), Some(release)] => Some([retain, release]),
+        _ => None,
+    };
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks }
 }
 
 /// With a `drop` in the program, the bodies that decrement a frame's word
@@ -4284,6 +4299,9 @@ fn raw_mem_op(native_id: u16, args: usize) -> bool {
         common::MEM_LOAD8_ID | common::MEM_LOAD16_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID => args == 1,
         common::MEM_STORE8_ID | common::MEM_STORE16_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID => args == 2,
         common::MEM_CAS64_ID => args == 3,
+        common::MEM_HEAP_ID | common::MEM_SHARES_ID => args == 0,
+        common::MEM_COUNT_SHARED_ID => args == 2,
+        common::MEM_RELEASE_LAST_ID => args == 1,
         _ => false,
     }
 }
@@ -10103,7 +10121,12 @@ impl<'a> Lower<'a> {
             MirInst::RcInc { dest, src, guard: None } | MirInst::RcDec { dest, src, guard: None } if counted_inline(ty_of(f, *src)) => {
                 let s = self.get(f, *src);
                 let s = self.coerce(s, types::I64);
-                self.emit_rc(s, matches!(inst, MirInst::RcDec { .. }));
+                let dec = matches!(inst, MirInst::RcDec { .. });
+                if self.plan.hooks.is_some() {
+                    self.emit_hook(usize::from(dec), s);
+                } else {
+                    self.emit_rc(s, dec);
+                }
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.set(f, *dest, zero);
             }
@@ -12372,8 +12395,39 @@ impl<'a> Lower<'a> {
                 self.coerce(v, types::I64)
             })
             .collect();
-        let at = ops[0];
         let unit = |this: &mut Self| this.b.ins().iconst(types::I64, 0);
+        // The strategy natives (step 3): the heap, a constant of the
+        // program, and the counting strategy's slow paths, called as an
+        // inline count calls them.
+        match native_id {
+            common::MEM_HEAP_ID => {
+                let cx = self.cx();
+                let heap = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_HEAP);
+                self.set(f, dest, heap);
+                return;
+            }
+            common::MEM_SHARES_ID => {
+                let shares = self.b.ins().iconst(types::I64, i64::from(self.plan.shares));
+                self.set(f, dest, shares);
+                return;
+            }
+            common::MEM_COUNT_SHARED_ID => {
+                let cx = self.cx();
+                self.b.ins().call(self.rc, &[cx, ops[0], ops[1]]);
+                let u = unit(self);
+                self.set(f, dest, u);
+                return;
+            }
+            common::MEM_RELEASE_LAST_ID => {
+                let cx = self.cx();
+                self.b.ins().call(self.rc_last, &[cx, ops[0]]);
+                let u = unit(self);
+                self.set(f, dest, u);
+                return;
+            }
+            _ => {}
+        }
+        let at = ops[0];
         let out = match native_id {
             common::MEM_LOAD8_ID => self.b.ins().uload8(types::I64, m, at, 0),
             common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, m, at, 0),
@@ -13310,6 +13364,177 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(join);
     }
 
+    /// The body of counting hook `which` ([`Plan::hooks`]: 0 `retain`, 1
+    /// `release`) in place, on the word `s`, as [`Self::emit_rc`] writes
+    /// its count by hand. A hook is a `#[no_alloc]` body of constants,
+    /// integer arithmetic and compares, `mem::raw` loads and stores and the
+    /// strategy natives; a branch on a constant (`mem::raw::shares()` is
+    /// one) goes one way, and a block that calls a slow path is cold.
+    /// Leaves the builder after it.
+    fn emit_hook(&mut self, which: usize, s: cranelift_codegen::ir::Value) {
+        let hook = &self.plan.hooks.as_ref().expect("hooks")[which];
+        let t = MemFlagsData::trusted();
+        let join = self.b.create_block();
+        let blocks: HashMap<BlockId, Block> = hook.blocks.iter().map(|bb| (bb.id, self.b.create_block())).collect();
+        // A block's phis are its parameters, in order.
+        let mut phis: HashMap<BlockId, Vec<HookPhi>> = HashMap::default();
+        for bb in &hook.blocks {
+            for inst in &bb.insts {
+                if let MirInst::Phi { dest, args, .. } = inst {
+                    self.b.append_block_param(blocks[&bb.id], types::I64);
+                    phis.entry(bb.id).or_default().push((*dest, args.clone()));
+                }
+            }
+        }
+        let mut vals: HashMap<ValueId, cranelift_codegen::ir::Value> = HashMap::default();
+        let mut known: HashMap<ValueId, i64> = HashMap::default();
+        vals.insert(hook.params[0], s);
+        self.b.ins().jump(blocks[&hook.entry], &[]);
+        let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID;
+        for bb in &hook.blocks {
+            let block = blocks[&bb.id];
+            if bb.insts.iter().any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if slow(*native_id))) {
+                self.b.set_cold_block(block);
+            }
+            self.b.switch_to_block(block);
+            for (k, (dest, _)) in phis.get(&bb.id).into_iter().flatten().enumerate() {
+                vals.insert(*dest, self.b.block_params(block)[k]);
+            }
+            for inst in &bb.insts {
+                let v = |id: &ValueId| *vals.get(id).unwrap_or_else(|| panic!("hook {}: {id:?} has no value", hook.name));
+                let out = match inst {
+                    MirInst::Phi { .. } => continue,
+                    MirInst::Const { dest, c } => {
+                        let k = match *c {
+                            MirConst::I64(k) => k,
+                            MirConst::Bool(b) => i64::from(b),
+                            MirConst::F64(_) => panic!("hook {}: a float", hook.name),
+                        };
+                        known.insert(*dest, k);
+                        (*dest, self.b.ins().iconst(types::I64, k))
+                    }
+                    MirInst::Bin { dest, op, ty: MirTy::I64 | MirTy::Bool, lhs, rhs } => {
+                        let (l, r) = (v(lhs), v(rhs));
+                        let x = match op {
+                            MirBinOp::BitAnd => self.b.ins().band(l, r),
+                            MirBinOp::BitOr => self.b.ins().bor(l, r),
+                            MirBinOp::Xor => self.b.ins().bxor(l, r),
+                            MirBinOp::Shl => self.b.ins().ishl(l, r),
+                            MirBinOp::Shr => self.b.ins().sshr(l, r),
+                            _ => panic!("hook {}: `{}` may trap; use prelude::num's wrapping forms", hook.name, op.as_str(MirTy::I64)),
+                        };
+                        (*dest, x)
+                    }
+                    MirInst::Cmp { dest, op, ty, lhs, rhs } if !ty.is_float() => {
+                        let cc = match op {
+                            MirCmpOp::Lt => IntCC::SignedLessThan,
+                            MirCmpOp::Le => IntCC::SignedLessThanOrEqual,
+                            MirCmpOp::Gt => IntCC::SignedGreaterThan,
+                            MirCmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                            MirCmpOp::Eq => IntCC::Equal,
+                            MirCmpOp::Ne => IntCC::NotEqual,
+                            MirCmpOp::ULt => IntCC::UnsignedLessThan,
+                            MirCmpOp::ULe => IntCC::UnsignedLessThanOrEqual,
+                            MirCmpOp::UGt => IntCC::UnsignedGreaterThan,
+                            MirCmpOp::UGe => IntCC::UnsignedGreaterThanOrEqual,
+                        };
+                        let c = self.b.ins().icmp(cc, v(lhs), v(rhs));
+                        (*dest, self.b.ins().uextend(types::I64, c))
+                    }
+                    MirInst::Unary { dest, op: MirUnaryOp::Not, src } => {
+                        if let Some(&k) = known.get(src) {
+                            known.insert(*dest, i64::from(k == 0));
+                        }
+                        (*dest, self.b.ins().bxor_imm_u(v(src), 1))
+                    }
+                    MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } => {
+                        let a: Vec<_> = args.iter().map(v).collect();
+                        let unit = |this: &mut Self| this.b.ins().iconst(types::I64, 0);
+                        let x = match *native_id {
+                            common::MEM_HEAP_ID => {
+                                let cx = self.cx();
+                                self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP)
+                            }
+                            common::MEM_SHARES_ID => {
+                                known.insert(*dest, i64::from(self.plan.shares));
+                                self.b.ins().iconst(types::I64, i64::from(self.plan.shares))
+                            }
+                            common::MEM_LOAD8_ID => self.b.ins().uload8(types::I64, t, a[0], 0),
+                            common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, t, a[0], 0),
+                            common::MEM_LOAD32_ID => self.b.ins().uload32(t, a[0], 0),
+                            common::MEM_LOAD64_ID => self.b.ins().load(types::I64, t, a[0], 0),
+                            common::MEM_STORE8_ID => {
+                                self.b.ins().istore8(t, a[1], a[0], 0);
+                                unit(self)
+                            }
+                            common::MEM_STORE16_ID => {
+                                self.b.ins().istore16(t, a[1], a[0], 0);
+                                unit(self)
+                            }
+                            common::MEM_STORE32_ID => {
+                                self.b.ins().istore32(t, a[1], a[0], 0);
+                                unit(self)
+                            }
+                            common::MEM_STORE64_ID => {
+                                self.b.ins().store(t, a[1], a[0], 0);
+                                unit(self)
+                            }
+                            common::NUM_WRAPPING_ADD_ID => self.b.ins().iadd(a[0], a[1]),
+                            common::NUM_WRAPPING_SUB_ID => self.b.ins().isub(a[0], a[1]),
+                            common::MEM_COUNT_SHARED_ID => {
+                                let cx = self.cx();
+                                self.b.ins().call(self.rc, &[cx, a[0], a[1]]);
+                                unit(self)
+                            }
+                            common::MEM_RELEASE_LAST_ID => {
+                                let cx = self.cx();
+                                self.b.ins().call(self.rc_last, &[cx, a[0]]);
+                                unit(self)
+                            }
+                            id => panic!("hook {}: host native {id} is not a hook's", hook.name),
+                        };
+                        (*dest, x)
+                    }
+                    other => panic!("hook {}: {other:?} is not a hook's", hook.name),
+                };
+                vals.insert(out.0, out.1);
+            }
+            // The phi arguments a jump from this block to `to` passes.
+            let edge = |vals: &HashMap<ValueId, cranelift_codegen::ir::Value>, to: BlockId| -> Vec<cranelift_codegen::ir::BlockArg> {
+                phis.get(&to)
+                    .into_iter()
+                    .flatten()
+                    .map(|(_, args)| {
+                        let (_, from) = args.iter().find(|(b, _)| *b == bb.id).expect("a phi names each predecessor");
+                        vals[from].into()
+                    })
+                    .collect()
+            };
+            match bb.term.as_ref().expect("a hook block ends") {
+                Terminator::Jump { dest } => {
+                    let args = edge(&vals, *dest);
+                    self.b.ins().jump(blocks[dest], &args);
+                }
+                Terminator::Br { cond, taken, not_taken } => match known.get(cond) {
+                    Some(&k) => {
+                        let to = if k != 0 { *taken } else { *not_taken };
+                        let args = edge(&vals, to);
+                        self.b.ins().jump(blocks[&to], &args);
+                    }
+                    None => {
+                        let (ta, na) = (edge(&vals, *taken), edge(&vals, *not_taken));
+                        self.b.ins().brif(vals[cond], blocks[taken], &ta, blocks[not_taken], &na);
+                    }
+                },
+                Terminator::Return { .. } => {
+                    self.b.ins().jump(join, &[]);
+                }
+                other => panic!("hook {}: {other:?} is not a hook's", hook.name),
+            }
+        }
+        self.b.switch_to_block(join);
+    }
+
     fn product_slot(&mut self, o: cranelift_codegen::ir::Value, index: u32, store: bool) -> (Block, Block) {
         let (fast, slow, _) = self.product_slot_view(o, index, store);
         (fast, slow)
@@ -13928,6 +14153,10 @@ fn slice_in_place_fits(native_id: u16, layout: u8, args: &[ValueId]) -> bool {
         && common::host_layout_base(u32::from(layout)) == common::HOST_ENUM_LAYOUT_RESULT_NICHE
         && !std::env::var_os("COIL_NATIVE_INLINE_ALLOC").is_some_and(|v| v == "0")
 }
+
+/// A phi of a counting hook ([`Lower::emit_hook`]): its value and its
+/// argument from each predecessor.
+type HookPhi = (ValueId, Vec<(BlockId, ValueId)>);
 
 fn counted_inline(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)

@@ -183,3 +183,19 @@ fn library_regions_need_the_grant() {
         assert_eq!(ok(out, grant).trim(), "6");
     }
 }
+
+/// The counting hooks written in Coil (plan step 3a, `COIL_MEM_HOOKS=coil`):
+/// native code emits them at each count change in place of its own count
+/// code, and the program prints what it prints without them.
+#[test]
+fn coil_hooks_count_as_native_code_does() {
+    let file = program("hooks");
+    let plain = ok(coil(&[file.as_os_str()]), "hand-written counts");
+    let mut cmd = Command::new(coil_bin());
+    cmd.env("COIL_MEM_HOOKS", "coil").arg(&file).arg("--no-build-cache");
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let hooks = ok(cmd.output().expect("spawn coil"), "Coil hooks");
+    assert_eq!(hooks, plain);
+}

@@ -8950,6 +8950,9 @@ impl Compiler {
                 if let Some(keep) = &self.keep_fns_in {
                     roots.extend(self.fns_defined_in(keep).into_iter().filter(|name| !no_mir.contains(name)));
                 }
+                // Native code emits the counting hooks at each count change
+                // (memory strategies, step 3a): no body calls them.
+                roots.extend(crate::macros::MEM_RC_HOOKS.iter().map(|h| h.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots
             } else {
                 self.functions.keys().filter(|name| !no_mir.contains(*name)).cloned().collect()
@@ -9015,6 +9018,19 @@ impl Compiler {
                 self.bodies.funcs().iter().filter_map(|f| Some((f.name.as_str(), f.entry, f.mir.as_deref()?))),
                 &opts,
             );
+        }
+        // The counting hooks (memory strategies, step 3a) are native code's
+        // to emit at each count change, not the program's: once captured
+        // they go, so the archive carries no body nothing calls.
+        let hooks: Vec<String> = crate::macros::MEM_RC_HOOKS.iter().map(|h| h.to_string()).filter(|h| self.functions.contains_key(h)).collect();
+        if !hooks.is_empty() {
+            for name in &hooks {
+                self.remove_function(name);
+            }
+            let functions = &self.functions;
+            self.fn_entry_labels.retain(|name, _| functions.contains_key(name));
+            self.fn_debug_locals.retain(|name, _| functions.contains_key(name));
+            self.bodies.retain_funcs(|f| functions.contains_key(&f.name));
         }
 
         // A body is named by its entry label; 0 names nothing.

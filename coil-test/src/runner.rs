@@ -345,6 +345,9 @@ pub fn missing_platform_feature(src: &str) -> Result<(), String> {
             // something waits for it, so two threads cannot take turns.
             "threads" => !cfg!(target_family = "wasm"),
             "unix" => cfg!(unix),
+            // The runtime's 64-bit layout (`common::memory_layout`), which a
+            // memory strategy's hooks read; wasm32's differs.
+            "word64" => cfg!(target_pointer_width = "64"),
             // A file about the wasm build's own limits (its fixed stack).
             "wasm" => cfg!(target_family = "wasm"),
             other => return Err(format!("unknown `// @needs` feature `{other}`")),

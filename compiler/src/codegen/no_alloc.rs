@@ -81,10 +81,12 @@ fn event(inst: &MirInst, func: &crate::mir::MirFunc, constants: &HashSet<crate::
 
 /// A host native allowed in a `#[no_alloc]` body: one that does not reach
 /// the runtime (a leaf), makes no object and grows no array. `mem::raw`
-/// writes may change any memory, which is what they are for; the realtime
+/// writes may change any memory, which is what they are for, and the
+/// strategy natives (`mem::raw::heap`, `mem::counting`) are a strategy's
+/// own paths, which its `#[no_alloc]` hooks call; the realtime
 /// watch's enter and exit only keep counts of their own.
 fn host_event(id: u16, result: MirTy) -> Option<&'static str> {
-    if (common::MEM_LOAD8_ID..=common::MEM_COPY_ID).contains(&id) || id == common::REALTIME_ENTER_ID || id == common::REALTIME_EXIT_ID {
+    if (common::MEM_LOAD8_ID..=common::MEM_RELEASE_LAST_ID).contains(&id) || id == common::REALTIME_ENTER_ID || id == common::REALTIME_EXIT_ID {
         return None;
     }
     let Some(row) = common::HOST_NATIVES.get(id as usize) else {

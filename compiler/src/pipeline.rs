@@ -1022,6 +1022,18 @@ impl Pipeline {
         self.enqueue_file(core);
     }
 
+    /// Under `COIL_MEM_HOOKS=coil` (memory strategies, step 3a) native code
+    /// counts through the embedded hooks: every module but `core` takes
+    /// them in, as it takes `core`.
+    fn enqueue_mem_hooks(&mut self, from: &Path) {
+        let hooks = crate::macros::mem_rc_module_path();
+        if !crate::macros::mem_hooks_in_coil() || from == hooks || from == crate::macros::core_module_path() {
+            return;
+        }
+        self.record_module_dep(from, &hooks);
+        self.enqueue_file(hooks);
+    }
+
     /// [`Self::record_module_dep`] of a `use` / `mod` at `range` in `from`.
     fn record_use_dep(&mut self, from: &Path, on: &Path, range: std::ops::Range<usize>) {
         self.module_dep_spans.entry((from.to_path_buf(), on.to_path_buf())).or_insert(range);
@@ -1569,6 +1581,7 @@ impl Pipeline {
                 self.enqueue_uses(&file, &src, unsafe { &*ptr });
             }
             self.enqueue_core(&file);
+            self.enqueue_mem_hooks(&file);
             // Only stop when every worklist entry has been
             // scanned. Length-stable checks alone are wrong:
             // scanning the first of two deps (`use a::*; use

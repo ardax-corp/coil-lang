@@ -5092,6 +5092,20 @@ pub const HEAP_SLAB_HI_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::
 /// 32-bit word.
 pub const HEADER_COUNT_OFFSET: i32 = std::mem::offset_of!(GcHeader, count) as i32;
 
+// The layout a memory strategy written in Coil reads (`common::memory_layout`,
+// step 3a) is this one.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use common::memory_layout as l;
+    assert!(HEADER_COUNT_OFFSET as i64 == l::HEADER_COUNT, "common::memory_layout::HEADER_COUNT");
+    assert!(HEADER_FLAGS_OFFSET as i64 == l::HEADER_FLAGS, "common::memory_layout::HEADER_FLAGS");
+    assert!(FLAG_XHEAP as i64 == l::FLAG_XHEAP, "common::memory_layout::FLAG_XHEAP");
+    assert!(COUNT_IMMORTAL as i64 == l::COUNT_IMMORTAL, "common::memory_layout::COUNT_IMMORTAL");
+    assert!(HEAP_SLAB_LO_OFFSET as i64 == l::HEAP_SLAB_LO, "common::memory_layout::HEAP_SLAB_LO");
+    assert!(HEAP_SLAB_HI_OFFSET as i64 == l::HEAP_SLAB_HI, "common::memory_layout::HEAP_SLAB_HI");
+    assert!(HEAP_PUBLISHED_SPAN_OFFSET as i64 == l::HEAP_PUBLISHED_SPAN, "common::memory_layout::HEAP_PUBLISHED_SPAN");
+};
+
 // Native code reads and writes the kind and the flags as bytes.
 const _: () = assert!(std::mem::size_of::<Cell<u8>>() == 1);
 // The header stays one word, so no slot grows.

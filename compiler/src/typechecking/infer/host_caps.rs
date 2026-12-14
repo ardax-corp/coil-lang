@@ -91,7 +91,8 @@ impl Checker {
     /// `--allow-memory` (for every module, or for this one).
     pub(super) fn gate_raw_memory(&mut self, range: Range<usize>) {
         let module = self.current_module().to_string();
-        if self.host_grants.allows_memory(&module) {
+        // The compiler's own hooks (step 3a) are no program's code.
+        if module == crate::macros::MEM_RC_MODULE || self.host_grants.allows_memory(&module) {
             return;
         }
         let shown = if module.is_empty() { "the entry module".to_string() } else { format!("module `{module}`") };

@@ -1365,6 +1365,22 @@ impl Checker {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[int(), int(), int()], unit_ty())
             }
+            "mem_heap" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], int())
+            }
+            "mem_shares" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], boolean())
+            }
+            "mem_count_shared" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], unit_ty())
+            }
+            "mem_release_last" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], unit_ty())
+            }
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
             "thread_buffer_new" | "thread_buffer_get" | "thread_buffer_set" | "thread_buffer_fill"
             | "thread_buffer_to_vec" | "thread_buffer_copy_from" => {

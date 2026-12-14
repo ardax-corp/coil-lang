@@ -645,6 +645,24 @@ host_natives! {
     /// `mem::raw::copy(dst, src, n)` (archive 8.61): `n` bytes from `src`
     /// to `dst`; the ranges may overlap (`memmove`).
     279 "mem_copy" (3) RAW_WRITE, NO_CAP, LEAF => MEM_COPY_ID, MEM_COPY_NATIVE;
+    /// `mem::raw::heap()` (archive 8.62): the address of the running
+    /// thread's heap, `0` where none runs Coil code. A strategy's hooks
+    /// read its span and its counts' state through it
+    /// (`docs/internals/memory-strategy.md`, step 3).
+    280 "mem_heap" (0) HOST, NO_CAP, LEAF => MEM_HEAP_ID, MEM_HEAP_NATIVE;
+    /// `mem::raw::shares()` (archive 8.62): whether objects of one heap may
+    /// be named from another's (the program starts threads). Native code
+    /// makes it a constant of the program.
+    281 "mem_shares" (0) HOST, NO_CAP, LEAF => MEM_SHARES_ID, MEM_SHARES_NATIVE;
+    /// `mem::counting::count_shared(word, dec)` (archive 8.62): the
+    /// counting strategy's slow path for an object another heap may name,
+    /// counted atomically; a last owner goes to its own heap. `dec` 0
+    /// gains an owner, 1 loses one.
+    282 "mem_count_shared" (2) HEAP_R, NO_CAP => MEM_COUNT_SHARED_ID, MEM_COUNT_SHARED_NATIVE;
+    /// `mem::counting::release_last(word)` (archive 8.62): the counting
+    /// strategy's slow path for an object's last owner: it is released
+    /// (a `drop` it owes runs at the next safepoint).
+    283 "mem_release_last" (1) HEAP_R, NO_CAP => MEM_RELEASE_LAST_ID, MEM_RELEASE_LAST_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -788,7 +806,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 280);
+    assert!(HOST_NATIVES.len() == 284);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
