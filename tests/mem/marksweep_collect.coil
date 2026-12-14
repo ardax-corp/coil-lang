@@ -6,8 +6,10 @@
 // running keeps what it named, so the functions that make garbage here are
 // not inlined into the tests.
 // @memory gc
+// @needs fibers
 use tests::assert;
 use gc::{collect, heap_bytes};
+use thread::{join, spawn};
 
 static let closed: int = 0;
 
@@ -142,4 +144,44 @@ test("a resource only garbage held is dropped at a collect") {
     assert!(lose_a_file(7) == 7);
     collect();
     assert!(closed == before + 1);
+}
+
+fn churn() -> int {
+    let n = 0;
+    let r = 0;
+    while r < 10 {
+        n += litter(20000);
+        r += 1;
+    }
+    return n;
+}
+
+test("allocation pressure collects without being asked") {
+    let peak = 0;
+    let r = 0;
+    while r < 20 {
+        assert!(litter(50000) == 50000);
+        if heap_bytes() > peak {
+            peak = heap_bytes();
+        }
+        r += 1;
+    }
+    // 20 rounds of garbage are some 80 MB.
+    assert!(peak < 16000000);
+}
+
+test("each thread collects its own heap") {
+    let total = 0;
+    let i = 0;
+    while i < 4 {
+        total += match spawn(churn) {
+            Ok(t) => match join(t) {
+                Ok(n) => n,
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        };
+        i += 1;
+    }
+    assert!(total == 800000);
 }

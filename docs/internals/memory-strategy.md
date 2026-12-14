@@ -314,11 +314,20 @@ the default build stays identical to `main` until a program picks another strate
      `tests/mem/marksweep_collect.coil` marks its garbage makers
      `#[inline(never)]`. Under `--memory gc` the corpus fails only in the
      files the arena cell skips (counting-specific tests).
-   - 5d. When it runs: allocation pressure at a safepoint (bytes allocated
-     since the last collection against the live bytes it left, as the
-     cycle collector's threshold), heaps of other threads and forks
-     (each collects its own; what crosses heaps is shared as under the
-     arena), weak references cleared by the sweep.
+   - 5d. Done: when it runs and what it keeps. `MemoryStrategy::collects`
+     takes in `MarkSweep`, so a safepoint collects once the bytes allocated
+     pass the threshold the last collection left (`cycles_due`,
+     `cycles_ran`), as the cycle collector's; both safepoints a native call
+     reaches (`host_collect`, and the one after a call that allocated) scan
+     from their entry (`conservative::from_here`). A loop of garbage that
+     peaks at 640 MB under the arena stays near 1 MB. Each thread's heap
+     collects its own on its own thread: an object other threads' heaps may
+     name (`FLAG_XHEAP`) or C code holds (pinned) is a root, as the sweep
+     cannot see those owners. A weak handle is counted (a root that does
+     not reach its target): the sweep frees the target through `rc_free`,
+     which clears its handles. A conservative scan keeps a weak's target
+     while a stale word names it, so the counting tests that expect a weak
+     to clear at a given `collect` cannot hold here (5e skips them).
    - 5e. A `memory-gc` harness cell, numbers against `Counting` and
      `Arena`, docs.
 6. Tooling and docs.

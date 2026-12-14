@@ -20,6 +20,10 @@
 //! set once, by the heap that takes the strategy, and every hook here is
 //! one relaxed load until then.
 
+// wasm parks frames instead of switching stacks: no fiber hook is called,
+// and there are no registers to spill.
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_mut))]
+
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 

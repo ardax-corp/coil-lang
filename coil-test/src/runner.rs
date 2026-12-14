@@ -355,6 +355,10 @@ pub fn missing_platform_feature(src: &str) -> Result<(), String> {
             // something waits for it, so two threads cannot take turns.
             "threads" => !cfg!(target_family = "wasm"),
             "unix" => cfg!(unix),
+            // Generators and tasks on fibers, not parked on the heap
+            // (wasm, `COIL_NO_FIBERS`): the tracing collector reads their
+            // stacks, and collects nothing where frames are parked.
+            "fibers" => !cfg!(target_family = "wasm") && std::env::var_os("COIL_NO_FIBERS").is_none(),
             // The runtime's 64-bit layout (`common::memory_layout`), which a
             // memory strategy's hooks read; wasm32's differs.
             "word64" => cfg!(target_pointer_width = "64"),
