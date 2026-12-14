@@ -1294,7 +1294,7 @@ where
         | Expression::Method(_, e)
         | Expression::OptionalAccess(e, _)
         | Expression::Access(e, _) => f(e),
-        Expression::Defer { body, .. } => f(body),
+        Expression::Defer { body, .. } | Expression::Region { body, .. } => f(body),
         Expression::Assignment(lhs, rhs) | Expression::CompoundAssign(lhs, _, rhs) => {
             f(lhs);
             f(rhs);
