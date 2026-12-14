@@ -77,8 +77,7 @@ pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", 
 
 /// Module path of the counting strategy's inline hooks
 /// (`docs/internals/memory-strategy.md`, step 3a): `retain` and `release`,
-/// which native code emits in place of a count change under
-/// `COIL_MEM_HOOKS=coil`.
+/// which native code emits in place of each count change.
 pub const MEM_RC_MODULE: &str = "mem_rc";
 
 /// The bodies of [`MEM_RC_MODULE`] native code emits: an increment's hook,
@@ -106,13 +105,6 @@ pub fn mem_rc_source() -> &'static str {
 /// Pseudo path of the embedded [`MEM_RC_MODULE`].
 pub fn mem_rc_module_path() -> PathBuf {
     PathBuf::from("<coil>/mem_rc.coil")
-}
-
-/// Whether native code counts through the Coil hooks of [`MEM_RC_MODULE`]
-/// (`COIL_MEM_HOOKS=coil`) rather than its hand-written count code: the
-/// compile then takes the module in and keeps its hooks.
-pub fn mem_hooks_in_coil() -> bool {
-    std::env::var("COIL_MEM_HOOKS").is_ok_and(|v| v == "coil")
 }
 
 /// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
