@@ -78,6 +78,19 @@ impl Object {
         self.header().traced.set(super::super::TRACED);
     }
 
+    /// Whether the tracing collector frees the object.
+    #[inline]
+    pub(crate) fn is_traced(&self) -> bool {
+        self.header().traced.get() == super::super::TRACED
+    }
+
+    /// No longer the tracing collector's (tests: a constant or a resource
+    /// object made by hand).
+    #[cfg(test)]
+    pub(crate) fn clear_traced(&self) {
+        self.header().traced.set(0);
+    }
+
     #[inline]
     pub fn rc_inc(&self) {
         self.header().inc();
