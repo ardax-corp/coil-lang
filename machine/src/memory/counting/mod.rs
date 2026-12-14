@@ -6,6 +6,7 @@
 //! collector ([`cycles`]). The slab allocator they free into is shared by
 //! every strategy and stays in the core heap.
 
+pub(crate) mod collector;
 pub(super) mod cycles;
 pub(super) mod rc;
 

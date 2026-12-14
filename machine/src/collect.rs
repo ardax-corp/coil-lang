@@ -1,7 +1,7 @@
 //! The collector's root walk. A host (the native driver, or the MIR
 //! interpreter) reports the roots it holds itself; the [`Runtime`] adds its own (statics, the
 //! scheduler's tasks, FFI handles and arguments). The cycle collector
-//! reads them ([`collect_cycles`]); counts free everything else.
+//! reads them ([`crate::memory::counting::collector`]); counts free everything else.
 //!
 //! Frames are no roots: every word a frame uses is owned by a count, its
 //! own or a holder's that outlives the use, so trial deletion sees it as
@@ -161,6 +161,16 @@ pub(crate) fn for_each_root<H: GcHost + ?Sized>(h: &H, visit: &mut dyn FnMut(u64
     h.rt().for_each_root(visit);
 }
 
+/// The program's strategy's collector (memory strategies step 3e): the
+/// counting strategy's cycle collector ([`crate::memory::counting::collector`]);
+/// a strategy that collects nothing has none.
+fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
+    match h.rt().heap.memory() {
+        common::MemoryStrategy::Counting => crate::memory::counting::collector::collect(h),
+        common::MemoryStrategy::NoFree => {}
+    }
+}
+
 /// Complete a cycle (explicit `gc::collect`, a heap over its cap, tests):
 /// the `drop`s counts left due, then the cycle collector. One asked for
 /// while a `drop` runs is run after.
@@ -172,8 +182,7 @@ pub(crate) fn collect<H: GcHost + ?Sized>(h: &mut H) {
     if !h.rt().heap.counting.due.is_empty() || h.rt().task_coros_released() {
         h.run_due_drops();
     }
-    collect_cycles(h);
-    h.rt_mut().heap.cycles_ran();
+    strategy_collect(h);
     h.rt_mut().heap.release_chunks_if_due();
 }
 
@@ -194,8 +203,7 @@ pub(crate) fn safepoint<H: GcHost + ?Sized>(h: &mut H) {
         h.run_due_drops();
     }
     if h.rt().heap.cycles_due() {
-        collect_cycles(h);
-        h.rt_mut().heap.cycles_ran();
+        strategy_collect(h);
         h.rt_mut().heap.release_chunks_if_due();
     }
     if h.rt().heap.get().over_byte_cap() {
@@ -217,50 +225,4 @@ fn over_cap<H: GcHost + ?Sized>(h: &mut H) {
         h.rt_mut().heap_cap_hit = true;
     }
     h.rt_mut().fuel = 1;
-}
-
-/// Free the garbage cycles counts cannot ([`crate::memory::Heap::cycle_garbage`],
-/// reference-count plan step 9). Their `drop`s run first, the objects owned
-/// meanwhile; a cycle a `drop` let go of is then freed by its counts, and
-/// what is left by a second pass.
-pub(crate) fn collect_cycles<H: GcHost + ?Sized>(h: &mut H) {
-    #[cfg(feature = "rc-check")]
-    h.rt().heap.rc_check();
-    for pass in 0..2 {
-        let mut roots = Vec::new();
-        for_each_root(h, &mut |addr, _| roots.push(addr));
-        let garbage = h.rt().heap.cycle_garbage(&roots);
-        if garbage.is_empty() {
-            return;
-        }
-        // A `drop` to run, or a suspended generator to close (`None`).
-        let drops: Vec<(Value, Option<u32>)> = garbage
-            .iter()
-            .filter_map(|&o| {
-                let pc = if crate::memory::Heap::cycle_closes(o) { None } else { Some(h.rt().pending_finalizer(o)?) };
-                Some((Value::from(o.addr()), pc))
-            })
-            .collect();
-        if drops.is_empty() {
-            h.rt_mut().heap.free_cycles(&garbage);
-            return;
-        }
-        if pass == 1 {
-            // A `drop` made more garbage that owes one: the next collect.
-            return;
-        }
-        let words: Vec<Value> = garbage.iter().map(|o| Value::from(o.addr())).collect();
-        for &w in &words {
-            h.rt().heap.rc_retain(w);
-        }
-        // No collection inside the `drop`s: they run on a heap mid-pass.
-        let was = std::mem::replace(&mut h.rt_mut().gc_in_progress, true);
-        for (val, pc) in drops {
-            h.run_pending(val, pc);
-        }
-        h.rt_mut().gc_in_progress = was;
-        for w in words {
-            h.rt_mut().heap.rc_drop(w);
-        }
-    }
 }

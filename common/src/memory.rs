@@ -80,6 +80,12 @@ impl MemoryStrategy {
     pub fn frees(self) -> bool {
         matches!(self, Self::Counting)
     }
+
+    /// A collector runs, on allocation pressure and when asked
+    /// (`gc::collect`): the counting strategy's cycle collector.
+    pub fn collects(self) -> bool {
+        matches!(self, Self::Counting)
+    }
 }
 
 #[cfg(test)]

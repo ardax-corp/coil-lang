@@ -1357,11 +1357,14 @@ impl Heap {
         !self.counting.due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
     }
 
-    /// The heap grew past its threshold since the last cycle collection:
-    /// run the cycle collector.
+    /// The heap grew past its threshold since the last collection, under a
+    /// strategy that collects ([`common::MemoryStrategy::collects`]): run
+    /// its collector.
     #[inline]
     pub fn cycles_due(&self) -> bool {
-        cfg!(feature = "rc-check") || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)
+        // The strategy last: past the threshold is rare, so the check a
+        // safepoint makes stays one compare.
+        (cfg!(feature = "rc-check") || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && self.memory.collects()
     }
 
     /// Whether allocation pressure runs the cycle collector
@@ -5610,7 +5613,7 @@ mod inline;
 pub use inline::{InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, inline_object, product_slots, layout_fingerprint, string_alloc, string_free};
 
 #[path = "counting/mod.rs"]
-mod counting;
+pub(crate) mod counting;
 pub(crate) use counting::rc::rc_leaks_shown;
 
 #[path = "snapshot.rs"]
@@ -5639,6 +5642,21 @@ mod tests {
         heap.set_nursery(true);
         heap.publish_for_threads();
         heap
+    }
+
+    /// Allocation pressure runs the program's strategy's collector: the
+    /// counting strategy's cycle collector, and none under one that
+    /// collects nothing (memory strategies step 3e).
+    #[test]
+    fn only_a_collecting_strategy_has_cycles_due() {
+        let mut heap = Heap::default();
+        heap.alloc_string("pressure".to_string());
+        heap.set_gc_threshold_for_test(0);
+        assert!(heap.cycles_due());
+        heap.set_memory(common::MemoryStrategy::NoFree);
+        assert!(!heap.cycles_due());
+        heap.set_memory(common::MemoryStrategy::Counting);
+        assert!(heap.cycles_due());
     }
 
     /// A done job's heap taken over by its joiner's (#2927): the result's
