@@ -1,0 +1,37 @@
+// #3332. The dictionary on jobs.run supplies Kernel for K. Its own run
+// method takes a different receiver and an extra argument.
+use tests::assert;
+use thread::SharedBuffer;
+
+trait Kernel<T> {
+    fn run(T k, int from, int to) -> int {}
+}
+
+class Jobs<K> {
+    pub kernel: K,
+}
+
+impl Jobs<K: Kernel> {
+    #[inline(never)]
+    pub fn run(int count) -> int {
+        return Kernel::run(self.kernel, 0, count);
+    }
+}
+
+readonly class Squares {
+    pub dst: SharedBuffer<float>,
+}
+
+impl Kernel for Squares {
+    pub fn run(Squares k, int from, int to) -> int {
+        k.dst.set(from, 1.0);
+        return to - from;
+    }
+}
+
+test("a bounded inherent method calls the trait method of the same name") {
+    let dst: SharedBuffer<float> = SharedBuffer::new(1);
+    let jobs = new Jobs(new Squares(dst));
+    assert!(jobs.run(42) == 42);
+    assert!(dst.get(0) == 1.0);
+}

@@ -1,0 +1,7 @@
+// @expected E0119 — a job must have fixed arity.
+use thread::{channel, send};
+
+fn main() {
+    let (tx, rx) = channel()?;
+    let _ = send(tx, fn (int... xs) => 1);
+}

@@ -20,12 +20,45 @@ The rules live in `compiler/src/typechecking/infer/send_sync.rs`
 | `Mutex<T>`, `RwLock<T>`, `Sender<T>`, `Receiver<T>` | both when `T` is `Send` |
 | `shared`, `view` or `drop` class | both only when every field is `readonly` (or the class is `shared readonly class`) and `Sync`, or is a lock or a channel end |
 | `Stream`, coroutine, `Thread`, library, `gc::Weak`, `gc::Root`, FFI pointer | neither |
-| function value | neither: `spawn` checks a lambda's captures at the call |
+| function value | neither by type alone. See function jobs below |
 
 A mutable `shared` / `view` / `drop` instance is one identity: two threads
 holding it would race on its fields. It used to be deep-copied into the
 thread, which silently lost its identity; it is now a compile error. Hold
 the state in a `Mutex` instead, or make every field `readonly`.
+
+## Function jobs
+
+`send(tx, double)`, `try_send(tx, double)` and `spawn(worker, double)`
+accept a direct reference to a non-generic, fixed-arity top-level function.
+A worker can also name it in a `use` capture. The checker verifies the
+resolved declaration and the binding frame at the transfer site. A local
+with the same name and type can be a closure, so the signature alone is
+insufficient.
+
+A fixed-arity lambda may have no captures or take sendable captures by
+value. A borrowed capture (`use (mut x)`) would need the original thread's
+storage and is refused. When inferring a local initialized with a lambda,
+the checker records the types of its captures before binding the local.
+It checks them only on transfer, so a closure that stays on its thread
+can still capture a thread-local value. The usual requirement checks
+propagate a captured type parameter's `Send` obligation to its callers.
+
+Aliases and nested closures refer to the earlier binding's evidence.
+A write invalidates it even if the transfer textually precedes the write,
+since a loop can execute the transfer again. Shadowing creates a new
+binding. A plain function parameter or field does not identify a closure's
+environment. Function types alone still fail `T: Send` and `T: Sync`.
+A channel carrying functions can cross threads because each send checks
+the job at the transfer site.
+
+The channel and spawn arguments use `PortableValue::Function`. The two
+threads run the same program, so the entry identifies the same body.
+The encoder walks the captures with the surrounding value's cycle
+detector, preserving scalar bits and sharing host handles. The receiver
+reconstructs the environment in order and allocates its own function
+object. Partial applications, rest functions and dictionary-bearing
+functions are rejected.
 
 ## Bounds
 

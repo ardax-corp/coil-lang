@@ -1,76 +1,48 @@
-# Language quirks (locked Q1–Q9)
+# Language quirks (Q1–Q9)
 
-Locked **2026-09-10**. Source of truth: Linear project
-Language quirks
-(COI-323 … COI-332;
-this note is COI-331).
+The original decisions (COI-323 through COI-332) predate copy-on-write,
+scoped tasks and the current handling of `main` errors. This page separates
+observable behavior from compiler optimizations. See the [limitations
+inventory](limitations.md) for restrictions and [coil-language](../../.claude/skills/coil-language/SKILL.md)
+for writing programs.
 
-This file is **spec**, not a compiler changelog. Implementation tickets are
-Q1–Q9 themselves. Q1 box-once is implemented. Q2 box-once is implemented.
-Q3 grow on `[T; N]` is a typechecker
-diagnostic (`FixedArrayGrow` / E0412). Q4 indexing `i % N` is Euclidean
-into `0..N`. Q5 `panic` vs `raise`
-is documented (CLI / embed abort only on `panic`; checksum boards use
-`panic`).
-
-User-facing language docs live in
-[coil-website](https://github.com/ardax-corp/coil-website) (`src/content/docs/`).
-There is no in-repo user manual to update here; cookbook / types pages there
-should cite this note when those repos take the Q1–Q5 surface. In-repo
-cookbook for Q5 is the section below plus
-[`.claude/skills/coil-language`](../../.claude/skills/coil-language/SKILL.md).
-
-## Locked table
+## Current behavior
 
 | Id | Issue | Title | Locked |
 |----|-------|-------|--------|
-| Q1 | COI-323 | `[T; N]` reference + box-once | Reference semantics. Invisible unbox (frame slots / SROA) only when proven non-escaping. On escape, **box once** and reuse that heap identity. |
-| Q2 | COI-324 | Named class reference + field-SROA | Named `new C` locals are references. Invisible field-SROA when field-only and non-escaping. Any identity use forces a real heap instance. Mirrors Q1. |
+| Q1 | COI-323 | Fixed arrays | Assignment copies the value. The compiler can keep a local in slots until it escapes. |
+| Q2 | COI-324 | Named class locals | Ordinary instances copy on write. Use a borrow to mutate the original or a `shared class` for shared identity. |
 | Q3 | COI-325 | `[T; N]` cannot grow | `ArrayPush` / grow on a fixed array is a **type error**. Use `Vec`. |
-| Q4 | COI-326 | Defined `i % N` for indexing | For **indexing**, `i % N` always maps into `0..N` (Euclidean-or-equivalent). Plain `xs[k]` without `%` still OOB outside `0..N`. |
-| Q5 | COI-327 | `panic` vs `raise` | Keep both: `panic` **aborts the process**; `raise` **is catchable**. Document hard. Checksum / CLI boards use `panic`. |
+| Q4 | COI-326 | Remainder indexing | A positive literal modulus in the supported range gets Euclidean correction in index position. Ordinary indices still need bounds checks unless proven safe. |
+| Q5 | COI-327 | Failure | `raise` returns `Err`. An `Err` escaping `main` becomes a panic. A child task panic fails its scope. |
 | Q6 | COI-328 | MIR-friendly `for` / iterator | **Done.** Every `for` lowers to MIR. |
 | Q7 | COI-329 | Recursion on MIR | **Done.** Recursive callees lower to MIR as any body. |
 | Q8 | COI-330 | Match on niche / two-slot | **Done.** `match` on niche and two-slot values lowers to MIR. |
 | Q9 | COI-332 | Full format / string on MIR | **Done.** Format and string ops are MIR instructions. |
 
-## Q1 — `[T; N]` is a reference; box once on escape
+## Q1 — Fixed arrays are values
 
-`[T; N]` is a **heap-identity type**. Users observe one object: `===`,
-return, call-arg, field store, and host edges all see the same pointer
-once the value has escaped.
+After `let b = a;`, writing `b[0]` leaves `a[0]` unchanged. This holds
+when an array has already escaped through a call, return or field.
+See [fixed array copies](../../tests/collections/fixed_array_copy_value.coil)
+and [writes after escape](../../tests/memory/fixed_array_escape.coil).
 
-Invisible unbox (consecutive frame slots, S2f/S2k select, MIR SROA) is
-allowed only while the local is **proven non-escaping**. That rewrite is
-not a language-level value-array ABI.
+The compiler can keep elements of a local array in frame slots. A first
+escape can materialize one box for subsequent uses. Reusing the box must
+preserve independent writes to copies.
 
-On the first escape, materialize **one** heap object and reuse it on every
-later escape edge. Later private index of that local goes through the
-boxed object (slots are only a pre-escape rewrite). Value-array semantics
-and always-heap are non-goals.
+## Q2 — Class copies and borrows
 
-Compiler (A1 COI-334 + Q1 COI-323): boxes once.
+For an ordinary class, `let b = a;` initially shares storage. A write to
+`b.x` leaves `a.x` alone. With `let b = mut a;`, the same write updates
+`a.x`. Passing `a` directly to a parameter the callee mutates can also
+update the caller's object. See [class identity](../../tests/data/class_identity_eq.coil)
+and [writes through calls](cow-calls.md).
 
-## Q2 — Named `new C` is a reference; invisible field-SROA
-
-Named `let p = new C(...)` has the same identity story as Q1. Field-only
-non-escaping uses may unbox into consecutive field slots (S2j / I3). Any
-identity use — call, return, method receiver, `drop`, alias, aggregate,
-host/FFI, identity compare — forces a real heap instance.
-
-On the first identity use, materialize **one** heap object and reuse it
-on every later escape edge. Field uses before that edge stay slots;
-field uses after it go through the boxed instance. Do not allocate a fresh
-instance per edge. `fn drop()` and arity 0 or > 32 stay heap from
-construction (finalizer / layout).
-
-Compiler (S2j COI-320 + Q2 COI-324): HIR lowering decides which locals
-never escape.
-
-**COI-84 non-goal is superseded
-for this narrow case.** COI-84 closed as “named locals stay allocated”
-(#134 pin). Q2 reopens field-SROA and aligns that pin with box-once:
-identity still forces heap, but not a heap-from-`new` refuse.
+Field-only locals can remain unboxed. An identity-sensitive use may
+materialize the object. If a local escapes inside a loop, repeatedly boxing
+stale field slots would lose updates. See [escape depth](../../tests/memory/escape_box_depth.coil)
+and [scalar replacement](limitations.md#optimizations-low).
 
 ## Q3 — `[T; N]` cannot grow
 
@@ -86,78 +58,34 @@ Compiler (COI-325):
 
 ## Q4 — Indexing `i % N` maps into `0..N`
 
-When an index is written `i % N` (or equivalent) against a length-`N`
-array, the remainder is **defined** to land in `0..N`. Negative `i` is a
-valid index. The mapping is Euclidean (or equivalent):
+For `xs[i % 3]`, the index is 2 when `i` is −1 and 1 when `i` is −2.
+Outside index position `(-2) % 3` remains −2. A plain negative index panics.
+The correction alone cannot establish bounds if the modulus exceeds the
+array length.
 
-- Non-index `%` stays toward-zero (`(-2) % 3 == -2`).
-- For an index, toward-zero `r = i % N` (`N > 0`) is rewritten to
-  Euclidean `r + (N & (r >> 63))`, i.e. `r < 0` then `r += N`.
-  Equivalently `((i % N) + N) % N`.
-- Examples: `(-1) % 3 → 2`, `(-2) % 3 → 1`, `(-3) % 3 → 0`.
+[`index_euclid`](../../compiler/src/hir/query.rs) recognizes an integer
+remainder with a positive literal modulus up to `i32::MAX` in HIR. For a
+dividend that may be negative, [`index_word`](../../compiler/src/mir/from_hir.rs)
+adds the modulus to a negative remainder. Avoid assuming that a separately
+computed remainder or a dynamic divisor gets the same treatment.
+See [index reads and writes](../../tests/collections/index_mod_euclid.coil).
 
-SROA select last-arm is slot `N-1` of that range — **spec**, not a soft
-refuse that dumped every negative remainder on the last slot (that was
-wrong for `(-2) % 3`). Skip the fix-up only when the dividend is
-proven `>= 0` (counted-loop `i`); unknown / param / negative dividends
-always fix up.
+## Q5 — Error propagation and panic
 
-Plain `xs[k]` **without** `%` still panics OOB when `k` is outside
-`0..N`. Defined mod does not weaken unproven index checks.
+| Boundary | Behavior |
+|---|---|
+| A function calls `raise e` | It returns `Result::Err(e)`. The caller can match the result or propagate with `?`. Ignoring the result can discard the failure. |
+| `main` ends in `Err` | The compiler emits a panic with `main returned Err(…)`. The program exits nonzero. This covers `raise`, `?` and an explicitly returned error. |
+| Root task panics | Pending `defer` blocks run and the program fails. Use `panic` for an invariant violation such as a bad benchmark checksum. |
+| A child task panics | Its join and scope report the failure through `TaskError`. The caller can handle it. |
+| A test case returns `Err` or panics | The harness fails the case. A helper's `assert!` failure must reach the case, for example via `helper()?;`. |
 
-Compiler (COI-326): `lower::index_euclid` and `index_word`
-(`mir/from_hir.rs`), with the sidecar's `nonneg_expr`.
-
-## Q5 — `panic` aborts; `raise` is catchable
-
-Keep both spellings. Do not collapse them. They are not synonyms and
-opts must not rewrite one into the other.
-
-| Form | Meaning |
-|------|---------|
-| `panic expr` | **Aborts the process.** Lowers to `MirInst::Panic`. Writes `panic: <msg>` (plus a location suffix when known). Sets the driver's `panicked`. Checksum boards, CLI / embed hard failure, and “this must not continue” paths use `panic`. |
-| `raise expr` | **Catchable.** Early-return `Result.Err(expr)` from a Result-mode function. `try` / `?` / `match` can swallow it. Not a process abort. |
-
-See [debug-info.md](debug-info.md) for panic locations.
-
-### Cookbook
-
-| Use | Spelling |
-|-----|----------|
-| Checksum / hit-bench / “if this fires the program is wrong” | `panic "… checksum"` |
-| CLI / packaged-app hard failure | `panic` |
-| Recoverable user error, `?` chains, `match Result` | `raise` / `return Result.Err(…)` |
-| `coil test` expected-fail path | `raise` or `assert!(false)` (harness treats `Err` as a failed case) |
-| `coil test` “this must not continue” | `panic` (also a failed case, and aborts that run) |
-
-Uncaught `raise` from `main` is a `Result.Err` **return**. Default `coil`
-run, `coil run`, and `coil-embed` exit **0** unless a `panic`
-ran. That is why a checksum written as `if bad { raise "…" }` can
-print nothing and still look green.
-
-`coil test` is stricter: a case fails on **either** `panic` or a
-non-`Ok` Result (`!panicked && result_is_ok`). Do not rely on that
-harness when writing CLI / embed / example boards.
-
-```coil
-// Abort — CLI / embed exit 1. Cannot be caught.
-fn must_hold(int got, int want) {
-    if got != want {
-        panic "checksum";
-    }
-}
-
-// Catchable — caller uses ? or match.
-fn parse_pos(int n) {
-    if n < 0 {
-        raise "neg";
-    }
-    return n;
-}
-```
-
-Runnable contrast: [`examples/panic.coil`](../../examples/panic.coil) vs
-[`examples/raise_try.coil`](../../examples/raise_try.coil).
+The distinction matters for optimization. Replacing `raise` with `panic`
+would bypass a caller's error handling. Compare the [main exit tests](../../tests/main_result_err_cli.rs),
+[child panic tests](../../tests/tasks/task_panic_scope.coil) and
+[assertion helper tests](../../tests/testing/helper_assert_propagation.coil).
+Runnable examples include [panic](../../examples/panic.coil) and
+[recoverable errors](../../examples/raise_try.coil).
 
 ## Q6–Q9 — Delivered
 
@@ -173,16 +101,6 @@ HIR to MIR. The notes below say what each covers.
 
 Island history: [mir-islands.md](mir-islands.md),
 [opt-generalization.md](opt-generalization.md).
-
-## Opt implications (do not implement here)
-
-| Area | Implication |
-|------|-------------|
-| S2g | **Box-once** (Q1 / COI-334). Identity across return / call / field / host matches. |
-| S2j / I3 | Mirrors Q2. Field-only unbox stays; identity boxes once and reuses. COI-84 non-goal does not block that case. |
-| Grow | Type error on `[T; N]` (Q3). Do not keep grow as an opt refuse for fixed arrays once the checker lands. |
-| Defined mod | S2f / S2k / S2h select and runtime `%` follow Q4. Negative `i % N` is in-range. |
-| `panic` / `raise` | Checksum and CLI boards: `panic` (Q5). Opts must not rewrite `panic` into `raise`. |
 
 Related opt notes: [opt-generalization.md](opt-generalization.md) (A0 doctrine),
 [optimization-roadmap.md](optimization-roadmap.md),

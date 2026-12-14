@@ -38,14 +38,18 @@ impl TyVarCounter {
     }
 }
 
+/// A local closure's entry in the module's pending capture checks.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ClosureJob(pub usize);
+
 /// A single scope's bindings, in insertion order, with an index of each
 /// name's latest (shadowing) binding: a module frame holds every top-level
 /// name, and a linear lookup there made checking quadratic in the number
 /// of functions (#1857).
 #[derive(Debug, Default, Clone)]
 pub struct Frame {
-    /// Name, scheme, and whether the binding is a `const`.
-    bindings: Vec<(String, Scheme, bool)>,
+    /// Name, scheme, and whether the binding is a `const`, and closure evidence.
+    bindings: Vec<(String, Scheme, bool, Option<ClosureJob>)>,
     /// Name to the index of its latest binding in `bindings`. A name no scope
     /// binds probes every frame, one per module: a fast hash is worth having.
     latest: rustc_hash::FxHashMap<String, usize>,
@@ -53,6 +57,9 @@ pub struct Frame {
     /// name's latest when it was bound): what [`Self::drop_since`] falls
     /// back to without a walk of the frame.
     shadowed: Vec<Option<usize>>,
+    /// In an isolated lambda, globals occupy this prefix of frame zero.
+    /// Parameters and captures can shadow them in the very same frame.
+    rebound_end: usize,
 }
 
 impl Frame {
@@ -65,7 +72,7 @@ impl Frame {
     fn insert(&mut self, name: impl Into<String>, scheme: Scheme) {
         let name = name.into();
         let shadowed = self.latest.insert(name.clone(), self.bindings.len());
-        self.bindings.push((name, scheme, false));
+        self.bindings.push((name, scheme, false, None));
         self.shadowed.push(shadowed);
     }
 
@@ -139,7 +146,7 @@ impl Frame {
     pub fn bindings(&self) -> impl Iterator<Item = (&str, &Scheme)> {
         self.bindings
             .iter()
-            .map(|(name, scheme, _)| (name.as_str(), scheme))
+            .map(|(name, scheme, ..)| (name.as_str(), scheme))
     }
 }
 
@@ -178,6 +185,18 @@ impl Env {
     /// (imports and module-visible named `fn`s are rebound after this).
     pub fn take_and_isolate(&mut self) -> Vec<Frame> {
         std::mem::replace(&mut self.frames, vec![Frame::new()])
+    }
+
+    /// Mark the globals just rebound after [`Self::take_and_isolate`].
+    pub(super) fn finish_rebinding(&mut self) {
+        let globals = &mut self.frames[0];
+        globals.rebound_end = globals.len();
+    }
+
+    /// The binding in frame zero still names a rebound global.
+    pub(super) fn is_rebound_global(&self, name: &str) -> bool {
+        let globals = &self.frames[0];
+        globals.latest.get(name).is_some_and(|&i| i < globals.rebound_end)
     }
 
     /// Restore a frame stack previously returned by [`take_and_isolate`].
@@ -244,6 +263,18 @@ impl Env {
         None
     }
 
+    pub(super) fn closure_job(&self, name: &str) -> Option<ClosureJob> {
+        let frame = &self.frames[self.lookup_frame(name)?];
+        frame.bindings[frame.latest[name]].3
+    }
+
+    pub(super) fn closure_job_mut(&mut self, name: &str) -> Option<&mut Option<ClosureJob>> {
+        let frame = self.lookup_frame(name)?;
+        let frame = &mut self.frames[frame];
+        let index = frame.latest[name];
+        Some(&mut frame.bindings[index].3)
+    }
+
     /// Mark the latest binding of `name` in the innermost frame as a `const`.
     pub fn mark_top_const(&mut self, name: &str) {
         if let Some(frame) = self.frames.last_mut() {
@@ -269,7 +300,7 @@ impl Env {
     pub fn ftv(&self) -> HashSet<TyVarId> {
         let mut acc = HashSet::new();
         for frame in &self.frames {
-            for (_, scheme, _) in &frame.bindings {
+            for (_, scheme, ..) in &frame.bindings {
                 acc.extend(ftv_scheme(scheme));
             }
         }

@@ -30,7 +30,7 @@
 
 ## Codegen notes
 
-- **Method-based APIs** — prefer inherent/`impl` methods over free functions for type-tied ops (stdlib, new language surface). Free generic fns returning enums are codegen-fragile; see `docs/internals/limitations.md`.
+- **Method-based APIs** — prefer inherent/`impl` methods over free functions for type-tied ops (stdlib, new language surface).
 - `hir::fold`: scalar const folding and algebraic identities; `if` on a literal keeps one branch; `hir::unroll`: full unroll of counted loops ≤8 trips.
 - Typed inlining in HIR (`hir::inline`); tail calls for eligible self- and sibling-cycle recursion ([#316](https://github.com/ardax-corp/coil-lang/pull/316); `MirFunc::tail_targets`, `is_tail_call_inst`; both engines take the frame: Cranelift `return_call`, the interpreter reuses its activation). Two-slot `?` flatten is codegen ([#307](https://github.com/ardax-corp/coil-lang/pull/307)), not InstCombine.
 - Match: `hir::match_tree` groups rows by outermost constructor, so a nested match tests the scrutinee's tag once and then only the sub-patterns of that tag's rows. MIR reads a payload with `MatchPayload`. Nested niche `Option`/`Result` words are tested by layout (`0` / bit 0).
@@ -47,14 +47,15 @@
 - Panic locations: `ProgramDebug::line_of` over `debug_locs` / `debug_lines`.
 - Memory: reference counts (`RcInc` / `RcDec` from `mir/rc_insert.rs`), a cycle collector for cyclic classes; frames are no roots, nothing moves. A word dies at its last use; a `gc::root` handle keeps its value until `unroot`. See `docs/internals/memory.md`.
 
-## Typechecker limitations (known)
+## Checking a suspected limitation
 
-See [docs/internals/limitations.md](docs/internals/limitations.md) for the full inventory. Summary:
-
-- `codegen_var_types` side table still used for some Identifier paths.
-- Path completeness (`E0111`) for concrete non-unit returns on named fns.
-- Unreachable code `E0118`; defer in infinite loop `E0123`.
-- Unit/open-var fall-through may return a zero word (Result-mode Ok-wraps unit only).
+Start with [known restrictions](../../../docs/internals/limitations.md)
+and the closest passing and `compile_fail` cases. For fall-through (E0111),
+unreachable code (E0118) and defers that never run (E0123), inspect
+`compiler/src/typechecking/control_flow.rs` and the checker. A program
+registering signal handlers can run defers on stop, suppressing E0123.
+For generic layout refusals check [layout.md](../../../docs/internals/layout.md)
+before changing inference or suggesting a workaround.
 
 ## Archive version bump triggers
 

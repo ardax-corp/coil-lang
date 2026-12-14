@@ -185,7 +185,7 @@ impl<'s> Cx<'s> {
             Expression::Fragment(parts) => {
                 // `const NAME[: T] = value;` is a `Constant` then its value.
                 if let Some(first) = parts.first()
-                    && let Expression::Constant(name, ty, docs) = first.1.as_ref()
+                    && let Expression::Constant(name, ty, docs, attrs) = first.1.as_ref()
                 {
                     let Expression::Identifier(name) = name.1.as_ref() else { return };
                     let value = parts.get(1).map(|v| self.text(v));
@@ -194,6 +194,7 @@ impl<'s> Cx<'s> {
                     let ty = ty.as_ref().map(|t| self.text(t));
                     file.items.push(RawItem {
                         kind: "const".into(),
+                        attrs: attrs.iter().map(|a| a.name.to_owned()).collect(),
                         name: (*name).to_owned(),
                         signature: format!("{text};"),
                         ty,
@@ -434,10 +435,11 @@ impl<'s> Cx<'s> {
                     ..RawItem::default()
                 })
             }
-            Expression::StaticDecl { docs, is_const, name, ty, init, .. } => {
+            Expression::StaticDecl { docs, attrs, is_const, name, ty, init, .. } => {
                 let (start, text) = self.header(span.start, span.end);
                 let text = text.trim_end_matches(';').trim().to_owned();
                 Some(RawItem {
+                    attrs: attrs.iter().map(|a| a.name.to_owned()).collect(),
                     kind: if *is_const { "const".into() } else { "static".into() },
                     name: (*name).to_owned(),
                     signature: text,
@@ -534,7 +536,7 @@ impl<'s> Cx<'s> {
     }
 
     fn field(&self, node: &Output<'_>) -> Option<RawItem> {
-        let Expression::Field { docs, visibility, modifier, name, ty, .. } = node.1.as_ref() else {
+        let Expression::Field { docs, attrs, visibility, modifier, name, ty, .. } = node.1.as_ref() else {
             return None;
         };
         let name = match name.1.as_ref() {
@@ -558,14 +560,16 @@ impl<'s> Cx<'s> {
             ty: Some(self.text(ty)),
             public: *visibility == Visibility::Public,
             modifiers,
+            attrs: attrs.iter().map(|a| a.name.to_owned()).collect(),
             docs: docs.join("\n").trim().to_owned(),
+            comment: self.comment_above(start),
             line: self.line_of(start),
             ..RawItem::default()
         })
     }
 
     fn variant(&self, node: &Output<'_>) -> Option<RawItem> {
-        let Expression::EnumVariant { docs, name, payload, .. } = node.1.as_ref() else {
+        let Expression::EnumVariant { docs, attrs, name, payload, .. } = node.1.as_ref() else {
             return None;
         };
         let (start, text) = self.header(node.0.start, node.0.end);
@@ -580,7 +584,9 @@ impl<'s> Cx<'s> {
             signature: text,
             value: payload_text,
             public: true,
+            attrs: attrs.iter().map(|a| a.name.to_owned()).collect(),
             docs: docs.join("\n").trim().to_owned(),
+            comment: self.comment_above(start),
             line: self.line_of(start),
             ..RawItem::default()
         })

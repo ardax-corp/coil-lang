@@ -2196,7 +2196,7 @@ fn collect_decl_candidates(expression: &Expression<'_>, out: &mut HashMap<String
         Expression::StaticDecl { name, docs, .. } => {
             insert_decl_candidate(out, name, CompletionItemKind::VARIABLE, docs);
         }
-        Expression::Constant(name, _, docs) => {
+        Expression::Constant(name, _, docs, ..) => {
             if let Expression::Identifier(name) = name.1.as_ref() {
                 insert_decl_candidate(out, name, CompletionItemKind::CONSTANT, docs);
             }

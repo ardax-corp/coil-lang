@@ -5560,8 +5560,11 @@ impl Compiler {
         if !known(&key) && !self.namespace.is_empty() && !key.contains("::") {
             key = format!("{}::{}", self.namespace, key);
         }
-        // An `extern` function; a C variadic passes per-call type tags.
-        if let Some((lib, func)) = self.lookup_extern_runtime(&key) {
+        // Extern lookup falls back to the bare name for module bindings.
+        // Never let that fallback override a resolved Coil body (#3322).
+        if !known(&key)
+            && let Some((lib, func)) = self.lookup_extern_runtime(&key)
+        {
             // The declaration says: the checker's set names only the
             // current module's externs, by their bare name, so a module's
             // own call (`m::f`) would miss it (#3317).
@@ -6577,10 +6580,18 @@ impl Compiler {
         if overload.is_some() && forwards {
             return Err("callee-overload");
         }
-        if let Some(call) = self.resolve_hir_instance_method(hir, call, method, args, forwards)? {
+        let recv = *args.first().ok_or("method-receiver")?;
+        let recv_ty = Self::hir_ty(hir, recv).ok_or("method-receiver")?;
+        // A constructor receiver (`E::A.tag()`) is typed as its variant.
+        let recv_ty = crate::typechecking::ty::nominal_enum(apply_ty_prune(self.checker.subst(), recv_ty));
+        let owner = Checker::class_name_of_ty(&recv_ty);
+        // An inherent method wins in the dot spelling. Its dictionaries
+        // supply bounds on the impl or method, even if a bound declares a
+        // method with this same name (#3332).
+        let inherent = owner.is_some_and(|o| self.context.methods.get(o).is_some_and(|m| m.contains_key(method)));
+        if !inherent && let Some(call) = self.resolve_hir_instance_method(hir, call, method, args, forwards)? {
             return Ok(call);
         }
-        let recv = *args.first().ok_or("method-receiver")?;
         if forwards && (classify::is_vec(hir, &self.checker, recv) || method == "to_vec") {
             return Err("callee-trait");
         }
@@ -6590,10 +6601,7 @@ impl Compiler {
         if classify::is_vec(hir, &self.checker, recv) && vec_method {
             return self.resolve_hir_vec_method(hir, call, method, args);
         }
-        let recv_ty = Self::hir_ty(hir, recv).ok_or("method-receiver")?;
-        // A constructor receiver (`E::A.tag()`) is typed as its variant.
-        let recv_ty = crate::typechecking::ty::nominal_enum(apply_ty_prune(self.checker.subst(), recv_ty));
-        let owner = Checker::class_name_of_ty(&recv_ty).ok_or("method-receiver")?;
+        let owner = owner.ok_or("method-receiver")?;
         // A numeric range's `to_vec` thunk (the float thunk for a float
         // range) takes the range in two words.
         if matches!(owner, "Range" | "RangeInclusive") && method == "to_vec" && args.len() == 1 {

@@ -1,6 +1,6 @@
 # Key index natives
 
-`key_index::*` (HostInvoke 191–199, archive 6.19) is an insertion-ordered hash index (the map table layout below, 217–226, is the one the stdlib uses) that a collection keyed by any `Hash + Eq` type builds on. `collections::index::KeyIndex<K>` in coil-stdlib wraps it, and `HashMap` / `HashSet` sit on `KeyIndex`. coil-json drives the natives directly for its member index.
+`key_index::*` (HostInvoke 191–199, archive 6.19) is an insertion-ordered hash index (the map table layout below, 217–226, is the one the stdlib uses) that a collection keyed by any `Hash + Eq` type builds on. `collections::index::KeyIndex<K>` in coil-stdlib wraps it, `HashSet` uses that wrapper, and `HashMap` holds its own table, keys and values. coil-json drives the natives directly for its member index.
 
 Source: `machine/src/key_index.rs`, signatures and docs in `compiler/src/builtin_docs/key_index.coil`.
 
@@ -63,14 +63,14 @@ Mode `3` is for an enum with unit variants only whose `impl Eq` is the one `#[de
 
 ## Users
 
-- `collections::index::KeyIndex<K>` (stdlib), and through it `HashMap` / `HashSet`.
+- The stdlib uses the [map table layout](#map-tables) for `KeyIndex<K>`, `HashSet<T>` and `HashMap<K, V>`.
 - coil-json `Store`: one table for the whole store, keyed by a member key's hash mixed with its object id, for objects with at least 32 members. The candidate check compares the slot's object and key.
 
 ## Map tables
 
 `key_index::map_*` (HostInvoke 217–226, archive 8.16; 227–228, archive 8.19, see "Map objects") is a second layout of the
 same index, for collections that look keys up on every operation
-(`collections::index::KeyIndex`, and through it `HashMap` / `HashSet`). One
+(`HashMap`, `KeyIndex` and through it `HashSet`). One
 plain `Vec<int>` per index holds everything the natives keep; the caller still
 keeps keys and payloads in its own `Vec`s by slot.
 

@@ -2218,3 +2218,78 @@ fn more_than_64_defer_homes_compile() {
     let stats = same_as_mir("many_homes", &src);
     assert!(compiled(&stats, "many"), "stats: {stats}");
 }
+
+/// #3332. A worker panic handled by join must leave the channels working.
+/// An unhandled panic in main must let the worker finish before shutdown
+/// joins it, even when nobody can send to it any more.
+#[test]
+fn a_main_panic_releases_workers_waiting_in_recv() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("coil-panic-recv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.coil");
+    let src = r#"
+use thread::{channel, spawn, join, recv, send, Receiver};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn fail() -> int {
+    panic "worker panic";
+}
+
+fn main() {
+    let bad = match spawn(fail) {
+        Result::Ok(h) => h,
+        Result::Err(_) => panic "no worker",
+    };
+    let _ = join(bad);
+    let (ready, r) = match channel() {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => panic "no channel",
+    };
+    let started: Receiver<int> = r;
+    let (_tx, r2) = match channel() {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => panic "no channel",
+    };
+    let rx: Receiver<int> = r2;
+    let _worker = match spawn(fn (int _arg) use (ready, rx) {
+        let _ = send(ready, 1);
+        match recv(rx) {
+            Result::Ok(_) => panic "unexpected value",
+            Result::Err(_) => { let _ = write(stdout(), to_bytes("released")); },
+        }
+        return 0;
+    }, 0) {
+        Result::Ok(h) => h,
+        Result::Err(_) => panic "no worker",
+    };
+    match recv(started) {
+        Result::Ok(_) => panic "root panic",
+        Result::Err(_) => panic "premature disconnect",
+    }
+}
+"#;
+    std::fs::write(&file, src).unwrap();
+    for mir in [false, true] {
+        let mut cmd = Command::new(coil_bin());
+        if mir {
+            cmd.arg("--mir");
+        }
+        let mut child = cmd.arg(&file).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("hung after main panic (mir={mir}): {:?}", child.wait_with_output().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("panic: root panic"), "{out:?}");
+        assert_eq!(out.stdout, b"released", "{out:?}");
+    }
+}

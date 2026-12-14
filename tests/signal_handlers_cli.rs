@@ -186,14 +186,18 @@ fn main() {
 fn a_stop_wakes_a_sleep_and_reaches_other_threads() {
     let dir = scratch("threads");
     let src = r#"use signal::{Signal, Action};
-use io::sync::println;
+use io::sync::{print, println};
 use clock::sleep_ms;
-use thread::{spawn, join};
+use thread::spawn;
 
+// Both defers can run at once. Keep each short line in one pipe write
+// because println writes its newline separately.
 fn busy() -> int {
     defer {
-        let _ = println("worker defer");
+        let _ = print("worker defer\n");
     }
+    // Let the harness send SIGINT only once both defers are armed.
+    let _ = println("ready");
     let i = 0;
     while i >= 0 {
         i += 1;
@@ -204,10 +208,9 @@ fn busy() -> int {
 fn main() {
     let h = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(4));
     defer {
-        let _ = println("main defer");
+        let _ = print("main defer\n");
     }
-    let t = spawn(busy);
-    let _ = println("ready");
+    let t = spawn(busy)?;
     sleep_ms(60000);
     let _ = println("slept");
 }

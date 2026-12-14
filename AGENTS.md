@@ -5,9 +5,18 @@ coil: statically typed `.coil` → typecheck → HIR (optimizations) → MIR (ev
 | Need | Read |
 |------|------|
 | Write / edit `.coil` | `.claude/skills/coil-language` · [coil-website](https://github.com/ardax-corp/coil-website) `src/content/docs/` (`/docs/…`) |
+| Project setup, imports, API lookup, grants | `.claude/skills/coil-project` |
+| Regression tests, compile failures, engine comparisons | `.claude/skills/coil-testing` · `tests/README.md` |
+| Generators, tasks, threads, Send errors | `.claude/skills/coil-concurrency` · `docs/internals/send-sync.md` |
 | Compiler, runtime, pipeline | `.claude/skills/coil-contributor` · `docs/internals/` |
 | Hangs, panics, breakpoints | `.claude/skills/coil-debug` · `docs/internals/debugger.md` |
 | Known gaps / workarounds | `docs/internals/limitations.md` |
+
+Each skill starts at `SKILL.md`. Edit the sources under `.claude/skills/`.
+The directory links under `.agents/skills/` expose the same skills to Codex.
+Keep `coil` code blocks in `SKILL.md` runnable as standalone files. Check
+them with `python3 scripts/check_skill_examples.py ../coil-stdlib/src`
+using the matching toolkit on `PATH`. Put partial snippets in `reference.md`.
 
 ## Working agreement
 
@@ -34,7 +43,7 @@ coil: statically typed `.coil` → typecheck → HIR (optimizations) → MIR (ev
 
 ## Invariants (do not break)
 
-- **Archive version**: `common/src/archive.rs` (`ARCHIVE_MAJOR` / `ARCHIVE_MINOR`). An additive change bumps the minor; any other change to the format the major (reset minor). Today that is 8.64 (`ARCHIVE_MAJOR` 8, `ARCHIVE_MINOR` 64). The MIR section has a format of its own, `FORMAT` in `compiler/src/mir/archive.rs` (31, from `common::MIR_SECTION_UNSIGNED_CMP_FORMAT`; the reader takes no other). Older minors and the history of the major are in [docs/internals/archive-history.md](docs/internals/archive-history.md); a format change adds its entry there.
+- **Archive version**: `common/src/archive.rs` (`ARCHIVE_MAJOR` / `ARCHIVE_MINOR`). An additive change bumps the minor; any other change to the format the major (reset minor). The MIR section has its own `FORMAT` in `compiler/src/mir/archive.rs`. Follow its constant to `common/src/debug.rs`. The reader accepts only the current section format. Older minors and the history of the major are in [docs/internals/archive-history.md](docs/internals/archive-history.md); a format change adds its entry there.
 - **Virtual-module natives** via `HostInvoke`, wired in `machine/`. Frozen ids are the `*_ID` consts in `common/src/host.rs`: never renumber them. Dropped TLS/crypto/regex slots collapsed; virtual-time names stay as panic stubs so later ids do not move.
 - **No PGO.** Removed (#301). Branch layout is heuristic. Do not revive `--pgo-*`, ingest, heat knobs, or `BranchProfile`.
 - **Feature gates**: dissect `feature = "dissect"` (`compiler`), on helper binaries, not default `coil`; `rc-check` (`machine`, through `coil-test`) for count testing only. Release still builds `coil` / `coil-embed` in their own cargo invocation.

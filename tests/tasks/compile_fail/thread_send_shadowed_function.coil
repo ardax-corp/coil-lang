@@ -1,0 +1,14 @@
+// @expected E0119 — shadowing a function does not hide an unsafe capture.
+use thread::{channel, send};
+use gc::root;
+
+fn job(int n) -> int {
+    return n + 1;
+}
+
+fn main() {
+    let (tx, rx) = channel()?;
+    let r = root("x");
+    let job = fn (int n) use (r) => n;
+    let _ = send(tx, job);
+}

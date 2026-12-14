@@ -1,9 +1,9 @@
 # Copy-on-write across calls
 
 How `hir/cow.rs` treats arguments and results at a call (#2206). The
-copy-on-write model itself (a sticky shared flag set by a share op, a
-copy at the first write to a shared object) is described in the user
-docs under `language/memory`. View classes are covered in
+[ownership count](memory.md#copy-on-write-from-the-count) matters alongside
+the shared flag. An ordinary shared value can be updated in place again
+when only one owner remains. View classes are covered in
 [view-classes.md](view-classes.md).
 
 ## Which aliases observe a write?
