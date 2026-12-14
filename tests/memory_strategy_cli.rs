@@ -1,4 +1,5 @@
-//! `--memory rc|none` (docs/internals/memory-strategy.md, step 0): the
+//! `--memory rc|arena|none` (docs/internals/memory-strategy.md, steps 0
+//! and 4a): the
 //! strategy's capabilities decide which ownership events the compiler
 //! lowers, the archive records the strategy, and the runtime runs the
 //! program under it.
@@ -84,6 +85,42 @@ fn none_prints_what_rc_prints() {
         args.push(file);
         assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
     }
+}
+
+#[test]
+fn arena_prints_what_rc_prints() {
+    ensure_coil_dissect();
+    let file = program("arena");
+    assert!(count_ops(&file, &["--memory", "arena"]) > 0, "the arena counts resource objects");
+    let file = file.as_os_str();
+    let rc = ok(coil(&[file]), "rc");
+    for flags in [&["--memory", "arena"][..], &["--memory", "arena", "-O0"], &["--memory", "arena", "--mir"]] {
+        let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
+        args.push(file);
+        assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
+    }
+    let attr = program_with("arena-attr", "Arena");
+    assert_eq!(ok(coil(&[attr.as_os_str()]), "#[memory(Arena)]"), rc);
+}
+
+#[test]
+fn an_arena_archive_carries_the_arena_hooks() {
+    let file = program("arena-archive");
+    let rc = ok(coil(&[file.as_os_str()]), "rc");
+    let archive = file.with_extension("ccoil");
+    let compile: [&std::ffi::OsStr; 6] =
+        ["compile".as_ref(), "--memory".as_ref(), "arena".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()];
+    ok(coil(&compile), "compile --memory arena");
+    let bytes = std::fs::read(&archive).expect("read archive");
+    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+    assert_eq!(loaded.memory, compiler::MemoryStrategy::Arena);
+    let (bodies, _) = compiler::native_mir::archive::decode(&loaded.native_mir).expect("decode the MIR section");
+    for hook in compiler::macros::MEM_ARENA_HOOKS {
+        assert!(bodies.iter().any(|b| b.name == hook), "the archive carries `{hook}`");
+    }
+    assert!(!bodies.iter().any(|b| compiler::macros::MEM_RC_HOOKS.contains(&b.name.as_str())), "and not the counting hooks");
+    let run = Command::new(coil_bin()).arg("run").arg(&archive).output().expect("spawn coil run");
+    assert_eq!(ok(run, "run"), rc);
 }
 
 #[test]
