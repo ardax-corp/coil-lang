@@ -109,8 +109,10 @@ impl Heap {
                     // region object of the region's own: left alone.
                     && o.rc_count() == COUNT_IMMORTAL
                 {
+                    // A region object, or an immortal one of the heap's,
+                    // which no release touches: no chunk lookup.
                     o.for_each_own_reference(self, &mut |c| {
-                        if !self.slab.in_region_chunk(c.addr()) {
+                        if c.rc_count() != COUNT_IMMORTAL {
                             outer.push(c);
                         }
                     });
@@ -127,13 +129,15 @@ impl Heap {
             }
             self.rc_release_pending();
         }
-        for o in objects {
-            self.counts.alloc_bytes = self.counts.alloc_bytes.saturating_sub(o.size());
-            self.counts.live_count = self.counts.live_count.saturating_sub(1);
+        let mut bytes = 0;
+        for &o in &objects {
+            bytes += o.size();
             // SAFETY: nothing outside the region names a region object (the
             // escape facts), and the region is over.
             unsafe { o.recycle_payload() };
         }
+        self.counts.alloc_bytes = self.counts.alloc_bytes.saturating_sub(bytes);
+        self.counts.live_count = self.counts.live_count.saturating_sub(objects.len());
         self.slab.region_close();
     }
 }
