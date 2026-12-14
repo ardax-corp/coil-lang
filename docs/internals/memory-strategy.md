@@ -90,6 +90,38 @@ the default build stays identical to `main` until a program picks another strate
 3. Counting as `mem::rc::Counting`: fast paths in Coil, inlined, matching the
    hand-written native code; `rc.rs`, `cycles.rs`, `slab.rs` move to the
    strategy's library.
+   Sub-steps, each a PR into the feature branch; the hand-written paths stay
+   the default until the Coil hooks match them on callgrind (flagships with
+   `--fold-calls off`, the realistic suite, and a hit bench per hook):
+   - 3a. Count hooks. Done: `retain` / `release` are written in Coil in
+     the embedded module `mem_rc` (`compiler/src/prelude/mem_rc.coil`,
+     `#[no_alloc]`) over `mem::raw`, the new `mem::raw::heap()` and
+     `shares()`, and the counting strategy's slow paths
+     `mem::counting::count_shared` / `release_last` (host natives 280 to
+     283, archive 8.62). The header and heap layout is written into the
+     source from `common::memory_layout`, which the runtime asserts against
+     its own offsets. Under `COIL_MEM_HOOKS=coil` every module takes the
+     module in; the hooks are kept through the tree shake, captured for
+     native code and then dropped from the program. Native code emits a
+     hook's MIR in place of each `RcInc` / `RcDec` it counted inline
+     before (`Lower::emit_hook`), so the MIR every analysis reads keeps
+     its count ops: the emitter takes constants, integer bit operations
+     and compares, `mem::raw` loads and stores, `prelude::num`'s wrapping
+     adds and the strategy natives, folds a branch on a constant (`shares()`
+     is one) and makes a block that calls a slow path cold; anything else
+     in a hook is an internal error. On callgrind the hooks match the
+     hand-written counts within 0.5% on the realistic suite and the
+     flagships (`--fold-calls off`), and the corpus passes the same.
+   - 3b. The owned and counted stores (`owned_moves_in`, counted field and
+     element stores) and `coil_rc_last`'s string free through the hooks;
+     the hooks become the default and `emit_rc` goes.
+   - 3c. Allocation: the young-class bump and free list (`inline_alloc`) as
+     an `alloc` hook, refill as a native.
+   - 3d. The slow paths (`rc.rs` frees, `slab.rs`) behind the strategy's
+     natives move out of the core runtime into the strategy's library.
+   - 3e. The cycle collector (`cycles.rs`) as the strategy's.
+   The MIR interpreter and wasm run the same hooks as MIR; their own count
+   code goes with 3b.
 4. `mem::arena`: bump per heap, sticky COW, frees at region and heap end;
    counts for resource types (decision 4) under strategies that count nothing.
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
