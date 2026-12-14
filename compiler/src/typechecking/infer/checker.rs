@@ -168,6 +168,7 @@ impl Checker {
             program_signal_handlers: false,
             current_module_id,
             host_grants: crate::HostGrants::deny_all(),
+            arena_regions: HashSet::new(),
             dload_host_stems: Vec::new(),
             ffi_exec_names: HashSet::new(),
             current_match_lhs: None,
@@ -1388,6 +1389,14 @@ impl Checker {
             "mem_counters" | "mem_bumps" => {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[], int())
+            }
+            "mem_region_enter" | "mem_region_exit" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], unit_ty())
+            }
+            "mem_region_refill" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], int())
             }
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
             "thread_buffer_new" | "thread_buffer_get" | "thread_buffer_set" | "thread_buffer_fill"

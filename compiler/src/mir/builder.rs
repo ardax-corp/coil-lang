@@ -71,6 +71,9 @@ pub struct MirBuilder {
     /// The local and write number each [`Self::use_local`] value was read
     /// from ([`Self::read_origin`]).
     origins: HashMap<ValueId, (LocalId, u32)>,
+    /// Lowering an object an arena region makes (`HirFlags::REGION`): each
+    /// `Alloc` goes in [`MirFunc::region_allocs`].
+    pub region: bool,
 }
 
 impl MirBuilder {
@@ -86,6 +89,7 @@ impl MirBuilder {
             subst: HashMap::new(),
             finished: false,
             allow_effects: false,
+            region: false,
             allow_host_edges: false,
             pending_loc: DebugLoc::unknown(),
             homed: HashMap::new(),
@@ -1284,6 +1288,9 @@ impl MirBuilder {
         }
         let dest = self.alloc(MirTy::HeapRef);
         self.push(MirInst::Alloc { dest, kind, elems, kinds })?;
+        if self.region {
+            self.func.region_allocs.insert(dest);
+        }
         Ok(dest)
     }
 

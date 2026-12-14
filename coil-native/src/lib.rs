@@ -1098,6 +1098,12 @@ struct Plan {
     /// only resource objects (the arena), which native code never makes in
     /// place.
     born_count: u32,
+    /// An arena region's `alloc` hook (`mem_region::alloc`, memory
+    /// strategies step 4c), for the allocations a region of a counting
+    /// program makes ([`MirFunc::region_allocs`]): bumped into the region's
+    /// chunks, born immortal. `None` in a program with no region, or under
+    /// the arena.
+    region_alloc: Option<MirFunc>,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -2017,7 +2023,11 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // Under the arena the objects native code makes are born immortal: no
     // count change touches them (memory strategies step 4a).
     let born_count = if arena { machine::COUNT_IMMORTAL } else { 0 };
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, born_count }
+    // An arena region's `alloc` hook, for the allocations its code makes
+    // in it (step 4c): none under the arena, where every object is born
+    // immortal already.
+    let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, born_count, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -9362,7 +9372,10 @@ impl<'a> Lower<'a> {
                 let join = inline.map(|obj| {
                     let join = self.b.create_block();
                     self.b.append_block_param(join, types::I64);
-                    self.inline_alloc(f, &obj, *kind, words, extra, join, reuse, owned, born);
+                    // An arena region's object (step 4c), in a fresh slot of
+                    // the region: never one a dead object left.
+                    let region = reuse.is_none() && self.plan.region_alloc.is_some() && f.region_allocs.contains(dest);
+                    self.inline_alloc(f, &obj, *kind, words, extra, join, reuse, owned, born, region);
                     join
                 });
                 // The runtime's allocation takes the slot (or gives it back).
@@ -10493,9 +10506,11 @@ impl<'a> Lower<'a> {
     /// room in the class's chunk or a slot freed early), then the slot's
     /// image with `words` in place, and a jump to `join` with its address.
     /// Otherwise the code after this (the current block, on return) calls
-    /// the helper, which refills.
+    /// the helper, which refills. With `region`, an arena region's object
+    /// (memory strategies step 4c): the region's `alloc` hook gives the
+    /// slot, and the object is born with the immortal count.
     #[allow(clippy::too_many_arguments)]
-    fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32, born: bool) {
+    fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32, born: bool, region: bool) {
         use machine::native::{COUNTS_ALLOC_BYTES, COUNTS_FIN_LEN, COUNTS_FIN_WORDS, COUNTS_INLINE_GATE, NATIVE_CTX_ALLOC_COUNTS};
         let mem = MemFlagsData::trusted();
         let slow = self.b.create_block();
@@ -10562,7 +10577,15 @@ impl<'a> Lower<'a> {
             .into_iter()
             .map(|k| (self.b.ins().iconst(types::I64, k), Some(k)))
             .collect();
-        let at = self.emit_hook_with(ALLOC, &hook_args, Some(slow)).expect("`alloc` returns the slot");
+        let plan = self.plan;
+        let at = match region.then_some(plan.region_alloc.as_ref()).flatten() {
+            Some(hook) => self.emit_hook_body(hook, true, &hook_args, Some(slow)),
+            None => self.emit_hook_with(ALLOC, &hook_args, Some(slow)),
+        }
+        .expect("`alloc` returns the slot");
+        // A region's object is born with the immortal count: no count
+        // change touches it, and the region's end gives it back.
+        let born_count = if region { machine::COUNT_IMMORTAL } else { self.plan.born_count };
         self.b.ins().jump(fast, &[at.into()]);
         self.b.switch_to_block(fast);
         let at = self.b.block_params(fast)[0];
@@ -10578,7 +10601,7 @@ impl<'a> Lower<'a> {
                     let (_, by) = obj.self_ptr.unwrap_or_default();
                     self.b.ins().iadd_imm_s(at, i64::from(by))
                 }
-                None => self.b.ins().iconst(types::I64, born_image(img, i, born, self.plan.born_count) as i64),
+                None => self.b.ins().iconst(types::I64, born_image(img, i, born, born_count) as i64),
             };
             self.b.ins().store(mem, x, at, (i * 8) as i32);
         }
@@ -13353,12 +13376,17 @@ impl<'a> Lower<'a> {
     /// it has one. A `return 0` goes to `zero` when one is given (the
     /// caller's slow path), with no test after the hook.
     fn emit_hook_with(&mut self, which: usize, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
-        let hook = &self.plan.hooks[which];
-        let t = MemFlagsData::trusted();
-        let join = self.b.create_block();
+        let plan = self.plan;
         // The `alloc` hook's address; the count hooks return nothing (a
         // unit, which MIR returns as a word nobody reads).
-        let ret = which == ALLOC;
+        self.emit_hook_body(&plan.hooks[which], which == ALLOC, args, zero)
+    }
+
+    /// [`Self::emit_hook_with`] of hook body `hook`, which returns a word
+    /// when `ret`.
+    fn emit_hook_body(&mut self, hook: &MirFunc, ret: bool, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
+        let t = MemFlagsData::trusted();
+        let join = self.b.create_block();
         if ret {
             self.b.append_block_param(join, types::I64);
         }
@@ -13385,7 +13413,7 @@ impl<'a> Lower<'a> {
             }
         }
         self.b.ins().jump(blocks[&hook.entry], &[]);
-        let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID;
+        let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID || id == common::MEM_REGION_REFILL_ID;
         for bb in &hook.blocks {
             let block = blocks[&bb.id];
             if bb.insts.iter().any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if slow(*native_id))) {
@@ -13546,6 +13574,22 @@ impl<'a> Lower<'a> {
                                 let cx = self.cx();
                                 self.b.ins().call(self.rc_last, &[cx, a[0]]);
                                 unit(self)
+                            }
+                            // A region's next chunk: the runtime's host
+                            // call, on the words in a stack slot.
+                            common::MEM_REGION_REFILL_ID => {
+                                let MirInst::HostInvoke { layout, .. } = inst else { unreachable!() };
+                                let slot = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, (8 * a.len()) as u32, 3));
+                                for (k, &x) in a.iter().enumerate() {
+                                    self.b.ins().stack_store(types::I64, x, slot, (8 * k) as i32);
+                                }
+                                let p = self.b.ins().stack_addr(types::I64, slot, 0);
+                                let fp = self.b.ins().iconst(types::I64, i64::from(*native_id));
+                                let lay = self.b.ins().iconst(types::I64, i64::from(*layout));
+                                let n = self.b.ins().iconst(types::I64, a.len() as i64);
+                                let cx = self.cx();
+                                let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
+                                self.b.inst_results(call)[0]
                             }
                             id => panic!("hook {}: host native {id} is not a hook's", hook.name),
                         };

@@ -35,7 +35,7 @@ const MAGIC: &[u8; 5] = common::MIR_SECTION_MAGIC;
 /// takes this format only: older sections' `kinds` words have one bit per
 /// type parameter. The older formats remain for tests of what their
 /// sections hold.
-const FORMAT: u8 = common::MIR_SECTION_UNSIGNED_CMP_FORMAT;
+const FORMAT: u8 = common::MIR_SECTION_REGION_ALLOCS_FORMAT;
 /// The format before two-bit `kinds` words (archive 8.4): `ExternCall`
 /// signatures carry struct layouts from it on.
 const FORMAT_STRUCTS: u8 = common::MIR_SECTION_EXTERN_STRUCT_FORMAT;
@@ -436,6 +436,7 @@ fn func(w: &mut Writer, f: &MirFunc) {
         &f.invariant_loads,
         &f.byte_loads,
         &f.prefetch_loads,
+        &f.region_allocs,
         &f.steady_calls,
         &f.bound_words,
     ] {
@@ -1202,6 +1203,7 @@ fn read_func(r: &mut Reader) -> Result<MirFunc, String> {
     f.invariant_loads = r.value_set()?;
     f.byte_loads = r.value_set()?;
     f.prefetch_loads = r.value_set()?;
+    f.region_allocs = r.value_set()?;
     f.steady_calls = r.value_set()?;
     f.bound_words = r.value_set()?;
     let nh = r.len()?;

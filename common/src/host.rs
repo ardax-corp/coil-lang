@@ -677,6 +677,18 @@ host_natives! {
     /// one build reads the layout of the build that runs it. Native code
     /// makes it a constant.
     286 "mem_layout" (1) PURE, NO_CAP, LEAF => MEM_LAYOUT_ID, MEM_LAYOUT_NATIVE;
+    /// `mem::region::enter()` (archive 8.66): open a region
+    /// (`docs/internals/memory-strategy.md`, step 4c); the code of a
+    /// `#[memory(Arena)] region { }` allocates in chunks of its own until
+    /// the matching `exit`.
+    287 "mem_region_enter" (0) HEAP_R, NO_CAP => MEM_REGION_ENTER_ID, MEM_REGION_ENTER_NATIVE;
+    /// `mem::region::exit()` (archive 8.66): close the open region: what
+    /// its objects hold of the heap is released and its chunks go.
+    288 "mem_region_exit" (0) HEAP_R, NO_CAP => MEM_REGION_EXIT_ID, MEM_REGION_EXIT_NATIVE;
+    /// `mem::region::refill(class, size)` (archive 8.66): a slot of
+    /// nursery class `class` in a fresh chunk of the open region, which
+    /// its cursor now bumps past; `0` when no region is open.
+    289 "mem_region_refill" (2) HEAP_R, NO_CAP => MEM_REGION_REFILL_ID, MEM_REGION_REFILL_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -820,7 +832,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 287);
+    assert!(HOST_NATIVES.len() == 290);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

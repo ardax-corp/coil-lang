@@ -96,6 +96,11 @@ pub struct MirFunc {
     /// asks the runtime to prefetch the object a few elements ahead
     /// ([`super::mark_prefetch_scans`]).
     pub prefetch_loads: HashSet<ValueId>,
+    /// `Alloc`s an arena region of this body makes (`HirFlags::REGION`,
+    /// `docs/internals/memory-strategy.md` step 4c): native code bumps
+    /// them into the open region's chunks with the immortal count. An
+    /// engine that allocates them in the heap instead is right too.
+    pub region_allocs: HashSet<ValueId>,
     /// Calls of a function that never resizes an array (it may write
     /// elements and fields).
     pub steady_calls: HashSet<ValueId>,
@@ -349,6 +354,7 @@ impl MirFunc {
             invariant_loads: HashSet::new(),
             byte_loads: HashSet::new(),
             prefetch_loads: HashSet::new(),
+            region_allocs: HashSet::new(),
             steady_calls: HashSet::new(),
             lengths_steady: true,
             bound_words: HashSet::new(),

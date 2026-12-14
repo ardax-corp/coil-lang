@@ -161,20 +161,35 @@ impl Compiler {
     }
 
     /// `#[memory(Strategy)] region { … }` in `module`: the strategy must be
-    /// one the build knows; until a second strategy can run beside the
-    /// program's (plan step 4, the arena) it must be the program's; and
-    /// outside the entry module it needs `--allow-memory=MODULE`
-    /// (decision 3 of `memory-strategy.md`).
-    fn check_regions(&mut self, regions: &[(String, SimpleSpan)], module: &str) {
+    /// one the build knows. A region of the program's strategy, or an
+    /// arena one in a program that frees nothing (an arena or `NoFree`),
+    /// is a block. An arena region in a counting program is a region (plan
+    /// step 4c): its body leaves only at its end, and HIR build makes it
+    /// one. Any other pair cannot run. Outside the entry module a region
+    /// needs `--allow-memory=MODULE` (decision 3 of `memory-strategy.md`).
+    fn check_regions(&mut self, regions: &[crate::attrs::RegionAttr], module: &str) {
+        use common::MemoryStrategy;
         let program = crate::mir::native_memory();
-        for (name, span) in regions {
-            let text = match common::MemoryStrategy::from_type_name(name) {
+        for r in regions {
+            let name = &r.strategy;
+            let text = match MemoryStrategy::from_type_name(name) {
                 Err(text) => Some(text),
-                Ok(m) if m != program => Some(format!(
-                    "`#[memory({name})]` on a region differs from the program's strategy `{}`: a region of its own strategy comes with the arena (plan step 4)",
+                Ok(m) if m == program || (m == MemoryStrategy::Arena && !program.frees()) => None,
+                Ok(MemoryStrategy::Arena) if program == MemoryStrategy::Counting => match r.exit {
+                    Some((what, _)) => Some(format!("{what} cannot leave a `#[memory(Arena)]` region: a region ends at its `}}`, where what it made is given back")),
+                    None => {
+                        self.checker.arena_regions.insert((module.to_string(), r.body.start));
+                        None
+                    }
+                },
+                Ok(_) => Some(format!(
+                    "`#[memory({name})]` on a region cannot run in a program of strategy `{}`: only an `Arena` region runs beside the program's",
                     program.type_name()
                 )),
-                Ok(_) => None,
+            };
+            let span = match r.exit {
+                Some((_, at)) if text.is_some() && name == "Arena" => at,
+                _ => r.span,
             };
             if let Some(text) = text {
                 self.messages.push(Message::error(ErrorCode::MemoryStrategy, text, span.into_range()));
@@ -182,7 +197,7 @@ impl Compiler {
                 let mut message = Message::error(
                     ErrorCode::HostCapDenied,
                     format!("`#[memory({name})]` on a region in module `{module}` requires `--allow-memory`"),
-                    span.into_range(),
+                    r.span.into_range(),
                 );
                 message.with_help(format!("pass `--allow-memory={module}` for a library you trust"));
                 self.messages.push(message);
@@ -8953,6 +8968,11 @@ impl Compiler {
                 // Native code emits the counting hooks at each count change
                 // (memory strategies, step 3a): no body calls them.
                 roots.extend(crate::macros::memory_hooks(crate::mir::native_memory()).iter().map(|h| h.to_string()).filter(|h| self.functions.contains_key(h)));
+                // And an arena region's `alloc` hook at each object it
+                // makes (step 4c), in a program with one.
+                if !self.checker.arena_regions.is_empty() && self.functions.contains_key(crate::macros::MEM_REGION_ALLOC) {
+                    roots.push(crate::macros::MEM_REGION_ALLOC.to_string());
+                }
                 roots
             } else {
                 self.functions.keys().filter(|name| !no_mir.contains(*name)).cloned().collect()

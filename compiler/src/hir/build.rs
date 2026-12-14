@@ -49,6 +49,7 @@ pub fn build_module<'a>(checker: &Checker, sidecar: &TypedSidecar, module_path: 
         module: &mut module,
         invariants,
         entry: module_path.is_empty(),
+        module_path: module_path.to_string(),
     };
     let mut top = BodyBuilder::new(&join(module_path, "<top>"), BodyKind::TopLevel, span_of(ast));
     let mut top_stmts = Vec::new();
@@ -225,6 +226,9 @@ struct Cx<'c, 'm, 'ast> {
     invariants: HashMap<String, Vec<&'ast Contract<'ast>>>,
     /// The entry module, which `coil verify`'s proof is about.
     entry: bool,
+    /// The module's path, which keys its arena regions
+    /// ([`Checker::arena_regions`]).
+    module_path: String,
 }
 
 /// Collect the `invariant` clauses of every class in `node`.
@@ -1508,6 +1512,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                 }
             }
 
+            E::Block(items) if self.checker.arena_regions.contains(&(self.module_path.clone(), node.0.start)) => self.region(b, node, items),
             E::Block(items) => self.block(b, node, items, true),
             E::Program(items) => self.block(b, node, items, false),
             E::Fragment(items) => self.fragment(b, node, items),
@@ -2090,6 +2095,26 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             Some(_) => self.pop_tail(b, &mut stmts),
         };
         self.emit(b, node, HirKind::Block { stmts, tail })
+    }
+
+    /// An arena region's block (`docs/internals/memory-strategy.md`, step
+    /// 4c): `{ enter; let r = { … }; exit; r }`, the block's value bound
+    /// before the region closes. Which of its allocations the region makes
+    /// is decided once the body is optimized (`hir::region`).
+    fn region(&mut self, b: &mut BodyBuilder, node: &Output<'_>, items: &[Output<'_>]) -> HirId {
+        let span = span_of(node);
+        let enter = self.synth(b, span, HirKind::Builtin { op: Builtin::RegionEnter, args: Vec::new() }, Some(coil_ty::unit()));
+        let inner = self.block(b, node, items, true);
+        let ty = b.body.exprs[inner.0 as usize].ty.clone();
+        let unit = ty.as_ref().is_none_or(|t| crate::layout::is_unit(&crate::typechecking::subst::apply_ty_prune(self.checker.subst(), t)) || matches!(t, Ty::Con(n) if n == "never"));
+        let exit = self.synth(b, span, HirKind::Builtin { op: Builtin::RegionExit, args: Vec::new() }, Some(coil_ty::unit()));
+        if unit {
+            return self.synth(b, span, HirKind::Block { stmts: vec![enter, inner, exit], tail: None }, ty);
+        }
+        let r = b.temp("region", ty.clone());
+        let bind = self.synth(b, span, HirKind::Let { local: r, init: Some(inner) }, Some(coil_ty::unit()));
+        let read = self.synth(b, span, HirKind::Local(r), ty.clone());
+        self.synth(b, span, HirKind::Block { stmts: vec![enter, bind, exit], tail: Some(read) }, ty)
     }
 
     fn fragment(&mut self, b: &mut BodyBuilder, node: &Output<'_>, items: &[Output<'_>]) -> HirId {

@@ -279,6 +279,9 @@ fn apply(func: &mut MirFunc, lp: &LoopInfo, plan: &Plan) -> Vec<BlockId> {
             if b.func.byte_loads.contains(&old) {
                 b.func.byte_loads.insert(map(old));
             }
+            if b.func.region_allocs.contains(&old) {
+                b.func.region_allocs.insert(map(old));
+            }
         }
         let to = |t: BlockId| match bmap.get(&t) {
             Some(&c) => c,

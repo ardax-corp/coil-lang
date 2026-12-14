@@ -3825,7 +3825,16 @@ impl Lower<'_> {
     /// HIR emission packs it.
     fn value(&mut self, id: HirId) -> Result<Val, Refusal> {
         // Walks recurse through here once per level of the tree.
-        common::deep_stack(|| self.in_scope(id, |l| l.value_level(id)))
+        common::deep_stack(|| {
+            // An object an arena region makes: its allocation (and only
+            // its own) is the region's.
+            let e = self.hir.expr(id);
+            let region = matches!(e.kind, HirKind::Make { .. }) && e.flags.contains(crate::hir::HirFlags::REGION);
+            let outer = std::mem::replace(&mut self.b.region, region);
+            let out = self.in_scope(id, |l| l.value_level(id));
+            self.b.region = outer;
+            out
+        })
     }
 
     fn value_level(&mut self, id: HirId) -> Result<Val, Refusal> {
@@ -4032,6 +4041,12 @@ impl Lower<'_> {
                     return Err("print operand".into());
                 }
                 self.at_expr(id, |l| l.b.ins_print(s).map_err(mir))?;
+                Ok(Val::Unit)
+            }
+            // An arena region opens and closes (`mem::region`).
+            HirKind::Builtin { op: op @ (Builtin::RegionEnter | Builtin::RegionExit), .. } => {
+                let native = if matches!(op, Builtin::RegionEnter) { common::MEM_REGION_ENTER_ID } else { common::MEM_REGION_EXIT_ID };
+                self.at_expr(id, |l| l.b.ins_host_invoke(native, Vec::new()).map_err(mir))?;
                 Ok(Val::Unit)
             }
             // An early free (`FreeEarly`) of a local's object.

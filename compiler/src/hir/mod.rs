@@ -509,6 +509,10 @@ impl HirFlags {
     /// exits it turned into `break`s ([`inline::single_exit`](crate::hir::inline::single_exit)). Not a loop
     /// for the inliner's loop rules: it repeats nothing.
     pub const ONCE: Self = Self(512);
+    /// A `Make` an arena region makes ([`Builtin::RegionEnter`]): the
+    /// escape facts show nothing reaches the object once the region closes
+    /// (`hir::region`).
+    pub const REGION: Self = Self(1024);
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -734,6 +738,13 @@ pub enum Builtin {
     /// Clear the pin of operand 0's object unless operand 1, the `bool` its
     /// `CowPin` gave, is `true` (the `CowUnpin` instruction).
     CowUnpin,
+    /// Open an arena region (`mem::region::enter`): the allocations
+    /// flagged [`HirFlags::REGION`] up to its [`Builtin::RegionExit`] are
+    /// the region's. Made by HIR build only, for `#[memory(Arena)] region`.
+    RegionEnter,
+    /// Close the region [`Builtin::RegionEnter`] opened
+    /// (`mem::region::exit`): what it made is given back.
+    RegionExit,
 }
 
 #[derive(Debug, Clone, PartialEq)]

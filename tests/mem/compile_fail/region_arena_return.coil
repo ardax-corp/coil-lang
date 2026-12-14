@@ -1,0 +1,17 @@
+// @expected E0416 — an arena region ends at its `}`, where what it made
+// is given back: nothing leaves it another way.
+fn first(Vec<int> xs) -> int {
+    #[memory(Arena)]
+    region {
+        for x in xs {
+            if x > 1 {
+                return x;
+            }
+        }
+    }
+    return 0;
+}
+
+fn main() {
+    let _ = first([1, 2]);
+}

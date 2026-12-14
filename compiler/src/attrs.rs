@@ -32,11 +32,24 @@ pub struct ExpandResult {
     /// Uses of derives / attributes that are not built in: user macros the
     /// pipeline resolves through `use`, or errors if nothing provides them.
     pub pending: Vec<PendingMacro>,
-    /// Each `#[memory(Strategy)] region { … }`: the strategy it names and
-    /// the region's span. The region itself is now a block; the compile
-    /// checks these against the program's strategy and the grants
-    /// ([`crate::codegen::Compiler::apply_expand_result`]).
-    pub regions: Vec<(String, SimpleSpan)>,
+    /// Each `#[memory(Strategy)] region { … }`. The region itself is now
+    /// a block; the compile checks these against the program's strategy
+    /// and the grants ([`crate::codegen::Compiler::apply_expand_result`]).
+    pub regions: Vec<RegionAttr>,
+}
+
+/// A `#[memory(Strategy)] region { … }` as attribute expansion found it.
+#[derive(Clone, Debug)]
+pub struct RegionAttr {
+    /// The strategy it names.
+    pub strategy: String,
+    /// The region's span.
+    pub span: SimpleSpan,
+    /// The span of the block it became.
+    pub body: SimpleSpan,
+    /// The first way out of the region other than its end (`return`,
+    /// `break` past it, `?`, `yield`, `defer`, …): what it is and where.
+    pub exit: Option<(&'static str, SimpleSpan)>,
 }
 
 /// Expand every supported attribute on a program AST.
@@ -539,12 +552,17 @@ fn disc_lit_kind(expr: &Expression<'_>) -> Option<&'static str> {
 /// Turn each `region { … }` under `node` into its block, keeping the
 /// strategy a `#[memory(Strategy)]` on it names in `regions`. A region takes
 /// no other attribute.
-fn lower_regions(node: &mut Output<'_>, regions: &mut Vec<(String, SimpleSpan)>, messages: &mut Vec<Message>) {
+fn lower_regions(node: &mut Output<'_>, regions: &mut Vec<RegionAttr>, messages: &mut Vec<Message>) {
     common::deep_stack(|| {
         if let Expression::Region { attrs, body } = node.1.as_mut() {
             for attr in attrs.iter() {
                 match (attr.name, &attr.args) {
-                    ("memory", AttrArgs::Idents(names)) if names.len() == 1 => regions.push((names[0].to_string(), node.0)),
+                    ("memory", AttrArgs::Idents(names)) if names.len() == 1 => regions.push(RegionAttr {
+                        strategy: names[0].to_string(),
+                        span: node.0,
+                        body: body.0,
+                        exit: region_exit(body, false),
+                    }),
                     ("memory", _) => messages.push(Message::error(
                         ErrorCode::GenericTypeError,
                         "`#[memory(Strategy)]` names one memory strategy".to_string(),
@@ -561,6 +579,37 @@ fn lower_regions(node: &mut Output<'_>, regions: &mut Vec<(String, SimpleSpan)>,
             *node = body;
         }
         node.1.for_each_child_mut(&mut |child| lower_regions(child, regions, messages));
+    })
+}
+
+/// The first way out of a region's body `node` other than its end: a
+/// `return`, `raise`, `?`, `yield` or `defer` anywhere in it, or a `break`
+/// or `continue` outside a loop of its own (`in_loop`). A function or a
+/// lambda in it is code of its own.
+fn region_exit(node: &Output<'_>, in_loop: bool) -> Option<(&'static str, SimpleSpan)> {
+    common::deep_stack(|| {
+        let what = match node.1.as_ref() {
+            Expression::Function { .. } | Expression::Lambda { .. } => return None,
+            Expression::Return(_) | Expression::ImplicitReturn(_) => Some("`return`"),
+            Expression::Raise(_) => Some("`raise`"),
+            Expression::Try(_) => Some("`?`"),
+            Expression::Yield(_) | Expression::YieldFrom(_) => Some("`yield`"),
+            Expression::Defer { .. } => Some("`defer`"),
+            Expression::Break if !in_loop => Some("`break`"),
+            Expression::Continue if !in_loop => Some("`continue`"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            return Some((what, node.0));
+        }
+        let in_loop = in_loop || matches!(node.1.as_ref(), Expression::Loop { .. } | Expression::WhileLet { .. });
+        let mut found = None;
+        node.1.for_each_child(&mut |child| {
+            if found.is_none() {
+                found = region_exit(child, in_loop);
+            }
+        });
+        found
     })
 }
 

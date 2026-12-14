@@ -322,6 +322,10 @@ pub struct Checker {
 
     /// Host grants applied at typecheck (deny-all until `set_host_grants`).
     host_grants: crate::HostGrants,
+    /// The blocks `#[memory(Arena)] region { … }` became in a counting
+    /// program, by module and the block's start: HIR build makes each a
+    /// region (`docs/internals/memory-strategy.md`, step 4c).
+    pub(crate) arena_regions: HashSet<(String, usize)>,
     /// Extra compile-time `dload` stems from Pipeline host/test grants.
     dload_host_stems: Vec<String>,
     /// Coil names whose FFI symbol is process-exec (`system`, `execve`, …).

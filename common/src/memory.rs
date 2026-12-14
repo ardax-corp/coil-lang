@@ -166,8 +166,12 @@ pub mod layout {
     pub const BUMP_FREE: i64 = 14;
     pub const BUMP_BYTES: i64 = 15;
     pub const BUMP_FREE_LINK: i64 = 16;
+    /// Byte offset in a heap of the pointer to its open region's cursors
+    /// (one per young size class, laid out as the nursery's): what a
+    /// region's code bumps (step 4c).
+    pub const HEAP_REGION_BUMPS: i64 = 17;
     /// The number of entries.
-    pub const ENTRIES: i64 = 17;
+    pub const ENTRIES: i64 = 18;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -188,5 +192,6 @@ pub mod layout {
         "BUMP_FREE",
         "BUMP_BYTES",
         "BUMP_FREE_LINK",
+        "HEAP_REGION_BUMPS",
     ];
 }
