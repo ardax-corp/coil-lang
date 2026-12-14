@@ -47,14 +47,15 @@
 - Panic locations: `ProgramDebug::line_of` over `debug_locs` / `debug_lines`.
 - Memory: reference counts (`RcInc` / `RcDec` from `mir/rc_insert.rs`), a cycle collector for cyclic classes; frames are no roots, nothing moves. A word dies at its last use; a `gc::root` handle keeps its value until `unroot`. See `docs/internals/memory.md`.
 
-## Typechecker limitations (known)
+## Checking a suspected limitation
 
-See [docs/internals/limitations.md](../../../docs/internals/limitations.md) for the full inventory. Summary:
-
-- `codegen_var_types` side table still used for some Identifier paths.
-- Path completeness (`E0111`) for concrete non-unit returns on named fns.
-- Unreachable code `E0118`; defer in infinite loop `E0123`.
-- Unit/open-var fall-through may return a zero word (Result-mode Ok-wraps unit only).
+Start with [known restrictions](../../../docs/internals/limitations.md)
+and the closest passing and `compile_fail` cases. For fall-through (E0111),
+unreachable code (E0118) and defers that never run (E0123), inspect
+`compiler/src/typechecking/control_flow.rs` and the checker. A program
+registering signal handlers can run defers on stop, suppressing E0123.
+For generic layout refusals check [layout.md](../../../docs/internals/layout.md)
+before changing inference or suggesting a workaround.
 
 ## Archive version bump triggers
 

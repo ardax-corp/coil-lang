@@ -152,11 +152,17 @@ Release build, 2026-10-21:
 - On a second build, a const that read the environment takes its value from
   the result cache and does not read the environment again.
 
+## Supported cases
+
+- A [unit-valued call or expression block](../../tests/comptime/comptime_unit_value.coil)
+  runs at compile time and folds to `()`. A [panic](../../tests/comptime/compile_fail/comptime_unit_panics.coil)
+  still fails compilation with E0134. A top-level block generates items and must return `Code`.
+- A [block-bodied lambda can be called in place](../../tests/functions/lambda_called_in_place.coil),
+  including when it captures locals or returns another closure.
+
 ## Known gaps
 
-- coil-lang#1755: download pins.
-- coil-lang#1798: a unit-valued `comptime` (only side effects) does not lower.
-- coil-lang#1799: a block-bodied lambda called in place does not lower.
+- Download pins (`--comptime-pin`, #1755) are unavailable.
 - coil-lang#1810: folded string consts keep `\"` and `\\` undecoded. So
   `Expr.string()` only accepts a literal for now.
 - A value block cannot be a statement that expands into several statements.

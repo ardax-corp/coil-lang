@@ -157,4 +157,4 @@ library while the program runs with the coil-ffi package
 
 ## What does NOT exist
 
-See [not-builtins](https://github.com/ardax-corp/coil-website/blob/main/src/content/docs/language/not-builtins.md) (`/docs/language/not-builtins`): no general `sort`, string slice/trim builtins, HTTP in the runtime, manual alloc/free.
+See [not-builtins](https://github.com/ardax-corp/coil-website/blob/main/src/content/docs/language/not-builtins.md) (`/docs/language/not-builtins`): general sorting and trimming live in userland. For a byte range use `string::slice_bytes(s, start, end)`, which returns `Result<string, StringError>`. HTTP is a package. Memory management is automatic.

@@ -10,9 +10,9 @@
 //   coil --allow-dload sum --dload-trusted sum --ffi-search-path examples \
 //     examples/ffi_extern.coil
 //
-// `--ffi-search-path` finds `libsum` in ./examples. Every library stem
-// needs `--allow-dload STEM` and a `--dload-pin` or `--dload-trusted`; the
-// libc aliases (`extern "c"`) are always denied.
+// `--ffi-search-path` finds `libsum` in ./examples. Each custom library stem
+// needs `--allow-dload STEM` and a `--dload-pin` or `--dload-trusted`.
+// System libraries such as `extern "c"` require `--allow-libc` instead.
 //
 // @output (not checked: needs `--allow-dload sum`; see the example_ffi_* pipeline tests)
 

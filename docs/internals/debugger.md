@@ -8,15 +8,15 @@ it on the MIR interpreter, through a stop engine gated behind an attached
 
 ```bash
 cargo build   # coil + coil-debug (+ coil-dissect / coil-embed)
-coil debug examples/fib.coil
-coil debug examples/fib.coil -x cmds.txt --batch
+coil debug --root ../coil-stdlib/src examples/fib.coil
+coil debug --root ../coil-stdlib/src examples/fib.coil -x cmds.txt --batch
 coil debug gated.coil --allow-exit -x cmds.txt --batch
 # DAP mode for IDE integration (program path from launch request):
 coil debug --dap
 coil debug --dap --allow-exit
 coil-debug --dap
 # or invoke the helper directly:
-coil-debug examples/fib.coil -x cmds.txt --batch
+coil-debug --root ../coil-stdlib/src examples/fib.coil -x cmds.txt --batch
 ```
 
 | Flag | Effect |
