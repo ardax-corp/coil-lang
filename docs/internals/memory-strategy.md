@@ -100,8 +100,7 @@ the default build stays identical to `main` until a program picks another strate
      `mem::counting::count_shared` / `release_last` (host natives 280 to
      283, archive 8.62). The header and heap layout is written into the
      source from `common::memory_layout`, which the runtime asserts against
-     its own offsets. Under `COIL_MEM_HOOKS=coil` every module takes the
-     module in; the hooks are kept through the tree shake, captured for
+     its own offsets. Every module takes the module in; the hooks are kept through the tree shake, captured for
      native code and then dropped from the program. Native code emits a
      hook's MIR in place of each `RcInc` / `RcDec` it counted inline
      before (`Lower::emit_hook`), so the MIR every analysis reads keeps
@@ -112,16 +111,27 @@ the default build stays identical to `main` until a program picks another strate
      in a hook is an internal error. On callgrind the hooks match the
      hand-written counts within 0.5% on the realistic suite and the
      flagships (`--fold-calls off`), and the corpus passes the same.
-   - 3b. The owned and counted stores (`owned_moves_in`, counted field and
-     element stores) and `coil_rc_last`'s string free through the hooks;
-     the hooks become the default and `emit_rc` goes.
+   - 3b. Done: the hooks are the default and the only count code native
+     code emits. The owned and counted stores (`owned_moves_in`,
+     `owned_released`, counted field and element stores) count through
+     them too, and the hand-written `emit_rc` is gone. A program's archive
+     carries the hooks in its MIR section; bodies that carry none (a
+     hand-built test's) take the embedded module's, compiled once
+     (`embedded_hooks`). A branch on a hook's compare takes the compare
+     itself. On callgrind the realistic suite is within -0.4% to +0.1% of
+     the hand-written counts but for csv_group at +0.9% (register
+     allocation in its hot loop; wall time unchanged), and the corpus
+     passes the same, from a code image too. `coil_rc_last`'s young string
+     free stays the counting strategy's `release_last` until 3d.
    - 3c. Allocation: the young-class bump and free list (`inline_alloc`) as
      an `alloc` hook, refill as a native.
    - 3d. The slow paths (`rc.rs` frees, `slab.rs`) behind the strategy's
      natives move out of the core runtime into the strategy's library.
    - 3e. The cycle collector (`cycles.rs`) as the strategy's.
-   The MIR interpreter and wasm run the same hooks as MIR; their own count
-   code goes with 3b.
+   The MIR interpreter counts through the runtime (`coil_native_rc`), so
+   it moves with the slow paths in 3d; wasm's inline counts
+   (`rc_inline`, a 32-bit layout) are rewritten as hooks once the layout
+   table has a wasm32 column, after 3d.
 4. `mem::arena`: bump per heap, sticky COW, frees at region and heap end;
    counts for resource types (decision 4) under strategies that count nothing.
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
