@@ -195,13 +195,53 @@ the default build stays identical to `main` until a program picks another strate
      orphan until its count falls, which no count does under `NoFree`, so
      `share_root` copies there (the arena already copied: its objects are
      immortal). That lifts the heap-id limit of step 0.
-   - 4c. `#[memory(Arena)] region { }` in a counting program: allocation
-     inside goes to the region's chunks, freed at `}`; a header bit marks
-     region objects, which the counting hooks skip.
-   - 4d. The escape check: a region's objects leave only as its result,
-     copied into the outer strategy at `}`; a store into an outer object, a
-     capture that outlives the region or a send is a compile error. Callees
-     reached from a region are compiled again against its hooks.
+   - 4c and 4d. Done: `#[memory(Arena)] region { }` in a counting
+     program. No header bit: the immortal count of 4a marks a region
+     object, so the counting hooks already skip it. The design changed
+     from the first plan (an outlined body whose result and assigned
+     outer locals were copied out at `}`, with a compile error for any
+     other escape): the escape facts pick which objects a region makes,
+     so nothing is copied and nothing is refused but a jump out.
+     - `Compiler::check_regions` records an arena region of a counting
+       program (`Checker::arena_regions`); one of the program's strategy,
+       or an arena one in a program that frees nothing, stays a block. A
+       `return`, `raise`, `?`, `yield` or `defer` in it, or a `break` or
+       `continue` past it, is E0416: the region ends at its `}`.
+     - HIR build makes it `{ enter; let r = { … }; exit; r }`
+       (`Builtin::RegionEnter` / `RegionExit`, lowered to
+       `mem::region::enter` / `exit`). Once the body is optimized
+       (`hir/region.rs`, after early frees), each `Make` of the region is
+       flagged `HirFlags::REGION` when the escape facts show nothing reaches
+       its object once the region closes: no code of the region lets it
+       escape (a store into an object not of this body, a callee that keeps
+       it, a capture, a `yield`), and no local read outside the region
+       may hold it or an object holding it. Everything else (what the
+       region hands out through an outer variable or an outer object, a
+       resource, a callee's or the runtime's allocation) is counted in the
+       heap as anywhere else. The walk is flow-insensitive; a site past the
+       escape facts' first 63 is never flagged.
+     - MIR lowering puts a flagged `Make`'s own `Alloc` in
+       `MirFunc::region_allocs` (MIR section format 32 archives it).
+       Native code emits the `mem_region::alloc` hook there in place of
+       the program's: it bumps the open region's per-class cursors (layout
+       entry `HEAP_REGION_BUMPS`) and asks `mem::region::refill` for a
+       chunk when one is spent; the image carries the immortal count. Slot
+       reuse (`rc_reuse`) skips them. With no region open (an allocation a
+       pass moved out of one) `refill` gives 0 and the helper allocates in
+       the heap. The MIR interpreter and wasm allocate them in the heap: the
+       same program without the region's placement.
+     - Region chunks are nursery-class chunks the slab hands out and takes
+       back (`Slab::region_*`), so every object lookup finds a region
+       object; a region inside a region saves and restores the cursors.
+     - `Heap::region_exit`: what the region's objects hold of the heap's
+       counted objects is released first, while the region's objects are
+       whole (a counted object freed then may hold one of them); then
+       their payloads are dropped, their slots poisoned and the chunks go
+       back to their class's spares.
+     - Later: a callee reached from a region compiled against the region
+       hook (its allocations stay counted today, unless HIR inlining
+       brought them into the region); count operations on region objects
+       elided where the compiler knows the word is one.
    - 4e. A `memory-arena` harness cell, dashboard numbers, docs.
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
 6. Tooling and docs.

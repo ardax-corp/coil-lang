@@ -5,8 +5,8 @@ The current archive version is `ARCHIVE_MAJOR.ARCHIVE_MINOR` in
 additive change; any other change to the format bumps the major and resets the
 minor. A runtime loads an archive of its own major and a minor it knows, and no
 other: there are no legacy decoders. The format of the MIR section has a version of
-its own, `FORMAT` in `compiler/src/mir/archive.rs` (31 today; a reader takes
-31 only and refuses any other).
+its own, `FORMAT` in `compiler/src/mir/archive.rs` (32 today; a reader takes
+32 only and refuses any other).
 
 ## Major 8
 
@@ -326,6 +326,13 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 (`FFI_OP_CALL` with operand bit `FFI_CALL_AT`) takes `0`, the address, the
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
+
+Minor 66 (step 4c of `memory-strategy.md`) appends host natives **287** to
+**289**, `mem::region::enter()`, `exit()` and `refill(class, size)`, and
+layout entry 17, `HEAP_REGION_BUMPS`: the open region's cursors, which a
+`#[memory(Arena)] region { }`'s allocations bump. MIR section `FORMAT` 32
+writes each body's region allocations (`MirFunc::region_allocs`, a value
+set after the prefetch loads); a reader refuses format 31.
 
 Minor 65 (step 4a of `memory-strategy.md`) adds memory strategy code `2`,
 the arena (`--memory arena`, `#[memory(Arena)]`), to the archive's memory
