@@ -123,4 +123,22 @@ pub mod layout {
     /// Byte offset in a heap of the pointer to the span it published to
     /// other threads (`[lo, hi)`).
     pub const HEAP_PUBLISHED_SPAN: i64 = 34544;
+    /// Byte offsets in a heap's allocation counters
+    /// (`mem::counting::counters()`): the gate (non-zero while a young
+    /// object may be bumped inline), the bit words of the types with a
+    /// `drop` and their count, the bytes and the objects allocated.
+    pub const COUNTS_GATE: i64 = 0;
+    pub const COUNTS_FIN_WORDS: i64 = 8;
+    pub const COUNTS_FIN_LEN: i64 = 16;
+    pub const COUNTS_ALLOC_BYTES: i64 = 24;
+    pub const COUNTS_LIVE: i64 = 32;
+    /// Byte offsets in a nursery cursor (`mem::counting::bumps()`, one per
+    /// young size class): the next free byte, the chunk's end, the list of
+    /// slots freed early; the size of one; and where a freed slot links
+    /// the next.
+    pub const BUMP_NEXT: i64 = 0;
+    pub const BUMP_END: i64 = 8;
+    pub const BUMP_FREE: i64 = 16;
+    pub const BUMP_BYTES: i64 = 24;
+    pub const BUMP_FREE_LINK: i64 = 8;
 }
