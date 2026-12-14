@@ -1,0 +1,367 @@
+//! Conservative roots for the tracing collector (`docs/internals/memory-strategy.md`,
+//! step 5, decision 6): native code keeps no map of the words its frames
+//! hold, so every word of every machine stack the program's code is
+//! running or suspended on is taken as a root, and so are the registers
+//! the collecting thread's callers keep words in.
+//!
+//! A stack is a span from the lowest address in use to its base (stacks
+//! grow down). The running thread's stacks form a chain: its own stack, then
+//! each fiber (a task's, a generator's, the deep stack) it switched into,
+//! innermost last ([`enter`], [`leave`]); a stack it left for an inner one
+//! is in use down to where it left it. A fiber that suspends
+//! ([`note_suspend`]) keeps its span in a table every thread's collection
+//! reads, until it runs again or goes ([`forget`]).
+//!
+//! Interpreted code keeps its registers in heap buffers: the interpreter
+//! names each running or parked activation's ([`register_words`]), and
+//! those words are roots too.
+//!
+//! Only a program of a tracing strategy pays for any of this: [`on`] is
+//! set once, by the heap that takes the strategy, and every hook here is
+//! one relaxed load until then.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::Mutex;
+
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Keep the spans and buffers: the program's strategy traces.
+pub(crate) fn turn_on() {
+    ON.store(true, Ordering::Relaxed);
+}
+
+/// Whether the program's strategy traces, so the hooks keep their spans.
+#[inline]
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    /// The stacks this thread runs on: `(base, left_at)`, innermost last.
+    /// `left_at` is where the thread was in that stack when it switched to
+    /// the next one (`0` for the innermost, which is in use down to the
+    /// collector's own frame).
+    static CHAIN: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Suspended fibers' stacks, by base: where each was when it suspended.
+static SUSPENDED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Word buffers the interpreter keeps registers in: the base of the stack
+/// the activation that owns each runs on, and the address of its `Vec`
+/// (which stays put while registered). A collection reads the buffers of
+/// its own thread's stacks and of suspended fibers only: those of another
+/// running thread change under it (and hold no word of its heap).
+static WORDS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// An address in the caller's frame: where its stack is in use down to,
+/// near enough (the scan starts a little below it).
+#[inline(always)]
+fn here() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
+/// The calling thread switches onto the fiber stack whose base is `base`.
+pub(crate) fn enter(base: usize) {
+    if !on() {
+        return;
+    }
+    let at = here();
+    SUSPENDED.lock().retain(|&(b, _)| b != base);
+    CHAIN.with_borrow_mut(|c| {
+        if c.is_empty() {
+            c.push((thread_stack_base(), 0));
+        }
+        if let Some(top) = c.last_mut() {
+            top.1 = at;
+        }
+        c.push((base, 0));
+    });
+}
+
+/// The calling thread is back from the innermost fiber stack it entered.
+pub(crate) fn leave() {
+    if !on() {
+        return;
+    }
+    CHAIN.with_borrow_mut(|c| {
+        c.pop();
+        if let Some(top) = c.last_mut() {
+            top.1 = 0;
+        }
+    });
+}
+
+/// The fiber the calling thread runs on suspends: its stack is in use down
+/// to here until it runs again.
+pub(crate) fn note_suspend() {
+    if !on() {
+        return;
+    }
+    let at = here();
+    let Some(base) = CHAIN.with_borrow(|c| c.last().map(|t| t.0)) else { return };
+    let mut s = SUSPENDED.lock();
+    s.retain(|&(b, _)| b != base);
+    s.push((base, at));
+}
+
+/// The fiber stack whose base is `base` runs no more (its body is done,
+/// or it is dropped suspended).
+pub(crate) fn forget(base: usize) {
+    if !on() {
+        return;
+    }
+    SUSPENDED.lock().retain(|&(b, _)| b != base);
+}
+
+/// Name the word buffer `words` (the interpreter's registers): its words
+/// are roots until [`unregister_words`] takes it back. `words` stays put
+/// meanwhile.
+#[inline]
+pub fn register_words(words: *const Vec<u64>) {
+    if on() {
+        add_words(words);
+    }
+}
+
+#[inline(never)]
+fn add_words(words: *const Vec<u64>) {
+    let base = CHAIN.with_borrow(|c| c.last().map(|t| t.0)).unwrap_or_else(thread_stack_base);
+    WORDS.lock().push((base, words as usize));
+}
+
+/// Take back a buffer [`register_words`] named.
+#[inline]
+pub fn unregister_words(words: *const Vec<u64>) {
+    if on() {
+        remove_words(words);
+    }
+}
+
+#[inline(never)]
+fn remove_words(words: *const Vec<u64>) {
+    let mut w = WORDS.lock();
+    if let Some(i) = w.iter().rposition(|&(_, p)| p == words as usize) {
+        w.swap_remove(i);
+    }
+}
+
+/// How far below where a stack was left the scan starts: the switch saved
+/// the registers of the code that left it in the frames below.
+const BELOW: usize = 4096;
+
+thread_local! {
+    /// Where the host call that collects was entered ([`from_here`]): the
+    /// innermost span's scan starts there, not in the collector's own
+    /// frames, below which lie the dead frames of calls that returned
+    /// (and their stale words).
+    static ENTRY: std::cell::Cell<Option<(usize, [u64; 12])>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f`, a collection a host call asked for, scanning the calling
+/// thread's innermost stack from this frame up: its callers' registers
+/// are written out here, before anything below can reuse them.
+#[inline(always)]
+pub(crate) fn from_here<R>(f: impl FnOnce() -> R) -> R {
+    if !on() {
+        return f();
+    }
+    let regs = spill_registers();
+    let was = ENTRY.replace(Some((here().min(regs.as_ptr() as usize), regs)));
+    let out = f();
+    ENTRY.set(was);
+    std::hint::black_box(&regs);
+    out
+}
+
+/// Call `visit` on every word the program's code may hold: the calling
+/// thread's registers and stacks, every suspended fiber's stack and every
+/// named word buffer.
+/// The words at addresses in `skip` (the runtime's own state, whose roots
+/// the collector takes precisely) are left out.
+#[inline(never)]
+pub(crate) fn for_each_word(skip: std::ops::Range<usize>, visit: &mut dyn FnMut(u64)) {
+    let regs = spill_registers();
+    for &w in &regs {
+        visit(w);
+    }
+    // Where the host call that collects was entered, or the collector's
+    // own frame, the spilled registers in it included.
+    let at = match ENTRY.get() {
+        Some((at, entry)) => {
+            for w in entry {
+                visit(w);
+            }
+            at
+        }
+        None => here().min(regs.as_ptr() as usize),
+    };
+    let chain: Vec<(usize, usize)> = CHAIN.with_borrow(|c| if c.is_empty() { vec![(thread_stack_base(), 0)] } else { c.clone() });
+    let n = chain.len();
+    for (i, &(base, left_at)) in chain.iter().enumerate() {
+        let from = if i + 1 == n { at } else { left_at.saturating_sub(BELOW) };
+        // SAFETY: the stack is in use from below `from` up to its base.
+        unsafe { scan(from, base, &skip, visit) };
+    }
+    // Held to the end: no suspended fiber runs again meanwhile.
+    let suspended = SUSPENDED.lock();
+    for &(base, at) in suspended.iter() {
+        // SAFETY: a suspended fiber's stack is in use from below where it
+        // suspended up to its base, and stays so while the table names it.
+        unsafe { scan(at.saturating_sub(BELOW), base, &skip, visit) };
+    }
+    let ours = |base: usize| chain.iter().any(|t| t.0 == base) || suspended.iter().any(|t| t.0 == base);
+    for &(_, v) in WORDS.lock().iter().filter(|w| ours(w.0)) {
+        // SAFETY: a registered buffer stays put until it is unregistered,
+        // and nothing else runs on its stack meanwhile.
+        let words = unsafe { &*(v as *const Vec<u64>) };
+        for &w in words {
+            visit(w);
+        }
+    }
+    std::hint::black_box(&regs);
+}
+
+/// Every aligned word in `[from, to)` but those in `skip`.
+///
+/// # Safety
+/// The range is mapped and readable.
+unsafe fn scan(from: usize, to: usize, skip: &std::ops::Range<usize>, visit: &mut dyn FnMut(u64)) {
+    let mut p = from.next_multiple_of(8);
+    while p + 8 <= to {
+        if skip.contains(&p) {
+            p = skip.end.next_multiple_of(8);
+            continue;
+        }
+        // SAFETY: as the caller promises.
+        visit(unsafe { std::ptr::read_volatile(p as *const u64) });
+        p += 8;
+    }
+}
+
+/// The callee-saved registers, which may hold the words of the frames
+/// above the collector's: written out where the stack scan can see them
+/// too.
+#[inline(always)]
+fn spill_registers() -> [u64; 12] {
+    let mut regs = [0u64; 12];
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: only reads registers into `regs`.
+    unsafe {
+        std::arch::asm!(
+            "mov [{r}], rbx",
+            "mov [{r} + 8], rbp",
+            "mov [{r} + 16], r12",
+            "mov [{r} + 24], r13",
+            "mov [{r} + 32], r14",
+            "mov [{r} + 40], r15",
+            "mov [{r} + 48], rsi",
+            "mov [{r} + 56], rdi",
+            r = in(reg) regs.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: only reads registers into `regs`.
+    unsafe {
+        std::arch::asm!(
+            "stp x19, x20, [{r}]",
+            "stp x21, x22, [{r}, #16]",
+            "stp x23, x24, [{r}, #32]",
+            "stp x25, x26, [{r}, #48]",
+            "stp x27, x28, [{r}, #64]",
+            "stp x29, x30, [{r}, #80]",
+            r = in(reg) regs.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    regs
+}
+
+/// Whether this target's collector can find every root: native stacks it
+/// can scan and registers it can spill. Elsewhere (wasm, other
+/// architectures, frames parked on the heap) nothing is collected.
+pub(crate) fn complete() -> bool {
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && !crate::native::parks()
+}
+
+thread_local! {
+    static THREAD_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The base (highest address) of the calling thread's own stack.
+fn thread_stack_base() -> usize {
+    let b = THREAD_BASE.get();
+    if b != 0 {
+        return b;
+    }
+    let b = os_stack_base().unwrap_or_else(|| here() + (1 << 20));
+    THREAD_BASE.set(b);
+    b
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn os_stack_base() -> Option<usize> {
+    // SAFETY: plain pthread queries on the calling thread.
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+            return None;
+        }
+        let (mut addr, mut size) = (std::ptr::null_mut(), 0usize);
+        let ok = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
+        libc::pthread_attr_destroy(&mut attr);
+        ok.then(|| addr as usize + size)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn os_stack_base() -> Option<usize> {
+    // SAFETY: a plain pthread query on the calling thread.
+    Some(unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) } as usize)
+}
+
+#[cfg(windows)]
+fn os_stack_base() -> Option<usize> {
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: a plain query on the calling thread.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (high != 0).then_some(high)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+fn os_stack_base() -> Option<usize> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_on_the_stack_is_found() {
+        turn_on();
+        let token = std::hint::black_box(0x5eed_f00d_u64);
+        let mut seen = false;
+        for_each_word(0..0, &mut |w| seen |= w == token);
+        assert!(seen);
+        std::hint::black_box(&token);
+    }
+
+    #[test]
+    fn a_registered_buffer_is_scanned() {
+        turn_on();
+        let words = vec![1u64, 0xabcd_ef01];
+        register_words(&words);
+        let mut seen = false;
+        for_each_word(0..0, &mut |w| seen |= w == 0xabcd_ef01);
+        unregister_words(&words);
+        assert!(seen);
+    }
+}

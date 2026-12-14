@@ -69,6 +69,9 @@ impl Object {
     #[inline]
     pub fn rc_set_immortal(&self) {
         self.header().count.store(COUNT_IMMORTAL, Ordering::Relaxed);
+        // A constant (a literal, a unit variant, a frozen value): no
+        // collector frees it, the tracing one included.
+        self.header().traced.set(0);
     }
 
     /// Mark the object as the tracing collector's to free
@@ -76,6 +79,19 @@ impl Object {
     #[inline]
     pub(crate) fn set_traced(&self) {
         self.header().traced.set(super::super::TRACED);
+    }
+
+    /// Whether the tracing collector frees the object.
+    #[inline]
+    pub(crate) fn is_traced(&self) -> bool {
+        self.header().traced.get() == super::super::TRACED
+    }
+
+    /// No longer the tracing collector's (tests: a constant or a resource
+    /// object made by hand).
+    #[cfg(test)]
+    pub(crate) fn clear_traced(&self) {
+        self.header().traced.set(0);
     }
 
     #[inline]
@@ -214,6 +230,9 @@ impl Heap {
         // counts: under the arena only resource objects have one.
         self.counting.frees = memory.counts();
         self.counting.resources_only = memory.counts() && !memory.counts_all();
+        if memory.traces() {
+            crate::conservative::turn_on();
+        }
         self.counting.born_header = if memory.traces() {
             // The tracing collector's: immortal to every count change, and
             // its sweep's to free.

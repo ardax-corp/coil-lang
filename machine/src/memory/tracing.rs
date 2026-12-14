@@ -1,0 +1,159 @@
+//! The tracing collector of the `MarkSweep` strategy
+//! (`docs/internals/memory-strategy.md`, step 5): mark what the roots
+//! reach, then sweep the traced objects left unmarked.
+//!
+//! Under `MarkSweep` every object but a resource one is born with the
+//! immortal count and the traced mark of its header ([`super::TRACED`]):
+//! no count change touches it, and only this collector frees it. Resource
+//! objects keep their counts (decision 4), so a traced object that dies
+//! holding one gives its count back, as the cycle collector's garbage does
+//! ([`Heap::free_cycles`]): the resource's `drop` then runs when its last
+//! owner goes. Every object without the mark (a counted one, a constant,
+//! an interned string, a frozen object) is a root: this collector never
+//! frees it, and what it holds stays with it. A resource and the garbage
+//! that holds it in a cycle stay too, as a cycle of counts would.
+
+use super::{Heap, Object};
+
+impl Heap {
+    /// The traced objects nothing of `roots` reaches: each root word that
+    /// names an object of this heap marks it, and what a marked object's
+    /// words name is marked in turn ([`Heap::rc_children`]: an instance's
+    /// slots by their kinds, a suspended generator's frame, a collection's
+    /// items). `words` are conservative roots (stack words and spilled
+    /// registers, which may be numbers): one that lies in a live slot,
+    /// at its start or inside it, marks that object. Every mark is clear
+    /// again when it returns.
+    pub(crate) fn traced_garbage(&self, roots: &[u64], words: &[u64]) -> Vec<Object> {
+        let (mut marked, mut work, mut kids) = (Vec::new(), Vec::new(), Vec::new());
+        for &addr in roots {
+            if let Some(o) = self.find_object_by_addr(addr & !1) {
+                o.mark(&mut work);
+            }
+        }
+        for &w in words {
+            if let Some(o) = self.conservative_object(w) {
+                o.mark(&mut work);
+            }
+        }
+        // What this collector never frees is live, and so is all it holds:
+        // a counted (resource) object, which its count keeps, and an
+        // untraced immortal one.
+        for o in self.objects().filter(|o| !o.is_traced()) {
+            o.mark(&mut work);
+        }
+        while let Some(o) = work.pop() {
+            marked.push(o);
+            kids.clear();
+            self.rc_children(o, &mut kids);
+            for &k in &kids {
+                k.mark(&mut work);
+            }
+        }
+        let garbage = self.objects().filter(|o| o.is_traced() && !o.is_marked()).collect();
+        for o in marked {
+            o.unmark();
+        }
+        garbage
+    }
+
+    /// The live object of this heap a conservative word points at or
+    /// into, if any.
+    fn conservative_object(&self, word: u64) -> Option<Object> {
+        let (lo, hi) = self.slab.bounds();
+        if word < lo || word >= hi {
+            return None;
+        }
+        self.find_object_by_addr(self.slab.slot_containing(word)?)
+    }
+
+    /// Mark from `roots` and the conservative `words`, then sweep: the
+    /// traced objects they do not reach give back what they hold of
+    /// counted objects, and go. Returns how many went.
+    pub(crate) fn trace_and_sweep(&mut self, roots: &[u64], words: &[u64]) -> usize {
+        let garbage = self.traced_garbage(roots, words);
+        self.free_cycles(&garbage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ObjInstance, ObjString, Value};
+    use super::*;
+
+    fn traced_heap() -> Heap {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::MarkSweep);
+        heap
+    }
+
+    fn word(o: Object) -> Value {
+        Value::from(o.addr())
+    }
+
+    #[test]
+    fn what_no_root_reaches_goes() {
+        let mut heap = traced_heap();
+        let (kept, _) = heap.alloc(ObjString::from("kept"), Object::String);
+        let (holder, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(kept)]), Object::Instance);
+        let (lost, _) = heap.alloc(ObjString::from("lost"), Object::String);
+        let (lost_holder, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(lost)]), Object::Instance);
+        let live = heap.live_object_count();
+        assert_eq!(heap.trace_and_sweep(&[holder.addr()], &[]), 2);
+        assert_eq!(heap.live_object_count(), live - 2);
+        assert!(heap.find_object_by_addr(kept.addr()).is_some() && heap.find_object_by_addr(holder.addr()).is_some());
+        assert!(heap.find_object_by_addr(lost.addr()).is_none() && heap.find_object_by_addr(lost_holder.addr()).is_none());
+        assert!(!kept.is_marked() && !holder.is_marked(), "the marks are clear again");
+    }
+
+    #[test]
+    fn a_cycle_no_root_reaches_goes() {
+        let mut heap = traced_heap();
+        let (a, _) = heap.alloc(ObjInstance::with_slots(0, vec![Value::from(0u64)]), Object::Instance);
+        let (b, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(a)]), Object::Instance);
+        if let Object::Instance(gc) = a {
+            gc.payload_mut().storage.as_mut_slice()[0] = word(b);
+        }
+        assert_eq!(heap.trace_and_sweep(&[], &[]), 2);
+    }
+
+    #[test]
+    fn an_untraced_immortal_stays_and_keeps_what_it_holds() {
+        let mut heap = traced_heap();
+        let (inner, _) = heap.alloc(ObjString::from("inner"), Object::String);
+        let (constant, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(inner)]), Object::Instance);
+        constant.clear_traced();
+        assert_eq!(heap.trace_and_sweep(&[], &[]), 0, "a root of its own");
+        assert!(heap.find_object_by_addr(constant.addr()).is_some() && heap.find_object_by_addr(inner.addr()).is_some());
+    }
+
+    /// A counted (resource) object only garbage held loses that owner: its
+    /// last owner gone, it is released.
+    #[test]
+    fn garbage_gives_back_a_counted_object() {
+        let mut heap = traced_heap();
+        let (resource, _) = heap.alloc(ObjString::from("resource"), Object::String);
+        resource.clear_traced();
+        resource.rc_set_count(0);
+        let (holder, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(resource)]), Object::Instance);
+        assert_eq!(resource.rc_count(), 1, "the holder owns it");
+        let live = heap.live_object_count();
+        heap.trace_and_sweep(&[], &[]);
+        assert!(heap.find_object_by_addr(holder.addr()).is_none());
+        assert!(heap.find_object_by_addr(resource.addr()).is_none(), "its last owner went");
+        assert_eq!(heap.live_object_count(), live - 2);
+    }
+
+    /// A stack word that points into an object, or at its start, keeps it
+    /// and what it holds; one past every slot keeps nothing.
+    #[test]
+    fn a_conservative_word_keeps_what_it_points_into() {
+        let mut heap = traced_heap();
+        let (kept, _) = heap.alloc(ObjString::from("kept"), Object::String);
+        let (holder, _) = heap.alloc(ObjInstance::with_slots(0, vec![word(kept)]), Object::Instance);
+        let (lost, _) = heap.alloc(ObjString::from("lost"), Object::String);
+        assert_eq!(heap.trace_and_sweep(&[], &[holder.addr() + 12, 7, u64::MAX]), 1);
+        assert!(heap.find_object_by_addr(kept.addr()).is_some() && heap.find_object_by_addr(holder.addr()).is_some());
+        assert!(heap.find_object_by_addr(lost.addr()).is_none());
+    }
+}

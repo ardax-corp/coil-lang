@@ -5700,6 +5700,9 @@ pub use inline::{InlineObject, InlineShape, ProductSlots, StringAlloc, StringFre
 pub(crate) mod counting;
 pub(crate) use counting::rc::rc_leaks_shown;
 
+#[path = "tracing.rs"]
+mod tracing;
+
 #[path = "snapshot.rs"]
 mod snapshot;
 pub use snapshot::SnapRoot;

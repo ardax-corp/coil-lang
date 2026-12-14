@@ -60,7 +60,7 @@ impl Heap {
     /// The objects `obj`'s counted words name, as a release decrements them.
     /// A generator suspended at a yield owns the words its frame's counted
     /// homes hold ([`ObjCoroutine::frame`]), which its close releases.
-    fn rc_children(&self, obj: Object, out: &mut Vec<Object>) {
+    pub(crate) fn rc_children(&self, obj: Object, out: &mut Vec<Object>) {
         if let Some((homes, mask)) = Self::suspended_frame(obj) {
             for i in (0..64).filter(|i| mask & (1 << i) != 0) {
                 // SAFETY: a suspended generator's frame stays where it

@@ -2,6 +2,7 @@
 
 mod apply;
 mod collect;
+pub mod conservative;
 mod driver;
 pub mod embed;
 mod gen_fiber;

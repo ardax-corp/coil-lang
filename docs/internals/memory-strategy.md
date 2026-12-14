@@ -271,7 +271,7 @@ the default build stays identical to `main` until a program picks another strate
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
    Resource objects keep their counts (decision 4), as under the arena;
    every other object is born with the immortal count, so no count change
-   touches it, and with the `GEN_TRACED` bit of its header's generation
+   touches it, and with the `TRACED` mark in its header's fourth
    byte, which tells the sweep it is the collector's to free (a constant,
    an interned string or a frozen object is immortal without it).
    - 5a. Done: the `MarkSweep` program strategy (`#[memory(MarkSweep)]`
@@ -284,18 +284,36 @@ the default build stays identical to `main` until a program picks another strate
      `mem_gc.coil`, the arena's under a module of their own, so native code
      that finds them in a program's bodies knows its objects are traced. No
      collection yet: a program runs as under the arena.
-   - 5b. The collector over precise roots: statics, handles, the MIR
-     interpreter's frames and parked frames. Mark from the roots through
-     each object's own references (`FLAG_MARKED`); sweep the traced objects
-     left unmarked: what they hold of counted (resource) objects is released
-     first, as at a region's end, then their slots go back to the slab.
-     `gc::collect` runs it; unit tests on a heap.
-   - 5c. Conservative roots (decision 6): every word of the running thread's
-     stack between its base and the collection's frame, the registers
-     spilled there, and each suspended fiber's saved stack, taken as an
-     object when it names a slot of a live chunk (`ChunkTable::position`,
-     an interior word naming its slot's object). Native code then runs
-     under the collector.
+   - 5b and 5c (one step: native frames and Rust locals hold traced words,
+     so a collector over precise roots alone could not run). Done:
+     `gc::collect` marks from the runtime's roots (`collect::for_each_root`:
+     host roots, statics, handles, `drop`s due), from every object the
+     collector never frees (a counted resource object, a constant), whose
+     words it walks as live, and from conservative words
+     (`machine/src/conservative.rs`, decision 6), then sweeps the traced
+     objects left unmarked (`memory/tracing.rs`): what they hold of counted
+     objects is given back first (`Heap::free_cycles`), so a resource only
+     garbage held is dropped right after. The conservative words are the
+     callee-saved registers spilled where the host call that collects was
+     entered (`conservative::from_here`), every word of the running
+     thread's stacks from there up (its own stack, then each fiber it
+     switched into: `enter`, `leave`), the stack of each suspended fiber
+     (`note_suspend`, `forget`) and the MIR interpreter's registers
+     (`register_words`, named by each running activation). The runtime's
+     own struct is left out of the scan: it holds its roots precisely, and
+     stale words (a chunk's bounds) of its own. A word names an object when
+     it lies in a live slot of the heap's chunks, at its start or inside it
+     (`Slab::slot_containing`). Program string constants, which native
+     code caches outside the heap, are made immortal without `TRACED`, as
+     is every object made immortal on purpose (`rc_set_immortal`). Only a
+     program whose strategy traces pays for the hooks: they are one relaxed
+     load (`conservative::on`) otherwise. Where frames are parked on the
+     heap (`COIL_NO_FIBERS`, wasm) nothing is collected yet
+     (`conservative::complete`). Being conservative, a dead word in a live
+     frame (a local of an inlined callee) keeps what it names:
+     `tests/mem/marksweep_collect.coil` marks its garbage makers
+     `#[inline(never)]`. Under `--memory gc` the corpus fails only in the
+     files the arena cell skips (counting-specific tests).
    - 5d. When it runs: allocation pressure at a safepoint (bytes allocated
      since the last collection against the live bytes it left, as the
      cycle collector's threshold), heaps of other threads and forks
