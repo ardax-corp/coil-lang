@@ -27,3 +27,55 @@ test("a captureless closure can be the argument to a worker") {
     let u = spawn(apply, add)?;
     assert!(join(u)? == 42);
 }
+
+test("a persistent worker receives independent capture snapshots") {
+    let (tx, rx) = channel()?;
+    let t = spawn(worker, rx)?;
+    let delta = 2;
+    let numbers = [3, 5];
+    let job = fn (int x) use (delta, numbers) => x + delta + numbers[0];
+    delta = 6;
+    numbers[0] = 50;
+    send(tx, job)?;
+    try_send(tx, fn (int x) use (delta) => x * delta)?;
+    assert!((join(t)?)? == 54);
+}
+
+test("a captured closure can be a worker argument or capture") {
+    let delta = 35;
+    let t = spawn(apply, fn (int n) use (delta) => n + delta)?;
+    assert!(join(t)? == 42);
+    let add = fn (int x) use (delta) => x + delta;
+    let u = spawn(fn (int n) use (add) => add(n), 7)?;
+    assert!(join(u)? == 42);
+}
+
+test("a job from a finished producer keeps its data and shared handles") {
+    let (tx, rx) = channel()?;
+    let (reply, replies) = channel()?;
+    let producer = spawn(fn () use (tx, reply) {
+        let data = [11, 12];
+        let _ = send(
+            tx,
+            fn (int n) use (data, reply) {
+                let _ = send(reply, data[1] + n);
+                return data[0];
+            },
+        );
+        return 0;
+    })?;
+    assert!(join(producer)? == 0);
+    let job = recv(rx)?;
+    assert!(job(30) == 11);
+    assert!((recv(replies)?) == 42);
+}
+
+test("a job can capture another checked closure") {
+    let a = 5;
+    let add = fn (int n) use (a) => n + a;
+    let twice = fn (int n) use (add) => add(n) * 2;
+    let (tx, rx) = channel()?;
+    send(tx, twice)?;
+    let job = recv(rx)?;
+    assert!(job(16) == 42);
+}
