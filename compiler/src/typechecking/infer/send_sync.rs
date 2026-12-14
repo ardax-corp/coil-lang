@@ -17,8 +17,9 @@
 //! two threads that hold one identity would otherwise race on its fields.
 //! `Mutex<T>`, `RwLock<T>`, `Sender<T>` and `Receiver<T>` are both when `T`
 //! is `Send`. Streams, coroutines, join handles, libraries, function values,
-//! `gc::Weak`, `gc::Root` and FFI pointers are neither (a function value is
-//! checked at the call that spawns it, where its captures are known).
+//! `gc::Weak`, `gc::Root` and FFI pointers are neither. Directly named
+//! jobs are checked at the transfer site. Both ends of their channel
+//! can cross threads even though the function type itself is not `Send`.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -84,7 +85,7 @@ impl NotThreadSafeWhy {
     pub fn help(self, prop: ThreadProp) -> &'static str {
         match (self, prop) {
             (Self::Resource, _) => "streams, coroutines, thread handles, libraries, `gc::Weak`, `gc::Root` and FFI pointers belong to the thread that made them",
-            (Self::Function, _) => "pass a lambda or a named function directly, so its captures can be checked",
+            (Self::Function, _) => "pass a fixed-arity closure with sendable, by-value captures or a non-generic top-level function to `send`, `try_send` or `spawn`",
             (Self::MutableIdentity, ThreadProp::Send) => {
                 "an instance of a `shared`, `view` or `drop` class is one identity: sending it would let two threads write it. Make every field `readonly`, or hold the mutable state in a `Mutex`"
             }
@@ -119,7 +120,7 @@ impl Checker {
     }
 
     fn thread_safety_in(&self, prop: ThreadProp, ty: &Ty, walk: &mut Walk) -> Result<(), NotThreadSafe> {
-        use crate::typechecking::ty::{FFI_INTS, THREAD, THREAD_HANDLES, is_builtin_scalar};
+        use crate::typechecking::ty::{FFI_INTS, RECEIVER, SENDER, THREAD, THREAD_HANDLES, is_builtin_scalar};
         let fail = |why| Err(NotThreadSafe { part: self.diag_ty(ty), why });
         match ty {
             Ty::Var(v) => {
@@ -150,8 +151,12 @@ impl Checker {
                 if name == "coroutine" || name == common::BUILTIN_ROOT_TYPE || name == common::BUILTIN_WEAK_TYPE || name == THREAD {
                     return fail(NotThreadSafeWhy::Resource);
                 }
-                // A lock or a channel end is one shared handle whatever it
-                // carries, and what goes in or out of it is `Send`.
+                // A channel can carry functions because every send checks
+                // the job at the transfer site. All other channel messages
+                // and lock contents must be structurally `Send`.
+                if matches!(name.as_str(), SENDER | RECEIVER) && matches!(args.as_slice(), [Ty::Fun(_, _)]) {
+                    return Ok(());
+                }
                 if THREAD_HANDLES.contains(&name.as_str()) {
                     for a in args {
                         self.thread_safety_in(ThreadProp::Send, a, walk)?;
@@ -251,6 +256,9 @@ impl Checker {
             UseKind::SpawnArg => format!("spawn argument type `{shown}` is not `{name}`{detail}, so it cannot cross threads"),
             UseKind::SpawnResult => {
                 format!("the spawned function's result type `{shown}` is not `{name}`{detail}, so it cannot cross threads")
+            }
+            UseKind::JobCapture(cap) => {
+                format!("job capture `{cap}` of type `{shown}` is not `{name}`{detail}, so it cannot cross threads")
             }
             UseKind::SpawnCapture(cap) => {
                 format!("spawn closure capture `{cap}` of type `{shown}` is not `{name}`{detail}, so it cannot cross threads")

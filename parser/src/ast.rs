@@ -211,6 +211,12 @@ pub struct Attribute<'expr> {
     pub args: AttrArgs<'expr>,
 }
 
+impl Attribute<'_> {
+    pub fn is_doc_hidden(&self) -> bool {
+        self.name == "doc" && matches!(&self.args, AttrArgs::Idents(ids) if ids.as_slice() == ["hidden"])
+    }
+}
+
 /// Argument shapes for attributes.
 #[derive(Clone, PartialEq, Debug)]
 pub enum AttrArgs<'expr> {
@@ -493,6 +499,7 @@ pub enum Expression<'expr> {
     StaticDecl {
         /// `///` lines above the declaration (#1843).
         docs: Vec<&'expr str>,
+        attrs: Vec<Attribute<'expr>>,
         is_const: bool,
         name: &'expr str,
         ty: Option<Output<'expr>>,
@@ -593,8 +600,8 @@ pub enum Expression<'expr> {
 
     Variable(&'expr str, Option<Output<'expr>>),
     /// `const name[: T]`; the value is the next item of the enclosing
-    /// `Fragment`. The last field holds the `///` lines above it (#1843).
-    Constant(Output<'expr>, Option<Output<'expr>>, Vec<&'expr str>),
+    /// `Fragment`. The last fields hold the `///` lines and attributes.
+    Constant(Output<'expr>, Option<Output<'expr>>, Vec<&'expr str>, Vec<Attribute<'expr>>),
 
     /// `let (a, b) = expr;` / `let { x, y } = expr;` — irrefutable
     /// destructuring (Phase P1). Distinct from match [`Pattern`] so
@@ -910,8 +917,9 @@ impl Clone for Expression<'_> {
                 owner: Clone::clone(owner),
                 member: Clone::clone(member),
             },
-            E::StaticDecl { docs, is_const, name, ty, init, lifted } => E::StaticDecl {
+            E::StaticDecl { docs, attrs, is_const, name, ty, init, lifted } => E::StaticDecl {
                 docs: Clone::clone(docs),
+                attrs: Clone::clone(attrs),
                 is_const: Clone::clone(is_const),
                 name: Clone::clone(name),
                 ty: Clone::clone(ty),
@@ -969,7 +977,7 @@ impl Clone for Expression<'_> {
                 on_miss: Clone::clone(on_miss),
             },
             E::Variable(a0, a1) => E::Variable(Clone::clone(a0), Clone::clone(a1)),
-            E::Constant(a0, a1, a2) => E::Constant(Clone::clone(a0), Clone::clone(a1), Clone::clone(a2)),
+            E::Constant(a0, a1, a2, a3) => E::Constant(Clone::clone(a0), Clone::clone(a1), Clone::clone(a2), Clone::clone(a3)),
             E::LetDestructure { pattern, rhs } => E::LetDestructure {
                 pattern: Clone::clone(pattern),
                 rhs: Clone::clone(rhs),

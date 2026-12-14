@@ -15,6 +15,7 @@
 //! iteration computes nothing. Float divide is IEEE and moves freely.
 
 use std::collections::HashSet;
+use crate::bodies::Label;
 
 use super::cse::dce;
 use super::func::{const_i64, MirFunc};
@@ -25,6 +26,12 @@ use super::ty::MirTy;
 /// literal and a heap value may move too; with `false` a literal stays where it is
 /// an immediate operand, and every heap word stays in place.
 pub fn licm(func: &mut MirFunc, dense: bool) -> usize {
+    licm_with_callees(func, dense, &HashSet::new())
+}
+
+/// Calls in `preserve_fields` can still write elements, change lengths
+/// and perform effects. Only the field loads may cross them.
+pub(super) fn licm_with_callees(func: &mut MirFunc, dense: bool, preserve_fields: &HashSet<Label>) -> usize {
     let mut total = 0;
     for _ in 0..func.blocks.len().saturating_mul(4).max(4) {
         let loops = natural_loops(func);
@@ -35,7 +42,7 @@ pub fn licm(func: &mut MirFunc, dense: bool) -> usize {
         let mut loops = loops;
         loops.sort_by_key(|lp| lp.blocks.len());
         for lp in loops {
-            progressed += hoist_loop(func, &lp, dense);
+            progressed += hoist_loop(func, &lp, dense, preserve_fields);
             if progressed > 0 {
                 break;
             }
@@ -501,7 +508,7 @@ impl LoopEffects {
     }
 }
 
-fn loop_effects(func: &MirFunc, lp: &LoopInfo) -> LoopEffects {
+fn loop_effects(func: &MirFunc, lp: &LoopInfo, preserve_fields: &HashSet<Label>) -> LoopEffects {
     let mut fx = LoopEffects { elements: false, object_elements: false, fields: false, field_slots: Some(HashSet::new()), lengths: false };
     let calls = func.call_facts();
     for b in &func.blocks {
@@ -511,7 +518,7 @@ fn loop_effects(func: &MirFunc, lp: &LoopInfo) -> LoopEffects {
         for inst in &b.insts {
             fx.elements |= inst.writes_elements(&calls);
             fx.object_elements |= inst.writes_elements(&calls) && !matches!(inst, MirInst::StoreIndex { scalar: true, .. });
-            if inst.writes_fields(&calls) {
+            if inst.writes_fields(&calls) && !matches!(inst, MirInst::Call { target, .. } if preserve_fields.contains(target)) {
                 fx.fields = true;
                 match (inst.field_slot_written(&calls), &mut fx.field_slots) {
                     (Some(slot), Some(slots)) => {
@@ -601,8 +608,8 @@ pub(super) fn every_iteration(func: &MirFunc, lp: &LoopInfo, body: BlockId) -> H
     every
 }
 
-fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool) -> usize {
-    let fx = loop_effects(func, lp);
+fn hoist_loop(func: &mut MirFunc, lp: &LoopInfo, dense: bool, preserve_fields: &HashSet<Label>) -> usize {
+    let fx = loop_effects(func, lp, preserve_fields);
     let guard = guard_shape(func, lp);
     let every = guard.as_ref().map(|g| every_iteration(func, lp, g.body)).unwrap_or_default();
     // A cleanup pad reads the homes the loop stores (a `defer` armed in
@@ -1655,6 +1662,34 @@ bb5:
         licm(&mut f, true);
         f.verify().unwrap();
         assert_eq!(in_loop(&f, |i| matches!(i, MirInst::ProductLoad { .. })), 1);
+    }
+
+    /// #3333: a call may change buffer cells without replacing the field
+    /// that owns the buffer. A store through an alias still blocks motion.
+    #[test]
+    fn field_read_across_a_direct_call_depends_on_its_writes() {
+        use crate::mir::{capture_native_bodies, parse_func, start_native_capture, take_native_capture};
+
+        let caller = counted(
+            "v0: i64, v1: heapref",
+            "    v11 = productload v1, 0\n    v6 = call.i64 7 v1, v11",
+        );
+        let wrapper = parse_func("func @wrap(v0: heapref, v1: i64) -> i64 {\nbb0:\n    v2 = call.i64 8 v0, v1\n    return v2\n}\n").unwrap();
+        for (op, stays) in [
+            ("host.thread_buffer_get v0, v1, v1", false),
+            ("heapsetfield.slot v0, v1, 0", true),
+        ] {
+            let leaf = parse_func(&format!("func @leaf(v0: heapref, v1: i64) -> i64 {{\nbb0:\n    v2 = {op}\n    return v2\n}}\n")).unwrap();
+            start_native_capture();
+            capture_native_bodies(
+                [("f", Some(Label(6)), &caller), ("wrap", Some(Label(7)), &wrapper), ("leaf", Some(Label(8)), &leaf)].into_iter(),
+                &Default::default(),
+            );
+            let bodies = take_native_capture();
+            let f = &bodies[0].mir;
+            assert_eq!(in_loop(f, |i| matches!(i, MirInst::ProductLoad { .. })), usize::from(stays), "{f}");
+            assert_eq!(in_loop(f, |i| matches!(i, MirInst::Call { .. })), 1, "{f}");
+        }
     }
 
     #[test]

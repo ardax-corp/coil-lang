@@ -93,7 +93,7 @@ fn collect<'a>(node: &mut Output<'a>, consts: &mut Vec<Output<'a>>) {
     // Span-keyed checker tables need each synthetic node to have its own span.
     let fresh = crate::attrs::fresh_span;
     let binder = (fresh(), Box::new(Expression::Identifier(name)));
-    let head = (fresh(), Box::new(Expression::Constant(binder, None, Vec::new())));
+    let head = (fresh(), Box::new(Expression::Constant(binder, None, Vec::new(), Vec::new())));
     consts.push((fresh(), Box::new(Expression::Fragment(vec![head, value]))));
 }
 

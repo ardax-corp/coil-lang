@@ -1,0 +1,8 @@
+// @expected E0119 — a job cannot borrow the sending thread's storage.
+use thread::{channel, send};
+
+fn main() {
+    let (tx, rx) = channel()?;
+    let data = [1];
+    let _ = send(tx, fn (int n) use (mut data) => data[0] + n);
+}

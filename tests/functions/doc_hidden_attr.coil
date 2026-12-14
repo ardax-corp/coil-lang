@@ -3,17 +3,32 @@
 use tests::assert;
 
 #[doc(hidden)]
+const LIMIT: int = 21;
+
+#[doc(hidden)]
+static let COUNT: int = 0;
+
+#[doc(hidden)]
 fn helper(int x) -> int {
     return x * 2;
 }
 
 #[doc(hidden)]
 class Hidden {
+    #[doc(hidden)]
     pub n: int,
 }
 
+enum State {
+    Ready,
+    #[doc(hidden)]
+    Pending,
+}
+
 fn main() -> Result<unit, string> {
-    let h = new Hidden(n: helper(21));
+    COUNT = LIMIT;
+    let h = new Hidden(n: helper(COUNT));
+    let _ = State::Pending;
     assert!(h.n == 42);
     return Ok(());
 }

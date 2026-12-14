@@ -384,8 +384,12 @@ enum LockError {
 /// to it, and the result is copied back by `join`. Sendable values are
 /// numbers, strings, tuples, arrays, records, enums and class instances made
 /// of them, plus `Sender`, `Receiver`, `Mutex` and `RwLock` handles, which
-/// stay shared. The typechecker rejects anything else; a value of a generic
-/// type that turns out not to be sendable is `Err(ThreadError::NotSendable)`.
+/// stay shared. A non-generic, fixed-arity top-level function can cross as
+/// `arg` or as a capture when you name it directly. For example, pass
+/// `spawn(worker, double)` where `worker` takes a `fn(int) -> int`.
+/// A fixed-arity closure can also be the argument, as in
+/// `spawn(worker, fn (int x) use (k) => x * k)`. Every capture must
+/// be sendable and taken by value.
 ///
 /// `spawn(f)` with no argument runs a function that takes none. When `main`
 /// returns, the program still waits for threads that were neither joined
@@ -512,7 +516,13 @@ fn channel<T>() -> Result<(Sender<T>, Receiver<T>), ChannelError> {}
 ///
 /// Never waits, since channels are unbounded. Returns
 /// `Err(ChannelError::Closed)` once the channel is closed. The value must be
-/// sendable (see `spawn`); the typechecker rejects one that is not.
+/// sendable (see `spawn`). You can also send a non-generic, fixed-arity
+/// top-level function by naming it directly in `send(tx, double)` or
+/// `try_send(tx, double)`. A worker that receives these jobs can take a
+/// `Receiver<fn(int) -> int>`. A fixed-arity closure can cross directly
+/// or through a local initialized with the closure and never reassigned.
+/// Its `use` captures must be sendable. A borrowed capture (`use (mut x)`)
+/// or a partial application cannot cross as a job.
 ///
 /// # Examples
 ///

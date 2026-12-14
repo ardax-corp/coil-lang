@@ -129,3 +129,30 @@ test("one block mixes field and element reads and stores") {
     let w2 = Vec::from([0, 0]);
     assert!(same_block(c, v2, w2) == 2 + 2 + 3 + 3 + 3000);
 }
+
+// A shared holder keeps its identity when passed twice. A write through
+// one argument in another body must be seen through the other (#3333).
+shared class Live {
+    pub items: Vec<int>,
+}
+
+#[inline(never)]
+fn replace_items(Live h) {
+    h.items = Vec::from([7]);
+}
+
+#[inline(never)]
+fn sum_changing(Live h, Live alias, int n) -> int {
+    let s = 0;
+    for _ in 0..n {
+        s += h.items[0];
+        replace_items(alias);
+    }
+    return s;
+}
+
+test("a call that replaces a field through an alias keeps the read in the loop") {
+    let h = new Live(Vec::from([3]));
+    assert!(sum_changing(h, h, 0) == 0);
+    assert!(sum_changing(h, h, 3) == 17);
+}

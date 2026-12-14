@@ -1,0 +1,49 @@
+use tests::assert;
+use thread::{channel, send, try_send, recv, spawn, join, Receiver, ChannelError};
+
+fn add(int x, int y) -> int {
+    return x + y;
+}
+
+fn mul(int x, int y) -> int {
+    return x * y;
+}
+
+fn apply(fn(int, int) -> int job) -> int {
+    return job(6, 7);
+}
+
+fn worker(Receiver<fn(int, int) -> int> jobs) -> Result<int, ChannelError> {
+    let first = recv(jobs)?;
+    let second = recv(jobs)?;
+    return first(2, 3) + second(4, 5);
+}
+
+test("a worker receives different named functions on one channel") {
+    let (tx, rx) = channel()?;
+    send(tx, add)?;
+    try_send(tx, mul)?;
+    let t = spawn(worker, rx)?;
+    assert!((join(t)?)? == 25);
+}
+
+test("a named function can be the argument of a spawned worker") {
+    let t = spawn(apply, mul)?;
+    assert!(join(t)? == 42);
+}
+
+test("a spawned closure can refer to a named function") {
+    let t = spawn(fn (int n) use (mul) => mul(2, n), 21)?;
+    assert!(join(t)? == 42);
+}
+
+test("a worker can enqueue a named job for another thread") {
+    let (tx, rx) = channel()?;
+    let t = spawn(fn (int n) use (tx) {
+        let _ = send(tx, add);
+        return n;
+    }, 1)?;
+    assert!(join(t)? == 1);
+    let job = recv(rx)?;
+    assert!(job(40, 2) == 42);
+}

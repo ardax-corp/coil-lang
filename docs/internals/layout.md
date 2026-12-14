@@ -89,9 +89,10 @@ result is the trait's type parameter, at an instance for `()`, goes in
 through its `$dict` adapter, which returns the empty tuple object
 (`Compiler::trait_method_unit_ret`, #2541).
 
-**GC.** A niche word is a pointer root: root marking strips bit 0 before
-`find_object_by_addr`, and `values_eq` compares the stripped words. A
-two-slot pair is two scalars, which are no roots.
+**Ownership.** A niche word can carry a tagged pointer. MIR reference
+counting treats untagging as an alias of the original word. A pair of
+immediate scalars owns no heap value, but a mixed enum payload can hold
+one depending on its tag. See [memory management](memory.md#why-frames-are-no-roots).
 
 **No boxes at generic edges.** A word crosses a shared generic body, a
 dictionary entry, a closure or `PolyFn` adapter and a clone thunk as it

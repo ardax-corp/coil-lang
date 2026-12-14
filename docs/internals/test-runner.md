@@ -38,10 +38,15 @@ its test root (doc-test names, project sources, case order) (#2731).
 | Path | Expectation |
 |------|-------------|
 | any `.coil` under a `compile_fail/` segment | the compiler must reject it with one of the error codes its header declares (`// @expected E0209 — why`; several: `E0410 or E0409`). A rejection for another reason, a missing declaration, or a compiler panic is a failure |
-| a file with `test("…") { … }` / `#[test] fn` cases | each case is a reactor job: static init, then the case; it fails on `panic` or an `Err` return |
+| a file with `test("…") { … }` cases | each case is a reactor job: static init, then the case; it fails on `panic` or an `Err` return |
 | a file without cases | `main` runs once as a single opaque case; with a `// @output TEXT` header line its stdout must be exactly `TEXT` (escapes `\n`, `\t`, `\e`, `\\`). Header directive names are case-insensitive; see [tests/README.md](../../tests/README.md) |
 | a function with `requires` / `ensures` (in a test file, or in a project source a test file imports) | a generated `contract: f` case calls it with random arguments (`--contract-runs N`, default 100, 0 off); see [contracts](contracts.md#generated-tests) |
 | a code example in the `///` docs of a test file, or of a project source a test file imports | a `doc: module::item (file:line)` case compiles and runs it as its own program; see [doc-tests](#doc-tests) |
+
+The checker rejects [`#[test] fn`](../../tests/testing/compile_fail/attr_test.coil)
+and [mixing cases with `main`](../../tests/testing/compile_fail/test_with_main.coil)
+with E0119. An assertion in a helper returns an `Err` from that helper.
+Call `helper()?;` to [propagate it to the case](../../tests/testing/helper_assert_propagation.coil).
 
 ### `env::exit` in a case
 
@@ -489,7 +494,7 @@ clamps low)`, `no coverage …`) as it finishes.
    here: mutants need a green suite.
 2. **Enumerate.** Parse each covered project source (not under the test
    root unless `--files` selects it) and list sites
-   (`coil-test/src/mutate/sites.rs`). Test code (`test("…")`, `#[test] fn`)
+   (`coil-test/src/mutate/sites.rs`). Test code (`test("…")`)
    is never mutated.
 
    | Operator | Change |

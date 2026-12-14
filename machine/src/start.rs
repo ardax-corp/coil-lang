@@ -70,6 +70,9 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
             crate::native::print_stats(t);
         }
     }
+    if panicked {
+        rt.reactor.report_main_panic();
+    }
     finish(&mut rt);
     crate::process::stop_tied_children();
     // A `signal` handler stopped the program: it ends as the handler said.

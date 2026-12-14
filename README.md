@@ -27,10 +27,10 @@ Build from source:
 ```bash
 git clone git@github.com:ardax-corp/coil-lang.git
 cd coil-lang
-# Optional: userland stdlib for `io::sync` and showcase projects
+# The Fibonacci example imports io::sync from the userland stdlib
 git clone git@github.com:ardax-corp/coil-stdlib.git ../coil-stdlib
 cargo build
-cargo run -- examples/fib.coil    # prints 2178309
+cargo run -- --root ../coil-stdlib/src examples/fib.coil    # prints 2178309
 ```
 
 ## Documentation

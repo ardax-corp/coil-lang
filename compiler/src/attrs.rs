@@ -241,7 +241,7 @@ fn pending_attr(name: &str, args: &AttrArgs<'_>, target: SimpleSpan, owner: Opti
 }
 
 /// Field / variant attribute names on a class or enum (owned by derives).
-fn member_attr_names(members: &[Output<'_>]) -> Vec<String> {
+fn member_attr_names(members: &[Output<'_>], messages: &mut Vec<Message>) -> Vec<String> {
     let mut out = Vec::new();
     for m in members {
         let attrs = match m.1.as_ref() {
@@ -249,6 +249,10 @@ fn member_attr_names(members: &[Output<'_>]) -> Vec<String> {
             _ => continue,
         };
         for a in attrs {
+            if a.name == "doc" {
+                validate_doc(a, messages, m.0);
+                continue;
+            }
             // `mut name: T` (a view class's borrow field) is the language's.
             if a.name == "mut" {
                 continue;
@@ -338,6 +342,16 @@ fn strip_processed_attrs(attrs: &mut Vec<Attribute<'_>>) {
     attrs.retain(|a| a.name != "derive" && a.name != "ffi");
 }
 
+fn validate_doc(attr: &Attribute<'_>, messages: &mut Vec<Message>, span: SimpleSpan) {
+    if !attr.is_doc_hidden() {
+        messages.push(Message::error(
+            ErrorCode::GenericTypeError,
+            "`#[doc]` takes one argument, `hidden`: `#[doc(hidden)]`".to_string(),
+            span.into_range(),
+        ));
+    }
+}
+
 /// Check built-in attribute placement. Returns the attributes that are
 /// neither built in nor legacy `attr` decorators: user attribute macros,
 /// resolved (or reported) by the pipeline.
@@ -384,12 +398,8 @@ fn validate_attrs<'x, 'a>(
                 span.into_range(),
             ));
         }
-        if attr.name == "doc" && attr.args != AttrArgs::Idents(vec!["hidden"]) {
-            messages.push(Message::error(
-                ErrorCode::GenericTypeError,
-                "`#[doc]` takes one argument, `hidden`: `#[doc(hidden)]`".to_string(),
-                span.into_range(),
-            ));
+        if attr.name == "doc" {
+            validate_doc(attr, messages, span);
         }
         if attr.name == "derive" && !matches!(target, "class" | "enum") {
             messages.push(Message::error(
@@ -795,7 +805,7 @@ fn expand_decls<'a>(decls: &mut Vec<Output<'a>>, pending: &mut Vec<PendingMacro>
         if let Expression::EnumDecl { variants: members, .. }
         | Expression::Class { fields: members, .. } = decls[i].1.as_ref()
         {
-            let member_attrs = member_attr_names(members);
+            let member_attrs = member_attr_names(members, &mut messages);
             if !member_attrs.is_empty() {
                 let mut owned = false;
                 for p in pending

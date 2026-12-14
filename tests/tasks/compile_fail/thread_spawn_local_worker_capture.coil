@@ -1,0 +1,9 @@
+// @expected E0119 — a local worker is checked just like an inline worker.
+use thread::spawn;
+use gc::root;
+
+fn main() {
+    let bad = root("x");
+    let worker = fn () use (bad) => 1;
+    let _ = spawn(worker);
+}
