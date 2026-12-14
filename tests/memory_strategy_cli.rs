@@ -149,3 +149,37 @@ fn main_names_a_known_strategy() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("E0416") && err.contains("Tracing"), "stderr={err}");
 }
+
+/// A library module whose `region { }` names its strategy (plan step 2,
+/// decision 3), and an entry module that calls it.
+fn library_region(name: &str) -> PathBuf {
+    let file = program(name);
+    let dir = file.parent().expect("program dir");
+    std::fs::write(
+        dir.join("pool.coil"),
+        "fn fill(int n) -> int {\n    let total = 0;\n    #[memory(Counting)]\n    region {\n        let xs: Vec<int> = [n, n, n];\n        for x in xs {\n            total = total + x;\n        }\n    }\n    return total;\n}\n",
+    )
+    .expect("write library");
+    std::fs::write(
+        &file,
+        "use pool::fill;\nuse io::sync::println;\n\nfn main() {\n    let _ = println(fill(2).show());\n}\n",
+    )
+    .expect("write source");
+    file
+}
+
+#[test]
+fn library_regions_need_the_grant() {
+    let file = library_region("region-grant");
+    let root = file.parent().expect("program dir").as_os_str();
+    let denied = coil(&["--root".as_ref(), root, file.as_os_str()]);
+    assert!(!denied.status.success(), "a library region without the grant must fail");
+    let err = String::from_utf8_lossy(&denied.stderr);
+    assert!(err.contains("E0414") && err.contains("--allow-memory=pool"), "stderr={err}");
+    let other = coil(&["--allow-memory=other".as_ref(), "--root".as_ref(), root, file.as_os_str()]);
+    assert!(!other.status.success(), "a grant for another module does not cover `pool`");
+    for grant in ["--allow-memory=pool", "--allow-memory"] {
+        let out = coil(&[grant.as_ref(), "--root".as_ref(), root, file.as_os_str()]);
+        assert_eq!(ok(out, grant).trim(), "6");
+    }
+}

@@ -1,0 +1,8 @@
+// @expected E0416 — until the arena lands (plan step 4), a region runs
+// under the program's strategy only.
+fn main() {
+    #[memory(NoFree)]
+    region {
+        let _ = [1, 2];
+    }
+}
