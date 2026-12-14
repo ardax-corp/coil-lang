@@ -1,3 +1,4 @@
 // @expected E0119 — `#[memory(...)]` names one strategy.
+// @skip memory-arena about regions and strategy checks of a Counting program
 #[memory(Counting, NoFree)]
 fn main() {}

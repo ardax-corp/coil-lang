@@ -1,3 +1,4 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program (the interpreter keeps these tuples in heap objects)
 // An `Option` of a tuple crosses a direct call as its words (the tuple's
 // words and a `Some` flag) as a parameter as well as a result, when the
 // caller knows which it is (a `Some` of a fresh tuple, a `None`, another

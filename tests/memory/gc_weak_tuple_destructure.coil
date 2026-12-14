@@ -1,3 +1,4 @@
+// @skip memory-arena a weak clears when counts free its object; an Arena program frees at heap end
 // A tuple destructured with `let (a, b) = p` must not stay rooted once it and
 // its elements are rebound: a `collect` clears a weak to an element, at every
 // optimization level (#1651). At -O0, -O1 and -Og the destructuring reads the

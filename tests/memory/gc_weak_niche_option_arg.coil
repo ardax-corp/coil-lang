@@ -1,3 +1,4 @@
+// @skip memory-arena a weak clears when counts free its object; an Arena program frees at heap end
 // An `Option` of a heap type is niche-encoded: one word, the object or the
 // niche. Built straight into a call's argument, it must not keep its object
 // rooted after the call, at every optimization level (#1802).

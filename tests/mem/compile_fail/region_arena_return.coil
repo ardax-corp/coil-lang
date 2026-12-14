@@ -1,4 +1,5 @@
 // @expected E0416 — an arena region ends at its `}`, where what it made
+// @skip memory-arena about regions and strategy checks of a Counting program
 // is given back: nothing leaves it another way.
 fn first(Vec<int> xs) -> int {
     #[memory(Arena)]
