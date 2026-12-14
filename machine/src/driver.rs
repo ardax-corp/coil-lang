@@ -408,7 +408,7 @@ impl<'a> Driver<'a> {
                     // A pad that runs while a panic unwinds starts with
                     // `panicked` set: only a panic of the safepoint's own
                     // fails the call.
-                    let ((), fresh) = self.fresh_panic(crate::collect::safepoint);
+                    let ((), fresh) = crate::conservative::from_here(|| self.fresh_panic(crate::collect::safepoint));
                     self.rt.ffi_arg_roots.truncate(n);
                     if fresh {
                         return None;
@@ -893,7 +893,7 @@ impl<'a> Driver<'a> {
     unsafe fn host_collect(raw: *mut c_void, ctx: *mut NativeCtx) {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
-        d.rooted(ctx, crate::collect::safepoint);
+        crate::conservative::from_here(|| d.rooted(ctx, crate::collect::safepoint));
         // Native code charges no fuel, so a heap over its cap stops it here.
         if d.rt.heap_cap_hit {
             // SAFETY: the running call's context.

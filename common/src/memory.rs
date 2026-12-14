@@ -107,9 +107,10 @@ impl MemoryStrategy {
     }
 
     /// A collector runs, on allocation pressure and when asked
-    /// (`gc::collect`): the counting strategy's cycle collector.
+    /// (`gc::collect`): the counting strategy's cycle collector, the
+    /// tracing one's mark and sweep.
     pub fn collects(self) -> bool {
-        matches!(self, Self::Counting)
+        matches!(self, Self::Counting | Self::MarkSweep)
     }
 
     /// Objects no count change touches are the tracing collector's: born
