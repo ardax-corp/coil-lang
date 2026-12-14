@@ -2467,7 +2467,8 @@ impl Compiler {
         let frees = passes.frees() && self.opt_options.early_free && quiet && !self.hir_kept_splice_off.get();
         // A stream closes at the end of its local's scope at every level.
         let streams = if frees { None } else { crate::hir::effects::ProgramEffects::keep_streams(body.as_ref().unwrap_or(hir)) };
-        if body.is_none() && !frees && streams.is_none() {
+        let regions = crate::hir::effects::ProgramEffects::has_region(body.as_ref().unwrap_or(hir));
+        if body.is_none() && !frees && streams.is_none() && !regions {
             return Ok(None);
         }
         let fail = |reason, freed: bool| HirRewriteFail { reason, inlined: !spliced.is_empty(), freed };
@@ -2513,6 +2514,16 @@ impl Compiler {
             self.program_effects.early_frees(&self.checker, &module_path, module, at, &host, &slots)
         } else {
             streams
+        };
+        // The objects an arena region makes (memory strategy step 4c): a
+        // flag on each, which the plan does not read.
+        let freed = match regions {
+            true => {
+                let module_path = self.checker.current_module_name().to_string();
+                let at = freed.as_ref().or(body.as_ref()).unwrap_or(hir);
+                self.program_effects.region_makes(&self.checker, &module_path, module, at).or(freed)
+            }
+            false => freed,
         };
         if body.is_none() && freed.is_none() {
             return Ok(None);
@@ -11609,6 +11620,7 @@ impl Compiler {
                 let flag = self.hir_natural(hir, emit, args[1]).ok_or("cow-shape")?;
                 self.hir_check_value(hir, emit, args[1], &flag)
             }
+            HirKind::Builtin { op: Builtin::RegionEnter | Builtin::RegionExit, .. } => Ok(()),
             HirKind::Builtin { op: Builtin::FreeEarly { .. }, args } => match self.hir_natural(hir, emit, args[0]) {
                 Some(want @ Rep::Word(_)) => self.hir_check_value(hir, emit, args[0], &want),
                 _ => Err("free-shape"),

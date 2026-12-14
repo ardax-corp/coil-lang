@@ -127,6 +127,8 @@ pub struct Summary {
 mod escape;
 #[path = "early_free.rs"]
 mod early_free;
+#[path = "region.rs"]
+mod region;
 pub use early_free::Slots;
 #[path = "cow.rs"]
 pub mod cow;
@@ -549,6 +551,18 @@ impl ProgramEffects {
     ) -> Option<HirBody> {
         let lookup = |callee: &Callee, args: &[HirId]| self.call_summary(checker, module_path, body, callee, args);
         early_free::rewrite(checker, module, body, &lookup, host, slots)
+    }
+
+    /// `body` with the objects its arena regions make flagged
+    /// ([`region`]), when it flags any.
+    pub fn region_makes(&self, checker: &Checker, module_path: &str, module: &HirModule, body: &HirBody) -> Option<HirBody> {
+        let lookup = |callee: &Callee, args: &[HirId]| self.call_summary(checker, module_path, body, callee, args);
+        region::mark(module, body, &lookup)
+    }
+
+    /// Whether `body` opens an arena region.
+    pub fn has_region(body: &HirBody) -> bool {
+        body.exprs.iter().any(|e| matches!(e.kind, HirKind::Builtin { op: Builtin::RegionEnter, .. }))
     }
 
     /// `body` with a free at the end of each `Stream` local's scope, for a
@@ -3023,6 +3037,8 @@ impl Cx<'_> {
                 Builtin::Panic { .. } => self.note_hidden(w, id, EffectFlags::UNKNOWN, || "may panic".into()),
                 Builtin::TypeOf | Builtin::Done | Builtin::Default | Builtin::Retype | Builtin::Stringify { .. } | Builtin::Relayout | Builtin::FreeEarly { .. } | Builtin::Cow { .. } | Builtin::CowPin | Builtin::CowUnpin => {}
                 Builtin::Print => self.note(w, id, EffectFlags::WRITE, || "prints".into()),
+                // The heap's region state: nothing moves across it.
+                Builtin::RegionEnter | Builtin::RegionExit => self.note(w, id, EffectFlags::HOST, || "opens or closes a memory region".into()),
             },
             // Workers of a parallel region have no statics, and another
             // call may change one (coil-lang#793).
