@@ -97,6 +97,10 @@ pub const PRELUDE_NUM_MODULE: &str = "prelude::num";
 /// `--allow-memory`.
 pub const MEM_RAW_MODULE: &str = "mem::raw";
 
+/// The counting strategy's slow paths (step 3): what its inline hooks
+/// call for an object they cannot count in place. Gated as `mem::raw`.
+pub const MEM_COUNTING_MODULE: &str = "mem::counting";
+
 /// Prelude callables exported from virtual modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreludeFn {
@@ -1024,6 +1028,16 @@ impl VirtualModules {
                 ("cas64", common::MEM_CAS64_NATIVE),
                 ("fetch_add64", common::MEM_FETCH_ADD64_NATIVE),
                 ("copy", common::MEM_COPY_NATIVE),
+                ("heap", common::MEM_HEAP_NATIVE),
+                ("shares", common::MEM_SHARES_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            MEM_COUNTING_MODULE,
+            host_exports(&[
+                ("count_shared", common::MEM_COUNT_SHARED_NATIVE),
+                ("release_last", common::MEM_RELEASE_LAST_NATIVE),
             ]),
         );
 

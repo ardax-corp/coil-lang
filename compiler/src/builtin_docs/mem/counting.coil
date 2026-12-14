@@ -1,0 +1,16 @@
+// Doc stubs for the builtin `mem::counting` module (hover docs; never
+// compiled).
+//
+// The slow paths of the counting strategy (`mem::rc`, the default): its
+// inline hooks count an object's owners in its header and call these only
+// for what they cannot do in place (docs/internals/memory-strategy.md,
+// step 3). A module that names `mem::counting` needs `--allow-memory`.
+
+/// Count an owner of `word`, an object another heap may name, atomically:
+/// `dec` 0 gains one, 1 loses one, and a last owner goes back to the heap
+/// that made the object.
+fn count_shared(int word, int dec) {}
+
+/// Release `word`, whose last owner this was: its words lose their owner
+/// and its slot is freed. A `drop` it owes runs at the next safepoint.
+fn release_last(int word) {}
