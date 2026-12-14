@@ -150,8 +150,15 @@ the default build stays identical to `main` until a program picks another strate
      The emitted code is the same as 3c's: on callgrind the realistic
      suite is within -0.07% to +0.08% of 3c, and the corpus passes the
      same, from a code image too.
-   - 3e. The cycle collector as the strategy's: its entry points behind
-     the strategy, so a strategy that counts nothing has none.
+   - 3e. Done: the collector is the strategy's. The core runtime's
+     collection points (`gc::collect`, a heap over its cap, allocation
+     pressure at a safepoint) run the program's strategy's collector
+     (`collect.rs`, `strategy_collect`): the counting strategy's cycle
+     collector, whose pass over the roots now lives with it
+     (`memory/counting/collector.rs`), and none under `NoFree`, which
+     also has no pressure check due (`MemoryStrategy::collects`). The
+     root walk (`for_each_root`) stays core, for the tracing collector of
+     step 5. The arena (4) and mark-sweep (5) add their arms there.
    The MIR interpreter counts through the runtime (`coil_native_rc`); it
    moves to the hooks with wasm. wasm's inline counts
    (`rc_inline`, a 32-bit layout) are rewritten as hooks once `layout`
