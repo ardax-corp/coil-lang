@@ -100,6 +100,15 @@ cell() {
     # program whose output depends on time or scheduling, and
     # `// @xfail auto-par #issue` lists a known difference.
     auto-par) python3 scripts/auto_par_diff.py --bin harness-bin -- $FLAGS ;;
+    # Every corpus in a program of the `Arena` strategy
+    # (`docs/internals/memory-strategy.md`): only resource objects are
+    # counted and the rest goes at heap end. A file about counting
+    # (weaks, frees, the cycle collector) says why on its
+    # `// @skip memory-arena <why>` line.
+    memory-arena)
+      for engine in native mir; do
+        $run -- --engine $engine --memory arena --cell memory-arena $FLAGS
+      done ;;
     clone-budget-0)
       for engine in native mir; do
         $run -- --engine $engine --clone-budget 0 --cell clone-budget-0 $FLAGS

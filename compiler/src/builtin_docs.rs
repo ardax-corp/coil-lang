@@ -18,6 +18,7 @@ pub const MODULE_SOURCES: &[(&str, &str)] = &[
     ("prelude::num", include_str!("builtin_docs/prelude/num.coil")),
     ("mem::raw", include_str!("builtin_docs/mem/raw.coil")),
     ("mem::counting", include_str!("builtin_docs/mem/counting.coil")),
+    ("mem::region", include_str!("builtin_docs/mem/region.coil")),
     ("io", include_str!("builtin_docs/io.coil")),
     ("io::fs", include_str!("builtin_docs/io/fs.coil")),
     ("io::tty", include_str!("builtin_docs/io/tty.coil")),

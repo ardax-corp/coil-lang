@@ -1,3 +1,4 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program
 // Typed inlining clears a spliced callee's heap locals after the splicing
 // statement. A body lowered straight to MIR zeroes their frame words too,
 // so a collection right after frees the callee's objects (and runs the

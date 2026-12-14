@@ -1,3 +1,4 @@
+// @skip memory-arena a weak clears when counts free its object; an Arena program frees at heap end
 // An object passed straight to a call, with no binding, must not stay rooted
 // by the register the call's argument was set up in: once the call returns
 // and nothing else holds it, a `collect` clears a weak to it, at every

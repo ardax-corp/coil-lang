@@ -1,3 +1,4 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program
 // A generator suspended at a `yield` keeps its frame's objects on its own
 // stack. Once nothing can resume it, those objects go too: when its last
 // owner lets go, and when it only lives in a cycle through what it holds.

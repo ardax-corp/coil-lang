@@ -242,6 +242,31 @@ the default build stays identical to `main` until a program picks another strate
        hook (its allocations stay counted today, unless HIR inlining
        brought them into the region); count operations on region objects
        elided where the compiler knows the word is one.
-   - 4e. A `memory-arena` harness cell, dashboard numbers, docs.
+   - 4e. Done. The `memory-arena` cell of opt-in CI
+     (`scripts/ci_harness.sh memory-arena`) runs every corpus with
+     `--memory arena` on native code and the MIR interpreter. A file about
+     counting is kept out by its `// @skip memory-arena <why>` line: weaks
+     that clear when counts free their object, heap growth checks, the cycle
+     collector, and drop classes held by an uncounted object (they drop at
+     heap end). The rest passes as under `Counting`.
+     Numbers, `-O aggressive --auto-par off`, `Arena` against `Counting`
+     (instructions under callgrind on the small inputs; best of three wall
+     times and peak RSS on the dashboard inputs):
+
+     | Bench | Instructions | Wall | Peak RSS |
+     |-------|-------------:|-----:|---------:|
+     | binary_trees | -18.8% | 0.22 -> 0.41 s | 9 -> 400 MiB |
+     | hashmap | -1.4% | 0.22 -> 0.19 s | 67 -> 67 MiB |
+     | strings | +0.4% | 0.17 -> 0.20 s | 96 -> 208 MiB |
+     | word_freq | +1.0% | 0.31 -> 0.31 s | 73 -> 176 MiB |
+     | object_walk | -22.2% | 0.33 -> 0.21 s | 82 -> 74 MiB |
+     | json_walk | -14.9% | 0.78 -> 0.66 s | 329 -> 364 MiB |
+     | csv_group | -4.1% | 0.44 -> 0.30 s | 177 -> 191 MiB |
+     | logparse | -3.0% | 0.53 -> 0.87 s | 68 -> 534 MiB |
+
+     A program that keeps what it makes runs faster as an arena; one that
+     makes garbage in a loop pays in memory, and the page faults of that
+     memory cost more wall time than the counts saved. That is what a
+     region inside a `Counting` program is for.
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
 6. Tooling and docs.

@@ -1438,7 +1438,9 @@ mod tests {
         assert_eq!(names.get(269).map(String::as_str), Some(common::MEM_LOAD8_NATIVE));
         assert_eq!(names.get(279).map(String::as_str), Some(common::MEM_COPY_NATIVE));
         assert_eq!(names.get(283).map(String::as_str), Some(common::MEM_RELEASE_LAST_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::MEM_LAYOUT_NATIVE));
+        assert_eq!(names.get(286).map(String::as_str), Some(common::MEM_LAYOUT_NATIVE));
+        assert_eq!(names.get(287).map(String::as_str), Some(common::MEM_REGION_ENTER_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::MEM_REGION_REFILL_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1947,7 +1949,7 @@ mod tests {
             registrations.get(end + 144).map(|(n, _)| n.as_str()),
             Some(common::MEM_HEAP_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 151);
+        assert_eq!(registrations.len(), end + 154);
     }
 
     #[test]

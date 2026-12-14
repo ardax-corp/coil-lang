@@ -1,3 +1,4 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program (the interpreter keeps the forwarded object in a heap frame)
 use tests::assert;
 use gc::collect;
 

@@ -1,3 +1,4 @@
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program
 // A `Result` of a tuple whose `Err` is a heap word crosses a direct call
 // as its words: the `Ok` tuple's words, the `Err` payload in a word it
 // shares with one of them, and an `Ok` flag. As a parameter and a result,
