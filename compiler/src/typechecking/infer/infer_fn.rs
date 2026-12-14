@@ -280,12 +280,15 @@ impl Checker {
         let prev_statics = std::mem::take(&mut self.lambda_rebound_statics);
         let import_rebinds = self.snapshot_file_level_imports(&mut uncaptured, range.clone());
 
-        let const_caps: Vec<bool> = cap_bindings.iter().map(|(n, _)| self.env.is_const(n)).collect();
+        let capture_info: Vec<_> = cap_bindings.iter().map(|(n, _)| (self.env.is_const(n), self.copy_job(n))).collect();
         let saved_frames = self.env.take_and_isolate();
         let prev_uncaptured = self.lambda_uncaptured_outer.replace(uncaptured);
         self.rebind_file_level_imports(import_rebinds);
-        for ((n, ty), is_const) in cap_bindings.iter().zip(const_caps) {
+        for ((n, ty), (is_const, job)) in cap_bindings.iter().zip(capture_info) {
             self.env.insert_top(n.clone(), Scheme::mono(ty.clone()));
+            if let Some(job) = job {
+                *self.env.closure_job_mut(n).unwrap() = Some(job);
+            }
             if is_const {
                 self.env.mark_top_const(n);
             }

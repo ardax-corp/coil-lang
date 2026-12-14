@@ -30,6 +30,7 @@ use crate::typechecking::subst::apply_ty_prune;
 use crate::typechecking::ty::{Scheme, Ty, TyVarId};
 
 use super::Checker;
+use crate::typechecking::env::ClosureJob;
 use super::send_sync::ThreadProp;
 
 /// What a requirement asks of a type.
@@ -52,6 +53,7 @@ pub(in crate::typechecking::infer) enum UseKind {
     SpawnResult,
     /// A spawned closure's `use` capture.
     SpawnCapture(String),
+    JobCapture(String),
     /// A `signal::on` / `on_each` handler's `use` capture: the handler runs
     /// on the runtime's signal thread.
     SignalCapture(String),
@@ -68,13 +70,29 @@ impl UseKind {
     pub(super) fn generic_does(&self) -> &'static str {
         match self {
             Self::Weak => "calls `weak()` on it",
-            Self::SpawnArg | Self::SpawnCapture(_) | Self::SignalCapture(_) => "hands it to another thread",
+            Self::SpawnArg | Self::SpawnCapture(_) | Self::JobCapture(_) | Self::SignalCapture(_) => "hands it to another thread",
             Self::SpawnResult => "returns it from another thread",
             Self::Sent(_) => "sends it on a channel",
             Self::Locked(_) => "puts it in a lock",
             Self::Bound => "declares the bound",
         }
     }
+}
+
+/// Resolve names when the closure is created, but require Send only
+/// if the closure crosses a thread boundary. An edge always points to
+/// an earlier binding, including when a new local shadows a capture.
+#[derive(Clone)]
+pub(super) enum Capture {
+    Value(String, Ty),
+    Job(ClosureJob),
+}
+
+#[derive(Clone)]
+struct Job {
+    captures: Vec<Capture>,
+    transferred: bool,
+    reassigned: bool,
 }
 
 /// Requirement checks of the module being checked, plus the requirements
@@ -94,6 +112,7 @@ pub(in crate::typechecking::infer) struct ParamRequirements {
     /// Enclosing functions of the recorded sites; `stack` indexes into it.
     fns: Vec<FnCtx>,
     stack: Vec<usize>,
+    jobs: Vec<Job>,
     uses: Vec<Use>,
     insts: Vec<Inst>,
     /// The expression being inferred, which a scheme instantiation is for.
@@ -146,8 +165,45 @@ impl ParamRequirements {
     pub(super) fn clear_module(&mut self) {
         self.fns.clear();
         self.stack.clear();
+        self.jobs.clear();
         self.uses.clear();
         self.insts.clear();
+    }
+
+    pub(super) fn job(&mut self, captures: Vec<Capture>) -> ClosureJob {
+        let id = ClosureJob(self.jobs.len());
+        self.jobs.push(Job { captures, transferred: false, reassigned: false });
+        id
+    }
+
+    /// A reassignment invalidates aliases as well as direct transfers.
+    pub(super) fn reassign_job(&mut self, id: ClosureJob) -> bool {
+        let job = &mut self.jobs[id.0];
+        job.reassigned = true;
+        job.transferred
+    }
+
+    pub(super) fn transfer_job(&mut self, root: ClosureJob, range: &Range<usize>) -> bool {
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let job = &mut self.jobs[id.0];
+            if job.reassigned {
+                return false;
+            }
+            if job.transferred {
+                continue;
+            }
+            job.transferred = true;
+            for capture in std::mem::take(&mut job.captures) {
+                match capture {
+                    Capture::Job(child) => pending.push(child),
+                    Capture::Value(name, ty) => {
+                        self.record_use(Prop::Thread(ThreadProp::Send), UseKind::JobCapture(name), ty, range.clone());
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn enter_fn(&mut self, own_params: Vec<TyVarId>, fun_ty: Ty) {

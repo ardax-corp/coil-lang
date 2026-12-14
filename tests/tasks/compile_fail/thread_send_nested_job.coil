@@ -1,0 +1,13 @@
+// @expected E0119 — an alias of a nested closure retains the original capture types.
+use thread::{channel, send};
+use gc::root;
+
+fn main() {
+    let (tx, rx) = channel()?;
+    let r = root("x");
+    let inner = fn (int x) use (r) => x;
+    let outer = fn (int x) use (inner) => inner(x) + 1;
+    let job = outer;
+    let r = 1;
+    let _ = send(tx, job);
+}

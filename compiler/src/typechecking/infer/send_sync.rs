@@ -85,7 +85,7 @@ impl NotThreadSafeWhy {
     pub fn help(self, prop: ThreadProp) -> &'static str {
         match (self, prop) {
             (Self::Resource, _) => "streams, coroutines, thread handles, libraries, `gc::Weak`, `gc::Root` and FFI pointers belong to the thread that made them",
-            (Self::Function, _) => "pass a captureless closure or a non-generic, fixed-arity top-level function to `send`, `try_send` or `spawn`",
+            (Self::Function, _) => "pass a fixed-arity closure with sendable, by-value captures or a non-generic top-level function to `send`, `try_send` or `spawn`",
             (Self::MutableIdentity, ThreadProp::Send) => {
                 "an instance of a `shared`, `view` or `drop` class is one identity: sending it would let two threads write it. Make every field `readonly`, or hold the mutable state in a `Mutex`"
             }
@@ -256,6 +256,9 @@ impl Checker {
             UseKind::SpawnArg => format!("spawn argument type `{shown}` is not `{name}`{detail}, so it cannot cross threads"),
             UseKind::SpawnResult => {
                 format!("the spawned function's result type `{shown}` is not `{name}`{detail}, so it cannot cross threads")
+            }
+            UseKind::JobCapture(cap) => {
+                format!("job capture `{cap}` of type `{shown}` is not `{name}`{detail}, so it cannot cross threads")
             }
             UseKind::SpawnCapture(cap) => {
                 format!("spawn closure capture `{cap}` of type `{shown}` is not `{name}`{detail}, so it cannot cross threads")

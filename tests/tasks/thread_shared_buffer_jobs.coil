@@ -1,0 +1,35 @@
+use tests::assert;
+use thread::{channel, send, recv, spawn, join, Receiver, ChannelError, SharedBuffer};
+
+fn worker(Receiver<fn(int) -> int> jobs) -> Result<int, ChannelError> {
+    let count = 0;
+    while count < 10 {
+        let job = recv(jobs)?;
+        let _ = job(count);
+        count += 1;
+    }
+    return count;
+}
+
+test("a worker reuses a shared buffer across ten closures") {
+    let (tx, rx) = channel()?;
+    let t = spawn(worker, rx)?;
+    let b: SharedBuffer<int> = SharedBuffer::new(10);
+    let i = 0;
+    while i < 10 {
+        send(
+            tx,
+            fn (int x) use (b, i) {
+                b.set(x, i * 2);
+                return x;
+            },
+        )?;
+        i += 1;
+    }
+    assert!((join(t)?)? == 10);
+    i = 0;
+    while i < 10 {
+        assert!(b.get(i) == i * 2);
+        i += 1;
+    }
+}

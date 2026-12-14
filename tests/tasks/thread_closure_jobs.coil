@@ -79,3 +79,17 @@ test("a job can capture another checked closure") {
     let job = recv(rx)?;
     assert!(job(16) == 42);
 }
+
+test("a worker can pass a captured job on to a channel") {
+    let a = 35;
+    let add = fn (int x) use (a) => x + a;
+    let alias = add;
+    let (tx, rx) = channel()?;
+    let t = spawn(fn () use (tx, alias) {
+        let _ = send(tx, alias);
+        return 0;
+    })?;
+    assert!(join(t)? == 0);
+    let received = recv(rx)?;
+    assert!(received(7) == 42);
+}
