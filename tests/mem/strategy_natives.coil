@@ -1,14 +1,26 @@
-// `mem::raw::heap()` (memory strategies, step 3a): the running heap's
-// address, which a strategy's hooks read the heap's slab span through (at
-// `common::memory_layout::HEAP_SLAB_LO` and `HEAP_SLAB_HI`).
+// The strategy natives (memory strategies, step 3): `mem::raw::heap()`,
+// the running heap's address, which a strategy's hooks read the heap's
+// slab span through (at `common::memory_layout::HEAP_SLAB_LO` and
+// `HEAP_SLAB_HI`), and the counting strategy's `counters()` and `bumps()`,
+// which its `alloc` hook reads and bumps (`COUNTS_GATE` at 0).
 // @needs word64
 // @flags --allow-memory
 use tests::assert;
-use mem::raw::{heap, load64};
+use mem::raw::heap;
+use mem::raw::load64;
+use mem::counting::counters;
+use mem::counting::bumps;
 
 test("the running heap has an address and a span") {
     let h = heap();
     assert!(h != 0);
     let lo = load64(h + 424);
     assert!(lo != 0 && lo <= load64(h + 432));
+}
+
+test("the heap's counters and nursery cursors have addresses") {
+    let c = counters();
+    assert!(c != 0 && bumps() != 0);
+    // The gate is a flag.
+    assert!(load64(c) == 0 || load64(c) == 1);
 }

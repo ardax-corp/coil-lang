@@ -663,6 +663,14 @@ host_natives! {
     /// strategy's slow path for an object's last owner: it is released
     /// (a `drop` it owes runs at the next safepoint).
     283 "mem_release_last" (1) HEAP_R, NO_CAP => MEM_RELEASE_LAST_ID, MEM_RELEASE_LAST_NATIVE;
+    /// `mem::counting::counters()` (archive 8.63): the address of the
+    /// running heap's allocation counters (`common::memory_layout`'s
+    /// `COUNTS_*`), `0` where none runs Coil code. The `alloc` hook reads
+    /// its gate and adds what it allocates there.
+    284 "mem_counters" (0) HOST, NO_CAP, LEAF => MEM_COUNTERS_ID, MEM_COUNTERS_NATIVE;
+    /// `mem::counting::bumps()` (archive 8.63): the address of the running
+    /// heap's nursery cursors, one per young size class (`BUMP_*`).
+    285 "mem_bumps" (0) HOST, NO_CAP, LEAF => MEM_BUMPS_ID, MEM_BUMPS_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -806,7 +814,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 284);
+    assert!(HOST_NATIVES.len() == 286);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

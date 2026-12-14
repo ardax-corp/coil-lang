@@ -1086,12 +1086,13 @@ struct Plan {
     /// those to the runtime's atomic ones, and the object test takes words
     /// in the published heaps' span too. Without one neither test is made.
     shares: bool,
-    /// The counting hooks written in Coil (`mem_rc::retain`, `release`;
-    /// memory strategies step 3): each count change of a word that is an
-    /// object or null is their body emitted in place ([`Lower::emit_hook`]).
+    /// The counting hooks written in Coil (`mem_rc::retain`, `release`,
+    /// `alloc`; memory strategies step 3): each count change of a word
+    /// that is an object or null, and each young object native code makes,
+    /// is their body emitted in place ([`Lower::emit_hook`]).
     /// The program carries them; bodies that carry none (a hand-built
     /// test's) take [`embedded_hooks`].
-    hooks: [MirFunc; 2],
+    hooks: [MirFunc; 3],
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -2003,7 +2004,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     let shares = may_share(bodies);
     let hook = |name: &str| bodies.iter().find(|b| b.name == name).map(|b| b.mir.clone());
     let hooks = match compiler::macros::MEM_RC_HOOKS.map(hook) {
-        [Some(retain), Some(release)] => [retain, release],
+        [Some(retain), Some(release), Some(alloc)] => [retain, release, alloc],
         _ => embedded_hooks().clone(),
     };
     Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks }
@@ -2013,12 +2014,14 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
 const RETAIN: usize = 0;
 /// [`Plan::hooks`]' decrement hook.
 const RELEASE: usize = 1;
+/// [`Plan::hooks`]' young allocation hook.
+const ALLOC: usize = 2;
 
 /// The embedded counting hooks (`mem_rc`), compiled once, for bodies that
 /// carry none: a program's compile keeps them (memory strategies, step 3),
 /// a hand-built body has none.
-fn embedded_hooks() -> &'static [MirFunc; 2] {
-    static HOOKS: std::sync::OnceLock<[MirFunc; 2]> = std::sync::OnceLock::new();
+fn embedded_hooks() -> &'static [MirFunc; 3] {
+    static HOOKS: std::sync::OnceLock<[MirFunc; 3]> = std::sync::OnceLock::new();
     HOOKS.get_or_init(|| {
         let bodies = compiler::native_mir::without_native_capture(|| {
             compiler::native_mir::start_native_capture();
@@ -4323,7 +4326,7 @@ fn raw_mem_op(native_id: u16, args: usize) -> bool {
         common::MEM_LOAD8_ID | common::MEM_LOAD16_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID => args == 1,
         common::MEM_STORE8_ID | common::MEM_STORE16_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID => args == 2,
         common::MEM_CAS64_ID => args == 3,
-        common::MEM_HEAP_ID | common::MEM_SHARES_ID => args == 0,
+        common::MEM_HEAP_ID | common::MEM_SHARES_ID | common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => args == 0,
         common::MEM_COUNT_SHARED_ID => args == 2,
         common::MEM_RELEASE_LAST_ID => args == 1,
         _ => false,
@@ -10465,30 +10468,26 @@ impl<'a> Lower<'a> {
     }
 
     /// The words of `vs` in a new stack slot, in order; its address.
-    /// Inline allocation of `obj` (`machine::native::inline_object`): with
-    /// the heap's gate open (and, for an instance, no `drop` on its type)
-    /// and room in its nursery chunk, bump the class's cursor, write the
-    /// slot's image with `words` in place and count the object, then jump
-    /// to `join` with its address. Otherwise the code after this (the
-    /// current block, on return) calls the helper, which refills.
+    /// Inline allocation of `obj` (`machine::native::inline_object`): a
+    /// slot `RcReuse` kept, or one the strategy's `alloc` hook gives (with
+    /// the heap's gate open, for an instance no `drop` on its type, and
+    /// room in the class's chunk or a slot freed early), then the slot's
+    /// image with `words` in place, and a jump to `join` with its address.
+    /// Otherwise the code after this (the current block, on return) calls
+    /// the helper, which refills.
     #[allow(clippy::too_many_arguments)]
     fn inline_alloc(&mut self, f: &MirFunc, obj: &machine::native::InlineObject, kind: MirAllocKind, words: &[ValueId], extra: u64, join: Block, reuse: Option<cranelift_codegen::ir::Value>, owned: u32, born: bool) {
-        use machine::native::{
-            BUMP_BYTES, BUMP_END, BUMP_FREE, BUMP_FREE_LINK, BUMP_NEXT, COUNTS_ALLOC_BYTES, COUNTS_FIN_LEN, COUNTS_FIN_WORDS, COUNTS_INLINE_GATE,
-            COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS,
-        };
+        use machine::native::{COUNTS_ALLOC_BYTES, COUNTS_FIN_LEN, COUNTS_FIN_WORDS, COUNTS_INLINE_GATE, NATIVE_CTX_ALLOC_COUNTS};
         let mem = MemFlagsData::trusted();
         let slow = self.b.create_block();
         let bump = self.b.create_block();
         let fast = self.b.create_block();
-        let cx = self.cx();
-        let counts = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_COUNTS);
-        let gate = self.b.ins().load(types::I64, mem, counts, COUNTS_INLINE_GATE);
         self.b.append_block_param(fast, types::I64);
         // A type with a `drop` stays out of the nursery: the helper
         // allocates it old and lists it. Jumps to `ok` (with `args`) when
         // the inline allocation may go on.
-        let young_ok = |this: &mut Self, ok: Block, args: &[cranelift_codegen::ir::BlockArg]| {
+        let young_ok = |this: &mut Self, counts: cranelift_codegen::ir::Value, ok: Block, args: &[cranelift_codegen::ir::BlockArg]| {
+            let gate = this.b.ins().load(types::I64, mem, counts, COUNTS_INLINE_GATE);
             let MirAllocKind::Object { type_id, .. } = kind else {
                 this.b.ins().brif(gate, ok, args, slow, &[]);
                 return;
@@ -10520,44 +10519,32 @@ impl<'a> Lower<'a> {
             let (kept, take, fresh) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
             self.b.ins().brif(slot, kept, &[], fresh, &[]);
             self.b.switch_to_block(kept);
-            young_ok(self, take, &[]);
-            // The placeholder the slot holds goes (`Heap::hold_slot`): the
-            // new object is counted in below.
+            let cx = self.cx();
+            let counts = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_COUNTS);
+            young_ok(self, counts, take, &[]);
+            // The new object takes the place of the placeholder the slot
+            // holds (`Heap::hold_slot`): one object still, of its size.
             self.b.switch_to_block(take);
-            for (off, by) in [(COUNTS_ALLOC_BYTES, machine::Heap::HELD_SLOT_BYTES as i64), (COUNTS_LIVE_COUNT, 1)] {
-                let c = self.b.ins().load(types::I64, mem, counts, off);
-                let c = self.b.ins().iadd_imm_s(c, -by);
-                self.b.ins().store(mem, c, counts, off);
-            }
+            let c = self.b.ins().load(types::I64, mem, counts, COUNTS_ALLOC_BYTES);
+            let c = self.b.ins().iadd_imm_s(c, i64::from(obj.size) - machine::Heap::HELD_SLOT_BYTES as i64);
+            self.b.ins().store(mem, c, counts, COUNTS_ALLOC_BYTES);
             self.b.ins().jump(fast, &[slot.into()]);
             self.b.switch_to_block(fresh);
         }
-        young_ok(self, bump, &[]);
+        // A fresh slot: the strategy's `alloc` hook, which counts it
+        // allocated, or the helper.
+        self.b.ins().jump(bump, &[]);
         self.b.switch_to_block(bump);
-        let cx = self.cx();
-        let bumps = self.b.ins().load(types::I64, mem, cx, NATIVE_CTX_ALLOC_BUMPS);
-        let cursor = self.b.ins().iadd_imm_s(bumps, i64::from(obj.class) * i64::from(BUMP_BYTES));
-        // The bump pointer first; when its chunk is spent, a slot freed
-        // early since the last minor (#2881), else the helper. Programs that
-        // free nothing pay no extra load on the fast path.
-        let at = self.b.ins().load(types::I64, mem, cursor, BUMP_NEXT);
-        let end = self.b.ins().load(types::I64, mem, cursor, BUMP_END);
-        let next = self.b.ins().iadd_imm_s(at, i64::from(obj.slot));
-        let fits = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, next, end);
-        let bumped = self.b.create_block();
-        let spent = self.b.create_block();
-        self.b.ins().brif(fits, bumped, &[], spent, &[]);
-        self.b.switch_to_block(bumped);
-        self.b.ins().store(mem, next, cursor, BUMP_NEXT);
+        let type_id = match kind {
+            MirAllocKind::Object { type_id, .. } => i64::from(type_id),
+            _ => -1,
+        };
+        let hook_args: Vec<_> = [i64::from(obj.class), i64::from(obj.slot), i64::from(obj.size), type_id]
+            .into_iter()
+            .map(|k| (self.b.ins().iconst(types::I64, k), Some(k)))
+            .collect();
+        let at = self.emit_hook_with(ALLOC, &hook_args, Some(slow)).expect("`alloc` returns the slot");
         self.b.ins().jump(fast, &[at.into()]);
-        self.b.switch_to_block(spent);
-        let free = self.b.ins().load(types::I64, mem, cursor, BUMP_FREE);
-        let reuse = self.b.create_block();
-        self.b.ins().brif(free, reuse, &[], slow, &[]);
-        self.b.switch_to_block(reuse);
-        let link = self.b.ins().load(types::I64, mem, free, BUMP_FREE_LINK);
-        self.b.ins().store(mem, link, cursor, BUMP_FREE);
-        self.b.ins().jump(fast, &[free.into()]);
         self.b.switch_to_block(fast);
         let at = self.b.block_params(fast)[0];
         let first = obj.words_at as usize;
@@ -10604,11 +10591,6 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(done);
                 }
             }
-        }
-        for (off, by) in [(COUNTS_ALLOC_BYTES, i64::from(obj.size)), (COUNTS_LIVE_COUNT, 1)] {
-            let c = self.b.ins().load(types::I64, mem, counts, off);
-            let c = self.b.ins().iadd_imm_s(c, by);
-            self.b.ins().store(mem, c, counts, off);
         }
         self.b.ins().jump(join, &[at.into()]);
         self.b.switch_to_block(slow);
@@ -12431,6 +12413,13 @@ impl<'a> Lower<'a> {
                 self.set(f, dest, shares);
                 return;
             }
+            common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => {
+                let at = if native_id == common::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
+                let cx = self.cx();
+                let x = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, at);
+                self.set(f, dest, x);
+                return;
+            }
             common::MEM_COUNT_SHARED_ID => {
                 let cx = self.cx();
                 self.b.ins().call(self.rc, &[cx, ops[0], ops[1]]);
@@ -13337,9 +13326,23 @@ impl<'a> Lower<'a> {
     /// one) goes one way, and a block that calls a slow path is cold.
     /// Leaves the builder after it.
     fn emit_hook(&mut self, which: usize, s: cranelift_codegen::ir::Value) {
+        self.emit_hook_with(which, &[(s, None)], None);
+    }
+
+    /// [`Self::emit_hook`] with arguments `args` (each with its value when
+    /// it is a constant, so branches on it go one way): its result, when
+    /// it has one. A `return 0` goes to `zero` when one is given (the
+    /// caller's slow path), with no test after the hook.
+    fn emit_hook_with(&mut self, which: usize, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
         let hook = &self.plan.hooks[which];
         let t = MemFlagsData::trusted();
         let join = self.b.create_block();
+        // The `alloc` hook's address; the count hooks return nothing (a
+        // unit, which MIR returns as a word nobody reads).
+        let ret = which == ALLOC;
+        if ret {
+            self.b.append_block_param(join, types::I64);
+        }
         let blocks: HashMap<BlockId, Block> = hook.blocks.iter().map(|bb| (bb.id, self.b.create_block())).collect();
         // A block's phis are its parameters, in order.
         let mut phis: HashMap<BlockId, Vec<HookPhi>> = HashMap::default();
@@ -13355,7 +13358,13 @@ impl<'a> Lower<'a> {
         let mut known: HashMap<ValueId, i64> = HashMap::default();
         // A compare's own result, and whether a `Not` of it is wanted.
         let mut flags: HashMap<ValueId, (cranelift_codegen::ir::Value, bool)> = HashMap::default();
-        vals.insert(hook.params[0], s);
+        assert_eq!(hook.params.len(), args.len(), "hook {}: arguments", hook.name);
+        for (&p, &(a, k)) in hook.params.iter().zip(args) {
+            vals.insert(p, a);
+            if let Some(k) = k {
+                known.insert(p, k);
+            }
+        }
         self.b.ins().jump(blocks[&hook.entry], &[]);
         let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID;
         for bb in &hook.blocks {
@@ -13370,7 +13379,8 @@ impl<'a> Lower<'a> {
             for inst in &bb.insts {
                 let v = |id: &ValueId| *vals.get(id).unwrap_or_else(|| panic!("hook {}: {id:?} has no value", hook.name));
                 let out = match inst {
-                    MirInst::Phi { .. } => continue,
+                    // A coverage probe: the hooks are no program's lines.
+                    MirInst::Phi { .. } | MirInst::Probe { .. } => continue,
                     MirInst::Const { dest, c } => {
                         let k = match *c {
                             MirConst::I64(k) => k,
@@ -13382,6 +13392,19 @@ impl<'a> Lower<'a> {
                     }
                     MirInst::Bin { dest, op, ty: MirTy::I64 | MirTy::Bool, lhs, rhs } => {
                         let (l, r) = (v(lhs), v(rhs));
+                        if let (Some(&a), Some(&b)) = (known.get(lhs), known.get(rhs)) {
+                            let k = match op {
+                                MirBinOp::BitAnd => Some(a & b),
+                                MirBinOp::BitOr => Some(a | b),
+                                MirBinOp::Xor => Some(a ^ b),
+                                MirBinOp::Shl => Some(a.wrapping_shl(b as u32)),
+                                MirBinOp::Shr => Some(a.wrapping_shr(b as u32)),
+                                _ => None,
+                            };
+                            if let Some(k) = k {
+                                known.insert(*dest, k);
+                            }
+                        }
                         let x = match op {
                             MirBinOp::BitAnd => self.b.ins().band(l, r),
                             MirBinOp::BitOr => self.b.ins().bor(l, r),
@@ -13405,6 +13428,21 @@ impl<'a> Lower<'a> {
                             MirCmpOp::UGt => IntCC::UnsignedGreaterThan,
                             MirCmpOp::UGe => IntCC::UnsignedGreaterThanOrEqual,
                         };
+                        if let (Some(&a), Some(&b)) = (known.get(lhs), known.get(rhs)) {
+                            let k = match op {
+                                MirCmpOp::Lt => a < b,
+                                MirCmpOp::Le => a <= b,
+                                MirCmpOp::Gt => a > b,
+                                MirCmpOp::Ge => a >= b,
+                                MirCmpOp::Eq => a == b,
+                                MirCmpOp::Ne => a != b,
+                                MirCmpOp::ULt => (a as u64) < (b as u64),
+                                MirCmpOp::ULe => (a as u64) <= (b as u64),
+                                MirCmpOp::UGt => (a as u64) > (b as u64),
+                                MirCmpOp::UGe => (a as u64) >= (b as u64),
+                            };
+                            known.insert(*dest, i64::from(k));
+                        }
                         let c = self.b.ins().icmp(cc, v(lhs), v(rhs));
                         // A branch on it takes the compare itself, which
                         // the backend fuses with the jump.
@@ -13452,8 +13490,26 @@ impl<'a> Lower<'a> {
                                 self.b.ins().store(t, a[1], a[0], 0);
                                 unit(self)
                             }
-                            common::NUM_WRAPPING_ADD_ID => self.b.ins().iadd(a[0], a[1]),
-                            common::NUM_WRAPPING_SUB_ID => self.b.ins().isub(a[0], a[1]),
+                            common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID => {
+                                if let (Some(&x), Some(&y)) = (known.get(&args[0]), known.get(&args[1])) {
+                                    let k = match *native_id {
+                                        common::NUM_WRAPPING_ADD_ID => x.wrapping_add(y),
+                                        common::NUM_WRAPPING_SUB_ID => x.wrapping_sub(y),
+                                        _ => x.wrapping_mul(y),
+                                    };
+                                    known.insert(*dest, k);
+                                }
+                                match *native_id {
+                                    common::NUM_WRAPPING_ADD_ID => self.b.ins().iadd(a[0], a[1]),
+                                    common::NUM_WRAPPING_SUB_ID => self.b.ins().isub(a[0], a[1]),
+                                    _ => self.b.ins().imul(a[0], a[1]),
+                                }
+                            }
+                            common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => {
+                                let at = if *native_id == common::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
+                                let cx = self.cx();
+                                self.b.ins().load(types::I64, t, cx, at)
+                            }
                             common::MEM_COUNT_SHARED_ID => {
                                 let cx = self.cx();
                                 self.b.ins().call(self.rc, &[cx, a[0], a[1]]);
@@ -13503,13 +13559,22 @@ impl<'a> Lower<'a> {
                         };
                     }
                 },
-                Terminator::Return { .. } => {
-                    self.b.ins().jump(join, &[]);
-                }
+                Terminator::Return { lo, .. } => match (lo, ret) {
+                    (Some(r), true) if zero.is_some() && known.get(r) == Some(&0) => {
+                        self.b.ins().jump(zero.expect("a zero exit"), &[]);
+                    }
+                    (Some(r), true) => {
+                        self.b.ins().jump(join, &[vals[r].into()]);
+                    }
+                    _ => {
+                        self.b.ins().jump(join, &[]);
+                    }
+                },
                 other => panic!("hook {}: {other:?} is not a hook's", hook.name),
             }
         }
         self.b.switch_to_block(join);
+        ret.then(|| self.b.block_params(join)[0])
     }
 
     fn product_slot(&mut self, o: cranelift_codegen::ir::Value, index: u32, store: bool) -> (Block, Block) {

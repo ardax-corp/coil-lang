@@ -5104,6 +5104,17 @@ const _: () = {
     assert!(HEAP_SLAB_LO_OFFSET as i64 == l::HEAP_SLAB_LO, "common::memory_layout::HEAP_SLAB_LO");
     assert!(HEAP_SLAB_HI_OFFSET as i64 == l::HEAP_SLAB_HI, "common::memory_layout::HEAP_SLAB_HI");
     assert!(HEAP_PUBLISHED_SPAN_OFFSET as i64 == l::HEAP_PUBLISHED_SPAN, "common::memory_layout::HEAP_PUBLISHED_SPAN");
+    use crate::native as n;
+    assert!(n::COUNTS_INLINE_GATE as i64 == l::COUNTS_GATE, "common::memory_layout::COUNTS_GATE");
+    assert!(n::COUNTS_FIN_WORDS as i64 == l::COUNTS_FIN_WORDS, "common::memory_layout::COUNTS_FIN_WORDS");
+    assert!(n::COUNTS_FIN_LEN as i64 == l::COUNTS_FIN_LEN, "common::memory_layout::COUNTS_FIN_LEN");
+    assert!(n::COUNTS_ALLOC_BYTES as i64 == l::COUNTS_ALLOC_BYTES, "common::memory_layout::COUNTS_ALLOC_BYTES");
+    assert!(n::COUNTS_LIVE_COUNT as i64 == l::COUNTS_LIVE, "common::memory_layout::COUNTS_LIVE");
+    assert!(n::BUMP_NEXT as i64 == l::BUMP_NEXT, "common::memory_layout::BUMP_NEXT");
+    assert!(n::BUMP_END as i64 == l::BUMP_END, "common::memory_layout::BUMP_END");
+    assert!(n::BUMP_FREE as i64 == l::BUMP_FREE, "common::memory_layout::BUMP_FREE");
+    assert!(n::BUMP_BYTES as i64 == l::BUMP_BYTES, "common::memory_layout::BUMP_BYTES");
+    assert!(n::BUMP_FREE_LINK as i64 == l::BUMP_FREE_LINK, "common::memory_layout::BUMP_FREE_LINK");
 };
 
 // Native code reads and writes the kind and the flags as bytes.

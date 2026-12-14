@@ -1256,11 +1256,11 @@ impl Pipeline {
         if self.processed.contains(&file) {
             return;
         }
-        // The embedded core prelude is `core` wherever the roots are.
-        let ns = if file == crate::macros::core_module_path() {
-            Some(crate::macros::CORE_MODULE.to_string())
-        } else {
-            namespace_of_in_roots(&self.roots, &self.project_root, &file)
+        // An embedded module (the core prelude, the counting hooks every
+        // module takes in) has its own name wherever the roots are.
+        let ns = match crate::macros::embedded_module(&file) {
+            Some(module) => Some(module.to_string()),
+            None => namespace_of_in_roots(&self.roots, &self.project_root, &file),
         };
         self.processed.push(file.clone());
         self.worklist.push_back(WorkItem {
