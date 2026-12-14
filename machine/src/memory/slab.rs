@@ -1585,6 +1585,18 @@ impl Slab {
         self.chunk_for(addr).is_some_and(|(start, meta)| global::slot_at(meta, addr - start))
     }
 
+    /// The origin of the slot of this slab's chunks that `addr` lies in,
+    /// at its start or inside it (a conservative root word, which may
+    /// point into an object): `None` outside every chunk, before the
+    /// first slot and in a chunk's tail.
+    pub fn slot_containing(&self, addr: u64) -> Option<u64> {
+        let (start, meta) = self.chunk_for(addr)?;
+        let rel = (addr - start).checked_sub(u64::from(meta.first_off))?;
+        let size = u64::from(meta.slot_size);
+        let slot = u64::from(meta.first_off) + rel / size * size;
+        (slot + size <= CHUNK as u64).then_some(start + slot)
+    }
+
     fn carve_page(&mut self, slot_size: usize, align: usize) -> NonNull<u8> {
         let key = (slot_size as u32, align as u32);
         if let Some((_, list)) = self.released.iter_mut().find(|(k, _)| *k == key)
