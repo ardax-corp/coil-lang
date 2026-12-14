@@ -1098,6 +1098,10 @@ struct Plan {
     /// only resource objects (the arena), which native code never makes in
     /// place.
     born_count: u32,
+    /// Whether an object native code makes in place is the tracing
+    /// collector's (memory strategies step 5a): born with the traced mark
+    /// of its header as well as the immortal count.
+    born_traced: bool,
     /// An arena region's `alloc` hook (`mem_region::alloc`, memory
     /// strategies step 4c), for the allocations a region of a counting
     /// program makes ([`MirFunc::region_allocs`]): bumped into the region's
@@ -2014,20 +2018,27 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     let ffi_callbacks = may_call_back(bodies);
     let shares = may_share(bodies);
     let hook = |name: &str| bodies.iter().find(|b| b.name == name).map(|b| b.mir.clone());
-    // The program's strategy's hooks: the arena's when it carries them.
-    let (hooks, arena) = match (compiler::macros::MEM_ARENA_HOOKS.map(hook), compiler::macros::MEM_RC_HOOKS.map(hook)) {
-        ([Some(retain), Some(release), Some(alloc)], _) => ([retain, release, alloc], true),
-        (_, [Some(retain), Some(release), Some(alloc)]) => ([retain, release, alloc], false),
-        _ => (embedded_hooks().clone(), false),
+    // The program's strategy's hooks: the tracing collector's or the
+    // arena's when it carries them (both count only resource objects).
+    let (hooks, arena, born_traced) = match (
+        compiler::macros::MEM_GC_HOOKS.map(hook),
+        compiler::macros::MEM_ARENA_HOOKS.map(hook),
+        compiler::macros::MEM_RC_HOOKS.map(hook),
+    ) {
+        ([Some(retain), Some(release), Some(alloc)], ..) => ([retain, release, alloc], true, true),
+        (_, [Some(retain), Some(release), Some(alloc)], _) => ([retain, release, alloc], true, false),
+        (.., [Some(retain), Some(release), Some(alloc)]) => ([retain, release, alloc], false, false),
+        _ => (embedded_hooks().clone(), false, false),
     };
     // Under the arena the objects native code makes are born immortal: no
     // count change touches them (memory strategies step 4a).
+    // Under the tracing collector they are also its own to free (step 5a).
     let born_count = if arena { machine::COUNT_IMMORTAL } else { 0 };
     // An arena region's `alloc` hook, for the allocations its code makes
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, born_count, region_alloc }
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -10586,6 +10597,8 @@ impl<'a> Lower<'a> {
         // A region's object is born with the immortal count: no count
         // change touches it, and the region's end gives it back.
         let born_count = if region { machine::COUNT_IMMORTAL } else { self.plan.born_count };
+        // A region's object is the region's to free, never the collector's.
+        let traced = !region && self.plan.born_traced;
         self.b.ins().jump(fast, &[at.into()]);
         self.b.switch_to_block(fast);
         let at = self.b.block_params(fast)[0];
@@ -10601,7 +10614,7 @@ impl<'a> Lower<'a> {
                     let (_, by) = obj.self_ptr.unwrap_or_default();
                     self.b.ins().iadd_imm_s(at, i64::from(by))
                 }
-                None => self.b.ins().iconst(types::I64, born_image(img, i, born, born_count) as i64),
+                None => self.b.ins().iconst(types::I64, born_image(img, i, born, born_count, traced) as i64),
             };
             self.b.ins().store(mem, x, at, (i * 8) as i32);
         }
@@ -13060,7 +13073,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(fill);
         let o = self.b.block_params(fill)[0];
         for (i, &img) in sa.image.iter().enumerate() {
-            let x = self.b.ins().iconst(types::I64, born_image(img, i, born, self.plan.born_count) as i64);
+            let x = self.b.ins().iconst(types::I64, born_image(img, i, born, self.plan.born_count, self.plan.born_traced) as i64);
             self.b.ins().store(t, x, o, (i * 8) as i32);
         }
         let len8 = self.b.ins().ireduce(types::I8, len);
@@ -14316,7 +14329,7 @@ fn cow_moves(f: &MirFunc) -> (HashSet<ValueId>, HashSet<ValueId>) {
 
 /// Word `i` of an inline object's header image, with the count of one
 /// owner in when `born` (the count is a `u32` in the header's first words).
-fn born_image(img: u64, i: usize, born: bool, born_count: u32) -> u64 {
+fn born_image(img: u64, i: usize, born: bool, born_count: u32, traced: bool) -> u64 {
     let at = machine::HEADER_COUNT_OFFSET as usize;
     if i != at / 8 {
         return img;
@@ -14325,7 +14338,11 @@ fn born_image(img: u64, i: usize, born: bool, born_count: u32) -> u64 {
     if born_count != 0 {
         // An object no count change touches: its count is the immortal one,
         // whoever owns it.
-        return (img & !(u64::from(u32::MAX) << shift)) | (u64::from(born_count) << shift);
+        let img = (img & !(u64::from(u32::MAX) << shift)) | (u64::from(born_count) << shift);
+        // And the tracing collector's to free.
+        const _: () = assert!(machine::TRACED_BYTE / 8 == machine::HEADER_COUNT_OFFSET as usize / 8);
+        let t = 8 * (machine::TRACED_BYTE % 8);
+        return if traced { (img & !(0xffu64 << t)) | (u64::from(machine::TRACED) << t) } else { img };
     }
     if born { img + (1u64 << shift) } else { img }
 }
@@ -14390,6 +14407,26 @@ mod tests {
     use super::*;
     use compiler::native_mir::{MirBlock, Terminator};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
+
+    /// The header word native code writes for an object it makes: the
+    /// count a frame gives it, or the immortal count with the traced mark
+    /// under the tracing collector (memory strategies step 5a).
+    #[test]
+    fn born_images_carry_the_strategys_header() {
+        let at = machine::HEADER_COUNT_OFFSET as usize;
+        let word = at / 8;
+        let count = |w: u64| (w >> (8 * (at % 8))) as u32;
+        let traced = |w: u64| (w >> (8 * (machine::TRACED_BYTE % 8))) as u8;
+        let img = 0x07u64;
+        assert_eq!(count(born_image(img, word, true, 0, false)), 1);
+        assert_eq!(born_image(img, word, false, 0, false), img);
+        let arena = born_image(img, word, true, machine::COUNT_IMMORTAL, false);
+        assert_eq!((count(arena), traced(arena)), (machine::COUNT_IMMORTAL, 0));
+        let gc = born_image(img, word, true, machine::COUNT_IMMORTAL, true);
+        assert_eq!((count(gc), traced(gc)), (machine::COUNT_IMMORTAL, machine::TRACED));
+        assert_eq!(gc & 0xff, img, "the kind byte stays");
+        assert_eq!(born_image(img, word + 1, true, machine::COUNT_IMMORTAL, true), img, "only the header word");
+    }
 
     fn run(entry: &NativeEntry, args: &[u64]) -> (u64, u64) {
         let marker = 0u8;
