@@ -109,7 +109,7 @@ pub(crate) struct CliArgs {
     pub mir: bool,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
-    /// `--memory rc|none`; `None` counts.
+    /// `--memory rc|arena|none`; `None` counts.
     pub memory: Option<compiler::MemoryStrategy>,
     pub opt_stats: bool,
     pub opt_stats_json: bool,

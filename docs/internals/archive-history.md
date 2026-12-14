@@ -327,6 +327,11 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 65 (step 4a of `memory-strategy.md`) adds memory strategy code `2`,
+the arena (`--memory arena`, `#[memory(Arena)]`), to the archive's memory
+byte. Its archives carry the arena's hooks (`mem_arena::retain`, `release`,
+`alloc`) in the MIR section; an older runtime refuses code `2`.
+
 Minor 64 (step 3d of `memory-strategy.md`) appends host native **286**,
 `mem::raw::layout(which)`: the running runtime's value of a layout entry
 (`common::memory_layout`'s indices). The counting hooks read the header and

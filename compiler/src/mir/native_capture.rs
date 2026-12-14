@@ -93,7 +93,8 @@ pub fn peek_native_capture() -> Vec<NativeBody> {
 /// `bodies` as an engine runs them. A raw capture keeps every call's
 /// one-word result object; an optimized one passes and returns small
 /// objects of immediates in registers ([`super::wide_ret`]). A `memory`
-/// strategy that keeps no counts gets no count operations and no reuse.
+/// strategy that keeps no counts gets no count operations, and one that
+/// counts only some objects no reuse.
 fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrategy) -> Vec<NativeBody> {
     if !raw {
         super::wide_ret::wide_call_twins(&mut bodies);
@@ -115,8 +116,9 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
             f = g.cleanup.as_deref_mut();
         }
     }
-    // A dead enum's slot goes to the enum built next to its death.
-    for body in bodies.iter_mut().filter(|_| memory.counts()) {
+    // A dead enum's slot goes to the enum built next to its death, when
+    // every object is counted (an arena reuses nothing).
+    for body in bodies.iter_mut().filter(|_| memory.counts_all()) {
         super::rc_reuse::insert_reuse(&mut body.mir);
     }
     for body in &bodies {

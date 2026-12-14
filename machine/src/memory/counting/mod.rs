@@ -41,6 +41,15 @@ pub(crate) struct CountingState {
     pub(crate) cyclic_types: Vec<u64>,
     /// Cycle collections run ([`super::Heap::cycle_runs`]).
     pub(crate) cycle_runs: u64,
+    /// Only resource objects are counted (the arena, memory strategies step
+    /// 4a): every other object is born with the immortal count
+    /// ([`super::Heap::born_uncounted`]).
+    pub(crate) resources_only: bool,
+    /// The header word an object of a kind that is never a resource (a
+    /// string, an array, an enum, a closure) is born with: its count 0, or
+    /// the immortal count under [`Self::resources_only`]. A load in place of
+    /// a constant, so a strategy that counts every object pays no test.
+    pub(crate) born_header: u64,
 }
 
 impl Default for CountingState {
@@ -54,6 +63,8 @@ impl Default for CountingState {
             leak_exempt: std::collections::HashSet::new(),
             cyclic_types: Vec::new(),
             cycle_runs: 0,
+            resources_only: false,
+            born_header: 0,
         }
     }
 }

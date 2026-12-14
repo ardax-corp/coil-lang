@@ -57,7 +57,7 @@ pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
     let (mut bodies, pcs) = compiler::native_mir::archive::decode(section)?;
     // Native code's counting hooks (memory strategies, step 3), which no
     // body calls: wasm counts with its own inline code for now.
-    bodies.retain(|b| !compiler::macros::MEM_RC_HOOKS.contains(&b.name.as_str()));
+    bodies.retain(|b| !compiler::macros::is_memory_hook(&b.name));
     let r = Runner::parse(runner)?;
     let env = env_of(&r)?;
     let l = lower_all(&env, &bodies, &pcs);

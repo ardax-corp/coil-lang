@@ -52,9 +52,10 @@ pub struct OptLevelFlags {
     #[arg(long, value_name = "on|off", value_parser = parse_auto_par, action = clap::ArgAction::Set)]
     pub auto_par: Option<bool>,
     /// Memory strategy the program is compiled for: rc (reference counts
-    /// and the cycle collector, default) or none (nothing is counted or
-    /// freed; experimental)
-    #[arg(long, value_name = "rc|none", value_parser = MemoryStrategy::parse)]
+    /// and the cycle collector, default), arena (an arena per heap; only
+    /// resource objects are counted) or none (nothing is counted or freed;
+    /// experimental)
+    #[arg(long, value_name = "rc|arena|none", value_parser = MemoryStrategy::parse)]
     pub memory: Option<MemoryStrategy>,
 }
 

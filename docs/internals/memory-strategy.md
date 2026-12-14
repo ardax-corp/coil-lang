@@ -165,5 +165,36 @@ the default build stays identical to `main` until a program picks another strate
    answers for the wasm32 runtime.
 4. `mem::arena`: bump per heap, sticky COW, frees at region and heap end;
    counts for resource types (decision 4) under strategies that count nothing.
+   MIR words carry no class, so which objects a count op counts is decided
+   where the object is made: under the arena every object but a resource
+   one is born with the immortal count, which the count hooks already leave
+   alone, so they are the counting strategy's.
+   - 4a. Done: the `Arena` program strategy (`#[memory(Arena)]` on
+     `fn main`, `--memory arena`, archive memory code 2, 8.65). Capabilities
+     split: `counts` (count operations compiled, a last owner releases:
+     counting and the arena) and `counts_all` (every object counted, so
+     reuse in place and copy-on-write's count test: counting only). Its
+     hooks module `mem_arena` has the counting `retain` and `release` and an
+     `alloc` that only bumps (no slot freed early is reused; a type with a
+     `drop` goes to the helper). The runtime makes every object but an
+     instance of a class with a `drop`, a coroutine, a stream or a handle
+     immortal as it allocates it (`Heap::born_uncounted`), and native code
+     writes the immortal count in the image of each object it makes
+     (`Plan::born_count`). So a `drop` runs when the last counted owner
+     goes, also after its object left its scope; a resource held by an
+     uncounted object (a `Vec` of files) waits for its heap's end.
+     Copy-on-write keeps the sticky shared flag. No cycle collector runs.
+     A test file names its strategy with `// @memory arena`.
+   - 4b. Heaps given back when their thread or fork ends, under the arena
+     and `NoFree` (a job's result is copied out first), which lifts the
+     heap-id limit of step 0.
+   - 4c. `#[memory(Arena)] region { }` in a counting program: allocation
+     inside goes to the region's chunks, freed at `}`; a header bit marks
+     region objects, which the counting hooks skip.
+   - 4d. The escape check: a region's objects leave only as its result,
+     copied into the outer strategy at `}`; a store into an outer object, a
+     capture that outlives the region or a send is a compile error. Callees
+     reached from a region are compiled again against its hooks.
+   - 4e. A `memory-arena` harness cell, dashboard numbers, docs.
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
 6. Tooling and docs.

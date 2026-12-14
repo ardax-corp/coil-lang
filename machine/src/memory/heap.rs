@@ -445,9 +445,13 @@ impl Heap {
                 if young { self.slab.alloc_young(layout) } else { self.slab.alloc(layout) }
             }
         };
-        let (object, content) = Self::init_slot(slot.cast::<GcData<T>>(), data, map);
+        let header = if T::BORN == Born::Uncounted { self.counting.born_header } else { header_word(0) };
+        let (object, content) = Self::init_slot(slot.cast::<GcData<T>>(), data, map, header);
         // SAFETY: the slot is of `layout` and written.
         unsafe { T::settle(slot.cast::<GcData<T>>()) };
+        if T::BORN == Born::Decide && unlikely(self.counting.resources_only) {
+            self.born_in_arena(object);
+        }
         let size = object.size();
         self.counts.alloc_bytes += size;
         self.counts.live_count += 1;
@@ -842,12 +846,18 @@ impl Heap {
     pub fn note_enum_type(&mut self, object: Object, type_id: u32) {
         if self.has_finalizer(type_id) {
             self.finalizable.push(object.addr());
+            // A resource after all: born immortal under a strategy that
+            // counts only resources ([`Self::born_uncounted`]), counted from
+            // here, before anything owns it.
+            if self.counting.resources_only && object.rc_count() == COUNT_IMMORTAL {
+                object.rc_set_count(0);
+            }
         }
     }
 
     /// Write a fresh object into a slab slot and stamp its kind.
     #[inline(always)]
-    fn init_slot<T: GcSized, F>(slot: NonNull<GcData<T>>, data: T, map: F) -> (Object, Gc<T>)
+    fn init_slot<T: GcSized, F>(slot: NonNull<GcData<T>>, data: T, map: F, header: u64) -> (Object, Gc<T>)
     where
         F: Fn(Gc<T>) -> Object,
     {
@@ -857,7 +867,8 @@ impl Heap {
         // (a store-forwarding stall on every allocation).
         unsafe {
             let p = slot.as_ptr();
-            ptr::addr_of_mut!((*p).header).write(GcHeader::new());
+            // One word store ([`header_word`]).
+            ptr::addr_of_mut!((*p).header).cast::<u64>().write(header);
             ptr::addr_of_mut!((*p).data).write(data);
         }
         let content = Gc::from_slot(slot);
@@ -1288,6 +1299,8 @@ impl Heap {
         heap.memory = self.memory;
         heap.counting.on = self.counting.on;
         heap.counting.frees = self.counting.frees;
+        heap.counting.resources_only = self.counting.resources_only;
+        heap.counting.born_header = self.counting.born_header;
         heap.sync_free_gate();
         heap
     }
@@ -2450,6 +2463,7 @@ impl Object {
 }
 
 impl GcSized for Object {
+    const BORN: Born = Born::Decide;
     fn size(&self) -> usize {
         each_kind!(self, r => r.size())
     }
@@ -2625,6 +2639,7 @@ impl ObjInstance {
 }
 
 impl GcSized for ObjInstance {
+    const BORN: Born = Born::Decide;
     const NURSERY: bool = true;
 
     fn finalizer_type_id(&self) -> Option<u32> {
@@ -2966,6 +2981,7 @@ impl ObjEnum {
 }
 
 impl GcSized for ObjEnum {
+    const BORN: Born = Born::Uncounted;
     const NURSERY: bool = true;
 
     fn finalizer_type_id(&self) -> Option<u32> {
@@ -3056,6 +3072,7 @@ impl ObjString {
 }
 
 impl GcSized for ObjString {
+    const BORN: Born = Born::Uncounted;
     const HOLDS_REFS: bool = false;
     /// Bump-allocated, and freed onto its class's intrusive free list,
     /// which native code pops and pushes too (an interned string is old:
@@ -4636,6 +4653,7 @@ impl fmt::Display for ObjRwLock {
 }
 
 impl GcSized for ObjArray {
+    const BORN: Born = Born::Uncounted;
     const NURSERY: bool = true;
 
     fn size(&self) -> usize {
@@ -4664,6 +4682,7 @@ impl GcSized for ObjWeak {
 }
 
 impl GcSized for ObjFn {
+    const BORN: Born = Born::Uncounted;
     const NURSERY: bool = true;
 
     fn size(&self) -> usize {
@@ -4961,6 +4980,21 @@ pub trait GcSized: Sized {
     fn finalizer_type_id(&self) -> Option<u32> {
         None
     }
+    /// What count an object of this kind is born with under a strategy
+    /// that counts only resource objects (the arena).
+    const BORN: Born = Born::Counted;
+}
+
+/// [`GcSized::BORN`]: how the count an object is born with is chosen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Born {
+    /// A resource kind (a coroutine, a stream, a handle): counted.
+    Counted,
+    /// Never a resource: [`super::counting::CountingState::born_header`].
+    Uncounted,
+    /// Decided per object ([`Heap::born_uncounted`]): an instance, whose
+    /// class may have a `drop`, or an object of any kind.
+    Decide,
 }
 
 /// [`GcHeader::kind`] of the objects native code allocates inline, and of
@@ -4974,6 +5008,16 @@ pub const KIND_ARRAY: u8 = 6;
 /// [`GcHeader::generation`]: the object lives in a young (nursery) chunk.
 pub(crate) const GEN_YOUNG: u8 = 1;
 
+
+/// The bits of a fresh [`GcHeader`] whose count is `count`, as the one
+/// word an allocation stores.
+#[inline(always)]
+pub(crate) const fn header_word(count: u32) -> u64 {
+    // SAFETY: `GcHeader` is `repr(C)`, one word of plain bytes and a u32.
+    unsafe { std::mem::transmute::<GcHeader, u64>(GcHeader::with_count(count)) }
+}
+
+const _: () = assert!(size_of::<GcHeader>() == size_of::<u64>());
 
 /// Prefix of every managed allocation. Kind reconstructs [`Object`] without
 /// a live-address HashSet (`kind == 0` is a free slot). One word: kind,
@@ -5110,12 +5154,16 @@ pub struct GcData<T> {
 
 impl GcHeader {
     const fn new() -> Self {
+        Self::with_count(0)
+    }
+
+    const fn with_count(count: u32) -> Self {
         Self {
             kind: Cell::new(0),
             flags: Cell::new(0),
             generation: Cell::new(0),
             spare: Cell::new(0),
-            count: AtomicU32::new(0),
+            count: AtomicU32::new(count),
         }
     }
 

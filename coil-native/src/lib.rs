@@ -703,7 +703,7 @@ pub fn uses_ffi(bodies: &[NativeBody]) -> bool {
 pub fn used_host_groups(bodies: &[NativeBody]) -> Vec<usize> {
     let mut groups: std::collections::BTreeSet<usize> = machine::core_host_groups().into_iter().collect();
     // The counting hooks' natives are emitted in place, never called.
-    let called = bodies.iter().filter(|b| !compiler::macros::MEM_RC_HOOKS.contains(&b.name.as_str()));
+    let called = bodies.iter().filter(|b| !compiler::macros::is_memory_hook(&b.name));
     for inst in called.flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts)) {
         if let MirInst::HostInvoke { native_id, .. } = inst
             && let Some(g) = machine::host_group_of(usize::from(*native_id))
@@ -1093,6 +1093,11 @@ struct Plan {
     /// The program carries them; bodies that carry none (a hand-built
     /// test's) take [`embedded_hooks`].
     hooks: [MirFunc; 3],
+    /// The count of an object native code makes in place, before a frame
+    /// counts it: zero, or the immortal count under a strategy that counts
+    /// only resource objects (the arena), which native code never makes in
+    /// place.
+    born_count: u32,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -1997,17 +2002,22 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     let speculative = if handles_signals(bodies) { (0..bodies.len()).collect() } else { speculative_reach(bodies, &by_label) };
     // The counting hooks ([`Plan::hooks`]) are emitted at each count
     // change, never called.
-    let mut compile: Vec<usize> = ok.into_keys().filter(|&i| !compiler::macros::MEM_RC_HOOKS.contains(&bodies[i].name.as_str())).collect();
+    let mut compile: Vec<usize> = ok.into_keys().filter(|&i| !compiler::macros::is_memory_hook(&bodies[i].name)).collect();
     compile.sort_unstable();
     let pins = pin_reach(bodies, &by_label);
     let ffi_callbacks = may_call_back(bodies);
     let shares = may_share(bodies);
     let hook = |name: &str| bodies.iter().find(|b| b.name == name).map(|b| b.mir.clone());
-    let hooks = match compiler::macros::MEM_RC_HOOKS.map(hook) {
-        [Some(retain), Some(release), Some(alloc)] => [retain, release, alloc],
-        _ => embedded_hooks().clone(),
+    // The program's strategy's hooks: the arena's when it carries them.
+    let (hooks, arena) = match (compiler::macros::MEM_ARENA_HOOKS.map(hook), compiler::macros::MEM_RC_HOOKS.map(hook)) {
+        ([Some(retain), Some(release), Some(alloc)], _) => ([retain, release, alloc], true),
+        (_, [Some(retain), Some(release), Some(alloc)]) => ([retain, release, alloc], false),
+        _ => (embedded_hooks().clone(), false),
     };
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks }
+    // Under the arena the objects native code makes are born immortal: no
+    // count change touches them (memory strategies step 4a).
+    let born_count = if arena { machine::COUNT_IMMORTAL } else { 0 };
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, born_count }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -10568,7 +10578,7 @@ impl<'a> Lower<'a> {
                     let (_, by) = obj.self_ptr.unwrap_or_default();
                     self.b.ins().iadd_imm_s(at, i64::from(by))
                 }
-                None => self.b.ins().iconst(types::I64, born_image(img, i, born) as i64),
+                None => self.b.ins().iconst(types::I64, born_image(img, i, born, self.plan.born_count) as i64),
             };
             self.b.ins().store(mem, x, at, (i * 8) as i32);
         }
@@ -13027,7 +13037,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(fill);
         let o = self.b.block_params(fill)[0];
         for (i, &img) in sa.image.iter().enumerate() {
-            let x = self.b.ins().iconst(types::I64, born_image(img, i, born) as i64);
+            let x = self.b.ins().iconst(types::I64, born_image(img, i, born, self.plan.born_count) as i64);
             self.b.ins().store(t, x, o, (i * 8) as i32);
         }
         let len8 = self.b.ins().ireduce(types::I8, len);
@@ -14262,9 +14272,18 @@ fn cow_moves(f: &MirFunc) -> (HashSet<ValueId>, HashSet<ValueId>) {
 
 /// Word `i` of an inline object's header image, with the count of one
 /// owner in when `born` (the count is a `u32` in the header's first words).
-fn born_image(img: u64, i: usize, born: bool) -> u64 {
+fn born_image(img: u64, i: usize, born: bool, born_count: u32) -> u64 {
     let at = machine::HEADER_COUNT_OFFSET as usize;
-    if born && i == at / 8 { img + (1u64 << (8 * (at % 8))) } else { img }
+    if i != at / 8 {
+        return img;
+    }
+    let shift = 8 * (at % 8);
+    if born_count != 0 {
+        // An object no count change touches: its count is the immortal one,
+        // whoever owns it.
+        return (img & !(u64::from(u32::MAX) << shift)) | (u64::from(born_count) << shift);
+    }
+    if born { img + (1u64 << shift) } else { img }
 }
 
 /// The new objects of `f` the frame increments in the same block right

@@ -8952,7 +8952,7 @@ impl Compiler {
                 }
                 // Native code emits the counting hooks at each count change
                 // (memory strategies, step 3a): no body calls them.
-                roots.extend(crate::macros::MEM_RC_HOOKS.iter().map(|h| h.to_string()).filter(|h| self.functions.contains_key(h)));
+                roots.extend(crate::macros::memory_hooks(crate::mir::native_memory()).iter().map(|h| h.to_string()).filter(|h| self.functions.contains_key(h)));
                 roots
             } else {
                 self.functions.keys().filter(|name| !no_mir.contains(*name)).cloned().collect()
@@ -9022,7 +9022,7 @@ impl Compiler {
         // The counting hooks (memory strategies, step 3a) are native code's
         // to emit at each count change, not the program's: once captured
         // they go, so the archive carries no body nothing calls.
-        let hooks: Vec<String> = crate::macros::MEM_RC_HOOKS.iter().map(|h| h.to_string()).filter(|h| self.functions.contains_key(h)).collect();
+        let hooks: Vec<String> = self.functions.keys().filter(|h| crate::macros::is_memory_hook(h)).cloned().collect();
         if !hooks.is_empty() {
             for name in &hooks {
                 self.remove_function(name);
