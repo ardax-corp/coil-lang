@@ -123,8 +123,18 @@ the default build stays identical to `main` until a program picks another strate
      allocation in its hot loop; wall time unchanged), and the corpus
      passes the same, from a code image too. `coil_rc_last`'s young string
      free stays the counting strategy's `release_last` until 3d.
-   - 3c. Allocation: the young-class bump and free list (`inline_alloc`) as
-     an `alloc` hook, refill as a native.
+   - 3c. Done: a young object's slot comes from the strategy's `alloc`
+     hook (`mem_rc::alloc(class, slot, size, type_id)`): the heap's gate,
+     the `drop` bit of an instance's type, the class's bump cursor, then
+     its list of slots freed early, and the counters it adds to; `0` sends
+     native code to the allocation helper, which refills (the hook's
+     `return 0` jumps straight there). Native code writes the image. Two
+     natives give the hook the heap's state, `mem::counting::counters()`
+     and `bumps()` (284, 285, archive 8.63), with their layout in
+     `common::memory_layout`. Arguments that are constants fold the hook's
+     branches on them. A slot `RcReuse` kept still goes in place in native
+     code (reuse is the counting passes'). On callgrind the realistic suite
+     is within -0.3% to +0.5% of 3b (csv_group -0.9%).
    - 3d. The slow paths (`rc.rs` frees, `slab.rs`) behind the strategy's
      natives move out of the core runtime into the strategy's library.
    - 3e. The cycle collector (`cycles.rs`) as the strategy's.
