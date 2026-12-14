@@ -27,6 +27,23 @@ holding it would race on its fields. It used to be deep-copied into the
 thread, which silently lost its identity; it is now a compile error. Hold
 the state in a `Mutex` instead, or make every field `readonly`.
 
+## Named functions as jobs
+
+`send(tx, double)`, `try_send(tx, double)` and `spawn(worker, double)`
+accept a direct reference to a non-generic, fixed-arity top-level function.
+A worker can also name it in a `use` capture. The checker verifies the
+resolved declaration and the binding frame at the transfer site. A local
+with the same name and type can be a closure, so the signature alone is
+insufficient. Function types still fail `T: Send` and `T: Sync`, including
+in aggregates. A channel carrying functions can cross threads because
+each send checks the job where its declaration is known.
+
+The channel stores the entry and arity in `PortableValue::Function`.
+The receiver builds a fresh function object as for a spawn argument.
+Both threads run the same program, so the entry identifies the same body.
+No heap pointer crosses with the job. The runtime rejects functions with
+captures, partial arguments, dictionaries or a rest parameter on this path.
+
 ## Bounds
 
 `T: Send` and `T: Sync` may bound a function's, an impl's or a class's type

@@ -53,6 +53,9 @@ pub struct Frame {
     /// name's latest when it was bound): what [`Self::drop_since`] falls
     /// back to without a walk of the frame.
     shadowed: Vec<Option<usize>>,
+    /// In an isolated lambda, globals occupy this prefix of frame zero.
+    /// Parameters and captures can shadow them in the very same frame.
+    rebound_end: usize,
 }
 
 impl Frame {
@@ -178,6 +181,18 @@ impl Env {
     /// (imports and module-visible named `fn`s are rebound after this).
     pub fn take_and_isolate(&mut self) -> Vec<Frame> {
         std::mem::replace(&mut self.frames, vec![Frame::new()])
+    }
+
+    /// Mark the globals just rebound after [`Self::take_and_isolate`].
+    pub(super) fn finish_rebinding(&mut self) {
+        let globals = &mut self.frames[0];
+        globals.rebound_end = globals.len();
+    }
+
+    /// The binding in frame zero still names a rebound global.
+    pub(super) fn is_rebound_global(&self, name: &str) -> bool {
+        let globals = &self.frames[0];
+        globals.latest.get(name).is_some_and(|&i| i < globals.rebound_end)
     }
 
     /// Restore a frame stack previously returned by [`take_and_isolate`].

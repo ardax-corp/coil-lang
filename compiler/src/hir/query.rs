@@ -1211,6 +1211,9 @@ fn indirect_callee_in(body: &HirBody, checker: &Checker, f: HirId, seen: &mut Ve
             // does: a split tuple's element (#3039).
             LocalKind::Let | LocalKind::Temp => body.exprs.iter().any(|e| match &e.kind {
                 HirKind::Let { local: l, init: Some(init) } if *l == local => closure_word(body, checker, *init, seen),
+                // The success arm of `recv(rx)?` binds a temporary. Like an
+                // explicit pattern binding it holds the payload's word.
+                HirKind::Match { arms, .. } if info.kind == LocalKind::Temp => arms.iter().any(|arm| arm.pat.binds(local)),
                 _ => false,
             }),
             _ => false,

@@ -264,6 +264,8 @@ pub fn take_pending_panic() -> Option<String> {
 #[derive(Clone)]
 pub enum PortableValue {
     Immediate(u64),
+    /// A plain function, identified within the program shared by both threads.
+    Function { entry: u32, arity: u32 },
     String(String),
     /// An array's elements and its element kind (`common::WORD_*`).
     Array(Vec<PortableValue>, u8),
@@ -389,6 +391,7 @@ impl std::fmt::Debug for PortableValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Immediate(v) => write!(f, "Immediate({v})"),
+            Self::Function { entry, arity } => write!(f, "Function({entry}, {arity})"),
             Self::String(s) => write!(f, "String({s:?})"),
             Self::Array(a, k) => f.debug_tuple("Array").field(a).field(k).finish(),
             Self::Bytes(b) => f.debug_tuple("Bytes").field(b).finish(),
@@ -433,6 +436,7 @@ impl PartialEq for PortableValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Immediate(a), Self::Immediate(b)) => a == b,
+            (Self::Function { entry: a, arity: n }, Self::Function { entry: b, arity: m }) => a == b && n == m,
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Array(a, ka), Self::Array(b, kb)) => a == b && ka == kb,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
@@ -1666,7 +1670,7 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 /// reaches an object that cannot be shared: one written in place by design
 /// (an identity class, a pinned object), an immortal one of a heap that may
 /// go before the receiver (a thread's constant from before its first
-/// spawn), or a kind no copy takes either (a function, a stream). The main
+/// spawn), or a kind no copy takes either (a closure, a stream). The main
 /// heap's constants cross unmarked ([`Heap::constant_for_threads`]), and a
 /// heap that shares objects takes its constants from the frozen arena.
 ///
@@ -1851,10 +1855,16 @@ fn encode_object(heap: &Heap, obj: Object, cx: &mut Encode) -> Result<PortableVa
                 kinds: inst.own_kinds(),
             })
         }
+        Object::Fn(gc) => {
+            let f = gc.as_ref();
+            if !is_fixed_callback(f) || !f.captures.is_empty() {
+                return Err(ThreadErrorTag::NotSendable);
+            }
+            Ok(PortableValue::Function { entry: f.entry, arity: f.arity })
+        }
         Object::Stream(_)
         | Object::Thread(_)
         | Object::Coroutine(_)
-        | Object::Fn(_)
         | Object::Library(_)
         | Object::Root(_)
         | Object::Weak(_) => Err(ThreadErrorTag::NotSendable),
@@ -1905,6 +1915,9 @@ fn portable_to_arg(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
 fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErrorTag> {
     match p {
         PortableValue::Immediate(raw) => Ok(Value::from(raw)),
+        PortableValue::Function { entry, arity } => {
+            spawn_arg_to_value(heap, SpawnArg::Fn { entry, arity, captures: Vec::new() })
+        }
         PortableValue::String(s) => {
             let gc = heap.alloc_string(s);
             Ok(Value::from(gc.as_ptr() as *mut u8 as u64))
@@ -2002,6 +2015,12 @@ fn decode_portable(heap: &mut Heap, p: PortableValue) -> Result<Value, ThreadErr
     }
 }
 
+/// A fixed-arity callback whose arguments have not been partially applied.
+/// Each caller handles the explicit captures separately.
+fn is_fixed_callback(f: &ObjFn) -> bool {
+    !f.is_rest && f.captured_args.is_empty() && f.filled_mask == 0 && f.dicts.is_none()
+}
+
 /// A function value `spawn` can run on another thread: its entry, arity and
 /// `use` captures (sendable values, copied). Partial applications and rest
 /// functions are not sendable.
@@ -2018,7 +2037,7 @@ fn spawn_fn_parts(
         return Err(ThreadErrorTag::NotSendable);
     };
     let f = gc.as_ref();
-    if f.is_rest || !f.captured_args.is_empty() || f.filled_mask != 0 || f.dicts.is_some() {
+    if !is_fixed_callback(f) {
         return Err(ThreadErrorTag::NotSendable);
     }
     let captures = f
@@ -2593,14 +2612,13 @@ fn try_host_mutex(heap: &mut Heap, initial: Value, word: bool) -> Result<Value, 
 }
 
 /// A lock callback's entry and `use (…)` captures. It runs on the calling
-/// thread, so unlike a `spawn` body it may capture (#1979); partial
-/// applications, rest and generic function values are still refused.
+/// thread, so its captures stay in the same heap (#1979).
 fn lock_callback(heap: &Heap, v: Value) -> Result<(u32, Vec<Value>), ThreadErrorTag> {
     let Some(Object::Fn(gc)) = heap.find_object_by_addr(v.bits()) else {
         return Err(ThreadErrorTag::NotSendable);
     };
     let f = gc.as_ref();
-    if f.is_rest || !f.captured_args.is_empty() || f.filled_mask != 0 || f.dicts.is_some() {
+    if !is_fixed_callback(f) {
         return Err(ThreadErrorTag::NotSendable);
     }
     Ok((f.entry, f.captures.clone()))
@@ -3379,9 +3397,9 @@ mod tests {
     }
 
     #[test]
-    fn portable_rejects_fn_object() {
+    fn portable_rejects_functions_with_extra_state() {
         let mut heap = Heap::default();
-        let pfn = ObjFn {
+        let plain = || ObjFn {
             entry: 0,
             arity: 0,
             is_rest: false,
@@ -3391,12 +3409,16 @@ mod tests {
             dicts: None,
             word_kinds: 0,
         };
-        let (obj, _) = heap.alloc(pfn, Object::Fn);
-        let v = Value::from(obj.addr());
-        assert_eq!(
-            value_to_portable(&heap, v),
-            Err(ThreadErrorTag::NotSendable)
-        );
+        for f in [
+            ObjFn { captures: vec![Value::from(1_i64)], ..plain() },
+            ObjFn { is_rest: true, ..plain() },
+            ObjFn { filled_mask: 1, captured_args: vec![Value::from(1_i64)], ..plain() },
+            ObjFn::poly(0, 0, vec![None]),
+        ] {
+            let (obj, _) = heap.alloc(f, Object::Fn);
+            let v = Value::from(obj.addr());
+            assert_eq!(value_to_portable(&heap, v), Err(ThreadErrorTag::NotSendable));
+        }
     }
 
     #[test]

@@ -369,6 +369,9 @@ fn params_closed(ty: &Ty) -> bool {
 fn params_closed_of(ty: &Ty) -> bool {
     match strip_readonly(ty) {
         Ty::Fun(_, _) | Ty::Existential { .. } | Ty::Forall { .. } => false,
+        // A channel pair is two opaque handle words even when the message
+        // is a function, as in `layout::ty_is_closed`.
+        t @ Ty::App(..) if coil_ty::opaque_handle_name(t).is_some() => true,
         Ty::Sum { name, variants } if crate::layout::is_user_sum(name) => crate::layout::user_sum_closed(variants, params_closed),
         t => t.all_children(params_closed),
     }

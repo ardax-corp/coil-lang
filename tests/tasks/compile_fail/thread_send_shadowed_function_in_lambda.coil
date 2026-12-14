@@ -1,0 +1,17 @@
+// @expected E0119 — an isolated lambda's parameter can shadow a named function.
+use thread::{channel, send};
+
+fn job(int n) -> int {
+    return n + 1;
+}
+
+fn main() {
+    let dispatch = fn (fn(int) -> int job) {
+        let (tx, rx) = match channel() {
+            Ok(pair) => pair,
+            Err(_) => panic "channel failed",
+        };
+        let _ = send(tx, job);
+    };
+    dispatch(fn (int n) => n + 2);
+}
