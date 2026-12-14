@@ -8,6 +8,7 @@ coil: statically typed `.coil` → typecheck → HIR (optimizations) → MIR (ev
 | Project setup, imports, API lookup, grants | `.claude/skills/coil-project` |
 | Regression tests, compile failures, engine comparisons | `.claude/skills/coil-testing` · `tests/README.md` |
 | Generators, tasks, threads, Send errors | `.claude/skills/coil-concurrency` · `docs/internals/send-sync.md` |
+| Security review, host grants, archive trust, FFI, HashDoS | `.claude/skills/coil-security` |
 | Compiler, runtime, pipeline | `.claude/skills/coil-contributor` · `docs/internals/` |
 | Hangs, panics, breakpoints | `.claude/skills/coil-debug` · `docs/internals/debugger.md` |
 | Known gaps / workarounds | `docs/internals/limitations.md` |
