@@ -68,7 +68,9 @@ pub(crate) fn on_deep_stack<R>(f: impl FnOnce() -> R) -> R {
     use corosensei::stack::Stack as _;
     let limit = stack.limit().get() + 64 * 1024;
     let saved = FIBER_STACK_LIMIT.replace(limit);
+    crate::conservative::enter(stack.base().get());
     let out = corosensei::on_stack(&mut stack, f);
+    crate::conservative::leave();
     FIBER_STACK_LIMIT.set(saved);
     DEEP_STACK.with(|d| *d.borrow_mut() = Some(stack));
     out

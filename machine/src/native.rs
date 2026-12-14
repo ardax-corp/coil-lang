@@ -1083,6 +1083,7 @@ impl GenFiber {
             #[cfg(not(target_family = "wasm"))]
             coro: None,
             stack_limit: 0,
+            stack_base: 0,
             yielder: std::ptr::null(),
             parked: std::ptr::null_mut(),
             call: Some(call),
@@ -2598,8 +2599,9 @@ pub unsafe extern "C" fn coil_native_string(ctx: *mut NativeCtx, idx: u64) -> u6
         return handle.bits();
     }
     let s = heap.intern_str(data);
-    // A program string is constant data: counts leave it to the program's end.
-    if heap.rc_counting() {
+    // A program string is constant data: counts leave it to the program's
+    // end, and so does a tracing collector (the cache below names it).
+    if heap.rc_counting() || heap.memory().traces() {
         crate::memory::Object::String(s).rc_set_immortal();
     }
     let handle = common::Value::from(s.as_ptr() as *mut u8 as u64);
@@ -3550,6 +3552,7 @@ thread_local! {
 fn gen_suspend(ctx: *mut NativeCtx, value: u64) -> Option<u64> {
     let y = GEN_YIELDER.get().cast::<corosensei::Yielder<Option<u64>, (u64, usize)>>();
     assert!(!y.is_null(), "a yield outside a generator's fiber");
+    crate::conservative::note_suspend();
     // SAFETY: the running generator fiber set its yielder.
     unsafe { (*y).suspend((value, ctx as usize)) }
 }
@@ -3578,6 +3581,9 @@ pub struct GenFiber {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) coro: Option<GenCoro>,
     pub(crate) stack_limit: usize,
+    /// Its stack's base (highest address), for the tracing collector's
+    /// scan ([`crate::conservative`]).
+    pub(crate) stack_base: usize,
     pub(crate) yielder: *const (),
     /// The context of the call suspended at a yield (its root words are
     /// the generator's saved words meanwhile).
@@ -3597,6 +3603,7 @@ impl Drop for GenFiber {
         {
             // A generator dropped while suspended: its native frames cannot
             // unwind (no unwind tables), so the stack is reclaimed as it is.
+            crate::conservative::forget(self.stack_base);
             // SAFETY: nothing runs on the fiber's stack again.
             unsafe { coro.force_reset() };
         }

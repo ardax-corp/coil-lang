@@ -49,6 +49,8 @@ pub(crate) struct Activation {
     /// Parked in compiled code the top frame called: that code's state.
     pub(crate) callee: Option<Callee>,
     site_record: [u64; 4],
+    /// Where [`Self::link`] named `regs` and `scratch` for the collector.
+    words_at: [*const Vec<u64>; 2],
 }
 
 /// A parked call's state another engine left (compiled code's park record),
@@ -81,7 +83,7 @@ impl Drop for Callee {
 impl Activation {
     pub(crate) fn new(ctx: *mut NativeCtx) -> Self {
         let (frames, regs, scratch) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-        Self { ctx, frames, regs, scratch, locals: Vec::new(), parked: false, rerun: false, rerun_op: false, send: None, callee: None, site_record: [0; 4] }
+        Self { ctx, frames, regs, scratch, locals: Vec::new(), parked: false, rerun: false, rerun_op: false, send: None, callee: None, site_record: [0; 4], words_at: [std::ptr::null(); 2] }
     }
 
     /// Link this activation's call-site record into the context, for as
@@ -94,6 +96,13 @@ impl Activation {
         let ctx = unsafe { &mut *self.ctx };
         self.site_record = [ctx.calls, SITES_SCAN, scan_sites as *const () as u64, data];
         ctx.calls = self.site_record.as_ptr() as u64;
+        // A tracing strategy's collection reads its registers as roots. The
+        // activation may be moved before it unlinks (into [`crate::exec`]'s
+        // `finish`), so the addresses named are kept to take back.
+        self.words_at = [&raw const self.regs, &raw const self.scratch];
+        for w in self.words_at {
+            machine::conservative::register_words(w);
+        }
     }
 
     /// # Safety
@@ -101,6 +110,9 @@ impl Activation {
     pub(crate) unsafe fn unlink(&mut self) {
         let ctx = unsafe { &mut *self.ctx };
         ctx.calls = self.site_record[0];
+        for w in self.words_at {
+            machine::conservative::unregister_words(w);
+        }
     }
 
     pub(crate) fn release(mut self) {

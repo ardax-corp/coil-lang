@@ -83,7 +83,13 @@ fn run_fiber<H: GenHost + ?Sized>(
     let saved_yielder = crate::native::GEN_YIELDER.replace(fiber.yielder);
     crate::native::GEN_CLOSING.set(closing);
     crate::stacks::fiber_switch_fence(std::ptr::from_mut(h));
+    let base = fiber.stack_base;
+    crate::conservative::enter(base);
     let out = fiber.coro.as_mut().expect("a generator fiber").resume(send);
+    crate::conservative::leave();
+    if matches!(out, corosensei::CoroutineResult::Return(_)) {
+        crate::conservative::forget(base);
+    }
     crate::native::GEN_CLOSING.set(false);
     fiber.yielder = crate::native::GEN_YIELDER.replace(saved_yielder);
     crate::stacks::FIBER_STACK_LIMIT.set(saved_limit);
@@ -296,13 +302,14 @@ fn new_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Box<cra
     };
     use corosensei::stack::Stack as _;
     let stack_limit = stack.limit().get() + 64 * 1024;
+    let stack_base = stack.base().get();
     let env = h.native_env();
     let coro = crate::native::GenCoro::with_stack(stack, move |yielder, _first| {
         crate::native::GEN_YIELDER.set(std::ptr::from_ref(yielder).cast());
         crate::native::call(&entry, &words, &env)
     });
     let cleanup = entry.cleanup;
-    Some(Box::new(crate::native::GenFiber { coro: Some(coro), stack_limit, yielder: std::ptr::null(), parked: std::ptr::null_mut(), call: None, cleanup }))
+    Some(Box::new(crate::native::GenFiber { coro: Some(coro), stack_limit, stack_base, yielder: std::ptr::null(), parked: std::ptr::null_mut(), call: None, cleanup }))
 }
 
 /// Close suspended generator `gc`, whose body runs natively: resume its
