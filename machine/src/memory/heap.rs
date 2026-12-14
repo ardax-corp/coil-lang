@@ -167,14 +167,15 @@ pub const UNIT_ENUM_FAST: usize = 64;
 /// Managed heap. Objects are linked in an intrusive list for traversal.
 /// `Gc<T>` handles are copyable; the runtime controls when objects become unreachable.
 pub struct Heap {
+    /// The counting strategy's state ([`counting::CountingState`]): its
+    /// switches, release worklists, `drop`s due and cycle starts.
+    pub(crate) counting: counting::CountingState,
     counts: Box<HeapCounts>,
     gc_next_threshold: usize,
     /// Run the cycle collector on allocation pressure ([`Self::cycles_due`]);
     /// off, only an explicit collection runs it (an embedding host that
     /// collects between frames).
     auto_cycles: bool,
-    /// Cycle collections run ([`Self::cycle_runs`]).
-    cycle_runs: u64,
     /// A `#[realtime]` call is running on this heap's thread
     /// ([`crate::realtime`]): native code allocates through the runtime, so
     /// [`Self::runtime_allocs`] sees every object, and auto-par runs inline.
@@ -245,11 +246,6 @@ pub struct Heap {
     /// object may now point at a freed or reused slot, so a typed handle
     /// is looked up before it is marked ([`Self::early_freed_slot`]).
     freed_early: bool,
-    /// Reference counts are kept (always, but in tests that turn them off,
-    /// [`Self::set_rc_counting`]).
-    rc_on: bool,
-    /// A count that reaches zero frees its object ([`Self::set_rc_frees`]).
-    rc_frees: bool,
     /// The program's memory strategy ([`Self::set_memory`]).
     memory: common::MemoryStrategy,
     /// Non-zero while native code may free a string inline when its count
@@ -258,24 +254,6 @@ pub struct Heap {
     /// [`Self::rc_pending`] for the next runtime `RcDec`
     /// ([`Self::sync_free_gate`]).
     free_gate: Cell<u8>,
-    /// Objects a host-side diff ([`Self::rc_after`]) took to count zero:
-    /// released at the next `RcDec`, once the code has counted what the
-    /// host handed back (a popped element). A collection drops the list
-    /// (the sweep frees what is still unowned; a minor moves objects).
-    pub(crate) rc_pending: std::cell::RefCell<Vec<u64>>,
-    /// [`Heap::rc_release`]'s worklist, kept so a release allocates nothing.
-    pub(crate) rc_stack: Vec<Object>,
-    /// Objects whose count reached zero with their `drop` still owed
-    /// (reference-count plan step 7): roots until the runtime runs it
-    /// ([`Heap::take_rc_due`]) and releases them.
-    pub(crate) rc_due: Vec<u64>,
-    /// What the program's statics still hold as it ends: owned for the
-    /// program's life, so the leak report leaves them out
-    /// ([`Heap::rc_leaks_exempt`]).
-    pub(super) leak_exempt: std::collections::HashSet<u64>,
-    /// The class type ids whose objects can close a reference cycle, a
-    /// bitset ([`Heap::register_cyclic_type`]): the cycle collector's starts.
-    pub(crate) cyclic_types: Vec<u64>,
     /// Allocate movable kinds in the nursery ([`Self::set_nursery`]).
     nursery: bool,
     /// CString arena for the current FFI invoke (reset after each call).
@@ -309,12 +287,12 @@ impl Default for Heap {
             counts: Box::default(),
             gc_next_threshold: GC_NEXT_THRESHOLD,
             auto_cycles: true,
-            cycle_runs: 0,
             watch: false,
             runtime_allocs: 0,
             array_grows: 0,
             release_live: 0,
             release_resident: 0,
+            counting: counting::CountingState::default(),
             byte_cap: usize::MAX,
             gc_growth_factor: GC_GROWTH_FACTOR,
             strings: Table::default(),
@@ -336,15 +314,8 @@ impl Default for Heap {
             early_freed: Vec::new(),
             early_scratch: (Vec::new(), Vec::new(), Vec::new()),
             freed_early: false,
-            rc_on: true,
-            rc_frees: true,
             memory: common::MemoryStrategy::Counting,
-            rc_pending: std::cell::RefCell::new(Vec::new()),
             free_gate: Cell::new(0),
-            rc_stack: Vec::new(),
-            rc_due: Vec::new(),
-            leak_exempt: std::collections::HashSet::new(),
-            cyclic_types: Vec::new(),
             nursery: false,
             ffi_strings: Vec::new(),
             published_span: super::published_span(),
@@ -510,7 +481,7 @@ impl Heap {
 
     /// Open or close native code's inline string free ([`Self::free_gate`]).
     pub(crate) fn sync_free_gate(&self) {
-        let open = self.counts.inline_gate != 0 && self.rc_on && self.rc_frees && self.rc_pending.borrow().is_empty();
+        let open = self.counts.inline_gate != 0 && self.counting.on && self.counting.frees && self.counting.pending.borrow().is_empty();
         self.free_gate.set(u8::from(open));
     }
 
@@ -1216,7 +1187,7 @@ impl Heap {
             (count != COUNT_IMMORTAL && count > owned).then(|| {
                 format!(
                     "{} at {:#x} was freed while something else owns it (count {count}, {owned} owners freed with it)",
-                    rc::kind_name(*obj),
+                    counting::rc::kind_name(*obj),
                     obj.addr()
                 )
             })
@@ -1282,9 +1253,9 @@ impl Heap {
             && self.slab.bumps_clear()
             && self.weaks.is_empty()
             && self.finalizable.is_empty()
-            && self.rc_due.is_empty()
-            && self.rc_pending.borrow().is_empty()
-            && self.leak_exempt.is_empty()
+            && self.counting.due.is_empty()
+            && self.counting.pending.borrow().is_empty()
+            && self.counting.leak_exempt.is_empty()
             && self.counts.alloc_bytes.saturating_mul(ADOPT_DENSITY) >= self.slab.resident_bytes()
     }
 
@@ -1315,8 +1286,8 @@ impl Heap {
         heap.set_nursery(self.nursery);
         heap.set_byte_cap(self.byte_cap);
         heap.memory = self.memory;
-        heap.rc_on = self.rc_on;
-        heap.rc_frees = self.rc_frees;
+        heap.counting.on = self.counting.on;
+        heap.counting.frees = self.counting.frees;
         heap.sync_free_gate();
         heap
     }
@@ -1379,11 +1350,11 @@ impl Heap {
     /// A `drop` (or a generator's close) waits for the next safepoint.
     #[inline]
     pub fn drops_due(&self) -> bool {
-        !self.rc_due.is_empty()
+        !self.counting.due.is_empty()
     }
 
     pub fn safepoint_due(&self) -> bool {
-        !self.rc_due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
+        !self.counting.due.is_empty() || self.cycles_due() || self.over_byte_cap() || self.slab.remote_frees_due() || super::orphans_due()
     }
 
     /// The heap grew past its threshold since the last cycle collection:
@@ -1407,7 +1378,7 @@ impl Heap {
 
     /// Cycle collections run on this heap.
     pub fn cycle_runs(&self) -> u64 {
-        self.cycle_runs
+        self.counting.cycle_runs
     }
 
     /// Whether a `#[realtime]` call is running on this heap's thread.
@@ -1428,7 +1399,7 @@ impl Heap {
     /// What [`crate::realtime`] compares across a call: objects allocated
     /// through the runtime, live objects, array grows, cycle collections.
     pub fn watch_counts(&self) -> (u64, usize, u64, u64) {
-        (self.runtime_allocs, self.counts.live_count, self.array_grows, self.cycle_runs)
+        (self.runtime_allocs, self.counts.live_count, self.array_grows, self.counting.cycle_runs)
     }
 
     /// Allocate instances, enums, boxes, tuples, arrays and closures in the
@@ -1903,7 +1874,7 @@ impl Drop for Heap {
     fn drop(&mut self) {
         // Drop payloads in place; the slab (and its free lists) goes away
         // next, so slots are not returned and nothing is collected first.
-        if rc::rc_leaks_shown() {
+        if counting::rc::rc_leaks_shown() {
             self.report_leaks();
         }
         let mut cur = super::slab::SlotCursor::default();
@@ -5092,30 +5063,33 @@ pub const HEAP_SLAB_HI_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::
 /// 32-bit word.
 pub const HEADER_COUNT_OFFSET: i32 = std::mem::offset_of!(GcHeader, count) as i32;
 
-// The layout a memory strategy written in Coil reads (`common::memory_layout`,
-// step 3a) is this one.
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    use common::memory_layout as l;
-    assert!(HEADER_COUNT_OFFSET as i64 == l::HEADER_COUNT, "common::memory_layout::HEADER_COUNT");
-    assert!(HEADER_FLAGS_OFFSET as i64 == l::HEADER_FLAGS, "common::memory_layout::HEADER_FLAGS");
-    assert!(FLAG_XHEAP as i64 == l::FLAG_XHEAP, "common::memory_layout::FLAG_XHEAP");
-    assert!(COUNT_IMMORTAL as i64 == l::COUNT_IMMORTAL, "common::memory_layout::COUNT_IMMORTAL");
-    assert!(HEAP_SLAB_LO_OFFSET as i64 == l::HEAP_SLAB_LO, "common::memory_layout::HEAP_SLAB_LO");
-    assert!(HEAP_SLAB_HI_OFFSET as i64 == l::HEAP_SLAB_HI, "common::memory_layout::HEAP_SLAB_HI");
-    assert!(HEAP_PUBLISHED_SPAN_OFFSET as i64 == l::HEAP_PUBLISHED_SPAN, "common::memory_layout::HEAP_PUBLISHED_SPAN");
+/// The value of layout entry `which` (`common::memory_layout`'s indices)
+/// in this runtime: what `mem::raw::layout(which)` gives a strategy's
+/// hooks, and what native code makes of it. `-1` for no entry.
+pub fn layout_value(which: i64) -> i64 {
     use crate::native as n;
-    assert!(n::COUNTS_INLINE_GATE as i64 == l::COUNTS_GATE, "common::memory_layout::COUNTS_GATE");
-    assert!(n::COUNTS_FIN_WORDS as i64 == l::COUNTS_FIN_WORDS, "common::memory_layout::COUNTS_FIN_WORDS");
-    assert!(n::COUNTS_FIN_LEN as i64 == l::COUNTS_FIN_LEN, "common::memory_layout::COUNTS_FIN_LEN");
-    assert!(n::COUNTS_ALLOC_BYTES as i64 == l::COUNTS_ALLOC_BYTES, "common::memory_layout::COUNTS_ALLOC_BYTES");
-    assert!(n::COUNTS_LIVE_COUNT as i64 == l::COUNTS_LIVE, "common::memory_layout::COUNTS_LIVE");
-    assert!(n::BUMP_NEXT as i64 == l::BUMP_NEXT, "common::memory_layout::BUMP_NEXT");
-    assert!(n::BUMP_END as i64 == l::BUMP_END, "common::memory_layout::BUMP_END");
-    assert!(n::BUMP_FREE as i64 == l::BUMP_FREE, "common::memory_layout::BUMP_FREE");
-    assert!(n::BUMP_BYTES as i64 == l::BUMP_BYTES, "common::memory_layout::BUMP_BYTES");
-    assert!(n::BUMP_FREE_LINK as i64 == l::BUMP_FREE_LINK, "common::memory_layout::BUMP_FREE_LINK");
-};
+    use common::memory_layout as l;
+    match which {
+        l::HEADER_COUNT => HEADER_COUNT_OFFSET as i64,
+        l::HEADER_FLAGS => HEADER_FLAGS_OFFSET as i64,
+        l::FLAG_XHEAP => FLAG_XHEAP as i64,
+        l::COUNT_IMMORTAL => COUNT_IMMORTAL as i64,
+        l::HEAP_SLAB_LO => HEAP_SLAB_LO_OFFSET as i64,
+        l::HEAP_SLAB_HI => HEAP_SLAB_HI_OFFSET as i64,
+        l::HEAP_PUBLISHED_SPAN => HEAP_PUBLISHED_SPAN_OFFSET as i64,
+        l::COUNTS_GATE => n::COUNTS_INLINE_GATE as i64,
+        l::COUNTS_FIN_WORDS => n::COUNTS_FIN_WORDS as i64,
+        l::COUNTS_FIN_LEN => n::COUNTS_FIN_LEN as i64,
+        l::COUNTS_ALLOC_BYTES => n::COUNTS_ALLOC_BYTES as i64,
+        l::COUNTS_LIVE => n::COUNTS_LIVE_COUNT as i64,
+        l::BUMP_NEXT => n::BUMP_NEXT as i64,
+        l::BUMP_END => n::BUMP_END as i64,
+        l::BUMP_FREE => n::BUMP_FREE as i64,
+        l::BUMP_BYTES => n::BUMP_BYTES as i64,
+        l::BUMP_FREE_LINK => n::BUMP_FREE_LINK as i64,
+        _ => -1,
+    }
+}
 
 // Native code reads and writes the kind and the flags as bytes.
 const _: () = assert!(std::mem::size_of::<Cell<u8>>() == 1);
@@ -5635,12 +5609,9 @@ mod nursery;
 mod inline;
 pub use inline::{InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, inline_object, product_slots, layout_fingerprint, string_alloc, string_free};
 
-#[path = "rc.rs"]
-mod rc;
-pub(crate) use rc::rc_leaks_shown;
-
-#[path = "cycles.rs"]
-mod cycles;
+#[path = "counting/mod.rs"]
+mod counting;
+pub(crate) use counting::rc::rc_leaks_shown;
 
 #[path = "snapshot.rs"]
 mod snapshot;

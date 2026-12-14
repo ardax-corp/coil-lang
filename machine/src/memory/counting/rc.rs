@@ -4,7 +4,7 @@
 //! [`Heap::rc_retain`] / [`Heap::rc_drop`]). An object is freed when its
 //! count reaches zero; cycles go to the cycle collector (`cycles.rs`).
 
-use super::*;
+use super::super::*;
 
 /// `COIL_RC_LEAKS=1`: a heap that goes away names on stderr the objects
 /// still in it that are not immortal: what a static still held, or what
@@ -113,14 +113,14 @@ impl Heap {
     /// Counts are kept in this run.
     #[inline]
     pub fn rc_counting(&self) -> bool {
-        self.rc_on
+        self.counting.on
     }
 
     /// Counts are kept: a count of one tells a writer it is the only
     /// owner.
     #[inline]
     pub fn rc_counts_live(&self) -> bool {
-        self.rc_on
+        self.counting.on
     }
 
     /// `o` gains an owner: atomically when other threads' heaps may name it
@@ -193,7 +193,7 @@ impl Heap {
     /// ([`Self::rc_doomed_drops`]).
     #[inline]
     pub fn free_early_is_noop(&self) -> bool {
-        self.rc_on && self.finalizer_types.is_empty() && self.rc_due.is_empty()
+        self.counting.on && self.finalizer_types.is_empty() && self.counting.due.is_empty()
     }
 
     /// Run the program's code under `memory`: counts are kept when its
@@ -202,8 +202,8 @@ impl Heap {
     /// from this one ([`Self::emptied`]) keeps it.
     pub fn set_memory(&mut self, memory: common::MemoryStrategy) {
         self.memory = memory;
-        self.rc_on = memory.counts();
-        self.rc_frees = memory.frees();
+        self.counting.on = memory.counts();
+        self.counting.frees = memory.frees();
         self.sync_free_gate();
     }
 
@@ -215,7 +215,7 @@ impl Heap {
 
     /// Keep counts in this heap, or not (tests that count by hand).
     pub fn set_rc_counting(&mut self, on: bool) {
-        self.rc_on = on;
+        self.counting.on = on;
         self.sync_free_gate();
     }
 
@@ -510,7 +510,7 @@ impl Heap {
     /// The object a pointer-kind heap word names (a `Result` niche word's
     /// `Err` bit cleared), if any.
     #[inline]
-    pub(super) fn rc_object(&self, v: Value) -> Option<Object> {
+    pub(crate) fn rc_object(&self, v: Value) -> Option<Object> {
         let addr = v.heap_addr() & !1;
         if addr == 0 {
             return None;
@@ -524,7 +524,7 @@ impl Heap {
     /// code's inline counts do, without [`Self::find_object_by_addr`]'s slot
     /// search. A word of unknown kind takes that search; a number none.
     #[inline(always)]
-    pub(super) fn rc_object_of_kind(&self, v: Value, kind: u8) -> Option<Object> {
+    pub(crate) fn rc_object_of_kind(&self, v: Value, kind: u8) -> Option<Object> {
         if kind == common::WORD_POINTER {
             let addr = v.heap_addr() & !1;
             if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
@@ -563,8 +563,8 @@ impl Heap {
     /// in [`Heap::rc_pending`] for the next `RcDec`.
     #[inline]
     fn rc_dec_pending(&self, o: Object) {
-        if self.rc_dec_obj(o) && self.rc_frees {
-            self.rc_pending.borrow_mut().push(o.addr());
+        if self.rc_dec_obj(o) && self.counting.frees {
+            self.counting.pending.borrow_mut().push(o.addr());
             // The next `RcDec` goes through the runtime, which releases it.
             self.free_gate.set(0);
         }
@@ -582,14 +582,14 @@ impl Heap {
             return;
         }
         // Tagged: an owner to give up, not a zero to look at again.
-        self.rc_pending.borrow_mut().push(addr | 1);
+        self.counting.pending.borrow_mut().push(addr | 1);
         self.free_gate.set(0);
     }
 
     /// Release what [`Self::rc_dec_pending`] left at zero and still is.
     #[inline]
     pub(crate) fn rc_release_pending(&mut self) -> usize {
-        if self.rc_pending.get_mut().is_empty() {
+        if self.counting.pending.get_mut().is_empty() {
             return 0;
         }
         self.rc_release_pending_slow()
@@ -598,7 +598,7 @@ impl Heap {
     #[inline(never)]
     fn rc_release_pending_slow(&mut self) -> usize {
         let mut n = 0;
-        let mut pending = std::mem::take(self.rc_pending.get_mut());
+        let mut pending = std::mem::take(self.counting.pending.get_mut());
         // The owners handed over first ([`Self::rc_owe`]), each once.
         pending.retain(|&w| {
             if w & 1 == 0 {
@@ -606,7 +606,7 @@ impl Heap {
             }
             if let Some(o) = self.find_object_by_addr(w & !1)
                 && self.rc_dec_obj(o)
-                && self.rc_frees
+                && self.counting.frees
             {
                 n += self.rc_release(o);
             }
@@ -650,12 +650,12 @@ impl Heap {
     /// step 4): a frame may still name an object no heap word does.
     #[inline]
     pub fn rc_frees(&self) -> bool {
-        self.rc_frees && self.rc_counting()
+        self.counting.frees && self.rc_counting()
     }
 
     /// Free objects whose count reaches zero ([`Self::rc_drop`]).
     pub fn set_rc_frees(&mut self, on: bool) {
-        self.rc_frees = on;
+        self.counting.frees = on;
         self.sync_free_gate();
     }
 
@@ -689,7 +689,7 @@ impl Heap {
             return 0;
         }
         let n = match self.rc_typed(v) {
-            Some(o) if self.rc_dec_obj(o) && self.rc_frees => self.rc_release(o),
+            Some(o) if self.rc_dec_obj(o) && self.counting.frees => self.rc_release(o),
             _ => 0,
         };
         n + self.rc_release_pending()
@@ -698,7 +698,7 @@ impl Heap {
     /// [`Self::rc_drop`] in a heap that keeps counts.
     fn rc_release_word(&mut self, v: Value) -> usize {
         match self.rc_object(v) {
-            Some(o) if self.rc_dec_obj(o) && self.rc_frees => self.rc_release(o),
+            Some(o) if self.rc_dec_obj(o) && self.counting.frees => self.rc_release(o),
             _ => 0,
         }
     }
@@ -710,7 +710,7 @@ impl Heap {
     /// a `drop` or a close waits for it in [`Self::rc_due`]). The last
     /// collection's root buffer is no test: it is stale once that ends, and
     /// frames count their words. Returns how many objects it freed.
-    pub(super) fn rc_release(&mut self, obj: Object) -> usize {
+    pub(crate) fn rc_release(&mut self, obj: Object) -> usize {
         if self.rc_free_plain_string(obj) {
             return 1;
         }
@@ -720,7 +720,7 @@ impl Heap {
             unsafe { self.rc_free(obj) };
             return 1;
         }
-        let mut stack = std::mem::take(&mut self.rc_stack);
+        let mut stack = std::mem::take(&mut self.counting.stack);
         stack.push(obj);
         self.rc_release_worklist(stack)
     }
@@ -758,8 +758,8 @@ impl Heap {
             }
             if !self.rc_releasable(obj) {
                 // Its `drop` runs first, at the runtime's next safepoint.
-                if obj.rc_count() == 0 && (self.pending_drop(obj) || Self::close_owed(obj)) && !self.rc_due.contains(&obj.addr()) {
-                    self.rc_due.push(obj.addr());
+                if obj.rc_count() == 0 && (self.pending_drop(obj) || Self::close_owed(obj)) && !self.counting.due.contains(&obj.addr()) {
+                    self.counting.due.push(obj.addr());
                     continue;
                 }
                 continue;
@@ -777,7 +777,7 @@ impl Heap {
             // frames count theirs once [`Self::rc_frees`] is on.
             unsafe { self.rc_free(obj) };
         }
-        self.rc_stack = stack;
+        self.counting.stack = stack;
         // A large release may leave whole chunks empty.
         if n >= RELEASE_CHECK_FREES {
             self.release_chunks_if_due();
@@ -930,7 +930,7 @@ impl Heap {
         unsafe { self.dealloc_gc(gc) };
     }
 
-    pub(super) unsafe fn rc_free(&mut self, obj: Object) {
+    pub(crate) unsafe fn rc_free(&mut self, obj: Object) {
         if obj.is_weak_target() {
             self.clear_weaks_to(obj.addr());
         }
@@ -1033,7 +1033,7 @@ impl Heap {
         let keep = (instance || !words.is_empty())
             && !matches!(&o, Object::Instance(i) if i.as_ref().slots_trail())
             && o.generation() & GEN_YOUNG != 0
-            && self.rc_frees
+            && self.counting.frees
             && o.rc_count() == 1
             && !o.is_xheap()
             && !o.is_weak_target()
@@ -1056,7 +1056,7 @@ impl Heap {
         }
         o.rc_dec();
         // The moved words keep the owner the object held; the rest lose it.
-        let mut stack = std::mem::take(&mut self.rc_stack);
+        let mut stack = std::mem::take(&mut self.counting.stack);
         if !instance {
             // An enum's kinds are packed in its payload.
             let packed = words.kinds();
@@ -1098,11 +1098,11 @@ impl Heap {
         // SAFETY: its count is zero and its words are released or moved.
         unsafe { self.hold_slot(o) };
         if stack.is_empty() {
-            self.rc_stack = stack;
+            self.counting.stack = stack;
         } else {
             self.rc_release_worklist(stack);
         }
-        if !self.rc_pending.get_mut().is_empty() {
+        if !self.counting.pending.get_mut().is_empty() {
             self.rc_release_pending();
         }
         o.addr()
@@ -1253,10 +1253,10 @@ impl Heap {
 
     /// [`rc_leaks_shown`]: tally the live objects that are not immortal by
     /// kind and print them (one line, nothing when there are none).
-    pub(super) fn report_leaks(&self) {
+    pub(crate) fn report_leaks(&self) {
         // What an immortal object holds (a static's value restored from the
         // compile-time snapshot, written since) lives as long as it does.
-        let mut exempt = self.leak_exempt.clone();
+        let mut exempt = self.counting.leak_exempt.clone();
         let immortal: Vec<Object> = self.objects().filter(|o| o.rc_count() == COUNT_IMMORTAL).collect();
         self.reach_into(immortal, &mut exempt);
         let mut by_kind: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
@@ -1280,10 +1280,10 @@ impl Heap {
     /// [`Self::report_leaks`] leaves out `roots` (the statics' words as the
     /// program ends) and what they reach: they live as long as the program.
     pub(crate) fn rc_leaks_exempt(&mut self, roots: &[Value]) {
-        let mut seen = std::mem::take(&mut self.leak_exempt);
+        let mut seen = std::mem::take(&mut self.counting.leak_exempt);
         let stack: Vec<Object> = roots.iter().filter_map(|v| self.rc_object(*v)).collect();
         self.reach_into(stack, &mut seen);
-        self.leak_exempt = seen;
+        self.counting.leak_exempt = seen;
     }
 
     /// Add to `seen` the objects `stack` holds and every object they reach.
@@ -1320,10 +1320,10 @@ impl Heap {
             return;
         }
         // A payload that reaches zero is the caller's to count, not freed.
-        let mut moved = std::mem::take(&mut self.rc_stack);
+        let mut moved = std::mem::take(&mut self.counting.stack);
         self.rc_dec_children(obj, &mut moved);
         moved.clear();
-        self.rc_stack = moved;
+        self.counting.stack = moved;
         // SAFETY: nothing names a fresh box but the call's result word.
         unsafe { self.rc_free(obj) };
     }
@@ -1381,7 +1381,7 @@ impl Heap {
 
     /// The objects [`Self::rc_release`] left for their `drop`.
     pub fn take_rc_due(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.rc_due)
+        std::mem::take(&mut self.counting.due)
     }
 
     /// Whether [`Self::rc_release`] may free `obj`.
@@ -1410,7 +1410,7 @@ impl Heap {
 }
 
 /// A kind's name, as the leak report and the count check print it.
-pub(super) fn kind_name(obj: Object) -> &'static str {
+pub(crate) fn kind_name(obj: Object) -> &'static str {
     match obj {
         Object::String(_) => "string",
         Object::Instance(_) => "instance",
@@ -1599,7 +1599,7 @@ mod tests {
         }
         a.rc_inc();
         d.rc_inc();
-        heap.rc_frees = true;
+        heap.counting.frees = true;
         let live = heap.counts.live_count;
         assert_eq!(heap.rc_release_word(ptr(a)), 1);
         assert_eq!(heap.counts.live_count, live - 1);
