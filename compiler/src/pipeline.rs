@@ -1024,13 +1024,17 @@ impl Pipeline {
 
     /// Native code counts through the embedded hooks (memory strategies,
     /// step 3): every module but `core` takes them in, as it takes `core`.
+    /// Both strategies' are taken in, as the program's strategy is known
+    /// only once discovery is done; the tree shake keeps its own.
     fn enqueue_mem_hooks(&mut self, from: &Path) {
-        let hooks = crate::macros::mem_rc_module_path();
-        if from == hooks || from == crate::macros::core_module_path() {
+        let all = [crate::macros::mem_rc_module_path(), crate::macros::mem_arena_module_path()];
+        if all.iter().any(|h| h == from) || from == crate::macros::core_module_path() {
             return;
         }
-        self.record_module_dep(from, &hooks);
-        self.enqueue_file(hooks);
+        for hooks in all {
+            self.record_module_dep(from, &hooks);
+            self.enqueue_file(hooks);
+        }
     }
 
     /// [`Self::record_module_dep`] of a `use` / `mod` at `range` in `from`.
