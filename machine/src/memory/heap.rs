@@ -1258,6 +1258,10 @@ impl Heap {
     /// is shared or copied instead. Call [`Self::promote_young`] first.
     pub(crate) fn adoptable(&self) -> bool {
         self.shares_objects()
+            // Under a strategy that frees nothing before its heap ends, the
+            // job's garbage would come along: its result is copied out and
+            // its heap goes.
+            && self.memory.frees()
             && self.xlive() == 0
             && !self.slab.remote_frees_due()
             && !self.slab.has_young_chunks()
