@@ -9,7 +9,7 @@ Read when you need syntax detail beyond SKILL.md. User docs live in [coil-websit
 - `never` from `return`/`raise`/`panic` and proven-infinite loops absorbs in joins.
 - Path completeness: concrete non-unit returns need all paths to exit (`E0111`).
 - Casts: `expr as T` — see [casts](https://github.com/ardax-corp/coil-website/blob/main/src/content/docs/language/casts.md) (`/docs/language/casts`).
-- Cast matrix (`expr as T`; `T` is `int`, `float`, `byte`, `bool` or a byte array; no sized integer types, no `string` / `char` target). `int` to `float` converts; `float` to `int` truncates toward zero, saturates at the `int` range and gives `0` for `NaN`; `int` to `byte` keeps the low 8 bits (`300` is `44`, `-1` is `255`); `int` to `bool` is `x != 0`; `byte` to `int` and `bool` to `int` widen (`true` is `1`). These pairs are `E0102`: `byte` to `float`, `byte` to `bool`, `float` to `byte`, `float` to `bool`, `bool` to `byte`, `bool` to `float`; go through `int` (`b as int as float`). A literal `int` outside `0..=255` `as byte` is a compile error. Byte arrays convert both ways (`v as [byte; N]` of a `Vec<byte>`, `a as Vec<byte>` of a `[byte; N]`); a `Vec<byte>` whose length is not `N` panics (`cannot cast a \`Vec<byte>\` of 3 bytes to \`[byte; 2]\``), and the result is a value of its own (a write through it never shows in the operand). `Into` has the same pairs (`let f: float = n.into()`).
+- For `float32` conversions see `tests/types/float32_scalars.coil`. Common casts (`expr as T`; `T` is `int`, `float`, `byte`, `bool` or a byte array; no sized integer types, no `string` / `char` target). `int` to `float` converts; `float` to `int` truncates toward zero, saturates at the `int` range and gives `0` for `NaN`; `int` to `byte` keeps the low 8 bits (`300` is `44`, `-1` is `255`); `int` to `bool` is `x != 0`; `byte` to `int` and `bool` to `int` widen (`true` is `1`). These pairs are `E0102`: `byte` to `float`, `byte` to `bool`, `float` to `byte`, `float` to `bool`, `bool` to `byte`, `bool` to `float`; go through `int` (`b as int as float`). A literal `int` outside `0..=255` `as byte` is a compile error. Byte arrays convert both ways (`v as [byte; N]` of a `Vec<byte>`, `a as Vec<byte>` of a `[byte; N]`); a `Vec<byte>` whose length is not `N` panics (`cannot cast a \`Vec<byte>\` of 3 bytes to \`[byte; 2]\``), and the result is a value of its own (a write through it never shows in the operand). `Into` has the same pairs (`let f: float = n.into()`).
 - Scalar-backed enums stay a nominal type (`Status`). In expression position they implicitly coerce to the backing (`let n: int = Status::Ok`, `Status::Ok + 1`). Every operator the backing type takes works on the backing value and gives the backing type: arithmetic, bitwise, shift, string `+`, unary `-` / `~` / `!`, `&&` / `||`, a condition, and `x += Status::Ok` on an `int` `x`. `s += 1` on a `Status` is an error (the result is an `int`). Two values of one enum that has the operator's instance (`impl Mul for Bit`) use the instance. Show of a scalar case is the backing (`Status::Ok` shows as `200`). No reverse coerce (`int` → `Status`) and no matching a raw `200` against a `Status` scrutinee.
 - Payload enums are not heap-only: heap `Option<T>` / heap-heap `Result<T,E>` are pointer niches; `Option<int>` / immediate-Ok `Result` / arity-≤1 user payload enums use two words `[payload, tag]` on a *direct* call and return. Arity-2 immediate products use `[a, b]` ([#302](https://github.com/ardax-corp/coil-lang/pull/302)). Nested, `CallIndirect`, and unsure consumers stay boxed `ObjEnum`.
 
@@ -38,10 +38,10 @@ block       { stmts; expr }
 lambda      fn (T x) use (y) => expr   // first-class fn values; named fns CALL without use
 array lit   [1, 2, 3]
 tuple       (a, b)
-dict        { key: val, … }
+record      { key: val, … }
 enum ctor   Status::Ok, Option::Some(x), Color::Red
 raise       raise "msg"        // catchable Result::Err (not process abort)
-panic       panic "msg"        // abort process; CLI/embed exit 1 (Q5)
+panic       panic "msg"        // fails the current task or top-level run
 try?        expr?              // Result early return
 default     expr ?? default
 optional    expr?.field
@@ -71,19 +71,23 @@ Matching a tuple or an anonymous record is a `let`: `let (a, b) = t;` and then `
 
 ```coil
 use io::{stdout, open, close};
-use io::sync::{println, write_all, read_to_end};   // coil-stdlib
+use io::sync::{println, write_all, read_to_end};
 use string::{format, to_bytes};
 
-// Write formatted text (`print` for no newline)
-let _ = println(format("%s %i", "hi", 42));
-// Raw bytes to a stream
-let _ = write_all(stdout(), to_bytes("raw"));
-
-// Read file to bytes
-let s = open("path", "r")?;
-let buf = read_to_end(s)?;
-close(s)?;
+fn main() {
+    println(format("%s %i", "hi", 42))?;
+    write_all(stdout(), to_bytes("raw"))?;
+    let s = open("path", "r")?;
+    defer use (s) {
+        let _ = close(s);
+    }
+    let buf = read_to_end(s)?;
+    println(buf.len().show())?;
+}
 ```
+
+This example requires a readable file named `path`, the stdlib root and
+`--allow-read`. The deferred close runs even when reading fails.
 
 Buffers are `Vec<byte>`, not `string`. Convert via `string::to_bytes` / `from_bytes`.
 
@@ -92,19 +96,16 @@ Sync adapters exist for blocking-style loops on non-blocking streams — see [io
 ## Error handling patterns
 
 ```coil
-fn fallible() -> Result<int, string> {
-    if bad { return Result::Err("oops"); }
-    return Result::Ok(42);
+fn positive(int n) -> Result<int, string> {
+    if n <= 0 {
+        raise "expected a positive number";
+    }
+    return n;
 }
 
-fn caller() -> Result<int, string> {
-    let x = fallible()?;   // propagate Err
-    return Result::Ok(x + 1);
-}
-
-match opt {
-    Option::None => 0,
-    Option::Some(v) => v,
+fn increment(int n) -> Result<int, string> {
+    let x = positive(n)?;
+    return x + 1;
 }
 ```
 
@@ -112,8 +113,8 @@ Constructor names are per-enum. Qualified form is canonical (`Status::Ok`, `Resu
 
 `assert!(cond)` / `assert!(cond, msg)` in tests (`use tests::assert;`, coil-stdlib) — raises `Err` when `cond` is false.
 
-`raise` is catchable (`Err` + return). `panic` aborts; checksum / CLI boards
-use `panic` so a `try`/`?` cannot swallow the failure (Q5).
+`raise` returns `Err` from the current function. In Result mode, successful
+bare returns are wrapped in `Ok`. An unhandled `Err` from `main` fails the run.
 
 ## Module resolution
 
@@ -137,11 +138,12 @@ Tests are `test("desc") { … }` statements, not `#[test]` on `fn`.
 
 ## FFI quick patterns
 
-Compile-time (no `use ffi`):
+For a linked call see `examples/ffi_extern.coil` and its build instructions.
+The locally built library uses the following declaration.
 
 ```coil
-extern "c" {
-    fn strlen(string s) -> int;
+extern "sum" {
+    fn sum(int a, int b) -> int;
 }
 ```
 
@@ -151,7 +153,7 @@ library while the program runs with the coil-ffi package
 
 ## Iterator / for-in
 
-`for x in expr` uses `IntoIterator` / `Iterator` from prelude. Works on arrays, homogeneous tuples/dicts, numeric ranges (`int`/`byte`/`float`), coroutines, user `impl`s, and a value of a type parameter bounded by `Iterator` (`fn f<I: Iterator>(I it) { for x in it { … } }`, through the bound's dictionary; it advances `it`). A type parameter bounded only by `IntoIterator` is E0119: no bound says what `T::IntoIter`'s `next` is. Numeric ranges also have inherent `.to_vec() -> Vec<T>`.
+`for x in expr` uses `IntoIterator` / `Iterator` from prelude. Works on arrays, homogeneous tuples, numeric ranges (`int`/`byte`/`float`), coroutines, user `impl`s, and a value of a type parameter bounded by `Iterator` (`fn f<I: Iterator>(I it) { for x in it { … } }`, through the bound's dictionary; it advances `it`). A type parameter bounded only by `IntoIterator` is E0119: no bound says what `T::IntoIter`'s `next` is. Numeric ranges also have inherent `.to_vec() -> Vec<T>`.
 
 ## What does NOT exist
 

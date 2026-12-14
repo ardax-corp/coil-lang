@@ -30,7 +30,7 @@
 
 ## Codegen notes
 
-- **Method-based APIs** — prefer inherent/`impl` methods over free functions for type-tied ops (stdlib, new language surface). Free generic fns returning enums are codegen-fragile; see `docs/internals/limitations.md`.
+- **Method-based APIs** — prefer inherent/`impl` methods over free functions for type-tied ops (stdlib, new language surface).
 - `hir::fold`: scalar const folding and algebraic identities; `if` on a literal keeps one branch; `hir::unroll`: full unroll of counted loops ≤8 trips.
 - Typed inlining in HIR (`hir::inline`); tail calls for eligible self- and sibling-cycle recursion ([#316](https://github.com/ardax-corp/coil-lang/pull/316); `MirFunc::tail_targets`, `is_tail_call_inst`; both engines take the frame: Cranelift `return_call`, the interpreter reuses its activation). Two-slot `?` flatten is codegen ([#307](https://github.com/ardax-corp/coil-lang/pull/307)), not InstCombine.
 - Match: `hir::match_tree` groups rows by outermost constructor, so a nested match tests the scrutinee's tag once and then only the sub-patterns of that tag's rows. MIR reads a payload with `MatchPayload`. Nested niche `Option`/`Result` words are tested by layout (`0` / bit 0).
@@ -49,7 +49,7 @@
 
 ## Typechecker limitations (known)
 
-See [docs/internals/limitations.md](docs/internals/limitations.md) for the full inventory. Summary:
+See [docs/internals/limitations.md](../../../docs/internals/limitations.md) for the full inventory. Summary:
 
 - `codegen_var_types` side table still used for some Identifier paths.
 - Path completeness (`E0111`) for concrete non-unit returns on named fns.

@@ -9,39 +9,48 @@ description: >-
 
 # coil debug troubleshooting
 
-Prefer **batch scripts** (`-x` + `--batch`) over interactive REPL when automating.
-`coil debug` compiles in memory — it never writes `out.ccoil`.
+## Reproduce first
 
-Full command reference: [docs/internals/debugger.md](docs/internals/debugger.md).
-For MIR dumps without running: `coil dissect <file.coil> --fn <pat>`.
+Record the failing command, input, roots, grants, optimization level and
+`coil targets --build-id`. Preserve the output and exit status. For a test
+case, start with [coil-testing](../coil-testing/SKILL.md). Reduce it to a
+standalone `main` before using the debugger. For missing helpers or modules
+see [coil-project](../coil-project/SKILL.md).
 
-## Quick start
+`coil debug` compiles source in memory at `-O0` and interprets raw MIR.
+It cannot reproduce every optimized or native failure. For a standalone
+program, compare the original run with `coil -O0` and `coil --mir` using
+the same arguments. If only optimized code fails, inspect the failing
+level with `coil dissect` before drawing conclusions from stepping.
+
+## Batch session
+
+From coil-lang with the sibling stdlib layout, run
 
 ```bash
-# Build helpers next to `coil` (required for dispatch)
-cargo build -q
-
-# Interactive REPL
-cargo run --quiet -- debug path/to/prog.coil
-
-# DAP over stdio (any DAP client: nvim-dap, etc.)
-coil debug --dap
-
-# Scripted (preferred for agents)
-cargo run --quiet -- debug path/to/prog.coil -x /tmp/coil_dbg.txt --batch
-
-# Grant-gated programs (same flags as compile / dissect)
-coil debug gated.coil --allow-exit -x /tmp/coil_dbg.txt --batch
+stdlib=../coil-stdlib/src
+coil debug --root "$stdlib" examples/fib.coil --batch <<'CMDS'
+break fib
+run
+bt
+info locals
+print n
+quit
+CMDS
 ```
 
-Use `coil dissect` for MIR/HIR/AST dumps; use `--release` for faster runs.
+Confirm a stop in `fib` and a value for `n`. Quoting the delimiter preserves
+slot names like `$0`. Use `-x path/to/commands --batch` to replay a file.
+A failed command leaves the rest of the script running but makes the final
+status nonzero. A script ending in `quit` at a breakpoint only proves that
+execution reached the stop. Rerun the original command to verify the fix.
 
 ## Command cheat sheet
 
 | Need | Commands |
 |------|----------|
 | IDE debug session | `coil debug --dap` (DAP client launches adapter) |
-| Stop in a function | `break fib` / `b Foo::method` then `run` |
+| Stop in a function | `break fib` / `break fib if n == 3` / `b Foo::method` then `run` |
 | Stop at a line | `break file.coil:12` or `break 12` (entry file) |
 | See how you got here | `bt` |
 | See source | `list` |
@@ -54,104 +63,28 @@ Use `coil dissect` for MIR/HIR/AST dumps; use `--release` for faster runs.
 
 Recursive functions re-hit function breakpoints on every call — `delete` before `continue` to run to completion.
 
-## Workflow: infinite loop / hang
+## Interpret a stop
 
-Suspect a tight loop or runaway recursion when the process never exits.
-
-```
-Task:
-- [ ] 1. Identify candidate fn / loop site (source or `dissect --fn`)
-- [ ] 2. Break on entry; `run`; confirm stop
-- [ ] 3. `bt` + `list` + `print $N` — note depth / slots
-- [ ] 4. `next` or `stepi` a few times — does the MIR op / line / locals change?
-- [ ] 5. If recursion: watch `bt` depth grow unboundedly
-- [ ] 6. Fix source; re-run the same `-x` script to confirm exit
-```
-
-**Batch template** (`/tmp/coil_dbg.txt`):
-
-```text
-# Break on the looping function or a line inside the loop body
-break looping_fn
-run
-bt
-list
-info registers
-# Step a handful of times; if depth/slots never progress toward exit → infinite
-next
-next
-next
-bt
-print $0
-quit
-```
-
-**Signals**
-- `bt` depth climbs on every `continue`/`next` → unbounded recursion
-- Same source line + same `$N` forever after `next`/`stepi` → stuck loop / bad condition
-- Never reaches `Program exited normally.` after `delete` + `continue` → still looping
-
-Timeout the process if needed (`timeout 5s cargo run -- …`); a hang after `continue` is itself evidence.
-
-## Workflow: wrong value / bad print
-
-```text
-break compute
-run
-bt
-list
-print $0
-info locals
-print n
-bt
-list
-quit
-```
-
-Compare named locals / slots to expected intermediates. Use `disas <fn>` to see the MIR a line became (the debugger always runs raw MIR at `-O 0`, so no pass has reordered it).
-
-## Workflow: panic
-
-```text
-# Break just before the panic site (fn or line), or run until panic
-break suspect_fn
-run
-bt
-print $0
-info locals
-print n
-quit
-```
-
-Panic stops the session (`Program panicked.` / non-zero in `--batch`). `bt` + `list` at the last stop show the path; `resolve` uses `debug_locs` when known.
-
-## Workflow: unexpected control flow
-
-```text
-break caller
-run
-next
-bt
-finish
-bt
-disas callee
-quit
-```
-
-`finish` returns to the caller; `bt` shows whether the intended callee ran.
-
-## Agent rules
-
-1. Write a temp `-x` script; run with `--batch`; capture stdout/stderr.
-2. Start with **function** breakpoints (`break name`) — more reliable than lines when `debug_locs` are sparse (`verified: false` / `no code locations`).
-3. After a recursive hit, `delete` before `continue` unless you intend to stop on every call.
-4. Prefer `next` for source-level progress; use `stepi` + `disas` when line info is missing.
-5. Prefer **named** locals (`print n`, `info locals`); fall back to `$N` when a name is missing.
-6. Do not rely on `out.ccoil` for debug sessions; delete it only if mixing with normal `coil` runs.
-7. If debug cannot set a line BP, fall back to `coil dissect <file> --fn <pat>` to find the body's full name and `break` on that function instead.
+- **Hang** — bound the debugger process with an external timeout. Break
+  before the suspected loop, inspect `bt`, `list` and `info locals`, then
+  repeat `stepi` and `info registers`. Track the loop condition or recursion
+  depth across iterations. A repeated line alone proves little. If execution
+  waits on a channel or join, trace the producer and consumer with
+  [coil-concurrency](../coil-concurrency/SKILL.md).
+- **Wrong value** — stop just before the write, compare named locals before
+  and after `next`, and inspect `disas` if several operations share a line.
+  Check copy-on-write versus a `mut` borrow and any dropped Result.
+- **Panic** — keep the original stderr and first application frame. Break
+  before that location and collect `bt`, `list` and operands while the frame
+  is live. Check for an `Err` escaping `main` as well as explicit panics.
+- **Missing breakpoint** — use `coil dissect --root "$stdlib" examples/fib.coil --fn fib --hir`
+  with the real file and name to find the qualified symbol. Prefer a function
+  breakpoint when the line lacks a code location. For generated source try
+  `--expand`. For native-only failures keep a focused reproducer and follow
+  [coil-contributor](../coil-contributor/SKILL.md).
 
 ## Related docs
 
-- [docs/internals/debugger.md](docs/internals/debugger.md)
-- [docs/internals/dissect.md](docs/internals/dissect.md)
-- [docs/internals/debug-info.md](docs/internals/debug-info.md)
+- [docs/internals/debugger.md](../../../docs/internals/debugger.md)
+- [docs/internals/dissect.md](../../../docs/internals/dissect.md)
+- [docs/internals/debug-info.md](../../../docs/internals/debug-info.md)
