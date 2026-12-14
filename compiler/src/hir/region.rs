@@ -109,7 +109,7 @@ pub(super) fn mark(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>) 
 /// block.
 fn regions(body: &HirBody) -> Vec<HashSet<HirId>> {
     let op = |id: HirId| match &body.expr(id).kind {
-        HirKind::Builtin { op, .. } => Some(op.clone()),
+        HirKind::Builtin { op, .. } => Some(*op),
         _ => None,
     };
     let mut out = Vec::new();

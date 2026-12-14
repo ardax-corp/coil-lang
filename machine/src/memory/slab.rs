@@ -641,6 +641,10 @@ struct FreeClass {
 
 type FreeLists = Vec<FreeClass>;
 
+/// A region around the open one: its cursors and its chunks
+/// (`(nursery class, chunk index)`).
+type SavedRegion = ([Bump; YOUNG_CLASSES], Vec<(usize, usize)>);
+
 pub struct Slab {
     chunks: ChunkTable,
     /// Free lists keyed by `(slot_size, align)`. A handful of classes; a
@@ -683,7 +687,7 @@ pub struct Slab {
     /// The open region's chunks: `(nursery class, chunk index)`.
     region_used: Vec<(usize, usize)>,
     /// The regions around the open one: their cursors and chunks.
-    region_saved: Vec<([Bump; YOUNG_CLASSES], Vec<(usize, usize)>)>,
+    region_saved: Vec<SavedRegion>,
     /// How many regions are open.
     region_depth: usize,
     /// Per chunk index: the chunk holds a region's objects.
