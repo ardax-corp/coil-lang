@@ -66,7 +66,7 @@ pub struct TestOptions {
     pub early_free: Option<compiler::EarlyFree>,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
-    /// `--memory rc|arena|none`; `None` counts.
+    /// `--memory rc|arena|gc|none`; `None` counts.
     pub memory: Option<compiler::MemoryStrategy>,
     /// `--contract-runs`: calls per generated contract test (0: none).
     pub contract_runs: u32,
