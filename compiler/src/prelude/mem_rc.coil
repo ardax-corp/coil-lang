@@ -1,0 +1,85 @@
+// The counting strategy's inline hooks (docs/internals/memory-strategy.md,
+// step 3a). Native code emits `retain` or `release` in place of each count
+// change of a word that is an object or null; the hooks count in the
+// object's header and call the strategy's slow paths only for an object
+// another heap may name or for a last owner. Address arithmetic wraps: it
+// never overflows, and a checked add would cost a test per hook. The
+// compiler writes the runtime's layout in for the names that start with
+// LAYOUT.
+//
+// A word counts only when it names an object of this heap (or, in a
+// program that starts threads, of the heap that published its span): a
+// tagged word, a function's code offset or a static's address does not.
+use mem::raw::heap;
+use mem::raw::shares;
+use mem::raw::load8;
+use mem::raw::load32;
+use mem::raw::load64;
+use mem::raw::store32;
+use mem::counting::count_shared;
+use mem::counting::release_last;
+use prelude::num::wrapping_add;
+
+#[no_alloc]
+fn retain(int s) {
+    if s & 6 != 0 {
+        return;
+    }
+    let h = heap();
+    if h == 0 {
+        return;
+    }
+    if s < load64(wrapping_add(h, LAYOUT_SLAB_LO)) || s >= load64(wrapping_add(h, LAYOUT_SLAB_HI)) {
+        if !shares() {
+            return;
+        }
+        let span = load64(wrapping_add(h, LAYOUT_PUBLISHED));
+        if s < load64(span) || s >= load64(wrapping_add(span, 8)) {
+            return;
+        }
+    }
+    let o = s & -2;
+    if shares() && load8(wrapping_add(o, LAYOUT_FLAGS)) & LAYOUT_XHEAP != 0 {
+        count_shared(s, 0);
+        return;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_COUNT));
+    if c == LAYOUT_IMMORTAL {
+        return;
+    }
+    store32(wrapping_add(o, LAYOUT_COUNT), wrapping_add(c, 1));
+}
+
+#[no_alloc]
+fn release(int s) {
+    if s & 6 != 0 {
+        return;
+    }
+    let h = heap();
+    if h == 0 {
+        return;
+    }
+    if s < load64(wrapping_add(h, LAYOUT_SLAB_LO)) || s >= load64(wrapping_add(h, LAYOUT_SLAB_HI)) {
+        if !shares() {
+            return;
+        }
+        let span = load64(wrapping_add(h, LAYOUT_PUBLISHED));
+        if s < load64(span) || s >= load64(wrapping_add(span, 8)) {
+            return;
+        }
+    }
+    let o = s & -2;
+    if shares() && load8(wrapping_add(o, LAYOUT_FLAGS)) & LAYOUT_XHEAP != 0 {
+        count_shared(s, 1);
+        return;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_COUNT));
+    if c == LAYOUT_IMMORTAL {
+        return;
+    }
+    if c <= 1 {
+        release_last(s);
+        return;
+    }
+    store32(wrapping_add(o, LAYOUT_COUNT), wrapping_add(c, -1));
+}

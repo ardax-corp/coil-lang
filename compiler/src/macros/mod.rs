@@ -75,6 +75,46 @@ pub const THREAD_LOCKS_SOURCE: &str = include_str!("../prelude/thread_locks.coil
 /// of one is a `use thread_locks::x` ([`forward_thread_uses`]).
 pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", "try_read", "try_write", "Shared", "Atomic", "SharedBuffer", "BufferElement"];
 
+/// Module path of the counting strategy's inline hooks
+/// (`docs/internals/memory-strategy.md`, step 3a): `retain` and `release`,
+/// which native code emits in place of a count change under
+/// `COIL_MEM_HOOKS=coil`.
+pub const MEM_RC_MODULE: &str = "mem_rc";
+
+/// The bodies of [`MEM_RC_MODULE`] native code emits: an increment's hook,
+/// then a decrement's.
+pub const MEM_RC_HOOKS: [&str; 2] = ["mem_rc::retain", "mem_rc::release"];
+
+/// Source of the embedded [`MEM_RC_MODULE`]: Coil over `mem::raw`, with the
+/// runtime's header and heap layout written in as numbers, so the hooks
+/// read what native code's hand-written counts read.
+pub fn mem_rc_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use common::memory_layout as l;
+        include_str!("../prelude/mem_rc.coil")
+            .replace("LAYOUT_COUNT", &l::HEADER_COUNT.to_string())
+            .replace("LAYOUT_FLAGS", &l::HEADER_FLAGS.to_string())
+            .replace("LAYOUT_XHEAP", &l::FLAG_XHEAP.to_string())
+            .replace("LAYOUT_IMMORTAL", &l::COUNT_IMMORTAL.to_string())
+            .replace("LAYOUT_SLAB_LO", &l::HEAP_SLAB_LO.to_string())
+            .replace("LAYOUT_SLAB_HI", &l::HEAP_SLAB_HI.to_string())
+            .replace("LAYOUT_PUBLISHED", &l::HEAP_PUBLISHED_SPAN.to_string())
+    });
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`MEM_RC_MODULE`].
+pub fn mem_rc_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem_rc.coil")
+}
+
+/// Whether native code counts through the Coil hooks of [`MEM_RC_MODULE`]
+/// (`COIL_MEM_HOOKS=coil`) rather than its hand-written count code: the
+/// compile then takes the module in and keeps its hooks.
+pub fn mem_hooks_in_coil() -> bool {
+    std::env::var("COIL_MEM_HOOKS").is_ok_and(|v| v == "coil")
+}
+
 /// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
 /// `prelude::ffi` float-bit natives.
 pub const FFI_BUFFERS_MODULE: &str = "ffi_buffers";
@@ -272,13 +312,15 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(STREAM_IO_SOURCE)
     } else if path == ffi_buffers_module_path() {
         Some(FFI_BUFFERS_SOURCE)
+    } else if path == mem_rc_module_path() {
+        Some(mem_rc_source())
     } else {
         None
     }
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 10] = [
+pub const EMBEDDED_MODULES: [&str; 11] = [
     MACRO_MODULE,
     DERIVE_MODULE,
     TASK_MODULE,
@@ -289,6 +331,7 @@ pub const EMBEDDED_MODULES: [&str; 10] = [
     THREAD_LOCKS_MODULE,
     STREAM_IO_MODULE,
     FFI_BUFFERS_MODULE,
+    MEM_RC_MODULE,
 ];
 
 /// Module path of an embedded pseudo path.
@@ -313,6 +356,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(STREAM_IO_MODULE)
     } else if path == ffi_buffers_module_path() {
         Some(FFI_BUFFERS_MODULE)
+    } else if path == mem_rc_module_path() {
+        Some(MEM_RC_MODULE)
     } else {
         None
     }
@@ -344,6 +389,9 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == FFI_BUFFERS_MODULE {
         return Some((ffi_buffers_module_path(), FFI_BUFFERS_MODULE));
+    }
+    if head == MEM_RC_MODULE {
+        return Some((mem_rc_module_path(), MEM_RC_MODULE));
     }
     (head == DERIVE_MODULE).then(|| (derive_module_path(), DERIVE_MODULE))
 }
@@ -892,4 +940,15 @@ pub fn strip_compile_time_items(ast: &mut parser::ast::Output<'_>, source: &str,
         }
     }
     drop_macro_uses(children);
+}
+
+#[cfg(test)]
+mod mem_rc_tests {
+    /// Every layout mark of the counting hooks' source is written in.
+    #[test]
+    fn hooks_carry_the_layout() {
+        let src = super::mem_rc_source();
+        assert!(!src.contains("LAYOUT_"), "a layout name is left in mem_rc.coil:\n{src}");
+        assert!(src.contains("fn retain(int s)") && src.contains("fn release(int s)"));
+    }
 }
