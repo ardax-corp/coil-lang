@@ -98,9 +98,9 @@ the default build stays identical to `main` until a program picks another strate
      `#[no_alloc]`) over `mem::raw`, the new `mem::raw::heap()` and
      `shares()`, and the counting strategy's slow paths
      `mem::counting::count_shared` / `release_last` (host natives 280 to
-     283, archive 8.62). The header and heap layout is written into the
-     source from `common::memory_layout`, which the runtime asserts against
-     its own offsets. Every module takes the module in; the hooks are kept through the tree shake, captured for
+     283, archive 8.62). The header and heap layout was written into the
+     source from `common::memory_layout`, which the runtime asserted
+     against its own offsets (since 3d the hooks ask `layout`). Every module takes the module in; the hooks are kept through the tree shake, captured for
      native code and then dropped from the program. Native code emits a
      hook's MIR in place of each `RcInc` / `RcDec` it counted inline
      before (`Lower::emit_hook`), so the MIR every analysis reads keeps
@@ -135,13 +135,27 @@ the default build stays identical to `main` until a program picks another strate
      branches on them. A slot `RcReuse` kept still goes in place in native
      code (reuse is the counting passes'). On callgrind the realistic suite
      is within -0.3% to +0.5% of 3b (csv_group -0.9%).
-   - 3d. The slow paths (`rc.rs` frees, `slab.rs`) behind the strategy's
-     natives move out of the core runtime into the strategy's library.
-   - 3e. The cycle collector (`cycles.rs`) as the strategy's.
-   The MIR interpreter counts through the runtime (`coil_native_rc`), so
-   it moves with the slow paths in 3d; wasm's inline counts
-   (`rc_inline`, a 32-bit layout) are rewritten as hooks once the layout
-   table has a wasm32 column, after 3d.
+   - 3d. Done: the counting strategy's state and slow paths are its own.
+     The heap's count fields (on, frees, the pending and due lists, the
+     leak exemptions, the cyclic types, the collector's runs) are one
+     `CountingState` (`heap.counting`), and `rc.rs` and `cycles.rs` live
+     under `machine/src/memory/counting/`, the strategy's module. The slab
+     (`slab.rs`) stays core: the arena (step 4) and the tracing collector
+     (step 5) allocate from it too, so every strategy shares it. Hooks no
+     longer carry layout numbers: `mem::raw::layout(which)` (host native
+     286, archive 8.64) gives the runtime's own offset for a name of
+     `common::memory_layout` (`-1` for an unknown one), and native code
+     folds it to a constant when `which` is one, as it always is in a
+     hook. An archive built against one heap layout thus runs on another.
+     The emitted code is the same as 3c's: on callgrind the realistic
+     suite is within -0.07% to +0.08% of 3c, and the corpus passes the
+     same, from a code image too.
+   - 3e. The cycle collector as the strategy's: its entry points behind
+     the strategy, so a strategy that counts nothing has none.
+   The MIR interpreter counts through the runtime (`coil_native_rc`); it
+   moves to the hooks with wasm. wasm's inline counts
+   (`rc_inline`, a 32-bit layout) are rewritten as hooks once `layout`
+   answers for the wasm32 runtime.
 4. `mem::arena`: bump per heap, sticky COW, frees at region and heap end;
    counts for resource types (decision 4) under strategies that count nothing.
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.

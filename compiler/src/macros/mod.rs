@@ -84,30 +84,20 @@ pub const MEM_RC_MODULE: &str = "mem_rc";
 /// a decrement's, then a young object's allocation.
 pub const MEM_RC_HOOKS: [&str; 3] = ["mem_rc::retain", "mem_rc::release", "mem_rc::alloc"];
 
-/// Source of the embedded [`MEM_RC_MODULE`]: Coil over `mem::raw`, with the
-/// runtime's header and heap layout written in as numbers, so the hooks
-/// read what native code's hand-written counts read.
+/// Source of the embedded [`MEM_RC_MODULE`]: Coil over `mem::raw`, each
+/// `LAYOUT_<name>` written as `layout(index)` (`common::memory_layout`), so
+/// the hooks read the layout of the runtime that runs them.
 pub fn mem_rc_source() -> &'static str {
     static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         use common::memory_layout as l;
-        include_str!("../prelude/mem_rc.coil")
-            .replace("LAYOUT_COUNT", &l::HEADER_COUNT.to_string())
-            .replace("LAYOUT_FLAGS", &l::HEADER_FLAGS.to_string())
-            .replace("LAYOUT_XHEAP", &l::FLAG_XHEAP.to_string())
-            .replace("LAYOUT_IMMORTAL", &l::COUNT_IMMORTAL.to_string())
-            .replace("LAYOUT_SLAB_LO", &l::HEAP_SLAB_LO.to_string())
-            .replace("LAYOUT_SLAB_HI", &l::HEAP_SLAB_HI.to_string())
-            .replace("LAYOUT_PUBLISHED", &l::HEAP_PUBLISHED_SPAN.to_string())
-            .replace("LAYOUT_GATE", &l::COUNTS_GATE.to_string())
-            .replace("LAYOUT_FIN_WORDS", &l::COUNTS_FIN_WORDS.to_string())
-            .replace("LAYOUT_FIN_LEN", &l::COUNTS_FIN_LEN.to_string())
-            .replace("LAYOUT_ALLOC_BYTES", &l::COUNTS_ALLOC_BYTES.to_string())
-            .replace("LAYOUT_LIVE", &l::COUNTS_LIVE.to_string())
-            .replace("LAYOUT_BUMP_NEXT", &l::BUMP_NEXT.to_string())
-            .replace("LAYOUT_BUMP_END", &l::BUMP_END.to_string())
-            .replace("LAYOUT_BUMP_FREE", &l::BUMP_FREE.to_string())
-            .replace("LAYOUT_BUMP_BYTES", &l::BUMP_BYTES.to_string())
-            .replace("LAYOUT_FREE_LINK", &l::BUMP_FREE_LINK.to_string())
+        let mut src = include_str!("../prelude/mem_rc.coil").to_string();
+        // Longest names first, so none is cut short by another it starts with.
+        let mut names: Vec<(usize, &str)> = l::NAMES.iter().copied().enumerate().collect();
+        names.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
+        for (k, name) in names {
+            src = src.replace(&format!("LAYOUT_{name}"), &format!("layout({k})"));
+        }
+        src
     });
     SOURCE.as_str()
 }

@@ -101,44 +101,69 @@ mod tests {
     }
 }
 
-/// The runtime's object header and heap layout as a strategy written in
-/// Coil reads it (`docs/internals/memory-strategy.md`, step 3a): the
-/// compiler writes these numbers into the counting hooks' source. The
-/// runtime (`machine`) asserts each equals its own offset on 64-bit
-/// targets, the ones native code runs on, so a layout change there fails
-/// to build until these follow.
 pub mod layout {
+    //! The runtime's object header and heap layout as a strategy written in
+    //! Coil reads it (`docs/internals/memory-strategy.md`, steps 3a, 3d):
+    //! each const names an entry the hooks ask for with
+    //! `mem::raw::layout(which)`, and the doc on it says what the entry's
+    //! value is. The value is the runtime's own (`machine::layout_value`),
+    //! which native code writes in as a constant when it compiles the hook,
+    //! so an archive compiled by one build runs on another's layout.
+
     /// Byte offset of an object header's 32-bit count.
-    pub const HEADER_COUNT: i64 = 4;
+    pub const HEADER_COUNT: i64 = 0;
     /// Byte offset of an object header's flag byte.
     pub const HEADER_FLAGS: i64 = 1;
     /// The flag of an object another thread's heap may name.
-    pub const FLAG_XHEAP: i64 = 64;
+    pub const FLAG_XHEAP: i64 = 2;
     /// The count of an object no count change touches.
-    pub const COUNT_IMMORTAL: i64 = u32::MAX as i64;
+    pub const COUNT_IMMORTAL: i64 = 3;
     /// Byte offset in a heap of its slab span's first address.
-    pub const HEAP_SLAB_LO: i64 = 424;
+    pub const HEAP_SLAB_LO: i64 = 4;
     /// Byte offset in a heap of its slab span's end.
-    pub const HEAP_SLAB_HI: i64 = 432;
+    pub const HEAP_SLAB_HI: i64 = 5;
     /// Byte offset in a heap of the pointer to the span it published to
     /// other threads (`[lo, hi)`).
-    pub const HEAP_PUBLISHED_SPAN: i64 = 34544;
+    pub const HEAP_PUBLISHED_SPAN: i64 = 6;
     /// Byte offsets in a heap's allocation counters
     /// (`mem::counting::counters()`): the gate (non-zero while a young
     /// object may be bumped inline), the bit words of the types with a
     /// `drop` and their count, the bytes and the objects allocated.
-    pub const COUNTS_GATE: i64 = 0;
+    pub const COUNTS_GATE: i64 = 7;
     pub const COUNTS_FIN_WORDS: i64 = 8;
-    pub const COUNTS_FIN_LEN: i64 = 16;
-    pub const COUNTS_ALLOC_BYTES: i64 = 24;
-    pub const COUNTS_LIVE: i64 = 32;
+    pub const COUNTS_FIN_LEN: i64 = 9;
+    pub const COUNTS_ALLOC_BYTES: i64 = 10;
+    pub const COUNTS_LIVE: i64 = 11;
     /// Byte offsets in a nursery cursor (`mem::counting::bumps()`, one per
     /// young size class): the next free byte, the chunk's end, the list of
     /// slots freed early; the size of one; and where a freed slot links
     /// the next.
-    pub const BUMP_NEXT: i64 = 0;
-    pub const BUMP_END: i64 = 8;
-    pub const BUMP_FREE: i64 = 16;
-    pub const BUMP_BYTES: i64 = 24;
-    pub const BUMP_FREE_LINK: i64 = 8;
+    pub const BUMP_NEXT: i64 = 12;
+    pub const BUMP_END: i64 = 13;
+    pub const BUMP_FREE: i64 = 14;
+    pub const BUMP_BYTES: i64 = 15;
+    pub const BUMP_FREE_LINK: i64 = 16;
+    /// The number of entries.
+    pub const ENTRIES: i64 = 17;
+
+    /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
+    pub const NAMES: [&str; ENTRIES as usize] = [
+        "HEADER_COUNT",
+        "HEADER_FLAGS",
+        "FLAG_XHEAP",
+        "COUNT_IMMORTAL",
+        "HEAP_SLAB_LO",
+        "HEAP_SLAB_HI",
+        "HEAP_PUBLISHED_SPAN",
+        "COUNTS_GATE",
+        "COUNTS_FIN_WORDS",
+        "COUNTS_FIN_LEN",
+        "COUNTS_ALLOC_BYTES",
+        "COUNTS_LIVE",
+        "BUMP_NEXT",
+        "BUMP_END",
+        "BUMP_FREE",
+        "BUMP_BYTES",
+        "BUMP_FREE_LINK",
+    ];
 }

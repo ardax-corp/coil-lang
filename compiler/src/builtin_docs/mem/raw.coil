@@ -74,3 +74,10 @@ fn heap() -> int {}
 /// starts threads. Native code makes it a constant of the program, so a
 /// hook's test of it folds away.
 fn shares() -> bool {}
+
+/// The running runtime's value of layout entry `which`
+/// (`common::memory_layout`'s indices: an object header's and a heap's
+/// byte offsets, their flags), `-1` for no entry. A strategy's hooks read
+/// the layout through it, so code one build compiled reads the layout of
+/// the build that runs it; native code makes it a constant.
+fn layout(int which) -> int {}

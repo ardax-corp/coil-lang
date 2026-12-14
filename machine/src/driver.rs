@@ -724,11 +724,11 @@ impl<'a> Driver<'a> {
             // its owner's last decrement will owe (plan step 7).
             let drops = self.rt.heap.rc_doomed_drops(v);
             // One already at zero is released by [`Self::run_drops`].
-            self.rt.heap.rc_due.retain(|a| !drops.iter().any(|o| o.addr() == *a));
+            self.rt.heap.counting.due.retain(|a| !drops.iter().any(|o| o.addr() == *a));
             if !self.run_drops(v, &drops) {
                 return false;
             }
-            if !self.rt.heap.rc_due.is_empty() {
+            if !self.rt.heap.counting.due.is_empty() {
                 GcHost::run_due_drops(self);
             }
             return true;

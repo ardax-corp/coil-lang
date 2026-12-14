@@ -150,7 +150,12 @@ pub fn host_mem_bumps(heap: &mut Heap, _args: &[Value]) -> Value {
     Value::from(heap.inline_alloc_ptrs().1 as i64)
 }
 
-/// HostInvoke wiring for the strategy natives (8.62, 8.63), after
+/// `layout(which) -> int`: this runtime's value of a layout entry.
+pub fn host_mem_layout(_heap: &mut Heap, args: &[Value]) -> Value {
+    Value::from(crate::memory::layout_value(word(args, 0) as i64))
+}
+
+/// HostInvoke wiring for the strategy natives (8.62 to 8.64), after
 /// `mem::raw`'s first eleven.
 pub const STRATEGY_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::MEM_HEAP_NATIVE, 0, host_mem_heap),
@@ -159,6 +164,7 @@ pub const STRATEGY_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::MEM_RELEASE_LAST_NATIVE, 1, host_mem_release_last),
     (common::MEM_COUNTERS_NATIVE, 0, host_mem_counters),
     (common::MEM_BUMPS_NATIVE, 0, host_mem_bumps),
+    (common::MEM_LAYOUT_NATIVE, 1, host_mem_layout),
 ];
 
 /// HostInvoke wiring for `mem::raw`, after `io::wait_fd` / `wait_handle`.

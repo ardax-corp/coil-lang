@@ -327,6 +327,14 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 64 (step 3d of `memory-strategy.md`) appends host native **286**,
+`mem::raw::layout(which)`: the running runtime's value of a layout entry
+(`common::memory_layout`'s indices). The counting hooks read the header and
+heap layout through it instead of numbers written into their source, so an
+archive's hooks follow the layout of the runtime that runs them. An 8.63
+archive loads unchanged (its hooks carry the numbers of the build that
+compiled them).
+
 Minor 63 (allocation hook, step 3c of `memory-strategy.md`) appends host
 natives **284** and **285**: `mem::counting::counters` (the running heap's
 allocation counters) and `mem::counting::bumps` (its nursery cursors),

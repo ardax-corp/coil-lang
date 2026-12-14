@@ -1381,6 +1381,10 @@ impl Checker {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[int()], unit_ty())
             }
+            "mem_layout" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], int())
+            }
             "mem_counters" | "mem_bumps" => {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[], int())

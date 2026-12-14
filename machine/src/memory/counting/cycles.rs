@@ -14,7 +14,7 @@
 //! The trial counts live in a side table, so the headers are never touched
 //! and an interrupted pass changes nothing.
 
-use super::*;
+use super::super::*;
 use std::collections::HashSet;
 
 /// What a pass found an object to be.
@@ -31,7 +31,7 @@ impl Heap {
     /// ([`super::rc::rc_trace_off`]): the next one waits until the live bytes
     /// grow by the growth factor.
     pub(crate) fn cycles_ran(&mut self) {
-        self.cycle_runs += 1;
+        self.counting.cycle_runs += 1;
         self.gc_next_threshold = self.counts.alloc_bytes.saturating_mul(self.gc_growth_factor.max(2)).max(GC_NEXT_THRESHOLD).min(self.byte_cap);
     }
 
@@ -39,10 +39,10 @@ impl Heap {
     /// compiler's finalizer registry, `CYCLIC_TYPE_FLAG`).
     pub fn register_cyclic_type(&mut self, type_id: u32) {
         let word = type_id as usize / 64;
-        if self.cyclic_types.len() <= word {
-            self.cyclic_types.resize(word + 1, 0);
+        if self.counting.cyclic_types.len() <= word {
+            self.counting.cyclic_types.resize(word + 1, 0);
         }
-        self.cyclic_types[word] |= 1 << (type_id % 64);
+        self.counting.cyclic_types[word] |= 1 << (type_id % 64);
     }
 
     /// Whether `obj` may be in a cycle that only its own objects own: an
@@ -51,7 +51,7 @@ impl Heap {
         match obj {
             Object::Instance(gc) => {
                 let t = gc.as_ref().type_id as usize;
-                self.cyclic_types.get(t / 64).is_some_and(|w| w & (1 << (t % 64)) != 0)
+                self.counting.cyclic_types.get(t / 64).is_some_and(|w| w & (1 << (t % 64)) != 0)
             }
             _ => false,
         }
@@ -124,7 +124,7 @@ impl Heap {
     /// and what they reach are live. Empty unless counts are kept and live
     /// and no collection is under way.
     pub(crate) fn cycle_garbage(&self, roots: &[u64]) -> Vec<Object> {
-        if !self.rc_counts_live() || self.cyclic_types.is_empty() {
+        if !self.rc_counts_live() || self.counting.cyclic_types.is_empty() {
             return Vec::new();
         }
         let mut seen: HashMap<u64, (Color, i64)> = HashMap::new();

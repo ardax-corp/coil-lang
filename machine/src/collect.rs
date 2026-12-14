@@ -102,7 +102,7 @@ impl Runtime {
         self.for_each_static_root(&mut |_, addr, kind| visit(addr, kind));
         self.for_each_handle_root(visit);
         // Released at count zero, their `drop` still to run.
-        for &addr in &self.heap.rc_due {
+        for &addr in &self.heap.counting.due {
             visit(addr, RootKind::Ambiguous);
         }
     }
@@ -169,7 +169,7 @@ pub(crate) fn collect<H: GcHost + ?Sized>(h: &mut H) {
         h.rt_mut().gc_deferred = true;
         return;
     }
-    if !h.rt().heap.rc_due.is_empty() || h.rt().task_coros_released() {
+    if !h.rt().heap.counting.due.is_empty() || h.rt().task_coros_released() {
         h.run_due_drops();
     }
     collect_cycles(h);
@@ -190,7 +190,7 @@ pub(crate) fn safepoint<H: GcHost + ?Sized>(h: &mut H) {
     }
     // And what they handed the heaps whose threads are done.
     crate::memory::reap_orphans();
-    if !h.rt().heap.rc_due.is_empty() || h.rt().task_coros_released() {
+    if !h.rt().heap.counting.due.is_empty() || h.rt().task_coros_released() {
         h.run_due_drops();
     }
     if h.rt().heap.cycles_due() {

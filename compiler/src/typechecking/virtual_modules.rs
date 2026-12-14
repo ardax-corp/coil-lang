@@ -1030,6 +1030,7 @@ impl VirtualModules {
                 ("copy", common::MEM_COPY_NATIVE),
                 ("heap", common::MEM_HEAP_NATIVE),
                 ("shares", common::MEM_SHARES_NATIVE),
+                ("layout", common::MEM_LAYOUT_NATIVE),
             ]),
         );
 

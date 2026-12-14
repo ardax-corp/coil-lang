@@ -671,6 +671,12 @@ host_natives! {
     /// `mem::counting::bumps()` (archive 8.63): the address of the running
     /// heap's nursery cursors, one per young size class (`BUMP_*`).
     285 "mem_bumps" (0) HOST, NO_CAP, LEAF => MEM_BUMPS_ID, MEM_BUMPS_NATIVE;
+    /// `mem::raw::layout(which)` (archive 8.64): the running runtime's
+    /// value of layout entry `which` (`common::memory_layout`'s indices: a
+    /// header's or heap's byte offsets, its flags), so code compiled by
+    /// one build reads the layout of the build that runs it. Native code
+    /// makes it a constant.
+    286 "mem_layout" (1) PURE, NO_CAP, LEAF => MEM_LAYOUT_ID, MEM_LAYOUT_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -814,7 +820,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 286);
+    assert!(HOST_NATIVES.len() == 287);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
