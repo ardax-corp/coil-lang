@@ -328,6 +328,36 @@ the default build stays identical to `main` until a program picks another strate
      which clears its handles. A conservative scan keeps a weak's target
      while a stale word names it, so the counting tests that expect a weak
      to clear at a given `collect` cannot hold here (5e skips them).
-   - 5e. A `memory-gc` harness cell, numbers against `Counting` and
-     `Arena`, docs.
+   - 5e. Done: the `memory-gc` opt-in CI cell (`scripts/ci_harness.sh
+     memory-gc`: native, then mir, `--memory gc --cell memory-gc`); 40
+     counting tests carry `// @skip memory-gc <why>` (weaks that clear at a
+     given `collect`, memory given back at once, the cycle collector,
+     regions of a `Counting` program, a drop class held by an uncounted
+     object). Tuning: native allocation takes a slot the sweep gave back
+     inline (`mem_gc::alloc` pops the bump class's free list, as
+     `mem_rc`'s), a pointer word's child is found by a range test and its
+     header (`rc_object_of_kind`, the cycle collector's too), the sweep
+     gives back counts without a set of the garbage (every counted object
+     is a root) and skips that walk when no object is counted, and the
+     marks stay in this heap's chunks (another heap's object is its own
+     collector's). On the dashboard benches against `Counting` (AOT
+     `-O aggressive`, callgrind on small inputs, wall and peak RSS best of
+     three on the dashboard's inputs):
+
+     | bench | instr gc | instr arena | wall rc / gc / arena (s) | peak RSS rc / gc / arena (MiB) |
+     |---|---|---|---|---|
+     | binary_trees | +34.3% | -18.8% | 0.17 / 0.35 / 0.38 | 10 / 26 / 401 |
+     | hashmap | -0.7% | -1.5% | 0.22 / 0.22 / 0.22 | 68 / 68 / 67 |
+     | strings | +31.3% | +0.5% | 0.15 / 0.21 / 0.19 | 96 / 145 / 208 |
+     | word_freq | +30.2% | +1.2% | 0.26 / 0.45 / 0.27 | 74 / 186 / 177 |
+     | object_walk | +37.1% | -22.2% | 0.56 / 0.46 / 0.36 | 83 / 98 / 74 |
+     | json_walk | +15.5% | -14.8% | 0.61 / 0.84 / 0.55 | 330 / 373 / 365 |
+     | csv_group | +11.4% | -4.0% | 0.30 / 0.34 / 0.26 | 177 / 190 / 192 |
+     | logparse | +13.8% | -2.7% | 0.41 / 0.56 / 0.73 | 69 / 102 / 535 |
+
+     The tracing collector bounds what the arena cannot (binary_trees and
+     logparse peak at a fifth of the arena's memory) at the cost of marks:
+     each collection walks what is live, so a large live structure
+     (object_walk, json_walk) is walked again at each doubling of the heap.
+     `Counting` stays the default.
 6. Tooling and docs.
