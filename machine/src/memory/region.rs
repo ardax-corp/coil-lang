@@ -60,18 +60,20 @@ impl Heap {
             bump.next += step;
             at
         } else {
-            self.region_refill(class, 0)
+            // Counted below, once the object is written.
+            self.slab.region_refill(class).map_or(0, |slot| slot.as_ptr() as u64)
         };
         if slot == 0 {
             return None;
         }
-        let size = data.size();
         // SAFETY: a fresh slot of `data`'s class.
         let slot = unsafe { std::ptr::NonNull::new_unchecked(slot as *mut super::GcData<T>) };
         let (object, _) = Self::init_slot(slot, data, map, super::header_word(COUNT_IMMORTAL));
         // SAFETY: the slot is of `layout` and written.
         unsafe { T::settle(slot) };
-        self.counts.alloc_bytes += size;
+        // The object's size as `Heap::alloc` counts it, once settled: what
+        // the region's exit takes off again.
+        self.counts.alloc_bytes += object.size();
         self.counts.live_count += 1;
         // Its first words gain their owner, as [`Self::alloc`]'s do.
         if T::HOLDS_REFS && self.rc_counting() {
@@ -158,6 +160,10 @@ mod tests {
         assert_eq!(heap.region_refill(class, 32), 0, "no region");
         heap.region_enter();
         assert_ne!(heap.region_refill(class, 32), 0);
+        // No object is written in the slot: the region's exit has nothing
+        // to take off the counters.
+        heap.counts.alloc_bytes -= 32;
+        heap.counts.live_count -= 1;
         heap.region_exit();
         assert!(!heap.in_region());
     }
@@ -167,10 +173,10 @@ mod tests {
         let mut heap = Heap::default();
         let class = heap.slab.young_class(std::alloc::Layout::new::<super::super::GcData<ObjString>>());
         heap.region_enter();
-        let a = heap.region_refill(class, 32);
+        let a = heap.slab.region_refill(class).unwrap().as_ptr() as u64;
         let outer_next = heap.slab.region_bumps[class].next;
         heap.region_enter();
-        let b = heap.region_refill(class, 32);
+        let b = heap.slab.region_refill(class).unwrap().as_ptr() as u64;
         assert_ne!(a, b);
         assert!(heap.in_region_object(a) && heap.in_region_object(b));
         heap.region_exit();
