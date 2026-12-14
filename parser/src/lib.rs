@@ -2014,6 +2014,22 @@ impl<'pratt> Pratt<'pratt> {
             .map_with(|(target, arg), e| (e.span(), Box::new(Expression::Resume(target, arg))))
     }
 
+    /// `region { … }`, with attributes before it (`#[memory(Arena)]`).
+    fn region<
+        T: Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>>
+            + Clone
+            + 'pratt,
+    >(
+        &self,
+        stmt: T,
+    ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
+    {
+        self.attr_list()
+            .then_ignore(keyword!("region"))
+            .then(self.block(stmt))
+            .map_with(|(attrs, body), e| (e.span(), Box::new(Expression::Region { attrs, body })))
+    }
+
     /// `defer { … }` or `defer use (a, b) { … }`.
     ///
     /// Optional `use (id, …)` after `defer` lists explicit captures from the
@@ -2498,6 +2514,7 @@ impl<'pratt> Pratt<'pratt> {
             // `defer { … }` before `expr_statement` so `defer` is not
             // parsed as a bare identifier call / expression.
             self.defer(stmt.clone()),
+            self.region(stmt.clone()),
             // A `match` at statement start ends at its `}` like `if`, so
             // it needs no `;`. `.` / `?` continue an expression
             // (`match x { … }.len();`) and `match … {};` is an ordinary

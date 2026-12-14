@@ -461,6 +461,14 @@ pub enum Expression<'expr> {
         body: Output<'expr>,
     },
 
+    /// `#[memory(Strategy)] region { … }`: a block whose allocations a
+    /// strategy of its own makes (`docs/internals/memory-strategy.md`).
+    /// Without an attribute it uses the program's strategy and is a scope.
+    Region {
+        attrs: Vec<Attribute<'expr>>,
+        body: Output<'expr>,
+    },
+
     Assignment(Output<'expr>, Output<'expr>),
 
     /// Tuple literal or FFI arg-type / arg-value bundle.
@@ -892,6 +900,7 @@ impl Clone for Expression<'_> {
                 borrows: Clone::clone(borrows),
                 body: Clone::clone(body),
             },
+            E::Region { attrs, body } => E::Region { attrs: Clone::clone(attrs), body: Clone::clone(body) },
             E::Assignment(a0, a1) => E::Assignment(Clone::clone(a0), Clone::clone(a1)),
             E::Tuple(a0) => E::Tuple(Clone::clone(a0)),
             E::Dict(a0) => E::Dict(Clone::clone(a0)),
@@ -1666,6 +1675,7 @@ impl<'a> Display for Expression<'a> {
                 }
                 write!(f, " {}", body.1)
             }
+            Self::Region { attrs, body } => write!(f, "{}region {}", fmt_attrs(attrs), body.1),
             Self::TestCase { name, body } => {
                 write!(f, "test({}) {{\n{}}}", name.1, body.1)
             }
@@ -2414,7 +2424,7 @@ impl<'expr> Expression<'expr> {
             | E::Tuple(items)
             | E::If(items)
             | E::ComptimeIf(items) => items.iter().for_each(f),
-            E::Defer { body, .. } => f(body),
+            E::Defer { body, .. } | E::Region { body, .. } => f(body),
             E::Dict(fields) => fields.iter().for_each(|field| f(&field.value)),
             E::StaticDecl { ty, init, .. } => {
                 if let Some(ty) = ty {
@@ -2658,7 +2668,7 @@ impl<'expr> Expression<'expr> {
             | E::Tuple(items)
             | E::If(items)
             | E::ComptimeIf(items) => items.iter_mut().for_each(f),
-            E::Defer { body, .. } => f(body),
+            E::Defer { body, .. } | E::Region { body, .. } => f(body),
             E::Dict(fields) => fields.iter_mut().for_each(|field| f(&mut field.value)),
             E::StaticDecl { ty, init, .. } => {
                 if let Some(ty) = ty {
@@ -2908,6 +2918,7 @@ impl Expression<'_> {
             | E::Block(..)
             | E::Program(..)
             | E::Defer { .. }
+            | E::Region { .. }
             | E::Assignment(..)
             | E::Tuple(..)
             | E::Dict(..)
