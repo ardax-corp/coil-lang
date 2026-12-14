@@ -184,18 +184,22 @@ fn library_regions_need_the_grant() {
     }
 }
 
-/// The counting hooks written in Coil (plan step 3a, `COIL_MEM_HOOKS=coil`):
-/// native code emits them at each count change in place of its own count
-/// code, and the program prints what it prints without them.
+/// Native code counts through the hooks written in Coil (plan step 3): a
+/// compile keeps them for native code, and an archive carries them, so
+/// `coil run` of one prints what a run from source prints.
 #[test]
-fn coil_hooks_count_as_native_code_does() {
+fn an_archive_carries_the_counting_hooks() {
     let file = program("hooks");
-    let plain = ok(coil(&[file.as_os_str()]), "hand-written counts");
-    let mut cmd = Command::new(coil_bin());
-    cmd.env("COIL_MEM_HOOKS", "coil").arg(&file).arg("--no-build-cache");
-    for root in compiler::Pipeline::workspace_language_extra_roots() {
-        cmd.arg("--root").arg(root);
+    let source = ok(coil(&[file.as_os_str()]), "from source");
+    assert!(source.contains("drops 2"), "{source}");
+    let archive = file.with_extension("ccoil");
+    ok(coil(&["compile".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), "compile");
+    let bytes = std::fs::read(&archive).expect("read archive");
+    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+    let (bodies, _) = compiler::native_mir::archive::decode(&loaded.native_mir).expect("decode the MIR section");
+    for hook in compiler::macros::MEM_RC_HOOKS {
+        assert!(bodies.iter().any(|b| b.name == hook), "the archive carries `{hook}`");
     }
-    let hooks = ok(cmd.output().expect("spawn coil"), "Coil hooks");
-    assert_eq!(hooks, plain);
+    let run = Command::new(coil_bin()).arg("run").arg(&archive).output().expect("spawn coil run");
+    assert_eq!(ok(run, "run"), source);
 }
