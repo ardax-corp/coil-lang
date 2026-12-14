@@ -155,6 +155,25 @@ pub fn host_mem_layout(_heap: &mut Heap, args: &[Value]) -> Value {
     Value::from(crate::memory::layout_value(word(args, 0) as i64))
 }
 
+/// `mem::region::enter()`.
+pub fn host_mem_region_enter(heap: &mut Heap, _args: &[Value]) -> Value {
+    heap.region_enter();
+    unit()
+}
+
+/// `mem::region::exit()`.
+pub fn host_mem_region_exit(heap: &mut Heap, _args: &[Value]) -> Value {
+    heap.region_exit();
+    unit()
+}
+
+/// `mem::region::refill(class, size)`.
+pub fn host_mem_region_refill(heap: &mut Heap, args: &[Value]) -> Value {
+    let class = usize::try_from(word(args, 0)).unwrap_or(usize::MAX);
+    let size = usize::try_from(word(args, 1)).unwrap_or(usize::MAX);
+    Value::from(heap.region_refill(class, size) as i64)
+}
+
 /// HostInvoke wiring for the strategy natives (8.62 to 8.64), after
 /// `mem::raw`'s first eleven.
 pub const STRATEGY_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
@@ -165,6 +184,9 @@ pub const STRATEGY_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::MEM_COUNTERS_NATIVE, 0, host_mem_counters),
     (common::MEM_BUMPS_NATIVE, 0, host_mem_bumps),
     (common::MEM_LAYOUT_NATIVE, 1, host_mem_layout),
+    (common::MEM_REGION_ENTER_NATIVE, 0, host_mem_region_enter),
+    (common::MEM_REGION_EXIT_NATIVE, 0, host_mem_region_exit),
+    (common::MEM_REGION_REFILL_NATIVE, 2, host_mem_region_refill),
 ];
 
 /// HostInvoke wiring for `mem::raw`, after `io::wait_fd` / `wait_handle`.

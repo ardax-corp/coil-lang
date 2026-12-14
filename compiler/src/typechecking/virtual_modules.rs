@@ -100,6 +100,9 @@ pub const MEM_RAW_MODULE: &str = "mem::raw";
 /// The counting strategy's slow paths (step 3): what its inline hooks
 /// call for an object they cannot count in place. Gated as `mem::raw`.
 pub const MEM_COUNTING_MODULE: &str = "mem::counting";
+/// `mem::region`: the region natives a `#[memory(Arena)] region { }` is
+/// compiled to (`docs/internals/memory-strategy.md`, step 4c).
+pub const MEM_REGION_MODULE: &str = "mem::region";
 
 /// Prelude callables exported from virtual modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1041,6 +1044,15 @@ impl VirtualModules {
                 ("release_last", common::MEM_RELEASE_LAST_NATIVE),
                 ("counters", common::MEM_COUNTERS_NATIVE),
                 ("bumps", common::MEM_BUMPS_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            MEM_REGION_MODULE,
+            host_exports(&[
+                ("enter", common::MEM_REGION_ENTER_NATIVE),
+                ("exit", common::MEM_REGION_EXIT_NATIVE),
+                ("refill", common::MEM_REGION_REFILL_NATIVE),
             ]),
         );
 
