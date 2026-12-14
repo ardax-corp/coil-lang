@@ -9802,6 +9802,15 @@ impl<'a> Lower<'a> {
             MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } if raw_mem_op(*native_id, args.len()) => {
                 self.lower_raw_mem(f, *native_id, *dest, args);
             }
+            // `mem::raw::layout(k)` with `k` a constant: the runtime's own
+            // offset, as a constant (step 3d). Any other `k` calls the host.
+            MirInst::HostInvoke { dest, dest_hi: None, native_id: common::MEM_LAYOUT_ID, args, .. }
+                if args.len() == 1 && const_i64(f, args[0]).is_some() =>
+            {
+                let k = const_i64(f, args[0]).unwrap_or(-1);
+                let x = self.b.ins().iconst(types::I64, machine::layout_value(k));
+                self.set(f, *dest, x);
+            }
             // `prelude::num` (#3275): the instruction itself.
             MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. } if num_op(*native_id, args.len()) => {
                 self.lower_num_op(f, *native_id, *dest, args);
@@ -13509,6 +13518,14 @@ impl<'a> Lower<'a> {
                                 let at = if *native_id == common::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
                                 let cx = self.cx();
                                 self.b.ins().load(types::I64, t, cx, at)
+                            }
+                            common::MEM_LAYOUT_ID => {
+                                let Some(&k) = known.get(&args[0]) else {
+                                    panic!("hook {}: mem::raw::layout takes a constant", hook.name)
+                                };
+                                let x = machine::layout_value(k);
+                                known.insert(*dest, x);
+                                self.b.ins().iconst(types::I64, x)
                             }
                             common::MEM_COUNT_SHARED_ID => {
                                 let cx = self.cx();

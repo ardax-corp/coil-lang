@@ -1,21 +1,22 @@
 // The strategy natives (memory strategies, step 3): `mem::raw::heap()`,
 // the running heap's address, which a strategy's hooks read the heap's
-// slab span through (at `common::memory_layout::HEAP_SLAB_LO` and
-// `HEAP_SLAB_HI`), and the counting strategy's `counters()` and `bumps()`,
+// slab span through (at `layout(4)` and `layout(5)`, the runtime's
+// `HEAP_SLAB_LO` and `HEAP_SLAB_HI`), and the counting strategy's `counters()` and `bumps()`,
 // which its `alloc` hook reads and bumps (`COUNTS_GATE` at 0).
 // @needs word64
 // @flags --allow-memory
 use tests::assert;
 use mem::raw::heap;
 use mem::raw::load64;
+use mem::raw::layout;
 use mem::counting::counters;
 use mem::counting::bumps;
 
 test("the running heap has an address and a span") {
     let h = heap();
     assert!(h != 0);
-    let lo = load64(h + 424);
-    assert!(lo != 0 && lo <= load64(h + 432));
+    let lo = load64(h + layout(4));
+    assert!(lo != 0 && lo <= load64(h + layout(5)));
 }
 
 test("the heap's counters and nursery cursors have addresses") {
@@ -23,4 +24,13 @@ test("the heap's counters and nursery cursors have addresses") {
     assert!(c != 0 && bumps() != 0);
     // The gate is a flag.
     assert!(load64(c) == 0 || load64(c) == 1);
+}
+
+test("the layout names the runtime's offsets") {
+    // The header count word is at 4, the flags byte at 1.
+    assert!(layout(0) == 4 && layout(1) == 1);
+    // Unknown names are -1.
+    assert!(layout(17) == -1 && layout(-1) == -1);
+    let k = 4;
+    assert!(layout(k) == layout(4));
 }
