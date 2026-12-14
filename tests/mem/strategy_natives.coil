@@ -1,0 +1,14 @@
+// `mem::raw::heap()` (memory strategies, step 3a): the running heap's
+// address, which a strategy's hooks read the heap's slab span through (at
+// `common::memory_layout::HEAP_SLAB_LO` and `HEAP_SLAB_HI`).
+// @needs word64
+// @flags --allow-memory
+use tests::assert;
+use mem::raw::{heap, load64};
+
+test("the running heap has an address and a span") {
+    let h = heap();
+    assert!(h != 0);
+    let lo = load64(h + 424);
+    assert!(lo != 0 && lo <= load64(h + 432));
+}
