@@ -230,6 +230,8 @@ struct ChunkTable {
 /// code reads to reject a word that names no object before a runtime call.
 pub(crate) const SLAB_LO_OFFSET: usize = std::mem::offset_of!(Slab, chunks) + std::mem::offset_of!(ChunkTable, lo);
 pub(crate) const SLAB_HI_OFFSET: usize = std::mem::offset_of!(Slab, chunks) + std::mem::offset_of!(ChunkTable, hi);
+/// Offset in a [`Slab`] of the pointer to its open region's cursors.
+pub(crate) const SLAB_REGION_BUMPS_OFFSET: usize = std::mem::offset_of!(Slab, region_bumps);
 
 impl ChunkTable {
     fn new() -> Self {
@@ -673,6 +675,19 @@ pub struct Slab {
     /// Each nursery class's bump cursor, at [`YoungClass::cursor`]. Boxed so
     /// native code bumps it in place ([`super::heap::InlineLayout`]).
     bumps: Box<[Bump; YOUNG_CLASSES]>,
+    /// The open region's cursors, one per nursery class (memory strategies
+    /// step 4c): what the region's own code bumps. Boxed so native code
+    /// bumps them in place; all zero outside a region, so its first
+    /// allocation of a class asks for a chunk ([`Self::region_refill`]).
+    pub(crate) region_bumps: Box<[Bump; YOUNG_CLASSES]>,
+    /// The open region's chunks: `(nursery class, chunk index)`.
+    region_used: Vec<(usize, usize)>,
+    /// The regions around the open one: their cursors and chunks.
+    region_saved: Vec<([Bump; YOUNG_CLASSES], Vec<(usize, usize)>)>,
+    /// How many regions are open.
+    region_depth: usize,
+    /// Per chunk index: the chunk holds a region's objects.
+    region_mask: Vec<bool>,
 }
 
 /// Nursery size classes a slab can have: one per nursery object type at
@@ -879,6 +894,11 @@ impl Slab {
             young: Vec::new(),
             young_small: [0; SMALL_CLASSES],
             bumps: Box::new([Bump::default(); YOUNG_CLASSES]),
+            region_bumps: Box::new([Bump::default(); YOUNG_CLASSES]),
+            region_used: Vec::new(),
+            region_saved: Vec::new(),
+            region_depth: 0,
+            region_mask: Vec::new(),
         }
     }
 
@@ -1089,6 +1109,98 @@ impl Slab {
         for p in free {
             self.free(p);
         }
+    }
+
+    /// Open a region (memory strategies step 4c): the open one's cursors
+    /// and chunks are kept for [`Self::region_close`], and the new one
+    /// starts with no chunk.
+    pub fn region_open(&mut self) {
+        if self.region_depth > 0 {
+            let bumps = *self.region_bumps;
+            self.region_saved.push((bumps, std::mem::take(&mut self.region_used)));
+        }
+        *self.region_bumps = [Bump::default(); YOUNG_CLASSES];
+        self.region_depth += 1;
+    }
+
+    /// Whether a region is open.
+    pub fn in_region(&self) -> bool {
+        self.region_depth > 0
+    }
+
+    /// A slot of nursery class `class` in a fresh chunk of the open region,
+    /// whose cursor now bumps past it: `None` when no region is open or no
+    /// such class exists.
+    pub fn region_refill(&mut self, class: usize) -> Option<NonNull<u8>> {
+        if self.region_depth == 0 || class >= self.young.len() {
+            return None;
+        }
+        let (slot_size, align) = (self.young[class].key.0 as usize, self.young[class].key.1 as usize);
+        let i = match self.young[class].spare.pop() {
+            Some(i) => i,
+            None => self.map_young_chunk(slot_size, align),
+        };
+        if self.region_mask.len() <= i {
+            self.region_mask.resize(i + 1, false);
+        }
+        self.region_mask[i] = true;
+        self.region_used.push((class, i));
+        let c = self.chunks.get(i).expect("region chunk");
+        let first = c.ptr as u64 + u64::from(c.meta.first_off);
+        let slots = (CHUNK as u64 - u64::from(c.meta.first_off)) / slot_size as u64;
+        self.region_bumps[class] = Bump {
+            next: first + slot_size as u64,
+            end: first + slots * slot_size as u64,
+            free: 0,
+        };
+        // SAFETY: a slot of a mapped chunk.
+        Some(unsafe { NonNull::new_unchecked(first as *mut u8) })
+    }
+
+    /// The open region's chunks as [`Self::young_spans`] gives the
+    /// nursery's: `(chunk index, first slot, end, slot size)`.
+    pub fn region_spans(&self) -> Vec<(usize, u64, u64, u64)> {
+        let mut out = Vec::with_capacity(self.region_used.len());
+        for (n, &(class, i)) in self.region_used.iter().enumerate() {
+            let Some(c) = self.chunks.get(i) else { continue };
+            let size = u64::from(c.meta.slot_size);
+            let first = c.ptr as u64 + u64::from(c.meta.first_off);
+            // The class's current chunk is the last of its class here.
+            let current = !self.region_used[n + 1..].iter().any(|&(k, _)| k == class);
+            let end = if current {
+                self.region_bumps[class].next
+            } else {
+                first + (CHUNK as u64 - u64::from(c.meta.first_off)) / size * size
+            };
+            out.push((i, first, end, size));
+        }
+        out
+    }
+
+    /// Close the open region, whose slots the caller poisoned: its chunks
+    /// go back to their classes' nursery spares, and the region around it,
+    /// if any, is open again.
+    pub fn region_close(&mut self) {
+        debug_assert!(self.region_depth > 0, "no region to close");
+        for (class, i) in std::mem::take(&mut self.region_used) {
+            self.region_mask[i] = false;
+            self.young[class].spare.push(i);
+        }
+        self.region_depth = self.region_depth.saturating_sub(1);
+        match self.region_saved.pop() {
+            Some((bumps, used)) if self.region_depth > 0 => {
+                *self.region_bumps = bumps;
+                self.region_used = used;
+            }
+            _ => *self.region_bumps = [Bump::default(); YOUNG_CLASSES],
+        }
+    }
+
+    /// Whether `addr` lies in a chunk of an open region (this one or one
+    /// around it).
+    pub fn in_region_chunk(&self, addr: u64) -> bool {
+        self.region_depth > 0
+            && self.chunks.position(addr).is_some_and(|i| self.region_mask.get(i).copied().unwrap_or(false))
     }
 
     fn set_released(&mut self, chunk: usize, released: bool) {
@@ -1659,7 +1771,7 @@ fn small_index((size, align): (u32, u32)) -> Option<usize> {
     (align == 8 && size.is_multiple_of(8) && i < SMALL_CLASSES).then_some(i)
 }
 
-fn slot_dims(layout: Layout) -> (usize, usize) {
+pub(super) fn slot_dims(layout: Layout) -> (usize, usize) {
     let align = layout.align();
     let size = layout.size().next_multiple_of(align);
     debug_assert!(size > 0 && size <= CHUNK);

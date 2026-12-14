@@ -5109,6 +5109,8 @@ pub const HEAP_PUBLISHED_SPAN_OFFSET: i32 = std::mem::offset_of!(Heap, published
 /// Offsets of the heap's chunk span `[lo, hi)`: every object lies in it.
 pub const HEAP_SLAB_LO_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_LO_OFFSET) as i32;
 pub const HEAP_SLAB_HI_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_HI_OFFSET) as i32;
+/// Offset of the pointer to the open region's cursors (step 4c).
+pub const HEAP_REGION_BUMPS_OFFSET: i32 = (std::mem::offset_of!(Heap, slab) + super::slab::SLAB_REGION_BUMPS_OFFSET) as i32;
 
 /// Byte offset of a header's reference count ([`GcHeader::count`]), a
 /// 32-bit word.
@@ -5138,6 +5140,7 @@ pub fn layout_value(which: i64) -> i64 {
         l::BUMP_FREE => n::BUMP_FREE as i64,
         l::BUMP_BYTES => n::BUMP_BYTES as i64,
         l::BUMP_FREE_LINK => n::BUMP_FREE_LINK as i64,
+        l::HEAP_REGION_BUMPS => HEAP_REGION_BUMPS_OFFSET as i64,
         _ => -1,
     }
 }
@@ -5659,6 +5662,9 @@ struct EntryInner<V> {
 
 #[path = "nursery.rs"]
 mod nursery;
+
+#[path = "region.rs"]
+mod region;
 
 #[path = "inline.rs"]
 mod inline;
