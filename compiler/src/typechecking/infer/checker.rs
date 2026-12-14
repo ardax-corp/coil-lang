@@ -1485,6 +1485,19 @@ impl Checker {
     /// A spawned closure's `use` captures are copied to the thread like its
     /// argument, so each must be `Send` too.
     fn check_spawn_captures_sendable(&mut self, work: Option<&Output>, range: &Range<usize>) {
+        if let Some(name) = work.and_then(identifier_name)
+            && let Some(job) = self.env.closure_job(name)
+        {
+            if !self.param_reqs.transfer_job(job, range) {
+                self.error_with_help(
+                    ErrorCode::GenericTypeError,
+                    format!("cannot verify the captures of worker `{name}` after reassignment"),
+                    range.clone(),
+                    Some("bind the new closure to a fresh local".to_string()),
+                );
+            }
+            return;
+        }
         self.check_captures_sendable(work, range, requirements::UseKind::SpawnCapture);
     }
 
@@ -1496,7 +1509,7 @@ impl Checker {
         range: &Range<usize>,
         kind: fn(String) -> requirements::UseKind,
     ) {
-        let Some(Expression::Lambda { captures, .. }) = work.map(|w| w.1.as_ref()) else {
+        let Some(Expression::Lambda { captures, .. }) = work.map(|w| unwrap_expr_wrappers(w).1.as_ref()) else {
             return;
         };
         for cap in captures {
@@ -7066,7 +7079,7 @@ impl Checker {
                         self.current_expected = prev_expected;
                         // Module frames outlive this module's capture table.
                         let local = self.lambda_uncaptured_outer.is_some() || self.env.depth() > self.module_frame + 1;
-                        let job = if local && matches!(apply_ty_prune(&self.subst, &val_ty), Ty::Fun(..)) {
+                        let job = if local && matches!(val_ty, Ty::Fun(..) | Ty::Var(_)) {
                             self.closure_job(next).or_else(|| self.copy_job(identifier_name(next)?))
                         } else {
                             None
