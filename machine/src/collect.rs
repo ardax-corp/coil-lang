@@ -167,7 +167,8 @@ pub(crate) fn for_each_root<H: GcHost + ?Sized>(h: &H, visit: &mut dyn FnMut(u64
 fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
     match h.rt().heap.memory() {
         common::MemoryStrategy::Counting => crate::memory::counting::collector::collect(h),
-        common::MemoryStrategy::NoFree | common::MemoryStrategy::Arena => {}
+        // The tracing collector runs from step 5b.
+        common::MemoryStrategy::NoFree | common::MemoryStrategy::Arena | common::MemoryStrategy::MarkSweep => {}
     }
 }
 

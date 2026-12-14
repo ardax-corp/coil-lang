@@ -269,4 +269,38 @@ the default build stays identical to `main` until a program picks another strate
      memory cost more wall time than the counts saved. That is what a
      region inside a `Counting` program is for.
 5. `mem::gc::MarkSweep`: conservative roots, mark and sweep over the slab.
+   Resource objects keep their counts (decision 4), as under the arena;
+   every other object is born with the immortal count, so no count change
+   touches it, and with the `GEN_TRACED` bit of its header's generation
+   byte, which tells the sweep it is the collector's to free (a constant,
+   an interned string or a frozen object is immortal without it).
+   - 5a. Done: the `MarkSweep` program strategy (`#[memory(MarkSweep)]`
+     on `fn main`, `--memory gc`, archive memory code 3, 8.67;
+     `MemoryStrategy::traces`). The header's spare fourth byte holds
+     `TRACED`: the heap's born header (`traced_header_word`) and native
+     code's object images (`Plan::born_traced`) write it with the immortal
+     count, and a kind that may be a resource gets it where the arena makes
+     it immortal (`born_in_arena`); a recycled slot clears it. Its hooks are
+     `mem_gc.coil`, the arena's under a module of their own, so native code
+     that finds them in a program's bodies knows its objects are traced. No
+     collection yet: a program runs as under the arena.
+   - 5b. The collector over precise roots: statics, handles, the MIR
+     interpreter's frames and parked frames. Mark from the roots through
+     each object's own references (`FLAG_MARKED`); sweep the traced objects
+     left unmarked: what they hold of counted (resource) objects is released
+     first, as at a region's end, then their slots go back to the slab.
+     `gc::collect` runs it; unit tests on a heap.
+   - 5c. Conservative roots (decision 6): every word of the running thread's
+     stack between its base and the collection's frame, the registers
+     spilled there, and each suspended fiber's saved stack, taken as an
+     object when it names a slot of a live chunk (`ChunkTable::position`,
+     an interior word naming its slot's object). Native code then runs
+     under the collector.
+   - 5d. When it runs: allocation pressure at a safepoint (bytes allocated
+     since the last collection against the live bytes it left, as the
+     cycle collector's threshold), heaps of other threads and forks
+     (each collects its own; what crosses heaps is shared as under the
+     arena), weak references cleared by the sweep.
+   - 5e. A `memory-gc` harness cell, numbers against `Counting` and
+     `Arena`, docs.
 6. Tooling and docs.

@@ -5021,6 +5021,29 @@ pub(crate) const fn header_word(count: u32) -> u64 {
     unsafe { std::mem::transmute::<GcHeader, u64>(GcHeader::with_count(count)) }
 }
 
+/// [`header_word`] of an object the tracing collector frees: the immortal
+/// count, so no count change touches it, and [`TRACED`].
+pub(crate) const fn traced_header_word() -> u64 {
+    let header = GcHeader {
+        kind: Cell::new(0),
+        flags: Cell::new(0),
+        generation: Cell::new(0),
+        traced: Cell::new(TRACED),
+        count: AtomicU32::new(COUNT_IMMORTAL),
+    };
+    // SAFETY: as in [`header_word`].
+    unsafe { std::mem::transmute::<GcHeader, u64>(header) }
+}
+
+/// The header's fourth byte on an object the tracing collector frees (a
+/// program of the `MarkSweep` strategy makes every object but a resource
+/// one so): an immortal count without it is a constant, an interned string
+/// or a frozen object, which no sweep touches.
+pub const TRACED: u8 = 1;
+
+/// Byte offset of [`TRACED`] in the header word.
+pub const TRACED_BYTE: usize = 3;
+
 const _: () = assert!(size_of::<GcHeader>() == size_of::<u64>());
 
 /// Prefix of every managed allocation. Kind reconstructs [`Object`] without
@@ -5035,8 +5058,10 @@ struct GcHeader {
     flags: Cell<u8>,
     /// Nursery bits ([`GEN_YOUNG`], [`GEN_PINNED`]).
     generation: Cell<u8>,
-    /// Unused, always zero: the count stays 4-aligned in a one-word header.
-    spare: Cell<u8>,
+    /// [`TRACED`] on an object the tracing collector frees (memory
+    /// strategies step 5), zero otherwise. Also keeps the count 4-aligned
+    /// in a one-word header.
+    traced: Cell<u8>,
     /// Reference count: the number of places that own this object.
     /// [`COUNT_IMMORTAL`] never changes. Atomic, as threads that share the
     /// object ([`FLAG_XHEAP`]) count it with atomic changes (relaxed loads
@@ -5169,7 +5194,7 @@ impl GcHeader {
             kind: Cell::new(0),
             flags: Cell::new(0),
             generation: Cell::new(0),
-            spare: Cell::new(0),
+            traced: Cell::new(0),
             count: AtomicU32::new(count),
         }
     }
@@ -5301,6 +5326,7 @@ impl<T> Gc<T> {
             // shared a byte.
             (*p).header.flags.set((*p).header.flags.get() & FLAG_FINALIZED);
             (*p).header.generation.set(0);
+            (*p).header.traced.set(0);
             (*p).header.count.store(0, Ordering::Relaxed);
         }
     }

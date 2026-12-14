@@ -1,0 +1,136 @@
+// The tracing collector (memory strategies, step 5a): as under the arena,
+// only resource objects are counted, so a `drop` runs when the last owner of
+// its object goes, also after the object left the scope that made it; every
+// other object is born immortal (and the collector's), and copy-on-write
+// copies a shared one before a write. Until the collector runs (step 5b) a
+// program runs as under the arena.
+// @memory gc
+use tests::assert;
+use gc::heap_bytes;
+use thread::{join, spawn};
+
+static let closed: int = 0;
+
+class File {
+    pub fd: int,
+}
+
+impl File {
+    fn drop() {
+        closed = closed + 1;
+    }
+}
+
+class Holder {
+    pub file: File,
+}
+
+impl Holder {
+    fn drop() {}
+}
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+fn open(int fd) -> File {
+    return new File(fd);
+}
+
+// A job that leaves garbage behind: its heap goes when it ends, and only
+// its result comes to the joiner.
+fn churn() -> string {
+    let s = "";
+    let i = 0;
+    while i < 2000 {
+        s = "x" + i.show();
+        i += 1;
+    }
+    return s;
+}
+
+fn joined() -> int {
+    let n = 0;
+    let i = 0;
+    while i < 50 {
+        let r = match spawn(churn) {
+            Ok(t) => match join(t) {
+                Ok(s) => s.len(),
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        };
+        n += r;
+        i += 1;
+    }
+    return n;
+}
+
+fn scoped(int fd) -> int {
+    let f = open(fd);
+    return f.fd;
+}
+
+test("a drop runs at the end of its owner's scope") {
+    let before = closed;
+    assert!(scoped(1) == 1);
+    assert!(closed == before + 1);
+}
+
+test("a drop waits for the last owner of an object that escaped") {
+    let before = closed;
+    let h = new Holder(open(2));
+    assert!(closed == before);
+    let f = h.file;
+    h = new Holder(open(3));
+    assert!(closed == before);
+    assert!(f.fd == 2 && h.file.fd == 3);
+}
+
+test("a shared value is copied before a write") {
+    let a: Vec<int> = [1, 2, 3];
+    let b = a;
+    b.push(4);
+    assert!(a.len() == 3 && b.len() == 4);
+    let p = new Point(1, 2);
+    let q = p;
+    // A shared write: the copy is the point here.
+    q.x = 10;
+    assert!(p.x == 1 && q.x == 10);
+}
+
+test("strings and maps build as under counts") {
+    let s = "";
+    let i = 0;
+    while i < 200 {
+        s = s + i.show();
+        i += 1;
+    }
+    assert!(s.len() == 490);
+    let words = ["a", "b", "a", "c", "a"];
+    let n = 0;
+    for w in words {
+        if w == "a" {
+            n += 1;
+        }
+    }
+    assert!(n == 3);
+}
+
+test("many short-lived objects") {
+    let total = 0;
+    let i = 0;
+    while i < 100000 {
+        let p = new Point(i, i + 1);
+        total = total + p.y - p.x;
+        i += 1;
+    }
+    assert!(total == 100000);
+}
+
+test("a job's heap goes when it ends") {
+    let before = heap_bytes();
+    assert!(joined() == 250);
+    assert!(heap_bytes() - before < 1000000);
+}

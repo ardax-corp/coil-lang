@@ -1,0 +1,133 @@
+// The tracing collector's inline hooks (docs/internals/memory-strategy.md,
+// step 5). Under `MarkSweep`, as under the arena, only resource objects (an
+// instance of a class with a `drop`, a coroutine, a stream, a handle) are
+// counted: every other object is born with the immortal count, which
+// `retain` and `release` leave alone, and with the traced mark of its
+// header, which native code writes in its image. `alloc` bumps; the
+// collector's sweep gives back what no root reaches. A layout name (the
+// prefix, then a name of `common::memory_layout`) is the compiler's
+// `layout(index)`, which native code makes a constant.
+//
+// A word counts only when it names an object of this heap (or, in a
+// program that starts threads, of the heap that published its span): a
+// tagged word, a function's code offset or a static's address does not.
+use mem::raw::heap;
+use mem::raw::layout;
+use mem::raw::shares;
+use mem::raw::load8;
+use mem::raw::load32;
+use mem::raw::load64;
+use mem::raw::store32;
+use mem::counting::count_shared;
+use mem::counting::release_last;
+use mem::counting::counters;
+use mem::counting::bumps;
+use prelude::num::{wrapping_add, wrapping_mul};
+use mem::raw::store64;
+
+#[no_alloc]
+fn retain(int s) {
+    if s & 6 != 0 {
+        return;
+    }
+    let h = heap();
+    if h == 0 {
+        return;
+    }
+    if s < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) ||
+       s >= load64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI)) {
+        if !shares() {
+            return;
+        }
+        let span = load64(wrapping_add(h, LAYOUT_HEAP_PUBLISHED_SPAN));
+        if s < load64(span) || s >= load64(wrapping_add(span, 8)) {
+            return;
+        }
+    }
+    let o = s & -2;
+    if shares() && load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+        count_shared(s, 0);
+        return;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c == LAYOUT_COUNT_IMMORTAL {
+        return;
+    }
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, 1));
+}
+
+#[no_alloc]
+fn release(int s) {
+    if s & 6 != 0 {
+        return;
+    }
+    let h = heap();
+    if h == 0 {
+        return;
+    }
+    if s < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) ||
+       s >= load64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI)) {
+        if !shares() {
+            return;
+        }
+        let span = load64(wrapping_add(h, LAYOUT_HEAP_PUBLISHED_SPAN));
+        if s < load64(span) || s >= load64(wrapping_add(span, 8)) {
+            return;
+        }
+    }
+    let o = s & -2;
+    if shares() && load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
+        count_shared(s, 1);
+        return;
+    }
+    let c = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+    if c == LAYOUT_COUNT_IMMORTAL {
+        return;
+    }
+    if c <= 1 {
+        release_last(s);
+        return;
+    }
+    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, -1));
+}
+
+// A young object of size class `class` (a slot of `slot` bytes, `size` of
+// them counted as allocated): its slot's address, or 0 when native code's
+// helper allocates it instead (the gate is shut, the type has a `drop`, so
+// it is a counted resource, or the class's chunk is spent). `type_id` is an
+// instance's type, -1 for any other object. Native code writes the
+// object's image in the slot, with the immortal count.
+#[no_alloc]
+fn alloc(int class, int slot, int size, int type_id) -> int {
+    let counts = counters();
+    if load64(wrapping_add(counts, LAYOUT_COUNTS_GATE)) == 0 {
+        return 0;
+    }
+    if type_id >= 0 {
+        let word = type_id >> 6;
+        if load64(wrapping_add(counts, LAYOUT_COUNTS_FIN_LEN)) > word {
+            let bits = load64(
+                wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_FIN_WORDS)), word << 3),
+            );
+            if bits & (1 << (type_id & 63)) != 0 {
+                return 0;
+            }
+        }
+    }
+    let cursor = wrapping_add(bumps(), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    let at = load64(wrapping_add(cursor, LAYOUT_BUMP_NEXT));
+    let next = wrapping_add(at, slot);
+    if next > load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+        return 0;
+    }
+    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), next);
+    store64(
+        wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+        wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)), size),
+    );
+    store64(
+        wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+        wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
+    );
+    return at;
+}

@@ -53,9 +53,10 @@ pub struct OptLevelFlags {
     pub auto_par: Option<bool>,
     /// Memory strategy the program is compiled for: rc (reference counts
     /// and the cycle collector, default), arena (an arena per heap; only
-    /// resource objects are counted) or none (nothing is counted or freed;
-    /// experimental)
-    #[arg(long, value_name = "rc|arena|none", value_parser = MemoryStrategy::parse)]
+    /// resource objects are counted), gc (a tracing collector; only
+    /// resource objects are counted; in progress) or none (nothing is
+    /// counted or freed; experimental)
+    #[arg(long, value_name = "rc|arena|gc|none", value_parser = MemoryStrategy::parse)]
     pub memory: Option<MemoryStrategy>,
 }
 

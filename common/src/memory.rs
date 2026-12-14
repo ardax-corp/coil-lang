@@ -24,11 +24,16 @@ pub enum MemoryStrategy {
     /// object is born with the immortal count, so no count change touches
     /// it and copy-on-write keeps the sticky shared flag.
     Arena,
+    /// A tracing collector (plan step 5): mark from the roots, sweep what
+    /// is left. Resource objects keep counts as under the arena; every
+    /// other object is born with the immortal count and the traced mark
+    /// of its header, which tells the sweep it is the collector's.
+    MarkSweep,
 }
 
 impl MemoryStrategy {
     /// Every strategy, in the order of their archive codes.
-    pub const ALL: [Self; 3] = [Self::Counting, Self::NoFree, Self::Arena];
+    pub const ALL: [Self; 4] = [Self::Counting, Self::NoFree, Self::Arena, Self::MarkSweep];
 
     /// The name `--memory` takes.
     pub fn name(self) -> &'static str {
@@ -36,6 +41,7 @@ impl MemoryStrategy {
             Self::Counting => "rc",
             Self::NoFree => "none",
             Self::Arena => "arena",
+            Self::MarkSweep => "gc",
         }
     }
 
@@ -45,6 +51,7 @@ impl MemoryStrategy {
             Self::Counting => "Counting",
             Self::NoFree => "NoFree",
             Self::Arena => "Arena",
+            Self::MarkSweep => "MarkSweep",
         }
     }
 
@@ -70,6 +77,7 @@ impl MemoryStrategy {
             Self::Counting => 0,
             Self::NoFree => 1,
             Self::Arena => 2,
+            Self::MarkSweep => 3,
         }
     }
 
@@ -82,7 +90,7 @@ impl MemoryStrategy {
     /// Owners are counted: the compiler inserts count operations, and an
     /// object's last owner releases it (runs its `drop`, frees it).
     pub fn counts(self) -> bool {
-        matches!(self, Self::Counting | Self::Arena)
+        matches!(self, Self::Counting | Self::Arena | Self::MarkSweep)
     }
 
     /// Every object is counted: the compiler reuses a dying object's slot,
@@ -103,6 +111,12 @@ impl MemoryStrategy {
     pub fn collects(self) -> bool {
         matches!(self, Self::Counting)
     }
+
+    /// Objects no count change touches are the tracing collector's: born
+    /// with the traced mark of their header, and freed by its sweep.
+    pub fn traces(self) -> bool {
+        matches!(self, Self::MarkSweep)
+    }
 }
 
 #[cfg(test)]
@@ -115,7 +129,7 @@ mod tests {
             assert_eq!(MemoryStrategy::parse(m.name()), Ok(m));
             assert_eq!(MemoryStrategy::from_code(m.code()), Some(m));
         }
-        assert!(MemoryStrategy::parse("gc").is_err());
+        assert!(MemoryStrategy::parse("marksweep").is_err());
         for m in MemoryStrategy::ALL {
             assert_eq!(MemoryStrategy::from_type_name(m.type_name()), Ok(m));
         }

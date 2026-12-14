@@ -71,6 +71,13 @@ impl Object {
         self.header().count.store(COUNT_IMMORTAL, Ordering::Relaxed);
     }
 
+    /// Mark the object as the tracing collector's to free
+    /// ([`super::super::TRACED`]).
+    #[inline]
+    pub(crate) fn set_traced(&self) {
+        self.header().traced.set(super::super::TRACED);
+    }
+
     #[inline]
     pub fn rc_inc(&self) {
         self.header().inc();
@@ -207,7 +214,13 @@ impl Heap {
         // counts: under the arena only resource objects have one.
         self.counting.frees = memory.counts();
         self.counting.resources_only = memory.counts() && !memory.counts_all();
-        self.counting.born_header = super::super::header_word(if self.counting.resources_only { crate::COUNT_IMMORTAL } else { 0 });
+        self.counting.born_header = if memory.traces() {
+            // The tracing collector's: immortal to every count change, and
+            // its sweep's to free.
+            super::super::traced_header_word()
+        } else {
+            super::super::header_word(if self.counting.resources_only { crate::COUNT_IMMORTAL } else { 0 })
+        };
         self.sync_free_gate();
     }
 
@@ -233,6 +246,9 @@ impl Heap {
     pub(crate) fn born_in_arena(&self, obj: Object) {
         if self.born_uncounted(obj) {
             obj.rc_set_immortal();
+            if self.memory.traces() {
+                obj.set_traced();
+            }
         }
     }
 
@@ -1597,6 +1613,31 @@ mod tests {
         }
         assert!(!heap.slab_remote_frees_due());
         assert_eq!(heap.live_object_count(), live, "the array and every string it named are freed");
+    }
+
+    /// Under the tracing collector (memory strategies step 5a) every object
+    /// but a resource one is born immortal and traced; a resource object is
+    /// counted, and an immortal made so later is not the collector's.
+    #[test]
+    fn mark_sweep_objects_are_born_traced() {
+        let traced = |o: Object| o.header().traced.get() == crate::memory::TRACED;
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::MarkSweep);
+        heap.register_finalizer_type(7);
+        let (s, _) = heap.alloc(ObjString::from("s"), Object::String);
+        assert!(traced(s) && s.rc_count() == COUNT_IMMORTAL);
+        let (plain, _) = heap.alloc(ObjInstance::with_slots(3, vec![]), Object::Instance);
+        assert!(traced(plain) && plain.rc_count() == COUNT_IMMORTAL);
+        let (resource, _) = heap.alloc(ObjInstance::with_slots(7, vec![]), Object::Instance);
+        assert!(!traced(resource) && resource.rc_count() != COUNT_IMMORTAL);
+        let mut arena = Heap::default();
+        arena.set_memory(common::MemoryStrategy::Arena);
+        let (a, _) = arena.alloc(ObjString::from("a"), Object::String);
+        assert!(!traced(a) && a.rc_count() == COUNT_IMMORTAL, "the arena's are no collector's");
+        let mut counting = Heap::default();
+        let (c, _) = counting.alloc(ObjString::from("c"), Object::String);
+        c.rc_set_immortal();
+        assert!(!traced(c), "a constant is immortal, not traced");
     }
 
     #[test]
