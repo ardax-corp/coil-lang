@@ -399,7 +399,7 @@ impl SymbolIndex {
                         visit_outputs(index, file, source, args);
                     }
                 }
-                Expression::Defer { body, .. } => visit_output(index, file, source, body),
+                Expression::Defer { body, .. } | Expression::Region { body, .. } => visit_output(index, file, source, body),
                 Expression::Lambda { args, body, .. } => {
                     visit_output(index, file, source, args);
                     visit_output(index, file, source, body);

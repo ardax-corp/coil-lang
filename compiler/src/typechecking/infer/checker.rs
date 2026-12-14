@@ -17980,7 +17980,7 @@ impl Checker {
             | Expression::NamedArg(_, e) => {
                 self.pre_register_enums_walk(e, errors);
             }
-            Expression::Defer { body, .. } => {
+            Expression::Defer { body, .. } | Expression::Region { body, .. } => {
                 self.pre_register_enums_walk(body, errors);
             }
 

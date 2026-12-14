@@ -32,6 +32,11 @@ pub struct ExpandResult {
     /// Uses of derives / attributes that are not built in: user macros the
     /// pipeline resolves through `use`, or errors if nothing provides them.
     pub pending: Vec<PendingMacro>,
+    /// Each `#[memory(Strategy)] region { … }`: the strategy it names and
+    /// the region's span. The region itself is now a block; the compile
+    /// checks these against the program's strategy and the grants
+    /// ([`crate::codegen::Compiler::apply_expand_result`]).
+    pub regions: Vec<(String, SimpleSpan)>,
 }
 
 /// Expand every supported attribute on a program AST.
@@ -50,10 +55,15 @@ pub fn expand_program_in(ast: &mut Output<'_>, module: &str) -> ExpandResult {
     let mut pending = Vec::new();
     messages.extend(expand_decls(children, &mut pending));
     record_macro_calls(children, &mut pending);
+    let mut regions = Vec::new();
+    for child in children.iter_mut() {
+        lower_regions(child, &mut regions, &mut messages);
+    }
     ExpandResult {
         messages,
         macro_decls: lowered.decls,
         pending,
+        regions,
     }
 }
 
@@ -516,6 +526,34 @@ fn disc_lit_kind(expr: &Expression<'_>) -> Option<&'static str> {
 
 /// The lang item an enum declares with `#[lang(name)]` (`option`,
 /// `result`): the core prelude's hook for the enums the compiler builds on.
+/// Turn each `region { … }` under `node` into its block, keeping the
+/// strategy a `#[memory(Strategy)]` on it names in `regions`. A region takes
+/// no other attribute.
+fn lower_regions(node: &mut Output<'_>, regions: &mut Vec<(String, SimpleSpan)>, messages: &mut Vec<Message>) {
+    common::deep_stack(|| {
+        if let Expression::Region { attrs, body } = node.1.as_mut() {
+            for attr in attrs.iter() {
+                match (attr.name, &attr.args) {
+                    ("memory", AttrArgs::Idents(names)) if names.len() == 1 => regions.push((names[0].to_string(), node.0)),
+                    ("memory", _) => messages.push(Message::error(
+                        ErrorCode::GenericTypeError,
+                        "`#[memory(Strategy)]` names one memory strategy".to_string(),
+                        node.0.into_range(),
+                    )),
+                    (other, _) => messages.push(Message::error(
+                        ErrorCode::GenericTypeError,
+                        format!("`#[{other}]` does not apply to a `region`; only `#[memory(Strategy)]` does"),
+                        node.0.into_range(),
+                    )),
+                }
+            }
+            let body = std::mem::replace(body, (node.0, Box::new(Expression::Block(Vec::new()))));
+            *node = body;
+        }
+        node.1.for_each_child_mut(&mut |child| lower_regions(child, regions, messages));
+    })
+}
+
 /// The strategy `#[memory(Strategy)]` on a program's top-level `fn main`
 /// names, with the function's span.
 pub fn program_memory<'a>(ast: &Output<'a>) -> Option<(&'a str, SimpleSpan)> {
