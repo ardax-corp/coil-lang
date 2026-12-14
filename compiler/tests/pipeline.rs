@@ -1054,6 +1054,12 @@ fn main() {
 
 #[cfg(unix)]
 fn ensure_ffi_libsum_built() -> std::path::PathBuf {
+    static LIBSUM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    LIBSUM.get_or_init(build_ffi_libsum).clone()
+}
+
+#[cfg(unix)]
+fn build_ffi_libsum() -> std::path::PathBuf {
     let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("compiler crate must have a parent (workspace root)");
@@ -1081,34 +1087,48 @@ fn ensure_ffi_libsum_built() -> std::path::PathBuf {
     {
         cmd.arg("-shared").arg("-fPIC");
     }
-    #[cfg(target_os = "windows")]
-    {
-        cmd.arg("-shared");
-    }
-    let status = cmd.arg("-O2").arg("-o").arg(&libsum).arg(&sum_c).status();
-    match status {
-        Ok(s) if s.success() => {
-            if let Ok(meta) = std::fs::metadata(&libsum)
-                && meta.len() < 256
-            {
-                eprintln!(
-                    "warning: {} looks truncated ({} bytes) after cc build",
-                    libsum.display(),
-                    meta.len()
-                );
-            }
+    // Other test processes can load the same file. Never link over a live
+    // library or expose an incomplete output, even on a failed rebuild.
+    let tmp = libsum.with_file_name(format!(".{lib_name}.{}.tmp", std::process::id()));
+    let build = (|| -> std::io::Result<()> {
+        let status = cmd.arg("-O2").arg("-o").arg(&tmp).arg(&sum_c).status()?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!("cc exited with {status}")));
         }
-        Ok(s) => {
-            ffi_soft_skip(&format!(
-                "FFI tests: cc returned non-zero status {}",
-                s.code().unwrap_or(-1)
-            ));
+        if tmp.metadata()?.len() < 256 {
+            return Err(std::io::Error::other("cc produced a truncated library"));
         }
-        Err(e) => {
-            ffi_soft_skip(&format!("FFI tests: failed to invoke cc: {e}"));
-        }
+        std::fs::rename(&tmp, &libsum)
+    })();
+    if let Err(err) = build {
+        let _ = std::fs::remove_file(&tmp);
+        ffi_soft_skip(&format!("failed to build {}: {err}", libsum.display()));
     }
     libsum
+}
+
+#[cfg(unix)]
+#[test]
+fn example_ffi_parallel_readers_see_complete_libsum() {
+    // Run this test alone without a prebuilt library to exercise first use (#3307).
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| {
+                start.wait();
+                std::fs::read(ensure_ffi_libsum_built())
+            }))
+            .collect();
+        let mut results = readers.into_iter().map(|reader| reader.join().unwrap());
+        let Ok(first) = results.next().unwrap() else {
+            ffi_soft_skip("libsum unavailable to first reader");
+            return;
+        };
+        assert!(first.len() >= 256, "truncated libsum");
+        for result in results {
+            assert!(result.unwrap() == first, "libsum changed while being read");
+        }
+    });
 }
 
 #[cfg(unix)]
