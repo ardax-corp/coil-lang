@@ -93,6 +93,14 @@ pub const MEM_ARENA_MODULE: &str = "mem_arena";
 /// [`MEM_RC_HOOKS`].
 pub const MEM_ARENA_HOOKS: [&str; 3] = ["mem_arena::retain", "mem_arena::release", "mem_arena::alloc"];
 
+/// Module path of the tracing collector's inline hooks (step 5a): the
+/// arena's, under a name of their own, so native code that emits them
+/// knows the objects it makes are the collector's.
+pub const MEM_GC_MODULE: &str = "mem_gc";
+
+/// The bodies of [`MEM_GC_MODULE`] native code emits, as [`MEM_RC_HOOKS`].
+pub const MEM_GC_HOOKS: [&str; 3] = ["mem_gc::retain", "mem_gc::release", "mem_gc::alloc"];
+
 /// Module path of a region's allocation hook (step 4c): native code emits
 /// its `alloc` for the body of a `#[memory(Arena)] region { }` in a
 /// counting program.
@@ -108,6 +116,7 @@ pub const MEM_REGION_ALLOC: &str = "mem_region::alloc";
 pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 3] {
     match memory {
         common::MemoryStrategy::Arena => MEM_ARENA_HOOKS,
+        common::MemoryStrategy::MarkSweep => MEM_GC_HOOKS,
         common::MemoryStrategy::Counting | common::MemoryStrategy::NoFree => MEM_RC_HOOKS,
     }
 }
@@ -115,7 +124,7 @@ pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 3] {
 /// Whether `name` is a strategy's hook: a body native code emits in place
 /// and no body calls.
 pub fn is_memory_hook(name: &str) -> bool {
-    MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || name == MEM_REGION_ALLOC
+    MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC
 }
 
 /// `src` with each `LAYOUT_<name>` written as `layout(index)`
@@ -154,6 +163,17 @@ pub fn mem_arena_source() -> &'static str {
 /// Pseudo path of the embedded [`MEM_ARENA_MODULE`].
 pub fn mem_arena_module_path() -> PathBuf {
     PathBuf::from("<coil>/mem_arena.coil")
+}
+
+/// Source of the embedded [`MEM_GC_MODULE`] ([`with_layout`]).
+pub fn mem_gc_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem_gc.coil")));
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`MEM_GC_MODULE`].
+pub fn mem_gc_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem_gc.coil")
 }
 
 /// Source of the embedded [`MEM_REGION_MODULE`] ([`with_layout`]).
@@ -368,6 +388,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(mem_rc_source())
     } else if path == mem_arena_module_path() {
         Some(mem_arena_source())
+    } else if path == mem_gc_module_path() {
+        Some(mem_gc_source())
     } else if path == mem_region_module_path() {
         Some(mem_region_source())
     } else {
@@ -376,7 +398,7 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 13] = [
+pub const EMBEDDED_MODULES: [&str; 14] = [
     MACRO_MODULE,
     DERIVE_MODULE,
     TASK_MODULE,
@@ -389,6 +411,7 @@ pub const EMBEDDED_MODULES: [&str; 13] = [
     FFI_BUFFERS_MODULE,
     MEM_RC_MODULE,
     MEM_ARENA_MODULE,
+    MEM_GC_MODULE,
     MEM_REGION_MODULE,
 ];
 
@@ -418,6 +441,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(MEM_RC_MODULE)
     } else if path == mem_arena_module_path() {
         Some(MEM_ARENA_MODULE)
+    } else if path == mem_gc_module_path() {
+        Some(MEM_GC_MODULE)
     } else if path == mem_region_module_path() {
         Some(MEM_REGION_MODULE)
     } else {
@@ -457,6 +482,9 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == MEM_ARENA_MODULE {
         return Some((mem_arena_module_path(), MEM_ARENA_MODULE));
+    }
+    if head == MEM_GC_MODULE {
+        return Some((mem_gc_module_path(), MEM_GC_MODULE));
     }
     if head == MEM_REGION_MODULE {
         return Some((mem_region_module_path(), MEM_REGION_MODULE));
@@ -1015,7 +1043,7 @@ mod mem_rc_tests {
     /// Every layout mark of the counting hooks' source is written in.
     #[test]
     fn hooks_carry_the_layout() {
-        for src in [super::mem_rc_source(), super::mem_arena_source()] {
+        for src in [super::mem_rc_source(), super::mem_arena_source(), super::mem_gc_source()] {
             assert!(!src.contains("LAYOUT_"), "a layout name is left in a hooks module:\n{src}");
             assert!(src.contains("fn retain(int s)") && src.contains("fn release(int s)") && src.contains("fn alloc(int class"));
         }

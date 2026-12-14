@@ -94,6 +94,7 @@ impl Checker {
         // The compiler's own hooks (step 3a) are no program's code.
         if module == crate::macros::MEM_RC_MODULE
             || module == crate::macros::MEM_ARENA_MODULE
+            || module == crate::macros::MEM_GC_MODULE
             || module == crate::macros::MEM_REGION_MODULE
             || self.host_grants.allows_memory(&module)
         {
