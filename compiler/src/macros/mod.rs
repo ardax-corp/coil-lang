@@ -81,8 +81,8 @@ pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", 
 pub const MEM_RC_MODULE: &str = "mem_rc";
 
 /// The bodies of [`MEM_RC_MODULE`] native code emits: an increment's hook,
-/// then a decrement's.
-pub const MEM_RC_HOOKS: [&str; 2] = ["mem_rc::retain", "mem_rc::release"];
+/// a decrement's, then a young object's allocation.
+pub const MEM_RC_HOOKS: [&str; 3] = ["mem_rc::retain", "mem_rc::release", "mem_rc::alloc"];
 
 /// Source of the embedded [`MEM_RC_MODULE`]: Coil over `mem::raw`, with the
 /// runtime's header and heap layout written in as numbers, so the hooks
@@ -98,6 +98,16 @@ pub fn mem_rc_source() -> &'static str {
             .replace("LAYOUT_SLAB_LO", &l::HEAP_SLAB_LO.to_string())
             .replace("LAYOUT_SLAB_HI", &l::HEAP_SLAB_HI.to_string())
             .replace("LAYOUT_PUBLISHED", &l::HEAP_PUBLISHED_SPAN.to_string())
+            .replace("LAYOUT_GATE", &l::COUNTS_GATE.to_string())
+            .replace("LAYOUT_FIN_WORDS", &l::COUNTS_FIN_WORDS.to_string())
+            .replace("LAYOUT_FIN_LEN", &l::COUNTS_FIN_LEN.to_string())
+            .replace("LAYOUT_ALLOC_BYTES", &l::COUNTS_ALLOC_BYTES.to_string())
+            .replace("LAYOUT_LIVE", &l::COUNTS_LIVE.to_string())
+            .replace("LAYOUT_BUMP_NEXT", &l::BUMP_NEXT.to_string())
+            .replace("LAYOUT_BUMP_END", &l::BUMP_END.to_string())
+            .replace("LAYOUT_BUMP_FREE", &l::BUMP_FREE.to_string())
+            .replace("LAYOUT_BUMP_BYTES", &l::BUMP_BYTES.to_string())
+            .replace("LAYOUT_FREE_LINK", &l::BUMP_FREE_LINK.to_string())
     });
     SOURCE.as_str()
 }
