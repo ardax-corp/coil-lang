@@ -1424,7 +1424,7 @@ impl Checker {
         self.param_reqs.record_use(prop, kind, ty, range.clone());
     }
 
-    /// Only the declaration itself proves that a function value has no
+    /// A top-level declaration proves that a function value has no
     /// environment to copy. A local of exactly the same type can shadow it.
     fn transferable_function(&self, name: &str) -> bool {
         let global = if self.lambda_uncaptured_outer.is_some() {
@@ -1439,8 +1439,30 @@ impl Checker {
             && !self.is_overloaded(name)
     }
 
-    fn is_named_job(&self, value: Option<&Output>) -> bool {
-        matches!(value.map(|v| v.1.as_ref()), Some(Expression::Identifier(name)) if self.transferable_function(name))
+    fn captureless_job(value: &Output) -> bool {
+        let Expression::Lambda { args, captures, .. } = unwrap_expr_wrappers(value).1.as_ref() else {
+            return false;
+        };
+        captures.is_empty() && !matches!(args.1.as_ref(), Expression::Fragment(params)
+            if params.iter().any(|p| matches!(p.1.as_ref(), Expression::Argument { is_rest: true, .. })))
+    }
+
+    fn check_job(&mut self, value: Option<&Output>) -> bool {
+        match value.map(|v| unwrap_expr_wrappers(v).1.as_ref()) {
+            Some(Expression::Identifier(name)) => self.check_job_binding(name),
+            _ => value.is_some_and(Self::captureless_job),
+        }
+    }
+
+    fn check_job_binding(&mut self, name: &str) -> bool {
+        if self.transferable_function(name) {
+            return true;
+        }
+        let Some(Some(job)) = self.env.closure_job_mut(name) else {
+            return false;
+        };
+        job.transferred = true;
+        true
     }
 
     /// A spawned closure's `use` captures are copied to the thread like its
@@ -1466,7 +1488,7 @@ impl Checker {
             };
             let ty = if scheme.bounds.is_empty() { scheme.ty.clone() } else { self.instantiate_ty(&scheme) };
             let use_kind = kind(cap.to_string());
-            if matches!(use_kind, requirements::UseKind::SpawnCapture(_)) && self.transferable_function(cap) {
+            if matches!(use_kind, requirements::UseKind::SpawnCapture(_)) && self.check_job_binding(cap) {
                 continue;
             }
             self.require_sendable(use_kind, ty, range);
@@ -1491,7 +1513,7 @@ impl Checker {
     fn check_thread_value_sendable(&mut self, ident: &str, arg_tys: &[Ty], args: &[Output], range: &Range<usize>) {
         use requirements::UseKind;
         let (kind, arg) = match self.thread_fn_in_scope(ident) {
-            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) if self.is_named_job(args.get(1)) => return,
+            Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) if self.check_job(args.get(1)) => return,
             Some(ThreadBuiltin::Send | ThreadBuiltin::TrySend) => (UseKind::Sent(ident.to_string()), arg_tys.get(1)),
             Some(ThreadBuiltin::Mutex | ThreadBuiltin::Rwlock) => (UseKind::Locked(ident.to_string()), arg_tys.first()),
             _ => return,
@@ -1553,7 +1575,7 @@ impl Checker {
                     "spawn argument",
                 );
                 self.check_spawn_captures_sendable(arg_exprs.and_then(|a| a.first()), &range);
-                if !self.is_named_job(arg_exprs.and_then(|a| a.get(1))) {
+                if !self.check_job(arg_exprs.and_then(|a| a.get(1))) {
                     self.require_sendable(requirements::UseKind::SpawnArg, arg_tys[1].clone(), &range);
                 }
                 self.require_sendable(requirements::UseKind::SpawnResult, Ty::Var(t), &range);
@@ -7026,6 +7048,9 @@ impl Checker {
                         let val_ty = self.infer(next);
                         self.current_expected = prev_expected;
                         bind(self);
+                        if Self::captureless_job(next) {
+                            *self.env.closure_job_mut(name).unwrap() = Some(Default::default());
+                        }
                         self.coerce_or_unify(
                             &var_ty,
                             &val_ty,
@@ -8385,6 +8410,16 @@ impl Checker {
     fn infer_mutable_lvalue(&mut self, target: &Output, range: Range<usize>) -> Ty {
         match target.1.as_ref() {
             Expression::Identifier(n) => {
+                // A later write can precede this transfer on the next loop
+                // iteration. Only trust bindings that are never reassigned.
+                if self.env.closure_job_mut(n).and_then(Option::take).is_some_and(|job| job.transferred) {
+                    self.error_with_help(
+                        ErrorCode::GenericTypeError,
+                        format!("cannot reassign `{n}` because it is transferred to another thread"),
+                        range.clone(),
+                        Some("bind the new closure to a fresh local".to_string()),
+                    );
+                }
                 let ident = n.to_string();
                 let module_fqn = self.qualify_module_name(&ident);
                 let span = target.0.into_range();

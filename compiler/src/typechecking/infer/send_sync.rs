@@ -85,7 +85,7 @@ impl NotThreadSafeWhy {
     pub fn help(self, prop: ThreadProp) -> &'static str {
         match (self, prop) {
             (Self::Resource, _) => "streams, coroutines, thread handles, libraries, `gc::Weak`, `gc::Root` and FFI pointers belong to the thread that made them",
-            (Self::Function, _) => "pass a fixed-arity, non-generic top-level function directly to `send`, `try_send` or `spawn`. A closure can be the worker itself",
+            (Self::Function, _) => "pass a captureless closure or a non-generic, fixed-arity top-level function to `send`, `try_send` or `spawn`",
             (Self::MutableIdentity, ThreadProp::Send) => {
                 "an instance of a `shared`, `view` or `drop` class is one identity: sending it would let two threads write it. Make every field `readonly`, or hold the mutable state in a `Mutex`"
             }

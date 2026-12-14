@@ -27,14 +27,18 @@ holding it would race on its fields. It used to be deep-copied into the
 thread, which silently lost its identity; it is now a compile error. Hold
 the state in a `Mutex` instead, or make every field `readonly`.
 
-## Named functions as jobs
+## Function jobs
 
 `send(tx, double)`, `try_send(tx, double)` and `spawn(worker, double)`
 accept a direct reference to a non-generic, fixed-arity top-level function.
 A worker can also name it in a `use` capture. The checker verifies the
 resolved declaration and the binding frame at the transfer site. A local
 with the same name and type can be a closure, so the signature alone is
-insufficient. Function types still fail `T: Send` and `T: Sync`, including
+insufficient. A fixed-arity lambda with no captures can also cross at
+these sites. A local initialized with such a lambda keeps the evidence on
+the binding, so shadowing cannot inherit it. Any assignment invalidates
+the evidence. A write after a transfer is also rejected because it can
+precede the transfer on a loop backedge. Function types still fail `T: Send` and `T: Sync`, including
 in aggregates. A channel carrying functions can cross threads because
 each send checks the job where its declaration is known.
 

@@ -1,0 +1,29 @@
+use tests::assert;
+use thread::{channel, send, try_send, recv, spawn, join, Receiver, ChannelError};
+
+fn apply(fn(int) -> int job) -> int {
+    return job(7);
+}
+
+fn worker(Receiver<fn(int) -> int> jobs) -> Result<int, ChannelError> {
+    let first = recv(jobs)?;
+    let second = recv(jobs)?;
+    return first(7) + second(7);
+}
+
+test("a worker receives two captureless closures") {
+    let (tx, rx) = channel()?;
+    let t = spawn(worker, rx)?;
+    let square = fn (int x) => x * x;
+    send(tx, fn (int x) => x * 2)?;
+    try_send(tx, square)?;
+    assert!((join(t)?)? == 63);
+}
+
+test("a captureless closure can be the argument to a worker") {
+    let t = spawn(apply, fn (int n) => n * 6)?;
+    assert!(join(t)? == 42);
+    let add = fn (int n) => n + 35;
+    let u = spawn(apply, add)?;
+    assert!(join(u)? == 42);
+}

@@ -387,7 +387,8 @@ enum LockError {
 /// stay shared. A non-generic, fixed-arity top-level function can cross as
 /// `arg` or as a capture when you name it directly. For example, pass
 /// `spawn(worker, double)` where `worker` takes a `fn(int) -> int`.
-/// A closure may serve as the worker itself.
+/// A fixed-arity closure with no captures can also be the argument,
+/// as in `spawn(worker, fn (int x) => x * 2)`.
 ///
 /// `spawn(f)` with no argument runs a function that takes none. When `main`
 /// returns, the program still waits for threads that were neither joined
@@ -517,8 +518,9 @@ fn channel<T>() -> Result<(Sender<T>, Receiver<T>), ChannelError> {}
 /// sendable (see `spawn`). You can also send a non-generic, fixed-arity
 /// top-level function by naming it directly in `send(tx, double)` or
 /// `try_send(tx, double)`. A worker that receives these jobs can take a
-/// `Receiver<fn(int) -> int>`. Closures, local function variables and
-/// partial applications cannot be sent as jobs.
+/// `Receiver<fn(int) -> int>`. You can also send a fixed-arity closure
+/// without captures, directly or through a local initialized with the
+/// closure and never reassigned. Partial applications cannot be sent.
 ///
 /// # Examples
 ///

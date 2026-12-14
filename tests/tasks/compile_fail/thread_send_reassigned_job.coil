@@ -1,0 +1,13 @@
+// @expected E0119 — the next iteration would send a closure with a thread-local root.
+use thread::{channel, send};
+use gc::root;
+
+fn main() {
+    let (tx, rx) = channel()?;
+    let r = root("x");
+    let job = fn (int n) => n + 1;
+    for i in 0..2 {
+        let _ = send(tx, job);
+        job = fn (int n) use (r) => n;
+    }
+}

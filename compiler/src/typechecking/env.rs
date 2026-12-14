@@ -38,14 +38,21 @@ impl TyVarCounter {
     }
 }
 
+/// Evidence about one local closure binding, independent of its signature.
+/// It travels with the binding through shadowing and scope restoration.
+#[derive(Debug, Default, Clone)]
+pub(super) struct ClosureJob {
+    pub transferred: bool,
+}
+
 /// A single scope's bindings, in insertion order, with an index of each
 /// name's latest (shadowing) binding: a module frame holds every top-level
 /// name, and a linear lookup there made checking quadratic in the number
 /// of functions (#1857).
 #[derive(Debug, Default, Clone)]
 pub struct Frame {
-    /// Name, scheme, and whether the binding is a `const`.
-    bindings: Vec<(String, Scheme, bool)>,
+    /// Name, scheme, and whether the binding is a `const`, and closure evidence.
+    bindings: Vec<(String, Scheme, bool, Option<ClosureJob>)>,
     /// Name to the index of its latest binding in `bindings`. A name no scope
     /// binds probes every frame, one per module: a fast hash is worth having.
     latest: rustc_hash::FxHashMap<String, usize>,
@@ -68,7 +75,7 @@ impl Frame {
     fn insert(&mut self, name: impl Into<String>, scheme: Scheme) {
         let name = name.into();
         let shadowed = self.latest.insert(name.clone(), self.bindings.len());
-        self.bindings.push((name, scheme, false));
+        self.bindings.push((name, scheme, false, None));
         self.shadowed.push(shadowed);
     }
 
@@ -142,7 +149,7 @@ impl Frame {
     pub fn bindings(&self) -> impl Iterator<Item = (&str, &Scheme)> {
         self.bindings
             .iter()
-            .map(|(name, scheme, _)| (name.as_str(), scheme))
+            .map(|(name, scheme, ..)| (name.as_str(), scheme))
     }
 }
 
@@ -259,6 +266,13 @@ impl Env {
         None
     }
 
+    pub(super) fn closure_job_mut(&mut self, name: &str) -> Option<&mut Option<ClosureJob>> {
+        let frame = self.lookup_frame(name)?;
+        let frame = &mut self.frames[frame];
+        let index = frame.latest[name];
+        Some(&mut frame.bindings[index].3)
+    }
+
     /// Mark the latest binding of `name` in the innermost frame as a `const`.
     pub fn mark_top_const(&mut self, name: &str) {
         if let Some(frame) = self.frames.last_mut() {
@@ -284,7 +298,7 @@ impl Env {
     pub fn ftv(&self) -> HashSet<TyVarId> {
         let mut acc = HashSet::new();
         for frame in &self.frames {
-            for (_, scheme, _) in &frame.bindings {
+            for (_, scheme, ..) in &frame.bindings {
                 acc.extend(ftv_scheme(scheme));
             }
         }
