@@ -1585,6 +1585,13 @@ impl Slab {
         self.chunk_for(addr).is_some_and(|(start, meta)| global::slot_at(meta, addr - start))
     }
 
+    /// Whether `addr` lies in one of this slab's chunks (not another
+    /// heap's).
+    #[inline]
+    pub fn owns(&self, addr: u64) -> bool {
+        self.chunk_for(addr).is_some()
+    }
+
     /// The origin of the slot of this slab's chunks that `addr` lies in,
     /// at its start or inside it (a conservative root word, which may
     /// point into an object): `None` outside every chunk, before the

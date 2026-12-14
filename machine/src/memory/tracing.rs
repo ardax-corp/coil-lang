@@ -16,18 +16,20 @@
 use super::{Heap, Object};
 
 impl Heap {
-    /// The traced objects nothing of `roots` reaches: each root word that
-    /// names an object of this heap marks it, and what a marked object's
-    /// words name is marked in turn ([`Heap::rc_children`]: an instance's
-    /// slots by their kinds, a suspended generator's frame, a collection's
-    /// items). `words` are conservative roots (stack words and spilled
-    /// registers, which may be numbers): one that lies in a live slot,
-    /// at its start or inside it, marks that object. Every mark is clear
-    /// again when it returns.
-    pub(crate) fn traced_garbage(&self, roots: &[u64], words: &[u64]) -> Vec<Object> {
+    /// Mark what is live: each root word that names an object of this heap
+    /// marks it, and what a marked object's words name is marked in turn
+    /// ([`Heap::rc_children`]: an instance's slots by their kinds, a
+    /// suspended generator's frame, a collection's items). `words` are
+    /// conservative roots (stack words and spilled registers, which may be
+    /// numbers): one that lies in a live slot, at its start or inside it,
+    /// marks that object. Returns the marked objects, whose marks the
+    /// caller clears, and whether any object is counted (a resource).
+    fn mark_live(&self, roots: &[u64], words: &[u64]) -> (Vec<Object>, bool) {
         let (mut marked, mut work, mut kids) = (Vec::new(), Vec::new(), Vec::new());
         for &addr in roots {
-            if let Some(o) = self.find_object_by_addr(addr & !1) {
+            if let Some(o) = self.find_object_by_addr(addr & !1)
+                && self.slab.owns(o.addr())
+            {
                 o.mark(&mut work);
             }
         }
@@ -40,7 +42,9 @@ impl Heap {
         // a counted (resource) object, which its count keeps, an untraced
         // immortal one, and one other threads' heaps or C code may name
         // (shared or pinned), which this heap cannot see them hold.
+        let mut counted = false;
         for o in self.objects().filter(|o| !o.is_traced() || o.is_xheap() || o.is_pinned()) {
+            counted |= !o.is_traced() && o.rc_count() != super::COUNT_IMMORTAL;
             o.mark(&mut work);
         }
         while let Some(o) = work.pop() {
@@ -48,14 +52,13 @@ impl Heap {
             kids.clear();
             self.rc_children(o, &mut kids);
             for &k in &kids {
-                k.mark(&mut work);
+                // Another heap's object is its own collector's to mark.
+                if self.slab.owns(k.addr()) {
+                    k.mark(&mut work);
+                }
             }
         }
-        let garbage = self.objects().filter(|o| o.is_traced() && !o.is_marked()).collect();
-        for o in marked {
-            o.unmark();
-        }
-        garbage
+        (marked, counted)
     }
 
     /// The live object of this heap a conservative word points at or
@@ -72,8 +75,36 @@ impl Heap {
     /// traced objects they do not reach give back what they hold of
     /// counted objects, and go. Returns how many went.
     pub(crate) fn trace_and_sweep(&mut self, roots: &[u64], words: &[u64]) -> usize {
-        let garbage = self.traced_garbage(roots, words);
-        self.free_cycles(&garbage)
+        let (marked, counted) = self.mark_live(roots, words);
+        let garbage: Vec<Object> = self.objects().filter(|o| o.is_traced() && !o.is_marked()).collect();
+        // Every counted object is live (a root): garbage that holds one
+        // only gives back its count. A traced one it holds is garbage too
+        // or live, and has no count to change. With no counted object,
+        // there is nothing to give back.
+        let (mut kids, mut zero) = (Vec::new(), Vec::new());
+        for &o in garbage.iter().filter(|_| counted) {
+            kids.clear();
+            self.rc_children(o, &mut kids);
+            for &k in &kids {
+                if !k.is_traced() && self.rc_dec_obj(k) {
+                    zero.push(k);
+                }
+            }
+        }
+        for o in marked {
+            o.unmark();
+        }
+        for &o in &garbage {
+            o.rc_set_count(0);
+            // SAFETY: nothing live names it: only other garbage, which
+            // goes too, and stale words no code reads.
+            unsafe { self.rc_free(o) };
+        }
+        let mut n = garbage.len();
+        for k in zero {
+            n += self.rc_release(k);
+        }
+        n
     }
 }
 
