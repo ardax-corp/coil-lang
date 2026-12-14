@@ -162,13 +162,36 @@ pub(crate) fn for_each_root<H: GcHost + ?Sized>(h: &H, visit: &mut dyn FnMut(u64
 }
 
 /// The program's strategy's collector (memory strategies step 3e): the
-/// counting strategy's cycle collector ([`crate::memory::counting::collector`]);
-/// a strategy that collects nothing has none.
+/// counting strategy's cycle collector ([`crate::memory::counting::collector`]),
+/// the tracing one's mark and sweep ([`trace`]); a strategy that collects
+/// nothing has none.
 fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
     match h.rt().heap.memory() {
         common::MemoryStrategy::Counting => crate::memory::counting::collector::collect(h),
-        // The tracing collector runs from step 5b.
-        common::MemoryStrategy::NoFree | common::MemoryStrategy::Arena | common::MemoryStrategy::MarkSweep => {}
+        common::MemoryStrategy::MarkSweep => trace(h),
+        common::MemoryStrategy::NoFree | common::MemoryStrategy::Arena => {}
+    }
+}
+
+/// The `MarkSweep` collection (step 5): mark from the runtime's roots and
+/// every word the program's code may hold ([`crate::conservative`]), sweep
+/// the traced objects left unmarked, then run the `drop`s of the counted
+/// (resource) objects they were the last owners of. Where the stacks can't
+/// all be scanned ([`crate::conservative::complete`]) nothing is freed.
+fn trace<H: GcHost + ?Sized>(h: &mut H) {
+    if !crate::conservative::complete() {
+        return;
+    }
+    let mut roots = Vec::new();
+    for_each_root(h, &mut |addr, _| roots.push(addr));
+    let mut words = Vec::new();
+    // The runtime itself (on the stack of an embedding or the driver) holds
+    // its roots precisely, and stale words of its own (a chunk's bounds).
+    let rt = std::ptr::from_ref(h.rt()) as usize;
+    crate::conservative::for_each_word(rt..rt + std::mem::size_of::<Runtime>(), &mut |w| words.push(w));
+    h.rt_mut().heap.trace_and_sweep(&roots, &words);
+    if !h.rt().heap.counting.due.is_empty() {
+        h.run_due_drops();
     }
 }
 

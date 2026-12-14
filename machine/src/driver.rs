@@ -85,6 +85,9 @@ type TaskCoro = corosensei::Coroutine<TaskResume, (), (), corosensei::stack::Def
 struct TaskFiber {
     /// Taken when the body returned (its stack is reused).
     coro: Option<TaskCoro>,
+    /// Its stack's base (highest address), for the tracing collector's
+    /// scan ([`crate::conservative`]).
+    stack_base: usize,
     /// The lowest address native code on it may use.
     stack_limit: usize,
     /// Its yielder, once it started.
@@ -110,6 +113,7 @@ impl Drop for TaskFiber {
             // it is; what they own leaks.
             // SAFETY: nothing runs on the fiber's stack again.
             unsafe { coro.force_reset() };
+            crate::conservative::forget(self.stack_base);
         }
     }
 }
@@ -903,7 +907,7 @@ impl<'a> Driver<'a> {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
         let before = d.rt.heap.size();
-        let ((), fresh) = d.fresh_panic(|d| d.rooted(ctx, crate::collect::collect));
+        let ((), fresh) = crate::conservative::from_here(|| d.fresh_panic(|d| d.rooted(ctx, crate::collect::collect)));
         *panicked = fresh;
         before.saturating_sub(d.rt.heap.size()) as u64
     }
@@ -1585,6 +1589,7 @@ impl Driver<'_> {
             let closing = crate::native::GEN_CLOSING.get();
             let y = TASK_YIELDER.get().cast::<corosensei::Yielder<TaskResume, ()>>();
             crate::stacks::fiber_switch_fence(std::ptr::from_mut(self));
+            crate::conservative::note_suspend();
             // SAFETY: set by the running task fiber's body.
             let resumed = unsafe { (*y).suspend(()) };
             crate::stacks::FIBER_STACK_LIMIT.set(limit);
@@ -1766,6 +1771,7 @@ impl Driver<'_> {
         };
         use corosensei::stack::Stack as _;
         let stack_limit = stack.limit().get() + 64 * 1024;
+        let stack_base = stack.base().get();
         let me = std::ptr::from_mut(self).cast::<c_void>();
         let coro = TaskCoro::with_stack(stack, move |yielder, _first| {
             // SAFETY: the driver outlives its task fibers (it drops them).
@@ -1775,7 +1781,7 @@ impl Driver<'_> {
             let out = crate::native::call(&entry, &words, &env);
             d.task_body_done(out);
         });
-        Some(Box::new(TaskFiber { coro: Some(coro), stack_limit, yielder: std::ptr::null(), native_roots: Vec::new(), arg_roots: Vec::new(), depth: 0, gen_running: Vec::new() }))
+        Some(Box::new(TaskFiber { coro: Some(coro), stack_limit, stack_base, yielder: std::ptr::null(), native_roots: Vec::new(), arg_roots: Vec::new(), depth: 0, gen_running: Vec::new() }))
     }
 
     /// A task body's outcome, on its fiber: what it frees, or its panic
@@ -1805,7 +1811,10 @@ impl Driver<'_> {
         let saved_gen = crate::native::GEN_YIELDER.get();
         let saved_yielder = TASK_YIELDER.replace(f.yielder);
         crate::stacks::fiber_switch_fence(std::ptr::from_mut(self));
+        let base = f.stack_base;
+        crate::conservative::enter(base);
         let out = f.coro.as_mut().expect("a parked task fiber").resume(input);
+        crate::conservative::leave();
         f.yielder = TASK_YIELDER.replace(saved_yielder);
         crate::native::GEN_YIELDER.set(saved_gen);
         crate::stacks::FIBER_STACK_LIMIT.set(saved_limit);
@@ -1813,6 +1822,7 @@ impl Driver<'_> {
         match out {
             corosensei::CoroutineResult::Yield(()) => false,
             corosensei::CoroutineResult::Return(()) => {
+                crate::conservative::forget(base);
                 let mut f = self.tasks.remove(&id).expect("a task fiber");
                 if let Some(coro) = f.coro.take()
                     && self.task_stacks.len() < 8
@@ -1982,7 +1992,7 @@ impl HostEnv for Driver<'_> {
     }
 
     fn collect(&mut self, ctx: *mut NativeCtx) -> bool {
-        self.rooted(ctx, crate::collect::collect);
+        crate::conservative::from_here(|| self.rooted(ctx, crate::collect::collect));
         self.panicked
     }
 }
