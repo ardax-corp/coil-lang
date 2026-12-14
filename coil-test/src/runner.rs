@@ -66,7 +66,7 @@ pub struct TestOptions {
     pub early_free: Option<compiler::EarlyFree>,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
-    /// `--memory rc|none`; `None` counts.
+    /// `--memory rc|arena|none`; `None` counts.
     pub memory: Option<compiler::MemoryStrategy>,
     /// `--contract-runs`: calls per generated contract test (0: none).
     pub contract_runs: u32,
@@ -329,6 +329,16 @@ pub fn declared_flags(src: &str) -> Result<Option<coil_args::HostGrantFlags>, St
     coil_args::parse_grant_flags(&words)
         .map(Some)
         .map_err(|e| format!("bad `// @flags` header: {e}"))
+}
+
+/// The memory strategy a file declares on its `// @memory` line
+/// (`// @memory arena`, a name `--memory` takes): a test file has no
+/// `fn main` to put `#[memory(...)]` on. `Ok(None)` when there is no line.
+pub fn declared_memory(src: &str) -> Result<Option<compiler::MemoryStrategy>, String> {
+    let Some(line) = test_headers::value(src, "memory") else {
+        return Ok(None);
+    };
+    compiler::MemoryStrategy::parse(line.trim()).map(Some).map_err(|e| format!("bad `// @memory` header: {e}"))
 }
 
 /// Platform features a file declares it needs on `// @needs` lines
@@ -1026,6 +1036,18 @@ pub(crate) fn compile_test_file(
             return Compiled::Decided(false, Some(m));
         }
         _ => {}
+    }
+    // A file about a memory strategy runs under the one its
+    // `// @memory` line names, unless the run names one itself.
+    if options.memory.is_none() {
+        match header.as_deref().map(declared_memory) {
+            Some(Ok(Some(memory))) => pipeline.set_memory(memory),
+            Some(Err(why)) => {
+                let m = format!("> Test \"{display}\" failed ({why})");
+                return Compiled::Decided(false, Some(m));
+            }
+            _ => {}
+        }
     }
     pipeline.set_include_tests(true);
     pipeline.set_contract_runs(options.contract_runs);
