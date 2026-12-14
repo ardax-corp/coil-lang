@@ -6,6 +6,7 @@
 // running keeps what it named, so the functions that make garbage here are
 // not inlined into the tests.
 // @memory gc
+// @needs fibers
 use tests::assert;
 use gc::{collect, heap_bytes};
 use thread::{join, spawn};
