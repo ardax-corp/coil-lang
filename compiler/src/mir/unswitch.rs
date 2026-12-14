@@ -331,6 +331,7 @@ pub(super) fn clone_region(func: &mut MirFunc, blocks: &[BlockId]) -> (HashMap<B
         &mut func.invariant_loads,
         &mut func.byte_loads,
         &mut func.prefetch_loads,
+        &mut func.region_allocs,
         &mut func.steady_calls,
         &mut func.bound_words,
         &mut func.scalar_words,

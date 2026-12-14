@@ -417,6 +417,11 @@ pub const MIR_SECTION_PANIC_CHECK_FORMAT: u8 = 30;
 /// six signed ones. A reader refuses format 30, which has none.
 pub const MIR_SECTION_UNSIGNED_CMP_FORMAT: u8 = 31;
 
+/// The first MIR section format with a body's region allocations (archive
+/// 8.66): the `Alloc`s an arena region makes, a value set after the
+/// prefetch loads. A reader refuses format 31, which has none.
+pub const MIR_SECTION_REGION_ALLOCS_FORMAT: u8 = 32;
+
 /// Append `scopes` as a MIR section stores them: a count, then per scope
 /// the callee's name (length, UTF-8), the call's file, start, end and
 /// scope and an `at_call` byte; little-endian `u32`s.
