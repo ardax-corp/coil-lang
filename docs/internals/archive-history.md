@@ -327,6 +327,12 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 62 (count hooks, step 3a of `memory-strategy.md`) appends host
+natives **280** to **283**: `mem::raw::heap` (the running heap's address)
+and `mem::raw::shares` (whether objects cross heaps; a constant in native
+code), and the counting strategy's slow paths `mem::counting::count_shared`
+and `release_last`. An 8.61 archive loads unchanged.
+
 Minor 61 (raw memory, step 1 of `memory-strategy.md`) appends host natives
 **269** to **279**, the `mem::raw` module: `load8` / `load16` / `load32` /
 `load64`, `store8` / `store16` / `store32` / `store64`, `cas64`,

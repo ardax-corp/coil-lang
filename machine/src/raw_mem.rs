@@ -110,6 +110,45 @@ pub fn host_mem_copy(_heap: &mut Heap, args: &[Value]) -> Value {
     unit()
 }
 
+/// `heap() -> int`: the address of the heap running the call.
+pub fn host_mem_heap(heap: &mut Heap, _args: &[Value]) -> Value {
+    Value::from(std::ptr::from_mut(heap) as i64)
+}
+
+/// `shares() -> bool`: native code makes it a constant of the program;
+/// here, where nothing knows that ahead, the answer that is always safe.
+pub fn host_mem_shares(_heap: &mut Heap, _args: &[Value]) -> Value {
+    Value::from(true)
+}
+
+/// `count_shared(word, dec)`: the counting strategy's slow path for an
+/// object another heap may name, as native code's `coil_native_rc`.
+pub fn host_mem_count_shared(heap: &mut Heap, args: &[Value]) -> Value {
+    let w = args.first().copied().unwrap_or_default();
+    if word(args, 1) == 0 {
+        heap.rc_retain(w);
+    } else {
+        heap.rc_drop(w);
+    }
+    unit()
+}
+
+/// `release_last(word)`: the counting strategy's slow path for a last
+/// owner.
+pub fn host_mem_release_last(heap: &mut Heap, args: &[Value]) -> Value {
+    heap.rc_drop(args.first().copied().unwrap_or_default());
+    unit()
+}
+
+/// HostInvoke wiring for the strategy natives (8.62), after `mem::raw`'s
+/// first eleven.
+pub const STRATEGY_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
+    (common::MEM_HEAP_NATIVE, 0, host_mem_heap),
+    (common::MEM_SHARES_NATIVE, 0, host_mem_shares),
+    (common::MEM_COUNT_SHARED_NATIVE, 2, host_mem_count_shared),
+    (common::MEM_RELEASE_LAST_NATIVE, 1, host_mem_release_last),
+];
+
 /// HostInvoke wiring for `mem::raw`, after `io::wait_fd` / `wait_handle`.
 pub const RAW_MEM_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::MEM_LOAD8_NATIVE, 1, host_mem_load8),
