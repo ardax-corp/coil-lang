@@ -37,9 +37,10 @@ impl Heap {
             }
         }
         // What this collector never frees is live, and so is all it holds:
-        // a counted (resource) object, which its count keeps, and an
-        // untraced immortal one.
-        for o in self.objects().filter(|o| !o.is_traced()) {
+        // a counted (resource) object, which its count keeps, an untraced
+        // immortal one, and one other threads' heaps or C code may name
+        // (shared or pinned), which this heap cannot see them hold.
+        for o in self.objects().filter(|o| !o.is_traced() || o.is_xheap() || o.is_pinned()) {
             o.mark(&mut work);
         }
         while let Some(o) = work.pop() {
@@ -155,5 +156,17 @@ mod tests {
         assert_eq!(heap.trace_and_sweep(&[], &[holder.addr() + 12, 7, u64::MAX]), 1);
         assert!(heap.find_object_by_addr(kept.addr()).is_some() && heap.find_object_by_addr(holder.addr()).is_some());
         assert!(heap.find_object_by_addr(lost.addr()).is_none());
+    }
+
+    /// A weak handle names its target without keeping it: the sweep frees
+    /// the target and clears the handle, which stays.
+    #[test]
+    fn the_sweep_clears_a_weak_to_what_it_frees() {
+        let mut heap = traced_heap();
+        let (target, _) = heap.alloc(ObjString::from("target"), Object::String);
+        let handle = crate::gc_handles::host_gc_weak(&mut heap, &[word(target)]);
+        assert_eq!(heap.trace_and_sweep(&[], &[]), 1);
+        let Some(Object::Weak(weak)) = heap.find_object_by_addr(handle.bits()) else { panic!("the handle stays") };
+        assert!(weak.as_ref().cleared.get());
     }
 }
