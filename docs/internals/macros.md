@@ -205,7 +205,7 @@ discover_all → expand_user_macros → (discover newly used modules) → typech
    (`COMPILED`, keyed by the provider modules and the sources of the
    providers and their dependencies; parallel `coil test` workers wait for
    one compile, and failures are not cached), and across processes on disk
-   (see the limitations below). The compile runs in a sub-`Pipeline` with
+   (see [compiled provider cache](#compiled-provider-cache)). The compile runs in a sub-`Pipeline` with
    the same roots, grants and result cache, which expands its own modules'
    macros the same way. Files already being expanded by an enclosing pipeline are on
    `macro_stack`, and reaching one again is reported as an expansion cycle.
@@ -606,9 +606,10 @@ function `__comptime_<offset>_body()` with an inferred return type, and the
 block becomes `comptime __comptime_<offset>_body()`, so it is a computed
 const like any other and may call its own module's functions. Its own
 `comptime` expressions get their consts first. The local-variable help
-covers the hidden function's body. A unit-valued block (only side effects)
-does not lower yet (#1798), and neither does a block-bodied lambda called in
-place (#1799), which is why the block is a named function.
+covers the hidden function's body. A unit-valued expression block runs
+while compiling and its hidden const reads as `()`. The hidden function is a
+lowering detail. [Calling a lambda in place](../../tests/functions/lambda_called_in_place.coil)
+also works.
 
 ## Compile-time blocks
 
@@ -661,14 +662,17 @@ generator module, 244 ms cold, 109 ms with its program from the user cache.
 
 - A function-style macro call names the macro bare (`name!`); a path
   (`m::name!`) does not parse.
-- Compiled expansion programs are also kept on disk, in
-  `<user cache root>/macro-programs/<key>.prog` (`XDG_CACHE_HOME/coil`, else `~/.cache/coil`; never the `--comptime-cache`
-  dir, which may be committed). The key is a sha256 of the host's build id
-  (`MacroHost::build_id`, the `coil-build-id` of the comptime crate, so any
-  compiler change is a miss), the provider module, the generated
-  `expand.coil` text and the provider sources with their dependencies. A file
-  holds the entry offsets and the program as an archive, verified again on
-  load. Compiling the `assert!` provider costs about 115 ms per process;
-  loading it, under 2 ms (release build, 2026-10-21: one-`assert!` file
-  146 ms cold, 21 ms warm). Outputs that did IO are kept by the result
-  cache.
+
+## Compiled provider cache
+
+Compiled expansion programs are also kept on disk, in
+`<user cache root>/macro-programs/<key>.prog` (`XDG_CACHE_HOME/coil`, else `~/.cache/coil`; never the `--comptime-cache`
+dir, which may be committed). The key is a sha256 of the host's build id
+(`MacroHost::build_id`, the `coil-build-id` of the comptime crate, so any
+compiler change is a miss), the provider module, the generated
+`expand.coil` text and the provider sources with their dependencies. A file
+holds the entry offsets and the program as an archive, verified again on
+load. Compiling the `assert!` provider costs about 115 ms per process;
+loading it, under 2 ms (release build, 2026-10-21: one-`assert!` file
+146 ms cold, 21 ms warm). Outputs that did IO are kept by the result
+cache.

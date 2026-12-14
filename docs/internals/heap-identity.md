@@ -17,8 +17,10 @@ hash.
 Allocate `GcData<T>` headers from a **mapped slab** (size-class free lists;
 64KiB anonymous chunks). A free **poisons** `GcHeader.kind = 0` and returns
 the slot to the free list; chunks stay mapped, so stale lookups stay defined.
-(The tracing collector also gave idle chunks' pages back with
-`madvise(MADV_DONTNEED)` after its sweeps; counts do not yet.)
+On Unix, `Heap::release_chunks_if_due` can return pages of empty chunks
+with `madvise(MADV_DONTNEED)` while keeping the address range mapped.
+See [memory.md](memory.md) for the thresholds and
+[the slab implementation](../../machine/src/memory/slab.rs) for reuse.
 Payload `Vec`s (array
 elements, interned string bytes) stay ordinary Rust allocs in this cut.
 Typed class instances use dense slots

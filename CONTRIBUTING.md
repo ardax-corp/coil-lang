@@ -2,11 +2,15 @@
 
 ## Build and test
 
+The commands below assume a sibling [coil-stdlib](https://github.com/ardax-corp/coil-stdlib)
+checkout. Substitute `.deps/coil-stdlib/src` for the CI layout.
+
 ```bash
 cargo clippy --workspace --lib --tests --bins -- -D warnings   # lint gate
 cargo build -p coil-fmt && ./target/debug/coil-fmt --check examples tests compiler/src/prelude comptime/tests
 cargo test -p <crate> <filter>                 # the tests nearest your change
-./target/debug/coil test path/to/touched.coil   # .coil tests you added or changed
+cargo build  # driver and matching helpers
+./target/debug/coil test --root ../coil-stdlib/src --root examples/src path/to/touched.coil   # .coil tests you added or changed
 ```
 
 CI runs the full suites: `cargo test --workspace --lib --tests --bins`, the

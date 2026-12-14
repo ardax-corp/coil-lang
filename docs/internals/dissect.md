@@ -7,12 +7,12 @@ compiles a `.coil` entry (and its module graph) **in memory** — it never write
 
 ```bash
 cargo build   # coil + coil-dissect (+ other helpers)
-coil dissect examples/fib.coil --fn fib
-coil dissect examples/fib.coil --fn fib --hir
-coil dissect examples/fib.coil --ast
+coil dissect --root ../coil-stdlib/src examples/fib.coil --fn fib
+coil dissect --root ../coil-stdlib/src examples/fib.coil --fn fib --hir
+coil dissect --root ../coil-stdlib/src examples/fib.coil --ast
 coil dissect gated.coil --allow-exit --fn main
 # or:
-coil-dissect examples/fib.coil --fn fib
+coil-dissect --root ../coil-stdlib/src examples/fib.coil --fn fib
 ```
 
 | Flag | Effect |

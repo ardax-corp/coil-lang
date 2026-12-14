@@ -1,30 +1,33 @@
 # Collections: runtime vs userland
 
-Plan for `HashMap`, `HashSet`, `List`, and `TreeMap` in the standard library.
+Implementation of `HashMap`, `HashSet`, `List`, and `TreeMap` in the standard library.
 
 ## Already in the runtime / compiler
 
 | Primitive | Role for collections |
 |-----------|----------------------|
 | `Hash` / `Eq` / `Ord` traits | Key constraints (`hash()`, `==`, `<` / `>`) |
-| Dynamic arrays `[T]`, `Vec::push`, `len` | Buckets, chains, growable storage |
+| `Vec<T>`, `xs.push(v)`, `xs.len()` | Buckets, chains, growable storage |
 | Classes + field mutation | Mutable map / list / set handles |
 | Recursive enums | Persistent trees / functional lists |
 | Bit ops (`&`, `<<`) and `%` | Bucket index from hash |
-| `HostInvoke` | Where a native lands, if one ever does |
+| `HostInvoke` | Calls to the key index and map table primitives |
 | Recursion | Recursive tree / list walks, up to the stack limit |
 
 **Do not add** map/set/list MIR ops or a heap `Object::HashMap`. That would be benchmark-shaped surface area.
 
-The one native piece is the **key index** ([key-index.md](key-index.md), `key_index::*`, HostInvoke 191–199, and its map table layout, 217–226): probing over plain `Vec<int>`s, no new object kind, usable by any collection keyed by a `Hash + Eq` type. Keys and payloads stay in userland `Vec`s. Native code runs the map table's find, insert, liveness and length ops in place (archive 8.16), so a `HashMap` operation makes no host call; they are host natives in MIR, not MIR ops, so every engine runs them.
+The [key index](key-index.md) probes tables stored in ordinary `Vec<int>`
+values. Keys and payloads stay in userland vectors. The native backend
+can lower [map table operations](native.md#map-table-ops) in place.
+Other engines implement the same host calls.
 
-## Userland (this change)
+## Userland (coil-stdlib)
 
 | Type | Module | Representation |
 |------|--------|----------------|
-| `KeyIndex<K>` | `collections::index` | Keys by slot in a `Vec<K>` plus the `key_index` table / hashes / live Vecs |
-| `HashMap<K,V>` | `collections::map` | `KeyIndex<K>` + `vals: Vec<V>` by slot |
-| `HashSet<T>` | `collections::set` | `HashMap<T, bool>` wrapper |
+| `KeyIndex<K>` | `collections::index` | Map table `ix: Vec<int>` and keys by slot in `Vec<K>` |
+| `HashMap<K,V>` | `collections::map` | `ix`, `keys`, `vals` in that order, as required by `key_index::map_put` |
+| `HashSet<T>` | `collections::set` | `KeyIndex<T>` wrapper |
 | `List<T>` | `collections::list` | Mutable singly-linked `Node` class (`Option<Node<T>>`) |
 | `TreeMap<K,V>` | `collections::tree` | Mutable BST via parallel Vecs + child indices |
 
@@ -39,34 +42,38 @@ shape (COI-92) — not a single boxed ABI.
 
 **`Option` field match:** `match` copies the field (GC pointer / immediate). Nested `match` on the same `Option` field is valid and does not empty the field — no write-back. See COI-77 and [Enums and Match](https://github.com/ardax-corp/coil-website/blob/main/src/content/docs/manual/tutorial/05-enums-and-match.md).
 
-## Known language gaps (remaining)
+## Current restrictions
 
-| Gap | Impact | Recommended hoist |
-|-----|--------|-------------------|
-| `[Option<T>]` / `[Foo<K,V>]` | Nested generics in array element types parse | Done — write `[Option<int>]` directly |
-| Functional `List` recursion past the stack limit panics with `stack overflow` | Prefer mutable class list for very long lists | — |
+Use `Vec<Option<int>>` for growable storage or `[Option<int>; 3]` for
+three elements. A [bare `[T]` annotation](../../tests/collections/compile_fail/dynamic_array_type.coil)
+is E0119. A [fixed array cannot grow](../../tests/collections/compile_fail/fixed_array_push.coil)
+(E0412). Both rules apply regardless of the nesting of the element type.
 
-## Future (only if measured)
-
-- A native deep compare for tuple / enum keys (`eq_mode` 0 today), if tuple-keyed maps show up in profiles.
+Use an iterative walk for a deep list or an unbalanced tree when recursion
+would exhaust the stack. The [stdlib implementations](https://github.com/ardax-corp/coil-stdlib/tree/main/src/collections)
+are the reference for constructors and container layout.
 
 ## API shape
 
 ```coil
-use collections::map::{HashMap};
-use collections::set::{HashSet};
-use collections::list::{List};
-use collections::tree::{TreeMap};
+use collections::map::HashMap;
+use collections::list::List;
+use collections::tree::TreeMap;
+use tests::assert;
 
-let m = HashMap::new();
-m.insert(1, "a");
-let v = m.get_or(1, "?");
+test("collection methods") {
+    let m: HashMap<int, string> = HashMap::new();
+    m.insert(1, "a");
+    assert!(m.get_or(1, "?") == "a");
 
-let xs = List::new();
-xs.push_front(1);
+    let xs: List<int> = List::new();
+    xs.push_front(1);
+    assert!(xs.len() == 1);
 
-let t = TreeMap::new();
-t.insert(2, 20);
+    let t: TreeMap<int, int> = TreeMap::new();
+    t.insert(2, 20);
+    assert!(t.get_or(2, 0) == 20);
+}
 ```
 
 Existing `collections::{sort, reverse, collect_ints, …}` stays in
