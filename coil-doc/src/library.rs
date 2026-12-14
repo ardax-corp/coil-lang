@@ -607,3 +607,39 @@ pub fn has_page(modules: &[BuildModule], path: &str) -> bool {
     modules.iter().any(|m| (m.path == path || m.path.starts_with(&format!("{path}::"))) && !m.items.is_empty())
 }
 
+
+#[test]
+fn hidden_bindings_and_members() {
+    let file = extract::extract(r#"
+/// Still hidden.
+#[doc(hidden)]
+const LIMIT: int = 4;
+#[doc(hidden)]
+static let COUNT: int = 0;
+class Point {
+    pub x: float,
+    #[doc(hidden)]
+    pub cache: int,
+    // Internal. Derived state.
+    pub temp: int,
+}
+enum Color {
+    Red,
+    #[doc(hidden)]
+    Reserved(int),
+    // Internal. Future option.
+    Other,
+}
+"#).unwrap();
+    let [limit, count, point, color] = file.items.as_slice() else { panic!("{file:?}") };
+    for origin in [Origin::Project, Origin::Package] {
+        assert!(hidden_item(limit, origin));
+        assert!(hidden_item(count, origin));
+        for ty in [point, color] {
+            let [visible, hidden, internal] = ty.members.as_slice() else { panic!("{ty:?}") };
+            assert!(!hidden_item(visible, origin));
+            assert!(hidden_item(hidden, origin));
+            assert_eq!(hidden_item(internal, origin), origin == Origin::Package);
+        }
+    }
+}
