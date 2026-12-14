@@ -1087,11 +1087,11 @@ struct Plan {
     /// in the published heaps' span too. Without one neither test is made.
     shares: bool,
     /// The counting hooks written in Coil (`mem_rc::retain`, `release`;
-    /// memory strategies step 3a), when the program carries them
-    /// (`COIL_MEM_HOOKS=coil`): each count change of a word that is an
-    /// object or null is their body emitted in place ([`Lower::emit_hook`])
-    /// rather than the hand-written [`Lower::emit_rc`].
-    hooks: Option<[MirFunc; 2]>,
+    /// memory strategies step 3): each count change of a word that is an
+    /// object or null is their body emitted in place ([`Lower::emit_hook`]).
+    /// The program carries them; bodies that carry none (a hand-built
+    /// test's) take [`embedded_hooks`].
+    hooks: [MirFunc; 2],
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -2003,10 +2003,34 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     let shares = may_share(bodies);
     let hook = |name: &str| bodies.iter().find(|b| b.name == name).map(|b| b.mir.clone());
     let hooks = match compiler::macros::MEM_RC_HOOKS.map(hook) {
-        [Some(retain), Some(release)] => Some([retain, release]),
-        _ => None,
+        [Some(retain), Some(release)] => [retain, release],
+        _ => embedded_hooks().clone(),
     };
     Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks }
+}
+
+/// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
+const RETAIN: usize = 0;
+/// [`Plan::hooks`]' decrement hook.
+const RELEASE: usize = 1;
+
+/// The embedded counting hooks (`mem_rc`), compiled once, for bodies that
+/// carry none: a program's compile keeps them (memory strategies, step 3),
+/// a hand-built body has none.
+fn embedded_hooks() -> &'static [MirFunc; 2] {
+    static HOOKS: std::sync::OnceLock<[MirFunc; 2]> = std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| {
+        let bodies = compiler::native_mir::without_native_capture(|| {
+            compiler::native_mir::start_native_capture();
+            let compiled = compiler::Pipeline::new().compile_src("fn main() {}");
+            let bodies = compiler::native_mir::take_native_capture();
+            compiled.map(|_| bodies)
+        })
+        .unwrap_or_else(|e| panic!("internal error: the embedded counting hooks do not compile: {e:?}"));
+        compiler::macros::MEM_RC_HOOKS.map(|name| {
+            bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("internal error: no `{name}` in the embedded hooks")).mir.clone()
+        })
+    })
 }
 
 /// With a `drop` in the program, the bodies that decrement a frame's word
@@ -9069,7 +9093,7 @@ impl<'a> Lower<'a> {
                     self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                     // An owned store moves the frame's owner in.
                     self.owned_moves_in(f, v, *value, *owned);
-                    self.emit_rc(old, true);
+                    self.emit_hook(RELEASE, old);
                     self.b.ins().jump(join, &[]);
                 } else {
                     let (obj, plain) = self.maybe_object(v);
@@ -9175,7 +9199,7 @@ impl<'a> Lower<'a> {
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                         // An owned store moves the frame's owner in.
                         self.owned_moves_in(f, v, *value, *owned);
-                        self.emit_rc(old, true);
+                        self.emit_hook(RELEASE, old);
                     } else {
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                     }
@@ -9244,7 +9268,7 @@ impl<'a> Lower<'a> {
                     });
                     let w = self.payload(f, *src, s, i);
                     if ty.is_some_and(counted_inline) {
-                        self.emit_rc(w, false);
+                        self.emit_hook(RETAIN, w);
                     } else {
                         let (call, join) = self.maybe_object(w);
                         self.b.switch_to_block(call);
@@ -9345,7 +9369,7 @@ impl<'a> Lower<'a> {
                 let mut w = self.b.inst_results(call)[0];
                 // The runtime made it uncounted: the frame's count goes in.
                 if born {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 // The runtime counted every word: an owned one gives the
                 // frame's owner back (the object holds one, so none frees).
@@ -9354,7 +9378,7 @@ impl<'a> Lower<'a> {
                         let x = self.get(f, e);
                         let x = self.coerce(x, types::I64);
                         if counted_inline(ty_of(f, e)) {
-                            self.emit_rc(x, true);
+                            self.emit_hook(RELEASE, x);
                         } else {
                             let one = self.b.ins().iconst(types::I64, 1);
                             let cx = self.cx();
@@ -9519,7 +9543,7 @@ impl<'a> Lower<'a> {
                         // The frame's owner moves into the array.
                         self.owned_moves_in(f, v, *value, moved);
                     } else if counted_inline(vt) {
-                        self.emit_rc(v, false);
+                        self.emit_hook(RETAIN, v);
                     } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
                         // A word that may name an object: the runtime counts it
                         // by the array's element kind.
@@ -9813,7 +9837,7 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(join);
                 let w = self.b.block_params(join)[0];
                 if self.born.contains(dest) {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 if !keeps_views(*native_id) {
                     self.drop_views();
@@ -9828,7 +9852,7 @@ impl<'a> Lower<'a> {
                 let join = self.slice_in_place(f, args, born);
                 let w = self.host_call(f, *native_id, *layout, args);
                 if born {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
@@ -9844,7 +9868,7 @@ impl<'a> Lower<'a> {
                 let join = self.string_from_bytes_in_place(f, args[0], born);
                 let w = self.host_call(f, *native_id, *layout, args);
                 if born {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
@@ -9862,7 +9886,7 @@ impl<'a> Lower<'a> {
                 let join = if byte_read { Some(self.byte_in_place(f, args[0], args[1])) } else { None };
                 let w = self.host_call(f, *native_id, *layout, args);
                 if self.born.contains(dest) {
-                    self.emit_rc(w, false);
+                    self.emit_hook(RETAIN, w);
                 }
                 // A two-word result's tag, which the runtime left in the
                 // context (`HOST_ENUM_LAYOUT_PAIR`).
@@ -10122,11 +10146,7 @@ impl<'a> Lower<'a> {
                 let s = self.get(f, *src);
                 let s = self.coerce(s, types::I64);
                 let dec = matches!(inst, MirInst::RcDec { .. });
-                if self.plan.hooks.is_some() {
-                    self.emit_hook(usize::from(dec), s);
-                } else {
-                    self.emit_rc(s, dec);
-                }
+                self.emit_hook(if dec { RELEASE } else { RETAIN }, s);
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.set(f, *dest, zero);
             }
@@ -10235,8 +10255,8 @@ impl<'a> Lower<'a> {
                     let (moved, kept) = (self.b.create_block(), self.b.create_block());
                     self.b.ins().brif(same, kept, &[], moved, &[]);
                     self.b.switch_to_block(moved);
-                    self.emit_rc(w, false);
-                    self.emit_rc(s, true);
+                    self.emit_hook(RETAIN, w);
+                    self.emit_hook(RELEASE, s);
                     self.b.ins().jump(kept, &[]);
                     self.b.switch_to_block(kept);
                 }
@@ -10573,7 +10593,7 @@ impl<'a> Lower<'a> {
                 let x = self.get(f, v);
                 let x = self.coerce(x, types::I64);
                 if counted_inline(vt) {
-                    self.emit_rc(x, false);
+                    self.emit_hook(RETAIN, x);
                 } else {
                     let (call, done) = self.maybe_object(x);
                     self.b.switch_to_block(call);
@@ -12793,8 +12813,8 @@ impl<'a> Lower<'a> {
                     let old = self.b.ins().load(types::I64, t, at, 0);
                     self.b.ins().store(t, v, at, 0);
                     if object {
-                        self.emit_rc(v, false);
-                        self.emit_rc(old, true);
+                        self.emit_hook(RETAIN, v);
+                        self.emit_hook(RELEASE, old);
                     }
                 }
                 self.b.ins().jump(join, &[found.into()]);
@@ -12881,7 +12901,7 @@ impl<'a> Lower<'a> {
                             let one = self.b.ins().iconst(types::I8, 1);
                             self.b.ins().store(t, one, a, l.refs_at as i32);
                             if counted {
-                                self.emit_rc(w, false);
+                                self.emit_hook(RETAIN, w);
                             }
                         }
                     }
@@ -13281,7 +13301,7 @@ impl<'a> Lower<'a> {
     /// loses the frame's. A store that is not owned counts `v`.
     fn owned_moves_in(&mut self, f: &MirFunc, v: cranelift_codegen::ir::Value, value: ValueId, owned: Option<ValueId>) {
         match owned {
-            None => self.emit_rc(v, false),
+            None => self.emit_hook(RETAIN, v),
             Some(o) if o == value => {}
             Some(o) => {
                 let r = self.get(f, o);
@@ -13290,8 +13310,8 @@ impl<'a> Lower<'a> {
                 let (moved, kept) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().brif(same, kept, &[], moved, &[]);
                 self.b.switch_to_block(moved);
-                self.emit_rc(v, false);
-                self.emit_rc(r, true);
+                self.emit_hook(RETAIN, v);
+                self.emit_hook(RELEASE, r);
                 self.b.ins().jump(kept, &[]);
                 self.b.switch_to_block(kept);
             }
@@ -13304,75 +13324,20 @@ impl<'a> Lower<'a> {
         let Some(o) = owned else { return };
         let r = self.get(f, o);
         let r = self.coerce(r, types::I64);
-        self.emit_rc(r, true);
-    }
-
-    /// An inline `RcInc` / `RcDec` of `s`, a word that is an object or null
-    /// (a tag bit allowed): the header count is read and written here, and
-    /// the runtime is called only for a decrement that may release the
-    /// object, or for an object another thread's heap may name; nothing for
-    /// an immortal object. Leaves the builder after it.
-    fn emit_rc(&mut self, s: cranelift_codegen::ir::Value, dec: bool) {
-        let t = MemFlagsData::trusted();
-        // A word of an object type may still name none (a function value's
-        // code offset, a static's): only one in the heap's span is counted.
-        let (object, join) = self.maybe_object(s);
-        let change = self.b.create_block();
-        self.b.switch_to_block(object);
-        let o = self.b.ins().band_imm_u(s, !1i64);
-        if self.plan.shares {
-            // Another thread's heap may name it: the runtime counts it
-            // atomically and hands a last owner to its heap.
-            let (xheap, local) = (self.b.create_block(), self.b.create_block());
-            self.xheap_test(o, xheap, local);
-            self.b.set_cold_block(xheap);
-            self.b.switch_to_block(xheap);
-            let flag = self.b.ins().iconst(types::I64, i64::from(dec));
-            let cx = self.cx();
-            self.b.ins().call(self.rc, &[cx, s, flag]);
-            self.b.ins().jump(join, &[]);
-            self.b.switch_to_block(local);
-        }
-        let c = self.b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
-        let immortal = self.b.ins().icmp_imm_s(IntCC::Equal, c, i64::from(machine::COUNT_IMMORTAL));
-        if dec {
-            let (test, slow) = (self.b.create_block(), self.b.create_block());
-            self.b.ins().brif(immortal, join, &[], test, &[]);
-            self.b.switch_to_block(test);
-            // At one, the runtime takes the last owner and frees.
-            let last = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, c, 1);
-            self.b.ins().brif(last, slow, &[], change, &[]);
-            self.b.switch_to_block(change);
-            let n = self.b.ins().iadd_imm_s(c, -1);
-            self.b.ins().istore32(t, n, o, machine::HEADER_COUNT_OFFSET);
-            self.b.ins().jump(join, &[]);
-            // The last owner: the module's `coil_rc_last` frees a young
-            // string in place, anything else through the runtime. One call
-            // here, out of line, as the runtime call it stands for was.
-            self.b.set_cold_block(slow);
-            self.b.switch_to_block(slow);
-            let cx = self.cx();
-            self.b.ins().call(self.rc_last, &[cx, s]);
-            self.b.ins().jump(join, &[]);
-        } else {
-            self.b.ins().brif(immortal, join, &[], change, &[]);
-            self.b.switch_to_block(change);
-            let n = self.b.ins().iadd_imm_s(c, 1);
-            self.b.ins().istore32(t, n, o, machine::HEADER_COUNT_OFFSET);
-            self.b.ins().jump(join, &[]);
-        }
-        self.b.switch_to_block(join);
+        self.emit_hook(RELEASE, r);
     }
 
     /// The body of counting hook `which` ([`Plan::hooks`]: 0 `retain`, 1
-    /// `release`) in place, on the word `s`, as [`Self::emit_rc`] writes
-    /// its count by hand. A hook is a `#[no_alloc]` body of constants,
+    /// `release`) in place, on the word `s`: an object of this heap has its
+    /// header count read and written here, and the strategy's slow paths
+    /// are called for a last owner and for an object another thread's heap
+    /// may name; nothing for an immortal object. A hook is a `#[no_alloc]` body of constants,
     /// integer arithmetic and compares, `mem::raw` loads and stores and the
     /// strategy natives; a branch on a constant (`mem::raw::shares()` is
     /// one) goes one way, and a block that calls a slow path is cold.
     /// Leaves the builder after it.
     fn emit_hook(&mut self, which: usize, s: cranelift_codegen::ir::Value) {
-        let hook = &self.plan.hooks.as_ref().expect("hooks")[which];
+        let hook = &self.plan.hooks[which];
         let t = MemFlagsData::trusted();
         let join = self.b.create_block();
         let blocks: HashMap<BlockId, Block> = hook.blocks.iter().map(|bb| (bb.id, self.b.create_block())).collect();
@@ -13388,6 +13353,8 @@ impl<'a> Lower<'a> {
         }
         let mut vals: HashMap<ValueId, cranelift_codegen::ir::Value> = HashMap::default();
         let mut known: HashMap<ValueId, i64> = HashMap::default();
+        // A compare's own result, and whether a `Not` of it is wanted.
+        let mut flags: HashMap<ValueId, (cranelift_codegen::ir::Value, bool)> = HashMap::default();
         vals.insert(hook.params[0], s);
         self.b.ins().jump(blocks[&hook.entry], &[]);
         let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID;
@@ -13439,11 +13406,17 @@ impl<'a> Lower<'a> {
                             MirCmpOp::UGe => IntCC::UnsignedGreaterThanOrEqual,
                         };
                         let c = self.b.ins().icmp(cc, v(lhs), v(rhs));
+                        // A branch on it takes the compare itself, which
+                        // the backend fuses with the jump.
+                        flags.insert(*dest, (c, false));
                         (*dest, self.b.ins().uextend(types::I64, c))
                     }
                     MirInst::Unary { dest, op: MirUnaryOp::Not, src } => {
                         if let Some(&k) = known.get(src) {
                             known.insert(*dest, i64::from(k == 0));
+                        }
+                        if let Some(&(c, not)) = flags.get(src) {
+                            flags.insert(*dest, (c, !not));
                         }
                         (*dest, self.b.ins().bxor_imm_u(v(src), 1))
                     }
@@ -13523,7 +13496,11 @@ impl<'a> Lower<'a> {
                     }
                     None => {
                         let (ta, na) = (edge(&vals, *taken), edge(&vals, *not_taken));
-                        self.b.ins().brif(vals[cond], blocks[taken], &ta, blocks[not_taken], &na);
+                        match flags.get(cond) {
+                            Some(&(c, false)) => self.b.ins().brif(c, blocks[taken], &ta, blocks[not_taken], &na),
+                            Some(&(c, true)) => self.b.ins().brif(c, blocks[not_taken], &na, blocks[taken], &ta),
+                            None => self.b.ins().brif(vals[cond], blocks[taken], &ta, blocks[not_taken], &na),
+                        };
                     }
                 },
                 Terminator::Return { .. } => {
@@ -14132,11 +14109,6 @@ fn lane_expr_fits(e: &compiler::native_mir::LaneExpr, streams: usize, scalars: u
     }
 }
 
-/// Whether a word of type `t` is an object or null by its type, so native
-/// code counts it inline ([`Lower::emit_rc`]).
-/// Whether a `HostInvoke` is a `string_slice_bytes` whose `Ok` result is
-/// its string's word (a niche result) that native code may make in place
-/// (`Lower::slice_in_place`; `COIL_NATIVE_INLINE_ALLOC=0` turns it off).
 /// Whether a `from_bytes` / `from_bytes_take` call returns its result in
 /// the niche layout, so a short ASCII one can be made in place
 /// ([`Lower::string_from_bytes_in_place`]).
@@ -14147,6 +14119,9 @@ fn string_from_bytes_in_place_fits(native_id: u16, layout: u8, args: &[ValueId])
         && !std::env::var_os("COIL_NATIVE_INLINE_ALLOC").is_some_and(|v| v == "0")
 }
 
+/// Whether a `HostInvoke` is a `string_slice_bytes` whose `Ok` result is
+/// its string's word (a niche result) that native code may make in place
+/// (`Lower::slice_in_place`; `COIL_NATIVE_INLINE_ALLOC=0` turns it off).
 fn slice_in_place_fits(native_id: u16, layout: u8, args: &[ValueId]) -> bool {
     native_id == common::STRING_SLICE_BYTES_ID
         && args.len() == 3
@@ -14158,6 +14133,8 @@ fn slice_in_place_fits(native_id: u16, layout: u8, args: &[ValueId]) -> bool {
 /// argument from each predecessor.
 type HookPhi = (ValueId, Vec<(BlockId, ValueId)>);
 
+/// Whether a word of type `t` is an object or null by its type, so native
+/// code counts it through the hooks in place ([`Lower::emit_hook`]).
 fn counted_inline(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
 }

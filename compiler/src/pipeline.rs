@@ -1022,12 +1022,11 @@ impl Pipeline {
         self.enqueue_file(core);
     }
 
-    /// Under `COIL_MEM_HOOKS=coil` (memory strategies, step 3a) native code
-    /// counts through the embedded hooks: every module but `core` takes
-    /// them in, as it takes `core`.
+    /// Native code counts through the embedded hooks (memory strategies,
+    /// step 3): every module but `core` takes them in, as it takes `core`.
     fn enqueue_mem_hooks(&mut self, from: &Path) {
         let hooks = crate::macros::mem_rc_module_path();
-        if !crate::macros::mem_hooks_in_coil() || from == hooks || from == crate::macros::core_module_path() {
+        if from == hooks || from == crate::macros::core_module_path() {
             return;
         }
         self.record_module_dep(from, &hooks);
