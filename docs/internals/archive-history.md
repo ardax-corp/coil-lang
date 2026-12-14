@@ -327,6 +327,12 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 63 (allocation hook, step 3c of `memory-strategy.md`) appends host
+natives **284** and **285**: `mem::counting::counters` (the running heap's
+allocation counters) and `mem::counting::bumps` (its nursery cursors),
+which the counting strategy's `alloc` hook reads. An 8.62 archive loads
+unchanged.
+
 Minor 62 (count hooks, step 3a of `memory-strategy.md`) appends host
 natives **280** to **283**: `mem::raw::heap` (the running heap's address)
 and `mem::raw::shares` (whether objects cross heaps; a constant in native

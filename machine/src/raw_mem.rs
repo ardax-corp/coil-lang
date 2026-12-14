@@ -140,13 +140,25 @@ pub fn host_mem_release_last(heap: &mut Heap, args: &[Value]) -> Value {
     unit()
 }
 
-/// HostInvoke wiring for the strategy natives (8.62), after `mem::raw`'s
-/// first eleven.
+/// `counters() -> int`: the address of the heap's allocation counters.
+pub fn host_mem_counters(heap: &mut Heap, _args: &[Value]) -> Value {
+    Value::from(heap.inline_alloc_ptrs().0 as i64)
+}
+
+/// `bumps() -> int`: the address of the heap's nursery cursors.
+pub fn host_mem_bumps(heap: &mut Heap, _args: &[Value]) -> Value {
+    Value::from(heap.inline_alloc_ptrs().1 as i64)
+}
+
+/// HostInvoke wiring for the strategy natives (8.62, 8.63), after
+/// `mem::raw`'s first eleven.
 pub const STRATEGY_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::MEM_HEAP_NATIVE, 0, host_mem_heap),
     (common::MEM_SHARES_NATIVE, 0, host_mem_shares),
     (common::MEM_COUNT_SHARED_NATIVE, 2, host_mem_count_shared),
     (common::MEM_RELEASE_LAST_NATIVE, 1, host_mem_release_last),
+    (common::MEM_COUNTERS_NATIVE, 0, host_mem_counters),
+    (common::MEM_BUMPS_NATIVE, 0, host_mem_bumps),
 ];
 
 /// HostInvoke wiring for `mem::raw`, after `io::wait_fd` / `wait_handle`.
