@@ -17,17 +17,25 @@ pub enum MemoryStrategy {
     /// as the program. Copy-on-write falls back to the sticky shared flag.
     /// `drop` still runs at the end of the owning scope. Experimental.
     NoFree,
+    /// An arena per heap (plan step 4): objects are bump-allocated and given
+    /// back with their heap. Resource objects (an instance of a class with a
+    /// `drop`, a coroutine, a stream, a handle) keep counts, so a `drop`
+    /// runs when the last counted owner goes (decision 4); every other
+    /// object is born with the immortal count, so no count change touches
+    /// it and copy-on-write keeps the sticky shared flag.
+    Arena,
 }
 
 impl MemoryStrategy {
     /// Every strategy, in the order of their archive codes.
-    pub const ALL: [Self; 2] = [Self::Counting, Self::NoFree];
+    pub const ALL: [Self; 3] = [Self::Counting, Self::NoFree, Self::Arena];
 
     /// The name `--memory` takes.
     pub fn name(self) -> &'static str {
         match self {
             Self::Counting => "rc",
             Self::NoFree => "none",
+            Self::Arena => "arena",
         }
     }
 
@@ -36,6 +44,7 @@ impl MemoryStrategy {
         match self {
             Self::Counting => "Counting",
             Self::NoFree => "NoFree",
+            Self::Arena => "Arena",
         }
     }
 
@@ -60,6 +69,7 @@ impl MemoryStrategy {
         match self {
             Self::Counting => 0,
             Self::NoFree => 1,
+            Self::Arena => 2,
         }
     }
 
@@ -69,10 +79,17 @@ impl MemoryStrategy {
         Self::ALL.into_iter().find(|m| m.code() == code)
     }
 
-    /// Owners are counted: the compiler inserts count operations and reuse,
-    /// and copy-on-write asks the count whether a shared object has one
-    /// owner left.
+    /// Owners are counted: the compiler inserts count operations, and an
+    /// object's last owner releases it (runs its `drop`, frees it).
     pub fn counts(self) -> bool {
+        matches!(self, Self::Counting | Self::Arena)
+    }
+
+    /// Every object is counted: the compiler reuses a dying object's slot,
+    /// and copy-on-write asks the count whether a shared object has one
+    /// owner left. Under a strategy that counts only some objects, the rest
+    /// are born immortal ([`Self::counts`] without this).
+    pub fn counts_all(self) -> bool {
         matches!(self, Self::Counting)
     }
 
