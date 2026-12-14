@@ -1,5 +1,5 @@
-// @expected E0416 — until the arena lands (plan step 4), a region runs
-// under the program's strategy only.
+// @expected E0416 — only an `Arena` region runs beside a counting
+// program's strategy.
 fn main() {
     #[memory(NoFree)]
     region {
