@@ -274,11 +274,16 @@ the default build stays identical to `main` until a program picks another strate
    touches it, and with the `GEN_TRACED` bit of its header's generation
    byte, which tells the sweep it is the collector's to free (a constant,
    an interned string or a frozen object is immortal without it).
-   - 5a. The `MarkSweep` program strategy (`#[memory(MarkSweep)]` on
-     `fn main`, `--memory gc`, an archive memory code of its own): objects
-     born traced, the arena's hooks (`retain` / `release` leave an immortal
-     count alone; `alloc` bumps), no collection yet, so a program runs as
-     under the arena.
+   - 5a. Done: the `MarkSweep` program strategy (`#[memory(MarkSweep)]`
+     on `fn main`, `--memory gc`, archive memory code 3, 8.67;
+     `MemoryStrategy::traces`). The header's spare fourth byte holds
+     `TRACED`: the heap's born header (`traced_header_word`) and native
+     code's object images (`Plan::born_traced`) write it with the immortal
+     count, and a kind that may be a resource gets it where the arena makes
+     it immortal (`born_in_arena`); a recycled slot clears it. Its hooks are
+     `mem_gc.coil`, the arena's under a module of their own, so native code
+     that finds them in a program's bodies knows its objects are traced. No
+     collection yet: a program runs as under the arena.
    - 5b. The collector over precise roots: statics, handles, the MIR
      interpreter's frames and parked frames. Mark from the roots through
      each object's own references (`FLAG_MARKED`); sweep the traced objects

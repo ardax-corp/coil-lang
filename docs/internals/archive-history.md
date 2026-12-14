@@ -327,6 +327,11 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 67 (step 5a of `memory-strategy.md`) adds memory strategy code `3`,
+the tracing collector (`--memory gc`, `#[memory(MarkSweep)]`), to the
+archive's memory byte. Objects of such a program carry the traced mark in
+their header's fourth byte, which was always zero; nothing else changes.
+
 Minor 66 (step 4c of `memory-strategy.md`) appends host natives **287** to
 **289**, `mem::region::enter()`, `exit()` and `refill(class, size)`, and
 layout entry 17, `HEAP_REGION_BUMPS`: the open region's cursors, which a
