@@ -1671,7 +1671,8 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 /// reaches an object that cannot be shared: one written in place by design
 /// (an identity class, a pinned object), an immortal one of a heap that may
 /// go before the receiver (a thread's constant from before its first
-/// spawn), or a kind that requires a copy or refusal (closure, stream). The main
+/// spawn), or a kind that requires a copy or refusal (closure, stream). A
+/// heap whose strategy counts nothing (`NoFree`) shares nothing. The main
 /// heap's constants cross unmarked ([`Heap::constant_for_threads`]), and a
 /// heap that shares objects takes its constants from the frozen arena.
 ///
@@ -1684,7 +1685,9 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 /// Another heap's object under `v` is one that crossed to this heap, so it
 /// is marked already, or one of the frozen arena's: skipped either way.
 fn share_root(heap: &Heap, v: Value) -> Option<SharedWord> {
-    if !heap.shares_objects() || is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
+    // A shared object's heap stays until the last other owner goes, which
+    // only a strategy that counts sees: under one that does not, copy.
+    if !heap.shares_objects() || !heap.memory().counts() || is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
         return None;
     }
     let root = heap.find_object_by_addr(v.bits())?;

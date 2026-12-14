@@ -1,0 +1,44 @@
+// Under `NoFree` (memory strategies, step 4b) nothing is freed before its
+// heap ends, so a job's result is copied out of the job's heap, which goes
+// when the job ends, and nothing is shared by pointer with another thread.
+// @memory none
+use tests::assert;
+use gc::heap_bytes;
+use thread::{join, spawn};
+
+fn churn() -> string {
+    let s = "";
+    let i = 0;
+    while i < 2000 {
+        s = "x" + i.show();
+        i += 1;
+    }
+    return s;
+}
+
+fn joined(int jobs) -> int {
+    let n = 0;
+    let i = 0;
+    while i < jobs {
+        let r = match spawn(churn) {
+            Ok(t) => match join(t) {
+                Ok(s) => s.len(),
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        };
+        n += r;
+        i += 1;
+    }
+    return n;
+}
+
+test("a job's heap goes when it ends") {
+    let before = heap_bytes();
+    assert!(joined(50) == 250);
+    assert!(heap_bytes() - before < 1000000);
+}
+
+test("more jobs than heap ids") {
+    assert!(joined(4200) == 21000);
+}

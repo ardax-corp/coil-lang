@@ -185,9 +185,16 @@ the default build stays identical to `main` until a program picks another strate
      uncounted object (a `Vec` of files) waits for its heap's end.
      Copy-on-write keeps the sticky shared flag. No cycle collector runs.
      A test file names its strategy with `// @memory arena`.
-   - 4b. Heaps given back when their thread or fork ends, under the arena
-     and `NoFree` (a job's result is copied out first), which lifts the
-     heap-id limit of step 0.
+   - 4b. Done: heaps given back when their job ends, under the arena and
+     `NoFree`. Two things kept them: a job heap taken over whole by its
+     joiner (`Heap::absorb`) brings its garbage along when nothing frees
+     it, so `Heap::adoptable` now asks `MemoryStrategy::frees` and the
+     result is copied out instead (3,000 jobs that each leave 2,000
+     strings: peak RSS 582 MiB -> 29 MiB, as under counting); and an
+     object shared by pointer with another thread keeps its heap as an
+     orphan until its count falls, which no count does under `NoFree`, so
+     `share_root` copies there (the arena already copied: its objects are
+     immortal). That lifts the heap-id limit of step 0.
    - 4c. `#[memory(Arena)] region { }` in a counting program: allocation
      inside goes to the region's chunks, freed at `}`; a header bit marks
      region objects, which the counting hooks skip.
