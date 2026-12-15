@@ -141,6 +141,9 @@ impl Heap {
         self.counts.alloc_bytes = self.counts.alloc_bytes.saturating_sub(bytes);
         self.counts.live_count = self.counts.live_count.saturating_sub(objects.len());
         self.slab.region_close();
+        // No object of the heap names one the region freed.
+        #[cfg(feature = "rc-check")]
+        self.rc_check();
     }
 }
 
