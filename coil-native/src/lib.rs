@@ -1076,6 +1076,12 @@ fn twin_of(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, plan: &Pla
 /// more than they take (it is committed as used), within a 32-bit offset.
 fn jit_reserve(bodies: &[NativeBody], plan: &Plan) -> usize {
     const BYTES_PER_OP: usize = 4096;
+    // A strategy's hooks alone ([`strategy_entry`]) compile to a few pages,
+    // and stay reserved for the rest of the process: a reservation sized
+    // like a program's would cost each strategy 256 MiB of address space.
+    if plan.compile.iter().all(|&i| compiler::macros::is_memory_hook(&bodies[i].name)) {
+        return 8 << 20;
+    }
     let ops: usize = plan.compile.iter().map(|&i| bodies[i].mir.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>()).sum();
     (ops.saturating_mul(BYTES_PER_OP)).clamp(64 << 20, 1 << 30)
 }
@@ -13559,6 +13565,17 @@ impl<'a> Lower<'a> {
                             _ => panic!("hook {}: `{}` may trap; use prelude::num's wrapping forms", hook.name, op.as_str(MirTy::I64)),
                         };
                         (*dest, x)
+                    }
+                    // A negative literal, as an unoptimized body (`coil
+                    // debug`, `-O0`) leaves it; `!` of a test.
+                    MirInst::Unary { dest, op: MirUnaryOp::Neg, src } if known.contains_key(src) => {
+                        let k = known[src].wrapping_neg();
+                        known.insert(*dest, k);
+                        (*dest, self.b.ins().iconst(types::I64, k))
+                    }
+                    MirInst::Unary { dest, op: MirUnaryOp::Not, src } if hook.types.get(src.0 as usize) == Some(&MirTy::Bool) => {
+                        let x = v(src);
+                        (*dest, self.b.ins().bxor_imm_u(x, 1))
                     }
                     MirInst::Cmp { dest, op, ty, lhs, rhs } if !ty.is_float() => {
                         let cc = match op {

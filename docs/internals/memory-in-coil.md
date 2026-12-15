@@ -171,7 +171,17 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      the call into `tree`. Layout entries 18 to 39 name the offsets and
      header words these read (archive 8.69). Callgrind against 7b: binary_trees
      -9.0%, every other bench within +0.3%.
-   - 8b. Class instances (`object_walk`): next.
+   - 8b. Done: class instances. The heap keeps a plain class table (per
+     type index, the packed word kinds of a class with at most four
+     fields, every field's kind known and no `drop`; else `0`), and
+     `last` and `tree` free a young instance of such a class as they
+     free a plain enum: `last` writes the kinds into the dead object's
+     store, so `tree` reads every listed object's kinds the same way.
+     `tree` visits only a store's pointer words. Layout entries 40 to 47
+     (archive 8.70). A generic class, a wide one, one with `drop` or a
+     weak handle's target still goes to the runtime. Arrays of
+     instances (`object_walk`) are released by the runtime until step
+     10 moves arrays' storage.
 9. **The slab in Coil.** `mem_slab.coil`: chunks, classes, bump and free
    lists, chunk directory, page release, the stock, absorb, region chunks,
    published spans; the walks; `slab.rs` deleted. `Heap::alloc*` and

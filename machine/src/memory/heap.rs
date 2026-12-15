@@ -211,6 +211,14 @@ pub struct Heap {
     /// (`WORD_SCALAR` / `WORD_BYTE`). An instance with no more slots than
     /// that names no object ([`Self::rc_leaf`]).
     class_leaf: Vec<u32>,
+    /// Per row of [`Self::class_kinds`]: its packed word kinds when every
+    /// field's kind is known, it fits an inline store and the class has no
+    /// `drop`, else `0`. A strategy's Coil release reads it through
+    /// [`Self::class_plain_at`] and [`Self::class_plain_len`]
+    /// (`common::memory_layout::HEAP_CLASS_PLAIN`).
+    class_plain: Vec<u32>,
+    class_plain_at: u64,
+    class_plain_len: u64,
     /// Every `Weak` object, so [`Self::clear_dead_weaks`] visits the weaks
     /// instead of the heap (#1870). A superset: entries a sweep freed or a
     /// slot reuse replaced drop out when it next runs.
@@ -310,6 +318,9 @@ impl Default for Heap {
             slab: Slab::new(),
             class_kinds: std::sync::Arc::default(),
             class_leaf: Vec::new(),
+            class_plain: Vec::new(),
+            class_plain_at: 0,
+            class_plain_len: 0,
             weaks: Vec::new(),
             finalizer_types: Vec::new(),
             early_drop_types: Vec::new(),
@@ -549,6 +560,7 @@ impl Heap {
         }
         self.finalizer_types[word] |= 1 << (type_id % 64);
         self.sync_finalizer_words();
+        self.sync_class_plain();
         let existing: Vec<u64> = self
             .objects()
             .filter(|&o| Self::finalizer_type_of(o) == Some(type_id))
@@ -590,6 +602,7 @@ impl Heap {
     pub fn clear_finalizer_types(&mut self) {
         self.finalizer_types.clear();
         self.sync_finalizer_words();
+        self.sync_class_plain();
         self.early_drop_types.clear();
         self.identity_types.clear();
         self.finalizable.clear();
@@ -1737,6 +1750,34 @@ impl Heap {
             .map(|row| row.iter().take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE)).count() as u32)
             .collect();
         self.class_kinds = table;
+        self.sync_class_plain();
+    }
+
+    /// Rebuild [`Self::class_plain`] from the class rows and the finalizer
+    /// types.
+    fn sync_class_plain(&mut self) {
+        let plain: Vec<u32> = self
+            .class_kinds
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let type_id = if index % 2 == 1 { common::RECORD_TYPE_ID_BASE + (index / 2) as u32 } else { (index / 2) as u32 };
+                if row.is_empty() || row.len() > ENUM_INLINE_ARITY || self.has_finalizer(type_id) {
+                    return 0;
+                }
+                let mut packed = 0u32;
+                for (i, &k) in row.iter().enumerate() {
+                    if !matches!(k, common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER) {
+                        return 0;
+                    }
+                    packed |= u32::from(k) << (2 * i);
+                }
+                packed
+            })
+            .collect();
+        self.class_plain = plain;
+        self.class_plain_at = self.class_plain.as_ptr() as u64;
+        self.class_plain_len = self.class_plain.len() as u64;
     }
 
     /// True when an instance of `type_id` with `n` slots holds numbers only.
@@ -5216,6 +5257,9 @@ pub const HEAP_FREE_GATE_OFFSET: i32 = std::mem::offset_of!(Heap, free_gate) as 
 /// Byte offset of [`Heap`]'s `freed_early` flag, a byte native code's
 /// inline free sets as the runtime's does.
 pub const HEAP_FREED_EARLY_OFFSET: i32 = std::mem::offset_of!(Heap, freed_early) as i32;
+/// Byte offsets of [`Heap`]'s plain class table's address and length.
+pub const HEAP_CLASS_PLAIN_OFFSET: i32 = std::mem::offset_of!(Heap, class_plain_at) as i32;
+pub const HEAP_CLASS_PLAIN_LEN_OFFSET: i32 = std::mem::offset_of!(Heap, class_plain_len) as i32;
 
 /// Byte offset of [`Heap`]'s unit-variant table: `tag` below
 /// [`UNIT_ENUM_FAST`] reads the shared immortal variant at `8 * tag` past it,
@@ -5282,6 +5326,14 @@ pub fn layout_value(which: i64) -> i64 {
         l::STORE_SLOTS_AT => i64::from(inline::product_slots().inline_slots_at),
         l::ENUM_CLASS => i64::from(inline::enum_free().class),
         l::ENUM_SIZE => i64::from(inline::enum_free().size),
+        l::INSTANCE_HEADER_WANT => inline::instance_free().header_want as i64,
+        l::INSTANCE_TYPE_ID_AT => i64::from(inline::instance_free().type_id_at),
+        l::INSTANCE_CLASS => i64::from(inline::instance_free().class),
+        l::INSTANCE_SIZE => i64::from(inline::instance_free().size),
+        l::HEAP_CLASS_PLAIN => HEAP_CLASS_PLAIN_OFFSET as i64,
+        l::HEAP_CLASS_PLAIN_LEN => HEAP_CLASS_PLAIN_LEN_OFFSET as i64,
+        l::RECORD_TYPE_BASE => i64::from(common::RECORD_TYPE_ID_BASE),
+        l::RECORD_TYPE_END => i64::from(common::RECORD_TYPE_ID_END),
         _ => -1,
     }
 }

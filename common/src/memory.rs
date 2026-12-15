@@ -236,8 +236,27 @@ pub mod layout {
     /// bytes the heap counts for it.
     pub const ENUM_CLASS: i64 = 38;
     pub const ENUM_SIZE: i64 = 39;
+    /// A plain young instance's header word under [`STRING_HEADER_MASK`].
+    pub const INSTANCE_HEADER_WANT: i64 = 40;
+    /// Offset of an instance's class `type_id` (`u32`).
+    pub const INSTANCE_TYPE_ID_AT: i64 = 41;
+    /// Nursery class index of an instance whose fields are inline.
+    pub const INSTANCE_CLASS: i64 = 42;
+    /// Bytes the heap accounts for such an instance.
+    pub const INSTANCE_SIZE: i64 = 43;
+    /// Offset in the heap of the address of its plain class table: per
+    /// type index (`common::type_kinds_index`), the packed word kinds of a
+    /// class whose fields' kinds are all known and that has no `drop`,
+    /// else `0` (`u32` each).
+    pub const HEAP_CLASS_PLAIN: i64 = 44;
+    /// Offset in the heap of that table's length.
+    pub const HEAP_CLASS_PLAIN_LEN: i64 = 45;
+    /// `common::RECORD_TYPE_ID_BASE`.
+    pub const RECORD_TYPE_BASE: i64 = 46;
+    /// `common::RECORD_TYPE_ID_END`.
+    pub const RECORD_TYPE_END: i64 = 47;
     /// The number of entries.
-    pub const ENTRIES: i64 = 40;
+    pub const ENTRIES: i64 = 48;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -281,5 +300,13 @@ pub mod layout {
         "STORE_SLOTS_AT",
         "ENUM_CLASS",
         "ENUM_SIZE",
+        "INSTANCE_HEADER_WANT",
+        "INSTANCE_TYPE_ID_AT",
+        "INSTANCE_CLASS",
+        "INSTANCE_SIZE",
+        "HEAP_CLASS_PLAIN",
+        "HEAP_CLASS_PLAIN_LEN",
+        "RECORD_TYPE_BASE",
+        "RECORD_TYPE_END",
     ];
 }
