@@ -379,9 +379,10 @@ the default build stays identical to `main` until a program picks another strate
    - 6c. Done: `docs/internals/memory.md` rewritten around the contract:
      the events the compiler emits, the capabilities that switch passes,
      the hooks, and each strategy's runtime side.
-   - 6d. User docs: a coil-website page on memory strategies (`#[memory(…)]`
-     on `fn main`, `region { }`, `#[no_alloc]`, `--allow-memory`, what each
-     strategy costs, with the step 5e numbers), the `coil-language` skill,
-     and spool's `[memory] strategy` taking `Arena` and `MarkSweep`
-     (spool#98). The website and spool merge after the feature reaches
-     `main` and `edge`.
+   - 6d. Done: user docs. The coil-website page on memory strategies
+     (`#[memory(…)]` on `fn main`, `region { }`, `#[no_alloc]`,
+     `mem::raw`, `--allow-memory`, what each strategy costs, with the step
+     5e numbers; coil-website#318), the `coil-language` skill's attribute
+     and module rows, and spool's `[memory] strategy` taking `Arena` and
+     `MarkSweep` (spool#98). The website and spool merge after the feature
+     reaches `main` and `edge`.
