@@ -208,3 +208,25 @@ fn a_resumer_owns_what_a_generator_yields_and_returns() {
     )]);
     assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
 }
+
+/// A program of every strategy that collects or frees its heap at once
+/// leaves nothing: the arena gives its objects back with the heap, and the
+/// tracing collector's garbage is swept or goes with the heap. Only the
+/// counted (resource) objects could be left, and their `drop`s ran.
+#[test]
+fn every_strategy_leaves_nothing_of_a_clean_program() {
+    let main = "use gc::collect;\n\nstatic let closed: int = 0;\n\n\
+                class File {\n    pub fd: int,\n}\n\n\
+                impl File {\n    fn drop() {\n        closed = closed + 1;\n    }\n}\n\n\
+                class Holder {\n    pub file: File,\n}\n\n\
+                class Node {\n    pub next: Option<Node>,\n    pub n: int,\n}\n\n\
+                #[inline(never)]\nfn litter(int n) -> int {\n    let total = 0;\n    let i = 0;\n    while i < n {\n        \
+                let h = new Holder(new File(i));\n        let s = \"item \" + i.show();\n        \
+                let node = new Node(Option::Some(new Node(Option::None, i)), i);\n        \
+                total = total + h.file.fd + s.len() + node.n;\n        i += 1;\n    }\n    return total;\n}\n\n\
+                fn main() {\n    let t = litter(500);\n    collect();\n    let kept = [new Node(Option::None, t)];\n}\n";
+    for memory in ["rc", "arena", "gc"] {
+        let stderr = run_with_leak_report_flags(&format!("clean_{memory}"), &[("main.coil", main)], &["--memory", memory], &[]);
+        assert!(!stderr.contains("coil rc-leaks"), "--memory {memory}: {stderr}");
+    }
+}
