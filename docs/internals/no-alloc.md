@@ -34,12 +34,22 @@ happens (code that inlining spliced in names the function it came from):
 | A count, a release, a reuse, a free | `RcInc`, `RcDec`, `RcReuse`, `FreeEarly` |
 | A call it cannot see into | `CallIndirect`, dynamic `Ffi` |
 | Printing; switching coroutines | `Print`, `ResumeCoro`, `Yield` |
-| A host native that reaches the runtime, returns an object or grows an array | `HostInvoke` (except `mem::raw` and the realtime watch) |
+| A host native that reaches the runtime, returns an object or grows an array | `HostInvoke` (see the leaf exceptions below) |
 | A call of a function with any of the above, however deep | `Call` |
 
-Counting a string-table constant is not an event (it is never freed), and a
-call of an `extern` C function is allowed: memory from C is the strategy's
-own business. A function that only works on numbers and addresses passes.
+String-table constants live for the program's lifetime. An `extern` declaration
+alone gives no guarantee about its lowered call. The compiler rejects dynamic
+FFI and any count or release operations emitted around the call.
+
+For external byte storage, use `mem::host::{alloc, resize, free}` with an
+explicit memory grant. These leaf calls never enter the Coil heap. The
+[Scratch example](../../examples/host_allocator.coil) grows a buffer in a
+registered strategy's static method. Run it with
+`coil --allow-memory --memory scratch examples/host_allocator.coil` to
+print `42`. The [embedding contract](embedding.md#supplying-byte-storage-from-c)
+covers alignment, lifetime, failure and concurrency. The sample explicitly
+owns the scratch block. Its policy still uses Arena's ordinary object rules.
+
 Which counts there are depends on the strategy: under `--memory none` no
 count operations are emitted, so a function that only returns an object
 it was given passes there and fails under `rc`.
