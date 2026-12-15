@@ -3955,9 +3955,9 @@ pub unsafe extern "C" fn coil_native_cb_fn(ctx: *mut NativeCtx, pc: u64, aux: u6
     }
     match crate::ffi::make_callback(std::ptr::null_mut(), key.0, key.1, run) {
         Ok(closure) => {
-            let at = closure.code_ptr_usize();
             // Kept for the life of the process: C may hold it.
-            std::mem::forget(closure);
+            let closure = std::mem::ManuallyDrop::new(closure);
+            let at = closure.code_ptr_usize();
             fns.get_or_insert_with(Fns::default).insert(key, at);
             at as u64
         }
