@@ -297,7 +297,7 @@ fn cmd_info_locals(session: &DebugSession) -> Result<(), String> {
 
 fn cmd_info_memory(session: &DebugSession) -> Result<(), String> {
     let m = session.memory()?;
-    println!("strategy     {} (--memory {})", m.strategy, m.flag);
+    println!("strategy     {}", session.strategy_label(&m));
     println!("live         {} objects, {} bytes", m.objects, m.bytes);
     println!("freed by     count {}, tracing {}, never {}", m.counted, m.traced, m.immortal);
     for (kind, n, bytes) in &m.by_kind {

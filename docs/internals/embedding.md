@@ -255,12 +255,14 @@ coil_stats s;
 coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects, collections, handles */
 ```
 
-- **Allocator.** `machine::set_chunk_allocator` (`memory/slab.rs`) maps
+- **Allocator.** `machine::set_chunk_allocator` (`machine/src/os_pages.rs`) maps
   and unmaps the slab heap's chunks through the host's two functions
   instead of `mmap` / `VirtualAlloc`. It is process-wide and refused once a
-  chunk was mapped (`CHUNK_MAPPED`): a chunk goes back to the allocator
+  mapping was requested (`MAPPED`): a chunk goes back to the allocator
   that made it. `map` returns zeroed bytes aligned to 4096. Releasing a chunk's free pages (`release_pages`) zero-fills them when
-  the host maps, since only the OS can drop pages it gave.
+  the host maps, since only the OS can drop pages it gave. The same
+  callbacks serve `mem::os` and large strategy buffers. Guarded stacks
+  still use OS pages because host chunks may lack page protection.
 - **Collection.** `Heap::set_auto_cycles(false)` stops the allocation
   threshold from running the cycle collector (`cycles_due`);
   `Embedded::collect` runs a collection when no call is on the runtime

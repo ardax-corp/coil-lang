@@ -90,7 +90,7 @@ source you wrote.
 | `break` / `b` `<fn\|file:line\|line> [if <name\|$N> <op> <value>]` | Set breakpoint (function FQN or source line). With `if`, stop only when the condition holds: `op` is `==` `!=` `<` `<=` `>` `>=`, `value` an integer or `true` / `false`, compared with the local's slot as an integer |
 | `delete` / `d` `[n]` | Clear one / all breakpoints |
 | `info break` / `info registers` / `info locals` | List breakpoints, op number and depth, or named locals |
-| `info memory` / `info mem` | The program's memory strategy, its live objects and bytes (by kind, and by what frees them: a count, the tracing collector, or nothing), the collections run and the regions open (`machine::debug::memory_view`) |
+| `info memory` / `info mem` | The selected strategy (for example `Batch (--memory batch, policy Arena)`), its live objects and bytes (by kind, and by what frees them: a count, the tracing collector, or nothing), the collections run and the regions open (`machine::debug::memory_view`) |
 | `run` / `r` | Start or restart from prologue |
 | `continue` / `c` | Resume until next stop |
 | `stepi` / `si` | One MIR op |

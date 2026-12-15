@@ -1,11 +1,11 @@
 # Memory: strategies, reference counts and the collectors
 
-A program's memory belongs to a *strategy* chosen at compile time: `#[memory(Name)]` on the entry
-module's `fn main`, or `--memory` (spool: `[memory] strategy` in `coil.toml`). The compiler emits
-ownership events and type metadata; the strategy decides what each event costs, which objects are
-counted, what frees them and whether a collector runs. The archive records the strategy, and a
-runtime refuses an archive of another. The plan, its decisions and the step-by-step numbers are in
-[memory-strategy.md](memory-strategy.md).
+The compiler selects a program's strategy from `#[allocator(Name)]` on the
+entry module's `fn main` or `--memory`. Both must agree when used together.
+`#[memory(Name)]` remains valid. The archive records the qualified type,
+the ownership policy and the heap options. Ownership operations in existing
+code therefore keep the same meaning when a program is loaded.
+See [memory-strategy.md](memory-strategy.md) for the original decisions.
 
 | Strategy | `--memory` | What is counted | What frees the rest | Collector |
 |----------|------------|-----------------|---------------------|-----------|
@@ -15,8 +15,54 @@ runtime refuses an archive of another. The plan, its decisions and the step-by-s
 | `NoFree` | `none` | nothing | its heap's end | none (experimental) |
 
 A *resource object* is an instance of a class with a `drop`, a coroutine, a stream or a handle:
-it keeps its count under every strategy (decision 4), so its `drop` runs when its last counted
+it keeps its count under Counting, Arena and MarkSweep, so its `drop` runs when its last counted
 owner goes, at the end of its scope as under `Counting`.
+
+## Choosing and configuring a user strategy
+
+[The Batch example](../../examples/memory_policy.coil) registers a class with
+`#[memory_strategy(batch)]` and implements `mem::Strategy`. The compiler
+checks the five public static `#[no_alloc]` methods below. Each must return a
+compile-time boolean. A combination must match a supported policy.
+Registration alone does not replace the runtime's object layout or release code.
+
+Run `coil --allow-memory --memory batch examples/memory_policy.coil` with
+the standard library on the module path. It prints `two`. With only the flag
+and no entry-point attribute it prints `one` from the field's default.
+
+- A loaded module registers its key program-wide. `--memory policy::Batch`
+  can select the class by its qualified name. Use `--allow-memory=policy`
+  to limit access to the defining module and its children. This grant
+  allows raw pointer operations, so review the module first.
+- `#[allocator(Batch, size = 2)]` replaces the initializer of the static
+  field `Batch::size` before type checking. The key must match a field
+  of the same literal type (`int`, `float`, `string` or `bool`). Runtime
+  expressions, duplicate settings and unknown keys fail compilation.
+- Unbound names configure the heap. `capacity` limits bytes per heap at
+  safepoints, subject to any stricter host limit. Arena also accepts
+  `arena_size` for that limit. Collectors support `gc_threshold` in bytes
+  and `growth_factor` of at least two. Counting accepts `max_depth` for
+  trial deletion. It preserves objects beyond that depth. All these
+  settings take positive integers.
+- In Spool, `[memory]` with `strategy = "policy::Batch"` and
+  `allow = ["policy"]` passes the selection and grant separately.
+  At a debugger stop, `info memory` reports the class, key and policy.
+
+## Where each operation runs
+
+| Operation | Coil | Runtime and platform |
+| --- | --- | --- |
+| Allocation | Embedded strategies bump young and region cursors. Slab hooks refill, carve and reuse slots. | Rust maintains heap ownership, object layouts, headers, limits and safepoints. The OS or host supplies mappings. |
+| Release | Counting handles ordinary count operations, eligible young strings, plain enums and small plain instances. | Rust handles other releases, shared owners, weak handles, finalizers and drops. |
+| Slabs | Embedded hooks update chunk directories, stock, free lists, region cursors, remote queues and span walks. | Rust coordinates mapping lifetime, publication, heap transfer and fallback paths for bootstrap or missing hooks. |
+| Buffers | Coil hooks decide when to grow, copy and release storage. | Rust retains the owner, supplies size classes and mappings, and manages scratch data. |
+| Stacks | Native Coil hooks request guard pages and release mappings. | Rust switches stacks via corosensei and handles platform protection and fallback stacks. |
+| Collection | Strategy capabilities decide which collection events are emitted. | Rust runs cycle detection, tracing, root discovery, conservative stack scans and sweeping. |
+
+Native execution compiles the hooks. Native MIR execution and debugging
+use JIT entries for the strategy. Compile-time evaluation and WASI can
+interpret the embedded slab MIR directly. The allocator cannot re-enter
+the driver while a slot is being allocated.
 
 ## The contract
 

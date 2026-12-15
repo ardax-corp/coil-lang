@@ -256,6 +256,7 @@ fn number_ops(artifacts: &mut DissectArtifacts, locs: Vec<common::DebugLoc>, ent
 /// A program ready to run on the interpreter.
 #[derive(Clone)]
 struct Launch {
+    registered_strategy: Option<(String, String)>,
     program: Arc<machine::ThreadProgram>,
     code: Option<Arc<machine::native::NativeCode>>,
     base_dir: Option<PathBuf>,
@@ -287,6 +288,7 @@ impl Launch {
             let _ = gate.grant_file(stem, path);
         }
         Self {
+            registered_strategy: pipeline.registered_strategy().cloned(),
             program,
             code: None,
             base_dir: entry.parent().map(Path::to_path_buf),
@@ -660,6 +662,14 @@ impl DebugSession {
     /// The MIR of function `name`, as `disassemble` shows it.
     pub fn mir_of(&self, name: &str) -> Option<&str> {
         self.mir_text.get(name).map(String::as_str)
+    }
+
+    /// Show the user-facing selection separately from the effective heap policy.
+    pub fn strategy_label(&self, m: &machine::DebugMemory) -> String {
+        match &self.launch.registered_strategy {
+            Some((ty, flag)) => format!("{ty} (--memory {flag}, policy {})", m.strategy),
+            None => format!("{} (--memory {})", m.strategy, m.flag),
+        }
     }
 
     /// The program's memory at the stop: its strategy, live objects and
@@ -1274,6 +1284,26 @@ mod tests {
             Pipeline::workspace_language_extra_roots(),
             None,
         )
+    }
+
+    #[test]
+    fn memory_shows_the_registered_strategy_and_policy() {
+        let dir = std::env::temp_dir().join(format!("coil_debug_policy_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("main.coil");
+        let policy = include_str!("../../examples/memory_policy.coil")
+            .split_once("fn main()").unwrap().0.replace("use io::sync::println;", "");
+        std::fs::write(&path, format!("{policy}fn main() {{ let n = Batch::size; }}")).expect("write source");
+        let path = path.to_str().unwrap();
+        let config = ReportConfig::from_cli_flags(false, false).expect("report config");
+        let mut grants = HostGrants::deny_all();
+        grants.allow_memory.push(String::new());
+        let mut session = DebugSession::compile(config, path, Box::new(std::io::sink()), grants, Vec::new(), None)
+            .expect("compile");
+        session.set_function_breakpoint("main").expect("break main");
+        assert!(matches!(session.start(), StopReason::Breakpoint { .. }));
+        let m = session.memory().expect("memory at a stop");
+        assert_eq!(session.strategy_label(&m), "Batch (--memory batch, policy Arena)");
     }
 
     /// `info memory` at a stop: the strategy the program runs under, and
