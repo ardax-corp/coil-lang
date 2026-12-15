@@ -133,6 +133,47 @@ impl Heap {
         }
     }
 
+    // Snapshot typed headers in bounded batches. Rust must use the
+    // object's count accessor, which handles shared atomic counters.
+    fn cycle_seeds(&self) -> impl Iterator<Item = Object> + '_ {
+        let hook = self.slab_code().and_then(|code| code.strategy().cycle_seeds);
+        let mut objects = self.objects();
+        let mut batch = Vec::new();
+        let mut rows = Vec::new();
+        let mut selected = 0;
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let Some(select) = hook else {
+                return objects.find(|&o| self.cycle_start(o));
+            };
+            while next == selected {
+                batch.clear();
+                rows.clear();
+                for obj in objects.by_ref() {
+                    if let Object::Instance(gc) = obj {
+                        batch.push(obj);
+                        rows.push([gc.as_ref().type_id as u64, u64::from(obj.rc_count())]);
+                        if batch.len() == 256 {
+                            break;
+                        }
+                    }
+                }
+                if batch.is_empty() {
+                    return None;
+                }
+                let bits = &self.counting.cyclic_types;
+                let span = [bits.as_ptr() as u64, bits.len() as u64, rows.as_mut_ptr() as u64];
+                // SAFETY: one index per pair fits the scratch rows. The
+                // hook bounds bitmap reads by the supplied word count.
+                selected = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, batch.len() as u64) } as usize;
+                next = 0;
+            }
+            let index = rows.as_flattened()[next] as usize;
+            next += 1;
+            Some(batch[index])
+        })
+    }
+
     /// The objects `obj`'s counted words name, as a release decrements them.
     /// A generator suspended at a yield owns the words its frame's counted
     /// homes hold ([`ObjCoroutine::frame`]), which its close releases.
@@ -208,7 +249,7 @@ impl Heap {
         let mut boundary = Vec::new();
         // Keep the depth-first discovery order. A word naming the same
         // child twice contributes two edges, even when the child is known.
-        for h in self.objects().filter(|&o| self.cycle_start(o)) {
+        for h in self.cycle_seeds() {
             let c = h.rc_count();
             if c == 0 || c == COUNT_IMMORTAL || graph.index.contains_key(&h.addr()) {
                 continue;

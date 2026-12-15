@@ -1363,7 +1363,7 @@ impl Heap {
         heap
     }
 
-    pub(super) fn slab_code(&self) -> Option<&std::sync::Arc<crate::native::NativeCode>> {
+    pub(crate) fn slab_code(&self) -> Option<&std::sync::Arc<crate::native::NativeCode>> {
         self.slab.code()
     }
 

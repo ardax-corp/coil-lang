@@ -307,8 +307,11 @@ A write to a shared value copies it, so only an identity object can close a cycl
 compiler registers those classes (`Heap::register_cyclic_type`).
 
 Counting uses synchronous trial deletion (Bacon and Rajan). At a safepoint
-`machine/src/memory/counting/cycles.rs` starts with these classes and
-enumerates the counted children. It gives the strategy a row per candidate
+the runtime reads live instance types and atomic counts in batches of up
+to 256. `mem_slab::cycle_seeds` checks the compiler's cyclic type bitmap
+and selects mortal, nonzero candidates in slab order. The runtime
+enumerates the counted children using the layout for each object.
+It gives the strategy a row per candidate
 and one child index per counted word, including repeated edges. Rows hold
 the trial count, a half-open edge range and a live flag. The runtime
 seeds explicit roots, objects that cannot be freed, and the depth limit's
@@ -320,17 +323,30 @@ seeded rows using a queue bounded by the candidate count. The live walk
 has no depth cutoff. An unmarked row is garbage. The pass uses scratch
 space linear in candidates and counted edges. No object header changes.
 
-The runtime runs pending drops and generator closes with the candidates
-held alive. It takes a fresh snapshot after user code runs so a resurrected
-cycle survives. The runtime then releases outgoing references and frees
-the unreachable slots. Heaps without the hook use a Rust reference pass.
-Debug builds compare the two classifications row by row.
+`mem_slab::cycle_drops` compacts pending actions in address order.
+The runtime holds the garbage alive while it invokes the selected Coil
+drops and generator closes through the current execution engine. It takes
+a fresh snapshot after user code runs so a resurrected cycle survives.
+If more actions are due on this second pass, Coil defers reclamation
+until the next collection. Otherwise Rust releases outgoing references,
+clears weak handles and destroys typed payloads. Coil links the recycled
+slots into nursery (`free_young`) or old-space (`free`) lists. Heaps
+without the hooks use Rust fallbacks. Debug builds compare trial deletion
+and live propagation with the reference pass row by row.
 
-Counting needs explicit runtime roots and frame ownership information.
-It does not scan arbitrary stack words. MarkSweep additionally uses
-conservative stack and register scanning. These require the runtime's
-knowledge of safe suspension points and frame layouts, independently
-of how foreign calls are lowered.
+Counting uses explicit roots and frame ownership information.
+`mem_slab::root_slots` selects static slots and in-flight FFI arguments,
+skipping scalars and nulls. The runtime validates heap membership and
+supplies scheduler, library and engine roots from its own data structures.
+
+MarkSweep additionally scans registers and stacks. Rust spills registers,
+locates stack bounds and holds suspended fibers still while the native
+`mem_slab::stack_words` hook copies complete aligned words outside the
+runtime's own address range. The host appends register snapshots and
+registered word buffers. Without native hooks the host scans the ranges
+itself. If it cannot account for every stack, MarkSweep skips collection.
+These operations require cooperation from the execution engine and OS.
+A foreign calling convention alone cannot guarantee a stable snapshot.
 
 A generator suspended at a `yield` holds words on its own stack. Before each yield the body names
 its frame's homes and a mask of the ones that own a count (`MirFunc::counted_homes`: the homes its

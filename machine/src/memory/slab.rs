@@ -1460,26 +1460,29 @@ impl Slab {
         if let Some(cursor) = self.young_cursor(key)
             && u64::from(key.0) >= FREE_LINK + 8
         {
-            let bump = &mut self.bumps[cursor];
-            // SAFETY: the slot is this class's, freed and poisoned; its
-            // first payload word is free to hold the link.
-            unsafe { *((ptr.as_ptr() as u64 + FREE_LINK) as *mut u64) = bump.free };
-            bump.free = ptr.as_ptr() as u64;
+            // SAFETY: this poisoned slot belongs to the cursor's class.
+            unsafe { self.push_young_free(cursor, ptr) };
         }
     }
 
-    /// Push `ptr`, a poisoned young slot of the class whose cursor is
-    /// `cursor` (one [`FREE_LINK`] fits in), on that class's free list.
+    /// Push a poisoned nursery slot onto its class's free list.
     ///
     /// # Safety
-    /// `ptr` is a freed slot of that class.
+    /// The caller has freed a slot of this class with room for FREE_LINK.
     #[inline]
     pub unsafe fn push_young_free(&mut self, cursor: usize, ptr: NonNull<u8>) {
         self.debug_check_class(self.young[cursor].key, ptr);
-        let bump = &mut self.bumps[cursor];
-        // SAFETY: the caller's; its first payload word holds the link.
-        unsafe { *((ptr.as_ptr() as u64 + FREE_LINK) as *mut u64) = bump.free };
-        bump.free = ptr.as_ptr() as u64;
+        let hook = self.hooks().free_young;
+        let head = &mut self.bumps[cursor].free;
+        let addr = ptr.as_ptr() as u64;
+        if let Some(push) = hook {
+            // SAFETY: exclusive head and dead payload, as promised above.
+            unsafe { push.call(std::ptr::null(), std::ptr::from_mut(head) as u64, addr) };
+        } else {
+            // SAFETY: the first payload word holds the link.
+            unsafe { *((addr + FREE_LINK) as *mut u64) = *head };
+            *head = addr;
+        }
     }
 
     /// Whether any nursery chunk holds objects.

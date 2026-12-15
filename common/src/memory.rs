@@ -356,7 +356,7 @@ macro_rules! slab_entries {
             add_chunk, chunk_of, old_class, alloc_old, free, carve,
             stock, absorb, scan, release_pages, region_switch, spare,
             region_refill, span, next_slot, heap_id, publish, enqueue, drain,
-            alloc_bytes, realloc_bytes, free_bytes, cycle_pass
+            alloc_bytes, realloc_bytes, free_bytes, cycle_pass, cycle_seeds, root_slots, stack_words, cycle_drops, free_young
         }
     };
 }
