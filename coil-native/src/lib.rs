@@ -14,6 +14,8 @@
 mod dwarf;
 mod gdb_jit;
 mod image;
+mod stub;
+pub use stub::install as install_call_stubs;
 pub mod section;
 
 pub use image::load as load_image;
@@ -563,7 +565,7 @@ fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &
         let callee = module.declare_func_in_func(export_call, &mut ctx.func);
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
         let ids: Vec<u64> = x.sig.struct_ids().into_iter().map(u64::from).collect();
-        thunk_body(&mut b, callee, pc, word, &ids);
+        thunk_body(&mut b, callee, u64::from(pc), word, &ids);
         b.finalize(fcfg);
         module.define_function(id, &mut ctx).map_err(|err| format!("cranelift export `{}`: {err:?}", x.symbol))?;
         module.clear_context(&mut ctx);
@@ -3913,6 +3915,9 @@ struct Image {
     /// [`machine::native::coil_native_va_call_p`], with the C function's
     /// address in the pinned register.
     va: bool,
+    /// Windows x64: four positional registers, each an integer or a vector
+    /// one, and the stack from byte 32.
+    win64: bool,
 }
 
 /// A parameter of an [`Image`] call.
@@ -3933,6 +3938,21 @@ impl Image {
         let mut out = Vec::new();
         if self.plan.ret == (RetPlan::Indirect { reg: Reg::Gpr(8) }) {
             out.push((ImageSlot::Sret, types::I64));
+        }
+        if self.win64 {
+            // A position the plan gives only a vector register is a
+            // `double`; a variadic `double` (both) goes in the integer one,
+            // which the callee reads.
+            let used = |r: Reg| {
+                self.plan.ret == (RetPlan::Indirect { reg: r })
+                    || self.plan.args.iter().any(|a| match a {
+                        common::c_abi::ArgPlan::Direct(pieces) => pieces.iter().any(|p| p.loc == common::c_abi::Loc::Reg(r)),
+                        common::c_abi::ArgPlan::Indirect { loc } => *loc == common::c_abi::Loc::Reg(r),
+                    })
+            };
+            out.extend((0..4).map(|n| if used(Reg::Fpr(n)) && !used(Reg::Gpr(n)) { (ImageSlot::Fpr(n), types::F64) } else { (ImageSlot::Gpr(n), types::I64) }));
+            out.extend((32..self.plan.stack_size).step_by(8).map(|off| (ImageSlot::Word(off), types::I64)));
+            return out;
         }
         out.extend((0..self.gprs).map(|n| (ImageSlot::Gpr(n), types::I64)));
         out.extend((0..self.fprs).map(|n| (ImageSlot::Fpr(n), types::F64)));
@@ -4191,7 +4211,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
         r => r,
     };
     let (ng, nf) = c_abi.arg_regs();
-    let image = |plan: common::c_abi::CallPlan, params: Vec<CArg>, va: bool| Some(CCall { params, ret, va: None, image: Some(Image { plan, gprs: ng, fprs: nf, va }) });
+    let image = |plan: common::c_abi::CallPlan, params: Vec<CArg>, va: bool| Some(CCall { params, ret, va: None, image: Some(Image { plan, gprs: ng, fprs: nf, va, win64: abi == CAbi::Win64 }) });
     // Apple arm64 packs stack arguments at their own size, which a
     // Cranelift parameter (a whole word for a sized integer) does not.
     let on_stack = |a: &ArgPlan| match a {
@@ -4696,7 +4716,7 @@ fn export_signature(module: &impl Module, sig: &common::ExportSig) -> Signature 
 /// argument count (`coil_native_callback` with the callback signature, or
 /// `coil_native_export` with the [`common::ExportSig`] word), and the
 /// result word returned as C's type.
-fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, extra: &[u64]) {
+fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u64, aux: u64, extra: &[u64]) {
     let ret = b.func.signature.returns.first().map(|p| p.value_type);
     let blk = b.create_block();
     b.append_block_params_for_function_params(blk);
@@ -4725,7 +4745,7 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, e
         b.ins().stack_store(types::I64, w, slot, ((n + k) * 8) as i32);
     }
     let at = b.ins().stack_addr(types::I64, slot, 0);
-    let pc = b.ins().iconst(types::I64, i64::from(pc));
+    let pc = b.ins().iconst(types::I64, pc as i64);
     let aux = b.ins().iconst(types::I64, aux as i64);
     let n = b.ins().iconst(types::I64, n as i64);
     let call = b.ins().call(callee, &[pc, aux, at, n]);
@@ -5071,7 +5091,7 @@ fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds, mut recorder: Option<
         ctx.func.signature = sig;
         let callback = module.declare_func_in_func(cb.callback, &mut ctx.func);
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-        thunk_body(&mut b, callback, pc, u64::from(aux), &[]);
+        thunk_body(&mut b, callback, u64::from(pc), u64::from(aux), &[]);
         b.finalize(fcfg);
         finish(module, id, &mut ctx)?;
     }

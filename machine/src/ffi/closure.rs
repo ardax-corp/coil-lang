@@ -10,14 +10,20 @@ use crate::memory::FfiType;
 
 use super::signature::FfiError;
 
-/// Keeps a libffi closure alive for the lifetime of a loaded library.
-pub struct OwnedClosure {
-    inner: ClosureOnce,
+/// A callback's C function pointer: a libffi closure, kept alive for the
+/// lifetime of a loaded library, or a thunk the native engine made, which
+/// lives as long as the process.
+pub enum OwnedClosure {
+    Libffi(ClosureOnce),
+    Thunk(*const c_void),
 }
 
 impl OwnedClosure {
     pub fn code_ptr_usize(&self) -> usize {
-        (*self.inner.code_ptr()) as *const () as usize
+        match self {
+            Self::Libffi(inner) => (*inner.code_ptr()) as *const () as usize,
+            Self::Thunk(p) => *p as usize,
+        }
     }
 }
 
@@ -68,6 +74,9 @@ unsafe extern "C" fn trampoline(_cif: &low::ffi_cif, result: &mut u64, args: *co
 /// An owned closure that calls the coil function at `fn_offset` with
 /// callback signature `aux`.
 pub fn make_callback(program: *mut c_void, fn_offset: u32, aux: u32, call_fn: ProgramCallFn) -> Result<OwnedClosure, FfiError> {
+    if super::stub::installed() {
+        return super::stub::callback_thunk(program, fn_offset, aux, call_fn).map(OwnedClosure::Thunk);
+    }
     let (params, ret) = common::decode_callback_sig(aux).ok_or_else(|| FfiError::Unsupported(format!("callback signature {aux}")))?;
     let tys = |tags: &[u32]| tags.iter().map(|&t| FfiType::from_tag(t, 0)).collect::<Vec<_>>();
     let params = tys(&params);
@@ -84,7 +93,7 @@ pub fn make_callback(program: *mut c_void, fn_offset: u32, aux: u32, call_fn: Pr
     )?
     .cif;
     let state = CallbackState { program, fn_offset, aux, call_fn, params, ret_f32 };
-    Ok(OwnedClosure { inner: ClosureOnce::new(cif, trampoline, state) })
+    Ok(OwnedClosure::Libffi(ClosureOnce::new(cif, trampoline, state)))
 }
 
 #[cfg(test)]

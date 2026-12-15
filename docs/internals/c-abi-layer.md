@@ -1,8 +1,9 @@
 # C ABI layer: extern calls without libffi (plan)
 
-Status: **steps 0-3 implemented** (`common::c_abi`; `direct_extern` on its
+Status: **steps 0-4 implemented** (`common::c_abi`; `direct_extern` on its
 plan; the shapes below placed word by word; structs with pointer and
-lending fields); steps 4-5 planned.
+lending fields; the runtime's calls and callbacks through Cranelift stubs
+and thunks); step 5 (libffi out) planned.
 Decided 2026-12-15: **Cranelift everywhere**. Compiled code lowers every
 call shape directly, and the MIR interpreter JIT-compiles a small call stub
 per signature (and a thunk per callback) with the same lowering. No
@@ -136,6 +137,18 @@ that falls back today is lowered directly:
 
 ### 3. The interpreter: call stubs and callback thunks JIT-compiled
 
+Done in step 4, as below with these differences: the hook is
+`machine::ffi::install_call_stubs(stub_maker, thunk_maker)`, which `coil`,
+`coil-test` and `coil-embed` call at start (`coil_native::install_call_stubs`).
+A stub is `extern "C" fn(addr, args: *const *const u8, ret: *mut u8)`: one
+pointer per argument to its bytes (the runtime's packing is unchanged:
+`invoke_via_libffi` builds the same storage and calls the stub instead of
+`ffi_call`), made from the plan the same way as an image call
+(`coil-native/src/stub.rs`), cached per `StubSig`. A thunk calls
+`coil_ffi_thunk_entry` with a `ThunkState` (program, body, signature), one
+per (program, body, signature), kept for the process. Without the hook
+(`coil-debug`, `machine`'s own tests) libffi still runs until step 5.
+
 `--engine mir`, `coil debug` and `coil test --engine mir` already carry
 Cranelift (the memory strategy JITs its hooks there, `coil_native::strategy_entry`).
 They install an **extern hook** in `machine`, as they install the FFI hook:
@@ -180,7 +193,8 @@ ffi`) per shape run on both engines.
 | 1 | `direct_extern` rebuilt on the classifier; no behaviour change | done |
 | 2 | Compiled code: shapes 3-5 (image calls for stack structs and Apple stack packing, the pinned-register variadic thunk, sized integers after `...`) | done |
 | 3 | Compiled code: shapes 1-2 (lend-field structs packed by the runtime, called directly) | done |
-| 4 | Interpreter: the extern hook, call stubs and callback thunks; `ffi_call`, `ffi_call_at` and `Invoke` on them; the 64-word limit (shape 6); run-time callback thunks for compiled code too (shape 7); `mut S` of a lending struct | 3-4 d |
+| 4 | Interpreter: the extern hook, call stubs and callback thunks; `ffi_call`, `ffi_call_at` and `Invoke` on them | done |
+| 4b | Compiled code: run-time callback thunks (shape 7), `mut S` of a lending struct, the 64-word limit (shape 6), all through the stubs | 1-2 d |
 | 5 | libffi removed; `coil package` refuses `CAbi::Other`; docs (`native.md`, `wasm.md`, `mir-interp.md`, `README.md`, `float32.md`, website FFI page); size and ns/call measured | 2 d |
 
 About **13-16 agent-days** for steps 1-5. Measure on each step:
