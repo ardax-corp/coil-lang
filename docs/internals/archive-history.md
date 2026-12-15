@@ -327,6 +327,13 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 69 (step 8 of `memory-in-coil.md`) appends host natives **295** and
+**296**, `mem::counting::release_word(word, typed)`, the runtime's release
+of what a strategy's Coil release does not free itself, and
+`release_tree(word)`, the strategy's release of a young enum tree. The layout entries
+`mem::raw::layout` answers grow from 18 to 40 (a free's offsets in the heap,
+a young string's and a young enum's). An 8.68 archive loads unchanged.
+
 Minor 68 (step 7 of `memory-in-coil.md`) appends host natives **290** to
 **294**, `mem::os::map(len)`, `unmap(addr, len)`, `release(addr, len)`,
 `protect(addr, len, access)` and `page_size()`: the OS pages a memory

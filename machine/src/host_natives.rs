@@ -276,6 +276,8 @@ host_groups! {
     85 => |o, r| push_wiring(o, r, crate::raw_mem::STRATEGY_WIRING);
     // Append-only after them: `mem::os` (8.68).
     86 => |o, r| push_wiring(o, r, crate::raw_mem::OS_PAGES_WIRING);
+    // Append-only after them: `mem::counting::release_word` (8.69).
+    87 => |o, r| push_wiring(o, r, crate::raw_mem::RELEASE_WORD_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1444,7 +1446,9 @@ mod tests {
         assert_eq!(names.get(287).map(String::as_str), Some(common::MEM_REGION_ENTER_NATIVE));
         assert_eq!(names.get(289).map(String::as_str), Some(common::MEM_REGION_REFILL_NATIVE));
         assert_eq!(names.get(290).map(String::as_str), Some(common::MEM_OS_MAP_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::MEM_OS_PAGE_SIZE_NATIVE));
+        assert_eq!(names.get(294).map(String::as_str), Some(common::MEM_OS_PAGE_SIZE_NATIVE));
+        assert_eq!(names.get(295).map(String::as_str), Some(common::MEM_RELEASE_WORD_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::MEM_RELEASE_TREE_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1957,7 +1961,7 @@ mod tests {
             registrations.get(end + 154).map(|(n, _)| n.as_str()),
             Some(common::MEM_OS_MAP_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 159);
+        assert_eq!(registrations.len(), end + 161);
     }
 
     #[test]

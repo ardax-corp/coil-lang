@@ -339,6 +339,44 @@ fn probe_string_free() -> StringFree {
     }
 }
 
+/// What a strategy's Coil release frees in place of a young enum with an
+/// inline payload (`docs/internals/memory-in-coil.md`, step 8): its class,
+/// the bytes the heap counts for it, the offsets of its type and its
+/// payload's packed kinds, and its header test (the enum kind, the nursery
+/// bit, no weak handle, not shared). The payload's other offsets are
+/// [`product_slots`]'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EnumFree {
+    pub class: u32,
+    pub size: u32,
+    pub type_id_at: u32,
+    pub kinds_at: u32,
+    /// [`StringFree::header_mask`]'s bits of such an enum.
+    pub header_want: u64,
+}
+
+/// The [`EnumFree`] of this build.
+pub fn enum_free() -> EnumFree {
+    static PROBED: std::sync::OnceLock<EnumFree> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| {
+        let classes = inline_class_indices();
+        let obj = ObjEnum::new(7, EnumPayload::one(Value::default()));
+        let data = std::mem::offset_of!(GcData<ObjEnum>, data);
+        let base = data + off(&obj, &obj.payload);
+        let (_, _, kinds, _, _) = payload_probe(&obj.payload);
+        let probe = GcHeader::new();
+        let at = |f: *const u8| 8 * (f as usize - std::ptr::from_ref(&probe) as usize);
+        let (kind, generation) = (at(probe.kind.as_ptr()), at(probe.generation.as_ptr()));
+        EnumFree {
+            class: classes[0] as u32,
+            size: (PACED_HEADER_BYTES + obj.size()) as u32,
+            type_id_at: (data + off(&obj, &obj.type_id)) as u32,
+            kinds_at: (base + kinds) as u32,
+            header_want: (u64::from(KIND_ENUM) << kind) | (u64::from(GEN_YOUNG) << generation),
+        }
+    })
+}
+
 /// How native code allocates a short string inline (a slice of up to
 /// [`crate::memory::INLINE_MAX`] bytes, `string_slice_bytes`): the slot of
 /// a fresh young empty inline string from the string class's cursor, then
