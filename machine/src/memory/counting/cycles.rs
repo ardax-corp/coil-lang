@@ -17,13 +17,82 @@
 use super::super::*;
 use std::collections::HashSet;
 
-/// What a pass found an object to be.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Color {
-    /// Seen: its trial count is its count less the heap words naming it.
-    Gray,
-    /// Reached from outside the heap: live.
-    Black,
+/// Scratch rows shared with mem_slab::cycle_pass. Every field is an
+/// eight-byte word even on wasm32. No object address crosses this ABI.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct Row {
+    trial: i64,
+    first: u64,
+    end: u64,
+    live: u64,
+}
+const _: () = assert!(size_of::<Row>() == 32);
+
+#[derive(Default)]
+struct Candidates {
+    index: HashMap<u64, usize>,
+    objects: Vec<Object>,
+    rows: Vec<Row>,
+    edges: Vec<u64>,
+}
+
+impl Candidates {
+    fn insert(&mut self, o: Object, trial: i64) -> usize {
+        let i = self.rows.len();
+        self.index.insert(o.addr(), i);
+        self.objects.push(o);
+        self.rows.push(Row { trial, first: 0, end: 0, live: 0 });
+        i
+    }
+
+    /// The compiler and standalone heaps can run before a strategy is
+    /// loaded. Keep a reference pass for those heaps and debug cross-checks.
+    fn fallback(rows: &mut [Row], edges: &[u64]) {
+        for &child in edges {
+            rows[child as usize].trial -= 1;
+        }
+        let mut work = Vec::new();
+        for (i, row) in rows.iter_mut().enumerate() {
+            if row.trial > 0 || row.live != 0 {
+                row.live = 1;
+                work.push(i);
+            }
+        }
+        while let Some(i) = work.pop() {
+            let row = rows[i];
+            for &child in &edges[row.first as usize..row.end as usize] {
+                let child = child as usize;
+                if rows[child].live == 0 {
+                    rows[child].live = 1;
+                    work.push(child);
+                }
+            }
+        }
+    }
+
+    fn classify(&mut self, heap: &Heap) {
+        let Some(pass) = heap.slab_code().and_then(|code| code.strategy().cycle_pass) else {
+            Self::fallback(&mut self.rows, &self.edges);
+            return;
+        };
+        #[cfg(debug_assertions)]
+        let mut reference = self.rows.clone();
+        let mut queue = vec![0u64; self.rows.len()];
+        let graph = [self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
+        // SAFETY: all indices were assigned by insert. Each range covers
+        // a slice of edges. Only the hook accesses the rows and queue for
+        // the duration of this call. Mark-before-enqueue bounds the queue.
+        let live = unsafe { pass.call(std::ptr::null(), graph.as_ptr() as u64, self.rows.len() as u64) };
+        debug_assert_eq!(live as usize, self.rows.iter().filter(|r| r.live != 0).count());
+        #[cfg(debug_assertions)]
+        {
+            Self::fallback(&mut reference, &self.edges);
+            for (expected, actual) in reference.iter().zip(&self.rows) {
+                assert_eq!((expected.trial, expected.live), (actual.trial, actual.live));
+            }
+        }
+    }
 }
 
 impl Heap {
@@ -134,73 +203,72 @@ impl Heap {
         if !self.rc_counts_live() || self.counting.cyclic_types.is_empty() {
             return Vec::new();
         }
-        let mut seen: HashMap<u64, (Color, i64)> = HashMap::new();
+        let mut graph = Candidates::default();
         let (mut work, mut kids) = (Vec::new(), Vec::new());
-        // Trial deletion: each object of a cyclic class starts a walk of
-        // what it reaches, and each word walked takes one from its
-        // target's trial count. An object something outside the walk owns
-        // keeps a count above zero.
-        let holders: Vec<Object> = self.objects().filter(|&o| self.cycle_start(o)).collect();
-        let mut live = Vec::new();
-        for &h in &holders {
+        let mut boundary = Vec::new();
+        // Keep the depth-first discovery order. A word naming the same
+        // child twice contributes two edges, even when the child is known.
+        for h in self.objects().filter(|&o| self.cycle_start(o)) {
             let c = h.rc_count();
-            if c == 0 || c == COUNT_IMMORTAL || seen.contains_key(&h.addr()) {
+            if c == 0 || c == COUNT_IMMORTAL || graph.index.contains_key(&h.addr()) {
                 continue;
             }
-            seen.insert(h.addr(), (Color::Gray, i64::from(c)));
-            work.push((h, 0u64));
-            while let Some((o, depth)) = work.pop() {
-                // Leave outgoing counts intact and retain the frontier.
-                // The live walk below must always run to completion.
-                if self.options.max_depth != 0 && depth >= self.options.max_depth {
-                    live.push(o);
+            work.push((graph.insert(h, i64::from(c)), 0u64));
+            while let Some((i, depth)) = work.pop() {
+                let o = graph.objects[i];
+                let frontier = self.options.max_depth != 0 && depth >= self.options.max_depth;
+                graph.rows[i].live = u64::from(frontier || !Self::cycle_freeable(o));
+                if frontier {
+                    // Its outgoing counts stay intact. Retain the targets
+                    // explicitly too, including those discovered later.
+                    boundary.push(o);
                     continue;
                 }
                 kids.clear();
                 self.rc_children(o, &mut kids);
+                graph.rows[i].first = graph.edges.len() as u64;
                 for &k in &kids {
                     let c = k.rc_count();
                     if c == COUNT_IMMORTAL {
                         continue;
                     }
-                    let e = seen.entry(k.addr()).or_insert_with(|| {
-                        work.push((k, depth + 1));
-                        (Color::Gray, i64::from(c))
-                    });
-                    e.1 -= 1;
+                    let child = match graph.index.get(&k.addr()) {
+                        Some(&idx) => idx,
+                        None => {
+                            let idx = graph.insert(k, i64::from(c));
+                            work.push((idx, depth + 1));
+                            idx
+                        }
+                    };
+                    graph.edges.push(child as u64);
                 }
+                graph.rows[i].end = graph.edges.len() as u64;
             }
         }
-        // Live: an outside owner, a runtime root, a kind kept whole; and
-        // everything they reach.
-
-        for (&addr, &(_, trial)) in &seen {
-            // SAFETY: `seen` holds only live objects' addresses.
-            let Some(o) = (unsafe { Object::from_header(addr) }) else { continue };
-            if trial > 0 || !Self::cycle_freeable(o) {
-                live.push(o);
+        if graph.rows.is_empty() {
+            return Vec::new();
+        }
+        // Uncounted roots can sit outside the candidate set. Seed their
+        // immediate candidate children, just as for a truncated walk.
+        for o in roots.iter().filter_map(|&addr| self.find_object_by_addr(addr)) {
+            if let Some(&i) = graph.index.get(&o.addr()) {
+                graph.rows[i].live = 1;
+            } else {
+                boundary.push(o);
             }
         }
-        live.extend(roots.iter().filter_map(|&a| self.find_object_by_addr(a)));
-        while let Some(o) = live.pop() {
-            match seen.get_mut(&o.addr()) {
-                Some((Color::Black, _)) => continue,
-                Some(e) => e.0 = Color::Black,
-                // A root no walk saw holds nothing seen: nothing to keep.
-                None => {
-                    seen.insert(o.addr(), (Color::Black, 0));
-                }
-            }
+        for o in boundary {
             kids.clear();
             self.rc_children(o, &mut kids);
-            live.extend(kids.iter().copied().filter(|k| seen.get(&k.addr()).is_some_and(|e| e.0 != Color::Black)));
+            for k in &kids {
+                if let Some(&j) = graph.index.get(&k.addr()) {
+                    graph.rows[j].live = 1;
+                }
+            }
         }
-        let mut garbage: Vec<Object> = seen
-            .iter()
-            .filter(|(_, e)| e.0 == Color::Gray)
-            // SAFETY: as above.
-            .filter_map(|(&a, _)| unsafe { Object::from_header(a) })
-            .collect();
+        graph.classify(self);
+        let mut garbage: Vec<Object> = graph.objects.into_iter().zip(graph.rows)
+            .filter_map(|(o, row)| (row.live == 0).then_some(o)).collect();
         garbage.sort_unstable_by_key(|o| o.addr());
         garbage
     }

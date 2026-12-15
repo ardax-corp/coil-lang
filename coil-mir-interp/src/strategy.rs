@@ -192,6 +192,21 @@ mod tests {
                 "{name}"
             );
         }
+        // A rooted chain ending in a self-cycle. Its tail is live even
+        // when only the head has an uncounted runtime root.
+        let pass = program.keep.bodies.iter()
+            .find(|b| b.mir.name == "mem_slab::cycle_pass").unwrap();
+        let body = std::ptr::from_ref(&pass.mir) as usize;
+        let mut rows = [[0u64, 0, 1, 1], [1, 1, 2, 0], [2, 2, 3, 0], [1, 3, 4, 0]];
+        let edges = [1u64, 2, 2, 3];
+        let mut queue = [0u64; 4];
+        let graph = [rows.as_mut_ptr() as u64, edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
+        // SAFETY: all indices are in range and the queue holds all rows.
+        let live = unsafe { super::run(body, std::ptr::null(), graph.as_ptr() as u64, 4) };
+        assert_eq!(live, 3);
+        assert_eq!(rows.map(|row| row[3]), [1, 1, 1, 0]);
+        assert_eq!(rows.map(|row| row[0]), [0, 0, 0, 0]);
+
         // SAFETY: the empty program carries only compiler-defined hooks.
         let code = std::sync::Arc::new(unsafe { program.into_code(true) });
         for nursery in [false, true] {

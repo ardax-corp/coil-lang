@@ -558,3 +558,60 @@ fn free_bytes(int addr, int size) -> int {
     unmap(addr, size);
     return 0;
 }
+
+// Counting's trial deletion over a stopped heap. The runtime lends a
+// table of four-word rows (count, first edge, past last edge, live),
+// a flat list of child indices and one queue slot per row. Only the
+// side table changes. A drop can therefore discard the entire result.
+#[no_alloc]
+fn cycle_pass(int graph, int count) -> int {
+    let rows = load64(graph);
+    let edges = load64(wrapping_add(graph, 8));
+    let queue = load64(wrapping_add(graph, 16));
+    let end = wrapping_add(rows, wrapping_mul(count, 32));
+    let row = rows;
+    while row != end {
+        let i = load64(wrapping_add(row, 8));
+        let stop = load64(wrapping_add(row, 16));
+        while i < stop {
+            let child = load64(wrapping_add(edges, wrapping_mul(i, 8)));
+            let target = wrapping_add(rows, wrapping_mul(child, 32));
+            store64(target, wrapping_sub(load64(target), 1));
+            i = wrapping_add(i, 1);
+        }
+        row = wrapping_add(row, 32);
+    }
+    // A positive trial count represents an owner outside this graph.
+    // The runtime has already marked roots, protected objects and the
+    // frontier at max_depth. Every row enters the queue at most once.
+    let tail = queue;
+    row = rows;
+    while row != end {
+        let mark = wrapping_add(row, 24);
+        if load64(row) > 0 || load64(mark) != 0 {
+            store64(mark, 1);
+            store64(tail, row);
+            tail = wrapping_add(tail, 8);
+        }
+        row = wrapping_add(row, 32);
+    }
+    let head = queue;
+    while head != tail {
+        row = load64(head);
+        head = wrapping_add(head, 8);
+        let i = load64(wrapping_add(row, 8));
+        let stop = load64(wrapping_add(row, 16));
+        while i < stop {
+            let child = load64(wrapping_add(edges, wrapping_mul(i, 8)));
+            let target = wrapping_add(rows, wrapping_mul(child, 32));
+            let mark = wrapping_add(target, 24);
+            if load64(mark) == 0 {
+                store64(mark, 1);
+                store64(tail, target);
+                tail = wrapping_add(tail, 8);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    return wrapping_sub(tail, queue) >> 3;
+}

@@ -57,7 +57,8 @@ and no entry-point attribute it prints `one` from the field's default.
 | Slabs | Embedded hooks update chunk directories, stock, free lists, region cursors, remote queues and span walks. | Rust coordinates mapping lifetime, publication, heap transfer and fallback paths for bootstrap or missing hooks. |
 | Buffers | Coil hooks decide when to grow, copy and release storage. | Rust retains the owner, supplies size classes and mappings, and manages scratch data. |
 | Stacks | Native Coil hooks request guard pages and release mappings. | Rust switches stacks via corosensei and handles platform protection and fallback stacks. |
-| Collection | Strategy capabilities decide which collection events are emitted. | Rust runs cycle detection, tracing, root discovery, conservative stack scans and sweeping. |
+| Counting cycles | Coil subtracts internal edges and traces live candidates. | Rust enumerates candidates and roots, runs finalizers, rechecks the graph and reclaims slots. |
+| MarkSweep | The policy selects tracing. | Rust scans stacks and registers, marks objects and sweeps. |
 
 Native execution compiles the hooks. Native MIR execution and debugging
 use JIT entries for the strategy. Compile-time evaluation and WASI can
@@ -303,12 +304,33 @@ The steal epoch, in which a fork's jobs shared the spawner's heap, is gone (B3.1
 
 A write to a shared value copies it, so only an identity object can close a cycle: a `shared` or
 `drop` class whose type graph reaches back to itself, or one holding a function or a coroutine. The
-compiler registers those classes (`Heap::register_cyclic_type`). `machine/src/memory/counting/cycles.rs` is a
-synchronous trial-deletion collector (Bacon and Rajan) that starts only from objects of those
-classes: each object's count less the owners other heap objects account for is what owns it from
-outside the heap; an object with such an owner, a runtime root (statics, handles, tasks, FFI) or
-a kind counts cannot free is live, and so is everything it reaches. The trial counts live in a side
-table, so the headers are never touched.
+compiler registers those classes (`Heap::register_cyclic_type`).
+
+Counting uses synchronous trial deletion (Bacon and Rajan). At a safepoint
+`machine/src/memory/counting/cycles.rs` starts with these classes and
+enumerates the counted children. It gives the strategy a row per candidate
+and one child index per counted word, including repeated edges. Rows hold
+the trial count, a half-open edge range and a live flag. The runtime
+seeds explicit roots, objects that cannot be freed, and the depth limit's
+frontier. A root outside the table can still keep a candidate child alive.
+
+`mem_slab::cycle_pass` subtracts each internal edge. A remaining positive
+count means an outside owner. The hook traces from these owners and the
+seeded rows using a queue bounded by the candidate count. The live walk
+has no depth cutoff. An unmarked row is garbage. The pass uses scratch
+space linear in candidates and counted edges. No object header changes.
+
+The runtime runs pending drops and generator closes with the candidates
+held alive. It takes a fresh snapshot after user code runs so a resurrected
+cycle survives. The runtime then releases outgoing references and frees
+the unreachable slots. Heaps without the hook use a Rust reference pass.
+Debug builds compare the two classifications row by row.
+
+Counting needs explicit runtime roots and frame ownership information.
+It does not scan arbitrary stack words. MarkSweep additionally uses
+conservative stack and register scanning. These require the runtime's
+knowledge of safe suspension points and frame layouts, independently
+of how foreign calls are lowered.
 
 A generator suspended at a `yield` holds words on its own stack. Before each yield the body names
 its frame's homes and a mask of the ones that own a count (`MirFunc::counted_homes`: the homes its
