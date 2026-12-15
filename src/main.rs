@@ -549,7 +549,13 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
         machine::native::install_for_next_run(program.entries, program.sites, complete);
         return;
     }
-    let program = coil_mir_interp::prepare(bodies, pcs);
+    // The strategy's `alloc` runs compiled under the interpreter too.
+    #[cfg(not(target_family = "wasm"))]
+    let strategy = coil_native::strategy_entry(&bodies);
+    #[allow(unused_mut)]
+    let mut program = coil_mir_interp::prepare(bodies, pcs);
+    #[cfg(not(target_family = "wasm"))]
+    program.entries.extend(strategy);
     for (name, why) in &program.refused {
         eprintln!("error: `{name}` cannot run: {why}");
     }

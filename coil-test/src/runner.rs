@@ -163,7 +163,13 @@ fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBo
         return (!code.is_empty()).then(|| Arc::new(code));
     }
     if engine == Engine::Mir || cfg!(target_family = "wasm") {
-        let program = coil_mir_interp::prepare(bodies, &pcs);
+        // The strategy's `alloc` runs compiled under the interpreter too.
+        #[cfg(not(target_family = "wasm"))]
+        let strategy = coil_native::strategy_entry(&bodies);
+        #[allow(unused_mut)]
+        let mut program = coil_mir_interp::prepare(bodies, &pcs);
+        #[cfg(not(target_family = "wasm"))]
+        program.entries.extend(strategy);
         inventory(&format!("file\t{file}\t{}\t{}", program.compiled.len(), program.refused.len()));
         for (name, why) in &program.refused {
             inventory(&format!("refused\t{file}\t{name}\t{why}"));
