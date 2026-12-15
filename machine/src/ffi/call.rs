@@ -14,10 +14,13 @@ use super::direct::{
 };
 use super::signature::{FfiError, FfiSignature};
 
-/// A declared C function: its address, once resolved.
+/// A declared C function: its address, once resolved, and the call stub
+/// for its signature, kept after the first call (a variadic call's stub
+/// depends on its arguments, so it is looked up each time).
 #[derive(Clone)]
 pub struct PreparedCall {
     pub addr: u64,
+    stub: std::sync::OnceLock<super::stub::CallStub>,
 }
 
 impl PreparedCall {
@@ -29,7 +32,7 @@ impl PreparedCall {
     /// This call's signature at the C function `addr` (a function pointer
     /// call, #3272).
     pub fn at(&self, addr: u64) -> PreparedCall {
-        PreparedCall { addr }
+        PreparedCall { addr, stub: self.stub.clone() }
     }
 }
 
@@ -93,7 +96,7 @@ pub fn prepare_call(sig: &FfiSignature, layouts: &[CStructLayout]) -> Result<Pre
     if sig.ret != FfiType::Void {
         super::stub::c_type(sig.ret, layouts)?;
     }
-    Ok(PreparedCall { addr: 0 })
+    Ok(PreparedCall { addr: 0, stub: std::sync::OnceLock::new() })
 }
 
 /// Default C argument promotions for the `...` region.
@@ -968,7 +971,16 @@ pub fn invoke_extern(
         _ => None,
     };
     // A call stub stores a struct's registers whole.
-    let mut ret_buf = vec![0u64; ret_layout.as_ref().map_or(0, |(_, n)| *n).max(32).div_ceil(8) + 1];
+    // Most results fit on the stack; a large struct gets a buffer.
+    let ret_words = ret_layout.as_ref().map_or(0, |(_, n)| *n).max(32).div_ceil(8) + 1;
+    let mut ret_small = [0u64; 8];
+    let mut ret_big = Vec::new();
+    let ret_buf: &mut [u64] = if ret_words <= ret_small.len() {
+        &mut ret_small
+    } else {
+        ret_big.resize(ret_words, 0u64);
+        &mut ret_big
+    };
     let ret_at = ret_buf.as_mut_ptr().cast::<u8>();
     let stub_sig = || -> Result<super::stub::StubSig, FfiError> {
         let layouts = ctx.layouts();
@@ -979,7 +991,16 @@ pub fn invoke_extern(
             ret: if sig.ret == FfiType::Void { None } else { Some(super::stub::c_type(sig.ret, layouts)?) },
         })
     };
-    let stub = super::stub::call_stub(&stub_sig()?)?;
+    let stub = match prepared.stub.get() {
+        Some(&stub) => stub,
+        None => {
+            let stub = super::stub::call_stub(&stub_sig()?)?;
+            if !sig.variadic {
+                let _ = prepared.stub.set(stub);
+            }
+            stub
+        }
+    };
     // SAFETY: the stub follows the signature the arguments were packed for;
     // the result buffer holds what it stores.
     unsafe { stub(prepared.addr as *const c_void, arg_ptrs.as_ptr(), ret_at) };
