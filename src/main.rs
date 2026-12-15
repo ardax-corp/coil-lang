@@ -847,6 +847,7 @@ fn run_dissect_in_process() -> ! {
 
 fn main() {
     comptime::install();
+    coil_native::install_call_stubs();
     let raw_args: Vec<String> = std::env::args().collect();
     let cli = match parse_args(&raw_args) {
         Ok(c) => c,
