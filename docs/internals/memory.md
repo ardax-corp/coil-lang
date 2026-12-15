@@ -345,6 +345,23 @@ index (`Slab::young_small`), as old ones do.
 The host natives `gc_region_enter` / `gc_region_exit` (ids 177/178) enter and leave a region on the
 interpreter (see "Regions" above).
 
+### Heap buffers
+
+Arrays, map cells, enum spills and owned strings store their bytes in
+`RawBuf<T>` (`machine/src/memory/rawbuf.rs`). Shared string blocks use the
+same allocator. The compiler probes the three buffer words for native access.
+The word immediately before the data keeps the allocating pool alive, so a
+receiver can grow or release a buffer even after its original driver exits.
+
+The built-in strategies share `mem_slab::alloc_bytes`, `realloc_bytes` and
+`free_bytes`. The driver supplies a private, locked slab for requests up to
+32 KiB including the owner word. Larger buffers have dedicated OS mappings.
+A resize within one small size class keeps the address. Other resizes copy
+the common prefix and release the old storage only after allocation succeeds.
+The runtime uses the system allocator for buffers created without an active
+strategy and for alignments above eight bytes. The owner word records that
+choice too. Runtime scratch space and the string intern table remain separate.
+
 ## Checks
 
 - **rc-check build** (`coil-test` built with `--features rc-check`, CI's opt-in `harness rc-check` cell

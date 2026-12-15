@@ -1,0 +1,45 @@
+// Grow through small size classes and the dedicated page threshold.
+// Keep the buffers live over collection and check the whole copied prefix.
+use collections::map::HashMap;
+use gc::collect;
+use string::{from_bytes, slice_bytes};
+use tests::assert;
+
+test("resizing array storage preserves every word and packed byte") {
+    let words: Vec<int> = Vec::new();
+    let bytes: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < 40000 {
+        words.push(i * 3);
+        bytes.push((65 + i % 26) as byte);
+        i = i + 1;
+    }
+    collect();
+    let text = from_bytes(bytes)?;
+    assert!(text.len() == 40000);
+    assert!(slice_bytes(text, 0, 5)? == "ABCDE");
+    assert!(slice_bytes(text, 32766, 32771)? == "GHIJK");
+    i = 0;
+    while i < words.len() {
+        assert!(words[i] == i * 3);
+        i = i + 1;
+    }
+}
+
+test("map growth and collection keep owned and shared strings") {
+    let m = HashMap::new();
+    let text = "a long enough string to exceed the inline limit";
+    let i = 0;
+    while i < 5000 {
+        m.insert(i, text);
+        if i % 256 == 0 {
+            text = text + "!";
+        }
+        i = i + 1;
+    }
+    collect();
+    let first = m.get_or(0, "");
+    assert!(first == "a long enough string to exceed the inline limit");
+    assert!(m.get_or(4999, "").len() == first.len() + 20);
+    assert!(m.len() == 5000);
+}

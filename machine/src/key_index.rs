@@ -58,7 +58,7 @@ fn array(heap: &Heap, v: Value) -> Option<Gc<ObjArray>> {
 }
 
 /// The word elements of an unpacked array (an `int` `Vec` never packs).
-fn words(gc: &Gc<ObjArray>) -> Option<&mut Vec<Value>> {
+fn words(gc: &Gc<ObjArray>) -> Option<&mut crate::RawBuf<Value>> {
     gc.as_ref().words()?;
     Some(gc.payload_mut().words_mut())
 }
@@ -207,7 +207,7 @@ fn place(table: &mut [Value], cap: usize, h: i64, s: usize) -> bool {
 
 /// Rebuild `table` over the live slots at the size that keeps `extra` more
 /// entries under half full.
-fn rebuild(table: &mut Vec<Value>, hashes: &[Value], live: &[Value], extra: usize) {
+fn rebuild(table: &mut crate::RawBuf<Value>, hashes: &[Value], live: &[Value], extra: usize) {
     let n = live.iter().filter(|v| v.bits() != 0).count();
     let cap = cap_for(n + extra);
     table.clear();

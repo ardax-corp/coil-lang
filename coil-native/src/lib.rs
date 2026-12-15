@@ -13727,7 +13727,7 @@ impl<'a> Lower<'a> {
                             // A region's next chunk and OS pages: the
                             // runtime's host call, on the words in a stack
                             // slot.
-                            common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID if compiler::macros::STACK_HOOKS.contains(&hook.name.as_str()) || compiler::macros::SLAB_HOOKS.contains(&hook.name.as_str()) => {
+                            common::MEM_COPY_ID | common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID if compiler::macros::STACK_HOOKS.contains(&hook.name.as_str()) || compiler::macros::SLAB_HOOKS.contains(&hook.name.as_str()) => {
                                 // A stack can outlive the heap. Its context is the OS page
                                 // callback itself, including when freeing a parked fiber.
                                 let mut sig = Signature::new(self.c_conv);
@@ -13740,8 +13740,10 @@ impl<'a> Lower<'a> {
                                 args[1..][..a.len()].copy_from_slice(&a);
                                 let provider = if compiler::macros::SLAB_HOOKS.contains(&hook.name.as_str()) {
                                     // The slab also passes its stock entry to the page provider.
-                                    assert!(a.len() <= 2);
-                                    args[3] = self.b.ins().load(types::I64, t, self.ctx, 8);
+                                    if *native_id != common::MEM_COPY_ID {
+                                        assert!(a.len() <= 2);
+                                        args[3] = self.b.ins().load(types::I64, t, self.ctx, 8);
+                                    }
                                     self.b.ins().load(types::I64, t, self.ctx, 0)
                                 } else {
                                     self.ctx

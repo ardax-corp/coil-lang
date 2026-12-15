@@ -158,8 +158,10 @@ unsafe fn host(ctx: *const u64, id: u16, [a, b, c]: [u64; 3], atomic: bool) -> u
             common::MEM_CAS64_ID => AtomicU64::from_ptr(a as *mut u64)
                 .compare_exchange(b, c, Ordering::SeqCst, Ordering::SeqCst)
                 .unwrap_or_else(|old| old),
-            common::MEM_OS_MAP_ID | common::MEM_OS_UNMAP_ID | common::MEM_OS_RELEASE_ID => {
-                machine::interpret_slab_pages(id, a, b)
+            common::MEM_COPY_ID | common::MEM_OS_MAP_ID | common::MEM_OS_UNMAP_ID | common::MEM_OS_RELEASE_ID => {
+                let provider = std::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64, u64) -> u64>(*ctx as usize);
+                let arg = if id == common::MEM_COPY_ID { c } else { *ctx.add(1) };
+                provider(u64::from(id), a, b, arg)
             }
             _ => panic!("unexpected slab primitive {id}"),
         }

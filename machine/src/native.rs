@@ -541,7 +541,7 @@ pub const WASM_ABI: [u32; WASM_ABI_HEAD + WASM_LAYOUT_LEN] = {
 /// What wasm code reads in place of the runtime's objects, probed from
 /// real objects as native code's offsets are ([`array_slots`],
 /// [`product_slots`]): an array's kind byte and kind, its storage's
-/// discriminant byte and word storage's, that `Vec`'s pointer, length and
+/// discriminant byte and word storage's, that `RawBuf`'s pointer, length and
 /// capacity, its `may_hold_refs` byte; a product's kind byte, an
 /// instance's and an enum's kind, an enum's tag, the storage's
 /// discriminant byte, inline storage's discriminant, length byte and
@@ -584,7 +584,7 @@ pub const WASM_LAYOUT_LEN: usize = 19;
 /// from the runner); the runner checks them against its own probe before
 /// it runs compiled code, and names the probed values when they differ:
 /// a change to an array's or a product's layout updates them.
-pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 16, 20, 12, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
+pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 20, 16, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.

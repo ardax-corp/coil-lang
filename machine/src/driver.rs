@@ -213,6 +213,10 @@ impl<'a> Driver<'a> {
         invoke: Driver::host_invoke,
     };
 
+    pub(crate) fn buffer_binding(&self) -> crate::memory::rawbuf::Binding {
+        crate::memory::rawbuf::Binding::new(&self.program.native)
+    }
+
     pub(crate) fn new(rt: &'a mut Runtime, program: DriverProgram) -> Self {
         Self {
             rt,

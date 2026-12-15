@@ -215,7 +215,7 @@ fn longest_run(words: &[i64], cap: usize) -> usize {
 fn table_with_seed(heap: &mut Heap, seed: u64) -> Ix {
     let mut words = fresh(8, 8, seed);
     words.truncate(HEADER + 8);
-    let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
+    let (obj, _) = heap.alloc(ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR), Object::Array);
     Ix { ix: Value::from(obj.addr()), keys: Vec::new() }
 }
 
