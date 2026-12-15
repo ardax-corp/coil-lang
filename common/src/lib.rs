@@ -3,6 +3,7 @@
 mod archive;
 mod array_vec;
 mod builtins;
+pub mod c_abi;
 mod caps;
 mod debug;
 mod deep;
