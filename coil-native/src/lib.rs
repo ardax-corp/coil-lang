@@ -1075,6 +1075,12 @@ fn twin_of(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, plan: &Pla
 /// more than they take (it is committed as used), within a 32-bit offset.
 fn jit_reserve(bodies: &[NativeBody], plan: &Plan) -> usize {
     const BYTES_PER_OP: usize = 4096;
+    // A strategy's hooks alone ([`strategy_entry`]) compile to a few pages,
+    // and stay reserved for the rest of the process: a reservation sized
+    // like a program's would cost each strategy 256 MiB of address space.
+    if plan.compile.iter().all(|&i| compiler::macros::is_memory_hook(&bodies[i].name)) {
+        return 8 << 20;
+    }
     let ops: usize = plan.compile.iter().map(|&i| bodies[i].mir.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>()).sum();
     (ops.saturating_mul(BYTES_PER_OP)).clamp(64 << 20, 1 << 30)
 }
