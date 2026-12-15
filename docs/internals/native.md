@@ -345,9 +345,10 @@ native code reloads its words.
   argument after zero words, in `r9`, or, when the arguments take all six integer
   registers, through `coil_native_va_call_f` with the address as the last `double`
   after zero ones, in `xmm7` (a call that takes every integer and vector register
-  goes through the runtime). A call of more than 64 words (library, function id,
-  arguments and a variadic call's tags) keeps its argument tuple and goes through
-  the runtime. A sized integer (`int32`, `uint8`, …) is an `int` in coil: an
+  goes through `coil_native_va_call_p`, the address in the pinned register;
+  docs/internals/c-abi-layer.md). A call of more than 512 words (library, function
+  id, arguments and a variadic call's tags) keeps its argument tuple and goes
+  through the runtime. A sized integer (`int32`, `uint8`, …) is an `int` in coil: an
   argument is narrowed to its C type and sign or zero extended to a whole register
   (what C callers do), a result sign or zero extended back, as the runtime's call
   does. A `float32` (C `float`, #2997) is a `float` in coil: an argument is rounded
