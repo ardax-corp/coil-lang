@@ -1,7 +1,8 @@
 # C ABI layer: extern calls without libffi (plan)
 
-Status: **plan, not implemented.** Nothing here changes behaviour until the
-decisions at the end are answered.
+Status: **plan, not implemented.** Decision 1 answered 2026-12-15 (own
+trampoline and classifier); decisions 2-6 go with the recommendations unless
+changed.
 
 Goal: every call an `extern` block (or an `extern fn(...)` value) makes, in
 every engine, goes through Coil's own C calling-convention code, so the
@@ -234,7 +235,7 @@ dispatch).
 
 ## Decisions
 
-1. **Runtime call mechanism.** (a) Hand-written trampoline per architecture
+1. **Runtime call mechanism.** *Answered 2026-12-15: (a).* (a) Hand-written trampoline per architecture
    plus the shared classifier *(recommended: works in `coil-rt`, the
    interpreter and every engine, no executable memory)*; (b) Cranelift-JIT a
    stub per signature at run time (only engines that carry Cranelift; AOT
