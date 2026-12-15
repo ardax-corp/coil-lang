@@ -193,7 +193,7 @@ extern call cost.
   extern test on both engines.
 - **Platforms without a local check.** Windows x64 and Apple arm64 rely on
   unit tests until step 1 runs them in CI (Windows on every PR, macOS on
-  `ci:macos`). AArch64 Linux has no runner (decision 1).
+  `ci:macos`). AArch64 Linux has no runner; the classifier check runs under qemu (decision 1).
 - **The interpreter needs executable memory** for stubs. It already has it
   for the strategy JIT (and `MAP_JIT` on macOS through the JIT).
 - **Comptime and bare `coil-mir-interp` lose extern calls** they could
@@ -212,11 +212,11 @@ extern call cost.
 Answered 2026-12-15: **Cranelift everywhere** (compiled code direct, the
 interpreter on JIT-compiled stubs and thunks), no asm trampoline, no libffi.
 
-1. **AArch64 Linux in CI** (not Intel Mac, which is x86-64 System V and
-   covered by the Linux x86-64 run; Apple Silicon is covered by `ci:macos`). (a) A cell that runs `c_abi_cc` with
-   `aarch64-linux-gnu-gcc` under `qemu-aarch64`, and the FFI tests from an
-   `aarch64-unknown-linux-musl` cross build under qemu *(recommended; no
-   runner needed, the test already supports it)*; (b) rely on macOS arm64
-   (`ci:macos`) and unit tests.
+1. **AArch64 Linux in CI.** *Answered 2026-12-15:* a CI job (`c abi
+   (aarch64-linux, qemu)`, part of `linux ok`) runs `c_abi_cc` with
+   `aarch64-linux-gnu-gcc` under `qemu-aarch64` from this PR on; later steps
+   add the FFI tests from an `aarch64-unknown-linux-musl` cross build under
+   qemu. (Intel Mac is x86-64 System V, the Linux x86-64 run; Apple Silicon is
+   `ci:macos`.)
 2. **Classifier home.** *Answered 2026-12-15:* `common::c_abi`, shared by
    `machine` and `coil-native`.
