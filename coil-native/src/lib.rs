@@ -152,6 +152,36 @@ pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u3
     jit_with(bodies, body_ids, &[], true, None).map(|(p, _)| p)
 }
 
+/// The strategy's `alloc` for an engine that interprets `bodies`
+/// (`--engine mir`, `coil debug`; `docs/internals/memory-in-coil.md`, step
+/// 7c): the pseudo entry [`jit`] gives a program
+/// (`machine::native::STRATEGY_ALLOC_PC`), compiled from the program's own
+/// hooks, so the runtime takes its young slots from the same Coil code as
+/// under native code. Push it onto the interpreter's entries. The hooks of
+/// a strategy are the same in every program of a process (their layout
+/// reads fold to this runtime's), so each strategy compiles once and its
+/// code stays for the rest of the process. `None` when it does not compile.
+pub fn strategy_entry(bodies: &[NativeBody]) -> Option<NativeEntry> {
+    static ENTRIES: std::sync::Mutex<Vec<(String, Option<NativeEntry>)>> = std::sync::Mutex::new(Vec::new());
+    let hooks: Vec<NativeBody> = bodies.iter().filter(|b| compiler::macros::is_memory_hook(&b.name)).cloned().collect();
+    // The strategy, by the `alloc` hook its program carries.
+    let mut key: Vec<&str> = hooks.iter().map(|b| b.name.as_str()).collect();
+    key.sort_unstable();
+    let key = key.join(",");
+    let mut entries = ENTRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
+        return *entry;
+    }
+    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None).ok().and_then(|(program, _)| {
+        let entry = program.entries.iter().find(|e| e.pc == machine::native::STRATEGY_ALLOC_PC).copied();
+        // Its code runs for the rest of the process.
+        std::mem::forget(program.keep);
+        entry
+    });
+    entries.push((key, entry));
+    entry
+}
+
 /// [`jit`] with C entries for `exports`: each one's name and address. With
 /// `debug`, the code's DWARF goes to a debugger ([`gdb_jit`]).
 fn jit_with(
@@ -957,7 +987,9 @@ fn jit_once(
     // call Coil makes.
     plan.ffi_callbacks |= !exports.is_empty();
     let refused = plan.refused.clone();
-    if plan.compile.is_empty() {
+    // With no body to compile, the strategy's entries still compile when
+    // the program carries its hooks ([`strategy_entry`]).
+    if plan.compile.is_empty() && !bodies.iter().any(|b| compiler::macros::is_memory_hook(&b.name)) {
         let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, keep: Arc::new(()) };
         return Ok(Attempt::Done(program, Vec::new()));
     }
@@ -1001,7 +1033,7 @@ fn jit_once(
         entry_funcs.push(image::Entry { func: ids.entry[&i], entry: native });
     }
     if let Some(id) = ids.strategy_alloc.get() {
-        let native = strategy_entry(module.get_finalized_function(id));
+        let native = strategy_pseudo_entry(module.get_finalized_function(id));
         entries.push(native);
         entry_funcs.push(image::Entry { func: id, entry: native });
     }
@@ -4777,7 +4809,7 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, e
 
 /// The pseudo entry that carries the strategy's `alloc` at `ptr` through
 /// the entry tables (`machine::native::STRATEGY_ALLOC_PC`).
-fn strategy_entry(ptr: *const u8) -> NativeEntry {
+fn strategy_pseudo_entry(ptr: *const u8) -> NativeEntry {
     // SAFETY: only carried: `NativeCode::new` takes it out and calls it with
     // the `StrategyAllocFn` ABI `define_strategy_entries` gave it.
     let entry: NativeEntryFn = unsafe { std::mem::transmute::<*const u8, NativeEntryFn>(ptr) };
