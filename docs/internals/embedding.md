@@ -290,6 +290,63 @@ coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects
   which the host cannot replace yet; `process` output readers still use
   `std::thread`.
 
+### Supplying byte storage from C
+
+Register all three callbacks together before loading a runtime or making
+an allocation. The generated header declares `coil_set_buffer_allocator`.
+The following example delegates to the C allocator on hosts where
+`malloc` provides at least eight-byte alignment.
+
+```c
+#include <stdlib.h>
+#include "game.h"
+
+static void *take(size_t n, void *user) {
+    (void)user;
+    return malloc(n);
+}
+
+static void *change(void *p, size_t old, size_t n, void *user) {
+    (void)old;
+    (void)user;
+    return realloc(p, n);
+}
+
+static void give(void *p, size_t n, void *user) {
+    (void)n;
+    (void)user;
+    free(p);
+}
+
+int install_buffers(void) {
+    return coil_set_buffer_allocator(take, change, give, NULL);
+}
+```
+
+A return value of one means installation succeeded. Zero means a missing
+callback or a provider already selected. Calls can arrive on any thread
+and after the originating driver exits. Keep the functions and `user` valid
+for the process lifetime. Never re-enter Coil, unwind or throw across this
+boundary. Callback sizes are positive byte counts. A strategy buffer's
+size includes its private owner word. Treat the entire block as opaque.
+A successful resize preserves the smaller of the two lengths and consumes
+the input. A failed allocation or resize returns null. On resize failure,
+the caller still owns the unchanged input.
+
+Coil strategies use `mem::host::alloc(n)`, `resize(addr, old, n)` and
+`free(addr, n)` under `--allow-memory`. They accept only a live address
+from this provider and its exact current size for resize and free.
+`available()` tests whether the embedding installed callbacks. Without
+callbacks, direct calls use the system allocator and built-in strategies
+keep their slab and page paths for managed buffers. These calls are valid
+inside `#[no_alloc]` because they never allocate a Coil object. Arbitrary
+dynamic FFI still cannot run there.
+
+This interface covers bytes owned by arrays, strings, maps and wide
+payloads. Use `coil_set_chunk_allocator` separately for object heap pages.
+Guarded stacks require OS protection. Neither interface replaces the
+collectors or the compiler's ownership rules.
+
 ## Phase 6: building for a host, and native debuggers
 
 - **spool.** `[package] kind = "lib"` makes `spool build` run `coil package

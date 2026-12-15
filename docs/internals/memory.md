@@ -400,7 +400,9 @@ The word immediately before the data keeps the allocating pool alive, so a
 receiver can grow or release a buffer even after its original driver exits.
 
 The built-in strategies share `mem_slab::alloc_bytes`, `realloc_bytes` and
-`free_bytes`. The driver supplies a private, locked slab for requests up to
+`free_bytes`. An embedding can provide
+[host allocation, resize and free callbacks](embedding.md#supplying-byte-storage-from-c)
+for these hooks. Otherwise the driver supplies a private, locked slab for requests up to
 32 KiB including the owner word. Larger buffers have dedicated OS mappings.
 A resize within one small size class keeps the address. Other resizes copy
 the common prefix and release the old storage only after allocation succeeds.

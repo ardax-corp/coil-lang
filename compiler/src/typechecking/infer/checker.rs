@@ -1406,11 +1406,19 @@ impl Checker {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[int(), int()], int())
             }
-            "mem_os_map" => {
+            "mem_host_resize" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int(), int()], int())
+            }
+            "mem_host_available" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], boolean())
+            }
+            "mem_host_alloc" | "mem_os_map" => {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[int()], int())
             }
-            "mem_os_unmap" | "mem_os_release" => {
+            "mem_host_free" | "mem_os_unmap" | "mem_os_release" => {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[int(), int()], unit_ty())
             }

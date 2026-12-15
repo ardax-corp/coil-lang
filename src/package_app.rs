@@ -391,6 +391,11 @@ fn c_header(path: &Path, exports: &[common::ExportedFn], structs: &[common::CStr
          int coil_runtime_collect(coil_runtime *rt);\n\
          /* 0: only coil_runtime_collect runs the cycle collector. */\n\
          void coil_runtime_set_auto_collect(coil_runtime *rt, int on);\n\
+         /* Before first use. Thread-safe, non-reentrant, 8-byte alignment.\n\
+          * A failed resize returns NULL and leaves the old bytes live. */\n\
+         int coil_set_buffer_allocator(void *(*alloc)(size_t, void *),\n\
+                                       void *(*resize)(void *, size_t, size_t, void *),\n\
+                                       void (*free_bytes)(void *, size_t, void *), void *user);\n\
          /* Heap chunks from the host's allocator; before the first runtime. */\n\
          int coil_set_chunk_allocator(void *(*map)(size_t len, void *user),\n\
                                       void (*unmap)(void *ptr, size_t len, void *user), void *user);\n\

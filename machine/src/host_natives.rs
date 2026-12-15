@@ -278,6 +278,7 @@ host_groups! {
     86 => |o, r| push_wiring(o, r, crate::raw_mem::OS_PAGES_WIRING);
     // Append-only after them: `mem::counting::release_word` (8.69).
     87 => |o, r| push_wiring(o, r, crate::raw_mem::RELEASE_WORD_WIRING);
+    88 => |o, r| push_wiring(o, r, crate::raw_mem::HOST_ALLOCATOR_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by

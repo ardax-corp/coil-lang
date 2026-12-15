@@ -261,7 +261,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
       `gc_threshold` in bytes and an integer `growth_factor` of at least two.
       Counting's `max_depth` bounds trial deletion, retaining the frontier
       without truncating live tracing. These options require positive integers.
-    - 12b. Still open: route user allocation, release, heap walks, buffers
+    - 12b. Byte hooks can call `mem::host::{alloc, resize, free}` under
+      `#[no_alloc]`. Embeddings can install the three C callbacks together
+      with `coil_set_buffer_allocator` before use (see [embedding.md](embedding.md)).
+      The built-in strategies use them for heap buffers when installed.
+      Still open: route user allocation, release, heap walks, buffers
       and stacks through the strategy methods as their runtime interfaces
       land, and exercise the bump and size-class allocators.
 13. **Docs and tooling.** memory.md, the website's memory page, spool's

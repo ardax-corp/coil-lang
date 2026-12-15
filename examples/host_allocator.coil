@@ -1,0 +1,81 @@
+// Run with --allow-memory. The strategy owns this scratch space explicitly.
+// The embedding can change the byte provider with coil_set_buffer_allocator.
+use mem::Strategy;
+use mem::host::alloc;
+use mem::host::resize;
+use mem::host::free;
+use mem::raw::load64;
+use mem::raw::store64;
+use io::sync::println;
+use string::format;
+
+#[memory_strategy(scratch)]
+class Scratch {
+    pub static words: int = 4,
+}
+
+impl Scratch {
+    // Return a byte offset, or -1 if the requested words do not fit.
+    #[no_alloc]
+    pub static fn reserve(int cursor, int capacity, int count) -> int {
+        if count <= 0 || cursor < 0 || cursor > capacity || count > (capacity - cursor) / 8 {
+            return -1;
+        }
+        return cursor + count * 8;
+    }
+
+    #[no_alloc]
+    pub static fn example(int words) -> int {
+        if words < 1 || words > 1024 {
+            return -1;
+        }
+        let size = words * 8;
+        let p = alloc(size);
+        if p == 0 {
+            return -1;
+        }
+        let next = Scratch::reserve(0, size, 1);
+        store64(p, 40);
+        let q = resize(p, size, size + 8);
+        if q == 0 {
+            free(p, size);
+            return -1;
+        }
+        store64(q + next, 2);
+        let value = load64(q) + load64(q + next);
+        free(q, size + 8);
+        return value;
+    }
+}
+
+impl Strategy for Scratch {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+#[allocator(Scratch, words = 1)]
+fn main() {
+    let _ = println(format("%i", Scratch::example(Scratch::words)));
+}

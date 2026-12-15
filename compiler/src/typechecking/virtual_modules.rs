@@ -1062,6 +1062,15 @@ impl VirtualModules {
         );
 
         modules.insert(
+            "mem::host",
+            host_exports(&[
+                ("available", common::MEM_HOST_AVAILABLE_NATIVE),
+                ("alloc", common::MEM_HOST_ALLOC_NATIVE),
+                ("resize", common::MEM_HOST_RESIZE_NATIVE),
+                ("free", common::MEM_HOST_FREE_NATIVE),
+            ]),
+        );
+        modules.insert(
             MEM_OS_MODULE,
             host_exports(&[
                 ("map", common::MEM_OS_MAP_NATIVE),

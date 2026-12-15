@@ -78,6 +78,10 @@ impl Pool {
 // Small mappings use the pool's size classes. A large one owns its OS
 // pages. The compiled hook supplies the same length at unmap.
 unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
+    if (common::MEM_HOST_AVAILABLE_ID..=common::MEM_HOST_FREE_ID).contains(&(id as u16)) {
+        // SAFETY: only the byte hooks supply live buffers with their original size.
+        return unsafe { crate::host_allocator::invoke(id as u16, a, b, arg) };
+    }
     if id == u64::from(common::MEM_COPY_ID) {
         // SAFETY: two disjoint buffers, bounded by the smaller length.
         unsafe { std::ptr::copy_nonoverlapping(b as *const u8, a as *mut u8, arg as usize) };

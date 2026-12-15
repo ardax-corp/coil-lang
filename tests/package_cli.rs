@@ -1816,6 +1816,91 @@ mod linked {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn host_byte_allocator_handles_growth_and_failed_resize() {
+        let dir = temp_dir("embed_buffers");
+        let lib = dir.join("libgame.a");
+        let src = r#"use mem::host::{alloc, resize, free};
+use mem::raw::{store64, load64};
+
+#[no_alloc]
+fn probe() -> int {
+    let p = alloc(16);
+    if p == 0 {
+        return -1;
+    }
+    store64(p, 42);
+    if resize(p, 16, 12345) != 0 {
+        return -2;
+    }
+    let q = resize(p, 16, 32);
+    if q == 0 {
+        free(p, 16);
+        return -3;
+    }
+    let answer = load64(q);
+    free(q, 32);
+    return answer;
+}
+
+extern fn check_host() -> int {
+    return probe();
+}
+
+extern fn grow(int n) -> int {
+    let xs: Vec<int> = Vec::new();
+    let i = 0;
+    while i < n {
+        xs.push(i);
+        i += 1;
+    }
+    return xs[n - 1];
+}
+"#;
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--allow-memory"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let host = dir.join("host.c");
+        std::fs::write(&host, r#"#include <stdlib.h>
+#include <stdio.h>
+#include "game.h"
+static int state, allocations, resizes, frees;
+static void *take(size_t n, void *u) {
+    if (u != &state) abort();
+    allocations++;
+    return malloc(n);
+}
+static void *change(void *p, size_t old, size_t n, void *u) {
+    if (u != &state || old == 0) abort();
+    if (n == 12345) return NULL;
+    resizes++;
+    return realloc(p, n);
+}
+static void give(void *p, size_t n, void *u) {
+    if (u != &state || n == 0) abort();
+    frees++;
+    free(p);
+}
+int main(void) {
+    if (coil_set_buffer_allocator(take, NULL, give, &state)) return 1;
+    if (!coil_set_buffer_allocator(take, change, give, &state)) return 2;
+    coil_runtime *rt = coil_runtime_new();
+    if (!rt || check_host() != 42) return 3;
+    if (coil_set_buffer_allocator(take, change, give, &state)) return 4;
+    int a = allocations, r = resizes, f = frees;
+    if (grow(10000) != 9999) return 5;
+    coil_runtime_free(rt);
+    printf("%d %d %d\n", allocations > a, resizes > r, frees > f);
+    return 0;
+}
+"#).unwrap();
+        let exe = dir.join("host");
+        link(&[&host, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(c_stdout(&run), "1 1 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A host maps the heap's chunks with its own allocator, reads a
     /// runtime's numbers, and runs the cycle collector itself between frames
     /// (docs/internals/embedding.md, phase 5).
