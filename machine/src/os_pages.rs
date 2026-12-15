@@ -296,12 +296,16 @@ mod os {
     use super::Access;
     use std::alloc::Layout;
 
+    /// No OS pages here (wasm32): mappings come from the global allocator
+    /// aligned to this, so it is the page size a program sees.
+    const PAGE: usize = 4096;
+
     pub(super) fn page_size() -> usize {
-        65536
+        PAGE
     }
 
     fn layout(len: usize) -> Layout {
-        Layout::from_size_align(len, 4096).expect("layout")
+        Layout::from_size_align(len, PAGE).expect("layout")
     }
 
     pub(super) fn map(len: usize) -> *mut u8 {
