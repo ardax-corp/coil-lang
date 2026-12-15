@@ -327,6 +327,8 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 76 adds the Counting cycle pass entry to the strategy table.
+
 Minor 75 adds the gated `mem::host` byte allocator natives (297–300).
 
 Minor 74 adds the byte buffer allocation, resize and release hooks.

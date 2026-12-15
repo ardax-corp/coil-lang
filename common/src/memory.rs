@@ -347,7 +347,7 @@ pub mod layout {
 }
 
 /// Slab entry order is part of the strategy ABI. Keep the nursery refill
-/// first (its context is the heap). All following entries take page services.
+/// first (its context is the heap). Later entries may take page services.
 /// Append only so older archives keep their entry ids.
 #[macro_export]
 macro_rules! slab_entries {
@@ -356,7 +356,7 @@ macro_rules! slab_entries {
             add_chunk, chunk_of, old_class, alloc_old, free, carve,
             stock, absorb, scan, release_pages, region_switch, spare,
             region_refill, span, next_slot, heap_id, publish, enqueue, drain,
-            alloc_bytes, realloc_bytes, free_bytes
+            alloc_bytes, realloc_bytes, free_bytes, cycle_pass
         }
     };
 }

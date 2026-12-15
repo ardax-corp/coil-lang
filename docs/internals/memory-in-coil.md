@@ -282,3 +282,24 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
 | 2 | Rust's own allocations (runtime bookkeeping, compiler) | Stay on the system allocator; only what Coil code can reach (objects, their buffers, stacks) is the strategy's. |
 | 3 | Collectors | Stay runtime services the strategy calls; port later. |
 | 4 | Marker spelling | `#[lang(memory_strategy)] trait Strategy` in the embedded `mem` module; user types `impl mem::Strategy`; `#[memory(T)]` names one. |
+
+## Collector follow-up
+
+14. **Counting cycle collection.** Move trial deletion and live tracing to
+    Coil independently of the stable C ABI work in #3378 and #3381.
+    - 14a. At a safepoint the runtime builds a candidate table from counted
+      edges and explicit roots. Protect pinned and cross-heap objects and
+      keep the frontier when `max_depth` bounds discovery.
+    - 14b. Run `mem_slab::cycle_pass` on native and interpreter engines.
+      Subtract every internal edge, then trace from outside owners and
+      protected rows without a depth limit. Keep all trial state off the
+      object headers.
+    - 14c. Recheck after finalizers and generator closes. Test duplicate
+      edges, retained cycles, resurrection, allocation pressure and the
+      depth boundary. Compare the classifications in debug builds.
+
+Root enumeration, frame masks, suspension, finalizers and physical release
+remain runtime services. They depend on runtime layouts and object lifetime
+rules. Direct C calls alone cannot supply those guarantees. Counting uses
+precise roots and counted owners. MarkSweep's conservative stack and
+register scan is a separate collector.

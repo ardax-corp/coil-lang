@@ -247,3 +247,28 @@ fn buffer_resize_keeps_the_old_mapping_on_failure() {
         assert_eq!(p.freed, [(ptr, 32), (new, 64)]);
     }
 }
+
+#[test]
+fn cycle_pass_preserves_every_live_descendant() {
+    type Hook = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let n = common::SLAB_HOOKS.iter().position(|&s| s == "mem_slab::cycle_pass").unwrap() + 3;
+    // SAFETY: this is the reserved two-argument strategy entry.
+    let pass = unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) };
+    // Two disjoint rings. The first object owns the second twice. An
+    // external owner or a precise root must save the entire first ring.
+    let edges = [1u64, 1, 2, 0, 4, 3];
+    for (count, root, expected) in [(1, 0, 0), (2, 0, 3), (1, 1, 3)] {
+        let mut rows = [[count, 0u64, 2, 0], [2, 2, 3, 0], [1, 3, 4, root], [1, 4, 5, 0], [1, 5, 6, 0]];
+        let mut queue = [0u64; 5];
+        let graph = [rows.as_mut_ptr() as u64, edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
+        // SAFETY: each row's half-open edge range and every child are
+        // in bounds. The scratch queue can hold the entire graph.
+        let live = unsafe { pass(std::ptr::null(), graph.as_ptr() as u64, rows.len() as u64) };
+        assert_eq!(live, expected);
+        assert_eq!(rows[1][0], 0);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row[3] != 0, i < expected as usize);
+        }
+    }
+}
