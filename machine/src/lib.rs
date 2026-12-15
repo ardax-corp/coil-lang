@@ -25,6 +25,7 @@ pub mod atomics;
 pub mod c_strings;
 pub mod float_bits;
 pub mod num_ops;
+pub mod host_allocator;
 pub mod os_pages;
 pub mod raw_mem;
 pub mod fs;

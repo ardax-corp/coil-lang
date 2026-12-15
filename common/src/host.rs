@@ -720,6 +720,10 @@ host_natives! {
     /// `tree` hook, compiled out of line; elsewhere the runtime releases
     /// it as `release_word(word, 1)` does.
     296 "mem_release_tree" (1) HEAP_R, NO_CAP => MEM_RELEASE_TREE_ID, MEM_RELEASE_TREE_NATIVE;
+    297 "mem_host_available" (0) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_AVAILABLE_ID, MEM_HOST_AVAILABLE_NATIVE;
+    298 "mem_host_alloc" (1) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_ALLOC_ID, MEM_HOST_ALLOC_NATIVE;
+    299 "mem_host_resize" (3) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_RESIZE_ID, MEM_HOST_RESIZE_NATIVE;
+    300 "mem_host_free" (2) RAW_WRITE, NO_CAP, LEAF => MEM_HOST_FREE_ID, MEM_HOST_FREE_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -863,7 +867,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 297);
+    assert!(HOST_NATIVES.len() == 301);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

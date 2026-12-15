@@ -235,6 +235,28 @@ pub fn host_mem_release_tree(heap: &mut Heap, args: &[Value]) -> Value {
     unit()
 }
 
+/// The host allocator never re-enters the heap. As for raw loads, the
+/// caller with a memory grant must supply valid pointers and sizes.
+pub const HOST_ALLOCATOR_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
+    (common::MEM_HOST_AVAILABLE_NATIVE, 0, |_, args| {
+        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_AVAILABLE_ID, word(args, 0), word(args, 1), word(args, 2)) };
+        Value::from(result != 0)
+    }),
+    (common::MEM_HOST_ALLOC_NATIVE, 1, |_, args| {
+        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_ALLOC_ID, word(args, 0), word(args, 1), word(args, 2)) };
+        Value::from(result as i64)
+    }),
+    (common::MEM_HOST_RESIZE_NATIVE, 3, |_, args| {
+        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_RESIZE_ID, word(args, 0), word(args, 1), word(args, 2)) };
+        Value::from(result as i64)
+    }),
+    (common::MEM_HOST_FREE_NATIVE, 2, |_, args| {
+        let result = unsafe { crate::host_allocator::invoke(common::MEM_HOST_FREE_ID, word(args, 0), word(args, 1), word(args, 2)) };
+        let _ = result;
+        unit()
+    }),
+];
+
 /// HostInvoke wiring for `mem::os` (8.68), after the strategy natives.
 pub const OS_PAGES_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::MEM_OS_MAP_NATIVE, 1, host_mem_os_map),

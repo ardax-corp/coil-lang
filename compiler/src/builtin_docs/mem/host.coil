@@ -1,0 +1,15 @@
+// Host byte allocator. Requires --allow-memory. No function enters the Coil heap.
+
+/// Whether the host installed callbacks before the first allocator use.
+fn available() -> bool {}
+
+/// Allocate positive size bytes aligned to eight, or return zero on failure.
+/// Uses the system allocator when no callbacks were installed.
+fn alloc(int size) -> int {}
+
+/// Resize a live allocation with its exact size. On failure, return zero
+/// and keep the old bytes alive. On success, only the returned address is live.
+fn resize(int addr, int old_size, int size) -> int {}
+
+/// Free the live allocation once with its exact current size.
+fn free(int addr, int size) {}

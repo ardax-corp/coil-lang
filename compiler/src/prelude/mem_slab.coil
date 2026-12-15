@@ -11,6 +11,10 @@
 use mem::raw::layout;
 use mem::raw::cas64;
 use mem::raw::copy;
+use mem::host::available;
+use mem::host::alloc as host_alloc;
+use mem::host::resize as host_resize;
+use mem::host::free as host_free;
 use mem::os::map;
 use mem::os::release;
 use mem::os::unmap;
@@ -513,6 +517,9 @@ fn alloc_bytes(int size, int align) -> int {
     if align > 8 {
         return 0;
     }
+    if available() {
+        return host_alloc(size);
+    }
     return map(size);
 }
 
@@ -520,6 +527,9 @@ fn alloc_bytes(int size, int align) -> int {
 fn realloc_bytes(int addr, int sizes) -> int {
     let old = load64(sizes);
     let size = load64(wrapping_add(sizes, 8));
+    if available() {
+        return host_resize(addr, old, size);
+    }
     let n = 16;
     while n < old && n < 32768 {
         n = n << 1;
@@ -541,6 +551,10 @@ fn realloc_bytes(int addr, int sizes) -> int {
 
 #[no_alloc]
 fn free_bytes(int addr, int size) -> int {
+    if available() {
+        host_free(addr, size);
+        return 0;
+    }
     unmap(addr, size);
     return 0;
 }
