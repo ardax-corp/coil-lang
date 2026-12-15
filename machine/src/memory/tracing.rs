@@ -24,6 +24,7 @@ impl Heap {
     /// numbers): one that lies in a live slot, at its start or inside it,
     /// marks that object. Returns the marked objects, whose marks the
     /// caller clears, and whether any object is counted (a resource).
+    #[cfg(debug_assertions)]
     fn mark_live(&self, roots: &[u64], words: &[u64]) -> (Vec<Object>, bool) {
         let (mut marked, mut work, mut kids) = (Vec::new(), Vec::new(), Vec::new());
         for &addr in roots {
@@ -71,12 +72,62 @@ impl Heap {
         self.find_object_by_addr(self.slab.slot_containing(word)?)
     }
 
+    // The host resolves typed edges, including generator frame ownership,
+    // before lending plain indices to Coil. Foreign objects are outside
+    // this snapshot. No header or payload pointer escapes to the hook.
+    fn trace_garbage(&self, roots: &[u64], words: &[u64]) -> (Vec<Object>, bool) {
+        let objects: Vec<_> = self.objects().collect();
+        if objects.is_empty() {
+            return (Vec::new(), false);
+        }
+        let index: super::HashMap<_, _, super::AddrHashBuilder> = objects.iter().enumerate().map(|(i, o)| (o.addr(), i)).collect();
+        let mut rows = Vec::with_capacity(objects.len());
+        let mut edges = Vec::new();
+        let mut kids = Vec::new();
+        let mut counted = false;
+        for &o in &objects {
+            counted |= !o.is_traced() && o.rc_count() != super::COUNT_IMMORTAL;
+            let flags = u64::from(o.is_traced()) | (u64::from(o.is_xheap()) << 1) | (u64::from(o.is_pinned()) << 2);
+            let first = edges.len() as u64;
+            kids.clear();
+            self.rc_children(o, &mut kids);
+            edges.extend(kids.iter().filter_map(|k| index.get(&k.addr()).map(|&i| i as u64)));
+            rows.push([flags, first, edges.len() as u64, 0]);
+        }
+        let stack = words.iter().filter_map(|&w| self.conservative_object(w).map(|o| o.addr()));
+        for addr in roots.iter().map(|addr| addr & !1).chain(stack) {
+            if let Some(&i) = index.get(&addr) {
+                rows[i][0] |= 8;
+            }
+        }
+        let trace = self.slab_code().and_then(|code| code.strategy().trace_pass)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::trace_pass));
+        drop(index);
+        let mut queue = vec![0u64; objects.len()];
+        let graph = [rows.as_mut_ptr() as u64, edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
+        // SAFETY: all edges come from index, each row covers a slice of
+        // edges, and marking before enqueue bounds both uses of queue.
+        let n = unsafe { trace.call(std::ptr::null(), graph.as_ptr() as u64, objects.len() as u64) };
+        let garbage = queue[..n as usize].iter().map(|&i| objects[i as usize]).collect();
+        #[cfg(debug_assertions)]
+        {
+            let (marked, expected) = self.mark_live(roots, words);
+            assert_eq!(counted, expected);
+            for (row, obj) in rows.iter().zip(objects) {
+                assert_eq!(row[3] != 0, obj.is_marked());
+            }
+            for o in marked {
+                o.unmark();
+            }
+        }
+        (garbage, counted)
+    }
+
     /// Mark from `roots` and the conservative `words`, then sweep: the
     /// traced objects they do not reach give back what they hold of
     /// counted objects, and go. Returns how many went.
     pub(crate) fn trace_and_sweep(&mut self, roots: &[u64], words: &[u64]) -> usize {
-        let (marked, counted) = self.mark_live(roots, words);
-        let garbage: Vec<Object> = self.objects().filter(|o| o.is_traced() && !o.is_marked()).collect();
+        let (garbage, counted) = self.trace_garbage(roots, words);
         // Every counted object is live (a root): garbage that holds one
         // only gives back its count. A traced one it holds is garbage too
         // or live, and has no count to change. With no counted object,
@@ -90,9 +141,6 @@ impl Heap {
                     zero.push(k);
                 }
             }
-        }
-        for o in marked {
-            o.unmark();
         }
         for &o in &garbage {
             o.rc_set_count(0);

@@ -94,8 +94,8 @@ prove pointer validity.
 | Slabs | Embedded hooks update chunk directories, stock, free lists, region cursors, remote queues and span walks. | Rust coordinates mapping lifetime, synchronization and heap transfer. Bootstrap uses the same Coil slab compiled at build time. |
 | Buffers | Coil hooks decide when to grow, copy and release storage. | Rust retains the owner, supplies size classes and mappings, and manages scratch data. |
 | Stacks | Native Coil hooks request guard pages and release mappings. | Rust switches stacks via corosensei and handles platform protection and fallback stacks. |
-| Counting cycles | Coil subtracts internal edges and traces live candidates. | Rust enumerates candidates and roots, runs finalizers, rechecks the graph and reclaims slots. |
-| MarkSweep | The policy selects tracing. | Rust scans stacks and registers, marks objects and sweeps. |
+| Counting cycles | Coil selects cyclic seeds, subtracts internal edges, traces live candidates and schedules drops. | Rust supplies typed edges, atomic counts and host roots, calls drops and destroys payloads. |
+| MarkSweep | Coil scans pinned native stack ranges, traces local edges and selects unreachable slots. | Rust captures registers, suspends fibers, resolves typed references and releases resources. |
 
 Native execution compiles the hooks. Native MIR execution and debugging
 use JIT entries for the strategy. Compile-time evaluation and WASI can
@@ -158,6 +158,15 @@ object the collector never frees (a counted resource, a constant, an object shar
 heap or pinned for C), and from conservative words, then sweep the traced objects left unmarked:
 what they hold of counted objects is given back first, so a resource only garbage held is dropped
 right after (`memory/tracing.rs`). Each heap collects its own chunks only.
+
+The runtime assigns each local object an index. It snapshots its traced,
+shared, pinned and root flags and a range of child indices. Edges into
+other heaps stay outside this table. `mem_slab::trace_pass` marks roots
+before enqueueing them, follows each marked row once, then reuses the
+queue to return unreachable indices in slab order. The snapshot requires
+scratch space linear in local objects and edges. The runtime discards
+the graph before running resource drops. Debug builds compare the marks
+to an independent walk before freeing any slot.
 
 The conservative words (`machine/src/conservative.rs`, decision 6) are the callee-saved registers
 spilled where the host call that collects was entered (`from_here`), every word of the running

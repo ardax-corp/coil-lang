@@ -766,3 +766,55 @@ fn unlink_chunk(int root, int request) -> int {
     }
     return 0;
 }
+
+// MarkSweep takes a stopped heap as rows of four words. The first is a
+// bitset (1 traced, 2 shared, 4 pinned, 8 explicit or conservative root).
+// Two edge indices and a scratch mark follow. A local object can go only
+// when the traced bit is the sole flag and no live edge reaches it.
+#[no_alloc]
+fn trace_pass(int graph, int count) -> int {
+    let rows = load64(graph);
+    let edges = load64(wrapping_add(graph, 8));
+    let queue = load64(wrapping_add(graph, 16));
+    let end = wrapping_add(rows, count << 5);
+    let row = rows;
+    let tail = queue;
+    while row != end {
+        if load64(row) != 1 {
+            store64(wrapping_add(row, 24), 1);
+            store64(tail, row);
+            tail = wrapping_add(tail, 8);
+        }
+        row = wrapping_add(row, 32);
+    }
+    let head = queue;
+    while head != tail {
+        row = load64(head);
+        head = wrapping_add(head, 8);
+        let i = load64(wrapping_add(row, 8));
+        let stop = load64(wrapping_add(row, 16));
+        while i < stop {
+            let child = load64(wrapping_add(edges, i << 3));
+            let target = wrapping_add(rows, child << 5);
+            let mark = wrapping_add(target, 24);
+            if load64(mark) == 0 {
+                store64(mark, 1);
+                store64(tail, target);
+                tail = wrapping_add(tail, 8);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    // Reuse the exhausted queue. Release in slab iteration order.
+    let n = 0;
+    let i = 0;
+    while i < count {
+        row = wrapping_add(rows, i << 5);
+        if load64(wrapping_add(row, 24)) == 0 {
+            store64(wrapping_add(queue, n << 3), i);
+            n = wrapping_add(n, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}

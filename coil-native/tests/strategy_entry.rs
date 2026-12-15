@@ -448,3 +448,23 @@ fn main() {{}}
     // A refill provides the first slot. The next nine use the bump.
     assert_eq!(calls, 9);
 }
+
+#[test]
+fn trace_pass_protects_shared_pinned_and_rooted_descendants() {
+    type Hook = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let n = common::SLAB_HOOKS.iter().position(|&s| s == "mem_slab::trace_pass").unwrap() + 3;
+    // SAFETY: reserved two-word slab call.
+    let trace = unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) };
+    let edges = [1u64, 1, 0, 2];
+    for flags in [0, 1, 3, 5, 9] {
+        let mut rows = [[flags, 0u64, 2, 0], [1, 2, 3, 0], [1, 3, 4, 0]];
+        let mut queue = [0u64; 3];
+        let graph = [rows.as_mut_ptr() as u64, edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
+        // SAFETY: all three edge ranges are in bounds and the queue has
+        // room for each row, including the case where no object survives.
+        let dead = unsafe { trace(std::ptr::null(), graph.as_ptr() as u64, 3) };
+        let expected: &[u64] = if flags == 1 { &[0, 1, 2] } else { &[2] };
+        assert_eq!(&queue[..dead as usize], expected);
+    }
+}
