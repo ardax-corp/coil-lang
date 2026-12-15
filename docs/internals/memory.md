@@ -429,9 +429,9 @@ A young class's chunks in use and its spare chunks are lists linked through the 
 records, headed in the class's cursor (`Bump::used`, `Bump::spare`). When a class's chunk and freed
 slots are spent, the runtime calls the slab's `refill`, written in Coil (`mem_slab.coil`, compiled
 as the strategy entry `coil_strategy_refill`): it moves the next spare chunk to the used list and
-points the cursor at it; with none spare the runtime adds one first. Engines without native code
-(compile-time code, wasm32) run its Rust twin (`Slab::young_refill`). `memory-in-coil.md`, step 9,
-moves the rest of the slab the same way.
+points the cursor at it. With none spare the runtime adds one first. Compile-time evaluation
+and WASI can interpret the reserved Coil body. If an entry is missing, the runtime uses
+the build-time version of that body.
 
 A dropped heap (a finished job's, or an orphan once it is reaped) gives its chunks and its chunk
 directory's levels back to a bounded process-wide stock (`slab/reuse.rs`: 256 chunks,
