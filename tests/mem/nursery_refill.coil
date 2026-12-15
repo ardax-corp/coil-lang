@@ -1,0 +1,105 @@
+// The nursery refill in Coil (docs/internals/memory-in-coil.md, step 9a):
+// a young size class whose chunk is spent takes its next chunk through the
+// slab's `refill` (`mem_slab::refill`), which moves a spare chunk to the
+// head of the class's used list. Each class's cursor heads its lists of
+// chunk records (`BUMP_USED` and `BUMP_SPARE` at layout 48 and 49; a
+// record's chunk, link, first slot and end at 50 to 53).
+// @needs word64
+// @flags --allow-memory
+use tests::assert;
+use gc::collect;
+use mem::raw::layout;
+use mem::raw::load32;
+use mem::raw::load64;
+use mem::counting::bumps;
+
+class Node {
+    pub value: int,
+    pub label: string,
+    pub next: Option<Node>,
+}
+
+// A list of `n` nodes, each with a string of its own.
+fn chain(int n) -> Option<Node> {
+    let head: Option<Node> = Option::None;
+    let i = 0;
+    while i < n {
+        head = Option::Some(new Node(i, "node {i}", head));
+        i = i + 1;
+    }
+    return head;
+}
+
+fn total(Option<Node> head) -> int {
+    let sum = 0;
+    let at = head;
+    while let Option::Some(node) = at {
+        sum = sum + node.value + node.label.len();
+        at = node.next;
+    }
+    return sum;
+}
+
+fn expected(int n) -> int {
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        sum = sum + i + "node {i}".len();
+        i = i + 1;
+    }
+    return sum;
+}
+
+// Every class's used list: each record names a chunk whose first slot and
+// end lie in it, and a class with a current chunk bumps inside its head.
+// Returns how many chunks the lists hold.
+fn check_lists() -> Result<int, string> {
+    let chunks = 0;
+    let k = 0;
+    while k < 32 {
+        let cursor = bumps() + k * layout(15);
+        let c = load64(cursor + layout(48));
+        let head = c;
+        while c != 0 {
+            let base = load64(c + layout(50));
+            let first = load32(c + layout(52));
+            let end = load32(c + layout(53));
+            assert!(base != 0 && first < end && end <= 65536);
+            chunks = chunks + 1;
+            c = load64(c + layout(51));
+        }
+        let next = load64(cursor + layout(12));
+        if head != 0 && next != 0 {
+            let base = load64(head + layout(50));
+            assert!(
+                next >= base + load32(head + layout(52)) && next <= base + load32(head + layout(53)),
+            );
+        }
+        k = k + 1;
+    }
+    return Result::Ok(chunks);
+}
+
+test("objects across many nursery chunks keep their values") {
+    let n = 20000;
+    let head = chain(n);
+    assert!(check_lists()? > 0);
+    assert!(total(head) == expected(n));
+}
+
+test("chunks freed and promoted are taken again") {
+    let n = 20000;
+    let round = 0;
+    while round < 4 {
+        let head = chain(n);
+        assert!(total(head) == expected(n));
+        head = Option::None;
+        collect();
+        round = round + 1;
+    }
+    let kept = chain(n);
+    collect();
+    let more = chain(n);
+    assert!(total(kept) == expected(n) && total(more) == expected(n));
+    assert!(check_lists()? > 0);
+}

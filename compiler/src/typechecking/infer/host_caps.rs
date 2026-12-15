@@ -96,6 +96,7 @@ impl Checker {
             || module == crate::macros::MEM_ARENA_MODULE
             || module == crate::macros::MEM_GC_MODULE
             || module == crate::macros::MEM_REGION_MODULE
+            || module == crate::macros::MEM_SLAB_MODULE
             || self.host_grants.allows_memory(&module)
         {
             return;

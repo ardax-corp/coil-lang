@@ -1107,7 +1107,7 @@ impl Pipeline {
     /// Both strategies' are taken in, as the program's strategy is known
     /// only once discovery is done; the tree shake keeps its own.
     fn enqueue_mem_hooks(&mut self, from: &Path) {
-        let all = [crate::macros::mem_rc_module_path(), crate::macros::mem_arena_module_path(), crate::macros::mem_gc_module_path(), crate::macros::mem_region_module_path()];
+        let all = [crate::macros::mem_rc_module_path(), crate::macros::mem_arena_module_path(), crate::macros::mem_gc_module_path(), crate::macros::mem_region_module_path(), crate::macros::mem_slab_module_path()];
         if all.iter().any(|h| h == from) || from == crate::macros::core_module_path() {
             return;
         }

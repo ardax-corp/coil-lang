@@ -508,6 +508,11 @@ pub fn layout_fingerprint() -> u64 {
     (super::FLAG_XHEAP, super::HEAP_PUBLISHED_SPAN_OFFSET).hash(&mut h);
     // The store view protocol: plain views only, no card table.
     (super::VIEW_PLAIN, "no cards").hash(&mut h);
+    // Every layout entry a strategy's hooks fold in (their offsets in
+    // the cursors, chunk records and headers).
+    for which in 0..common::memory_layout::ENTRIES {
+        super::layout_value(which).hash(&mut h);
+    }
     h.finish()
 }
 

@@ -1151,6 +1151,7 @@ struct Plan {
     /// test's) take [`embedded_hooks`].
     hooks: [MirFunc; 5],
     stack_hooks: [Option<MirFunc>; 2],
+    slab_refill: Option<MirFunc>,
     /// The count of an object native code makes in place, before a frame
     /// counts it: zero, or the immortal count under a strategy that counts
     /// only resource objects (the arena), which native code never makes in
@@ -2097,7 +2098,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), born_count, born_traced, region_alloc }
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_refill: hook(compiler::macros::MEM_SLAB_REFILL), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -3742,7 +3743,7 @@ struct Ids {
     /// runtime's libffi call ([`Lower::runtime_extern_call`]).
     runtime_ffi: std::cell::Cell<bool>,
     /// Runtime hooks in [`machine::native::STRATEGY_PCS`] order.
-    strategy_ids: [std::cell::Cell<Option<FuncId>>; 3],
+    strategy_ids: [std::cell::Cell<Option<FuncId>>; machine::native::STRATEGY_PCS.len()],
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -4850,8 +4851,12 @@ fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mu
     if hook.params.len() != 4 {
         return Ok(());
     }
-    for (index, symbol) in [STRATEGY_ALLOC_SYMBOL, "coil_strategy_stack", "coil_strategy_free_stack"].into_iter().enumerate() {
-        let hook = if index == 0 { hook } else if let Some(h) = &plan.stack_hooks[index - 1] { h } else { continue };
+    for (index, symbol) in [STRATEGY_ALLOC_SYMBOL, "coil_strategy_stack", "coil_strategy_free_stack", "coil_strategy_refill"].into_iter().enumerate() {
+        let Some(hook) = (match index {
+            0 => Some(hook),
+            1 | 2 => plan.stack_hooks[index - 1].as_ref(),
+            _ => plan.slab_refill.as_ref().filter(|h| h.params.len() == 2),
+        }) else { continue };
         let fcfg = module.isa().frontend_config();
         let mut fbc = FunctionBuilderContext::new();
         let mut ctx = module.make_context();
@@ -4877,6 +4882,7 @@ fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mu
                     let args = [(params[1], None), (params[2], None), (size, Some(0)), (no_type, Some(-1))];
                     lower.emit_hook_with(ALLOC, &args, None).expect("alloc returns its slot")
                 }
+                3 => lower.emit_hook_body(hook, true, &[(params[1], None), (params[2], None)], None).expect("refill returns its slot"),
                 1 => lower.emit_hook_body(hook, true, &[(params[1], None)], None).expect("stack returns its mapping"),
                 _ => {
                     lower.emit_hook_body(hook, false, &[(params[1], None), (params[2], None)], None);
@@ -14734,7 +14740,7 @@ mod tests {
         let pcs = StdHashMap::from([("f".to_string(), 0u32)]);
         let p = jit(&bodies, &pcs).expect("jit");
         // The strategy's allocation entry comes last.
-        assert_eq!(p.entries.iter().filter(|e| e.pc != machine::native::STRATEGY_ALLOC_PC).count(), 1, "refused: {:?}", p.refused);
+        assert_eq!(p.entries.iter().filter(|e| !machine::native::is_strategy_pc(e.pc)).count(), 1, "refused: {:?}", p.refused);
         assert_eq!(run(&p.entries[0], &[1.5f64.to_bits()]), (0, 1.5f64.to_bits()));
     }
 

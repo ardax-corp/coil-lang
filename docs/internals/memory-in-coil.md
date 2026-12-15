@@ -185,7 +185,54 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
 9. **The slab in Coil.** `mem_slab.coil`: chunks, classes, bump and free
    lists, chunk directory, page release, the stock, absorb, region chunks,
    published spans; the walks; `slab.rs` deleted. `Heap::alloc*` and
-   `dealloc_gc` call the table.
+   `dealloc_gc` call the table. One PR per sub-step, each leaving every
+   engine working; until 9f the engines without native code (comptime,
+   wasm32) run the Rust twin of each moved path over the same data, so the
+   two never disagree on a structure.
+   - 9a. Done: the nursery refill. A nursery class's chunks in use and
+     its spare chunks are lists linked through the slab table's chunk
+     records (`#[repr(C)]`, which never move), headed in the class's
+     cursor (`Bump::used`, `Bump::spare`); the Rust `Vec`s went.
+     `mem_slab::refill(class, slot)` (the new embedded `mem_slab` module)
+     moves the class's next spare chunk to the head of its used list and
+     points the cursor past its first slot; native code compiles it as a
+     second strategy entry, `coil_strategy_refill` (pseudo pc
+     `STRATEGY_REFILL_PC`, carried through the JIT, code image and AOT
+     tables as `coil_strategy_alloc` is; `StrategyTable { alloc, refill }`
+     replaces the heap's lone `alloc` pointer). The runtime calls it once a
+     class's chunk and freed slots are spent; with no spare chunk it adds
+     one (released, from the stock, or mapped) and calls again. Native
+     code never emits `refill` in place, so a spent chunk still reaches the
+     runtime's allocation path and its safepoints. Layout entries 48 to 53
+     (40 to 47 are 8b's), archive 8.71 (8.70 is 8b's). No new natives.
+   - 9b. The chunk table and directory in Coil memory. The table's
+     segments and the two-level directory live in pages `mem_slab` maps
+     (`mem::os::map`); `mem_slab::add_chunk` writes a record and its
+     directory buckets and widens the `[lo, hi)` span, and `refill` maps a
+     fresh chunk itself (so it returns 0 only when the OS has none).
+     Lookups (`chunk_for`, `owns`, `contains_slot`, `slot_containing`, the
+     recent-chunk cache) read the Coil table: from Rust through the
+     layout entries, from hooks through `mem_slab::chunk_of(addr)`.
+   - 9c. The old space: free lists per size class (the small-class index,
+     the class list), carving a chunk into a class's list, `alloc` and
+     `free` for old slots, as strategy entries `alloc_old(class)` and
+     `free(addr, class)`; `Heap::alloc`'s old path, `dealloc_gc` and the
+     sweep call them. The free lists become intrusive (linked through the
+     freed slot, as the nursery's are), which removes their `Vec`s.
+   - 9d. Page release, the stock and absorb: the scan for empty chunks
+     (`release_empty_chunks`, `give_back_empty_chunks`), `mem::os::release`
+     of their pages, the process-wide chunk stock as a Coil list under
+     `cas64`, and `absorb` (a job heap's chunks taken over) as a Coil walk
+     that relinks records; the directory levels' reuse goes with them.
+   - 9e. Regions, publishing and the walks: region chunks (`region_refill`,
+     open and close, the saved cursors), the process-wide published
+     directory, heap ids, remote frees and orphans' lists, and the walks
+     the runtime needs (`next_slot`, `young_spans`, `region_spans`) as
+     Coil entries over the table.
+   - 9f. Engines without native code: compile-time code and wasm32 run
+     the strategy's entries from its MIR on the interpreter (the decision
+     of 2026-12-15; `--engine mir` and `coil debug` JIT them since 7c),
+     the Rust twins go, and `slab.rs` is deleted.
 10. **Buffers.** `alloc_bytes` / `realloc_bytes` / `free_bytes`; `RawBuf`
     replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
     in heap objects.

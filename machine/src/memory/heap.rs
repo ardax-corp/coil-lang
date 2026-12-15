@@ -185,12 +185,13 @@ pub struct Heap {
     runtime_allocs: u64,
     /// Array storage grown ([`Self::account_resize`]).
     array_grows: u64,
-    /// The program's strategy's `alloc`, compiled from Coil, which the
-    /// runtime's young allocations take their slots from
-    /// (`docs/internals/memory-in-coil.md`, step 7b), and the context it
-    /// runs on (a [`crate::native::NativeCtx`]'s words: its heap, counters
-    /// and cursors are this heap's). `None` without native code.
-    strategy_alloc: Option<crate::native::StrategyAllocFn>,
+    /// The program's strategy's entries, compiled from Coil: its `alloc`,
+    /// which the runtime's young allocations take their slots from
+    /// (`docs/internals/memory-in-coil.md`, step 7b), and the slab's
+    /// nursery `refill` (step 9a); and the context they run on (a
+    /// [`crate::native::NativeCtx`]'s words: its counters and cursors are
+    /// this heap's). Empty without native code.
+    strategy: crate::native::StrategyTable,
     strategy_ctx: Box<[u64]>,
     /// The live and resident bytes at the last release of empty chunks
     /// ([`Self::release_chunks_if_due`]).
@@ -306,7 +307,7 @@ impl Default for Heap {
             watch: false,
             runtime_allocs: 0,
             array_grows: 0,
-            strategy_alloc: None,
+            strategy: crate::native::StrategyTable::default(),
             strategy_ctx: Box::default(),
             release_live: 0,
             release_resident: 0,
@@ -458,7 +459,7 @@ impl Heap {
                     counted = true;
                     p
                 }
-                None => self.slab.alloc_young(layout),
+                None => self.young_slot(layout),
             },
             (0, ..) => self.slab.alloc(layout),
             (addr, l, was_young) if l == layout && was_young == young => {
@@ -472,7 +473,7 @@ impl Heap {
             // An offered slot lasts to the next allocation only.
             _ => {
                 self.drop_offered_slot();
-                if young { self.slab.alloc_young(layout) } else { self.slab.alloc(layout) }
+                if young { self.young_slot(layout) } else { self.slab.alloc(layout) }
             }
         };
         let header = if T::BORN == Born::Uncounted { self.counting.born_header } else { header_word(0) };
@@ -1350,18 +1351,64 @@ impl Heap {
         heap.counting.frees = self.counting.frees;
         heap.counting.resources_only = self.counting.resources_only;
         heap.counting.born_header = self.counting.born_header;
-        heap.set_strategy_alloc(self.strategy_alloc);
+        heap.set_strategy(self.strategy);
         heap.sync_free_gate();
         heap
     }
 
-    /// Take young slots from the program's strategy's compiled `alloc`
-    /// ([`crate::native::NativeCode::strategy_alloc`]); `None`: from the
+    /// Take young slots from the program's strategy's compiled entries
+    /// ([`crate::native::NativeCode::strategy`]); empty: from the Rust
     /// slab.
-    pub fn set_strategy_alloc(&mut self, f: Option<crate::native::StrategyAllocFn>) {
-        self.strategy_alloc = f;
-        if f.is_some() && self.strategy_ctx.is_empty() {
+    pub fn set_strategy(&mut self, table: crate::native::StrategyTable) {
+        self.strategy = table;
+        if (table.alloc.is_some() || table.refill.is_some()) && self.strategy_ctx.is_empty() {
             self.strategy_ctx = vec![0u64; crate::native::STRATEGY_CTX_WORDS].into_boxed_slice();
+        }
+    }
+
+    /// The strategy context's words for a call on this heap: its counters
+    /// and cursors (the cursors move as classes are made).
+    fn strategy_ctx_ptr(&mut self) -> *mut u64 {
+        let (counts, bumps) = self.inline_alloc_ptrs();
+        let ctx = &mut self.strategy_ctx;
+        ctx[crate::native::NATIVE_CTX_ALLOC_COUNTS as usize / 8] = counts as u64;
+        ctx[crate::native::NATIVE_CTX_ALLOC_BUMPS as usize / 8] = bumps as u64;
+        ctx.as_mut_ptr()
+    }
+
+    /// A young slot of `layout` from the slab, the strategy's (Coil)
+    /// `refill` taking the class's next chunk once the current one and the
+    /// freed slots are spent; the Rust slab's own refill without one.
+    #[inline]
+    fn young_slot(&mut self, layout: Layout) -> NonNull<u8> {
+        if let Some(p) = self.slab.alloc_young_fast(layout) {
+            return p;
+        }
+        self.young_refill(layout)
+    }
+
+    /// [`Self::young_slot`]'s refill.
+    #[inline(never)]
+    fn young_refill(&mut self, layout: Layout) -> NonNull<u8> {
+        let Some(f) = self.strategy.refill else {
+            return self.slab.alloc_young(layout);
+        };
+        let (slot, _) = super::slab::slot_dims(layout);
+        let class = self.slab.young_class(layout);
+        let ctx = self.strategy_ctx_ptr();
+        // SAFETY: the backend's entry for this ABI; the context names this
+        // heap's counters and cursors, which outlive the call.
+        let mut p = unsafe { f(ctx, class as i64, slot as i64) };
+        if p == 0 {
+            // No spare chunk: one more, then the strategy takes it.
+            self.slab.add_spare_chunk(class);
+            let ctx = self.strategy_ctx_ptr();
+            // SAFETY: as above.
+            p = unsafe { f(ctx, class as i64, slot as i64) };
+        }
+        match NonNull::new(p as usize as *mut u8) {
+            Some(p) => p,
+            None => self.slab.alloc_young(layout),
         }
     }
 
@@ -1371,18 +1418,14 @@ impl Heap {
     /// spent).
     #[inline]
     fn strategy_young_slot(&mut self, layout: Layout) -> Option<NonNull<u8>> {
-        let f = self.strategy_alloc?;
+        let f = self.strategy.alloc?;
         let (slot, _) = super::slab::slot_dims(layout);
         let class = self.slab.young_cursor(super::slab::Slab::class_of(layout))?;
-        let (counts, bumps) = self.inline_alloc_ptrs();
-        // The hook reads the counters and cursors only (the cursors move as
-        // classes are made).
-        let ctx = &mut self.strategy_ctx;
-        ctx[crate::native::NATIVE_CTX_ALLOC_COUNTS as usize / 8] = counts as u64;
-        ctx[crate::native::NATIVE_CTX_ALLOC_BUMPS as usize / 8] = bumps as u64;
+        // The hook reads the counters and cursors only.
+        let ctx = self.strategy_ctx_ptr();
         // SAFETY: the backend's entry for this ABI; the context names this
         // heap's counters and cursors, which outlive the call.
-        let p = unsafe { f(ctx.as_mut_ptr(), class as i64, slot as i64) };
+        let p = unsafe { f(ctx, class as i64, slot as i64) };
         NonNull::new(p as usize as *mut u8)
     }
 
@@ -5334,6 +5377,12 @@ pub fn layout_value(which: i64) -> i64 {
         l::HEAP_CLASS_PLAIN_LEN => HEAP_CLASS_PLAIN_LEN_OFFSET as i64,
         l::RECORD_TYPE_BASE => i64::from(common::RECORD_TYPE_ID_BASE),
         l::RECORD_TYPE_END => i64::from(common::RECORD_TYPE_ID_END),
+        l::BUMP_USED => std::mem::offset_of!(super::Bump, used) as i64,
+        l::BUMP_SPARE => std::mem::offset_of!(super::Bump, spare) as i64,
+        l::CHUNK_PTR => super::slab::CHUNK_PTR_OFFSET as i64,
+        l::CHUNK_LINK => super::slab::CHUNK_LINK_OFFSET as i64,
+        l::CHUNK_FIRST => super::slab::CHUNK_FIRST_OFFSET as i64,
+        l::CHUNK_END => super::slab::CHUNK_END_OFFSET as i64,
         _ => -1,
     }
 }

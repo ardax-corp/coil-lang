@@ -121,6 +121,14 @@ pub const MEM_REGION_MODULE: &str = "mem_region";
 /// The region's `alloc` hook ([`MEM_REGION_MODULE`]).
 pub const MEM_REGION_ALLOC: &str = "mem_region::alloc";
 
+/// Module path of the slab written in Coil
+/// (`docs/internals/memory-in-coil.md`, step 9): bodies native code
+/// compiles as the strategy's entries the runtime calls.
+pub const MEM_SLAB_MODULE: &str = "mem_slab";
+
+/// The slab's nursery refill ([`MEM_SLAB_MODULE`], step 9a).
+pub const MEM_SLAB_REFILL: &str = "mem_slab::refill";
+
 /// The hooks native code emits for a program under `memory`: the
 /// counting strategy's but under the arena. A strategy that counts
 /// nothing emits no count change and allocates through the counting
@@ -136,7 +144,7 @@ pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 5] {
 /// Whether `name` is a strategy's hook: a body native code emits in place
 /// and no body calls.
 pub fn is_memory_hook(name: &str) -> bool {
-    STACK_HOOKS.contains(&name) || MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC
+    STACK_HOOKS.contains(&name) || MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC || name == MEM_SLAB_REFILL
 }
 
 /// `src` with each `LAYOUT_<name>` written as `layout(index)`
@@ -197,6 +205,17 @@ pub fn mem_region_source() -> &'static str {
 /// Pseudo path of the embedded [`MEM_REGION_MODULE`].
 pub fn mem_region_module_path() -> PathBuf {
     PathBuf::from("<coil>/mem_region.coil")
+}
+
+/// Source of the embedded [`MEM_SLAB_MODULE`] ([`with_layout`]).
+pub fn mem_slab_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem_slab.coil")));
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`MEM_SLAB_MODULE`].
+pub fn mem_slab_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem_slab.coil")
 }
 
 /// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
@@ -406,13 +425,15 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(mem_gc_source())
     } else if path == mem_region_module_path() {
         Some(mem_region_source())
+    } else if path == mem_slab_module_path() {
+        Some(mem_slab_source())
     } else {
         None
     }
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 15] = [
+pub const EMBEDDED_MODULES: [&str; 16] = [
     MEM_MODULE,
     MACRO_MODULE,
     DERIVE_MODULE,
@@ -428,6 +449,7 @@ pub const EMBEDDED_MODULES: [&str; 15] = [
     MEM_ARENA_MODULE,
     MEM_GC_MODULE,
     MEM_REGION_MODULE,
+    MEM_SLAB_MODULE,
 ];
 
 /// Module path of an embedded pseudo path.
@@ -462,6 +484,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(MEM_GC_MODULE)
     } else if path == mem_region_module_path() {
         Some(MEM_REGION_MODULE)
+    } else if path == mem_slab_module_path() {
+        Some(MEM_SLAB_MODULE)
     } else {
         None
     }
@@ -508,6 +532,9 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == MEM_REGION_MODULE {
         return Some((mem_region_module_path(), MEM_REGION_MODULE));
+    }
+    if head == MEM_SLAB_MODULE {
+        return Some((mem_slab_module_path(), MEM_SLAB_MODULE));
     }
     (head == DERIVE_MODULE).then(|| (derive_module_path(), DERIVE_MODULE))
 }
@@ -1069,5 +1096,7 @@ mod mem_rc_tests {
         }
         let region = super::mem_region_source();
         assert!(!region.contains("LAYOUT_") && region.contains("fn alloc(int class"));
+        let slab = super::mem_slab_source();
+        assert!(!slab.contains("LAYOUT_") && slab.contains("fn refill(int class, int slot)"));
     }
 }

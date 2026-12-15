@@ -1,5 +1,5 @@
 //! The runtime hooks compile for the engines that interpret
-//! (`docs/internals/memory-in-coil.md`, step 7c), for each built-in
+//! (`docs/internals/memory-in-coil.md`, steps 7c, 9a and 11), for each built-in
 //! strategy.
 
 fn bodies(src: &str) -> Vec<compiler::native_mir::NativeBody> {

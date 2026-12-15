@@ -255,8 +255,20 @@ pub mod layout {
     pub const RECORD_TYPE_BASE: i64 = 46;
     /// `common::RECORD_TYPE_ID_END`.
     pub const RECORD_TYPE_END: i64 = 47;
+    /// Byte offsets in a nursery cursor of the heads of its class's lists
+    /// of chunks in use (the current one first) and of spare chunks: chunk
+    /// records, linked through [`CHUNK_LINK`], `0` when empty (step 9a).
+    pub const BUMP_USED: i64 = 48;
+    pub const BUMP_SPARE: i64 = 49;
+    /// Byte offsets in a chunk's record (in its slab's table): the chunk's
+    /// address, the next record of the list it is on, and (`u32`s, from
+    /// the chunk's start) its first slot and the end of its last slot.
+    pub const CHUNK_PTR: i64 = 50;
+    pub const CHUNK_LINK: i64 = 51;
+    pub const CHUNK_FIRST: i64 = 52;
+    pub const CHUNK_END: i64 = 53;
     /// The number of entries.
-    pub const ENTRIES: i64 = 48;
+    pub const ENTRIES: i64 = 54;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -308,5 +320,11 @@ pub mod layout {
         "HEAP_CLASS_PLAIN_LEN",
         "RECORD_TYPE_BASE",
         "RECORD_TYPE_END",
+        "BUMP_USED",
+        "BUMP_SPARE",
+        "CHUNK_PTR",
+        "CHUNK_LINK",
+        "CHUNK_FIRST",
+        "CHUNK_END",
     ];
 }
