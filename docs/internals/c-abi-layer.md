@@ -212,10 +212,11 @@ extern call cost.
 Answered 2026-12-15: **Cranelift everywhere** (compiled code direct, the
 interpreter on JIT-compiled stubs and thunks), no asm trampoline, no libffi.
 
-1. **AArch64 Linux in CI.** (a) A cell that runs `c_abi_cc` with
+1. **AArch64 Linux in CI** (not Intel Mac, which is x86-64 System V and
+   covered by the Linux x86-64 run; Apple Silicon is covered by `ci:macos`). (a) A cell that runs `c_abi_cc` with
    `aarch64-linux-gnu-gcc` under `qemu-aarch64`, and the FFI tests from an
    `aarch64-unknown-linux-musl` cross build under qemu *(recommended; no
    runner needed, the test already supports it)*; (b) rely on macOS arm64
    (`ci:macos`) and unit tests.
-2. **Classifier home.** `common::c_abi` as built *(recommended: `machine` and
-   `coil-native` both depend on `common`)*, or a new `coil-abi` crate.
+2. **Classifier home.** *Answered 2026-12-15:* `common::c_abi`, shared by
+   `machine` and `coil-native`.
