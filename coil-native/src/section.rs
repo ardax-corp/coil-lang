@@ -53,7 +53,8 @@ mod tests {
         assert_eq!(bodies[0].mir.params, body().mir.params);
 
         let program = crate::jit(&bodies, &back_pcs).expect("jit");
-        assert_eq!(program.entries.len(), 1);
+        // The strategy's allocation entry comes last.
+        assert_eq!(program.entries.iter().filter(|e| e.pc != machine::native::STRATEGY_ALLOC_PC).count(), 1);
         assert_eq!(program.entries[0].pc, 42);
         let mut ctx = NativeCtx::new(0);
         let marker = 0u8;
