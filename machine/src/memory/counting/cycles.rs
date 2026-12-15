@@ -75,9 +75,9 @@ impl Heap {
         struct Kids<'a>(&'a Heap, &'a mut Vec<Object>);
         impl SlotVisitor for Kids<'_> {
             fn word(&mut self, v: &Value, kind: u8) {
-                if (kind == common::WORD_POINTER || kind == common::WORD_UNKNOWN)
-                    && let Some(o) = self.0.rc_object(*v)
-                {
+                // A pointer word names a live object or nothing, which a
+                // range test and its header tell without a slot search.
+                if let Some(o) = self.0.rc_object_of_kind(*v, kind) {
                     self.1.push(o);
                 }
             }

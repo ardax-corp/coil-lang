@@ -1,4 +1,5 @@
 // @skip memory-arena checks that counts give memory back; an Arena program frees at heap end
+// @skip memory-gc checks that counts give memory back at once; a MarkSweep program frees at a collection, and a stale stack word may keep an object
 // A word whose last use is a push into a vector hands its owner to the
 // vector: the push counts nothing and the frame releases nothing after it.
 // The vector still frees what it holds, a word pushed twice or read after

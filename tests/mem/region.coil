@@ -1,4 +1,5 @@
 // @skip memory-arena about regions and strategy checks of a Counting program
+// @skip memory-gc about regions and strategy checks of a Counting program
 // `region { }` blocks (memory strategies, step 2): a region runs as a
 // block in place, and `#[memory(X)]` on it names the strategy it runs
 // under. Until the arena lands (plan step 4), a region's strategy is the

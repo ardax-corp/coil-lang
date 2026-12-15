@@ -3,10 +3,10 @@
 // instance of a class with a `drop`, a coroutine, a stream, a handle) are
 // counted: every other object is born with the immortal count, which
 // `retain` and `release` leave alone, and with the traced mark of its
-// header, which native code writes in its image. `alloc` bumps; the
-// collector's sweep gives back what no root reaches. A layout name (the
-// prefix, then a name of `common::memory_layout`) is the compiler's
-// `layout(index)`, which native code makes a constant.
+// header, which native code writes in its image. `alloc` bumps, or takes a
+// slot the collector's sweep gave back (what no root reached). A layout
+// name (the prefix, then a name of `common::memory_layout`) is the
+// compiler's `layout(index)`, which native code makes a constant.
 //
 // A word counts only when it names an object of this heap (or, in a
 // program that starts threads, of the heap that published its span): a
@@ -94,7 +94,8 @@ fn release(int s) {
 // A young object of size class `class` (a slot of `slot` bytes, `size` of
 // them counted as allocated): its slot's address, or 0 when native code's
 // helper allocates it instead (the gate is shut, the type has a `drop`, so
-// it is a counted resource, or the class's chunk is spent). `type_id` is an
+// it is a counted resource, or the class's chunk is spent and no slot was
+// given back). `type_id` is an
 // instance's type, -1 for any other object. Native code writes the
 // object's image in the slot, with the immortal count.
 #[no_alloc]
@@ -117,10 +118,26 @@ fn alloc(int class, int slot, int size, int type_id) -> int {
     let cursor = wrapping_add(bumps(), wrapping_mul(class, LAYOUT_BUMP_BYTES));
     let at = load64(wrapping_add(cursor, LAYOUT_BUMP_NEXT));
     let next = wrapping_add(at, slot);
-    if next > load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+    if next <= load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+        store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), next);
+        store64(
+            wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+            wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)), size),
+        );
+        store64(
+            wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+            wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
+        );
+        return at;
+    }
+    let free = load64(wrapping_add(cursor, LAYOUT_BUMP_FREE));
+    if free == 0 {
         return 0;
     }
-    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), next);
+    store64(
+        wrapping_add(cursor, LAYOUT_BUMP_FREE),
+        load64(wrapping_add(free, LAYOUT_BUMP_FREE_LINK)),
+    );
     store64(
         wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
         wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)), size),
@@ -129,5 +146,5 @@ fn alloc(int class, int slot, int size, int type_id) -> int {
         wrapping_add(counts, LAYOUT_COUNTS_LIVE),
         wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
     );
-    return at;
+    return free;
 }
