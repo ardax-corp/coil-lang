@@ -377,6 +377,40 @@ pub fn enum_free() -> EnumFree {
     })
 }
 
+/// How a strategy's Coil release frees a young instance whose fields are
+/// inline (`mem_rc::last` and `tree`): its nursery class, the bytes the
+/// heap counts for it, where its class `type_id` is, and its header word
+/// under [`StringFree::header_mask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InstanceFree {
+    pub class: u32,
+    pub size: u32,
+    pub type_id_at: u32,
+    pub header_want: u64,
+}
+
+/// The [`InstanceFree`] of this build.
+pub fn instance_free() -> InstanceFree {
+    static PROBED: std::sync::OnceLock<InstanceFree> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| {
+        // The release links a freed instance through the words an enum's
+        // `type_id` takes, which lie before its store.
+        assert!(enum_free().type_id_at + 4 <= product_slots().storage_at, "an enum's type word precedes its store");
+        let classes = inline_class_indices();
+        let obj = ObjInstance::with_type_id_and_fields(1, 2);
+        let data = std::mem::offset_of!(GcData<ObjInstance>, data);
+        let probe = GcHeader::new();
+        let at = |f: *const u8| 8 * (f as usize - std::ptr::from_ref(&probe) as usize);
+        let (kind, generation) = (at(probe.kind.as_ptr()), at(probe.generation.as_ptr()));
+        InstanceFree {
+            class: classes[1] as u32,
+            size: (PACED_HEADER_BYTES + obj.size()) as u32,
+            type_id_at: (data + off(&obj, &obj.type_id)) as u32,
+            header_want: (u64::from(KIND_INSTANCE) << kind) | (u64::from(GEN_YOUNG) << generation),
+        }
+    })
+}
+
 /// How native code allocates a short string inline (a slice of up to
 /// [`crate::memory::INLINE_MAX`] bytes, `string_slice_bytes`): the slot of
 /// a fresh young empty inline string from the string class's cursor, then
