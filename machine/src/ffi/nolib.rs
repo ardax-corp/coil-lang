@@ -1,4 +1,4 @@
-//! Stand-ins for libffi and libloading on targets without dynamic libraries
+//! Stand-ins for C calls and libloading on targets without dynamic libraries
 //! (wasm). Declaring an `extern` signature still works; loading a library or
 //! calling through FFI fails with [`FfiError::Unsupported`].
 
@@ -39,11 +39,10 @@ impl Library {
     }
 }
 
-/// Placeholder for a libffi CIF.
-pub struct Cif(());
-
+/// A declared C function (none here).
+#[derive(Clone)]
 pub struct PreparedCall {
-    pub cif: Cif,
+    pub addr: u64,
 }
 
 impl PreparedCall {
@@ -54,7 +53,7 @@ impl PreparedCall {
 
     /// No C function to call.
     pub fn at(&self, _addr: u64) -> PreparedCall {
-        PreparedCall { cif: Cif(()) }
+        PreparedCall { addr: 0 }
     }
 }
 
@@ -70,16 +69,7 @@ impl InvokeContext {
     }
 }
 
-pub fn prepare_cif(_sig: &FfiSignature, _layouts: &[CStructLayout]) -> Result<PreparedCall, FfiError> {
-    Err(unsupported())
-}
-
-pub fn prepare_variadic_cif(
-    _arg_types: &[FfiType],
-    _nfixed: usize,
-    _ret: FfiType,
-    _layouts: &[CStructLayout],
-) -> Result<Cif, FfiError> {
+pub fn prepare_call(_sig: &FfiSignature, _layouts: &[CStructLayout]) -> Result<PreparedCall, FfiError> {
     Err(unsupported())
 }
 
@@ -93,7 +83,7 @@ pub fn promote_variadic_arg_type(ty: FfiType) -> FfiType {
     }
 }
 
-pub fn prepare_cif_for_symbol(
+pub fn prepare_call_for_symbol(
     _sig: &FfiSignature,
     _library: &Library,
     _symbol: &str,
@@ -106,7 +96,7 @@ pub fn resolve_symbol(_library: &Library, _symbol: &str) -> Result<usize, FfiErr
     Err(unsupported())
 }
 
-pub fn invoke_via_libffi(
+pub fn invoke_extern(
     _prepared: &PreparedCall,
     _sig: &FfiSignature,
     _args: &[Value],
@@ -139,6 +129,11 @@ pub struct Lends(());
 
 /// No C calls here: nothing packs.
 pub fn pack_struct_lending(_heap: &mut Heap, _value: Value, _id: u32, _layouts: &[CStructLayout], _out: &mut [u8], _lends: &mut Lends) -> Result<(), FfiError> {
+    Err(FfiError::Unsupported("no C calls on this target".into()))
+}
+
+/// No C calls here: no string lists.
+pub fn strings_arg(_heap: &mut Heap, _val: &Value, _lends: &mut Lends) -> Result<u64, FfiError> {
     Err(FfiError::Unsupported("no C calls on this target".into()))
 }
 

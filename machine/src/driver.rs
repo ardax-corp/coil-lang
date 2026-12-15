@@ -181,12 +181,12 @@ pub(crate) struct Driver<'a> {
 }
 
 /// The FFI hook ([`crate::NativeStart::ffi`]): `FfiLoad`, `DeclareFFI`
-/// and `FfiInvoke` on the runtime, through libffi.
+/// and `FfiInvoke` on the runtime, through the native engine's call stubs.
 pub const FFI_HOOK: crate::native::MachineHostFn = Driver::run_ffi;
 
 /// The FFI hook of an AOT executable that links every library its program
 /// loads and calls each function directly: loads and declares from the
-/// executable's table of linked functions, with no libffi, `dload` or gate.
+/// executable's table of linked functions, with no `dload` or gate.
 pub const FFI_LINKED_HOOK: crate::native::MachineHostFn = Driver::run_ffi_linked;
 
 impl<'a> Driver<'a> {
@@ -914,7 +914,7 @@ impl<'a> Driver<'a> {
 
     /// [`NativeHost::ffi`]: the FFI hook this executable links
     /// ([`crate::start::linked_ffi`]). An AOT executable whose program has
-    /// no FFI links none, which leaves out libffi, `dload` and its gate.
+    /// no FFI links none, which leaves out `dload` and its gate.
     unsafe fn host_ffi(raw: *mut c_void, ctx: *mut NativeCtx, op: u64, operand: u64, args: &[Value], panicked: &mut bool) -> Option<u64> {
         match crate::start::linked_ffi() {
             // SAFETY: the caller's.
@@ -997,7 +997,7 @@ impl<'a> Driver<'a> {
             common::FFI_OP_DECLARE => d.rt.ffi_declare_linked(arg(0), arg(1)),
             common::FFI_OP_ADDR => d.rt.ffi_addr_linked(arg(0), arg(1)),
             _ => {
-                eprintln!("coil: this executable was linked without libffi, but its program made a call through it");
+                eprintln!("coil: this executable was linked for direct extern calls only, but its program made a call through the runtime");
                 std::process::exit(1)
             }
         };

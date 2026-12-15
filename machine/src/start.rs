@@ -29,7 +29,7 @@ pub struct NativeStart {
     pub host_natives: Vec<Arc<dyn crate::ffi::NativeFn>>,
     /// The FFI hook ([`crate::driver::FFI_HOOK`]), or `None` for an AOT
     /// executable whose program makes no FFI call: naming no default
-    /// here, as with `host_natives`, lets that link drop libffi, `dload`
+    /// here, as with `host_natives`, lets that link drop `dload`
     /// and its gate.
     pub ffi: Option<crate::native::MachineHostFn>,
 }

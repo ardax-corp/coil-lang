@@ -76,7 +76,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 |-------|------|
 | `parser` | Pratt parser and AST |
 | `compiler` | HM typechecker, HIR (optimizations, layout plan), MIR (HIR → SSA, passes, archive format), pipeline |
-| `machine` | Runtime: driver, heap (counts, cycle collector), tasks, reactor, FFI (libffi), host natives, the native ABI |
+| `machine` | Runtime: driver, heap (counts, cycle collector), tasks, reactor, FFI (calls through the native engine's Cranelift stubs), host natives, the native ABI |
 | `coil-native` | MIR to Cranelift, JIT and AOT objects |
 | `coil-mir-interp` | The MIR interpreter |
 | `coil-rt` | Runtime library an AOT executable links (`libcoil.a`) |

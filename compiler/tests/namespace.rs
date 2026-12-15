@@ -130,6 +130,8 @@ fn run_project_with_extra(project_root: &Path, entry: &Path, extra: &[PathBuf]) 
 
 /// Run `compiled` on the MIR interpreter and return what it printed.
 fn run_compiled(compiled: Compiled, pipeline: &Pipeline) -> String {
+    // Extern calls go through the native engine's call stubs.
+    coil_native::install_call_stubs();
     let debug = pipeline.program_debug_full();
     let pcs = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     let interp = coil_mir_interp::prepare(compiled.bodies, &pcs);

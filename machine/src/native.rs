@@ -3638,6 +3638,8 @@ pub const FFI_ARG_STRUCTS: u64 = 5;
 /// element tag, with `common::ffi::INTS_CONST` for a `readonly` one, in
 /// bits 16 to 31 of the kind.
 pub const FFI_ARG_INTS: u64 = 6;
+/// A `readonly Vec<string>` as `const char *const *` (#3272).
+pub const FFI_ARG_STRINGS: u64 = 7;
 /// [`FFI_ARG_STRUCTS`] flag: C gets a `const` pointer, nothing goes back.
 pub const FFI_STRUCTS_CONST: u64 = 1 << 9;
 /// [`FFI_ARG_STRUCTS`] flag: the word is one record passed by pointer
@@ -3692,6 +3694,7 @@ pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, wor
         FFI_ARG_BYTES => DirectPtr::Bytes,
         FFI_ARG_FLOATS32 => DirectPtr::Floats32,
         FFI_ARG_INTS => DirectPtr::Ints(((kind >> 16) & 0xFFFF) as u32),
+        FFI_ARG_STRINGS => DirectPtr::Strings,
         _ => DirectPtr::Ptr,
     };
     let lend = kind & FFI_ARG_SHARED == 0;
@@ -3955,8 +3958,7 @@ pub unsafe extern "C" fn coil_native_cb_fn(ctx: *mut NativeCtx, pc: u64, aux: u6
     }
     match crate::ffi::make_callback(std::ptr::null_mut(), key.0, key.1, run) {
         Ok(closure) => {
-            // Kept for the life of the process: C may hold it.
-            let closure = std::mem::ManuallyDrop::new(closure);
+            // A thunk lives for the process: C may hold it.
             let at = closure.code_ptr_usize();
             fns.get_or_insert_with(Fns::default).insert(key, at);
             at as u64

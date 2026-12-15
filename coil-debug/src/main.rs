@@ -90,6 +90,8 @@ fn parse_args(args: &[String]) -> Result<Option<Parsed>, String> {
 fn main() {
     coil_build_id::check_parent("coil-debug");
     comptime::install();
+    #[cfg(not(target_family = "wasm"))]
+    coil_native::install_call_stubs();
     let raw: Vec<String> = std::env::args().collect();
     match parse_args(&raw) {
         Ok(None) => print_command_help(command(), "coil-debug"),

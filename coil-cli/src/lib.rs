@@ -168,10 +168,6 @@ pub const FFI_LINK_LINKED: FfiLink = FfiLink { hook: machine::FFI_LINKED_HOOK, l
 
 /// [`FfiLink::lock`].
 fn native_lock_start(data: &[u8], trailer: PackageTrailer, search: &mut Vec<PathBuf>) -> Option<DloadGate> {
-    if let Err(msg) = machine::packaged_app_ffi_startup_check(trailer.uses_ffi()) {
-        eprintln!("error: {msg}");
-        exit(1);
-    }
     match read_embedded_native_lock(data, trailer) {
         Ok(Some(lock)) if !lock.entries.is_empty() => {
             if lock.os != std::env::consts::OS || lock.arch != std::env::consts::ARCH {
