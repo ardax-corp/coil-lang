@@ -689,6 +689,25 @@ host_natives! {
     /// nursery class `class` in a fresh chunk of the open region, which
     /// its cursor now bumps past; `0` when no region is open.
     289 "mem_region_refill" (2) HEAP_R, NO_CAP => MEM_REGION_REFILL_ID, MEM_REGION_REFILL_NATIVE;
+    /// `mem::os::map(len)` (archive 8.68): `len` bytes of zeroed,
+    /// readable and writable OS memory, page aligned; `0` when there is
+    /// none. The pages every memory strategy gets its memory from
+    /// (`docs/internals/memory-in-coil.md`, step 7); an embedding's chunk
+    /// allocator maps them when it set one.
+    290 "mem_os_map" (1) RAW_WRITE, NO_CAP, LEAF => MEM_OS_MAP_ID, MEM_OS_MAP_NATIVE;
+    /// `mem::os::unmap(addr, len)` (archive 8.68): give back what `map`
+    /// gave, with the same length.
+    291 "mem_os_unmap" (2) RAW_WRITE, NO_CAP, LEAF => MEM_OS_UNMAP_ID, MEM_OS_UNMAP_NATIVE;
+    /// `mem::os::release(addr, len)` (archive 8.68): give the pages of a
+    /// mapped range back but keep the range; it reads as zeros after.
+    292 "mem_os_release" (2) RAW_WRITE, NO_CAP, LEAF => MEM_OS_RELEASE_ID, MEM_OS_RELEASE_NATIVE;
+    /// `mem::os::protect(addr, len, access)` (archive 8.68): set the
+    /// access of mapped pages (`0` none, `1` read, `2` read and write);
+    /// whether it was done (not under an embedding's allocator, nor on
+    /// wasm).
+    293 "mem_os_protect" (3) RAW_WRITE, NO_CAP, LEAF => MEM_OS_PROTECT_ID, MEM_OS_PROTECT_NATIVE;
+    /// `mem::os::page_size()` (archive 8.68): the OS's page size.
+    294 "mem_os_page_size" (0) PURE, NO_CAP, LEAF => MEM_OS_PAGE_SIZE_ID, MEM_OS_PAGE_SIZE_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -832,7 +851,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 290);
+    assert!(HOST_NATIVES.len() == 295);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

@@ -1398,6 +1398,22 @@ impl Checker {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[int(), int()], int())
             }
+            "mem_os_map" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], int())
+            }
+            "mem_os_unmap" | "mem_os_release" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], unit_ty())
+            }
+            "mem_os_protect" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int(), int()], boolean())
+            }
+            "mem_os_page_size" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[], int())
+            }
             "ffi_f32_from_bits" => Ty::fun(&[int()], float()),
             "thread_buffer_new" | "thread_buffer_get" | "thread_buffer_set" | "thread_buffer_fill"
             | "thread_buffer_to_vec" | "thread_buffer_copy_from" => {

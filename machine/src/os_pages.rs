@@ -1,0 +1,368 @@
+//! OS memory: the pages every memory strategy gets its memory from
+//! (`docs/internals/memory-in-coil.md`, step 7). The core runtime keeps
+//! this and the object layouts; the rest of memory is the strategy's.
+//! `mem::os` exposes it to Coil, and the slab maps its chunks through it.
+//!
+//! An embedding that set its own chunk allocator (`coil_set_chunk_allocator`)
+//! gets every mapping: its `map` must give zeroed memory aligned to 4096.
+
+use std::alloc::Layout;
+
+/// The host's own allocator for heap memory (an embedding,
+/// `coil_set_chunk_allocator`): `map(len, user)` returns `len` zeroed bytes
+/// aligned to 4096, or null; `unmap(ptr, len, user)` takes them back.
+#[derive(Clone, Copy)]
+pub struct ChunkAllocator {
+    pub map: unsafe extern "C" fn(len: usize, user: *mut std::ffi::c_void) -> *mut u8,
+    pub unmap: unsafe extern "C" fn(ptr: *mut u8, len: usize, user: *mut std::ffi::c_void),
+    pub user: *mut std::ffi::c_void,
+}
+
+// SAFETY: the host promises its functions may be called from any thread.
+unsafe impl Send for ChunkAllocator {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for ChunkAllocator {}
+
+static CHUNK_ALLOCATOR: std::sync::OnceLock<ChunkAllocator> = std::sync::OnceLock::new();
+/// Memory was mapped: too late to change the allocator.
+static MAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Map heap memory with `a` from now on; false once anything was mapped,
+/// or an allocator was set already (memory must go back where it came
+/// from).
+pub fn set_chunk_allocator(a: ChunkAllocator) -> bool {
+    !MAPPED.load(std::sync::atomic::Ordering::Acquire) && CHUNK_ALLOCATOR.set(a).is_ok()
+}
+
+/// Whether an embedding's allocator maps the memory: page protection and
+/// release are then not the OS's to do.
+pub fn host_allocator() -> bool {
+    CHUNK_ALLOCATOR.get().is_some()
+}
+
+/// The OS's page size (4096 where it cannot be asked).
+pub fn page_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(os::page_size)
+}
+
+/// `len` bytes of zeroed, readable and writable memory, aligned to the page
+/// size (to 4096 under an embedding's allocator); null when there is none
+/// to be had. `len` is rounded up to whole pages by the OS.
+pub fn try_map(len: usize) -> *mut u8 {
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    MAPPED.store(true, std::sync::atomic::Ordering::Release);
+    match CHUNK_ALLOCATOR.get() {
+        // SAFETY: the host's allocator, as it promised.
+        Some(a) => unsafe { (a.map)(len, a.user) },
+        None => os::map(len),
+    }
+}
+
+/// [`try_map`] for memory the runtime cannot run without (a heap chunk):
+/// says why and aborts when there is none.
+pub fn map(len: usize) -> *mut u8 {
+    let ptr = try_map(len);
+    if ptr.is_null() {
+        if host_allocator() {
+            eprintln!("coil: the host's allocator gave no {len}-byte heap chunk");
+        } else {
+            // Say why before the abort: `memory allocation of 65536 bytes
+            // failed` alone does not tell an exhausted map count from
+            // exhausted memory (coil-lang#804).
+            let err = std::io::Error::last_os_error();
+            eprintln!("coil: mmap of a {len}-byte heap chunk failed: {err}{}", os::process_memory_note());
+        }
+        std::alloc::handle_alloc_error(Layout::from_size_align(len.max(1), 4096).expect("layout"));
+    }
+    ptr
+}
+
+/// Give back `len` bytes at `ptr`.
+///
+/// # Safety
+///
+/// [`map`] or [`try_map`] gave `ptr` with that length, and nothing uses it
+/// after.
+pub unsafe fn unmap(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    match CHUNK_ALLOCATOR.get() {
+        // SAFETY: `ptr` came from this allocator's `map`.
+        Some(a) => unsafe { (a.unmap)(ptr, len, a.user) },
+        None => os::unmap(ptr, len),
+    }
+}
+
+/// Give the pages of `len` bytes at `ptr` (a range of mapped memory) back
+/// while keeping the range: they read as zeros after (the host's are
+/// zeroed in place).
+///
+/// # Safety
+///
+/// `ptr .. ptr + len` lies in memory [`map`] gave, and nothing needs what it
+/// holds.
+pub unsafe fn release(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    if host_allocator() {
+        // SAFETY: a range of mapped memory, as the caller promised.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    } else {
+        os::release(ptr, len);
+    }
+}
+
+/// Access a [`protect`] grants: none (a guard page), read, or read and
+/// write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    None,
+    Read,
+    ReadWrite,
+}
+
+impl Access {
+    /// `mem::os::protect`'s number: 0 none, 1 read, 2 read and write.
+    pub fn from_code(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::None),
+            1 => Some(Self::Read),
+            2 => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+}
+
+/// Set the access of the pages of `len` bytes at `ptr` (page aligned,
+/// mapped). False when it cannot be done here (an embedding's allocator,
+/// or a target without page protection).
+pub fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
+    if ptr.is_null() || len == 0 || host_allocator() || !(ptr as usize).is_multiple_of(page_size()) {
+        return false;
+    }
+    os::protect(ptr, len, access)
+}
+
+#[cfg(unix)]
+mod os {
+    use super::Access;
+
+    pub(super) fn page_size() -> usize {
+        // SAFETY: a plain query.
+        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(n).ok().filter(|&n| n > 0).unwrap_or(4096)
+    }
+
+    pub(super) fn map(len: usize) -> *mut u8 {
+        // SAFETY: an anonymous private mapping names no existing memory.
+        let ptr = unsafe {
+            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        if ptr == libc::MAP_FAILED { std::ptr::null_mut() } else { ptr.cast() }
+    }
+
+    pub(super) fn unmap(ptr: *mut u8, len: usize) {
+        // SAFETY: a mapping of ours, as the caller promised.
+        unsafe {
+            libc::munmap(ptr.cast(), len);
+        }
+    }
+
+    pub(super) fn release(ptr: *mut u8, len: usize) {
+        // SAFETY: a range of a mapping of ours; private anonymous pages read
+        // as zeros after.
+        unsafe {
+            libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED);
+        }
+    }
+
+    pub(super) fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
+        let prot = match access {
+            Access::None => libc::PROT_NONE,
+            Access::Read => libc::PROT_READ,
+            Access::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+        };
+        // SAFETY: pages of a mapping of ours.
+        unsafe { libc::mprotect(ptr.cast(), len, prot) == 0 }
+    }
+
+    /// The process's mapped and resident size and its mapping count, where
+    /// `/proc` has them.
+    pub(super) fn process_memory_note() -> String {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|| "?".to_string())
+        };
+        let maps = std::fs::read_to_string("/proc/self/maps").map_or(0, |m| m.lines().count());
+        if status.is_empty() {
+            return String::new();
+        }
+        format!(" (VmSize {}, VmRSS {}, {maps} mappings)", field("VmSize:"), field("VmRSS:"))
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use super::Access;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_DECOMMIT: u32 = 0x4000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    #[repr(C)]
+    struct SystemInfo {
+        processor_architecture: u16,
+        reserved: u16,
+        page_size: u32,
+        minimum_application_address: *mut u8,
+        maximum_application_address: *mut u8,
+        active_processor_mask: usize,
+        number_of_processors: u32,
+        processor_type: u32,
+        allocation_granularity: u32,
+        processor_level: u16,
+        processor_revision: u16,
+    }
+
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+        fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+        fn VirtualProtect(addr: *mut u8, size: usize, protect: u32, old: *mut u32) -> i32;
+        fn GetSystemInfo(info: *mut SystemInfo);
+    }
+
+    pub(super) fn page_size() -> usize {
+        let mut info = std::mem::MaybeUninit::<SystemInfo>::zeroed();
+        // SAFETY: the call fills the struct.
+        unsafe { GetSystemInfo(info.as_mut_ptr()) };
+        // SAFETY: filled above.
+        let n = unsafe { info.assume_init() }.page_size as usize;
+        if n == 0 { 4096 } else { n }
+    }
+
+    pub(super) fn map(len: usize) -> *mut u8 {
+        // SAFETY: a fresh reservation names no existing memory; committed
+        // pages read as zeros.
+        unsafe { VirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
+    }
+
+    pub(super) fn unmap(ptr: *mut u8, _len: usize) {
+        // SAFETY: the base of a reservation of ours.
+        unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+    }
+
+    pub(super) fn release(ptr: *mut u8, len: usize) {
+        // Decommit then commit again: the pages go back and read as zeros.
+        // SAFETY: a range of a reservation of ours.
+        unsafe {
+            VirtualFree(ptr, len, MEM_DECOMMIT);
+            VirtualAlloc(ptr, len, MEM_COMMIT, PAGE_READWRITE);
+        }
+    }
+
+    pub(super) fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
+        let p = match access {
+            Access::None => PAGE_NOACCESS,
+            Access::Read => PAGE_READONLY,
+            Access::ReadWrite => PAGE_READWRITE,
+        };
+        let mut old = 0u32;
+        // SAFETY: pages of a reservation of ours.
+        unsafe { VirtualProtect(ptr, len, p, &mut old) != 0 }
+    }
+
+    pub(super) fn process_memory_note() -> String {
+        String::new()
+    }
+}
+
+/// No OS pages (wasm): the allocator's zeroed memory, never given back
+/// before it is unmapped.
+#[cfg(not(any(unix, windows)))]
+mod os {
+    use super::Access;
+    use std::alloc::Layout;
+
+    pub(super) fn page_size() -> usize {
+        65536
+    }
+
+    fn layout(len: usize) -> Layout {
+        Layout::from_size_align(len, 4096).expect("layout")
+    }
+
+    pub(super) fn map(len: usize) -> *mut u8 {
+        // SAFETY: a non-zero size (the caller checked).
+        unsafe { std::alloc::alloc_zeroed(layout(len)) }
+    }
+
+    pub(super) fn unmap(ptr: *mut u8, len: usize) {
+        // SAFETY: allocated by `map` with this length.
+        unsafe { std::alloc::dealloc(ptr, layout(len)) };
+    }
+
+    pub(super) fn release(ptr: *mut u8, len: usize) {
+        // SAFETY: a range of memory `map` gave.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    }
+
+    pub(super) fn protect(_ptr: *mut u8, _len: usize, _access: Access) -> bool {
+        false
+    }
+
+    pub(super) fn process_memory_note() -> String {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_zeroed_pages_releases_and_unmaps_them() {
+        let page = page_size();
+        assert!(page.is_power_of_two());
+        let len = 4 * page;
+        let p = try_map(len);
+        assert!(!p.is_null());
+        assert_eq!(p as usize % page, 0);
+        // SAFETY: `len` mapped bytes.
+        let s = unsafe { std::slice::from_raw_parts_mut(p, len) };
+        assert!(s.iter().all(|&b| b == 0));
+        s[page + 7] = 9;
+        // SAFETY: mapped above.
+        unsafe { release(p, len) };
+        // SAFETY: released pages stay mapped and read as zeros.
+        assert_eq!(unsafe { *p.add(page + 7) }, 0);
+        // SAFETY: mapped above with this length.
+        unsafe { unmap(p, len) };
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn protects_a_page() {
+        let page = page_size();
+        let p = try_map(2 * page);
+        assert!(protect(p, page, Access::Read));
+        assert!(protect(p, page, Access::ReadWrite));
+        // SAFETY: writable again.
+        unsafe { *p = 1 };
+        assert!(!protect(p.wrapping_add(1), page, Access::None), "unaligned");
+        // SAFETY: mapped above with this length.
+        unsafe { unmap(p, 2 * page) };
+    }
+}

@@ -25,6 +25,7 @@ pub mod atomics;
 pub mod c_strings;
 pub mod float_bits;
 pub mod num_ops;
+pub mod os_pages;
 pub mod raw_mem;
 pub mod fs;
 pub mod gc_handles;
@@ -73,6 +74,7 @@ pub use host_natives::{
     build_standard_host_natives, AotHostGroup, core_host_groups, HostPush, host_group_of, host_group_spans,
 };
 pub use memory::*;
+pub use os_pages::{ChunkAllocator, set_chunk_allocator};
 pub use packed_la::{
     PACKED_DOT, PACKED_MATMUL, PACKED_MATRIX_NEG, PACKED_MATRIX_ZIP, PACKED_VEC_ARITH, packed_dot,
     packed_matmul, packed_matrix_neg, packed_matrix_zip, packed_vec_arith,
