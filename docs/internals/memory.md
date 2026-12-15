@@ -287,6 +287,14 @@ freed young slot goes on its class's intrusive free list. `promote_young` (`memo
 moves the young chunks to the old space where nothing may allocate young (the frozen arena of
 `thread::Shared`). The name is historical: nothing is collected young.
 
+A young class's chunks in use and its spare chunks are lists linked through the chunk table's
+records, headed in the class's cursor (`Bump::used`, `Bump::spare`). When a class's chunk and freed
+slots are spent, the runtime calls the slab's `refill`, written in Coil (`mem_slab.coil`, compiled
+as the strategy entry `coil_strategy_refill`): it moves the next spare chunk to the used list and
+points the cursor at it; with none spare the runtime adds one first. Engines without native code
+(compile-time code, wasm32) run its Rust twin (`Slab::young_refill`). `memory-in-coil.md`, step 9,
+moves the rest of the slab the same way.
+
 A dropped heap (a finished job's, or an orphan once it is reaped) gives its chunks and its chunk
 directory's levels back to a bounded process-wide stock (`mod reuse` in `slab.rs`: 256 chunks,
 32 levels), which the next heap takes from before it maps new ones. A heap that took job heaps
