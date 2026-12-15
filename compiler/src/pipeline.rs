@@ -172,7 +172,7 @@ pub struct Pipeline {
     /// `--memory`: the strategy the program's bodies are compiled for.
     memory: common::MemoryStrategy,
     /// Qualified strategy type, independent of the runtime policy it uses.
-    strategy_type: Option<String>,
+    registered_strategy: Option<(String, String)>,
     memory_options: common::MemoryOptions,
     /// `--memory` as given ([`Self::set_memory`]): `#[memory(...)]` on the
     /// entry module's `fn main` may name the same strategy, no other.
@@ -681,7 +681,7 @@ impl Pipeline {
             hir_inline: None,
             early_free: None,
             memory: common::MemoryStrategy::Counting,
-            strategy_type: None,
+            registered_strategy: None,
             memory_options: Default::default(),
             memory_flag: None,
             extra_dload_grants: Vec::new(),
@@ -775,7 +775,7 @@ impl Pipeline {
         // reached from the entry. Never share names across test files.
         let mut registry = HashMap::new();
         let mut attr = None;
-        self.strategy_type = None;
+        self.registered_strategy = None;
         for item in &self.worklist {
             let path = &item.file;
             let Some(ast) = self.ast_cache.get(path).and_then(|c| c.ast()) else { continue };
@@ -809,6 +809,17 @@ impl Pipeline {
                 }
             }
         }
+        // Project manifests can use the class name. Prefer explicit
+        // registrations and resolve types by their full module path only.
+        let flag = self.memory_flag.as_deref().map(|name| {
+            if registry.contains_key(name) || MemoryStrategy::parse(name).is_ok() {
+                return name;
+            }
+            if let Ok(policy) = MemoryStrategy::from_type_name(name) {
+                return policy.name();
+            }
+            registry.iter().find_map(|(&key, (_, ty, _, _))| (ty == name).then_some(key)).unwrap_or(name)
+        });
         let mut selected = None;
         if let Some((name, span, _)) = attr {
             let ast = self.ast_cache.get(entry).and_then(|c| c.ast());
@@ -827,7 +838,7 @@ impl Pipeline {
                     }
                 }
             }
-            if let (Some(key), Some(flag)) = (selected, self.memory_flag.as_deref())
+            if let (Some(key), Some(flag)) = (selected, flag)
                 && flag != key
             {
                 let text = format!("the selected strategy `{name}` disagrees with `--memory {flag}`");
@@ -836,7 +847,7 @@ impl Pipeline {
                 errors.push((entry.to_owned(), msg));
             }
         }
-        let key = selected.or(self.memory_flag.as_deref()).unwrap_or("rc");
+        let key = selected.or(flag).unwrap_or("rc");
         let range = attr.map_or(0..0, |(_, span, _)| span.into_range());
         let memory = match registry.get(key) {
             Some((module, qualified, _, reg)) => {
@@ -844,7 +855,7 @@ impl Pipeline {
                     let text = format!("allocator `{key}` ({qualified}) requires `--allow-memory`");
                     errors.push((entry.to_owned(), Message::error(ErrorCode::HostCapDenied, text, range.clone())));
                 }
-                self.strategy_type = Some(qualified.clone());
+                self.registered_strategy = Some((qualified.clone(), key.to_owned()));
                 reg.policy
             }
             None => MemoryStrategy::parse(key).unwrap_or_else(|text| {
@@ -2348,6 +2359,11 @@ impl Pipeline {
         self.memory
     }
 
+    /// The selected user strategy's qualified type and registration key.
+    pub fn registered_strategy(&self) -> Option<&(String, String)> {
+        self.registered_strategy.as_ref()
+    }
+
     pub fn memory_options(&self) -> common::MemoryOptions {
         self.memory_options
     }
@@ -2466,7 +2482,7 @@ impl Pipeline {
             fn_locals: Vec::new(),
             memory: self.memory.code(),
             memory_options: self.memory_options,
-            strategy_type: self.strategy_type.clone().unwrap_or_else(|| format!("mem::{}", self.memory.type_name())),
+            strategy_type: self.registered_strategy.as_ref().map(|(ty, _)| ty.clone()).unwrap_or_else(|| format!("mem::{}", self.memory.type_name())),
         };
         program.set_debug(debug, self.debug_level());
         program

@@ -417,12 +417,14 @@ fn allocator_flag_selects_a_global_name_without_importing_the_class() {
     std::fs::write(dir.join("policy.coil"), definition.replace("use io::sync::println;", "")).unwrap();
     std::fs::write(&file, format!("mod policy;\nuse io::sync::println;\n{main}")).unwrap();
     let archive = file.with_extension("ccoil");
-    ok(coil(&["compile".as_ref(), "--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(),
-        "--memory".as_ref(), "batch".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), "select global allocator");
-    let bytes = std::fs::read(&archive).unwrap();
-    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
-    assert_eq!(loaded.memory, compiler::MemoryStrategy::Arena);
-    assert_eq!(loaded.strategy_type, "policy::Batch");
+    for selection in ["batch", "policy::Batch"] {
+        ok(coil(&["compile".as_ref(), "--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(),
+            "--memory".as_ref(), selection.as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), "select global allocator");
+        let bytes = std::fs::read(&archive).unwrap();
+        let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+        assert_eq!(loaded.memory, compiler::MemoryStrategy::Arena);
+        assert_eq!(loaded.strategy_type, "policy::Batch");
+    }
 }
 
 #[test]
