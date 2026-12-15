@@ -11,6 +11,7 @@
 // A word counts only when it names an object of this heap (or, in a
 // program that starts threads, of the heap that published its span): a
 // tagged word, a function's code offset or a static's address does not.
+use mem::os::{map, unmap, page_size, protect};
 use mem::raw::heap;
 use mem::raw::layout;
 use mem::raw::shares;
@@ -146,4 +147,26 @@ fn alloc(int class, int slot, int size, int type_id) -> int {
         wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
     );
     return free;
+}
+
+// Shared by all built-in strategies. The caller supplies a page-rounded
+// usable size. Return the low address, including the guard in the mapping.
+#[no_alloc]
+fn stack(int size) -> int {
+    let page = page_size();
+    let len = wrapping_add(size, page);
+    let addr = map(len);
+    if addr == 0 {
+        return 0;
+    }
+    if !protect(addr, page, 0) {
+        unmap(addr, len);
+        return 0;
+    }
+    return addr;
+}
+
+#[no_alloc]
+fn free_stack(int addr, int size) {
+    unmap(addr, wrapping_add(size, page_size()));
 }

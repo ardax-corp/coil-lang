@@ -163,9 +163,9 @@ fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBo
         return (!code.is_empty()).then(|| Arc::new(code));
     }
     if engine == Engine::Mir || cfg!(target_family = "wasm") {
-        // The strategy's `alloc` runs compiled under the interpreter too.
+        // The strategy's hooks run compiled under the interpreter too.
         #[cfg(not(target_family = "wasm"))]
-        let strategy = coil_native::strategy_entry(&bodies);
+        let strategy = coil_native::strategy_entries(&bodies);
         #[allow(unused_mut)]
         let mut program = coil_mir_interp::prepare(bodies, &pcs);
         #[cfg(not(target_family = "wasm"))]

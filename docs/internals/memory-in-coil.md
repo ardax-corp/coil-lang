@@ -166,6 +166,9 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
     replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
     in heap objects.
 11. **Stacks.** `stack` / `free_stack` through corosensei's `Stack` trait.
+    - The built-ins share Coil hooks for guarded task, generator and deep
+      stacks. Pools keep the owning program alive through the last unmap.
+      A failed guard releases the mapping. Windows commits pages on demand.
 12. **`mem::Strategy` public.** The `#[lang(memory_strategy)]` trait, the
     built-ins as `impl`s, `#[memory(MyStrategy)]` for a program's own type,
     the shape check (E04xx), capabilities folded at compile time, the

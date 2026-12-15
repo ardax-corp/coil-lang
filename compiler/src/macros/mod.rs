@@ -84,6 +84,9 @@ pub const MEM_RC_MODULE: &str = "mem_rc";
 /// a decrement's, then a young object's allocation.
 pub const MEM_RC_HOOKS: [&str; 3] = ["mem_rc::retain", "mem_rc::release", "mem_rc::alloc"];
 
+/// Stack hooks shared by all built-in strategies.
+pub const STACK_HOOKS: [&str; 2] = ["mem_rc::stack", "mem_rc::free_stack"];
+
 /// Module path of the arena strategy's inline hooks (step 4a): the
 /// counting strategy's `retain` and `release`, and an `alloc` that only
 /// bumps.
@@ -124,7 +127,7 @@ pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 3] {
 /// Whether `name` is a strategy's hook: a body native code emits in place
 /// and no body calls.
 pub fn is_memory_hook(name: &str) -> bool {
-    MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC
+    STACK_HOOKS.contains(&name) || MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC
 }
 
 /// `src` with each `LAYOUT_<name>` written as `layout(index)`
