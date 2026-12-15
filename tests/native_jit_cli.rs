@@ -1030,14 +1030,16 @@ fn a_struct_passed_on_the_stack_while_heap_words_are_live() {
 /// AArch64 registers ran out (and a `double` aggregate after the vector
 /// ones), with a struct result through `x8`; sized integers past the
 /// registers, which Apple arm64 packs at their own size; and an x86-64
-/// System V variadic call that takes every register. Native and MIR
-/// engines both.
+/// System V variadic call that takes every register. And a struct with a
+/// `string` field. Native and MIR engines both.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn calls_placed_word_by_word_from_the_plan() {
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-image", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let c = "#include <stdarg.h>\n#include <stdint.h>\n\
+    let c = "#include <stdarg.h>\n#include <stdint.h>\n#include <string.h>\n\
+        typedef struct { const char *name; int64_t n; } Named;\n\
+        int64_t named_len(Named s) { return (int64_t)strlen(s.name) * 100 + s.n; }\n\
         typedef struct { int64_t x, y; } Pair;\n\
         typedef struct { double a, b, c; } Vec3;\n\
         typedef struct { int64_t a, b, c; } Big;\n\
@@ -1067,12 +1069,14 @@ fn calls_placed_word_by_word_from_the_plan() {
             "{HEADER}extern struct Pair {{\n    x: int,\n    y: int,\n}};\n\
              extern struct Vec3 {{\n    a: float,\n    b: float,\n    c: float,\n}};\n\
              extern struct Big {{\n    a: int,\n    b: int,\n    c: int,\n}};\n\
+             extern struct Named {{\n    name: string,\n    n: int,\n}};\n\
              extern \"calls\" {{\n\
                  fn pair_late(int a1, int a2, int a3, int a4, int a5, int a6, int a7, Pair p, int z) -> int;\n\
                  fn vec_late(float d1, float d2, float d3, float d4, float d5, float d6, float d7, Vec3 v, float w) -> float;\n\
                  fn big_late(int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, Pair p) -> Big;\n\
                  fn i32_late(int32 a1, int32 a2, int32 a3, int32 a4, int32 a5, int32 a6, int32 a7, int32 a8, int32 a9, int8 a10, int32 a11) -> int;\n\
                  fn va_all(int a, int b, int c, int d, int e, ...) -> float;\n\
+                 fn named_len(Named s) -> int;\n\
              }}\n\
              fn main() {{\n\
                  let _ = println(format(\"%i\", pair_late(1, 2, 3, 4, 5, 6, 7, {{ x: 8, y: 9 }}, 3)));\n\
@@ -1081,13 +1085,14 @@ fn calls_placed_word_by_word_from_the_plan() {
                  let _ = println(format(\"%i %i %i\", b.a, b.b, b.c));\n\
                  let _ = println(format(\"%i\", i32_late(1, 2, 3, 4, 5, 6, 7, 8, -2, -3, 4)));\n\
                  let _ = println(format(\"%f\", va_all(1, 2, 3, 4, 5, 6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 7, 8)));\n\
+                 let _ = println(format(\"%i\", named_len({{ name: \"abc\", n: 4 }})));\n\
              }}\n"
         ),
     )
     .expect("write source");
     // 28 + 800 + 9000 + 30000; 28 + 100 + 2000 + 30000 + 400000; 1 + 8;
     // 36 - 200 - 3000 + 40000; 21 + (2 + .. + 10) + 7000 + 80000.
-    let want = "39828\n432128.0\n9 5 6\n36836\n87075.0\n";
+    let want = "39828\n432128.0\n9 5 6\n36836\n87075.0\n304\n";
     for native in [true, false] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "calls", "--dload-trusted", "calls", "--ffi-search-path"]).arg(&dir);
