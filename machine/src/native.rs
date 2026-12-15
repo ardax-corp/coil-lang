@@ -757,6 +757,22 @@ pub const NATIVE_STACK_GUARD: u64 = 128 * 1024;
 /// panics.
 pub type NativeEntryFn = unsafe extern "C" fn(ctx: *mut NativeCtx, args: *const u64) -> u64;
 
+/// The program's strategy's `alloc` as a function the runtime calls
+/// (`docs/internals/memory-in-coil.md`, step 7b): `(ctx, class, slot) ->
+/// addr`, `0` to allocate another way; it counts the object live, not its
+/// bytes, and leaves a type's `drop` to the caller. `ctx` points at a
+/// context of [`NativeCtx`]'s layout whose heap, counters and cursors are
+/// the allocating heap's ([`crate::memory::Heap::set_strategy_alloc`]).
+pub type StrategyAllocFn = unsafe extern "C" fn(ctx: *mut u64, class: i64, slot: i64) -> i64;
+
+/// The pc of the pseudo entry that carries [`StrategyAllocFn`] through the
+/// code's entry tables (JIT, code image and AOT alike): no body has it, and
+/// [`NativeCode::new`] takes it out of the entries.
+pub const STRATEGY_ALLOC_PC: u32 = u32::MAX;
+
+/// Words of a strategy call's context ([`StrategyAllocFn`]).
+pub const STRATEGY_CTX_WORDS: usize = std::mem::size_of::<NativeCtx>().div_ceil(8);
+
 /// One compiled function.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeEntry {
@@ -880,11 +896,19 @@ pub struct NativeCode {
     complete: bool,
     /// What [`NativeEntry::data`] points into, kept for as long as the code.
     keep: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// The program's strategy's `alloc` (the [`STRATEGY_ALLOC_PC`] entry).
+    strategy_alloc: Option<StrategyAllocFn>,
 }
 
 impl NativeCode {
     /// `sites` are the panic sites the code names.
-    pub fn new(entries: Vec<NativeEntry>, sites: Vec<NativeSite>) -> Self {
+    pub fn new(mut entries: Vec<NativeEntry>, sites: Vec<NativeSite>) -> Self {
+        let strategy_alloc = entries.iter().position(|e| e.pc == STRATEGY_ALLOC_PC).map(|k| {
+            let e = entries.swap_remove(k);
+            // SAFETY: the backend gave the entry this ABI
+            // (`define_strategy_entries`).
+            unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(e.entry) }
+        });
         let code_len = entries.iter().map(|e| e.pc as usize + 1).max().unwrap_or(0);
         let mut by_pc = vec![0u32; code_len];
         let mut kept = Vec::with_capacity(entries.len());
@@ -901,7 +925,12 @@ impl NativeCode {
                 fast[e.pc as usize] = word | (u64::from(e.arity) << FAST_ARITY_SHIFT);
             }
         }
-        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None }
+        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None, strategy_alloc }
+    }
+
+    /// The program's strategy's `alloc`, for the runtime's allocations.
+    pub fn strategy_alloc(&self) -> Option<StrategyAllocFn> {
+        self.strategy_alloc
     }
 
     /// The code, keeping `owner` alive with it: an engine's entries point

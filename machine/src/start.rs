@@ -98,6 +98,7 @@ pub(crate) fn prepare(program: Arc<ThreadProgram>, start: NativeStart) -> Option
     let mut rt = runtime_for(&program, start);
     // The main heap: it outlives the threads `finish` joins.
     rt.heap.get_mut().set_lives_for_program();
+    rt.heap.get_mut().set_strategy_alloc(native.strategy_alloc());
     rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
     let driver_program = DriverProgram {
         startup: Arc::clone(&program.startup),

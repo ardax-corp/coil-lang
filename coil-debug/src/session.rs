@@ -400,7 +400,13 @@ impl DebugSession {
         let launch = Launch::new(&pipeline, &artifacts, &entry_path);
         let mir_text = bodies.iter().map(|b| (b.name.clone(), b.mir.to_string())).collect();
         let pcs = launch.program.debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-        let debug_program = coil_mir_interp::debug::prepare_debug(bodies, &pcs);
+        // The strategy's `alloc` runs compiled under the debugger too.
+        #[cfg(not(target_family = "wasm"))]
+        let strategy = coil_native::strategy_entry(&bodies);
+        #[allow(unused_mut)]
+        let mut debug_program = coil_mir_interp::debug::prepare_debug(bodies, &pcs);
+        #[cfg(not(target_family = "wasm"))]
+        debug_program.program.entries.extend(strategy);
         let launch = launch.with_code(debug_program.program, 0);
         number_ops(&mut artifacts, debug_program.locs, &debug_program.entries);
         let op_lines = op_lines(&artifacts.debug, Some(&base_dir));

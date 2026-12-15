@@ -137,6 +137,23 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      the embedding's chunk allocator moved there, and the slab maps its
      chunks through it. Windows maps with `VirtualAlloc`, as the slab's
      chunks now do too (they were `alloc_zeroed`).
+   - 7b. Done: the backend compiles the program's `alloc` hook a second
+     time as `coil_strategy_alloc(ctx, class, slot) -> addr` (C convention,
+     context in an argument, carried through the JIT, code image and AOT
+     entry tables as a pseudo entry), and `Heap::alloc` takes the runtime's
+     young slots from it, so native code and the runtime allocate through
+     the same Coil code. The interpreter engines keep the Rust slab until
+     7c. Cost (callgrind, packaged AOT `-O aggressive`, against 35cf2e6):
+     hashmap +1.2%, strings +3.3%, word_freq +3.1%, json_walk +0.5%,
+     csv_group +0.9%, logparse +1.5%, binary_trees and object_walk 0%: an
+     indirect call where an inline bump was, paid back by step 8.
+   - 7c. Done: `coil_native::strategy_entry` JIT-compiles a program's
+     hooks alone (once a strategy per process) for the engines that
+     interpret: `--engine mir` (`coil` and `coil test`) and `coil debug`
+     push its entry onto the interpreter's, so their runtimes allocate
+     through the same Coil `alloc`. Compile-time code and wasm32 keep the
+     Rust slab until step 9, which moves the slab itself: there the
+     strategy's MIR runs on the interpreter (the decision of 2026-12-15).
 8. **Release glue.** Per-type `T$release` bodies, `release_any`, the
    counting strategy's `release_last` in Coil calling them; drops due, weak
    lists and shared objects stay calls into the runtime's services.
