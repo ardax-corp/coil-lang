@@ -180,13 +180,13 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
     replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
     in heap objects.
 11. **Stacks.** `stack` / `free_stack` through corosensei's `Stack` trait.
-12. **`mem::Strategy` public.** Register a class with `#[memory_strategy(Name)]`
-    for `--memory Name` across the program. The `mem::Strategy` trait, the
-    built-ins as `impl`s, `#[allocator(MyStrategy)]` for a program's own type,
-    the shape check (E04xx), capabilities folded at compile time, the
-    archive records the strategy's module; a user allocator example and
-    test (a bump allocator, a size-class allocator over the built-in
-    release glue).
+12. **`mem::Strategy` public.** The `#[lang(memory_strategy)]` trait, the
+    original proposal, became a public `mem::Strategy` trait with separate
+    registration and selection. Register a concrete class with
+    `#[memory_strategy(batch)]` for `--memory batch` across the program.
+    Select it on the entry point with `#[allocator(Batch)]`. Check the
+    impl shape (E0416), fold the capabilities at compile time, and record
+    the qualified strategy type in the archive.
     - 12a. The public trait exposes the five policy capabilities. A selected
       impl must fold to a policy the runtime supports. The archive keeps the
       qualified type alongside that policy. See `examples/memory_policy.coil`.
