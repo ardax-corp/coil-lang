@@ -133,6 +133,20 @@ pub fn make_callback(_program: *mut c_void, _fn_offset: u32, _aux: u32, _call_fn
 }
 
 /// No C calls here: nothing packs.
+/// No C calls here: nothing lends.
+#[derive(Default)]
+pub struct Lends(());
+
+/// No C calls here: nothing packs.
+pub fn pack_struct_lending(_heap: &mut Heap, _value: Value, _id: u32, _layouts: &[CStructLayout], _out: &mut [u8], _lends: &mut Lends) -> Result<(), FfiError> {
+    Err(FfiError::Unsupported("no C calls on this target".into()))
+}
+
+/// No C calls here: nothing unpacks.
+pub fn unpack_struct_any(_heap: &mut Heap, _id: u32, _layouts: &[CStructLayout], _buf: &[u8]) -> Result<Value, FfiError> {
+    Err(FfiError::Unsupported("no C calls on this target".into()))
+}
+
 pub fn pack_struct_into(_heap: &mut Heap, _value: Value, _id: u32, _layouts: &[CStructLayout], _out: &mut [u8]) -> bool {
     false
 }

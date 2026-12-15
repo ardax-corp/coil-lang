@@ -3932,6 +3932,11 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
     own_ffi_copies(|| unsafe { (c.host.callback)(c.machine, ctx, CB_CALL, pc, aux, words, n as usize) })
 }
 
+/// `f` on this thread's direct extern call copies ([`FFI_COPIES`]).
+pub(crate) fn with_ffi_copies<R>(f: impl FnOnce(&mut crate::ffi::DirectCopies) -> R) -> R {
+    FFI_COPIES.with_borrow_mut(f)
+}
+
 /// `run` with [`FFI_COPIES`] of its own: a callback's extern calls make
 /// and write back their copies while the call that C runs it from still
 /// holds its own, which it writes back once C returns.

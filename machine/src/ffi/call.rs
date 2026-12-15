@@ -503,6 +503,25 @@ pub fn pack_struct_into(heap: &mut Heap, value: Value, id: u32, layouts: &[CStru
     layouts.get(id as usize).is_some_and(|layout| put(heap, value.bits(), layout, layouts, out, 0, 0).is_some())
 }
 
+/// Struct `id`'s C bytes of the record `value` into `out` (at least the
+/// layout's size) as the runtime's call packs them: `string`, `ptr`,
+/// callback and lending fields too, the data they point at kept in `lends`
+/// until the call returns.
+pub fn pack_struct_lending(heap: &mut Heap, value: Value, id: u32, layouts: &[CStructLayout], out: &mut [u8], lends: &mut Lends) -> Result<(), FfiError> {
+    let layout = layouts.get(id as usize).ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+    let mut buf = Vec::new();
+    pack_struct(heap, &value, layout, layouts, &mut buf, lends)?;
+    out.get_mut(..buf.len()).ok_or_else(|| FfiError::Unsupported("struct buffer too small".into()))?.copy_from_slice(&buf);
+    Ok(())
+}
+
+/// A new record of struct `id` from its C bytes `buf` as the runtime's
+/// call makes one: `string` and `ptr` fields too.
+pub fn unpack_struct_any(heap: &mut Heap, id: u32, layouts: &[CStructLayout], buf: &[u8]) -> Result<Value, FfiError> {
+    let layout = layouts.get(id as usize).ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+    unpack_struct(heap, layout, layouts, buf)
+}
+
 /// A new record of struct `id` from its C bytes `buf`, as a direct extern
 /// call's result; `None` when the layout is unknown.
 pub fn unpack_struct_from(heap: &mut Heap, id: u32, layouts: &[CStructLayout], buf: &[u8]) -> Option<Value> {

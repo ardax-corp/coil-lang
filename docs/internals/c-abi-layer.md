@@ -1,7 +1,8 @@
 # C ABI layer: extern calls without libffi (plan)
 
-Status: **steps 0-2 implemented** (`common::c_abi`; `direct_extern` on its
-plan; the shapes below placed word by word); steps 3-5 planned.
+Status: **steps 0-3 implemented** (`common::c_abi`; `direct_extern` on its
+plan; the shapes below placed word by word; structs with pointer and
+lending fields); steps 4-5 planned.
 Decided 2026-12-15: **Cranelift everywhere**. Compiled code lowers every
 call shape directly, and the MIR interpreter JIT-compiles a small call stub
 per signature (and a thunk per callback) with the same lowering. No
@@ -125,12 +126,12 @@ that falls back today is lowered directly:
 
 | Shape (above) | Direct lowering |
 |---------------|-----------------|
-| 1-2: struct with a `ptr`, `string` or lending field; `Vec<S>` / `readonly S` / `mut S` of one | the runtime still builds the C bytes and the lends (`coil_native_ffi_struct_in` grows the `ffi::Lends` packing `call.rs` does today, kept in `DirectCopies` until `coil_native_ffi_done`); native code passes the bytes per the plan |
+| 1-2: struct with a `ptr`, `string` or lending field; `Vec<S>` / `readonly S` / `mut S` of one | done (step 3): the runtime still builds the C bytes and the lends (the host's `FFI_STRUCT_PACK` falls back to `ffi::pack_struct_lending`, its `Lends` kept in `DirectCopies` until `coil_native_ffi_done`); native code passes the bytes per the plan. `mut S` of such a struct stays on the runtime's call until step 4 (its write-back fills numbers and bools only) |
 | 3: AArch64 struct that does not fit the registers left | an *image* call (done, step 2): every argument register is a parameter (zero where the plan leaves it free), then the stack arguments as 8-byte words copied from a buffer laid out at the plan's offsets, which Cranelift passes in that order. Apple arm64's packed stack arguments (sized integers at their own size) go the same way |
 | 4: SysV variadic call using every integer and vector register | an image call through `coil_native_va_call_p` (done, step 2): the caller puts the C function's address in the pinned register (`r15`, callee-saved in C) for the call alone; the thunk sets `al` to 8 and jumps |
 | 5: struct after `...` | none needed: the checker tags a record after `...` as `int` (`ffi_tag_from_ty_static`), so no struct reaches a variadic tail. Sized integers and `uint64` after `...` (refused before) are promoted to a word (step 2) |
 | 6: more than 64 words | the word limit raised for direct calls (an image call takes any number of stack words); `Invoke` on a tuple stays only for an arity `hir_mir_ffi` cannot check, and goes through the interpreter's stub (below). Moved to step 4, which changes the runtime's limit too |
-| 7: program that may call back | a `coil_cb_call_<k>` trampoline for every shape the program uses |
+| 7: program that may call back | every shape the program's compiled bodies use already has a trampoline; what falls back is a callback argument whose function is not known where the call is (a function value passed in), which needs a thunk made at run time: step 4's `thunk(fn_offset, aux)` hook, for compiled code too |
 | 8: `CAbi::Other` | no current target; `coil package` refuses it |
 
 ### 3. The interpreter: call stubs and callback thunks JIT-compiled
@@ -178,8 +179,8 @@ ffi`) per shape run on both engines.
 | 0 | `common::c_abi` + the C-compiler check (this PR) | done |
 | 1 | `direct_extern` rebuilt on the classifier; no behaviour change | done |
 | 2 | Compiled code: shapes 3-5 (image calls for stack structs and Apple stack packing, the pinned-register variadic thunk, sized integers after `...`) | done |
-| 3 | Compiled code: shapes 1-2 and 7 (lend-field structs packed by the runtime, called directly; trampolines for every shape) | 3-4 d |
-| 4 | Interpreter: the extern hook, call stubs and callback thunks; `ffi_call`, `ffi_call_at` and `Invoke` on them; the 64-word limit (shape 6) | 3-4 d |
+| 3 | Compiled code: shapes 1-2 (lend-field structs packed by the runtime, called directly) | done |
+| 4 | Interpreter: the extern hook, call stubs and callback thunks; `ffi_call`, `ffi_call_at` and `Invoke` on them; the 64-word limit (shape 6); run-time callback thunks for compiled code too (shape 7); `mut S` of a lending struct | 3-4 d |
 | 5 | libffi removed; `coil package` refuses `CAbi::Other`; docs (`native.md`, `wasm.md`, `mir-interp.md`, `README.md`, `float32.md`, website FFI page); size and ns/call measured | 2 d |
 
 About **13-16 agent-days** for steps 1-5. Measure on each step:

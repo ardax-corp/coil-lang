@@ -3726,8 +3726,10 @@ enum CArg {
     Ptr(u64),
     /// A struct by value: struct `id`'s C bytes
     /// ([`machine::native::coil_native_ffi_struct_in`]) passed `how`, from a
-    /// buffer of `size` bytes (a multiple of 8).
-    Struct { id: u32, size: u32, how: SPass },
+    /// buffer of `size` bytes (a multiple of 8). `lends`: a field points at
+    /// data the runtime makes for the call (a string, a lending field),
+    /// dropped by [`machine::native::coil_native_ffi_done`].
+    Struct { id: u32, size: u32, how: SPass, lends: bool },
     /// A C function pointer: the native thunk that calls the coil function
     /// (its code pointer word) with this callback signature (a
     /// `tag::CALLBACK` aux).
@@ -4005,14 +4007,25 @@ fn c_scalar(t: u32) -> Option<common::c_abi::Scalar> {
     })
 }
 
-/// An `extern struct` as the classifier sees it, when every field is a
-/// number or bool (`None`: a field a direct call does not place, such as a
-/// string, a pointer or a callback, or an empty struct).
+/// A struct field's C scalar: a number or bool as [`c_scalar`], a
+/// `string`, `ptr`, callback or lending field (`readonly Vec<…>`,
+/// `readonly S`) a pointer, which the runtime makes when it packs the
+/// struct.
+fn c_field(t: u32) -> Option<common::c_abi::Scalar> {
+    use common::tag;
+    match t {
+        tag::STRING | tag::PTR | tag::CALLBACK | tag::CONST_BYTES | tag::FLOATS32 | tag::INTS | tag::STRINGS | tag::STRUCT_REF | tag::CONST_STRUCTS => Some(common::c_abi::Scalar::Ptr),
+        _ => c_scalar(t),
+    }
+}
+
+/// An `extern struct` as the classifier sees it (`None`: a field a direct
+/// call does not place, or an empty struct).
 fn c_struct(st: &compiler::native_mir::MirCStruct) -> Option<common::c_abi::CStruct> {
     if st.size == 0 || st.fields.is_empty() {
         return None;
     }
-    let fields = st.fields.iter().map(|&(off, t)| Some((off, c_scalar(t)?))).collect::<Option<Vec<_>>>()?;
+    let fields = st.fields.iter().map(|&(off, t)| Some((off, c_field(t)?))).collect::<Option<Vec<_>>>()?;
     Some(common::c_abi::CStruct { size: st.size, align: st.align.max(1), fields })
 }
 
@@ -4117,10 +4130,11 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
                     tag::STRUCT_REF => FFI_STRUCTS_ONE | FFI_STRUCTS_CONST,
                     _ => FFI_STRUCTS_ONE,
                 };
-                // The runtime packs numbers and bools here; a struct with a
-                // pointer, string or lending field goes through its call.
+                // A `mut S` writes back numbers and bools only: one with a
+                // pointer, string or lending field goes through the
+                // runtime's call.
                 let st = sig.struct_layout(id)?;
-                if !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
+                if t == tag::STRUCT_MUT && !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
                     return None;
                 }
                 (CArg::Ptr(machine::native::ffi_arg_structs(id, st.size, flags)), ptr)
@@ -4128,9 +4142,11 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             (tag::PTR, _) => (CArg::Ptr(FFI_ARG_PTR), ptr),
             (tag::CALLBACK, aux) => (CArg::Callback(aux), ptr),
             (tag::STRUCT, id) => {
-                let size = sig.struct_layout(id)?.size.next_multiple_of(8);
+                let st = sig.struct_layout(id)?;
+                let size = st.size.next_multiple_of(8);
+                let lends = !st.fields.iter().all(|&(_, t)| c_plain_field(t));
                 // Placed below, from the plan.
-                (CArg::Struct { id, size, how: SPass::Ref }, struct_type(id)?)
+                (CArg::Struct { id, size, how: SPass::Ref, lends }, struct_type(id)?)
             }
             _ => return None,
         };
@@ -10894,7 +10910,7 @@ impl<'a> Lower<'a> {
             _ => self.b.ins().iconst(types::I64, 0),
         };
         // A returned string may be an argument's copy: it is read first.
-        if !ptrs.is_empty() {
+        if !ptrs.is_empty() || params.iter().any(|p| matches!(p, CArg::Struct { lends: true, .. })) {
             let cx = self.cx();
             self.b.ins().call(self.ffi_done, &[cx]);
         }
@@ -14265,6 +14281,11 @@ mod tests {
         let va = sig(vec![tag::STRING], tag::INT, Some(vec![tag::STRING, tag::INT8, tag::UINT32]));
         assert!(direct_extern(&va, CAbi::SysV64).is_some());
         assert_eq!(direct_extern(&late, CAbi::Other).map(|_| ()), None);
+        // A struct with a `string` field: a pointer the runtime makes.
+        let named = compiler::native_mir::MirCStruct { id: 1, size: 16, align: 8, fields: vec![(0, tag::STRING), (8, tag::INT)] };
+        let s = compiler::native_mir::MirExternSig { symbol: "f".into(), params: vec![st], ret: st, variadic: None, structs: vec![named] };
+        let call = direct_extern(&s, CAbi::SysV64).expect("placed directly");
+        assert!(matches!(call.params[0], CArg::Struct { lends: true, how: SPass::Regs(_, _, 2), .. }));
     }
 
     fn run(entry: &NativeEntry, args: &[u64]) -> (u64, u64) {
