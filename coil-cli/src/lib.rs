@@ -43,6 +43,9 @@ pub struct LoadedArchive {
     pub exports: Vec<common::ArchivedExport>,
     /// The memory strategy its code was compiled for.
     pub memory: common::MemoryStrategy,
+    pub memory_options: common::MemoryOptions,
+    /// The qualified strategy type selected at compile time.
+    pub strategy_type: String,
 }
 
 /// Deserialize an `ArchivedProgram` blob (from `.ccoil` or an embedded slice).
@@ -67,6 +70,8 @@ fn decode_archive(buffer: &[u8]) -> Result<LoadedArchive, LoadErr> {
     let memory = common::MemoryStrategy::from_code(program.memory).ok_or(LoadErr::Memory(program.memory))?;
     let debug = program.debug_bundle();
     Ok(LoadedArchive {
+        strategy_type: program.strategy_type,
+        memory_options: program.memory_options,
         memory,
         constants: program.constants,
         strings: program.strings,
@@ -126,6 +131,7 @@ fn program_start(
         class_word_kinds: machine::class_kind_table(&loaded.class_word_kinds),
         static_word_kinds: std::sync::Arc::new(loaded.static_word_kinds.clone()),
         memory: loaded.memory,
+        memory_options: loaded.memory_options,
     });
     let start = machine::NativeStart {
         base_dir,

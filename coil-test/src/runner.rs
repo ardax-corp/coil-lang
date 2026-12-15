@@ -66,8 +66,8 @@ pub struct TestOptions {
     pub early_free: Option<compiler::EarlyFree>,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
-    /// `--memory rc|arena|gc|none`; `None` counts.
-    pub memory: Option<compiler::MemoryStrategy>,
+    /// `--memory NAME`; `None` counts.
+    pub memory: Option<String>,
     /// `--contract-runs`: calls per generated contract test (0: none).
     pub contract_runs: u32,
     pub grants: HostGrants,
@@ -343,11 +343,15 @@ pub fn declared_flags(src: &str) -> Result<Option<coil_args::HostGrantFlags>, St
 /// The memory strategy a file declares on its `// @memory` line
 /// (`// @memory arena`, a name `--memory` takes): a test file has no
 /// `fn main` to put `#[memory(...)]` on. `Ok(None)` when there is no line.
-pub fn declared_memory(src: &str) -> Result<Option<compiler::MemoryStrategy>, String> {
+pub fn declared_memory(src: &str) -> Result<Option<String>, String> {
     let Some(line) = test_headers::value(src, "memory") else {
         return Ok(None);
     };
-    compiler::MemoryStrategy::parse(line.trim()).map(Some).map_err(|e| format!("bad `// @memory` header: {e}"))
+    let name = line.trim();
+    if name.is_empty() {
+        return Err("bad `// @memory` header: expected a strategy name".into());
+    }
+    Ok(Some(name.to_owned()))
 }
 
 /// Platform features a file declares it needs on `// @needs` lines
@@ -1061,7 +1065,7 @@ pub(crate) fn compile_test_file(
     // `// @memory` line names, unless the run names one itself.
     if options.memory.is_none() {
         match header.as_deref().map(declared_memory) {
-            Some(Ok(Some(memory))) => pipeline.set_memory(memory),
+            Some(Ok(Some(memory))) => pipeline.set_memory_name(memory),
             Some(Err(why)) => {
                 let m = format!("> Test \"{display}\" failed ({why})");
                 return Compiled::Decided(false, Some(m));
@@ -1214,8 +1218,8 @@ fn run_pipeline(config: &ReportConfig, options: &TestOptions, reporter: Box<dyn 
     }
     // The flag, when given; each compile then sets this thread's strategy
     // from it or from the file's `#[memory(...)]` on `fn main`.
-    if let Some(memory) = options.memory {
-        pipeline.set_memory(memory);
+    if let Some(memory) = options.memory.as_deref() {
+        pipeline.set_memory_name(memory);
     }
     pipeline.set_host_grants(options.grants.clone());
     // Same search path CI passes with `--root`: examples and a sibling

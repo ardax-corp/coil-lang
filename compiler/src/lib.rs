@@ -1,5 +1,6 @@
 mod ast_cache;
 mod attrs;
+mod strategy;
 pub mod builtin_docs;
 pub(crate) mod effects;
 pub(crate) mod escape;

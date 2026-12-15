@@ -350,3 +350,156 @@ fn native_code_bumps_a_regions_objects_into_its_chunks() {
     let run = Command::new(coil_bin()).arg("run").arg(&archive).output().expect("spawn coil run");
     assert_eq!(ok(run, "run").trim(), "4950 true 0");
 }
+
+#[test]
+fn user_policy_is_folded_and_travels_with_the_archive() {
+    let file = program("user-policy");
+    let source = include_str!("../examples/memory_policy.coil").replace("return true;", "return 2 + 2 == 4;");
+    std::fs::write(&file, source).unwrap();
+    let denied = coil(&[file.as_os_str()]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("E0414"));
+    let archive = file.with_extension("ccoil");
+    ok(coil(&["compile".as_ref(), "--allow-memory".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), "compile user policy");
+    let bytes = std::fs::read(&archive).unwrap();
+    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+    assert_eq!(loaded.memory, compiler::MemoryStrategy::Arena);
+    assert_eq!(loaded.strategy_type, "Batch");
+    assert_eq!(loaded.memory_options.capacity, 1048576);
+    let (bodies, _) = compiler::native_mir::archive::decode(&loaded.native_mir).unwrap();
+    assert!(bodies.iter().any(|b| b.name == "mem_arena::alloc"));
+    let run = Command::new(coil_bin()).arg("run").arg(&archive).output().expect("spawn coil run");
+    assert_eq!(ok(run, "archived user policy").trim(), "two");
+}
+
+#[test]
+fn user_policy_requires_constant_no_alloc_capabilities() {
+    let file = program("bad-policy");
+    let src = include_str!("../examples/memory_policy.coil");
+    for (from, to, expected) in [
+        ("return true;", "return Batch::traces();", "compile-time constant"),
+        ("#[no_alloc]", "", "#[no_alloc]"),
+        ("static fn counts()", "static fn counts(int x)", "counts()"),
+        ("fn traces", "fn other", "other"),
+    ] {
+        std::fs::write(&file, src.replacen(from, to, 1)).unwrap();
+        let out = coil(&["--allow-memory".as_ref(), file.as_os_str()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("E0416") && err.contains(expected), "{err}");
+    }
+}
+
+#[test]
+fn user_policy_records_the_defining_module_through_an_alias() {
+    let file = program("import-policy");
+    let (definition, main) = include_str!("../examples/memory_policy.coil").split_once("#[allocator(Batch, size = 2, arena_size = 1048576)]").unwrap();
+    let main = main.replace("Batch::size", "2");
+    let dir = file.parent().unwrap();
+    std::fs::write(dir.join("policy.coil"), definition.replace("use io::sync::println;", "")).unwrap();
+    std::fs::write(&file, format!("use io::sync::println;\nuse policy::Batch as Local;\n#[allocator(Local)]{main}")).unwrap();
+    let archive = file.with_extension("ccoil");
+    let denied = coil(&["--root".as_ref(), dir.as_os_str(), "--allow-memory=other".as_ref(), file.as_os_str()]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("E0414"));
+    ok(coil(&["compile".as_ref(), "--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(),
+        file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), "compile imported policy");
+    let bytes = std::fs::read(&archive).unwrap();
+    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+    assert_eq!(loaded.strategy_type, "policy::Batch");
+}
+
+#[test]
+fn allocator_flag_selects_a_global_name_without_importing_the_class() {
+    let file = program("registered-policy");
+    let (definition, main) = include_str!("../examples/memory_policy.coil").split_once("#[allocator(Batch, size = 2, arena_size = 1048576)]").unwrap();
+    let main = main.replace("Batch::size", "2");
+    let dir = file.parent().unwrap();
+    std::fs::write(dir.join("policy.coil"), definition.replace("use io::sync::println;", "")).unwrap();
+    std::fs::write(&file, format!("mod policy;\nuse io::sync::println;\n{main}")).unwrap();
+    let archive = file.with_extension("ccoil");
+    ok(coil(&["compile".as_ref(), "--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(),
+        "--memory".as_ref(), "batch".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), "select global allocator");
+    let bytes = std::fs::read(&archive).unwrap();
+    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+    assert_eq!(loaded.memory, compiler::MemoryStrategy::Arena);
+    assert_eq!(loaded.strategy_type, "policy::Batch");
+}
+
+#[test]
+fn allocator_names_are_unique_and_the_flag_must_match_the_selected_class() {
+    let file = program("conflict-policy");
+    let src = include_str!("../examples/memory_policy.coil");
+    let (definition, _) = src.split_once("#[allocator(Batch, size = 2, arena_size = 1048576)]").unwrap();
+    let extra = &definition[definition.find("#[memory_strategy(").unwrap()..];
+    for (source, flag, expected) in [
+        (src.to_owned(), "arena", "disagrees"),
+        (src.replace("memory_strategy(batch)", "memory_strategy(gc)"), "gc", "reserved"),
+        (format!("{src}\n{}", extra.replace("Batch", "Second")), "batch", "duplicate allocator"),
+        (src.replace("class Batch {", "class Other {}\nclass Batch {"), "batch", "needs an impl"),
+    ] {
+        std::fs::write(&file, source).unwrap();
+        let out = coil(&["--allow-memory".as_ref(), "--memory".as_ref(), flag.as_ref(), file.as_os_str()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("E0416") && err.contains(expected), "{err}");
+    }
+}
+
+#[test]
+fn allocator_settings_are_typed_and_strategy_specific() {
+    let file = program("options");
+    let source = include_str!("../examples/memory_policy.coil");
+    for (args, expected) in [
+        ("size = true", "expects `int`"),
+        ("size = 1, size = 2", "duplicate"),
+        ("unknown = 2", "unknown allocator argument"),
+        ("capacity = 1, arena_size = 1", "duplicate"),
+        ("arena_size = 0", "integer >= 1"),
+        ("max_depth = 3", "unknown allocator argument"),
+    ] {
+        std::fs::write(&file, source.replace("size = 2, arena_size = 1048576", args)).unwrap();
+        let out = coil(&["--allow-memory".as_ref(), file.as_os_str()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("E0416") && err.contains(expected), "{args}: {err}");
+    }
+    for args in ["size = read()", "size = n"] {
+        std::fs::write(&file, source.replace("size = 2, arena_size = 1048576", args)).unwrap();
+        assert!(!coil(&["--allow-memory".as_ref(), file.as_os_str()]).status.success());
+    }
+}
+
+#[test]
+fn allocator_fields_are_chosen_by_the_class_and_survive_archiving() {
+    let file = program("allocator-fields");
+    let src = include_str!("../examples/memory_policy.coil");
+    let (definition, _) = src.split_once("#[allocator(").unwrap();
+    let dir = file.parent().unwrap();
+    let definition = definition.replace("use io::sync::println;", "").replace("pub static size: int = 1,",
+        "pub static label: string = \"default\", pub static verbose: bool = false, pub static limit: int = 1, pub static load: float = 0.1,");
+    std::fs::write(dir.join("policy.coil"), definition).unwrap();
+    std::fs::write(&file, r#"use policy::Batch as Pool;
+use io::sync::println;
+#[allocator(Pool, label = "configured", verbose = true, limit = 9, load = 0.75)]
+fn main() {
+    if Pool::verbose && Pool::limit == 9 && Pool::load == 0.75 {
+        let _ = println(Pool::label);
+    }
+}
+"#).unwrap();
+    let archive = file.with_extension("ccoil");
+    ok(coil(&["compile".as_ref(), "--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(),
+        file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), "compile configured class");
+    let run = Command::new(coil_bin()).arg("run").arg(&archive).output().unwrap();
+    assert_eq!(ok(run, "run configured class").trim(), "configured");
+}
+
+#[test]
+fn builtin_collector_settings_travel_with_the_archive() {
+    let file = program("counting-options");
+    let archive = file.with_extension("ccoil");
+    std::fs::write(&file, "#[allocator(Counting, max_depth = 4, gc_threshold = 8192, growth_factor = 3)]\nfn main() {}").unwrap();
+    ok(coil(&["compile".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), "compile configured rc");
+    let bytes = std::fs::read(&archive).unwrap();
+    let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode the archive"));
+    let options = loaded.memory_options;
+    assert_eq!((options.max_depth, options.gc_threshold, options.growth_factor), (4, 8192, 3));
+}

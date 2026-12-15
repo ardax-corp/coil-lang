@@ -1,0 +1,13 @@
+use mem::{Counting, NoFree, Arena, MarkSweep};
+use tests::assert;
+
+test("built-in memory strategies expose their ownership and collection policy") {
+    assert!(Counting::counts() && Counting::counts_all() && Counting::frees());
+    assert!(Counting::collects() && !Counting::traces());
+    assert!(!NoFree::counts() && !NoFree::counts_all() && !NoFree::frees());
+    assert!(!NoFree::collects() && !NoFree::traces());
+    assert!(Arena::counts() && !Arena::counts_all() && !Arena::frees());
+    assert!(!Arena::collects() && !Arena::traces());
+    assert!(MarkSweep::counts() && !MarkSweep::counts_all() && !MarkSweep::frees());
+    assert!(MarkSweep::collects() && MarkSweep::traces());
+}

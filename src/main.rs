@@ -233,7 +233,7 @@ fn cache_options(cli: &CliArgs) -> Option<String> {
             cli.fold_calls,
             cli.early_free.map(compiler::EarlyFree::compiles),
             cli.auto_par,
-            cli.memory,
+            &cli.memory,
             &cli.host_grants,
             &cli.module_roots,
             (cli.log_json, cli.log_lsp),
@@ -669,6 +669,7 @@ fn run_cached(pipeline: &mut Pipeline, filename: &str, loaded: &LoadedArchive) {
             class_word_kinds: loaded.class_word_kinds.clone(),
             static_word_kinds: loaded.static_word_kinds.clone(),
             memory: loaded.memory,
+            memory_options: loaded.memory_options,
         },
         Some(entry.as_path()),
     );
@@ -955,8 +956,8 @@ fn main() {
             if let Some(on) = cli.auto_par {
                 pipeline.set_auto_par(on);
             }
-            if let Some(memory) = cli.memory {
-                pipeline.set_memory(memory);
+            if let Some(memory) = cli.memory.as_deref() {
+                pipeline.set_memory_name(memory);
             }
             if cli.opt_stats || cli.opt_stats_json {
                 pipeline.set_collect_opt_stats(true);

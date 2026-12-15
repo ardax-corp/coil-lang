@@ -106,6 +106,11 @@ pub fn attr_args(args: &AttrArgs<'_>) -> Vec<MacroArg> {
                 kind: "ident",
             })
             .collect(),
+        AttrArgs::Named(name, pairs) => {
+            let mut args = attr_args(&AttrArgs::Idents(vec![name]));
+            args.extend(attr_args(&AttrArgs::KeyValues(pairs.clone())));
+            args
+        }
         AttrArgs::KeyValues(kvs) => kvs
             .iter()
             .map(|(k, v)| {

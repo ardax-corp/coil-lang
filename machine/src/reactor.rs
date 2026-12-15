@@ -998,6 +998,7 @@ mod tests {
             class_word_kinds: Arc::default(),
             static_word_kinds: Arc::default(),
             memory: common::MemoryStrategy::Counting,
+            memory_options: Default::default(),
         })
     }
 
