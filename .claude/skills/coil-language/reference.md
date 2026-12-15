@@ -134,6 +134,10 @@ bare returns are wrapped in `Ok`. An unhandled `Err` from `main` fails the run.
 | User derive `#[derive(X)]` | `class`, `enum` — `derive X(TypeDecl t) -> Code attrs(helper)` in another module; `#[helper(...)]` on fields / variants |
 | Function-style macro `name!(…)` | expression, statement or top-level item — `macro name(Expr a, …) -> Code` in another module; each argument is an ordinary expression, a last `Vec<Expr>` takes the rest |
 
+| `#[memory(Counting)]` / `Arena` / `MarkSweep` / `NoFree` | the entry module's `fn main` only — the program's memory strategy, fixed at compile time (`--memory rc|arena|gc|none` says the same; a different one is E0416). Resource objects (`drop` classes, generators, streams) are counted under every strategy, so `drop` still runs at scope end |
+| `#[memory(Arena)] region { … }` | a block in a `Counting` program — its objects that nothing reaches after the `}` are bump-allocated and given back there. No `return` / `raise` / `?` / `yield` / `break` / `defer` out of it (E0416); outside the entry module it needs `--allow-memory=MODULE` (E0414). A plain block in an `Arena` / `MarkSweep` program |
+| `#[no_alloc]` | `fn`, methods (not generators) — the function and everything it calls must not allocate, count, copy on write or call indirectly (E0415). Combines with `#[realtime]` |
+
 Tests are `test("desc") { … }` statements, not `#[test]` on `fn`.
 
 ## FFI quick patterns
