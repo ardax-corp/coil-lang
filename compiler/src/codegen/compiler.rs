@@ -8968,6 +8968,7 @@ impl Compiler {
                 // Native code emits the counting hooks at each count change
                 // (memory strategies, step 3a): no body calls them.
                 roots.extend(crate::macros::memory_hooks(crate::mir::native_memory()).iter().map(|h| h.to_string()).filter(|h| self.functions.contains_key(h)));
+                roots.extend(crate::macros::STACK_HOOKS.into_iter().filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 // And an arena region's `alloc` hook at each object it
                 // makes (step 4c), in a program with one.
                 if !self.checker.arena_regions.is_empty() && self.functions.contains_key(crate::macros::MEM_REGION_ALLOC) {

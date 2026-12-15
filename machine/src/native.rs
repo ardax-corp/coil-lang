@@ -770,6 +770,9 @@ pub type StrategyAllocFn = unsafe extern "C" fn(ctx: *mut u64, class: i64, slot:
 /// [`NativeCode::new`] takes it out of the entries.
 pub const STRATEGY_ALLOC_PC: u32 = u32::MAX;
 
+/// Reserved entries in order: alloc, stack, free_stack.
+pub const STRATEGY_PCS: [u32; 3] = [STRATEGY_ALLOC_PC, u32::MAX - 1, u32::MAX - 2];
+
 /// Words of a strategy call's context ([`StrategyAllocFn`]).
 pub const STRATEGY_CTX_WORDS: usize = std::mem::size_of::<NativeCtx>().div_ceil(8);
 
@@ -898,17 +901,26 @@ pub struct NativeCode {
     keep: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// The program's strategy's `alloc` (the [`STRATEGY_ALLOC_PC`] entry).
     strategy_alloc: Option<StrategyAllocFn>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) stack_hooks: Option<crate::stacks::StackHooks>,
 }
 
 impl NativeCode {
     /// `sites` are the panic sites the code names.
     pub fn new(mut entries: Vec<NativeEntry>, sites: Vec<NativeSite>) -> Self {
-        let strategy_alloc = entries.iter().position(|e| e.pc == STRATEGY_ALLOC_PC).map(|k| {
-            let e = entries.swap_remove(k);
-            // SAFETY: the backend gave the entry this ABI
-            // (`define_strategy_entries`).
-            unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(e.entry) }
+        let [alloc, stack, free] = STRATEGY_PCS.map(|pc| {
+            entries.iter().position(|e| e.pc == pc).map(|k| entries.swap_remove(k).entry)
         });
+        // SAFETY: the backend gave these entries their respective C ABIs
+        // in define_strategy_entries. Remove them before indexing by pc.
+        let strategy_alloc = alloc.map(|f| unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(f) });
+        #[cfg(not(target_family = "wasm"))]
+        let stack_hooks = stack.zip(free).map(|(stack, free)| unsafe {
+            use crate::stacks::StackFn;
+            (std::mem::transmute::<NativeEntryFn, StackFn>(stack), std::mem::transmute::<NativeEntryFn, StackFn>(free))
+        });
+        #[cfg(target_family = "wasm")]
+        let _ = (stack, free);
         let code_len = entries.iter().map(|e| e.pc as usize + 1).max().unwrap_or(0);
         let mut by_pc = vec![0u32; code_len];
         let mut kept = Vec::with_capacity(entries.len());
@@ -925,7 +937,10 @@ impl NativeCode {
                 fast[e.pc as usize] = word | (u64::from(e.arity) << FAST_ARITY_SHIFT);
             }
         }
-        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None, strategy_alloc }
+        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None, strategy_alloc,
+            #[cfg(not(target_family = "wasm"))]
+            stack_hooks,
+        }
     }
 
     /// The program's strategy's `alloc`, for the runtime's allocations.
@@ -3601,7 +3616,7 @@ thread_local! {
 /// send it a word, a yield gives back the yielded word and the parked
 /// call's context, and it returns the body's outcome.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, usize), NativeOutcome, corosensei::stack::DefaultStack>;
+pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, usize), NativeOutcome, crate::stacks::FiberStack>;
 
 /// The native side of a generator whose body runs natively: owned by its
 /// `ObjCoroutine` while it is suspended (`gen_fiber.rs`).

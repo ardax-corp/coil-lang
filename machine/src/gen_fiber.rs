@@ -33,7 +33,7 @@ pub(crate) trait GenHost {
     fn rt(&mut self) -> &mut Runtime;
     /// Stacks of finished generator fibers, for the next ones.
     #[cfg(not(target_family = "wasm"))]
-    fn gen_stacks(&mut self) -> &mut Vec<corosensei::stack::DefaultStack>;
+    fn gen_stacks(&mut self) -> &mut Vec<crate::stacks::FiberStack>;
     /// Generators whose native body runs now, innermost last: roots
     /// (pinned) while their fibers run.
     fn gen_running(&mut self) -> &mut Vec<Value>;
@@ -298,7 +298,7 @@ fn new_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Box<cra
     }
     let stack = match h.gen_stacks().pop() {
         Some(s) => s,
-        None => corosensei::stack::DefaultStack::new(crate::stacks::GEN_STACK_BYTES).ok()?,
+        None => crate::stacks::FiberStack::new(&h.rt().native.as_ref()?.code, crate::stacks::GEN_STACK_BYTES)?,
     };
     use corosensei::stack::Stack as _;
     let stack_limit = stack.limit().get() + 64 * 1024;

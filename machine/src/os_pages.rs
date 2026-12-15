@@ -148,6 +148,24 @@ pub fn protect(ptr: *mut u8, len: usize, access: Access) -> bool {
     os::protect(ptr, len, access)
 }
 
+#[cfg(not(target_family = "wasm"))]
+/// Heap-independent mem::os calls from compiled stack hooks. These must
+/// use OS pages even with a host chunk allocator: its chunks do not support
+/// guard pages. The caller supplies live ranges from this same interface.
+pub(crate) unsafe extern "C" fn stack_pages(id: u64, a: u64, b: u64, c: u64) -> u64 {
+    match id as u16 {
+        common::MEM_OS_PAGE_SIZE_ID => page_size() as u64,
+        common::MEM_OS_MAP_ID => os::stack_map(a as usize) as u64,
+        common::MEM_OS_UNMAP_ID => {
+            os::unmap(a as *mut u8, b as usize);
+            0
+        }
+        common::MEM_OS_PROTECT_ID => Access::from_code(c as i64)
+            .is_some_and(|access| os::protect(a as *mut u8, b as usize, access)) as u64,
+        _ => 0,
+    }
+}
+
 #[cfg(unix)]
 mod os {
     use super::Access;
@@ -157,6 +175,9 @@ mod os {
         let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         usize::try_from(n).ok().filter(|&n| n > 0).unwrap_or(4096)
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) use map as stack_map;
 
     pub(super) fn map(len: usize) -> *mut u8 {
         // SAFETY: an anonymous private mapping names no existing memory.
@@ -211,7 +232,7 @@ mod os {
 }
 
 #[cfg(windows)]
-mod os {
+pub(crate) mod os {
     use super::Access;
 
     const MEM_COMMIT: u32 = 0x1000;
@@ -251,6 +272,49 @@ mod os {
         // SAFETY: filled above.
         let n = unsafe { info.assume_init() }.page_size as usize;
         if n == 0 { 4096 } else { n }
+    }
+
+    pub(crate) fn guarantee() -> usize {
+        unsafe extern "system" {
+            fn SetThreadStackGuarantee(bytes: *mut u32) -> i32;
+        }
+        let mut bytes = 0;
+        // SAFETY: zero queries the current thread's stack guarantee.
+        unsafe { SetThreadStackGuarantee(&mut bytes) };
+        let page = super::page_size();
+        (bytes as usize).max(page).next_multiple_of(page)
+    }
+
+    pub(crate) fn growth_pages() -> usize {
+        guarantee() + super::page_size() * if cfg!(target_pointer_width = "64") { 2 } else { 1 }
+    }
+
+    /// The kernel grows the stack at PAGE_GUARD. Commit only the top
+    /// page, the moving guard and guarantee, and the low page that the
+    /// Coil hook will protect as the hard guard.
+    pub(super) fn stack_map(len: usize) -> *mut u8 {
+        const PAGE_GUARD: u32 = 0x100;
+        let page = super::page_size();
+        let growth = growth_pages();
+        if len < 2 * page + growth {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: all three disjoint ranges are in the fresh reservation.
+        unsafe {
+            let ptr = VirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE, PAGE_READWRITE);
+            if ptr.is_null() {
+                return ptr;
+            }
+            let top = ptr.add(len - page);
+            if VirtualAlloc(ptr, page, MEM_COMMIT, PAGE_READWRITE).is_null()
+                || VirtualAlloc(top, page, MEM_COMMIT, PAGE_READWRITE).is_null()
+                || VirtualAlloc(top.sub(growth), growth, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null()
+            {
+                unmap(ptr, len);
+                return std::ptr::null_mut();
+            }
+            ptr
+        }
     }
 
     pub(super) fn map(len: usize) -> *mut u8 {
@@ -307,6 +371,9 @@ mod os {
     fn layout(len: usize) -> Layout {
         Layout::from_size_align(len, PAGE).expect("layout")
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) use map as stack_map;
 
     pub(super) fn map(len: usize) -> *mut u8 {
         // SAFETY: a non-zero size (the caller checked).
