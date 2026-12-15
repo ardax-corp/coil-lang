@@ -106,7 +106,7 @@ pub(crate) struct FfiState {
     /// Registered C struct layouts for pass-by-value FFI.
     /// Shared with spawned jobs (a refcount per spawn, not a copy).
     pub(crate) struct_layouts: Arc<Vec<crate::CStructLayout>>,
-    /// Keeps libffi callback trampolines alive (ties lifetime to the run).
+    /// The callback thunks this run made, by index.
     pub(crate) closures: Vec<crate::ffi::OwnedClosure>,
     /// Each closure's index by its function offset and callback signature.
     pub(crate) closure_of: std::collections::HashMap<(u32, u32), usize>,

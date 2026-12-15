@@ -20,6 +20,8 @@ description: >-
    for runtime failures and [coil-concurrency](../coil-concurrency/SKILL.md)
    for tasks, threads and Send errors.
 
+For untrusted input, custom hashing, compile-time IO or native libraries, see [coil-security](../coil-security/SKILL.md).
+
 ## File shape
 
 Every runnable program needs `fn main()` **unless** the file only has `test("…")` cases (harness injects virtual `main` for `coil test`; do not mix `main` and `test()` in one file).

@@ -4931,14 +4931,14 @@ pub struct ObjLibrary {
     pub library: std::sync::Arc<crate::ffi::Library>,
     pub signatures: Vec<RegisteredFunction>,
     pub by_name: std::collections::HashMap<String, usize>,
-    /// libffi closures registered for callbacks (keeps trampolines alive).
+    /// Callback thunks registered for this library.
     pub closures: Vec<crate::ffi::OwnedClosure>,
     /// A library linked into the executable: its functions' addresses
     /// (`library` is then the process itself).
     pub static_symbols: Option<&'static crate::ffi::StaticLibrary>,
 }
 
-/// A declared FFI function with a prepared libffi call interface.
+/// A declared FFI function and its resolved address.
 pub struct RegisteredFunction {
     /// The signature the call path marshals against, kept so an invoke
     /// does not rebuild (and allocate) it.

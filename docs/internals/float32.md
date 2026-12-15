@@ -92,7 +92,7 @@ C sees a `float *`. A non-empty array in `f32` storage is lent in place
 under the byte buffers' rules (no callback can run, no other argument is
 the same array); anything else is copied in as singles and written back
 after the call (`singles_arg_from_value`, `Heap::update_array_singles`),
-on the libffi call and on native code's direct call
+on the runtime's call and on native code's direct call
 (`FFI_ARG_FLOATS32`). The `ffi::Type` word decoder reads the bare tag as
 a tag, not an object address. So a vertex buffer built as a
 `Vec<float32>` goes to `glBufferData`-style APIs with no conversion.

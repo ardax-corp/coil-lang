@@ -44,6 +44,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [No-allocation functions](no-alloc.md) | `#[no_alloc]`: the compile refuses a function whose code allocates, counts, copies on write or frees (E0415) |
 | [Realtime functions](realtime.md) | `#[realtime]`: no auto-collect or auto-par waits in the call; allocation and blocking host calls reported |
 | [Native code](native.md) | MIR to Cranelift, JIT and AOT; program start, panics, stack depth, roots and collections, host calls, tasks, generators, the driver |
+| [C ABI layer](c-abi-layer.md) | Extern calls without libffi: where libffi is still reached, the shared classifier (`common::c_abi`), Cranelift for every shape and interpreter call stubs; steps and open decisions |
 | [Cross targets](cross-targets.md) | `coil package --target`: the target table, ISA from the triple, link kits (`kit.toml`) and lld, `coil targets` |
 | [Link kits](link-kits.md) | What `coil package --target` links with: the per-target kits and lld in each release, how a release builds and checks them, the cross CI |
 | [Embedding](embedding.md) | A host application that owns `main` runs Coil: what works today (extern calls, callbacks), the C API and two loaders planned on `feature/embed`, phases |
@@ -76,7 +77,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 |-------|------|
 | `parser` | Pratt parser and AST |
 | `compiler` | HM typechecker, HIR (optimizations, layout plan), MIR (HIR → SSA, passes, archive format), pipeline |
-| `machine` | Runtime: driver, heap (counts, cycle collector), tasks, reactor, FFI (libffi), host natives, the native ABI |
+| `machine` | Runtime: driver, heap (counts, cycle collector), tasks, reactor, FFI (calls through the native engine's Cranelift stubs), host natives, the native ABI |
 | `coil-native` | MIR to Cranelift, JIT and AOT objects |
 | `coil-mir-interp` | The MIR interpreter |
 | `coil-rt` | Runtime library an AOT executable links (`libcoil.a`) |

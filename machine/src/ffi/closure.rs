@@ -1,23 +1,18 @@
-//! libffi closures for C → coil callbacks (the runtime's calls; native
-//! code's direct calls have a thunk of their own per callback).
+//! C function pointers for C → coil callbacks made by the runtime's calls:
+//! a thunk the native engine compiles per callback (native code's direct
+//! calls have thunks of their own, compiled with the program).
 
 use std::ffi::c_void;
 
-use libffi::low;
-use libffi::middle::ClosureOnce;
-
-use crate::memory::FfiType;
-
 use super::signature::FfiError;
 
-/// Keeps a libffi closure alive for the lifetime of a loaded library.
-pub struct OwnedClosure {
-    inner: ClosureOnce,
-}
+/// A callback's C function pointer: a thunk the native engine made, which
+/// lives as long as the process.
+pub struct OwnedClosure(*const c_void);
 
 impl OwnedClosure {
     pub fn code_ptr_usize(&self) -> usize {
-        (*self.inner.code_ptr()) as *const () as usize
+        self.0 as usize
     }
 }
 
@@ -28,63 +23,10 @@ impl OwnedClosure {
 /// string's pointer). Its result word is the C result the same way.
 pub type ProgramCallFn = unsafe fn(*mut c_void, u32, u32, *const u64, usize) -> u64;
 
-/// What a callback's userdata holds.
-pub struct CallbackState {
-    pub program: *mut c_void,
-    pub fn_offset: u32,
-    pub aux: u32,
-    pub call_fn: ProgramCallFn,
-    params: Vec<FfiType>,
-    ret_f32: bool,
-}
-
-/// Every callback's trampoline: the C arguments as words, the program's
-/// call, and its result word in libffi's result slot (a `double`'s bits, an
-/// integer widened to a whole `ffi_arg`, as libffi reads them).
-unsafe extern "C" fn trampoline(_cif: &low::ffi_cif, result: &mut u64, args: *const *const c_void, userdata: &mut Option<CallbackState>) {
-    // SAFETY: libffi passes one pointer per parameter of the CIF.
-    unsafe {
-        let Some(state) = userdata.as_mut() else {
-            return;
-        };
-        let mut words = [0u64; common::CALLBACK_MAX_PARAMS];
-        for (i, ty) in state.params.iter().enumerate() {
-            let p = *args.add(i);
-            words[i] = match ty {
-                FfiType::Float => (*(p as *const f64)).to_bits(),
-                // A C `float`, widened exactly to the `float` coil takes.
-                FfiType::Float32 => f64::from(*(p as *const f32)).to_bits(),
-                FfiType::Bool => u64::from(*(p as *const u8) != 0),
-                FfiType::String | FfiType::Ptr => *(p as *const usize) as u64,
-                _ => *(p as *const i64) as u64,
-            };
-        }
-        let r = (state.call_fn)(state.program, state.fn_offset, state.aux, words.as_ptr(), state.params.len());
-        // A C `float` result: the `float` rounded, in the slot's low bits.
-        *result = if state.ret_f32 { u64::from((f64::from_bits(r) as f32).to_bits()) } else { r };
-    }
-}
-
-/// An owned closure that calls the coil function at `fn_offset` with
-/// callback signature `aux`.
+/// A C function pointer that calls the coil function at `fn_offset` with
+/// callback signature `aux` through `call_fn`.
 pub fn make_callback(program: *mut c_void, fn_offset: u32, aux: u32, call_fn: ProgramCallFn) -> Result<OwnedClosure, FfiError> {
-    let (params, ret) = common::decode_callback_sig(aux).ok_or_else(|| FfiError::Unsupported(format!("callback signature {aux}")))?;
-    let tys = |tags: &[u32]| tags.iter().map(|&t| FfiType::from_tag(t, 0)).collect::<Vec<_>>();
-    let params = tys(&params);
-    let ret_f32 = ret == common::tag::FLOAT32;
-    let ret = FfiType::from_tag(ret, 0);
-    let cif = super::call::prepare_cif(
-        &super::FfiSignature {
-            name: String::new(),
-            args: params.clone(),
-            ret,
-            variadic: false,
-        },
-        &[],
-    )?
-    .cif;
-    let state = CallbackState { program, fn_offset, aux, call_fn, params, ret_f32 };
-    Ok(OwnedClosure { inner: ClosureOnce::new(cif, trampoline, state) })
+    super::stub::callback_thunk(program, fn_offset, aux, call_fn).map(OwnedClosure)
 }
 
 #[cfg(test)]

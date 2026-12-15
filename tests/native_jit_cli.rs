@@ -1025,6 +1025,97 @@ fn a_struct_passed_on_the_stack_while_heap_words_are_live() {
     assert!(compiled(&stderr, "total"), "stats: {stderr}");
 }
 
+/// Calls whose C arguments the per-argument placement cannot say, made
+/// word by word from the C ABI classifier's plan: a struct after the
+/// AArch64 registers ran out (and a `double` aggregate after the vector
+/// ones), with a struct result through `x8`; sized integers past the
+/// registers, which Apple arm64 packs at their own size; and an x86-64
+/// System V variadic call that takes every register. And a struct with a
+/// `string` field. Native and MIR engines both.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn calls_placed_word_by_word_from_the_plan() {
+    let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-image", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let c = "#include <stdarg.h>\n#include <stdint.h>\n#include <string.h>\n\
+        typedef struct { const char *name; int64_t n; } Named;\n\
+        int64_t named_len(Named s) { return (int64_t)strlen(s.name) * 100 + s.n; }\n\
+        typedef struct { int64_t x, y; } Pair;\n\
+        typedef struct { double a, b, c; } Vec3;\n\
+        typedef struct { int64_t a, b, c; } Big;\n\
+        int64_t pair_late(int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t a7, Pair p, int64_t z) {\n\
+            return a1 + a2 + a3 + a4 + a5 + a6 + a7 + p.x * 100 + p.y * 1000 + z * 10000; }\n\
+        double vec_late(double d1, double d2, double d3, double d4, double d5, double d6, double d7, Vec3 v, double w) {\n\
+            return d1 + d2 + d3 + d4 + d5 + d6 + d7 + v.a * 100 + v.b * 1000 + v.c * 10000 + w * 100000; }\n\
+        Big big_late(int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t a7, int64_t a8, Pair p) {\n\
+            Big b = { a1 + a8, p.x, p.y }; return b; }\n\
+        int64_t i32_late(int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t a5, int32_t a6, int32_t a7, int32_t a8, int32_t a9, int8_t a10, int32_t a11) {\n\
+            return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 * 100 + a10 * 1000 + (int64_t)a11 * 10000; }\n\
+        double va_all(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, ...) {\n\
+            va_list ap; va_start(ap, e); double t = a + b + c + d + e + va_arg(ap, int64_t);\n\
+            for (int i = 0; i < 9; i++) t += va_arg(ap, double) * (i + 2);\n\
+            t += va_arg(ap, int64_t) * 1000; t += va_arg(ap, int64_t) * 10000; va_end(ap); return t; }\n\
+        int64_t va_sum(int64_t n, ...) {\n\
+            va_list ap; va_start(ap, n); int64_t t = 0; for (int64_t i = 0; i < n; i++) t += va_arg(ap, int64_t) * (i % 2 ? -1 : 1); va_end(ap); return t; }\n";
+    std::fs::write(dir.join("calls.c"), c).expect("write C source");
+    let lib = dir.join(if cfg!(target_os = "macos") { "libcalls.dylib" } else { "libcalls.so" });
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(dir.join("calls.c")).status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let file = dir.join("calls.coil");
+    std::fs::write(
+        &file,
+        format!(
+            "{HEADER}extern struct Pair {{\n    x: int,\n    y: int,\n}};\n\
+             extern struct Vec3 {{\n    a: float,\n    b: float,\n    c: float,\n}};\n\
+             extern struct Big {{\n    a: int,\n    b: int,\n    c: int,\n}};\n\
+             extern struct Named {{\n    name: string,\n    n: int,\n}};\n\
+             extern \"calls\" {{\n\
+                 fn pair_late(int a1, int a2, int a3, int a4, int a5, int a6, int a7, Pair p, int z) -> int;\n\
+                 fn vec_late(float d1, float d2, float d3, float d4, float d5, float d6, float d7, Vec3 v, float w) -> float;\n\
+                 fn big_late(int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, Pair p) -> Big;\n\
+                 fn i32_late(int32 a1, int32 a2, int32 a3, int32 a4, int32 a5, int32 a6, int32 a7, int32 a8, int32 a9, int8 a10, int32 a11) -> int;\n\
+                 fn va_all(int a, int b, int c, int d, int e, ...) -> float;\n\
+                 fn named_len(Named s) -> int;\n\
+                 fn va_sum(int n, ...) -> int;\n\
+             }}\n\
+             fn main() {{\n\
+                 let _ = println(format(\"%i\", pair_late(1, 2, 3, 4, 5, 6, 7, {{ x: 8, y: 9 }}, 3)));\n\
+                 let _ = println(format(\"%f\", vec_late(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, {{ a: 1.0, b: 2.0, c: 3.0 }}, 4.0)));\n\
+                 let b = big_late(1, 2, 3, 4, 5, 6, 7, 8, {{ x: 5, y: 6 }});\n\
+                 let _ = println(format(\"%i %i %i\", b.a, b.b, b.c));\n\
+                 let _ = println(format(\"%i\", i32_late(1, 2, 3, 4, 5, 6, 7, 8, -2, -3, 4)));\n\
+                 let _ = println(format(\"%f\", va_all(1, 2, 3, 4, 5, 6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 7, 8)));\n\
+                 let _ = println(format(\"%i\", named_len({{ name: \"abc\", n: 4 }})));\n\
+                 let _ = println(format(\"%i\", va_sum(40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40)));\n\
+             }}\n"
+        ),
+    )
+    .expect("write source");
+    // 28 + 800 + 9000 + 30000; 28 + 100 + 2000 + 30000 + 400000; 1 + 8;
+    // 36 - 200 - 3000 + 40000; 21 + (2 + .. + 10) + 7000 + 80000; 304;
+    // 1 - 2 + 3 - .. - 40 (83 words: past the old 64-word limit).
+    let want = "39828\n432128.0\n9 5 6\n36836\n87075.0\n304\n-20\n";
+    for native in [true, false] {
+        let mut cmd = Command::new(coil_bin());
+        cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "calls", "--dload-trusted", "calls", "--ffi-search-path"]).arg(&dir);
+        if !native {
+            cmd.args(["--mir", "-O", "2"]);
+        }
+        for root in compiler::Pipeline::workspace_language_extra_roots() {
+            cmd.arg("--root").arg(root);
+        }
+        let out = cmd.env("COIL_NATIVE_STATS", "2").output().expect("spawn coil");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "native={native} stderr: {stderr}");
+        if native {
+            assert!(compiled(&stderr, "main"), "stats: {stderr}");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_nested_struct_result_owns_its_inner_record() {

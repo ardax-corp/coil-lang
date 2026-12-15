@@ -1,4 +1,5 @@
-//! FFI: explicit signatures and libffi dispatch (no runtime guessing).
+//! FFI: explicit signatures, dispatched through the native engine's call
+//! stubs (no runtime guessing).
 
 #[cfg(not(target_family = "wasm"))]
 mod call;
@@ -15,20 +16,22 @@ mod resolve;
 mod runtime;
 mod signature;
 mod static_libs;
+#[cfg(not(target_family = "wasm"))]
+mod stub;
 
 #[cfg(not(target_family = "wasm"))]
 pub use call::{
-    InvokeContext, PreparedCall, invoke_via_libffi, pack_struct_into, prepare_cif, prepare_cif_for_symbol,
-    prepare_variadic_cif, promote_variadic_arg_type, resolve_symbol, unpack_struct_from, unpack_struct_into,
+    InvokeContext, Lends, PreparedCall, invoke_extern, pack_struct_into, pack_struct_lending, prepare_call, prepare_call_for_symbol,
+    promote_variadic_arg_type, resolve_symbol, strings_arg, unpack_struct_any, unpack_struct_from, unpack_struct_into,
 };
 pub use direct::{DirectCopies, DirectPtr, SizedInts, StructArray, StructBack, store_struct_element, struct_array_elements};
 #[cfg(not(target_family = "wasm"))]
 pub use closure::{OwnedClosure, ProgramCallFn, make_callback};
 #[cfg(target_family = "wasm")]
 pub use nolib::{
-    InvokeContext, Library, OwnedClosure, PreparedCall, ProgramCallFn,
-    invoke_via_libffi, make_callback, pack_struct_into, prepare_cif, prepare_cif_for_symbol,
-    prepare_variadic_cif, promote_variadic_arg_type, resolve_symbol, unpack_struct_from, unpack_struct_into,
+    InvokeContext, Lends, Library, OwnedClosure, PreparedCall, ProgramCallFn,
+    invoke_extern, make_callback, pack_struct_into, pack_struct_lending, unpack_struct_any, prepare_call, prepare_call_for_symbol,
+    promote_variadic_arg_type, resolve_symbol, strings_arg, unpack_struct_from, unpack_struct_into,
 };
 pub use error::{FfiErrorKindTag, alloc_ffi_error, alloc_ffi_error_kind, alloc_result_ffi_err};
 pub use gate::DloadGate;
@@ -53,8 +56,10 @@ pub use resolve::{
     DLOAD_PRODUCTION_STEMS, dload_request_stem, is_libc_alias, is_production_dload_stem,
     library_candidates, platform_shared_lib_filename, resolve_library,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use stub::{CallStub, StubMaker, StubSig, ThunkMaker, ThunkState, coil_ffi_thunk_entry, install_call_stubs};
 pub use static_libs::{StaticLibrary, StaticSymbol, install_static_symbols, static_library};
-pub use runtime::{check_native_libraries, packaged_app_ffi_startup_check, probe_system_libffi};
+pub use runtime::check_native_libraries;
 pub use signature::{FfiError, FfiSignature, FfiSignatureBuilder};
 
 #[cfg(all(test, not(target_os = "windows")))]
@@ -71,11 +76,11 @@ pub fn register_on_library(
         // which holds a library linked by name.
         #[cfg(not(target_family = "wasm"))]
         Some(linked) if linked.contains_key(&sig.name) => {
-            let mut prepared = prepare_cif(&sig, layouts)?;
-            prepared.addr = libffi::middle::CodePtr::from_ptr(linked[&sig.name] as *mut std::ffi::c_void);
+            let mut prepared = prepare_call(&sig, layouts)?;
+            prepared.addr = linked[&sig.name] as u64;
             prepared
         }
-        _ => prepare_cif_for_symbol(&sig, &obj_lib.library, &sig.name, layouts)?,
+        _ => prepare_call_for_symbol(&sig, &obj_lib.library, &sig.name, layouts)?,
     };
     let id = obj_lib.signatures.len();
     let name = sig.name.clone();

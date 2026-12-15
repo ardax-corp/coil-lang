@@ -494,7 +494,6 @@ dependencies = [
  "cranelift-object",
  "gimli",
  "machine",
- "object 0.40.0",
  "rustc-hash",
  "sha2",
  "target-lexicon",
@@ -575,6 +574,7 @@ version = "0.1.0"
 dependencies = [
  "coil-host",
  "coil-mir-interp",
+ "coil-native",
  "common",
  "comptime",
  "libc",

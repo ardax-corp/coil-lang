@@ -57,6 +57,8 @@ and compares, so a broken or drifting example fails CI.
 
 Routing detail: [.claude/skills/coil-contributor/SKILL.md](.claude/skills/coil-contributor/SKILL.md).
 
+For changes to permissions, archive trust, hashing, resource limits or native boundaries, use the [Coil security review](.claude/skills/coil-security/SKILL.md).
+
 ## Invariants (do not break)
 
 See [AGENTS.md](AGENTS.md). Highlights:

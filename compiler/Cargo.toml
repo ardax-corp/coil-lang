@@ -23,6 +23,8 @@ machine = { path = "../machine", default-features = false }
 # built-in derive macros at compile time. These crates depend on `compiler`.
 coil-host = { path = "../coil-host" }
 coil-mir-interp = { path = "../coil-mir-interp" }
+# The interpreter makes its extern call stubs through the native engine.
+coil-native = { path = "../coil-native" }
 comptime = { path = "../comptime" }
 proptest = "1"
 libc = "0.2"
