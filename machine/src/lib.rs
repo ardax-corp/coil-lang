@@ -61,7 +61,7 @@ pub mod vec_ops;
 /// zero-arg clocks and three-arg vec helpers share this function type.
 pub type HostValueFn = fn(&mut memory::Heap, &[common::Value]) -> common::Value;
 
-pub use debug::{DebugController, DebugObject, DebugTask, DebugTaskFrames, StepMode, StopReason};
+pub use debug::{DebugController, DebugMemory, DebugObject, DebugTask, DebugTaskFrames, StepMode, StopReason};
 pub use clock::CLOCK_WIRING;
 pub use collect::swap_static_word_kinds;
 pub use env::ENV_WIRING;

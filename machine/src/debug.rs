@@ -328,3 +328,63 @@ pub fn object_view(heap: &crate::memory::Heap, v: common::Value) -> Option<Debug
 pub fn format_word(heap: &crate::memory::Heap, v: common::Value) -> String {
     crate::format::stringify_value(heap, v)
 }
+
+/// A heap's memory as `info memory` shows it: the program's strategy, its
+/// live objects by kind and by who frees them, and what its collector and
+/// regions did.
+#[derive(Clone, Debug, Default)]
+pub struct DebugMemory {
+    /// The strategy's name on `fn main` (`Counting`, `Arena`, …).
+    pub strategy: &'static str,
+    /// Its `--memory` name (`rc`, `arena`, …).
+    pub flag: &'static str,
+    pub objects: usize,
+    pub bytes: usize,
+    /// Objects a count frees (every one under `Counting`; resource objects
+    /// under the others).
+    pub counted: usize,
+    /// Objects the tracing collector frees (`MarkSweep`).
+    pub traced: usize,
+    /// Objects no count change touches and no collector frees: constants,
+    /// interned strings, and under the arena every object but a resource.
+    pub immortal: usize,
+    /// Live objects and their bytes by kind, the most bytes first.
+    pub by_kind: Vec<(&'static str, usize, usize)>,
+    /// Collections run on this heap (the cycle collector's or the tracing
+    /// collector's).
+    pub collections: u64,
+    /// Regions open at the stop.
+    pub regions: usize,
+}
+
+/// The memory of `heap` at a stop.
+pub fn memory_view(heap: &crate::memory::Heap) -> DebugMemory {
+    use crate::memory::GcSized;
+    let strategy = heap.memory();
+    let mut m = DebugMemory {
+        strategy: strategy.type_name(),
+        flag: strategy.name(),
+        collections: heap.cycle_runs(),
+        regions: heap.region_depth(),
+        ..DebugMemory::default()
+    };
+    let mut by_kind: std::collections::BTreeMap<&'static str, (usize, usize)> = std::collections::BTreeMap::new();
+    for o in heap.objects() {
+        let size = o.size();
+        m.objects += 1;
+        m.bytes += size;
+        if o.is_traced() {
+            m.traced += 1;
+        } else if o.rc_count() == crate::memory::COUNT_IMMORTAL {
+            m.immortal += 1;
+        } else {
+            m.counted += 1;
+        }
+        let e = by_kind.entry(crate::memory::kind_name(o)).or_default();
+        e.0 += 1;
+        e.1 += size;
+    }
+    m.by_kind = by_kind.into_iter().map(|(k, (n, b))| (k, n, b)).collect();
+    m.by_kind.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
+    m
+}

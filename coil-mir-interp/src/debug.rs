@@ -448,6 +448,11 @@ impl Debugger {
         unsafe { (*ctx).heap.as_ref() }
     }
 
+    /// The program's memory, at a stop (`info memory`).
+    pub fn memory(&self) -> Option<machine::DebugMemory> {
+        Some(machine::debug::memory_view(self.heap()?))
+    }
+
     /// The heap object at `v`, at a stop.
     pub fn object(&self, v: Value) -> Option<DebugObject> {
         machine::debug::object_view(self.heap()?, v)

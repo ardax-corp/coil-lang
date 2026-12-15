@@ -29,6 +29,11 @@ impl Heap {
         self.slab.in_region()
     }
 
+    /// How many regions are open.
+    pub fn region_depth(&self) -> usize {
+        self.slab.region_depth()
+    }
+
     /// A slot of nursery class `class` in a fresh chunk of the open region,
     /// counted as allocated (`size` bytes, one object), for the region's
     /// code to write its object in: `0` when no region is open, and the

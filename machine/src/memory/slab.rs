@@ -1132,6 +1132,11 @@ impl Slab {
         self.region_depth > 0
     }
 
+    /// How many regions are open, innermost included.
+    pub fn region_depth(&self) -> usize {
+        self.region_depth
+    }
+
     /// A slot of nursery class `class` in a fresh chunk of the open region,
     /// whose cursor now bumps past it: `None` when no region is open or no
     /// such class exists.

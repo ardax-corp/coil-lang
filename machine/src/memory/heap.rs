@@ -5096,6 +5096,12 @@ pub const FLAG_XHEAP: u8 = 1 << 6;
 /// long as the program.
 pub const COUNT_IMMORTAL: u32 = u32::MAX;
 
+/// A kind's name, as the leak report, the count check and a debugger's
+/// `info memory` print it.
+pub(crate) fn kind_name(obj: Object) -> &'static str {
+    counting::rc::kind_name(obj)
+}
+
 /// What [`Heap::cow_share`] did with a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CowShare {
