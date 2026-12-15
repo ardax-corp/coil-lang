@@ -43,6 +43,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Optimizer hints](opt-hints.md) | `#[inline]` / `#[cold]` / `#[hot]`: surface, precedence, cold inference, `feature/opt-hints` steps (no PGO) |
 | [Realtime functions](realtime.md) | `#[realtime]`: no auto-collect or auto-par waits in the call; allocation and blocking host calls reported |
 | [Native code](native.md) | MIR to Cranelift, JIT and AOT; program start, panics, stack depth, roots and collections, host calls, tasks, generators, the driver |
+| [C ABI layer (plan)](c-abi-layer.md) | Extern calls without libffi: where libffi is still reached, a shared classifier, a generic call trampoline and a static callback thunk pool; steps and open decisions |
 | [Cross targets](cross-targets.md) | `coil package --target`: the target table, ISA from the triple, link kits (`kit.toml`) and lld, `coil targets` |
 | [Link kits](link-kits.md) | What `coil package --target` links with: the per-target kits and lld in each release, how a release builds and checks them, the cross CI |
 | [Embedding](embedding.md) | A host application that owns `main` runs Coil: what works today (extern calls, callbacks), the C API and two loaders planned on `feature/embed`, phases |
