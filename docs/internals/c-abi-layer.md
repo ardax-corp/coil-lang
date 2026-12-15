@@ -1,12 +1,14 @@
 # C ABI layer: extern calls without libffi (plan)
 
-Status: **plan, not implemented.** Decision 1 answered 2026-12-15 (own
-trampoline and classifier); decisions 2-6 go with the recommendations unless
-changed.
+Status: **step 0 implemented** (`common::c_abi`, this PR); steps 1-5 planned.
+Decided 2026-12-15: **Cranelift everywhere**. Compiled code lowers every
+call shape directly, and the MIR interpreter JIT-compiles a small call stub
+per signature (and a thunk per callback) with the same lowering. No
+hand-written call trampoline, no libffi.
 
 Goal: every call an `extern` block (or an `extern fn(...)` value) makes, in
-every engine, goes through Coil's own C calling-convention code, so the
-runtime (`machine`, and with it `coil-rt` / `libcoil.a`) no longer depends on
+every engine that can make one, goes through Coil's own C calling-convention
+code, so `machine` (and with it `coil-rt` / `libcoil.a`) no longer depends on
 libffi. The `coil-ffi` package (its own `coilffi.c` shim with libffi and
 `dlopen`, for signatures built at run time) stays as it is: it is a separate
 library a program opts into, not part of the runtime.
@@ -65,193 +67,155 @@ libffi comes from `libffi-sys` built from its bundled C sources by `cc`: every
 host and target build of `machine` compiles C, which is the one C build step
 the runtime has (besides the link itself).
 
-## Why replace it
+## Why
 
-- **One ABI implementation, not two.** Today native code has its own
-  classifier (`direct_extern`) and the runtime has libffi's. They must agree
-  (callbacks cross between them; the interpreter and native code must print the
-  same thing), and the native one refuses shapes libffi handles, which is why
-  shapes 1-8 fall back. A shared classifier removes the disagreement and the
-  fallbacks.
-- **Build and cross targets.** `libffi-sys` builds C with the target's C
-  compiler. Every runtime library we ship per target (`libcoil.a`, the
-  `targets/` kits) needs that. Without it, `machine` is pure Rust plus a few
-  `naked_asm!` functions, which `cargo build --target` handles alone.
-- **Size.** The `coil_ffi_link_linked` path (no libffi, no `libloading`, no
-  registry) took `examples/ffi_sum.coil` from 1,045 KB to 905 KB; libffi is
-  part of that. The trap-stub machinery for windows-gnu goes away.
-- **No writable+executable memory.** libffi closures map trampolines; the
-  replacement below needs none (a static thunk pool), which matters on hardened
-  macOS and any W^X system.
-- **The interpreter gets the same call as native code**, including the
-  `al` / Apple-variadic / Win64-variadic rules native code already implements.
+- **One ABI implementation.** Today native code has its own classifier
+  (`direct_extern`) and the runtime has libffi's. They must agree (callbacks
+  cross between them; the interpreter and native code must print the same
+  thing), and the native one refuses shapes 1-8, which then take libffi
+  through the runtime, 7x-40x slower (`native.md`: 18 ns direct against 400 ns
+  through the runtime for a 16-byte struct). With one classifier and one
+  Cranelift lowering, the interpreter makes exactly the call native code makes.
+- **AOT executables without libffi, always.** Today only
+  `coil_ffi_link_linked` programs drop it (`examples/ffi_sum.coil`: 1,045 KB
+  against 905 KB on that path, libffi part of the difference). The windows-gnu
+  trap-stub machinery (#2907) goes too.
+- **Build and cross targets.** `libffi-sys` compiles C with the target's C
+  compiler for every runtime library we ship (`libcoil.a`, the `targets/`
+  kits). Without it the runtime builds with `cargo build --target` alone.
+- **No libffi closures.** Callbacks become Cranelift thunks, as compiled code
+  already has them.
+
+Syscalls are no substitute here: extern calls go to C libraries (SQLite, SDL,
+Vulkan), not the kernel, and only Linux keeps its syscall numbers stable.
 
 ## Design
 
-Three pieces, all in-house, no new dependencies.
+### 1. The classifier: `common::c_abi` (step 0, done)
 
-### 1. The classifier: `common::c_abi`
+`classify(abi, params, variadic, ret) -> CallPlan` places every argument and
+the result: `ArgPlan::Direct` pieces (bytes of the value into a register or a
+stack offset, with how a wider slot is filled), `ArgPlan::Indirect` (the
+address of a caller-made copy) and `RetPlan::{Void, Direct, Indirect}`, plus
+the stack size and the vector registers used (System V's `al`). It covers
+x86-64 System V (eightbyte classes, all-or-nothing registers), Windows x64
+(positions, 1/2/4/8-byte structs in a register, others by reference, the
+shadow space, a variadic `double` in both its XMM and GPR), AAPCS64 (HFAs,
+structs up to 16 bytes in `x` registers, larger by reference, `x8` for
+indirect results, no back-filling after a value goes to the stack) and Apple
+arm64 (named stack arguments at their natural size and alignment, variadic
+ones in 8-byte stack slots). A struct is described by its flattened scalar
+fields; C arrays inside structs flatten the same way (`flat_c_struct_fields`).
 
-A pure-Rust module in `common` (both `machine` and `coil-native` depend on
-it) that turns a signature into a **call plan**:
+Checked by `common/tests/c_abi_cc.rs` against the C compiler itself: a
+generated C program calls an assembly probe that records every argument
+register and the stack, with 700 random signatures (0-13 parameters, structs
+of 1-7 fields, HFAs, variadic tails) and 250 results through a second probe.
+Locally it passes with gcc and clang on x86-64 and with
+`aarch64-linux-gnu-gcc` under `qemu-aarch64` (`COIL_ABI_TARGET=arm64`,
+several seeds). Windows x64 and Apple arm64 have unit tests only; step 1
+puts them under the Windows CI jobs and the macOS opt-in jobs.
 
-```text
-classify(target: CAbi, params: &[CType], ret: CType, variadic_tail: &[CType]) -> CallPlan
+### 2. Compiled code covers every shape
 
-CType    = Int{bytes, signed} | F32 | F64 | Ptr | Struct{size, align, fields: [(offset, CType)]}
-CallPlan = { args: [ArgPlan], ret: RetPlan, stack_bytes, vector_regs_used /* SysV al */ }
-ArgPlan  = pieces: [(src_offset, width, Loc)] | ByRef{copy}      // Win64/AArch64 big structs
-Loc      = Gpr(n) | Fpr(n, F32|F64) | Stack(offset)
-RetPlan  = Void | Regs{[(Gpr|Fpr, dst_offset, width)]} | Sret{reg}
-```
+`direct_extern` is rebuilt on the plan (which Cranelift `AbiParam`s, which
+`StructArgument` / `StructReturn`, which variadic thunk), then each shape
+that falls back today is lowered directly:
 
-It covers: x86-64 System V (eightbyte classification, all-or-nothing register
-rule, `al`), Windows x64 (1/2/4/8-byte structs in a register, others by
-reference to a copy, shadow space, variadic `double` in its GPR and XMM),
-AAPCS64 (HFAs of up to four `float`/`double`, structs up to 16 bytes in `x`
-registers, larger by reference, `x8` for indirect results, NSAA stack rules)
-and Apple arm64 (variadic arguments on the stack, **non-variadic stack
-arguments packed at their natural size and alignment**, not in 8-byte slots).
-C arrays in structs classify as their elements, as `flat_c_struct_fields`
-does now. Sized integers are narrowed and sign/zero extended as C callers do.
+| Shape (above) | Direct lowering |
+|---------------|-----------------|
+| 1-2: struct with a `ptr`, `string` or lending field; `Vec<S>` / `readonly S` / `mut S` of one | the runtime still builds the C bytes and the lends (`coil_native_ffi_struct_in` grows the `ffi::Lends` packing `call.rs` does today, kept in `DirectCopies` until `coil_native_ffi_done`); native code passes the bytes per the plan |
+| 3: AArch64 struct that does not fit the registers left | its words as stack arguments at the plan's offsets |
+| 4: SysV variadic call using every integer and vector register | a variadic thunk that reads the C function's address from a field of the native context (the pinned ctx register) instead of an argument register, sets `al` and jumps |
+| 5: struct after `...` | placed by the plan like a declared argument (System V, AArch64 Linux), by reference (Win64), in stack slots (Apple) |
+| 6: more than 64 words | the word limit raised for direct calls (extra words are stack arguments); `Invoke` on a tuple stays only for an arity `hir_mir_ffi` cannot check, and goes through the interpreter's stub (below) |
+| 7: program that may call back | a `coil_cb_call_<k>` trampoline for every shape the program uses |
+| 8: `CAbi::Other` | no current target; `coil package` refuses it |
 
-`coil-native`'s `direct_extern` is rebuilt on top of it: the plan decides
-which Cranelift `AbiParam`s (`StructArgument`, `StructReturn`) and which
-variadic thunk a call gets. Same behaviour, one source of truth.
+### 3. The interpreter: call stubs and callback thunks JIT-compiled
 
-Adding a target (Windows on ARM64, RISC-V 64) is a classifier variant plus
-the trampoline below: about 300 lines.
+`--engine mir`, `coil debug` and `coil test --engine mir` already carry
+Cranelift (the memory strategy JITs its hooks there, `coil_native::strategy_entry`).
+They install an **extern hook** in `machine`, as they install the FFI hook:
 
-### 2. The generic call: `coil_c_call`
+- `stub(sig) -> extern "C" fn(addr, words: *const u64, ret: *mut u64)`: a
+  Cranelift function per signature, cached by its tags, that loads each
+  argument word (struct arguments as pointers to the bytes the runtime packed),
+  calls `addr` by the plan with the same lowering as compiled code
+  (`direct_extern_call`'s body, factored out), and stores the result words.
+  `Runtime::ffi_call` / `ffi_call_at` keep their argument packing (strings,
+  lends, struct arrays, copy-back) and call the stub instead of
+  `invoke_via_libffi`.
+- `thunk(fn_offset, aux) -> code address`: the callback thunk compiled code
+  emits (`thunk_body`), so a callback the interpreter passes runs through
+  `coil_native_callback` and `Driver::callback` like a native one, also on a
+  foreign thread (`foreign.rs`). Kept per (function, signature), as the libffi
+  closures are now.
 
-One `naked_asm!` function per architecture in `machine` (there is precedent:
-`coil_native_va_call`), taking a frame the plan filled:
+The stubs live in the JIT's executable memory, made once per signature
+(Cranelift compiles one in tens of microseconds). An engine with no hook
+installed (comptime in the compiler, which cannot depend on `coil-native`; an
+embedder running `coil-mir-interp` alone) gets a clear error from an extern
+call: "extern calls need the native engine".
 
-```text
-struct CCallFrame {
-    target: u64,
-    gpr: [u64; 8],        // rdi.. / rcx.. / x0..x7
-    fpr: [u64; 8],        // xmm0-7 / d0-7 (an F32 in the low half)
-    x8: u64,              // AArch64 indirect result
-    stack: *const u64, stack_words: u64,   // copied below sp, 16-aligned
-    al: u64,              // SysV variadic
-    ret_gpr: [u64; 2], ret_fpr: [u64; 4],  // rax:rdx / x0:x1, xmm0:1 / d0-d3
-}
-```
+### 4. libffi out
 
-It saves callee-saved registers it uses, copies the stack words, loads every
-argument register, sets `al` (SysV) and the 32-byte shadow space (Win64),
-calls `target`, stores every result register back. About 60-80 instructions
-per architecture; Windows gets `.seh_*` unwind directives so stack walks and
-crash reports pass through it; entries start with `endbr64` / `bti c`.
-
-The runtime's call (`invoke_via_libffi`, renamed `call_extern`) keeps its
-argument packing (strings, lends, struct arrays, copy-back) and replaces
-`Cif` with a cached `CallPlan`: pack into the frame per the plan, call,
-unpack the result per the plan. `register_on_library` stores the plan
-(cheap, lazily made) instead of a CIF.
-
-Cranelift's role stays what it is: compiled code calls C directly with
-Cranelift's own call conventions (and, from step 5, `coil_c_call` for the
-shapes Cranelift cannot express, such as SysV variadics and AArch64 stack
-structs). We do not JIT a stub per signature at run time: that would need
-Cranelift in `coil-rt` (it is not there; AOT executables have no JIT) and
-executable memory, for no speed the generic trampoline lacks on the paths that
-use it (they already pay for runtime argument packing).
-
-### 3. Callbacks: a static thunk pool
-
-Callback signatures are scalar (up to eight `int`, `float`, `float32`, `bool`,
-`ptr`, `string` parameters, a scalar or no result, plus `userdata` closures).
-That allows one signature-independent entry:
-
-- `coil_cb_slot_<i>` for `i` in `0..N`: `mov r11/x16, i; jmp coil_cb_common`,
-  assembled into the runtime's text (`naked_asm!` with a repeat macro).
-- `coil_cb_common` saves every argument register (and a pointer to the stack
-  arguments) into a frame, calls `coil_cb_dispatch(slot, frame)` in Rust, and
-  returns the result in both `rax`/`x0` and `xmm0`/`d0` (the caller reads the
-  one its signature names; an `F32` result goes in the low half).
-- A slot table maps `slot → (program, fn_offset, aux)`; `coil_cb_dispatch`
-  decodes the arguments per `aux` with the same classifier and runs
-  `Driver::callback` / the foreign-thread runtime exactly as the libffi
-  closure's `trampoline` does now.
-
-The runtime already makes one closure per (function, signature) and keeps it;
-the pool hands out a slot instead. The number of (function, signature) pairs
-is bounded by the program's code (callback arguments are top-level functions,
-or one thunk per signature for `userdata` closures), so a pool of 4096 slots
-(about 40 KB of text) is far above any real program; running out panics with
-a message naming the limit. Native code's per-callback thunks
-(`coil_cb_thunk_<body>_<aux>`) stay as they are.
+`ffi::call` keeps only argument packing; `prepare_cif`, `invoke_via_libffi`,
+`ffi/closure.rs`, `register_on_library`'s CIF, `probe_system_libffi`,
+`coil_native::libffi_imports` and `AotEntryPoints::libffi_stubs` go, with the
+`libffi` dependency. `coil_ffi_link_linked` stays (it still drops
+`libloading`, the registry and the `dload` gate when every library is
+linked).
 
 ## Steps
 
-Each step is one PR into `main`, with a `.coil` test per shape where the
-behaviour is observable and a C torture library for the ABI.
+Each step is one PR into `main`, with `.coil` tests (`tests/host`, `@needs
+ffi`) per shape run on both engines.
 
 | # | Step | Effort |
 |---|------|--------|
-| 0 | `common::c_abi` classifier + unit tests; a generated C torture library (`tests/ffi/abi/`, every scalar width, struct sizes 1-40 with int/float/float32 mixes, HFAs, arrays, by position after 0-8 register-takers, variadic tails) checked **against libffi** in a `machine` test while libffi is still there | 3-4 d |
-| 1 | `direct_extern` rebuilt on the classifier; no behaviour change (the corpus and `tests/host` extern tests pass on every CI platform) | 2 d |
-| 2 | `coil_c_call` for x86-64 SysV, Win64, AArch64 (Linux + Apple); `call_extern` replaces `invoke_via_libffi` and `ffi_call_at`; plans cached per declaration and per `extern fn` signature; differential test against libffi on the torture library | 4-6 d |
-| 3 | Static callback thunk pool replaces `make_callback` / `OwnedClosure`; foreign-thread callbacks on it; `tests/host` callback tests and `native_jit_cli` callback tests pass | 3-4 d |
-| 4 | Remove libffi: the dependency, `ffi_type_to_libffi`, `probe_system_libffi`, `libffi_imports` / `libffi_stubs` (#2907's machinery), the differential tests become fixed expectations; `coil_ffi_link_linked` keeps dropping `libloading` and the `dload` gate; docs (`native.md`, `wasm.md`, `README.md`, `float32.md`, website FFI page) | 1-2 d |
-| 5 | Native coverage: shapes 3-5 call `coil_c_call` from compiled code instead of `runtime_extern_call`; `coil_native_va_call(_f)` folded into it; lend-field structs (shapes 1-2) packed by the runtime but called from native code through the plan | 3-4 d |
+| 0 | `common::c_abi` + the C-compiler check (this PR) | done |
+| 1 | `direct_extern` rebuilt on the classifier; no behaviour change | 2 d |
+| 2 | Compiled code: shapes 3-6 (stack structs, the ctx-slot variadic thunk, structs after `...`, the word limit) | 3-4 d |
+| 3 | Compiled code: shapes 1-2 and 7 (lend-field structs packed by the runtime, called directly; trampolines for every shape) | 3-4 d |
+| 4 | Interpreter: the extern hook, call stubs and callback thunks; `ffi_call`, `ffi_call_at` and `Invoke` on them | 3-4 d |
+| 5 | libffi removed; `coil package` refuses `CAbi::Other`; docs (`native.md`, `wasm.md`, `mir-interp.md`, `README.md`, `float32.md`, website FFI page); size and ns/call measured | 2 d |
 
-Steps 0-4: **13-18 agent-days.** Step 5: 3-4 more. Steps 0 and 1 land
-nothing user-visible and can merge alone; step 4 is the only one that removes
-anything.
-
-Measure on each step: `examples/ffi_sum.coil` package size (`--strip-symbols
-all`), ns per call for the existing micro benches in `native.md` (`sum` direct,
-struct in/out through the runtime, `apply_cb`), and `--engine mir` extern call
-cost (expected flat or better: no `Arg` pointer array, no `ffi_call`
-dispatch).
+About **13-16 agent-days** for steps 1-5. Measure on each step:
+`examples/ffi_sum.coil` and a `dload` example packaged size (`--strip-symbols
+all`), ns per call for the micro benches in `native.md`, and `--engine mir`
+extern call cost.
 
 ## Risks
 
-- **ABI mistakes are silent.** A wrong register or a misaligned stack gives
-  wrong numbers, not a crash. Mitigation: the torture library checked against
-  libffi before libffi goes (steps 0, 2), and kept as fixed expectations after.
-- **AArch64 Linux has no CI runner.** macOS arm64 is opt-in (`ci:macos`), and
-  Apple's rules differ from AAPCS64 on variadics and stack packing. See
-  decision 4.
-- **Windows unwind info.** A trampoline without SEH directives breaks stack
-  walks through it (crash backtraces, debuggers). Covered in step 2; checked
-  with a callback that panics under `coil test` on Windows.
-- **CET / BTI.** Binaries built with IBT or BTI need landing pads on indirect
-  branch targets: thunks start with `endbr64` / `bti c` (no-ops elsewhere).
-- **Callback pool exhaustion.** Bounded by program code; a clear panic if
-  hit. Decision 2 offers the alternative.
-- **coil-ffi.** Unaffected: it links its own libffi through its C shim. A
-  program using coil-ffi still has libffi, from that package.
+- **ABI mistakes are silent.** A wrong register gives wrong numbers, not a
+  crash. Mitigation: `c_abi_cc` against the C compiler, and every `.coil`
+  extern test on both engines.
+- **Platforms without a local check.** Windows x64 and Apple arm64 rely on
+  unit tests until step 1 runs them in CI (Windows on every PR, macOS on
+  `ci:macos`). AArch64 Linux has no runner (decision 1).
+- **The interpreter needs executable memory** for stubs. It already has it
+  for the strategy JIT (and `MAP_JIT` on macOS through the JIT).
+- **Comptime and bare `coil-mir-interp` lose extern calls** they could
+  make through libffi. Neither is known to make any; the error says why.
+- **coil-ffi** is unaffected: a program using it still has libffi, from that
+  package.
 
 ## Out of scope
 
 - The `coil-ffi` package and its run-time signatures (Dimitar: stays as is).
-- wasm: no dynamic libraries there; mapping `extern` blocks to wasm imports is
-  a separate question.
+- wasm: no dynamic libraries there.
 - Capturing closures as plain C function pointers (without `userdata`).
 
 ## Decisions
 
-1. **Runtime call mechanism.** *Answered 2026-12-15: (a).* (a) Hand-written trampoline per architecture
-   plus the shared classifier *(recommended: works in `coil-rt`, the
-   interpreter and every engine, no executable memory)*; (b) Cranelift-JIT a
-   stub per signature at run time (only engines that carry Cranelift; AOT
-   would need every runtime-path shape compiled ahead, and W^X handling);
-   (c) keep libffi behind a cargo feature as a fallback.
-2. **Callback trampolines.** (a) Static pool of 4096 slots in the runtime's
-   text *(recommended)*; (b) slots mapped at run time (no fixed limit, needs
-   writable then executable pages, `MAP_JIT` on macOS).
-3. **libffi during the transition.** Keep it as a dev-dependency for the
-   differential tests until step 4 *(recommended)*, or drop it in one go.
-4. **AArch64 Linux testing.** (a) A CI cell that cross-builds for
-   `aarch64-unknown-linux-musl` and runs the FFI tests under `qemu-aarch64`
-   *(recommended; cheap, no runner)*; (b) rely on macOS arm64 (`ci:macos`) and
-   unit tests of the classifier.
-5. **Step 5 (native coverage) now or later.** Recommended: right after step 4,
-   since it removes `runtime_extern_call` for every shape but lend-field
-   structs and folds the variadic thunks into one mechanism.
-6. **Classifier home.** `common::c_abi` *(recommended: both crates already
-   depend on `common`)*, or a new `coil-abi` crate.
+Answered 2026-12-15: **Cranelift everywhere** (compiled code direct, the
+interpreter on JIT-compiled stubs and thunks), no asm trampoline, no libffi.
+
+1. **AArch64 Linux in CI.** (a) A cell that runs `c_abi_cc` with
+   `aarch64-linux-gnu-gcc` under `qemu-aarch64`, and the FFI tests from an
+   `aarch64-unknown-linux-musl` cross build under qemu *(recommended; no
+   runner needed, the test already supports it)*; (b) rely on macOS arm64
+   (`ci:macos`) and unit tests.
+2. **Classifier home.** `common::c_abi` as built *(recommended: `machine` and
+   `coil-native` both depend on `common`)*, or a new `coil-abi` crate.
