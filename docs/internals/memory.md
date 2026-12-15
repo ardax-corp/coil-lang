@@ -48,6 +48,43 @@ and no entry-point attribute it prints `one` from the field's default.
   `allow = ["policy"]` passes the selection and grant separately.
   At a debugger stop, `info memory` reports the class, key and policy.
 
+### Optional low-level hooks
+
+In an inherent `impl Batch`, define a method as
+`#[no_alloc] pub static fn`. All arguments and results are `int` words
+except the result of `free_stack`, which returns unit. The selected
+class replaces the corresponding built-in entry before MIR capture.
+Unspecified entries keep the built-in implementation. Only a trusted
+module granted memory access may supply these methods.
+
+| Method and arguments | Contract |
+| --- | --- |
+| `alloc(class, slot, size, type_id)` | Inline allocation. Return a counted slot or zero for the runtime path. Preserve the accounting and finalizer checks in `mem_rc.coil`. |
+| `take_young(cursor, slot)` | Take an uncounted slot from a nursery cursor. The caller accounts for it. Zero requests a refill. |
+| `refill(class, slot)` | Move a spare chunk into use and return its first slot. |
+| `free_young(head, addr)` | Link a poisoned nursery slot to its class. Return zero. |
+| `alloc_old(table, unused)`, `free(table, addr)` | Pop or link a slot of one size class. A zero allocation requests a new page. Release returns zero. |
+| `next_slot(record, out)`, `scan(segment, request)` | Start a chunk walk or classify empty pages within the supplied budgets. Preserve the output layouts in `mem_slab.coil`. |
+| `alloc_bytes(size, align)`, `realloc_bytes(addr, sizes)`, `free_bytes(addr, size)` | Implement all three. Sizes include the ownership prefix. Resize receives the old and new sizes in adjacent words. Return zero on allocation failure and keep the original live on failed resize. Release returns zero. |
+| `stack(size)`, `free_stack(addr, size)` | Implement both for native stacks. Include the low guard page, keep it inaccessible, and release the entire mapping. |
+
+Use raw loads, stores, bit operations, comparisons and wrapping arithmetic.
+The compiler folds references to the selected class's literal integer and
+boolean fields in these methods. Hooks run outside the ordinary call frame.
+They cannot access runtime statics, allocate managed objects or call
+arbitrary functions. Byte hooks may use `mem::host` or the buffer mapping
+provider. Stack hooks use `mem::os`. See the
+[host buffer example](../../tests/mem/custom_bytes.coil).
+
+Cursor, table and scratch addresses are borrowed only during a call.
+Never keep them in a field. A returned slot must belong to the requested
+class and be writable for its entire size. Keep the header and free-link
+layout compatible with the other hooks. Buffers and stacks can outlive
+the allocating thread. Their release methods must work on another thread.
+Raw hook implementations can corrupt the heap if they violate these
+contracts. The compiler checks signatures and operations, and cannot
+prove pointer validity.
+
 ## Where each operation runs
 
 | Operation | Coil | Runtime and platform |

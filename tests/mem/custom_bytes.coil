@@ -1,0 +1,73 @@
+// @flags --allow-memory
+use mem::Strategy;
+use mem::host::alloc;
+use mem::host::resize;
+use mem::host::free;
+use mem::raw::load64;
+use prelude::num::wrapping_add;
+use tests::assert;
+
+#[memory_strategy(batch)]
+class Batch {
+    pub static size: int = 1,
+}
+
+impl Strategy for Batch {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+impl Batch {
+    #[no_alloc]
+    pub static fn alloc_bytes(int size, int align) -> int {
+        return alloc(size);
+    }
+
+    #[no_alloc]
+    pub static fn realloc_bytes(int addr, int sizes) -> int {
+        let old = load64(sizes);
+        let next = load64(wrapping_add(sizes, 8));
+        return resize(addr, old, next);
+    }
+
+    #[no_alloc]
+    pub static fn free_bytes(int addr, int size) -> int {
+        free(addr, size);
+        return 0;
+    }
+}
+
+#[allocator(Batch)]
+fn main() {}
+
+test("host-backed byte hooks preserve managed vector contents on growth") {
+    let v = Vec::from([42]);
+    let i = 0;
+    while i < 8192 {
+        v.push(i);
+        i += 1;
+    }
+    assert!(v[0] == 42 && v[8192] == 8191);
+}

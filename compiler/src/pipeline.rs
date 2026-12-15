@@ -173,6 +173,7 @@ pub struct Pipeline {
     memory: common::MemoryStrategy,
     /// Qualified strategy type, independent of the runtime policy it uses.
     registered_strategy: Option<(String, String)>,
+    allocator_hooks: crate::strategy::Overrides,
     memory_options: common::MemoryOptions,
     /// `--memory` as given ([`Self::set_memory`]): `#[memory(...)]` on the
     /// entry module's `fn main` may name the same strategy, no other.
@@ -682,6 +683,7 @@ impl Pipeline {
             early_free: None,
             memory: common::MemoryStrategy::Counting,
             registered_strategy: None,
+            allocator_hooks: Vec::new(),
             memory_options: Default::default(),
             memory_flag: None,
             extra_dload_grants: Vec::new(),
@@ -776,6 +778,7 @@ impl Pipeline {
         let mut registry = HashMap::new();
         let mut attr = None;
         self.registered_strategy = None;
+        self.allocator_hooks.clear();
         for item in &self.worklist {
             let path = &item.file;
             let Some(ast) = self.ast_cache.get(path).and_then(|c| c.ast()) else { continue };
@@ -875,8 +878,13 @@ impl Pipeline {
             }
         }
         self.memory_options = config.options;
-        if errors.is_empty() && let Some((_, _, path, reg)) = registry.get(key) {
-            config.initialize(self.ast_cache.get_mut(path).unwrap(), reg.ty);
+        if errors.is_empty() && let Some((_, qualified, path, reg)) = registry.get(key) {
+            let cache = self.ast_cache.get_mut(path).unwrap();
+            config.initialize(cache, reg.ty);
+            match crate::strategy::overrides(cache, reg.ty, qualified, memory) {
+                Ok(hooks) => self.allocator_hooks = hooks,
+                Err(text) => errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, 0..0))),
+            }
         }
         self.use_memory(memory);
         errors
@@ -2197,6 +2205,11 @@ impl Pipeline {
 
         // Link every module's bodies once: tree-shake and resolve labels.
         self.step(CompileStep::Link);
+        let hooks = std::mem::take(&mut self.allocator_hooks);
+        if let Err(text) = self.compiler_lazy_mut().install_allocator_hooks(&hooks) {
+            self.emit_spanless_error(ErrorCode::MemoryStrategy, text);
+            return Err(CompileFail);
+        }
         self.compiler_lazy_mut().finalize_bodies();
         if !self.check_no_alloc() {
             return Err(CompileFail);

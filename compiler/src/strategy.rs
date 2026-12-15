@@ -201,6 +201,205 @@ pub(crate) fn imported<'a>(ast: &'a Output<'_>, name: &str) -> Option<(&'a [Stri
     })
 }
 
+// These are the reserved entry signatures of the runtime. Inherent
+// methods are optional. The capability trait remains policy-only.
+fn entry(policy: MemoryStrategy, method: &str) -> Option<(&'static str, usize)> {
+    match method {
+        "alloc" => Some((crate::macros::memory_hooks(policy)[2], 4)),
+        "stack" => Some(("mem_rc::stack", 1)),
+        "free_stack" => Some(("mem_rc::free_stack", 2)),
+        "alloc_old" | "free" | "take_young" | "refill" | "free_young" | "scan" | "next_slot" | "alloc_bytes"
+        | "realloc_bytes" | "free_bytes" => common::SLAB_HOOKS
+            .into_iter()
+            .find(|name| name.rsplit("::").next() == Some(method))
+            .map(|name| (name, 2)),
+        _ => None,
+    }
+}
+
+pub(crate) type Overrides = Vec<(&'static str, String)>;
+
+pub(crate) fn overrides(
+    cache: &mut crate::ast_cache::CachedAst,
+    class: &str,
+    qualified: &str,
+    policy: MemoryStrategy,
+) -> Result<Overrides, String> {
+    let Some(ast) = cache.ast_mut() else { return Ok(Vec::new()) };
+    let constants: HashMap<_, _> = fields(ast, class)
+        .iter()
+        .filter_map(|(_, node)| {
+            let E::Field {
+                name,
+                modifier: FieldModifier::Static,
+                init: Some((_, init)),
+                ..
+            } = node.as_ref()
+            else {
+                return None;
+            };
+            matches!(init.as_ref(), E::Integer(_) | E::Bool(_)).then(|| (name.1.to_string(), init.clone()))
+        })
+        .collect();
+    fn fold(expr: &mut Output<'static>, class: &str, constants: &HashMap<String, Box<E<'static>>>) {
+        if let E::QualifiedAccess { owner, member }
+        | E::Construct {
+            enum_name: owner,
+            variant_name: member,
+            fields: parser::ast::EnumConstructPayload::Unit,
+        } = expr.1.as_ref()
+            && *owner == class
+            && let Some(value) = constants.get(*member)
+        {
+            expr.1.clone_from(value);
+            return;
+        }
+        expr.1.for_each_child_mut(&mut |child| fold(child, class, constants));
+    }
+    let mut hooks: Overrides = Vec::new();
+    let E::Program(items) = ast.1.as_mut() else { return Ok(hooks) };
+    for (_, node) in items {
+        let E::Implementation { owner, methods, .. } = node.as_mut() else {
+            continue;
+        };
+        if *owner != class {
+            continue;
+        }
+        for (_, m) in methods {
+            let E::Method(vis, f) = m.as_mut() else { continue };
+            let E::Function {
+                name,
+                attrs,
+                is_static,
+                is_coro,
+                args,
+                returns,
+                type_params,
+                body,
+                ..
+            } = f.1.as_mut()
+            else {
+                continue;
+            };
+            let Some((hook, n)) = entry(policy, name) else { continue };
+            let valid_args = matches!(args.1.as_ref(), E::Fragment(v) if v.len()==n && v.iter().all(|(_,arg)| {
+                matches!(arg.as_ref(), E::Argument {ty:Some((_,ty)),is_rest:false,..} if matches!(ty.as_ref(),E::Type("int")))
+            }));
+            let unit = *name == "free_stack";
+            let valid_ret = if unit {
+                returns.is_none()
+            } else {
+                matches!(returns,Some((_,ty)) if matches!(ty.as_ref(),E::Type("int")))
+            };
+            if !matches!(vis, Visibility::Public)
+                || !*is_static
+                || *is_coro
+                || !type_params.is_empty()
+                || !attrs.iter().any(|a| a.name == "no_alloc")
+                || !valid_args
+                || !valid_ret
+                || body.is_none()
+            {
+                let ret = if unit { "unit" } else { "int" };
+                return Err(format!(
+                    "expected #[no_alloc] pub static fn {name} with {n} int arguments returning {ret}"
+                ));
+            }
+            if hooks.iter().any(|(target, _)| *target == hook) {
+                return Err(format!("duplicate allocator method `{name}`"));
+            }
+            fold(body.as_mut().unwrap(), class, &constants);
+            hooks.push((hook, format!("{qualified}::{name}")));
+        }
+    }
+    for group in [&["alloc_bytes", "realloc_bytes", "free_bytes"][..], &["stack", "free_stack"]] {
+        let n = hooks
+            .iter()
+            .filter(|(h, _)| group.contains(&h.rsplit("::").next().unwrap()))
+            .count();
+        if n != 0 && n != group.len() {
+            return Err(format!("implement {} together", group.join(", ")));
+        }
+    }
+    Ok(hooks)
+}
+
+// Check the intersection of the native hook lowering and the embedded
+// interpreter before allowing a user body into a trusted strategy slot.
+pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), String> {
+    use crate::mir::{MirBinOp, MirConst, MirInst as I, MirUnaryOp, Terminator};
+    let stack = crate::macros::STACK_HOOKS.contains(&target);
+    let bytes = target.ends_with("_bytes");
+    let alloc = target.ends_with("::alloc") || target.ends_with("::refill");
+    let mut constants = HashSet::new();
+    if f.types.len() > 512 {
+        return Err(format!("allocator hook {} exceeds 512 registers", f.name));
+    }
+    for b in &f.blocks {
+        for inst in &b.insts {
+            let ok = match inst {
+                I::Probe { .. } | I::Phi { .. } | I::Cmp { .. } => true,
+                I::Const {
+                    dest,
+                    c: MirConst::I64(_) | MirConst::Bool(_),
+                } => {
+                    constants.insert(*dest);
+                    true
+                }
+                I::Unary {
+                    op: MirUnaryOp::Not,
+                    src,
+                    ..
+                } => f.types[src.index()] == crate::mir::MirTy::Bool,
+                I::Unary {
+                    op: MirUnaryOp::Neg,
+                    src,
+                    ..
+                } => constants.contains(src),
+                I::Bin {
+                    op: MirBinOp::BitAnd | MirBinOp::BitOr | MirBinOp::Xor | MirBinOp::Shl | MirBinOp::Shr,
+                    ..
+                } => true,
+                I::HostInvoke {
+                    native_id,
+                    args,
+                    dest_hi: None,
+                    ..
+                } => match *native_id {
+                    common::MEM_LOAD8_ID
+                    | common::MEM_LOAD32_ID
+                    | common::MEM_LOAD64_ID
+                    | common::MEM_STORE8_ID
+                    | common::MEM_STORE64_ID
+                    | common::MEM_CAS64_ID
+                    | common::NUM_WRAPPING_ADD_ID
+                    | common::NUM_WRAPPING_SUB_ID
+                    | common::NUM_WRAPPING_MUL_ID => true,
+                    common::MEM_BUMPS_ID | common::MEM_COUNTERS_ID => alloc,
+                    common::MEM_LAYOUT_ID => constants.contains(&args[0]),
+                    common::MEM_COPY_ID | common::MEM_HOST_AVAILABLE_ID..=common::MEM_HOST_FREE_ID => bytes,
+                    common::MEM_OS_MAP_ID | common::MEM_OS_UNMAP_ID => bytes || stack,
+                    common::MEM_OS_PROTECT_ID | common::MEM_OS_PAGE_SIZE_ID => stack,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "unsupported operation in allocator hook {}. Use raw word operations and wrapping arithmetic",
+                    f.name
+                ));
+            }
+        }
+        if !matches!(
+            b.term,
+            Some(Terminator::Jump { .. } | Terminator::Br { .. } | Terminator::Return { .. })
+        ) {
+            return Err(format!("unsupported control flow in allocator hook {}", f.name));
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

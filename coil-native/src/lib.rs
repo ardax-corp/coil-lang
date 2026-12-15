@@ -164,12 +164,11 @@ pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u3
 /// reads fold to this runtime's), so each strategy compiles once and its
 /// code stays for the rest of the process. Empty when it does not compile.
 pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
-    static ENTRIES: std::sync::Mutex<Vec<(String, Vec<NativeEntry>)>> = std::sync::Mutex::new(Vec::new());
+    static ENTRIES: std::sync::Mutex<Vec<(Vec<u8>, Vec<NativeEntry>)>> = std::sync::Mutex::new(Vec::new());
     let hooks: Vec<NativeBody> = bodies.iter().filter(|b| compiler::macros::is_memory_hook(&b.name)).cloned().collect();
-    // The strategy, by the `alloc` hook its program carries.
-    let mut key: Vec<&str> = hooks.iter().map(|b| b.name.as_str()).collect();
-    key.sort_unstable();
-    let key = key.join(",");
+    // Two classes can select the same policy with different bodies or
+    // folded settings. Never reuse their executable code by name alone.
+    let key = compiler::native_mir::archive::encode(&hooks, &Default::default(), &[]);
     let mut entries = ENTRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
         return entry.clone();
