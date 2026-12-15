@@ -158,6 +158,20 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
    counting strategy's `release_last` in Coil calling them; drops due, weak
    lists and shared objects stay calls into the runtime's services.
    Expected gain on binary_trees, object_walk and json_walk.
+   - 8a. Done: strings and plain enums. A last owner's release goes to the
+     strategy's `last` hook (`mem_rc::last`, compiled as `coil_rc_last`):
+     a young string (inline, or a shared view whose buffer it drops a
+     reference to) is freed in Coil onto its class's free list; a young
+     enum whose payload words all have known kinds goes to `mem_rc::tree`
+     (`coil_rc_tree`, apart so that `last` saves no registers for a loop),
+     which walks the tree with a worklist linked through the freed
+     objects' count and type words and frees every plain enum whose count
+     reaches zero. Anything else goes to the runtime through
+     `mem::counting::release_word` (native 295); `release_tree` (296) is
+     the call into `tree`. Layout entries 18 to 39 name the offsets and
+     header words these read (archive 8.69). Callgrind against 7b: binary_trees
+     -9.0%, every other bench within +0.3%.
+   - 8b. Class instances (`object_walk`): next.
 9. **The slab in Coil.** `mem_slab.coil`: chunks, classes, bump and free
    lists, chunk directory, page release, the stock, absorb, region chunks,
    published spans; the walks; `slab.rs` deleted. `Heap::alloc*` and
