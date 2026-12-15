@@ -14716,7 +14716,8 @@ mod tests {
         ];
         let pcs = StdHashMap::from([("f".to_string(), 0u32)]);
         let p = jit(&bodies, &pcs).expect("jit");
-        assert_eq!(p.entries.len(), 1, "refused: {:?}", p.refused);
+        // The strategy's allocation entry comes last.
+        assert_eq!(p.entries.iter().filter(|e| e.pc != machine::native::STRATEGY_ALLOC_PC).count(), 1, "refused: {:?}", p.refused);
         assert_eq!(run(&p.entries[0], &[1.5f64.to_bits()]), (0, 1.5f64.to_bits()));
     }
 
