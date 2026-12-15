@@ -1,6 +1,6 @@
-//! The strategy's `alloc` compiles for the engines that interpret
-//! (`docs/internals/memory-in-coil.md`, step 7c), for each built-in
-//! strategy.
+//! The strategy's `alloc` and the slab's `refill` compile for the engines
+//! that interpret (`docs/internals/memory-in-coil.md`, steps 7c and 9a),
+//! for each built-in strategy.
 
 fn bodies(src: &str) -> Vec<compiler::native_mir::NativeBody> {
     compiler::native_mir::without_native_capture(|| {
@@ -13,13 +13,16 @@ fn bodies(src: &str) -> Vec<compiler::native_mir::NativeBody> {
 }
 
 #[test]
-fn each_strategy_gives_an_alloc_entry() {
+fn each_strategy_gives_alloc_and_refill_entries() {
     for src in ["fn main() {}", "#[memory(Arena)]\nfn main() {}", "#[memory(MarkSweep)]\nfn main() {}"] {
         let bodies = bodies(src);
-        let entry = coil_native::strategy_entry(&bodies).unwrap_or_else(|| panic!("no strategy entry for {src}"));
-        assert_eq!(entry.pc, machine::native::STRATEGY_ALLOC_PC);
+        let entries = coil_native::strategy_entry(&bodies);
+        let pcs: Vec<u32> = entries.iter().map(|e| e.pc).collect();
+        assert!(pcs.contains(&machine::native::STRATEGY_ALLOC_PC), "no alloc entry for {src}");
+        assert!(pcs.contains(&machine::native::STRATEGY_REFILL_PC), "no refill entry for {src}");
         // Compiled once a process.
-        let again = coil_native::strategy_entry(&bodies).expect("cached");
-        assert_eq!(again.entry as usize, entry.entry as usize);
+        let again = coil_native::strategy_entry(&bodies);
+        assert_eq!(again.len(), entries.len());
+        assert!(again.iter().zip(&entries).all(|(a, b)| a.entry as usize == b.entry as usize));
     }
 }
