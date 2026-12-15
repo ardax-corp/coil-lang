@@ -1045,6 +1045,8 @@ impl VirtualModules {
             host_exports(&[
                 ("count_shared", common::MEM_COUNT_SHARED_NATIVE),
                 ("release_last", common::MEM_RELEASE_LAST_NATIVE),
+                ("release_word", common::MEM_RELEASE_WORD_NATIVE),
+                ("release_tree", common::MEM_RELEASE_TREE_NATIVE),
                 ("counters", common::MEM_COUNTERS_NATIVE),
                 ("bumps", common::MEM_BUMPS_NATIVE),
             ]),
