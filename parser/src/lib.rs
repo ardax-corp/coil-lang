@@ -3397,8 +3397,9 @@ impl<'pratt> Pratt<'pratt> {
                 .ignore_then(self.string_lit_body())
                 .then_ignore(just('"'))
                 .map(AttrLit::String),
-            int_literal_i64(false).map(AttrLit::Int),
+            // Try the longer form before its integer prefix.
             attr_float,
+            int_literal_i64(false).map(AttrLit::Int),
             keyword!("true").to(AttrLit::Bool(true)),
             keyword!("false").to(AttrLit::Bool(false)),
         ));

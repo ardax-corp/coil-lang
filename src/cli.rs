@@ -373,7 +373,7 @@ enum RawCommand {
         #[arg(long)]
         batch: bool,
         /// Memory strategy the program is compiled for: rc (default), arena,
-        /// gc, none or a registered allocator. Must agree with `#[memory(...)]` on its `fn main`, if any
+        /// gc, none or a registered allocator. Must agree with `#[allocator(...)]` on its `fn main`, if any
         #[arg(long, value_name = "NAME")]
         memory: Option<String>,
         /// Debug Adapter Protocol over stdio

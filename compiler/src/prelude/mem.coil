@@ -7,7 +7,7 @@ trait Strategy<S> {
     static fn traces() -> bool {}
 }
 
-#[allocator(rc)]
+#[memory_strategy(rc)]
 class Counting {}
 
 impl Strategy for Counting {
@@ -37,7 +37,7 @@ impl Strategy for Counting {
     }
 }
 
-#[allocator(none)]
+#[memory_strategy(none)]
 class NoFree {}
 
 impl Strategy for NoFree {
@@ -67,7 +67,7 @@ impl Strategy for NoFree {
     }
 }
 
-#[allocator(arena)]
+#[memory_strategy(arena)]
 class Arena {}
 
 impl Strategy for Arena {
@@ -97,7 +97,7 @@ impl Strategy for Arena {
     }
 }
 
-#[allocator(gc)]
+#[memory_strategy(gc)]
 class MarkSweep {}
 
 impl Strategy for MarkSweep {

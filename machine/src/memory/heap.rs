@@ -5837,7 +5837,6 @@ mod tests {
         gc.as_ref().slot(i).expect("a slot")
     }
 
-    /// A counting heap that shares objects, as a thread's does.
     #[test]
     fn program_options_follow_empty_heaps_and_respect_host_limits() {
         let mut heap = thread_heap();
@@ -5855,6 +5854,27 @@ mod tests {
         assert_eq!(empty.byte_cap(), 9000);
     }
 
+    #[test]
+    fn bounded_cycle_trials_retain_the_frontier() {
+        let mut heap = thread_heap();
+        heap.register_cyclic_type(5);
+        let mut kinds: Vec<Box<[u8]>> = vec![Box::new([]); common::type_kinds_index(5) + 1];
+        kinds[common::type_kinds_index(5)] = Box::new([common::WORD_POINTER]);
+        heap.set_class_word_kinds(std::sync::Arc::new(kinds));
+        let a = cow_instance(&mut heap, vec![Value::from(0u64)]);
+        let b = cow_instance(&mut heap, vec![Value::from(a.addr())]);
+        let Object::Instance(gc) = a else { unreachable!() };
+        gc.payload_mut().set_slot(0, Value::from(b.addr()));
+        a.rc_set_count(1);
+        b.rc_set_count(1);
+        assert_eq!(heap.cycle_garbage(&[]).len(), 2);
+        heap.options.max_depth = 1;
+        assert!(heap.cycle_garbage(&[]).is_empty());
+        heap.options.max_depth = 2;
+        assert_eq!(heap.cycle_garbage(&[]).len(), 2);
+    }
+
+    /// A counting heap that shares objects, as a thread's does.
     fn thread_heap() -> Heap {
         let mut heap = Heap::default();
         heap.set_rc_counting(true);

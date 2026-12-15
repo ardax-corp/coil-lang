@@ -76,7 +76,7 @@ use parser::ast::{AttrArgs, AttrLit, FieldModifier};
 use std::collections::{HashMap, HashSet};
 
 /// Class fields belong to the allocator. Only unbound names configure
-/// the underlying heap. Apply each layer once so main can override defaults.
+/// the underlying heap. The attribute grammar admits only literal values.
 #[derive(Default)]
 pub(crate) struct Config<'a> {
     pub options: common::MemoryOptions,
@@ -156,7 +156,6 @@ pub(crate) struct Registration<'a> {
     pub key: &'a str,
     pub ty: &'a str,
     pub policy: MemoryStrategy,
-    pub config: Config<'a>,
 }
 
 /// Collect class registrations before tree shaking removes unused types.
@@ -164,22 +163,19 @@ pub(crate) fn registrations<'a>(ast: &Output<'a>) -> Vec<(parser::SimpleSpan, Re
     let E::Program(items) = ast.1.as_ref() else { return vec![] };
     let mut out = Vec::new();
     for (span, node) in items {
-        let E::Class { name, type_params, attrs, fields, .. } = node.as_ref() else { continue };
-        let mut marks = attrs.iter().filter(|a| a.name == "allocator");
+        let E::Class { name, type_params, attrs, .. } = node.as_ref() else { continue };
+        let mut marks = attrs.iter().filter(|a| a.name == "memory_strategy");
         let Some(mark) = marks.next() else { continue };
         let result = (|| {
             let key = match &mark.args {
                 AttrArgs::Idents(names) if names.len() == 1 => Some(names[0]),
-                AttrArgs::Named(key, _) => Some(*key),
                 _ => None,
             };
             let Some(key) = key.filter(|_| marks.next().is_none() && type_params.is_empty()) else {
-                return Err("expected one `#[allocator(Name)]` on a concrete class".into());
+                return Err("expected one `#[memory_strategy(Name)]` on a concrete class".into());
             };
             let policy = selected(ast, name).unwrap_or_else(|| Err(format!("allocator `{name}` needs an impl of `mem::Strategy` in its module")))?;
-            let mut config = Config::default();
-            config.apply(&mark.args, policy, fields)?;
-            Ok(Registration { key, ty: name, policy, config })
+            Ok(Registration { key, ty: name, policy })
         })();
         out.push((*span, result));
     }

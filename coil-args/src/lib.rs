@@ -55,7 +55,7 @@ pub struct OptLevelFlags {
     /// and the cycle collector, default), arena (an arena per heap; only
     /// resource objects are counted), gc (a tracing collector; only
     /// resource objects are counted) or none (nothing is
-    /// counted or freed; experimental), or a name registered with #[allocator(Name)]
+    /// counted or freed; experimental), or a name registered with `#[memory_strategy(Name)]`
     #[arg(long, value_name = "NAME")]
     pub memory: Option<String>,
 }

@@ -344,6 +344,7 @@ impl Pipeline {
         self.entry_file = Some(file.to_path_buf());
         self.enqueue_file(file.to_path_buf());
         self.discover_all();
+        let selection_errors = self.choose_program_memory(file);
         if cancelled() {
             return None;
         }
@@ -409,6 +410,13 @@ impl Pipeline {
                 .map(|m| self.remap_generated(&item.file, m))
                 .collect();
             results.push((item.file, messages));
+        }
+        for (path, error) in selection_errors {
+            if let Some((_, messages)) = results.iter_mut().find(|(file, _)| *file == path) {
+                messages.push(error);
+            } else {
+                results.push((path, vec![error]));
+            }
         }
         Some(results)
     }
@@ -756,11 +764,11 @@ impl Pipeline {
         false
     }
 
-    /// The program's strategy: `#[memory(Name)]` on the entry module's
+    /// The program's strategy: `#[allocator(Type, ...)]` on the entry module's
     /// `fn main`, else `--memory`, else counting. Another module's `fn main`
     /// may not name one (decision 3 of `memory-strategy.md`), nor may the
-    /// attribute disagree with the flag. `false` when it refused.
-    fn choose_program_memory(&mut self, entry: &Path) -> bool {
+    /// attribute disagree with the flag.
+    fn choose_program_memory(&mut self, entry: &Path) -> Vec<(PathBuf, Message)> {
         use common::MemoryStrategy;
         let mut errors: Vec<(PathBuf, Message)> = Vec::new();
         // This registry belongs to one compilation, including every module
@@ -775,7 +783,7 @@ impl Pipeline {
                 if path == entry {
                     attr = Some((name, span, args));
                 } else {
-                    let text = "`#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it".to_string();
+                    let text = "`#[allocator(...)]` or `#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it".to_string();
                     errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
                 }
             }
@@ -822,7 +830,7 @@ impl Pipeline {
             if let (Some(key), Some(flag)) = (selected, self.memory_flag.as_deref())
                 && flag != key
             {
-                let text = format!("`#[memory({name})]` disagrees with `--memory {flag}`");
+                let text = format!("the selected strategy `{name}` disagrees with `--memory {flag}`");
                 let mut msg = Message::error(ErrorCode::MemoryStrategy, text, span.into_range());
                 msg.with_help(format!("drop the flag, or pass `--memory {key}`"));
                 errors.push((entry.to_owned(), msg));
@@ -830,7 +838,7 @@ impl Pipeline {
         }
         let key = selected.or(self.memory_flag.as_deref()).unwrap_or("rc");
         let range = attr.map_or(0..0, |(_, span, _)| span.into_range());
-        let memory = match registry.get_mut(key) {
+        let memory = match registry.get(key) {
             Some((module, qualified, _, reg)) => {
                 if !self.host_grants.allows_memory(module) {
                     let text = format!("allocator `{key}` ({qualified}) requires `--allow-memory`");
@@ -841,35 +849,26 @@ impl Pipeline {
             }
             None => MemoryStrategy::parse(key).unwrap_or_else(|text| {
                 errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy,
-                    format!("{text} or a registered `#[allocator(Name)]`"), range.clone())));
+                    format!("{text} or a registered `#[memory_strategy(Name)]`"), range.clone())));
                 MemoryStrategy::default()
             }),
         };
-        self.memory_options = Default::default();
-        let mut builtin = crate::strategy::Config::default();
-        let (config, fields) = match registry.get_mut(key) {
-            Some((_, _, path, reg)) => {
-                let ast = self.ast_cache.get(path).and_then(|c| c.ast()).unwrap();
-                (&mut reg.config, crate::strategy::fields(ast, reg.ty))
+        let mut config = crate::strategy::Config::default();
+        if let Some((_, _, args)) = attr {
+            let fields = registry.get(key).and_then(|(_, _, path, reg)| {
+                let ast = self.ast_cache.get(path)?.ast()?;
+                Some(crate::strategy::fields(ast, reg.ty))
+            }).unwrap_or_default();
+            if let Err(text) = config.apply(args, memory, fields) {
+                errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy, text, range)));
             }
-            None => (&mut builtin, &[][..]),
-        };
-        if let Some((_, _, args)) = attr && let Err(text) = config.apply(args, memory, fields) {
-            errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy, text, range)));
         }
         self.memory_options = config.options;
-        for (_, _, path, reg) in registry.into_values() {
-            reg.config.initialize(self.ast_cache.get_mut(&path).unwrap(), reg.ty);
+        if errors.is_empty() && let Some((_, _, path, reg)) = registry.get(key) {
+            config.initialize(self.ast_cache.get_mut(path).unwrap(), reg.ty);
         }
         self.use_memory(memory);
-        if errors.is_empty() {
-            return true;
-        }
-        for (path, message) in errors {
-            self.emit_located(&path.to_string_lossy(), message);
-        }
-        self.failed = true;
-        false
+        errors
     }
 
     /// The `#[no_alloc]` check (`codegen/no_alloc.rs`) over the linked
@@ -2162,7 +2161,12 @@ impl Pipeline {
         // Discovery + dependency-ordered compile (see `compile`).
         self.discover_all();
         let entry = self.entry_file.clone().unwrap_or_default();
-        if !self.choose_program_memory(&entry) {
+        let errors = self.choose_program_memory(&entry);
+        if !errors.is_empty() {
+            for (path, message) in errors {
+                self.emit_located(&path.to_string_lossy(), message);
+            }
+            self.failed = true;
             return Err(CompileFail);
         }
         self.expand_user_macros();
