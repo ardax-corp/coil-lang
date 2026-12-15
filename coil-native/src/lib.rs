@@ -159,10 +159,9 @@ pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u3
 /// 7c): the pseudo entries [`jit`] gives a program
 /// (`machine::native::STRATEGY_ALLOC_PC`), compiled from the program's own
 /// hooks, so the runtime takes its young slots from the same Coil code as
-/// under native code. Append them onto the interpreter's entries. The hooks of
-/// a strategy are the same in every program of a process (their layout
-/// reads fold to this runtime's), so each strategy compiles once and its
-/// code stays for the rest of the process. Empty when it does not compile.
+/// under native code. Append them onto the interpreter's entries. Each
+/// distinct set of compiled hook bodies, including folded allocator fields,
+/// keeps its own entries for the life of the process. Empty on failure.
 pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     static ENTRIES: std::sync::Mutex<Vec<(Vec<u8>, Vec<NativeEntry>)>> = std::sync::Mutex::new(Vec::new());
     let hooks: Vec<NativeBody> = bodies.iter().filter(|b| compiler::macros::is_memory_hook(&b.name)).cloned().collect();
