@@ -284,7 +284,8 @@ native code reloads its words.
   parameters are `int`, `float`, `float32`, `bool`, `string`, `constbytes`, `bytes` or `ptr` and
   its result is `int`, `float`, `float32`, `bool`, `ptr`, `string` or `void`, native code calls
   the C function directly at the address module setup stored (`FFI_OP_ADDR`), with
-  the platform's C calling convention: no runtime call and no libffi. A `bool` goes
+  the platform's C calling convention, placed by `common::c_abi::classify`
+  (docs/internals/c-abi-layer.md): no runtime call. A `bool` goes
   as its byte and comes back as `true` for any nonzero byte. Each pointer argument
   comes from `coil_native_ffi_arg`: a `string` as a NUL-terminated copy for the call
   (dropped by `coil_native_ffi_done` once the result is read), a byte view or a
@@ -357,13 +358,13 @@ native code reloads its words.
   floating-point for x86-64 System V's classification (an eightbyte of two of them, or
   of one and padding, is one vector register loaded as its 8 bytes), and four or fewer
   of them are an AArch64 homogeneous aggregate of `s` registers, four bytes apart.
-  The MIR interpreter's libffi call passes `ffi_type_float`. A callback cannot take or
-  return one yet. A struct field `[T; N]` is a C array of numbers or bools (`float
+  The runtime's call (the MIR interpreter's) passes it through the same
+  classifier in its Cranelift call stub. A struct field `[T; N]` is a C array of numbers or bools (`float
   m[16]` is `m: [float32; 16]`, FFI tag `ARRAY` with the element and length in its aux):
   its value is a coil `[T; N]`, laid out in place as `N` elements, and classified as
   `N` fields of the element type (`flat_c_struct_fields`), which is what both ABIs
-  do with an array member. libffi has no array type, so the runtime's call describes
-  one as a struct of its elements. A C callback (an extern parameter of function type, `fn(int x) ->
+  do with an array member; the runtime's call stubs flatten it the same way
+  (`machine::ffi::stub::c_struct`). A C callback (an extern parameter of function type, `fn(int x) ->
   int cb`, whose argument names a top-level function) goes direct as the address of
   a thunk the backend emits per callback function and signature,
   `coil_cb_thunk_<body>_<aux>`: a C-convention entry that stores its arguments as
@@ -375,8 +376,8 @@ native code reloads its words.
   parameters without `float32`, and above 2^16 a wider one (archive 8.26), whose
   bits 16 to 26 sit in the tag word's bits 5 to 15 (`encode_tag_operand`; every tag
   is below 32). A C `float` parameter is widened to the `float` coil takes, and a
-  `float32` result rounded, in the thunk (`thunk_body`) and the runtime's libffi
-  closure alike. A closure callback is one whose signature has a `userdata`
+  `float32` result rounded, in the thunk (`thunk_body`), which the runtime's
+  callbacks use too (`coil-native/src/stub.rs`). A closure callback is one whose signature has a `userdata`
   parameter (`tag::USERDATA`): the extern declaration has one `userdata`
   parameter too, which coil code does not pass. The call passes the closure given
   for the callback parameter there (as an `int` word) and the signature's thunk
@@ -400,8 +401,8 @@ native code reloads its words.
   with copies of its own (`own_ffi_copies`), so its extern calls leave the outer
   call's in place (#3021). C may also call a callback on a thread it started
   itself (a library's worker pool, an audio thread), outside any extern call on
-  that thread: `coil_native_callback` finds no context there, and the libffi
-  closure finds its driver bound to another thread (`driver_bound_here`). The
+  that thread: `coil_native_callback` finds no context there, and the runtime's
+  callback thunk finds its driver bound to another thread (`driver_bound_here`). The
   callback then runs on that thread's own runtime (`machine/src/foreign.rs`):
   made on its first callback and kept, with its own heap, the program's code
   and copies of the program's statics as they were when the first C call that
@@ -414,9 +415,9 @@ native code reloads its words.
   315 ns; one passing a 16-byte struct about 18 ns against 400 ns through the
   runtime's call, and one that also returns one (a new record) about 60 ns against
   760 ns. A call to `apply_cb(doubler, i)` (C calls the coil function once) costs
-  about 60 ns; through `invoke` with a `Callback` about 400 ns, where the runtime
-  used to make a new libffi closure on each call (about 1.5 us, and never freed);
-  it now keeps one per function and signature.
+  about 60 ns; through `invoke` with a `Callback` about 400 ns (these runtime
+  figures were taken with libffi, before the Cranelift stubs; the runtime keeps
+  one thunk per function and signature).
 
 `CallIndirect` runs through `coil_native_call_value` and `Driver::call_value`, which
 handles exact calls, partial and over-application and dictionaries. A function value
@@ -1123,31 +1124,23 @@ all`. Two changes take it to 675 KB (-39%) with the same instruction counts:
   builds the `dload` gate only through `coil_cli::FfiLink`. `coil-rt` exports the full
   link as `coil_ffi_link`, and the AOT object's `coil_aot_ffi` holds its address when a
   body has a `MirInst::Ffi`, else null (`coil_native::ffi_link_table`). Without that
-  reference the link drops libffi, `libloading`, the FFI registry, the `dload` gate and
+  reference the link drops `libloading`, the FFI registry, the `dload` gate and
   `sha2`. Every other start (`coil FILE`, `coil run`, the JIT runner, `coil debug`)
   passes the hook. A program with no FFI op whose package still says it uses FFI exits
   with "linked without FFI"; `coil package` makes neither. When every library the
   program's `extern` blocks name is linked into the executable (`--link-static`, or a
-  shared library on ELF) and every extern call is direct (no `runtime_extern_call`,
-  `Ids::runtime_ffi`) with no `MirFfiOp::Invoke`, `coil_aot_ffi` holds
+  shared library on ELF), `coil_aot_ffi` holds
   `coil_ffi_link_linked` instead (`coil_cli::FFI_LINK_LINKED`,
   `machine::FFI_LINKED_HOOK`): module setup's load, declare and address ops read the
-  executable's `coil_static_syms` table, and there is no native lock, gate, `dload` or
-  libffi (`examples/ffi_sum.coil`: 1,045 KB -> 905 KB with `--strip-symbols all`).
-  A direct call makes its own argument copies (`machine::ffi::DirectCopies`, through
-  `coil_native_ffi_arg` / `coil_native_ffi_done`) and panics on an argument it cannot
-  pass, so it never retries on the runtime's libffi call.
-  windows-gnu drops none of this by `--gc-sections`: rustc puts no function of that
-  target in its own section, and GNU ld keeps every `.pdata` entry, which names every
-  function, so every archive member the runtime object references stays (#2907). There
-  a `coil package` executable that takes no `coil_ffi_link` defines the libffi symbols
-  the runtime library imports (`coil_native::libffi_imports`: the `ffi_` symbols its
-  members that are not libffi's leave undefined; `AotEntryPoints::libffi_stubs`):
-  functions as traps, `ffi_type_*` zeroed. The link resolves the runtime's references
-  there and pulls no libffi member (the release runtime cross-linked with no FFI:
-  1,554 KB -> 1,532 KB stripped). Not for `--emit` objects and libraries, whose host
-  may bring libffi, nor when a `--link-static` library names an `ffi_` symbol or a
-  `--link-arg` names `ffi`.
+  executable's `coil_static_syms` table, and there is no native lock, gate or `dload`
+  (`examples/ffi_sum.coil`: 1,045 KB -> 905 KB with `--strip-symbols all`, then with
+  libffi). A direct call makes its own argument copies (`machine::ffi::DirectCopies`,
+  through `coil_native_ffi_arg` / `coil_native_ffi_done`) and panics on an argument it
+  cannot pass. No AOT executable makes an extern call through the runtime: it has no
+  code generator for the runtime's call stubs, so `coil package` refuses a program
+  that would (an argument tuple, or a signature native code cannot place) and points at
+  `--no-aot` (docs/internals/c-abi-layer.md). No runtime links libffi, so the
+  windows-gnu libffi symbol stubs (#2907) are gone.
 - **Size-trimmed std** (-300 KB): `scripts/build_runtime.sh` builds the release
   `libcoil.a` on Linux with std rebuilt (`-Zbuild-std`, `RUSTC_BOOTSTRAP=1`
   on stable, needs `rust-src`): without std's backtrace symbolizer (`gimli`,
@@ -1244,8 +1237,7 @@ archive is the build tool's job (spool); the compiler takes paths only.
   gate (no file to open, pin or grant at run time; compiling the `extern` block took
   `--allow-dload`), and an FFI load marks the library object
   (`ObjLibrary::static_symbols`), so a declare takes each function's address from the
-  table. Calls go as for a shared library: direct for scalar signatures, libffi
-  otherwise.
+  table. Calls go as for a shared library: direct.
 - The native lock and `--check-native` skip linked stems.
 - A declare of a symbol the table does not hold looks it up in the process.
 
