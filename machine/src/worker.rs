@@ -136,7 +136,7 @@ fn run_on(rt: &mut Runtime, job: Job) {
         rt.program_string_cache.clear();
         rt.program_string_cache.resize(program.strings.len(), Value::default());
         let native = native.expect("runs_natively checked the native code");
-        rt.heap.owned_mut().set_strategy_alloc(native.strategy_alloc());
+        rt.heap.owned_mut().set_strategy(native.strategy());
         rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
         // A job reads the spawner's statics, as on the runtime.
         rt.statics = vec![Value::default(); program.static_slot_count as usize];

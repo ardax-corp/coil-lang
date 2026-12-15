@@ -762,13 +762,36 @@ pub type NativeEntryFn = unsafe extern "C" fn(ctx: *mut NativeCtx, args: *const 
 /// addr`, `0` to allocate another way; it counts the object live, not its
 /// bytes, and leaves a type's `drop` to the caller. `ctx` points at a
 /// context of [`NativeCtx`]'s layout whose heap, counters and cursors are
-/// the allocating heap's ([`crate::memory::Heap::set_strategy_alloc`]).
+/// the allocating heap's ([`crate::memory::Heap::set_strategy`]).
 pub type StrategyAllocFn = unsafe extern "C" fn(ctx: *mut u64, class: i64, slot: i64) -> i64;
 
 /// The pc of the pseudo entry that carries [`StrategyAllocFn`] through the
 /// code's entry tables (JIT, code image and AOT alike): no body has it, and
 /// [`NativeCode::new`] takes it out of the entries.
 pub const STRATEGY_ALLOC_PC: u32 = u32::MAX;
+
+/// The pc of the pseudo entry that carries the strategy's `refill`
+/// (`mem_slab::refill`, `docs/internals/memory-in-coil.md` step 9a) as a
+/// [`StrategyAllocFn`]: `(ctx, class, slot) -> addr`, the first slot of
+/// the class's next spare nursery chunk, now its current one; `0` when no
+/// spare chunk waits.
+pub const STRATEGY_REFILL_PC: u32 = u32::MAX - 1;
+
+/// Whether `pc` is a strategy entry's pseudo pc, not a body's.
+pub fn is_strategy_pc(pc: u32) -> bool {
+    pc == STRATEGY_ALLOC_PC || pc == STRATEGY_REFILL_PC
+}
+
+/// The program's strategy's entry points the runtime calls, compiled from
+/// Coil (`docs/internals/memory-in-coil.md`): `None` where no native code
+/// compiled them (the engines without it fall back to the Rust slab).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StrategyTable {
+    /// The strategy's `alloc` ([`STRATEGY_ALLOC_PC`]).
+    pub alloc: Option<StrategyAllocFn>,
+    /// The slab's nursery `refill` ([`STRATEGY_REFILL_PC`]).
+    pub refill: Option<StrategyAllocFn>,
+}
 
 /// Words of a strategy call's context ([`StrategyAllocFn`]).
 pub const STRATEGY_CTX_WORDS: usize = std::mem::size_of::<NativeCtx>().div_ceil(8);
@@ -896,19 +919,23 @@ pub struct NativeCode {
     complete: bool,
     /// What [`NativeEntry::data`] points into, kept for as long as the code.
     keep: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-    /// The program's strategy's `alloc` (the [`STRATEGY_ALLOC_PC`] entry).
-    strategy_alloc: Option<StrategyAllocFn>,
+    /// The program's strategy's entries (the [`STRATEGY_ALLOC_PC`] and
+    /// [`STRATEGY_REFILL_PC`] entries).
+    strategy: StrategyTable,
 }
 
 impl NativeCode {
     /// `sites` are the panic sites the code names.
     pub fn new(mut entries: Vec<NativeEntry>, sites: Vec<NativeSite>) -> Self {
-        let strategy_alloc = entries.iter().position(|e| e.pc == STRATEGY_ALLOC_PC).map(|k| {
-            let e = entries.swap_remove(k);
-            // SAFETY: the backend gave the entry this ABI
-            // (`define_strategy_entries`).
-            unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(e.entry) }
-        });
+        let mut take = |pc: u32| {
+            entries.iter().position(|e| e.pc == pc).map(|k| {
+                let e = entries.swap_remove(k);
+                // SAFETY: the backend gave the entry this ABI
+                // (`define_strategy_entries`).
+                unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(e.entry) }
+            })
+        };
+        let strategy = StrategyTable { alloc: take(STRATEGY_ALLOC_PC), refill: take(STRATEGY_REFILL_PC) };
         let code_len = entries.iter().map(|e| e.pc as usize + 1).max().unwrap_or(0);
         let mut by_pc = vec![0u32; code_len];
         let mut kept = Vec::with_capacity(entries.len());
@@ -925,12 +952,12 @@ impl NativeCode {
                 fast[e.pc as usize] = word | (u64::from(e.arity) << FAST_ARITY_SHIFT);
             }
         }
-        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None, strategy_alloc }
+        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None, strategy }
     }
 
-    /// The program's strategy's `alloc`, for the runtime's allocations.
-    pub fn strategy_alloc(&self) -> Option<StrategyAllocFn> {
-        self.strategy_alloc
+    /// The program's strategy's entries, for the runtime's allocations.
+    pub fn strategy(&self) -> StrategyTable {
+        self.strategy
     }
 
     /// The code, keeping `owner` alive with it: an engine's entries point

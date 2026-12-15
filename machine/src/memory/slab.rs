@@ -12,15 +12,43 @@ const CHUNK: usize = 64 * 1024;
 /// Entries of [`Slab::chunk_for`]'s recent-chunk cache.
 const RECENT: usize = 4096;
 
+/// A chunk's record in its slab's table, which a strategy written in Coil
+/// reads (`common::memory_layout`'s `CHUNK_*`): a nursery class's used and
+/// spare chunks are lists linked through their records
+/// ([`Bump::used`], [`Bump::spare`]; `docs/internals/memory-in-coil.md`,
+/// step 9a). Records never move.
+#[repr(C)]
 struct Chunk {
     ptr: *mut u8,
+    /// The record of the next chunk of the nursery list this one is on
+    /// (its address), `0` at the end. Only the owning slab writes it.
+    link: AtomicU64,
+    /// Its index in the table ([`ChunkTable::push`] sets it).
+    index: u64,
     meta: PageMeta,
 }
 
+impl Chunk {
+    fn new(ptr: *mut u8, meta: PageMeta) -> Self {
+        Self { ptr, link: AtomicU64::new(0), index: 0, meta }
+    }
+}
+
+/// Byte offsets in a chunk record of the chunk's address, its list link,
+/// its first slot and the end of its last slot (`u32`s, from the chunk's
+/// start), for the layout entries (`machine::layout_value`).
+pub(crate) const CHUNK_PTR_OFFSET: usize = std::mem::offset_of!(Chunk, ptr);
+pub(crate) const CHUNK_LINK_OFFSET: usize = std::mem::offset_of!(Chunk, link);
+pub(crate) const CHUNK_FIRST_OFFSET: usize = std::mem::offset_of!(Chunk, meta) + std::mem::offset_of!(PageMeta, first_off);
+pub(crate) const CHUNK_END_OFFSET: usize = std::mem::offset_of!(Chunk, meta) + std::mem::offset_of!(PageMeta, slots_end);
+
+#[repr(C)]
 struct PageMeta {
     slot_size: u32,
     slot_align: u32,
     first_off: u32,
+    /// Offset from the chunk's start of the end of its last whole slot.
+    slots_end: u32,
     /// `ceil(2^64 / slot_size)`: an offset `n` is a multiple of the slot
     /// size iff `n * slot_magic <= slot_magic - 1` (wrapping), a multiply
     /// where `%` divides on every heap-pointer probe.
@@ -29,7 +57,14 @@ struct PageMeta {
 
 impl PageMeta {
     fn new(slot_size: u32, slot_align: u32, first_off: u32) -> Self {
-        Self { slot_size, slot_align, first_off, slot_magic: (u64::MAX / u64::from(slot_size)).wrapping_add(1) }
+        let slots = (CHUNK as u32).saturating_sub(first_off) / slot_size;
+        Self {
+            slot_size,
+            slot_align,
+            first_off,
+            slots_end: first_off + slots * slot_size,
+            slot_magic: (u64::MAX / u64::from(slot_size)).wrapping_add(1),
+        }
     }
 
     /// Whether `rel` (an offset from the first slot) starts a slot.
@@ -273,8 +308,9 @@ impl ChunkTable {
     }
 
     /// Single writer (caller holds the heap alloc lock when shared).
-    fn push(&mut self, c: Chunk) {
+    fn push(&mut self, mut c: Chunk) {
         let i = self.len.load(Ordering::Relaxed);
+        c.index = i as u64;
         let (k, off) = Self::seg_of(i);
         assert!(k < SEGS, "gc slab chunk table full");
         let mut seg = self.segs[k].load(Ordering::Relaxed);
@@ -711,23 +747,71 @@ pub struct Bump {
     pub next: u64,
     pub end: u64,
     pub free: u64,
+    /// The class's chunks allocated into since the last promotion, the
+    /// current one first: a list of chunk records ([`Chunk`]'s `link`),
+    /// `0` when empty. A region's cursors leave it and `spare` at zero.
+    pub used: u64,
+    /// The class's reset chunks (every slot poisoned), waiting for reuse:
+    /// a list of chunk records as `used` is. The strategy's `refill`
+    /// takes the next one (`mem_slab::refill`).
+    pub spare: u64,
 }
 
 /// Byte offset in a freed young slot of the link to the next one: the
 /// first word after the header (every nursery slot is at least 16 bytes).
 pub const FREE_LINK: u64 = 8;
 
-/// One size class's nursery: the chunk being bump-allocated and the reset
-/// chunks waiting for reuse.
+/// One size class's nursery. Its chunks in use and its spare ones are
+/// lists in its cursor ([`Bump::used`], [`Bump::spare`]).
 struct YoungClass {
     key: (u32, u32),
-    /// Chunks of this class allocated into since the last promotion, the
-    /// current one last.
-    used: Vec<usize>,
     /// Index of this class's cursor in [`Slab::bumps`].
     cursor: usize,
-    /// Reset nursery chunks of this class (every slot poisoned).
-    spare: Vec<usize>,
+}
+
+/// The chunk record at `addr`, an entry of a live [`ChunkTable`] (records
+/// never move).
+///
+/// # Safety
+/// `addr` is such a record's address, and its table outlives the result.
+unsafe fn record<'a>(addr: u64) -> &'a Chunk {
+    // SAFETY: the caller's.
+    unsafe { &*(addr as *const Chunk) }
+}
+
+/// The chunk indices of the nursery list at `head`, in list order.
+fn list_indices(head: u64) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut c = head;
+    while c != 0 {
+        // SAFETY: a list holds records of its slab's table.
+        let r = unsafe { record(c) };
+        out.push(r.index as usize);
+        c = r.link.load(Ordering::Relaxed);
+    }
+    out
+}
+
+/// Keep the chunks of the nursery list at `head` that `keep` takes (by
+/// index), in order.
+fn retain_list(head: &mut u64, mut keep: impl FnMut(usize) -> bool) {
+    let mut kept: Vec<u64> = Vec::new();
+    let mut c = *head;
+    while c != 0 {
+        // SAFETY: as in `list_indices`.
+        let r = unsafe { record(c) };
+        if keep(r.index as usize) {
+            kept.push(c);
+        }
+        c = r.link.load(Ordering::Relaxed);
+    }
+    let mut next = 0;
+    for &c in kept.iter().rev() {
+        // SAFETY: as above.
+        unsafe { record(c) }.link.store(next, Ordering::Relaxed);
+        next = c;
+    }
+    *head = next;
 }
 
 /// Position of a walk over every slot of the resident chunks (sweep, heap
@@ -846,10 +930,7 @@ impl Slab {
             }
             other.chunks.dir.clear(c.ptr as u64);
             at.push(self.chunks.len());
-            self.chunks.push(Chunk {
-                ptr: c.ptr,
-                meta: PageMeta::new(c.meta.slot_size, c.meta.slot_align, c.meta.first_off),
-            });
+            self.chunks.push(Chunk::new(c.ptr, PageMeta::new(c.meta.slot_size, c.meta.slot_align, c.meta.first_off)));
         }
         other.retired.clear();
         let own = |i: usize| at.get(i).copied().filter(|&j| j != usize::MAX);
@@ -878,11 +959,16 @@ impl Slab {
             }
         }
         for class in std::mem::take(&mut other.young) {
-            if class.spare.is_empty() {
+            // Its records are still mapped: `other` drops below.
+            let spare = list_indices(other.bumps[class.cursor].spare);
+            other.bumps[class.cursor].spare = 0;
+            if spare.is_empty() {
                 continue;
             }
             let at_class = self.young_class_at(class.key.0 as usize, class.key.1 as usize);
-            self.young[at_class].spare.extend(class.spare.into_iter().filter_map(own));
+            for j in spare.into_iter().rev().filter_map(own) {
+                self.push_spare(at_class, j);
+            }
         }
     }
 
@@ -912,24 +998,34 @@ impl Slab {
     /// ([`Self::finish_young`]).
     #[inline]
     pub fn alloc_young(&mut self, layout: Layout) -> NonNull<u8> {
-        let (slot_size, align) = slot_dims(layout);
-        let key = (slot_size as u32, align as u32);
-        if let Some(cursor) = self.young_cursor(key) {
-            let bump = &mut self.bumps[cursor];
-            if bump.next + slot_size as u64 <= bump.end {
-                let p = bump.next;
-                bump.next += slot_size as u64;
-                return unsafe { NonNull::new_unchecked(p as *mut u8) };
-            }
-            if bump.free != 0 {
-                let p = bump.free;
-                // SAFETY: a freed young slot holds the next one's address
-                // at `FREE_LINK` (`free_young`).
-                bump.free = unsafe { *((p + FREE_LINK) as *const u64) };
-                return unsafe { NonNull::new_unchecked(p as *mut u8) };
-            }
+        if let Some(p) = self.alloc_young_fast(layout) {
+            return p;
         }
+        let (slot_size, align) = slot_dims(layout);
         self.young_refill(slot_size, align)
+    }
+
+    /// [`Self::alloc_young`] from the class's current chunk or its freed
+    /// slots only: `None` when both are spent (or the class has no
+    /// cursor yet), for a refill to follow.
+    #[inline]
+    pub fn alloc_young_fast(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+        let (slot_size, _) = slot_dims(layout);
+        let cursor = self.young_cursor(Self::class_of(layout))?;
+        let bump = &mut self.bumps[cursor];
+        if bump.next + slot_size as u64 <= bump.end {
+            let p = bump.next;
+            bump.next += slot_size as u64;
+            return Some(unsafe { NonNull::new_unchecked(p as *mut u8) });
+        }
+        if bump.free != 0 {
+            let p = bump.free;
+            // SAFETY: a freed young slot holds the next one's address
+            // at `FREE_LINK` (`free_young`).
+            bump.free = unsafe { *((p + FREE_LINK) as *const u64) };
+            return Some(unsafe { NonNull::new_unchecked(p as *mut u8) });
+        }
+        None
     }
 
     /// The nursery class of `layout`, made if new: its index in
@@ -950,12 +1046,7 @@ impl Slab {
             self.young_small[i] = u8::try_from(cursor + 1).expect("few nursery classes");
         }
         assert!(cursor < YOUNG_CLASSES, "more than {YOUNG_CLASSES} nursery size classes");
-        self.young.push(YoungClass {
-            key,
-            used: Vec::new(),
-            cursor,
-            spare: Vec::new(),
-        });
+        self.young.push(YoungClass { key, cursor });
         cursor
     }
 
@@ -976,25 +1067,77 @@ impl Slab {
         self.bumps.as_mut_ptr()
     }
 
+    /// The refill of a class whose chunk and freed slots are spent, where
+    /// no strategy code does it (`mem_slab::refill`, which this mirrors:
+    /// the engines without native code until step 9f of
+    /// `docs/internals/memory-in-coil.md`): the next spare chunk, after a
+    /// fresh one is added when none waits.
     #[inline(never)]
     fn young_refill(&mut self, slot_size: usize, align: usize) -> NonNull<u8> {
         let at = self.young_class_at(slot_size, align);
-        let i = match self.young[at].spare.pop() {
-            Some(i) => i,
-            None => self.map_young_chunk(slot_size, align),
-        };
-        let c = self.chunks.get(i).expect("young chunk");
-        let first = c.ptr as u64 + u64::from(c.meta.first_off);
-        let slots = (CHUNK as u64 - u64::from(c.meta.first_off)) / slot_size as u64;
-        let class = &mut self.young[at];
-        class.used.push(i);
-        let free = self.bumps[class.cursor].free;
-        self.bumps[class.cursor] = Bump {
-            next: first + slot_size as u64,
-            end: first + slots * slot_size as u64,
-            free,
-        };
-        unsafe { NonNull::new_unchecked(first as *mut u8) }
+        if self.bumps[at].spare == 0 {
+            self.add_spare_chunk(at);
+        }
+        self.refill_from_spare(at).expect("a spare nursery chunk")
+    }
+
+    /// Move class `cursor`'s next spare chunk to its used list and point
+    /// the cursor past its first slot, which it returns: `None` with no
+    /// spare chunk. `mem_slab::refill` in Rust.
+    fn refill_from_spare(&mut self, cursor: usize) -> Option<NonNull<u8>> {
+        let b = &mut self.bumps[cursor];
+        let at = b.spare;
+        if at == 0 {
+            return None;
+        }
+        // SAFETY: the spare list holds records of this slab's table.
+        let c = unsafe { record(at) };
+        b.spare = c.link.load(Ordering::Relaxed);
+        c.link.store(b.used, Ordering::Relaxed);
+        b.used = at;
+        let base = c.ptr as u64;
+        let first = base + u64::from(c.meta.first_off);
+        b.next = first + u64::from(c.meta.slot_size);
+        b.end = base + u64::from(c.meta.slots_end);
+        NonNull::new(first as *mut u8)
+    }
+
+    /// Put a chunk for nursery class `cursor` on its spare list: a released
+    /// one of its size class, a chunk of the process-wide stock or a new
+    /// mapping. The runtime calls it when the strategy's `refill` finds no
+    /// spare chunk (steps 9b and 9d of `docs/internals/memory-in-coil.md`
+    /// move the mapping and the stock to Coil).
+    pub fn add_spare_chunk(&mut self, cursor: usize) {
+        let (slot_size, align) = (self.young[cursor].key.0 as usize, self.young[cursor].key.1 as usize);
+        let i = self.map_young_chunk(slot_size, align);
+        self.push_spare(cursor, i);
+    }
+
+    /// The address of chunk `i`'s record.
+    fn record_addr(&self, i: usize) -> u64 {
+        self.chunks.get(i).map_or(0, |c| std::ptr::from_ref(c) as u64)
+    }
+
+    /// Push chunk `i` on class `cursor`'s spare list.
+    fn push_spare(&mut self, cursor: usize, i: usize) {
+        let at = self.record_addr(i);
+        debug_assert!(at != 0, "spare chunk {i} is not in the table");
+        let b = &mut self.bumps[cursor];
+        // SAFETY: a record of this slab's table.
+        unsafe { record(at) }.link.store(b.spare, Ordering::Relaxed);
+        b.spare = at;
+    }
+
+    /// Take the next chunk off class `cursor`'s spare list.
+    fn pop_spare(&mut self, cursor: usize) -> Option<usize> {
+        let b = &mut self.bumps[cursor];
+        if b.spare == 0 {
+            return None;
+        }
+        // SAFETY: the spare list holds records of this slab's table.
+        let c = unsafe { record(b.spare) };
+        b.spare = c.link.load(Ordering::Relaxed);
+        Some(c.index as usize)
     }
 
     /// A chunk of the class for the nursery: a released one of that class,
@@ -1009,10 +1152,7 @@ impl Slab {
         } else {
             let ptr = reuse::chunk();
             let first_off = align_up(ptr as usize, align) - ptr as usize;
-            self.chunks.push(Chunk {
-                ptr,
-                meta: PageMeta::new(slot_size as u32, align as u32, first_off as u32),
-            });
+            self.chunks.push(Chunk::new(ptr, PageMeta::new(slot_size as u32, align as u32, first_off as u32)));
             self.chunks.len() - 1
         }
     }
@@ -1062,7 +1202,7 @@ impl Slab {
     /// Whether any nursery chunk holds objects.
     #[inline]
     pub fn has_young_chunks(&self) -> bool {
-        self.young.iter().any(|c| !c.used.is_empty())
+        self.young.iter().any(|c| self.bumps[c.cursor].used != 0)
     }
 
     /// The nursery chunks in use: `(chunk index, first slot, end, slot
@@ -1072,8 +1212,11 @@ impl Slab {
     pub fn young_spans(&self) -> Vec<(usize, u64, u64, u64)> {
         let mut out = Vec::new();
         for class in &self.young {
-            let last = class.used.len();
-            for (n, &i) in class.used.iter().enumerate() {
+            // Oldest first, the current chunk last, as they were taken.
+            let mut used = list_indices(self.bumps[class.cursor].used);
+            used.reverse();
+            let last = used.len();
+            for (n, &i) in used.iter().enumerate() {
                 let Some(c) = self.chunks.get(i) else {
                     continue;
                 };
@@ -1093,8 +1236,7 @@ impl Slab {
     /// End of the last slot of chunk `i` (a promoted chunk's unused tail).
     pub fn chunk_slots_end(&self, i: usize) -> u64 {
         let c = self.chunks.get(i).expect("chunk");
-        let size = u64::from(c.meta.slot_size);
-        c.ptr as u64 + u64::from(c.meta.first_off) + (CHUNK as u64 - u64::from(c.meta.first_off)) / size * size
+        c.ptr as u64 + u64::from(c.meta.slots_end)
     }
 
     /// End a promotion: `promoted` chunks join the old space with `free`
@@ -1102,13 +1244,21 @@ impl Slab {
     /// chunk in use is reset for reuse (its slots must already be
     /// poisoned). The current chunks restart empty.
     pub fn finish_young(&mut self, promoted: &[usize], free: Vec<NonNull<u8>>) {
-        for class in &mut self.young {
-            for i in class.used.drain(..) {
+        for class in &self.young {
+            let b = &mut self.bumps[class.cursor];
+            // Oldest first, as the spare list took them before.
+            let mut used = list_indices(b.used);
+            used.reverse();
+            b.used = 0;
+            for i in used {
                 if !promoted.contains(&i) {
-                    class.spare.push(i);
+                    let at = std::ptr::from_ref(self.chunks.get(i).expect("young chunk")) as u64;
+                    // SAFETY: a record of this slab's table.
+                    unsafe { record(at) }.link.store(b.spare, Ordering::Relaxed);
+                    b.spare = at;
                 }
             }
-            self.bumps[class.cursor] = Bump::default();
+            *b = Bump { spare: b.spare, ..Bump::default() };
         }
         for p in free {
             self.free(p);
@@ -1145,7 +1295,7 @@ impl Slab {
             return None;
         }
         let (slot_size, align) = (self.young[class].key.0 as usize, self.young[class].key.1 as usize);
-        let i = match self.young[class].spare.pop() {
+        let i = match self.pop_spare(class) {
             Some(i) => i,
             None => self.map_young_chunk(slot_size, align),
         };
@@ -1160,7 +1310,7 @@ impl Slab {
         self.region_bumps[class] = Bump {
             next: first + slot_size as u64,
             end: first + slots * slot_size as u64,
-            free: 0,
+            ..Bump::default()
         };
         // SAFETY: a slot of a mapped chunk.
         Some(unsafe { NonNull::new_unchecked(first as *mut u8) })
@@ -1193,7 +1343,7 @@ impl Slab {
         debug_assert!(self.region_depth > 0, "no region to close");
         for (class, i) in std::mem::take(&mut self.region_used) {
             self.region_mask[i] = false;
-            self.young[class].spare.push(i);
+            self.push_spare(class, i);
         }
         self.region_depth = self.region_depth.saturating_sub(1);
         match self.region_saved.pop() {
@@ -1451,7 +1601,7 @@ impl Slab {
             *e = free[i] == slots && !self.released_mask.get(i).copied().unwrap_or(false);
         }
         for class in &self.young {
-            for &i in &class.spare {
+            for i in list_indices(self.bumps[class.cursor].spare) {
                 if !self.released_mask.get(i).copied().unwrap_or(false) {
                     empty[i] = true;
                 }
@@ -1488,10 +1638,10 @@ impl Slab {
             class.slots.retain(|p| !gone(p.as_ptr() as u64));
             class.low_water = class.low_water.min(class.slots.len());
         }
-        for (k, class) in self.young.iter_mut().enumerate() {
-            class.used.retain(|&i| !empty[i]);
-            class.spare.retain(|&i| !empty[i]);
+        for (k, class) in self.young.iter().enumerate() {
             let b = &mut self.bumps[class.cursor];
+            retain_list(&mut b.used, |i| !empty[i]);
+            retain_list(&mut b.spare, |i| !empty[i]);
             if b.next < b.end && gone(b.next) {
                 // Its bump chunk went: the next allocation refills.
                 b.next = 0;
@@ -1656,10 +1806,7 @@ impl Slab {
             });
         }
         if new_chunk {
-            self.chunks.push(Chunk {
-                ptr,
-                meta: PageMeta::new(slot_size as u32, align as u32, first_off as u32),
-            });
+            self.chunks.push(Chunk::new(ptr, PageMeta::new(slot_size as u32, align as u32, first_off as u32)));
         }
         first_slot.expect("gc slab chunk smaller than one slot")
     }
@@ -1951,10 +2098,7 @@ mod tests {
         // they straddle 64 KiB buckets like real `mmap` results do.
         let first = |i: usize| ((i + 1) * CHUNK + 0x1234) as *mut u8;
         for i in 0..n {
-            t.push(Chunk {
-                ptr: first(i),
-                meta: PageMeta::new(8, 8, 0),
-            });
+            t.push(Chunk::new(first(i), PageMeta::new(8, 8, 0)));
             if i == 0 {
                 let p0: *const Chunk = t.get(0).unwrap();
                 assert_eq!(unsafe { (*p0).ptr }, first(0));

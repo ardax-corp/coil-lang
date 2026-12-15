@@ -225,8 +225,22 @@ pub mod layout {
     /// bytes the heap counts for it.
     pub const ENUM_CLASS: i64 = 38;
     pub const ENUM_SIZE: i64 = 39;
+    // 40 to 47: kept for step 8b of `docs/internals/memory-in-coil.md`
+    // (class-instance release), whose entries land in parallel.
+    /// Byte offsets in a nursery cursor of the heads of its class's lists
+    /// of chunks in use (the current one first) and of spare chunks: chunk
+    /// records, linked through [`CHUNK_LINK`], `0` when empty (step 9a).
+    pub const BUMP_USED: i64 = 48;
+    pub const BUMP_SPARE: i64 = 49;
+    /// Byte offsets in a chunk's record (in its slab's table): the chunk's
+    /// address, the next record of the list it is on, and (`u32`s, from
+    /// the chunk's start) its first slot and the end of its last slot.
+    pub const CHUNK_PTR: i64 = 50;
+    pub const CHUNK_LINK: i64 = 51;
+    pub const CHUNK_FIRST: i64 = 52;
+    pub const CHUNK_END: i64 = 53;
     /// The number of entries.
-    pub const ENTRIES: i64 = 40;
+    pub const ENTRIES: i64 = 54;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -270,5 +284,19 @@ pub mod layout {
         "STORE_SLOTS_AT",
         "ENUM_CLASS",
         "ENUM_SIZE",
+        "RESERVED_40",
+        "RESERVED_41",
+        "RESERVED_42",
+        "RESERVED_43",
+        "RESERVED_44",
+        "RESERVED_45",
+        "RESERVED_46",
+        "RESERVED_47",
+        "BUMP_USED",
+        "BUMP_SPARE",
+        "CHUNK_PTR",
+        "CHUNK_LINK",
+        "CHUNK_FIRST",
+        "CHUNK_END",
     ];
 }
