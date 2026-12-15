@@ -327,13 +327,18 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
-Minor 71 (step 9a of `memory-in-coil.md`) adds the
+Minor 72 (step 9a of `memory-in-coil.md`) adds the
 embedded `mem_slab` module, whose `refill` a native MIR section carries
 for native code to compile as the runtime's `coil_strategy_refill`, and
 grows the layout entries `mem::raw::layout` answers to 54: a nursery
 cursor's used and spare chunk lists and a chunk record's address, link,
 first slot and end (48 to 53; 40 to 47 are step 8b's). A nursery cursor
 grows by those two words.
+
+Minor 71 (step 8b of `memory-in-coil.md`) grows the layout entries
+`mem::raw::layout` answers from 40 to 48: a young instance's header word,
+type word, nursery class and size, the heap's plain class table and its
+length, and the record type ids' range. An 8.70 archive loads unchanged.
 
 Minor 70 adds `ArchivedProgram::strategy_type`, the qualified Coil type
 selected by the entry module. The runtime still reads the capability

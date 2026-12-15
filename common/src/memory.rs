@@ -236,8 +236,25 @@ pub mod layout {
     /// bytes the heap counts for it.
     pub const ENUM_CLASS: i64 = 38;
     pub const ENUM_SIZE: i64 = 39;
-    // 40 to 47: kept for step 8b of `docs/internals/memory-in-coil.md`
-    // (class-instance release), whose entries land in parallel.
+    /// A plain young instance's header word under [`STRING_HEADER_MASK`].
+    pub const INSTANCE_HEADER_WANT: i64 = 40;
+    /// Offset of an instance's class `type_id` (`u32`).
+    pub const INSTANCE_TYPE_ID_AT: i64 = 41;
+    /// Nursery class index of an instance whose fields are inline.
+    pub const INSTANCE_CLASS: i64 = 42;
+    /// Bytes the heap accounts for such an instance.
+    pub const INSTANCE_SIZE: i64 = 43;
+    /// Offset in the heap of the address of its plain class table: per
+    /// type index (`common::type_kinds_index`), the packed word kinds of a
+    /// class whose fields' kinds are all known and that has no `drop`,
+    /// else `0` (`u32` each).
+    pub const HEAP_CLASS_PLAIN: i64 = 44;
+    /// Offset in the heap of that table's length.
+    pub const HEAP_CLASS_PLAIN_LEN: i64 = 45;
+    /// `common::RECORD_TYPE_ID_BASE`.
+    pub const RECORD_TYPE_BASE: i64 = 46;
+    /// `common::RECORD_TYPE_ID_END`.
+    pub const RECORD_TYPE_END: i64 = 47;
     /// Byte offsets in a nursery cursor of the heads of its class's lists
     /// of chunks in use (the current one first) and of spare chunks: chunk
     /// records, linked through [`CHUNK_LINK`], `0` when empty (step 9a).
@@ -295,14 +312,14 @@ pub mod layout {
         "STORE_SLOTS_AT",
         "ENUM_CLASS",
         "ENUM_SIZE",
-        "RESERVED_40",
-        "RESERVED_41",
-        "RESERVED_42",
-        "RESERVED_43",
-        "RESERVED_44",
-        "RESERVED_45",
-        "RESERVED_46",
-        "RESERVED_47",
+        "INSTANCE_HEADER_WANT",
+        "INSTANCE_TYPE_ID_AT",
+        "INSTANCE_CLASS",
+        "INSTANCE_SIZE",
+        "HEAP_CLASS_PLAIN",
+        "HEAP_CLASS_PLAIN_LEN",
+        "RECORD_TYPE_BASE",
+        "RECORD_TYPE_END",
         "BUMP_USED",
         "BUMP_SPARE",
         "CHUNK_PTR",
