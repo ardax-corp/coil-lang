@@ -112,6 +112,79 @@ pub(crate) fn note_suspend() {
     s.push((base, at));
 }
 
+thread_local! {
+    /// The stack base of the task fiber this thread runs, `0` outside one.
+    static TASK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The calling thread switches onto the task fiber whose stack's base is
+/// `base` ([`enter`]). Returns the task it ran before, for
+/// [`leave_task`].
+pub(crate) fn enter_task(base: usize) -> usize {
+    enter(base);
+    TASK.replace(base)
+}
+
+/// The calling thread is back from the task fiber it entered
+/// ([`leave`]); `outer` is what [`enter_task`] returned.
+pub(crate) fn leave_task(outer: usize) {
+    leave();
+    TASK.set(outer);
+}
+
+/// The fiber stacks a waiting task suspends with, past its own: the
+/// generators it runs inside ([`suspend_task`]).
+#[derive(Default)]
+pub(crate) struct Inner {
+    /// Where the task's own stack was left for the first generator.
+    task_left: usize,
+    /// The generators' chain entries, outermost first.
+    stacks: Vec<(usize, usize)>,
+}
+
+/// The running task waits: its fiber suspends, and with it every
+/// generator fiber it entered since (a wait inside a generator suspends
+/// the generator too). Each of those stacks is in use down to where it was
+/// left until the task runs again; the thread goes back to the stack the
+/// task was entered from. [`resume_task`] undoes this once the task runs.
+pub(crate) fn suspend_task() -> Inner {
+    let base = TASK.get();
+    if !on() || base == 0 {
+        return Inner::default();
+    }
+    let at = here();
+    CHAIN.with_borrow_mut(|c| {
+        let Some(i) = c.iter().rposition(|t| t.0 == base) else { return Inner::default() };
+        let stacks: Vec<(usize, usize)> = c.drain(i + 1..).collect();
+        let task_left = c[i].1;
+        let mut s = SUSPENDED.lock();
+        let n = stacks.len();
+        let task = (base, if n == 0 { at } else { task_left });
+        let inner = stacks.iter().enumerate().map(|(k, &(b, left))| (b, if k + 1 == n { at } else { left }));
+        for (b, left) in std::iter::once(task).chain(inner) {
+            s.retain(|&(sb, _)| sb != b);
+            s.push((b, left));
+        }
+        Inner { task_left, stacks }
+    })
+}
+
+/// The task [`suspend_task`] suspended runs again (its own stack entered
+/// once more): the generators it waited inside are the chain's again.
+pub(crate) fn resume_task(inner: Inner) {
+    if !on() || inner.stacks.is_empty() {
+        return;
+    }
+    SUSPENDED.lock().retain(|&(b, _)| !inner.stacks.iter().any(|t| t.0 == b));
+    CHAIN.with_borrow_mut(|c| {
+        if let Some(top) = c.last_mut() {
+            top.1 = inner.task_left;
+        }
+        let n = inner.stacks.len();
+        c.extend(inner.stacks.iter().enumerate().map(|(k, &(b, left))| (b, if k + 1 == n { 0 } else { left })));
+    });
+}
+
 /// The fiber stack whose base is `base` runs no more (its body is done,
 /// or it is dropped suspended).
 pub(crate) fn forget(base: usize) {

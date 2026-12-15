@@ -1589,9 +1589,10 @@ impl Driver<'_> {
             let closing = crate::native::GEN_CLOSING.get();
             let y = TASK_YIELDER.get().cast::<corosensei::Yielder<TaskResume, ()>>();
             crate::stacks::fiber_switch_fence(std::ptr::from_mut(self));
-            crate::conservative::note_suspend();
+            let inner = crate::conservative::suspend_task();
             // SAFETY: set by the running task fiber's body.
             let resumed = unsafe { (*y).suspend(()) };
+            crate::conservative::resume_task(inner);
             crate::stacks::FIBER_STACK_LIMIT.set(limit);
             crate::native::GEN_YIELDER.set(gen_yielder);
             crate::native::GEN_CLOSING.set(closing);
@@ -1812,9 +1813,9 @@ impl Driver<'_> {
         let saved_yielder = TASK_YIELDER.replace(f.yielder);
         crate::stacks::fiber_switch_fence(std::ptr::from_mut(self));
         let base = f.stack_base;
-        crate::conservative::enter(base);
+        let outer = crate::conservative::enter_task(base);
         let out = f.coro.as_mut().expect("a parked task fiber").resume(input);
-        crate::conservative::leave();
+        crate::conservative::leave_task(outer);
         f.yielder = TASK_YIELDER.replace(saved_yielder);
         crate::native::GEN_YIELDER.set(saved_gen);
         crate::stacks::FIBER_STACK_LIMIT.set(saved_limit);
