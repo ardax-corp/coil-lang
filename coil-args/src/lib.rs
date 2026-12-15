@@ -9,7 +9,7 @@ pub mod completion;
 use std::path::PathBuf;
 
 use clap::{ArgMatches, Args, Command, FromArgMatches};
-use compiler::{ComptimeGrants, ComptimeLimits, ContractLevel, DebugLevel, EarlyFree, HostGrants, MemoryStrategy, OptLevel, Scoped};
+use compiler::{ComptimeGrants, ComptimeLimits, ContractLevel, DebugLevel, EarlyFree, HostGrants, OptLevel, Scoped};
 
 /// SARIF / LSP diagnostic stream (commands that report through the compiler).
 #[derive(Args, Clone, Debug, Default)]
@@ -55,9 +55,9 @@ pub struct OptLevelFlags {
     /// and the cycle collector, default), arena (an arena per heap; only
     /// resource objects are counted), gc (a tracing collector; only
     /// resource objects are counted) or none (nothing is
-    /// counted or freed; experimental)
-    #[arg(long, value_name = "rc|arena|gc|none", value_parser = MemoryStrategy::parse)]
-    pub memory: Option<MemoryStrategy>,
+    /// counted or freed; experimental), or a name registered with `#[memory_strategy(Name)]`
+    #[arg(long, value_name = "NAME")]
+    pub memory: Option<String>,
 }
 
 impl OptLevelFlags {

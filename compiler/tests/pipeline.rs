@@ -164,6 +164,7 @@ fn run_through_archive(compiled: Compiled, pipeline: &Pipeline) -> Run {
         class_word_kinds: machine::class_kind_table(&loaded.class_word_kinds),
         static_word_kinds: Arc::new(loaded.static_word_kinds.clone()),
         memory: common::MemoryStrategy::from_code(loaded.memory).expect("a known memory strategy"),
+        memory_options: loaded.memory_options,
     };
     run_with_code(Arc::new(program), code, start)
 }

@@ -200,7 +200,8 @@ pub struct Heap {
     /// when unlimited. The collection threshold never exceeds it, so an
     /// allocation past it reaches a safepoint.
     byte_cap: usize,
-    gc_growth_factor: usize,
+    host_cap: usize,
+    options: common::MemoryOptions,
     strings: Table<()>,
     slab: Slab,
     /// Per class `type_id`: field word kinds from static types
@@ -311,7 +312,8 @@ impl Default for Heap {
             release_resident: 0,
             counting: counting::CountingState::default(),
             byte_cap: usize::MAX,
-            gc_growth_factor: GC_GROWTH_FACTOR,
+            host_cap: usize::MAX,
+            options: Default::default(),
             strings: Table::default(),
             slab: Slab::new(),
             class_kinds: std::sync::Arc::default(),
@@ -1273,8 +1275,20 @@ impl Heap {
     /// itself never refuses an allocation; the runtime checks
     /// [`Self::over_byte_cap`] at its GC safepoints.
     pub fn set_byte_cap(&mut self, cap: usize) {
-        self.byte_cap = cap;
-        self.gc_next_threshold = self.gc_next_threshold.min(cap);
+        self.host_cap = cap;
+        self.byte_cap = cap.min(Self::option_or(self.options.capacity, usize::MAX));
+        self.gc_next_threshold = self.gc_next_threshold.min(self.byte_cap);
+    }
+
+    fn option_or(value: u64, default: usize) -> usize {
+        if value == 0 { default } else { usize::try_from(value).unwrap_or(usize::MAX) }
+    }
+
+    /// Apply program defaults without relaxing a host-imposed cap.
+    pub fn set_memory_options(&mut self, options: common::MemoryOptions) {
+        self.options = options;
+        self.gc_next_threshold = Self::option_or(options.gc_threshold, GC_NEXT_THRESHOLD);
+        self.set_byte_cap(self.host_cap);
     }
 
     /// Whether this heap, whose job is done, can be taken over whole by
@@ -1329,7 +1343,8 @@ impl Heap {
     pub(crate) fn emptied(&self) -> Self {
         let mut heap = Self::default();
         heap.set_nursery(self.nursery);
-        heap.set_byte_cap(self.byte_cap);
+        heap.set_memory_options(self.options);
+        heap.set_byte_cap(self.host_cap);
         heap.memory = self.memory;
         heap.counting.on = self.counting.on;
         heap.counting.frees = self.counting.frees;
@@ -5872,6 +5887,43 @@ mod tests {
     fn slot_of(heap: &Heap, obj: u64, i: usize) -> Value {
         let Some(Object::Instance(gc)) = heap.find_object_by_addr(obj) else { panic!("an instance") };
         gc.as_ref().slot(i).expect("a slot")
+    }
+
+    #[test]
+    fn program_options_follow_empty_heaps_and_respect_host_limits() {
+        let mut heap = thread_heap();
+        heap.set_byte_cap(8000);
+        heap.set_memory_options(common::MemoryOptions { capacity: 9000, gc_threshold: 100, growth_factor: 3, max_depth: 4 });
+        assert_eq!(heap.byte_cap(), 8000);
+        let mut empty = heap.emptied();
+        assert_eq!(empty.options, heap.options);
+        assert_eq!(empty.gc_next_threshold, 100);
+        empty.counts.alloc_bytes = 500;
+        empty.cycles_ran();
+        assert_eq!(empty.gc_next_threshold, 1500);
+        empty.counts.alloc_bytes = 0;
+        empty.set_byte_cap(10000);
+        assert_eq!(empty.byte_cap(), 9000);
+    }
+
+    #[test]
+    fn bounded_cycle_trials_retain_the_frontier() {
+        let mut heap = thread_heap();
+        heap.register_cyclic_type(5);
+        let mut kinds: Vec<Box<[u8]>> = vec![Box::new([]); common::type_kinds_index(5) + 1];
+        kinds[common::type_kinds_index(5)] = Box::new([common::WORD_POINTER]);
+        heap.set_class_word_kinds(std::sync::Arc::new(kinds));
+        let a = cow_instance(&mut heap, vec![Value::from(0u64)]);
+        let b = cow_instance(&mut heap, vec![Value::from(a.addr())]);
+        let Object::Instance(gc) = a else { unreachable!() };
+        gc.payload_mut().set_slot(0, Value::from(b.addr()));
+        a.rc_set_count(1);
+        b.rc_set_count(1);
+        assert_eq!(heap.cycle_garbage(&[]).len(), 2);
+        heap.options.max_depth = 1;
+        assert!(heap.cycle_garbage(&[]).is_empty());
+        heap.options.max_depth = 2;
+        assert_eq!(heap.cycle_garbage(&[]).len(), 2);
     }
 
     /// A counting heap that shares objects, as a thread's does.

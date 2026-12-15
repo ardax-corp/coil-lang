@@ -190,12 +190,33 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
     replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
     in heap objects.
 11. **Stacks.** `stack` / `free_stack` through corosensei's `Stack` trait.
+    - The built-ins share Coil hooks for guarded task, generator and deep
+      stacks. Pools keep the owning program alive through the last unmap.
+      A failed guard releases the mapping. Windows commits pages on demand.
 12. **`mem::Strategy` public.** The `#[lang(memory_strategy)]` trait, the
-    built-ins as `impl`s, `#[memory(MyStrategy)]` for a program's own type,
-    the shape check (E04xx), capabilities folded at compile time, the
-    archive records the strategy's module; a user allocator example and
-    test (a bump allocator, a size-class allocator over the built-in
-    release glue).
+    original proposal, became a public `mem::Strategy` trait with separate
+    registration and selection. Register a concrete class with
+    `#[memory_strategy(batch)]` for `--memory batch` across the program.
+    Select it on the entry point with `#[allocator(Batch)]`. Check the
+    impl shape (E0416), fold the capabilities at compile time, and record
+    the qualified strategy type in the archive.
+    - 12a. The public trait exposes the five policy capabilities. A selected
+      impl must fold to a policy the runtime supports. The archive keeps the
+      qualified type alongside that policy. See `examples/memory_policy.coil`.
+      On `main`, `#[allocator(Batch, size = 2)]` binds a literal to
+      the class's typed static field before type checking. Fields can be
+      `int`, `float`, `bool` or `string`. With only `--memory batch`, the
+      declared defaults apply. The selected class's module needs
+      `--allow-memory`. Existing `#[memory(Type)]` remains valid.
+      Names without a matching field configure the underlying heap.
+      `capacity` (also `arena_size` for Arena) caps allocated bytes per heap
+      at safepoints. A stricter host limit still applies. Collectors accept
+      `gc_threshold` in bytes and an integer `growth_factor` of at least two.
+      Counting's `max_depth` bounds trial deletion, retaining the frontier
+      without truncating live tracing. These options require positive integers.
+    - 12b. Still open: route user allocation, release, heap walks, buffers
+      and stacks through the strategy methods as their runtime interfaces
+      land, and exercise the bump and size-class allocators.
 13. **Docs and tooling.** memory.md, the website's memory page, spool's
     `[memory] strategy` naming a type, `info memory` for user strategies.
 

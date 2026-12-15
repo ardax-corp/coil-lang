@@ -109,8 +109,8 @@ pub(crate) struct CliArgs {
     pub mir: bool,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
-    /// `--memory rc|arena|gc|none`; `None` counts.
-    pub memory: Option<compiler::MemoryStrategy>,
+    /// `--memory NAME`; `None` counts.
+    pub memory: Option<String>,
     pub opt_stats: bool,
     pub opt_stats_json: bool,
     /// Reuse and fill the build cache (off with `--no-build-cache`).
@@ -373,9 +373,9 @@ enum RawCommand {
         #[arg(long)]
         batch: bool,
         /// Memory strategy the program is compiled for: rc (default), arena,
-        /// gc or none; the same as `#[memory(...)]` on its `fn main`, if any
-        #[arg(long, value_name = "rc|arena|gc|none", value_parser = common::MemoryStrategy::parse)]
-        memory: Option<common::MemoryStrategy>,
+        /// gc, none or a registered allocator. Must agree with `#[allocator(...)]` on its `fn main`, if any
+        #[arg(long, value_name = "NAME")]
+        memory: Option<String>,
         /// Debug Adapter Protocol over stdio
         #[arg(long)]
         dap: bool,

@@ -78,7 +78,7 @@ enum TaskResume {
 }
 
 #[cfg(not(target_family = "wasm"))]
-type TaskCoro = corosensei::Coroutine<TaskResume, (), (), corosensei::stack::DefaultStack>;
+type TaskCoro = corosensei::Coroutine<TaskResume, (), (), crate::stacks::FiberStack>;
 
 /// A child task's fiber.
 #[cfg(not(target_family = "wasm"))]
@@ -149,9 +149,12 @@ pub(crate) struct Driver<'a> {
     /// Native calls in progress (what a [`Runtime::native_roots`] entry
     /// records).
     depth: usize,
+    /// Deep calls reuse a stack owned by this program.
+    #[cfg(not(target_family = "wasm"))]
+    deep_stack: crate::stacks::DeepStack,
     /// Stacks of finished generator fibers, for the next ones.
     #[cfg(not(target_family = "wasm"))]
-    gen_stacks: Vec<corosensei::stack::DefaultStack>,
+    gen_stacks: Vec<crate::stacks::FiberStack>,
     /// Generators whose body runs now, innermost last (roots meanwhile).
     gen_running: Vec<Value>,
     /// Child tasks' parked calls, by task id ([`crate::native::parks`]).
@@ -174,7 +177,7 @@ pub(crate) struct Driver<'a> {
     tasks: std::collections::HashMap<crate::task::TaskId, Box<TaskFiber>>,
     /// Stacks of finished task fibers, for the next ones.
     #[cfg(not(target_family = "wasm"))]
-    task_stacks: Vec<corosensei::stack::DefaultStack>,
+    task_stacks: Vec<crate::stacks::FiberStack>,
     /// A child task's panic message: its scope reports it.
     task_panic: Option<String>,
     /// The next panic reported prints no location (a contract failure
@@ -218,6 +221,8 @@ impl<'a> Driver<'a> {
             quiet: false,
             finalizer_aborted: false,
             depth: 0,
+            #[cfg(not(target_family = "wasm"))]
+            deep_stack: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             gen_stacks: Vec::new(),
             gen_running: Vec::new(),
@@ -394,7 +399,14 @@ impl<'a> Driver<'a> {
         let env = self.env();
         self.depth += 1;
         #[cfg(not(target_family = "wasm"))]
-        let out = crate::stacks::on_deep_stack(|| crate::native::call(&entry, words, &env));
+        let out = {
+            // A nested call can re-enter this driver. Hold no borrow of
+            // its cache across the switch.
+            let mut cache = std::mem::take(&mut self.deep_stack);
+            let out = crate::stacks::on_deep_stack(&mut cache, &self.program.native, || crate::native::call(&entry, words, &env));
+            self.deep_stack = cache;
+            out
+        };
         #[cfg(target_family = "wasm")]
         let out = crate::native::call(&entry, words, &env);
         self.depth -= 1;
@@ -1768,7 +1780,7 @@ impl Driver<'_> {
         coro.payload_mut().started = true;
         let stack = match self.task_stacks.pop() {
             Some(s) => s,
-            None => corosensei::stack::DefaultStack::new(crate::stacks::FIBER_STACK_BYTES).ok()?,
+            None => crate::stacks::FiberStack::new(&self.program.native, crate::stacks::FIBER_STACK_BYTES)?,
         };
         use corosensei::stack::Stack as _;
         let stack_limit = stack.limit().get() + 64 * 1024;
@@ -1947,7 +1959,7 @@ impl crate::gen_fiber::GenHost for Driver<'_> {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn gen_stacks(&mut self) -> &mut Vec<corosensei::stack::DefaultStack> {
+    fn gen_stacks(&mut self) -> &mut Vec<crate::stacks::FiberStack> {
         &mut self.gen_stacks
     }
 

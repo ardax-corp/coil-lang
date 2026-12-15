@@ -163,6 +163,7 @@ pub struct ThreadProgram {
     /// The memory strategy the program's code was compiled for: the heaps
     /// keep and free what it asks ([`crate::memory::Heap::set_memory`]).
     pub memory: common::MemoryStrategy,
+    pub memory_options: common::MemoryOptions,
 }
 
 /// Why a `thread` native failed, before it is reported as the module's
@@ -606,7 +607,7 @@ impl CallGuard {
             inner.limits.push(StackLimit(limit));
             Some((Arc::clone(job), limit))
         });
-        THREAD_CALLS.with_borrow_mut(|calls| calls.enter(limit));
+        THREAD_CALLS.with_borrow_mut(|calls| calls.enter(limit, STOP_ARMED.load(Ordering::Relaxed)));
         Self { job, limit }
     }
 }
@@ -672,9 +673,10 @@ struct ThreadCalls {
 }
 
 impl ThreadCalls {
-    fn enter(&mut self, limit: *mut u64) {
-        self.local.push(limit);
-        if STOP_ARMED.load(Ordering::Relaxed) {
+    fn enter(&mut self, limit: *mut u64, armed: bool) {
+        if armed {
+            // share copies the earlier calls. Add this one only once so
+            // leave removes it before its stack can be unmapped.
             self.share();
             let shared = self.shared.as_ref().expect("shared above");
             let mut limits = shared.limits.lock().unwrap_or_else(|e| e.into_inner());
@@ -683,6 +685,7 @@ impl ThreadCalls {
                 shared.stop(&limits);
             }
         }
+        self.local.push(limit);
     }
 
     fn leave(&mut self, limit: *mut u64) {
@@ -3086,6 +3089,16 @@ mod tests {
         // ERROR_OPERATION_ABORTED
         assert_eq!(out.expect_err("a cancelled read").raw_os_error(), Some(995));
         assert!(super::win_read::none_listed());
+    }
+
+    #[test]
+    fn first_armed_call_leaves_no_stack_pointer_after_return() {
+        let mut calls = ThreadCalls::default();
+        let mut limit = 42u64;
+        calls.enter(&raw mut limit, true);
+        calls.leave(&raw mut limit);
+        let shared = calls.shared.unwrap();
+        assert!(shared.limits.lock().unwrap().is_empty());
     }
 
     /// A stop poisons a thread's calls in progress once; a thread with

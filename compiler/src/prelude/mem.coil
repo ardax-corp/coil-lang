@@ -1,0 +1,128 @@
+/// Compile-time ownership and collection policy for a memory strategy.
+trait Strategy<S> {
+    static fn counts() -> bool {}
+    static fn counts_all() -> bool {}
+    static fn frees() -> bool {}
+    static fn collects() -> bool {}
+    static fn traces() -> bool {}
+}
+
+#[memory_strategy(rc)]
+class Counting {}
+
+impl Strategy for Counting {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+#[memory_strategy(none)]
+class NoFree {}
+
+impl Strategy for NoFree {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+#[memory_strategy(arena)]
+class Arena {}
+
+impl Strategy for Arena {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+#[memory_strategy(gc)]
+class MarkSweep {}
+
+impl Strategy for MarkSweep {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return false;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return true;
+    }
+}

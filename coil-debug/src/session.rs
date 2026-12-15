@@ -277,6 +277,7 @@ impl Launch {
             class_word_kinds: machine::class_kind_table(&pipeline.class_word_kinds()),
             static_word_kinds: Arc::new(pipeline.static_word_kinds()),
             memory: pipeline.memory(),
+            memory_options: pipeline.memory_options(),
         });
         let mut gate = machine::DloadGate::from_consumer_trusted(&pipeline.dload_native_pins(), pipeline.dload_trusted_stems());
         for stem in pipeline.extra_dload_stems() {
@@ -371,11 +372,11 @@ impl DebugSession {
         reporter: Box<dyn std::io::Write + Send>,
         grants: HostGrants,
         extra_roots: Vec<PathBuf>,
-        memory: Option<common::MemoryStrategy>,
+        memory: Option<String>,
     ) -> Result<Self, ()> {
         let mut pipeline = Pipeline::with_reporter(config, reporter);
         if let Some(memory) = memory {
-            pipeline.set_memory(memory);
+            pipeline.set_memory_name(memory);
         }
         pipeline.set_debugger_attached(true);
         pipeline.set_opt_level(compiler::OptLevel::None);
@@ -400,9 +401,9 @@ impl DebugSession {
         let launch = Launch::new(&pipeline, &artifacts, &entry_path);
         let mir_text = bodies.iter().map(|b| (b.name.clone(), b.mir.to_string())).collect();
         let pcs = launch.program.debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-        // The strategy's `alloc` runs compiled under the debugger too.
+        // The strategy's hooks run compiled under the debugger too.
         #[cfg(not(target_family = "wasm"))]
-        let strategy = coil_native::strategy_entry(&bodies);
+        let strategy = coil_native::strategy_entries(&bodies);
         #[allow(unused_mut)]
         let mut debug_program = coil_mir_interp::debug::prepare_debug(bodies, &pcs);
         #[cfg(not(target_family = "wasm"))]
@@ -1290,7 +1291,7 @@ mod tests {
         )
         .expect("write source");
         let path = path.display().to_string();
-        for (memory, name) in [(None, "Counting"), (Some(common::MemoryStrategy::MarkSweep), "MarkSweep")] {
+        for (memory, name) in [(None, "Counting"), (Some("gc".to_owned()), "MarkSweep")] {
             let config = ReportConfig::from_cli_flags(false, false).expect("report config");
             let mut session = DebugSession::compile(config, &path, Box::new(std::io::sink()), HostGrants::deny_all(), Vec::new(), memory)
                 .expect("compile");

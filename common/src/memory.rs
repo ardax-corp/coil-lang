@@ -4,6 +4,17 @@
 //! to decide what it keeps and frees. An archive records the strategy, so the
 //! code and the runtime always agree.
 
+/// Per-heap strategy settings. Byte quantities are target independent.
+/// Zero selects the runtime default for each field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(compare(PartialEq))]
+pub struct MemoryOptions {
+    pub capacity: u64,
+    pub gc_threshold: u64,
+    pub growth_factor: u64,
+    pub max_depth: u64,
+}
+
 /// A program's memory strategy. Only the built-in ones for now; the
 /// `mem::Strategy` trait of plan step 2 replaces this with any registered
 /// strategy.
