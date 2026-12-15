@@ -345,7 +345,7 @@ fn lend_field(heap: &mut Heap, val: &Value, fty: FfiType, layouts: &[CStructLayo
 
 /// A `readonly Vec<string>` as C's `const char *const *` (#3272): each
 /// string NUL-terminated for the call (the heap's call strings).
-fn strings_arg(heap: &mut Heap, val: &Value, lends: &mut Lends) -> Result<u64, FfiError> {
+pub fn strings_arg(heap: &mut Heap, val: &Value, lends: &mut Lends) -> Result<u64, FfiError> {
     let elements = match heap.find_object_by_addr(val.bits()) {
         Some(Object::Array(gc)) => gc.as_ref().iter().collect::<Vec<_>>(),
         _ => return Err(FfiError::Unsupported("a const char ** must be a Vec<string>".into())),

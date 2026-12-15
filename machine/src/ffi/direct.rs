@@ -26,6 +26,9 @@ pub enum DirectPtr {
     /// A `Vec<intN>`: a packed C array of the sized integer `aux` names
     /// ([`common::tag::INTS`]), written back widened unless `readonly`.
     Ints(u32),
+    /// A `readonly Vec<string>` as `const char *const *`
+    /// ([`common::tag::STRINGS`]): each a NUL-terminated copy.
+    Strings,
 }
 
 /// The copies the pointer arguments of one direct extern call made, until
@@ -83,6 +86,12 @@ impl DirectCopies {
                 let mut array = SizedInts::pack(heap, &value, aux)?;
                 let p = array.as_mut_ptr() as u64;
                 self.sized.push(array);
+                p
+            }
+            DirectPtr::Strings => {
+                let mut lends = super::Lends::default();
+                let p = super::strings_arg(heap, &value, &mut lends)?;
+                self.lends.push(lends);
                 p
             }
         })

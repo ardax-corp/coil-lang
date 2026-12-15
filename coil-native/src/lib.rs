@@ -4098,7 +4098,7 @@ fn piece_regs(pieces: &[common::c_abi::Piece], abi: CAbi) -> Option<([Type; 4], 
 fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<CCall> {
     use common::c_abi::{ArgPlan, CType, Loc, RetPlan, Scalar};
     use common::tag;
-    use machine::native::{FFI_ARG_BYTES, FFI_ARG_CONST_BYTES, FFI_ARG_CSTR, FFI_ARG_FLOATS32, FFI_ARG_INTS, FFI_ARG_PTR};
+    use machine::native::{FFI_ARG_BYTES, FFI_ARG_CONST_BYTES, FFI_ARG_CSTR, FFI_ARG_FLOATS32, FFI_ARG_INTS, FFI_ARG_PTR, FFI_ARG_STRINGS};
     let c_abi = abi.c_abi()?;
     // A variadic call's tags name every argument; the declared ones first.
     let tail = match &sig.variadic {
@@ -4141,6 +4141,7 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             (tag::CONST_BYTES, _) => (CArg::Ptr(FFI_ARG_CONST_BYTES), ptr),
             (tag::BYTES, _) => (CArg::Ptr(FFI_ARG_BYTES), ptr),
             (tag::FLOATS32, _) => (CArg::Ptr(FFI_ARG_FLOATS32), ptr),
+            (tag::STRINGS, _) => (CArg::Ptr(FFI_ARG_STRINGS), ptr),
             (tag::INTS, aux) if aux <= 0xFFFF => (CArg::Ptr(FFI_ARG_INTS | (u64::from(aux) << 16)), ptr),
             // A packed C array of structs (#3271), made by the runtime.
             (t @ (tag::STRUCTS | tag::CONST_STRUCTS | tag::STRUCT_REF | tag::STRUCT_MUT), id) if id <= 0xFFFF => {

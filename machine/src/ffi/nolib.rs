@@ -142,6 +142,11 @@ pub fn pack_struct_lending(_heap: &mut Heap, _value: Value, _id: u32, _layouts: 
     Err(FfiError::Unsupported("no C calls on this target".into()))
 }
 
+/// No C calls here: no string lists.
+pub fn strings_arg(_heap: &mut Heap, _val: &Value, _lends: &mut Lends) -> Result<u64, FfiError> {
+    Err(FfiError::Unsupported("no C calls on this target".into()))
+}
+
 /// No C calls here: nothing unpacks.
 pub fn unpack_struct_any(_heap: &mut Heap, _id: u32, _layouts: &[CStructLayout], _buf: &[u8]) -> Result<Value, FfiError> {
     Err(FfiError::Unsupported("no C calls on this target".into()))
