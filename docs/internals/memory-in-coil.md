@@ -147,6 +147,13 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      hashmap +1.2%, strings +3.3%, word_freq +3.1%, json_walk +0.5%,
      csv_group +0.9%, logparse +1.5%, binary_trees and object_walk 0%: an
      indirect call where an inline bump was, paid back by step 8.
+   - 7c. Done: `coil_native::strategy_entry` JIT-compiles a program's
+     hooks alone (once a strategy per process) for the engines that
+     interpret: `--engine mir` (`coil` and `coil test`) and `coil debug`
+     push its entry onto the interpreter's, so their runtimes allocate
+     through the same Coil `alloc`. Compile-time code and wasm32 keep the
+     Rust slab until step 9, which moves the slab itself: there the
+     strategy's MIR runs on the interpreter (the decision of 2026-12-15).
 8. **Release glue.** Per-type `T$release` bodies, `release_any`, the
    counting strategy's `release_last` in Coil calling them; drops due, weak
    lists and shared objects stay calls into the runtime's services.
