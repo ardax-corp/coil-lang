@@ -227,6 +227,9 @@ pub struct CallPlan {
     /// Floating-point registers the arguments take: what x86-64 System V
     /// passes in `al` to a variadic function.
     pub fprs_used: u8,
+    /// Integer registers the arguments (and an indirect result's address
+    /// in `rdi` / `rcx`) take; on Windows x64, the positions.
+    pub gprs_used: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,7 +275,7 @@ pub fn classify(abi: Abi, params: &[CType], variadic: Option<&[CType]>, ret: Opt
         args.push(c.arg(t, true));
     }
     let stack_size = c.stack.next_multiple_of(16);
-    Ok(CallPlan { args, ret, stack_size, fprs_used: c.fprs })
+    Ok(CallPlan { args, ret, stack_size, fprs_used: c.fprs, gprs_used: c.gprs })
 }
 
 struct Classifier {
