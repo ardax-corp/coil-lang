@@ -1017,9 +1017,20 @@ impl<'a> Driver<'a> {
         let bytes = unsafe { std::slice::from_raw_parts_mut(buf, size) };
         let heap = rt.heap.get_mut();
         match mode {
-            crate::native::FFI_STRUCT_NEW => crate::ffi::unpack_struct_from(heap, id, layouts, bytes).map(|v| v.bits()),
+            // Numbers and bools without a detour; `string` and `ptr` fields
+            // as the runtime's call makes them.
+            crate::native::FFI_STRUCT_NEW => crate::ffi::unpack_struct_from(heap, id, layouts, bytes)
+                .or_else(|| crate::ffi::unpack_struct_any(heap, id, layouts, bytes).ok())
+                .map(|v| v.bits()),
             crate::native::FFI_STRUCT_INTO => Some(u64::from(crate::ffi::unpack_struct_into(heap, Value::from(word), id, layouts, bytes))),
-            _ => Some(u64::from(crate::ffi::pack_struct_into(heap, Value::from(word), id, layouts, bytes))),
+            _ => {
+                let word = Value::from(word);
+                // Lending fields' data lives until the call's
+                // `coil_native_ffi_done`.
+                let packed = crate::ffi::pack_struct_into(heap, word, id, layouts, bytes)
+                    || crate::native::with_ffi_copies(|c| c.pack_struct(heap, word, id, layouts, bytes)).is_ok();
+                Some(u64::from(packed))
+            }
         }
     }
 

@@ -18,16 +18,16 @@ mod static_libs;
 
 #[cfg(not(target_family = "wasm"))]
 pub use call::{
-    InvokeContext, PreparedCall, invoke_via_libffi, pack_struct_into, prepare_cif, prepare_cif_for_symbol,
-    prepare_variadic_cif, promote_variadic_arg_type, resolve_symbol, unpack_struct_from, unpack_struct_into,
+    InvokeContext, Lends, PreparedCall, invoke_via_libffi, pack_struct_into, pack_struct_lending, prepare_cif, prepare_cif_for_symbol,
+    prepare_variadic_cif, promote_variadic_arg_type, resolve_symbol, unpack_struct_any, unpack_struct_from, unpack_struct_into,
 };
 pub use direct::{DirectCopies, DirectPtr, SizedInts, StructArray, StructBack, store_struct_element, struct_array_elements};
 #[cfg(not(target_family = "wasm"))]
 pub use closure::{OwnedClosure, ProgramCallFn, make_callback};
 #[cfg(target_family = "wasm")]
 pub use nolib::{
-    InvokeContext, Library, OwnedClosure, PreparedCall, ProgramCallFn,
-    invoke_via_libffi, make_callback, pack_struct_into, prepare_cif, prepare_cif_for_symbol,
+    InvokeContext, Lends, Library, OwnedClosure, PreparedCall, ProgramCallFn,
+    invoke_via_libffi, make_callback, pack_struct_into, pack_struct_lending, unpack_struct_any, prepare_cif, prepare_cif_for_symbol,
     prepare_variadic_cif, promote_variadic_arg_type, resolve_symbol, unpack_struct_from, unpack_struct_into,
 };
 pub use error::{FfiErrorKindTag, alloc_ffi_error, alloc_ffi_error_kind, alloc_result_ffi_err};

@@ -40,6 +40,8 @@ pub struct DirectCopies {
     singles_back: Vec<(u64, usize)>,
     structs: Vec<StructArray>,
     sized: Vec<SizedInts>,
+    /// What struct arguments' pointer and lending fields point at.
+    lends: Vec<super::Lends>,
 }
 
 impl DirectCopies {
@@ -110,7 +112,18 @@ impl DirectCopies {
         self.singles_back.clear();
         self.structs.clear();
         self.sized.clear();
+        self.lends.clear();
         heap.reset_ffi_strings();
+    }
+
+    /// Struct `id`'s C bytes of the record `value` into `out`, with
+    /// `string`, `ptr` and lending fields: what they point at lives until
+    /// [`Self::finish`].
+    pub fn pack_struct(&mut self, heap: &mut Heap, value: Value, id: u32, layouts: &[crate::memory::CStructLayout], out: &mut [u8]) -> Result<(), FfiError> {
+        let mut lends = super::Lends::default();
+        super::pack_struct_lending(heap, value, id, layouts, out, &mut lends)?;
+        self.lends.push(lends);
+        Ok(())
     }
 
     /// After the call: write the copies back and drop them, with the
