@@ -8973,6 +8973,11 @@ impl Compiler {
                 if !self.checker.arena_regions.is_empty() && self.functions.contains_key(crate::macros::MEM_REGION_ALLOC) {
                     roots.push(crate::macros::MEM_REGION_ALLOC.to_string());
                 }
+                // And the slab's nursery refill, which native code
+                // compiles as an entry the runtime calls (step 9a).
+                if self.functions.contains_key(crate::macros::MEM_SLAB_REFILL) {
+                    roots.push(crate::macros::MEM_SLAB_REFILL.to_string());
+                }
                 roots
             } else {
                 self.functions.keys().filter(|name| !no_mir.contains(*name)).cloned().collect()

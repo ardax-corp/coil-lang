@@ -1,0 +1,42 @@
+// The slab written in Coil (docs/internals/memory-in-coil.md, step 9),
+// shared by every built-in strategy. Native code compiles its bodies as
+// entries the runtime calls (`machine::native::StrategyTable`), never in
+// place: the runtime's allocation path keeps its safepoints.
+//
+// A nursery size class's cursor (`mem::counting::bumps()`, one per class)
+// heads two lists of chunk records (the slab's table, which never moves):
+// the chunks allocated into since the last promotion, the current one
+// first, and the spare ones, reset with every slot poisoned. Records link
+// through `CHUNK_LINK`.
+use mem::raw::layout;
+use mem::raw::load32;
+use mem::raw::load64;
+use mem::raw::store64;
+use mem::counting::bumps;
+use prelude::num::{wrapping_add, wrapping_mul};
+
+// Class `class`'s current chunk and freed slots are spent (slots of
+// `slot` bytes): its next spare chunk becomes the current one, at the
+// head of its used list, and the cursor bumps past its first slot, which
+// is returned. 0 when no spare chunk waits: the runtime adds one (a
+// released chunk of the class, one of the process-wide stock or a new
+// mapping) and calls again.
+#[no_alloc]
+fn refill(int class, int slot) -> int {
+    let cursor = wrapping_add(bumps(), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+    let c = load64(wrapping_add(cursor, LAYOUT_BUMP_SPARE));
+    if c == 0 {
+        return 0;
+    }
+    store64(wrapping_add(cursor, LAYOUT_BUMP_SPARE), load64(wrapping_add(c, LAYOUT_CHUNK_LINK)));
+    store64(wrapping_add(c, LAYOUT_CHUNK_LINK), load64(wrapping_add(cursor, LAYOUT_BUMP_USED)));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_USED), c);
+    let base = load64(wrapping_add(c, LAYOUT_CHUNK_PTR));
+    let first = wrapping_add(base, load32(wrapping_add(c, LAYOUT_CHUNK_FIRST)));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(first, slot));
+    store64(
+        wrapping_add(cursor, LAYOUT_BUMP_END),
+        wrapping_add(base, load32(wrapping_add(c, LAYOUT_CHUNK_END))),
+    );
+    return first;
+}
