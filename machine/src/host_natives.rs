@@ -274,6 +274,8 @@ host_groups! {
     84 => |o, r| push_wiring(o, r, crate::raw_mem::RAW_MEM_WIRING);
     // Append-only after them: the memory strategy natives (8.62).
     85 => |o, r| push_wiring(o, r, crate::raw_mem::STRATEGY_WIRING);
+    // Append-only after them: `mem::os` (8.68).
+    86 => |o, r| push_wiring(o, r, crate::raw_mem::OS_PAGES_WIRING);
 }
 
 /// Each standard group's first id and how many natives it pushes, by
@@ -1440,7 +1442,9 @@ mod tests {
         assert_eq!(names.get(283).map(String::as_str), Some(common::MEM_RELEASE_LAST_NATIVE));
         assert_eq!(names.get(286).map(String::as_str), Some(common::MEM_LAYOUT_NATIVE));
         assert_eq!(names.get(287).map(String::as_str), Some(common::MEM_REGION_ENTER_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::MEM_REGION_REFILL_NATIVE));
+        assert_eq!(names.get(289).map(String::as_str), Some(common::MEM_REGION_REFILL_NATIVE));
+        assert_eq!(names.get(290).map(String::as_str), Some(common::MEM_OS_MAP_NATIVE));
+        assert_eq!(names.last().map(String::as_str), Some(common::MEM_OS_PAGE_SIZE_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1949,7 +1953,11 @@ mod tests {
             registrations.get(end + 144).map(|(n, _)| n.as_str()),
             Some(common::MEM_HEAP_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 154);
+        assert_eq!(
+            registrations.get(end + 154).map(|(n, _)| n.as_str()),
+            Some(common::MEM_OS_MAP_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 159);
     }
 
     #[test]

@@ -103,6 +103,9 @@ pub const MEM_COUNTING_MODULE: &str = "mem::counting";
 /// `mem::region`: the region natives a `#[memory(Arena)] region { }` is
 /// compiled to (`docs/internals/memory-strategy.md`, step 4c).
 pub const MEM_REGION_MODULE: &str = "mem::region";
+/// `mem::os`: OS pages, which every memory strategy gets its memory from
+/// (`docs/internals/memory-in-coil.md`, step 7). Gated as `mem::raw`.
+pub const MEM_OS_MODULE: &str = "mem::os";
 
 /// Prelude callables exported from virtual modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1053,6 +1056,17 @@ impl VirtualModules {
                 ("enter", common::MEM_REGION_ENTER_NATIVE),
                 ("exit", common::MEM_REGION_EXIT_NATIVE),
                 ("refill", common::MEM_REGION_REFILL_NATIVE),
+            ]),
+        );
+
+        modules.insert(
+            MEM_OS_MODULE,
+            host_exports(&[
+                ("map", common::MEM_OS_MAP_NATIVE),
+                ("unmap", common::MEM_OS_UNMAP_NATIVE),
+                ("release", common::MEM_OS_RELEASE_NATIVE),
+                ("protect", common::MEM_OS_PROTECT_NATIVE),
+                ("page_size", common::MEM_OS_PAGE_SIZE_NATIVE),
             ]),
         );
 

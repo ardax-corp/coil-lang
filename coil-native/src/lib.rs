@@ -13426,7 +13426,7 @@ impl<'a> Lower<'a> {
             }
         }
         self.b.ins().jump(blocks[&hook.entry], &[]);
-        let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID || id == common::MEM_REGION_REFILL_ID;
+        let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID || id == common::MEM_REGION_REFILL_ID || (common::MEM_OS_MAP_ID..common::MEM_OS_PAGE_SIZE_ID).contains(&id);
         for bb in &hook.blocks {
             let block = blocks[&bb.id];
             if bb.insts.iter().any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if slow(*native_id))) {
@@ -13588,9 +13588,10 @@ impl<'a> Lower<'a> {
                                 self.b.ins().call(self.rc_last, &[cx, a[0]]);
                                 unit(self)
                             }
-                            // A region's next chunk: the runtime's host
-                            // call, on the words in a stack slot.
-                            common::MEM_REGION_REFILL_ID => {
+                            // A region's next chunk and OS pages: the
+                            // runtime's host call, on the words in a stack
+                            // slot.
+                            common::MEM_REGION_REFILL_ID | common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID => {
                                 let MirInst::HostInvoke { layout, .. } = inst else { unreachable!() };
                                 let slot = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, (8 * a.len()) as u32, 3));
                                 for (k, &x) in a.iter().enumerate() {

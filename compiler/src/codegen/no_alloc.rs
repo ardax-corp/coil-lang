@@ -89,6 +89,7 @@ fn event(inst: &MirInst, func: &crate::mir::MirFunc, constants: &HashSet<crate::
 fn host_event(id: u16, result: MirTy) -> Option<&'static str> {
     if (common::MEM_LOAD8_ID..=common::MEM_LAYOUT_ID).contains(&id)
         || id == common::MEM_REGION_REFILL_ID
+        || (common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID).contains(&id)
         || id == common::REALTIME_ENTER_ID || id == common::REALTIME_EXIT_ID {
         return None;
     }

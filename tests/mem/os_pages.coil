@@ -1,0 +1,40 @@
+// `mem::os` (memory in Coil, step 7): OS pages, the memory every strategy
+// gets its memory from. A mapping reads as zeros, keeps what is written,
+// reads as zeros again once released, and goes back unmapped.
+// @flags --allow-memory
+use tests::assert;
+use mem::os::map;
+use mem::os::unmap;
+use mem::os::release;
+use mem::os::protect;
+use mem::os::page_size;
+use mem::raw::load64;
+use mem::raw::store64;
+
+#[no_alloc]
+fn first_word(int p) -> int {
+    return load64(p);
+}
+
+test("pages map zeroed, release to zeros and unmap") {
+    let page = page_size();
+    assert!(page >= 4096);
+    assert!(page & (page - 1) == 0);
+    let p = map(3 * page);
+    assert!(p != 0);
+    assert!(p % page == 0);
+    assert!(first_word(p) == 0);
+    store64(p + page + 16, 42);
+    assert!(load64(p + page + 16) == 42);
+    release(p + page, page);
+    assert!(load64(p + page + 16) == 0);
+    unmap(p, 3 * page);
+}
+
+test("access codes past read and write are refused") {
+    let page = page_size();
+    let p = map(page);
+    assert!(!protect(p, page, 3));
+    assert!(!protect(p + 1, page, 1));
+    unmap(p, page);
+}

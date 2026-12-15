@@ -174,6 +174,51 @@ pub fn host_mem_region_refill(heap: &mut Heap, args: &[Value]) -> Value {
     Value::from(heap.region_refill(class, size) as i64)
 }
 
+/// `mem::os::map(len) -> int`.
+pub fn host_mem_os_map(_heap: &mut Heap, args: &[Value]) -> Value {
+    let len = usize::try_from(word(args, 0)).unwrap_or(0);
+    Value::from(crate::os_pages::try_map(len) as i64)
+}
+
+/// `mem::os::unmap(addr, len)`.
+pub fn host_mem_os_unmap(_heap: &mut Heap, args: &[Value]) -> Value {
+    let len = usize::try_from(word(args, 1)).unwrap_or(0);
+    // SAFETY: as `mem::raw`'s stores, the program's word for it: code that
+    // names `mem::os` holds `--allow-memory`.
+    unsafe { crate::os_pages::unmap(word(args, 0) as usize as *mut u8, len) };
+    unit()
+}
+
+/// `mem::os::release(addr, len)`.
+pub fn host_mem_os_release(_heap: &mut Heap, args: &[Value]) -> Value {
+    let len = usize::try_from(word(args, 1)).unwrap_or(0);
+    // SAFETY: as for `unmap`.
+    unsafe { crate::os_pages::release(word(args, 0) as usize as *mut u8, len) };
+    unit()
+}
+
+/// `mem::os::protect(addr, len, access) -> bool`.
+pub fn host_mem_os_protect(_heap: &mut Heap, args: &[Value]) -> Value {
+    let len = usize::try_from(word(args, 1)).unwrap_or(0);
+    let done = crate::os_pages::Access::from_code(word(args, 2) as i64)
+        .is_some_and(|a| crate::os_pages::protect(word(args, 0) as usize as *mut u8, len, a));
+    Value::from(done)
+}
+
+/// `mem::os::page_size() -> int`.
+pub fn host_mem_os_page_size(_heap: &mut Heap, _args: &[Value]) -> Value {
+    Value::from(crate::os_pages::page_size() as i64)
+}
+
+/// HostInvoke wiring for `mem::os` (8.68), after the strategy natives.
+pub const OS_PAGES_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
+    (common::MEM_OS_MAP_NATIVE, 1, host_mem_os_map),
+    (common::MEM_OS_UNMAP_NATIVE, 2, host_mem_os_unmap),
+    (common::MEM_OS_RELEASE_NATIVE, 2, host_mem_os_release),
+    (common::MEM_OS_PROTECT_NATIVE, 3, host_mem_os_protect),
+    (common::MEM_OS_PAGE_SIZE_NATIVE, 0, host_mem_os_page_size),
+];
+
 /// HostInvoke wiring for the strategy natives (8.62 to 8.64), after
 /// `mem::raw`'s first eleven.
 pub const STRATEGY_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
@@ -230,5 +275,19 @@ mod tests {
         host_mem_copy(h, &[at(24), at(16), Value::from(8i64)]);
         assert_eq!(host_mem_load64(h, &[at(24)]).as_int(), 8);
         assert_eq!(cells[3], 8);
+    }
+
+    #[test]
+    fn os_pages_map_protect_release_and_unmap() {
+        let h = &mut Heap::default();
+        let page = host_mem_os_page_size(h, &[]).as_int();
+        let p = host_mem_os_map(h, &[Value::from(2 * page)]).as_int();
+        assert_ne!(p, 0);
+        host_mem_store64(h, &[Value::from(p + 8), Value::from(5i64)]);
+        host_mem_os_release(h, &[Value::from(p), Value::from(page)]);
+        assert_eq!(host_mem_load64(h, &[Value::from(p + 8)]).as_int(), 0);
+        let bad = host_mem_os_protect(h, &[Value::from(p), Value::from(page), Value::from(7i64)]);
+        assert!(!bad.as_bool());
+        host_mem_os_unmap(h, &[Value::from(p), Value::from(2 * page)]);
     }
 }

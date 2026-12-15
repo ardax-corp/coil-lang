@@ -327,6 +327,12 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 68 (step 7 of `memory-in-coil.md`) appends host natives **290** to
+**294**, `mem::os::map(len)`, `unmap(addr, len)`, `release(addr, len)`,
+`protect(addr, len, access)` and `page_size()`: the OS pages a memory
+strategy written in Coil gets its memory from. An 8.67 archive loads
+unchanged.
+
 Minor 67 (step 5a of `memory-strategy.md`) adds memory strategy code `3`,
 the tracing collector (`--memory gc`, `#[memory(MarkSweep)]`), to the
 archive's memory byte. Objects of such a program carry the traced mark in
