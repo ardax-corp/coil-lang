@@ -3759,7 +3759,7 @@ fn c_shape(params: &[CArg], ret: CRet, va: Option<CVa>, nfixed: usize) -> CShape
         ps.push(match *p {
             CArg::Word(t) => word(t),
             CArg::Int(..) | CArg::Ptr(_) | CArg::Callback(_) => word(types::I64),
-            CArg::Struct { how: SPass::Regs(tys, n), .. } => {
+            CArg::Struct { how: SPass::Regs(tys, _, n), .. } => {
                 ps.extend(tys[..usize::from(n)].iter().map(|&t| word(t)));
                 continue;
             }
@@ -3824,8 +3824,9 @@ fn code_ptr_pcs(f: &MirFunc, plan: &Plan) -> HashMap<ValueId, u32> {
 /// Where a struct argument's bytes go.
 #[derive(Clone, Copy)]
 enum SPass {
-    /// In registers: its first `n` eightbytes, each loaded as that type.
-    Regs([Type; 4], u8),
+    /// In registers: its first `n` pieces, each loaded as that type from
+    /// that byte offset.
+    Regs([Type; 4], [u8; 4], u8),
     /// Copied onto the stack by the call (x86-64 System V's memory class).
     Stack,
     /// A pointer to the caller's copy (AArch64 and Windows x64, when large).
@@ -3849,7 +3850,7 @@ enum CRet {
     /// ([`machine::native::coil_native_ffi_struct_out`]): in registers (the
     /// eightbytes as these types), or (`n` `0`) written through a hidden
     /// pointer to a buffer of `size` bytes.
-    Struct { id: u32, size: u32, regs: [Type; 4], n: u8 },
+    Struct { id: u32, size: u32, regs: [Type; 4], offs: [u8; 4], n: u8 },
 }
 
 /// How a direct call to a variadic C function passes the arguments after
@@ -3900,21 +3901,19 @@ impl CAbi {
         }
     }
 
-    /// Argument registers: general purpose and floating point.
-    fn arg_regs(self) -> (usize, usize) {
+    /// The classifier's convention (`common::c_abi`); none for `Other`.
+    fn c_abi(self) -> Option<common::c_abi::Abi> {
+        use common::c_abi::Abi;
         match self {
-            Self::SysV64 => (6, 8),
-            Self::Arm64 { .. } => (8, 8),
-            Self::Win64 | Self::Other => (4, 4),
+            Self::SysV64 => Some(Abi::SysV64),
+            Self::Win64 => Some(Abi::Win64),
+            Self::Arm64 { apple: false } => Some(Abi::Arm64),
+            Self::Arm64 { apple: true } => Some(Abi::AppleArm64),
+            Self::Other => None,
         }
     }
 }
 
-/// A struct's C shape for a call: its eightbytes' types when it travels in
-/// registers (`float` eightbytes in floating-point ones), and, for a
-/// homogeneous float aggregate, its register type (AArch64: one `d`
-/// register per `double` field, one `s` per C `float`). `None`: a field a direct call does not place (a string, a
-/// pointer, a callback) or an empty struct.
 /// Whether a flattened `extern struct` field is a number or bool, which the
 /// runtime packs for a direct call without allocating.
 fn c_plain_field(t: u32) -> bool {
@@ -3922,46 +3921,35 @@ fn c_plain_field(t: u32) -> bool {
     matches!(t, tag::INT | tag::FLOAT | tag::FLOAT32 | tag::BOOL | tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32 | tag::UINT64)
 }
 
-fn c_struct_shape(st: &compiler::native_mir::MirCStruct) -> Option<(Vec<Type>, Option<Type>)> {
+/// The C scalar a number or bool tag is (a field, a parameter or a
+/// result): `int` an `int64_t`, `bool` a byte.
+fn c_scalar(t: u32) -> Option<common::c_abi::Scalar> {
+    use common::c_abi::Scalar;
     use common::tag;
+    Some(match t {
+        tag::INT => Scalar::I64,
+        tag::UINT64 => Scalar::U64,
+        tag::FLOAT => Scalar::F64,
+        tag::FLOAT32 => Scalar::F32,
+        tag::BOOL | tag::UINT8 => Scalar::U8,
+        tag::INT8 => Scalar::I8,
+        tag::INT16 => Scalar::I16,
+        tag::UINT16 => Scalar::U16,
+        tag::INT32 => Scalar::I32,
+        tag::UINT32 => Scalar::U32,
+        _ => return None,
+    })
+}
+
+/// An `extern struct` as the classifier sees it, when every field is a
+/// number or bool (`None`: a field a direct call does not place, such as a
+/// string, a pointer or a callback, or an empty struct).
+fn c_struct(st: &compiler::native_mir::MirCStruct) -> Option<common::c_abi::CStruct> {
     if st.size == 0 || st.fields.is_empty() {
         return None;
     }
-    if !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
-        return None;
-    }
-    let is_float = |t: u32| matches!(t, tag::FLOAT | tag::FLOAT32);
-    let words = st.size.div_ceil(8) as usize;
-    // An eightbyte of floats only (two C `float`s, or one with padding) is
-    // SSE class: its 8 bytes travel in one vector register as they are.
-    let eightbytes = (0..words)
-        .map(|w| {
-            let lo = (w * 8) as u32;
-            let all_float = st.fields.iter().filter(|&&(off, _)| off >= lo && off < lo + 8).all(|&(_, t)| is_float(t));
-            if all_float { types::F64 } else { types::I64 }
-        })
-        .collect();
-    // AArch64: up to four fields of one floating-point type, one register
-    // each (`s` for a C `float`, `d` for a `double`).
-    let hfa = match st.fields.first() {
-        Some(&(_, first)) if st.fields.len() <= 4 && is_float(first) && st.fields.iter().all(|&(_, t)| t == first) => {
-            Some(if first == tag::FLOAT32 { types::F32 } else { types::F64 })
-        }
-        _ => None,
-    };
-    Some((eightbytes, hfa))
-}
-
-/// The byte offset of register `k` of a struct passed or returned in
-/// registers `tys`: four bytes apart for an AArch64 aggregate of C
-/// `float`s, eight for eightbytes and `double`s.
-fn reg_offset(tys: &[Type], k: usize) -> i32 {
-    if tys.first() == Some(&types::F32) { (k * 4) as i32 } else { (k * 8) as i32 }
-}
-
-/// Whether a C argument of type `ty` takes a floating-point register.
-fn is_float_reg(ty: Type) -> bool {
-    ty == types::F64 || ty == types::F32
+    let fields = st.fields.iter().map(|&(off, t)| Some((off, c_scalar(t)?))).collect::<Option<Vec<_>>>()?;
+    Some(common::c_abi::CStruct { size: st.size, align: st.align.max(1), fields })
 }
 
 /// A sized C integer tag's Cranelift type and whether it is signed.
@@ -3977,10 +3965,26 @@ fn sized_int(t: u32) -> (Type, bool) {
     }
 }
 
-fn regs_of(tys: &[Type]) -> [Type; 4] {
-    let mut out = [types::I64; 4];
-    out[..tys.len()].copy_from_slice(tys);
-    out
+/// The registers a struct's pieces travel in, as Cranelift types and byte
+/// offsets in the struct: an integer register as an `i64`, a vector one as
+/// a `double` (on AArch64 a C `float` of a homogeneous aggregate as an
+/// `f32`, four bytes apart). `None` when a piece is not in a register.
+fn piece_regs(pieces: &[common::c_abi::Piece], abi: CAbi) -> Option<([Type; 4], [u8; 4], u8)> {
+    use common::c_abi::{Loc, Reg};
+    if pieces.len() > 4 {
+        return None;
+    }
+    let (mut tys, mut offs) = ([types::I64; 4], [0u8; 4]);
+    for (k, p) in pieces.iter().enumerate() {
+        tys[k] = match p.loc {
+            Loc::Reg(Reg::Gpr(_)) => types::I64,
+            Loc::Reg(Reg::Fpr(_)) if p.size == 4 && matches!(abi, CAbi::Arm64 { .. }) => types::F32,
+            Loc::Reg(Reg::Fpr(_)) => types::F64,
+            Loc::Stack(_) => return None,
+        };
+        offs[k] = u8::try_from(p.src).ok()?;
+    }
+    Some((tys, offs, pieces.len() as u8))
 }
 
 /// How a direct call passes an extern call's arguments and takes its
@@ -3989,72 +3993,57 @@ fn regs_of(tys: &[Type]) -> [Type; 4] {
 /// and bools by value; the same results, but byte views, and `void`; a
 /// variadic function's arguments after the declared ones (`...`) as C's
 /// default promotions make them, but for structs, with the [`CVa`] the
-/// convention needs. `None`: it has another struct or callback type, or
-/// (x86-64 System V) a variadic call uses every integer and vector
-/// register, and goes through the runtime.
+/// convention needs. Where each value goes is `common::c_abi::classify`'s
+/// plan. `None`: it has another struct or callback type, a struct the plan
+/// puts on the AArch64 stack, or (x86-64 System V) a variadic call uses
+/// every integer and vector register, and goes through the runtime.
 fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<(Vec<CArg>, CRet, Option<CVa>)> {
+    use common::c_abi::{ArgPlan, CType, Loc, RetPlan, Scalar};
     use common::tag;
     use machine::native::{FFI_ARG_BYTES, FFI_ARG_CONST_BYTES, FFI_ARG_CSTR, FFI_ARG_FLOATS32, FFI_ARG_INTS, FFI_ARG_PTR};
+    let c_abi = abi.c_abi()?;
     // A variadic call's tags name every argument; the declared ones first.
     let tail = match &sig.variadic {
         Some(tags) => Some(tags.get(sig.params.len()..)?),
         None => None,
     };
-    let ret = match common::decode_tag_operand(sig.ret) {
-        (tag::VOID, _) => CRet::Void,
-        (tag::INT | tag::PTR | tag::UINT64, _) => CRet::Word(types::I64),
-        (tag::FLOAT, _) => CRet::Word(types::F64),
-        (tag::FLOAT32, _) => CRet::Word(types::F32),
+    let struct_type = |id: u32| Some(CType::Struct(c_struct(sig.struct_layout(id)?)?));
+    let (ret, ret_c) = match common::decode_tag_operand(sig.ret) {
+        (tag::VOID, _) => (CRet::Void, None),
+        (tag::INT | tag::PTR | tag::UINT64, _) => (CRet::Word(types::I64), Some(CType::Scalar(Scalar::I64))),
+        (tag::FLOAT, _) => (CRet::Word(types::F64), Some(CType::Scalar(Scalar::F64))),
+        (tag::FLOAT32, _) => (CRet::Word(types::F32), Some(CType::Scalar(Scalar::F32))),
         (t @ (tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32), _) => {
             let (ty, signed) = sized_int(t);
-            CRet::Int(ty, signed)
+            (CRet::Int(ty, signed), Some(CType::Scalar(c_scalar(t)?)))
         }
-        (tag::BOOL, _) => CRet::Bool,
-        (tag::STRING, _) => CRet::Str,
+        (tag::BOOL, _) => (CRet::Bool, Some(CType::Scalar(Scalar::U8))),
+        (tag::STRING, _) => (CRet::Str, Some(CType::Scalar(Scalar::Ptr))),
         (tag::STRUCT, id) => {
-            let st = sig.struct_layout(id)?;
-            let (words, hfa) = c_struct_shape(st)?;
-            let size = st.size.next_multiple_of(8);
-            let regs = match abi {
-                CAbi::SysV64 if st.size <= 16 => words,
-                CAbi::Arm64 { .. } if hfa.is_some() => vec![hfa.unwrap_or(types::F64); st.fields.len()],
-                CAbi::Arm64 { .. } if st.size <= 16 => vec![types::I64; words.len()],
-                CAbi::Win64 if matches!(st.size, 1 | 2 | 4 | 8) => vec![types::I64],
-                // Any other size through a hidden pointer (`rcx` on Windows).
-                CAbi::SysV64 | CAbi::Arm64 { .. } | CAbi::Win64 => Vec::new(),
-                CAbi::Other => return None,
-            };
-            CRet::Struct { id, size, regs: regs_of(&regs), n: regs.len() as u8 }
+            let size = sig.struct_layout(id)?.size.next_multiple_of(8);
+            // Placed below, from the plan.
+            (CRet::Struct { id, size, regs: [types::I64; 4], offs: [0; 4], n: 0 }, Some(struct_type(id)?))
         }
         _ => return None,
     };
-    // The registers left as the arguments take them, for a struct that
-    // must have all its eightbytes in registers or none.
-    let (mut gprs, mut fprs) = abi.arg_regs();
-    if matches!(ret, CRet::Struct { n: 0, .. }) && matches!(abi, CAbi::SysV64 | CAbi::Win64) {
-        // The hidden result pointer (AArch64 has x8 for it).
-        gprs -= 1;
-    }
     let mut params = Vec::with_capacity(sig.params.len());
+    let mut c_params = Vec::with_capacity(sig.params.len());
     for &t in &sig.params {
-        let take = |gprs: &mut usize, fprs: &mut usize, ty: Type| {
-            let r = if is_float_reg(ty) { fprs } else { gprs };
-            *r = r.saturating_sub(1);
-        };
-        let p = match common::decode_tag_operand(t) {
-            (tag::INT | tag::UINT64, _) => CArg::Word(types::I64),
-            (tag::FLOAT, _) => CArg::Word(types::F64),
-            (tag::FLOAT32, _) => CArg::Word(types::F32),
-            (tag::BOOL, _) => CArg::Word(types::I8),
+        let ptr = CType::Scalar(Scalar::Ptr);
+        let (p, c) = match common::decode_tag_operand(t) {
+            (tag::INT | tag::UINT64, _) => (CArg::Word(types::I64), CType::Scalar(Scalar::I64)),
+            (tag::FLOAT, _) => (CArg::Word(types::F64), CType::Scalar(Scalar::F64)),
+            (tag::FLOAT32, _) => (CArg::Word(types::F32), CType::Scalar(Scalar::F32)),
+            (tag::BOOL, _) => (CArg::Word(types::I8), CType::Scalar(Scalar::U8)),
             (t @ (tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32), _) => {
                 let (ty, signed) = sized_int(t);
-                CArg::Int(ty, signed)
+                (CArg::Int(ty, signed), CType::Scalar(c_scalar(t)?))
             }
-            (tag::STRING, _) => CArg::Ptr(FFI_ARG_CSTR),
-            (tag::CONST_BYTES, _) => CArg::Ptr(FFI_ARG_CONST_BYTES),
-            (tag::BYTES, _) => CArg::Ptr(FFI_ARG_BYTES),
-            (tag::FLOATS32, _) => CArg::Ptr(FFI_ARG_FLOATS32),
-            (tag::INTS, aux) if aux <= 0xFFFF => CArg::Ptr(FFI_ARG_INTS | (u64::from(aux) << 16)),
+            (tag::STRING, _) => (CArg::Ptr(FFI_ARG_CSTR), ptr),
+            (tag::CONST_BYTES, _) => (CArg::Ptr(FFI_ARG_CONST_BYTES), ptr),
+            (tag::BYTES, _) => (CArg::Ptr(FFI_ARG_BYTES), ptr),
+            (tag::FLOATS32, _) => (CArg::Ptr(FFI_ARG_FLOATS32), ptr),
+            (tag::INTS, aux) if aux <= 0xFFFF => (CArg::Ptr(FFI_ARG_INTS | (u64::from(aux) << 16)), ptr),
             // A packed C array of structs (#3271), made by the runtime.
             (t @ (tag::STRUCTS | tag::CONST_STRUCTS | tag::STRUCT_REF | tag::STRUCT_MUT), id) if id <= 0xFFFF => {
                 use machine::native::{FFI_STRUCTS_CONST, FFI_STRUCTS_ONE};
@@ -4070,88 +4059,89 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
                 if !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
                     return None;
                 }
-                CArg::Ptr(machine::native::ffi_arg_structs(id, st.size, flags))
+                (CArg::Ptr(machine::native::ffi_arg_structs(id, st.size, flags)), ptr)
             }
-            (tag::PTR, _) => CArg::Ptr(FFI_ARG_PTR),
-            (tag::CALLBACK, aux) => CArg::Callback(aux),
+            (tag::PTR, _) => (CArg::Ptr(FFI_ARG_PTR), ptr),
+            (tag::CALLBACK, aux) => (CArg::Callback(aux), ptr),
             (tag::STRUCT, id) => {
-                let st = sig.struct_layout(id)?;
-                let (words, hfa) = c_struct_shape(st)?;
-                let size = st.size.next_multiple_of(8);
-                let regs = |tys: &[Type], gprs: &mut usize, fprs: &mut usize| {
-                    let ints = tys.iter().filter(|&&t| !is_float_reg(t)).count();
-                    let floats = tys.len() - ints;
-                    (ints <= *gprs && floats <= *fprs).then(|| {
-                        *gprs -= ints;
-                        *fprs -= floats;
-                        SPass::Regs(regs_of(tys), tys.len() as u8)
-                    })
-                };
-                let how = match abi {
-                    // All of a small struct's eightbytes in registers, or
-                    // the whole of it on the stack.
-                    CAbi::SysV64 if st.size <= 16 => regs(&words, &mut gprs, &mut fprs).unwrap_or(SPass::Stack),
-                    CAbi::SysV64 => SPass::Stack,
-                    // One that does not fit in the registers left would
-                    // go on the stack, which this path does not lay out.
-                    CAbi::Arm64 { .. } if hfa.is_some() => regs(&vec![hfa.unwrap_or(types::F64); st.fields.len()], &mut gprs, &mut fprs)?,
-                    CAbi::Arm64 { .. } if st.size <= 16 => regs(&vec![types::I64; words.len()], &mut gprs, &mut fprs)?,
-                    CAbi::Win64 if matches!(st.size, 1 | 2 | 4 | 8) => SPass::Regs(regs_of(&[types::I64]), 1),
-                    CAbi::Arm64 { .. } | CAbi::Win64 => {
-                        gprs = gprs.saturating_sub(1);
-                        SPass::Ref
-                    }
-                    CAbi::Other => return None,
-                };
-                params.push(CArg::Struct { id, size, how });
-                continue;
+                let size = sig.struct_layout(id)?.size.next_multiple_of(8);
+                // Placed below, from the plan.
+                (CArg::Struct { id, size, how: SPass::Ref }, struct_type(id)?)
             }
             _ => return None,
         };
-        match p {
-            CArg::Word(ty) => take(&mut gprs, &mut fprs, ty),
-            CArg::Int(..) => take(&mut gprs, &mut fprs, types::I64),
-            _ => take(&mut gprs, &mut fprs, types::I64),
-        }
         params.push(p);
+        c_params.push(c);
     }
-    let Some(tail) = tail else {
-        return Some((params, ret, None));
-    };
-    // Apple arm64: the registers the declared arguments leave are padded.
-    let (gpad, fpad) = (gprs as u8, fprs as u8);
-    for &t in tail {
-        let p = match common::decode_tag_operand(t) {
+    let mut c_tail = Vec::new();
+    for &t in tail.unwrap_or_default() {
+        let (p, c) = match common::decode_tag_operand(t) {
             // A `bool` is promoted to `int`.
-            (tag::INT | tag::BOOL, _) => CArg::Word(types::I64),
+            (tag::INT | tag::BOOL, _) => (CArg::Word(types::I64), Scalar::I64),
             // Windows x64 reads a variadic `double` from the integer
             // register of its position.
             // A C `float` is promoted to `double`, which the word already is.
-            (tag::FLOAT | tag::FLOAT32, _) if abi == CAbi::Win64 => CArg::Word(types::I64),
-            (tag::FLOAT | tag::FLOAT32, _) => CArg::Word(types::F64),
-            (tag::STRING, _) => CArg::Ptr(FFI_ARG_CSTR),
-            (tag::CONST_BYTES, _) => CArg::Ptr(FFI_ARG_CONST_BYTES),
-            (tag::BYTES, _) => CArg::Ptr(FFI_ARG_BYTES),
-            (tag::PTR, _) => CArg::Ptr(FFI_ARG_PTR),
+            (tag::FLOAT | tag::FLOAT32, _) if abi == CAbi::Win64 => (CArg::Word(types::I64), Scalar::F64),
+            (tag::FLOAT | tag::FLOAT32, _) => (CArg::Word(types::F64), Scalar::F64),
+            (tag::STRING, _) => (CArg::Ptr(FFI_ARG_CSTR), Scalar::Ptr),
+            (tag::CONST_BYTES, _) => (CArg::Ptr(FFI_ARG_CONST_BYTES), Scalar::Ptr),
+            (tag::BYTES, _) => (CArg::Ptr(FFI_ARG_BYTES), Scalar::Ptr),
+            (tag::PTR, _) => (CArg::Ptr(FFI_ARG_PTR), Scalar::Ptr),
             _ => return None,
         };
-        let ty = match p {
-            CArg::Word(ty) => ty,
-            _ => types::I64,
-        };
-        let r = if is_float_reg(ty) { &mut fprs } else { &mut gprs };
-        *r = r.saturating_sub(1);
         params.push(p);
+        c_tail.push(CType::Scalar(c));
     }
+    let plan = common::c_abi::classify(c_abi, &c_params, tail.map(|_| c_tail.as_slice()), ret_c.as_ref()).ok()?;
+    let ret = match ret {
+        CRet::Struct { id, size, .. } => match &plan.ret {
+            RetPlan::Direct(pieces) => {
+                let (regs, offs, n) = piece_regs(pieces, abi)?;
+                CRet::Struct { id, size, regs, offs, n }
+            }
+            // Through a hidden pointer (`rdi`, `rcx`, `x8`).
+            RetPlan::Indirect { .. } => CRet::Struct { id, size, regs: [types::I64; 4], offs: [0; 4], n: 0 },
+            RetPlan::Void => return None,
+        },
+        r => r,
+    };
+    for (p, a) in params.iter_mut().zip(&plan.args) {
+        let CArg::Struct { how, .. } = p else { continue };
+        *how = match a {
+            ArgPlan::Indirect { .. } => SPass::Ref,
+            ArgPlan::Direct(pieces) => match piece_regs(pieces, abi) {
+                Some((tys, offs, n)) => SPass::Regs(tys, offs, n),
+                // x86-64 System V's memory class: the whole struct copied
+                // onto the stack.
+                None if abi == CAbi::SysV64 => SPass::Stack,
+                // Windows x64: a struct of 1, 2, 4 or 8 bytes past the
+                // fourth position, a word Cranelift puts on the stack.
+                None if abi == CAbi::Win64 && pieces.len() == 1 => SPass::Regs([types::I64; 4], [0; 4], 1),
+                // AArch64: a struct after the registers ran out, which this
+                // path does not lay out.
+                None => return None,
+            },
+        };
+    }
+    let Some(_) = tail else {
+        return Some((params, ret, None));
+    };
+    let (ng, nf) = c_abi.arg_regs();
     let va = match abi {
         // The C function's address takes an integer register of its own.
-        CAbi::SysV64 if gprs >= 1 => CVa::Thunk { pad: gprs as u8 - 1 },
+        CAbi::SysV64 if plan.gprs_used < ng => CVa::Thunk { pad: ng - plan.gprs_used - 1 },
         // Otherwise the last vector register it has left.
-        CAbi::SysV64 if fprs >= 1 => CVa::ThunkF { pad: fprs as u8 - 1 },
-        CAbi::Arm64 { apple: true } => CVa::Stack { gpad, fpad },
+        CAbi::SysV64 if plan.fprs_used < nf => CVa::ThunkF { pad: nf - plan.fprs_used - 1 },
+        // Apple arm64: the registers the declared arguments leave are padded.
+        CAbi::Arm64 { apple: true } => {
+            let fixed = common::c_abi::classify(c_abi, &c_params, None, ret_c.as_ref()).ok()?;
+            CVa::Stack { gpad: ng - fixed.gprs_used, fpad: nf - fixed.fprs_used }
+        }
         CAbi::Arm64 { apple: false } | CAbi::Win64 => CVa::Plain,
         CAbi::SysV64 | CAbi::Other => return None,
     };
+    // Every tail argument in its own slot on Apple arm64, as the plan says.
+    debug_assert!(!matches!(va, CVa::Stack { .. }) || plan.args[sig.params.len()..].iter().all(|a| matches!(a, ArgPlan::Direct(p) if p.iter().all(|p| matches!(p.loc, Loc::Stack(_))))));
     Some((params, ret, Some(va)))
 }
 
@@ -10743,10 +10733,10 @@ impl<'a> Lower<'a> {
                 CArg::Struct { size, how, .. } => {
                     let slot = packed[&i];
                     match how {
-                        SPass::Regs(tys, n) => {
-                            for (k, &t) in tys.iter().take(n as usize).enumerate() {
+                        SPass::Regs(tys, offs, n) => {
+                            for (&t, &off) in tys.iter().zip(&offs).take(n as usize) {
                                 csig.params.push(AbiParam::new(t));
-                                cargs.push(self.b.ins().stack_load(types::I64, t, slot, reg_offset(&tys, k)));
+                                cargs.push(self.b.ins().stack_load(types::I64, t, slot, i32::from(off)));
                             }
                         }
                         SPass::Stack => {
@@ -10819,10 +10809,10 @@ impl<'a> Lower<'a> {
             (CRet::Word(_), Some(r)) => r,
             (CRet::Int(_, true), Some(r)) => self.b.ins().sextend(types::I64, r),
             (CRet::Int(_, false), Some(r)) => self.b.ins().uextend(types::I64, r),
-            (CRet::Struct { id, regs, n, .. }, _) => {
+            (CRet::Struct { id, offs, .. }, _) => {
                 let slot = ret_slot.expect("a struct result has its buffer");
-                for (k, &w) in results.iter().enumerate() {
-                    self.b.ins().stack_store(types::I64, w, slot, reg_offset(&regs[..usize::from(n)], k));
+                for (&w, &off) in results.iter().zip(&offs) {
+                    self.b.ins().stack_store(types::I64, w, slot, i32::from(off));
                 }
                 let id_v = self.b.ins().iconst(types::I64, i64::from(id));
                 let at = self.b.ins().stack_addr(types::I64, slot, 0);
