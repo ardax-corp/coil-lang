@@ -327,6 +327,12 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 73 adds the slab hooks for chunk insertion and lookup, old-space
+free lists, stock, page release, region cursors, slot walks, publication
+and remote frees. Layout entries 54 through 61 describe the table's
+segments, length, bounds and directory, and the chunk record's size,
+index and slot size.
+
 Minor 72 (step 9a of `memory-in-coil.md`) adds the
 embedded `mem_slab` module, whose `refill` a native MIR section carries
 for native code to compile as the runtime's `coil_strategy_refill`, and

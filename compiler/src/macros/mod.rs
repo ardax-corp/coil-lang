@@ -126,8 +126,7 @@ pub const MEM_REGION_ALLOC: &str = "mem_region::alloc";
 /// compiles as the strategy's entries the runtime calls.
 pub const MEM_SLAB_MODULE: &str = "mem_slab";
 
-/// The slab's nursery refill ([`MEM_SLAB_MODULE`], step 9a).
-pub const MEM_SLAB_REFILL: &str = "mem_slab::refill";
+pub use common::SLAB_HOOKS;
 
 /// The hooks native code emits for a program under `memory`: the
 /// counting strategy's but under the arena. A strategy that counts
@@ -144,7 +143,7 @@ pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 5] {
 /// Whether `name` is a strategy's hook: a body native code emits in place
 /// and no body calls.
 pub fn is_memory_hook(name: &str) -> bool {
-    STACK_HOOKS.contains(&name) || MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC || name == MEM_SLAB_REFILL
+    STACK_HOOKS.contains(&name) || MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC || SLAB_HOOKS.contains(&name)
 }
 
 /// `src` with each `LAYOUT_<name>` written as `layout(index)`

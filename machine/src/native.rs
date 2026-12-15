@@ -782,18 +782,52 @@ pub fn is_strategy_pc(pc: u32) -> bool {
     STRATEGY_PCS.contains(&pc)
 }
 
-/// The program's strategy's entry points the runtime calls, compiled from
-/// Coil (`docs/internals/memory-in-coil.md`): `None` where no native code
-/// compiled them (the engines without it fall back to the Rust slab).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StrategyTable {
-    /// The strategy's `alloc` ([`STRATEGY_ALLOC_PC`]).
-    pub alloc: Option<StrategyAllocFn>,
-    /// The slab's nursery `refill` ([`STRATEGY_REFILL_PC`]).
-    pub refill: Option<StrategyAllocFn>,
+/// A table operation takes page services, the table and a request or address.
+pub(crate) type SlabFn = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+
+macro_rules! strategy_table {
+    ($($name:ident),*) => {
+        /// Runtime entries compiled from Coil. An absent entry uses the
+        /// corresponding fallback for engines without native code.
+        #[derive(Clone, Copy, Debug, Default)]
+        pub struct StrategyTable {
+            pub alloc: Option<StrategyAllocFn>,
+            pub refill: Option<StrategyAllocFn>,
+            $(pub(crate) $name: Option<SlabFn>,)*
+        }
+
+        impl StrategyTable {
+            fn extract(entries: &mut Vec<NativeEntry>) -> (Self, Option<NativeEntryFn>, Option<NativeEntryFn>) {
+                let [alloc, stack, free_stack, refill, $($name),*] = STRATEGY_PCS.map(|pc| {
+                    entries.iter().position(|e| e.pc == pc).map(|k| entries.swap_remove(k).entry)
+                });
+                // SAFETY: define_strategy_entries emits these C ABIs in
+                // the same order. Remove them before indexing by pc.
+                let to_alloc = |f| unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(f) };
+                let to_slab = |f| unsafe { std::mem::transmute::<NativeEntryFn, SlabFn>(f) };
+                let table = Self {
+                    alloc: alloc.map(to_alloc),
+                    refill: refill.map(to_alloc),
+                    $($name: $name.map(to_slab),)*
+                };
+                (table, stack, free_stack)
+            }
+        }
+    };
 }
-/// Reserved entries in order: alloc, stack, free_stack, refill.
-pub const STRATEGY_PCS: [u32; 4] = [STRATEGY_ALLOC_PC, u32::MAX - 1, u32::MAX - 2, STRATEGY_REFILL_PC];
+common::slab_entries!(strategy_table);
+
+/// Reserved entries in order: alloc, stack, free_stack, then SLAB_HOOKS.
+pub const STRATEGY_PCS: [u32; 3 + common::SLAB_HOOKS.len()] = {
+    let mut pcs = [0; 3 + common::SLAB_HOOKS.len()];
+    let mut i = 0;
+    while i < pcs.len() {
+        pcs[i] = u32::MAX - i as u32;
+        i += 1;
+    }
+    assert!(pcs[0] == STRATEGY_ALLOC_PC && pcs[3] == STRATEGY_REFILL_PC);
+    pcs
+};
 
 /// Words of a strategy call's context ([`StrategyAllocFn`]).
 pub const STRATEGY_CTX_WORDS: usize = std::mem::size_of::<NativeCtx>().div_ceil(8);
@@ -931,13 +965,7 @@ pub struct NativeCode {
 impl NativeCode {
     /// `sites` are the panic sites the code names.
     pub fn new(mut entries: Vec<NativeEntry>, sites: Vec<NativeSite>) -> Self {
-        let [alloc, stack, free, refill] = STRATEGY_PCS.map(|pc| {
-            entries.iter().position(|e| e.pc == pc).map(|k| entries.swap_remove(k).entry)
-        });
-        // SAFETY: the backend gave these entries their respective C ABIs
-        // in define_strategy_entries. Remove them before indexing by pc.
-        let to_alloc = |f| unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(f) };
-        let strategy = StrategyTable { alloc: alloc.map(to_alloc), refill: refill.map(to_alloc) };
+        let (strategy, stack, free) = StrategyTable::extract(&mut entries);
         #[cfg(not(target_family = "wasm"))]
         let stack_hooks = stack.zip(free).map(|(stack, free)| unsafe {
             use crate::stacks::StackFn;
