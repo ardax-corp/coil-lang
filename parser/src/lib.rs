@@ -3408,7 +3408,7 @@ impl<'pratt> Pratt<'pratt> {
         // Literals in order and/or `key = lit` pairs. All named: `KeyValues`;
         // none named: `Positional` (one string: `String`); a mix keeps the
         // order as `KeyValues` with an empty key for each positional one.
-        let attr_item = choice((attr_kv, attr_lit.clone().map(|v| ("", v))));
+        let attr_item = choice((attr_kv.clone(), attr_lit.clone().map(|v| ("", v))));
         let attr_items = attr_item
             .padded_by(trivia())
             .separated_by(op!(','))
@@ -3425,8 +3425,12 @@ impl<'pratt> Pratt<'pratt> {
                 }
             });
 
+        let named = text::ident().padded_by(trivia()).then_ignore(op!(','))
+            .then(attr_kv.padded_by(trivia()).separated_by(op!(',')).at_least(1).collect::<Vec<_>>())
+            .map(|(name, pairs)| AttrArgs::Named(name, pairs));
         let attr_args = choice((
             attr_items,
+            named,
             text::ident()
                 .padded_by(trivia())
                 .separated_by(op!(','))

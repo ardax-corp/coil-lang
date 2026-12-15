@@ -35,9 +35,9 @@ struct DebugCli {
     #[arg(long)]
     batch: bool,
     /// Memory strategy the program is compiled for: rc (default), arena,
-    /// gc or none; the same as `#[memory(...)]` on its `fn main`, if any
-    #[arg(long, value_name = "rc|arena|gc|none", value_parser = common::MemoryStrategy::parse)]
-    memory: Option<common::MemoryStrategy>,
+    /// gc, none or a registered allocator. Must agree with `#[memory(...)]` on its `fn main`, if any
+    #[arg(long, value_name = "NAME")]
+    memory: Option<String>,
     /// Debug Adapter Protocol over stdio (program from the DAP launch)
     #[arg(long)]
     dap: bool,

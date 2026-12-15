@@ -163,6 +163,7 @@ pub struct ThreadProgram {
     /// The memory strategy the program's code was compiled for: the heaps
     /// keep and free what it asks ([`crate::memory::Heap::set_memory`]).
     pub memory: common::MemoryStrategy,
+    pub memory_options: common::MemoryOptions,
 }
 
 /// Why a `thread` native failed, before it is reported as the module's

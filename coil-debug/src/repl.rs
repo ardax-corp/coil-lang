@@ -17,7 +17,7 @@ pub struct DebugArgs {
     pub grants: HostGrants,
     pub extra_roots: Vec<std::path::PathBuf>,
     /// `--memory`: the strategy the program is compiled for.
-    pub memory: Option<common::MemoryStrategy>,
+    pub memory: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

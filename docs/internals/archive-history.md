@@ -327,6 +327,10 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 69 adds `ArchivedProgram::strategy_type`, the qualified Coil type
+selected by the entry module. The runtime still reads the capability
+profile from `memory`. The rkyv layout changes, so rebuild older archives.
+
 Minor 68 (step 7 of `memory-in-coil.md`) appends host natives **290** to
 **294**, `mem::os::map(len)`, `unmap(addr, len)`, `release(addr, len)`,
 `protect(addr, len, access)` and `page_size()`: the OS pages a memory

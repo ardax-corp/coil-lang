@@ -171,9 +171,12 @@ pub struct Pipeline {
     early_free: Option<bool>,
     /// `--memory`: the strategy the program's bodies are compiled for.
     memory: common::MemoryStrategy,
+    /// Qualified strategy type, independent of the runtime policy it uses.
+    strategy_type: Option<String>,
+    memory_options: common::MemoryOptions,
     /// `--memory` as given ([`Self::set_memory`]): `#[memory(...)]` on the
     /// entry module's `fn main` may name the same strategy, no other.
-    memory_flag: Option<common::MemoryStrategy>,
+    memory_flag: Option<String>,
     /// Host/test `dload` grants (stem + file to hash). Not set from CLI flags.
     extra_dload_grants: Vec<(String, PathBuf)>,
     /// Host/test extra stems with no lock hash (`set_dload_allowlist`).
@@ -670,6 +673,8 @@ impl Pipeline {
             hir_inline: None,
             early_free: None,
             memory: common::MemoryStrategy::Counting,
+            strategy_type: None,
+            memory_options: Default::default(),
             memory_flag: None,
             extra_dload_grants: Vec::new(),
             extra_dload_stems: Vec::new(),
@@ -756,31 +761,107 @@ impl Pipeline {
     /// may not name one (decision 3 of `memory-strategy.md`), nor may the
     /// attribute disagree with the flag. `false` when it refused.
     fn choose_program_memory(&mut self, entry: &Path) -> bool {
+        use common::MemoryStrategy;
         let mut errors: Vec<(PathBuf, Message)> = Vec::new();
-        let mut chosen = None;
-        for (path, cached) in self.ast_cache.iter() {
-            let Some((name, span)) = cached.ast().and_then(crate::attrs::program_memory) else { continue };
-            let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
-            if !same(path, entry) {
-                let text = "`#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it".to_string();
-                errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
+        // This registry belongs to one compilation, including every module
+        // reached from the entry. Never share names across test files.
+        let mut registry = HashMap::new();
+        let mut attr = None;
+        self.strategy_type = None;
+        for item in &self.worklist {
+            let path = &item.file;
+            let Some(ast) = self.ast_cache.get(path).and_then(|c| c.ast()) else { continue };
+            if let Some((name, span, args)) = crate::attrs::program_memory(ast) {
+                if path == entry {
+                    attr = Some((name, span, args));
+                } else {
+                    let text = "`#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it".to_string();
+                    errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
+                }
+            }
+            if crate::macros::embedded_module(path).is_some() {
                 continue;
             }
-            match common::MemoryStrategy::from_type_name(name) {
-                Ok(m) => match self.memory_flag {
-                    Some(flag) if flag != m => {
-                        let text = format!("`#[memory({name})]` disagrees with `--memory {}`", flag.name());
-                        let mut msg = Message::error(ErrorCode::MemoryStrategy, text, span.into_range());
-                        msg.with_help(format!("drop the flag, or pass `--memory {}`", m.name()));
-                        errors.push((path.clone(), msg));
+            let module = if path == entry { "" } else { item.namespace.as_deref().unwrap_or_default() };
+            for (span, registration) in crate::strategy::registrations(ast) {
+                let result = registration.and_then(|reg| {
+                    let (key, ty) = (reg.key, reg.ty);
+                    if MemoryStrategy::parse(key).is_ok() || MemoryStrategy::from_type_name(key).is_ok() || MemoryStrategy::from_type_name(ty).is_ok() {
+                        return Err(format!("allocator name `{key}` is reserved for a built-in strategy"));
                     }
-                    _ => chosen = Some(m),
-                },
-                Err(text) => errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range()))),
+                    let qualified = if module.is_empty() { ty.to_owned() } else { format!("{module}::{ty}") };
+                    let std::collections::hash_map::Entry::Vacant(slot) = registry.entry(key) else {
+                        return Err(format!("duplicate allocator name `{key}` in this program"));
+                    };
+                    slot.insert((module, qualified, path.clone(), reg));
+                    Ok(())
+                });
+                if let Err(text) = result {
+                    errors.push((path.clone(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
+                }
             }
         }
-        let fallback = self.memory_flag.unwrap_or_default();
-        self.use_memory(chosen.unwrap_or(fallback));
+        let mut selected = None;
+        if let Some((name, span, _)) = attr {
+            let ast = self.ast_cache.get(entry).and_then(|c| c.ast());
+            let qualified = ast.and_then(|a| crate::strategy::imported(a, name)).and_then(|(parts, original)| {
+                let file = resolve_use_in_roots(&self.roots, &self.project_root, parts, original)?;
+                let module = namespace_of_in_roots(&self.roots, &self.project_root, &file)?;
+                Some(format!("{module}::{original}"))
+            });
+            let ty = qualified.as_deref().unwrap_or(name);
+            match MemoryStrategy::from_type_name(name) {
+                Ok(m) => selected = Some(m.name()),
+                Err(text) => {
+                    selected = registry.iter().find_map(|(&k, (_, t, _, _))| (t == ty).then_some(k));
+                    if selected.is_none() {
+                        errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy, text, span.into_range())));
+                    }
+                }
+            }
+            if let (Some(key), Some(flag)) = (selected, self.memory_flag.as_deref())
+                && flag != key
+            {
+                let text = format!("`#[memory({name})]` disagrees with `--memory {flag}`");
+                let mut msg = Message::error(ErrorCode::MemoryStrategy, text, span.into_range());
+                msg.with_help(format!("drop the flag, or pass `--memory {key}`"));
+                errors.push((entry.to_owned(), msg));
+            }
+        }
+        let key = selected.or(self.memory_flag.as_deref()).unwrap_or("rc");
+        let range = attr.map_or(0..0, |(_, span, _)| span.into_range());
+        let memory = match registry.get_mut(key) {
+            Some((module, qualified, _, reg)) => {
+                if !self.host_grants.allows_memory(module) {
+                    let text = format!("allocator `{key}` ({qualified}) requires `--allow-memory`");
+                    errors.push((entry.to_owned(), Message::error(ErrorCode::HostCapDenied, text, range.clone())));
+                }
+                self.strategy_type = Some(qualified.clone());
+                reg.policy
+            }
+            None => MemoryStrategy::parse(key).unwrap_or_else(|text| {
+                errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy,
+                    format!("{text} or a registered `#[allocator(Name)]`"), range.clone())));
+                MemoryStrategy::default()
+            }),
+        };
+        self.memory_options = Default::default();
+        let mut builtin = crate::strategy::Config::default();
+        let (config, fields) = match registry.get_mut(key) {
+            Some((_, _, path, reg)) => {
+                let ast = self.ast_cache.get(path).and_then(|c| c.ast()).unwrap();
+                (&mut reg.config, crate::strategy::fields(ast, reg.ty))
+            }
+            None => (&mut builtin, &[][..]),
+        };
+        if let Some((_, _, args)) = attr && let Err(text) = config.apply(args, memory, fields) {
+            errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy, text, range)));
+        }
+        self.memory_options = config.options;
+        for (_, _, path, reg) in registry.into_values() {
+            reg.config.initialize(self.ast_cache.get_mut(&path).unwrap(), reg.ty);
+        }
+        self.use_memory(memory);
         if errors.is_empty() {
             return true;
         }
@@ -2226,8 +2307,18 @@ impl Pipeline {
     /// the ownership events its capabilities ask for, and the archive
     /// records it for the runtime.
     pub fn set_memory(&mut self, memory: common::MemoryStrategy) {
-        self.memory_flag = Some(memory);
+        self.memory_flag = Some(memory.name().to_owned());
         self.use_memory(memory);
+    }
+
+    /// A CLI name is resolved only after the program's modules are known.
+    pub fn set_memory_name(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if let Ok(memory) = common::MemoryStrategy::parse(&name) {
+            self.set_memory(memory);
+        } else {
+            self.memory_flag = Some(name);
+        }
     }
 
     /// Compile for `memory` from here on, as the flag or the program chose.
@@ -2251,6 +2342,10 @@ impl Pipeline {
     /// The strategy [`Self::set_memory`] set (counting by default).
     pub fn memory(&self) -> common::MemoryStrategy {
         self.memory
+    }
+
+    pub fn memory_options(&self) -> common::MemoryOptions {
+        self.memory_options
     }
 
     pub fn set_opt_level(&mut self, level: crate::OptLevel) {
@@ -2366,6 +2461,8 @@ impl Pipeline {
             exports: self.exports().iter().filter_map(common::ArchivedExport::new).collect(),
             fn_locals: Vec::new(),
             memory: self.memory.code(),
+            memory_options: self.memory_options,
+            strategy_type: self.strategy_type.clone().unwrap_or_else(|| format!("mem::{}", self.memory.type_name())),
         };
         program.set_debug(debug, self.debug_level());
         program

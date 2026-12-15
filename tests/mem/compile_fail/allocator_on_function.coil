@@ -1,0 +1,3 @@
+// @expected E0416
+#[allocator(MyAllocator)]
+fn main() {}

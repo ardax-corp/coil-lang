@@ -18,7 +18,7 @@ use reporting::{ErrorCode, Message};
 
 use crate::macros::{CallPosition, MacroDecl, MacroKind, PendingMacro};
 
-const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "memory", "doc"];
+const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "memory", "allocator", "doc"];
 
 /// Optimizer hints: speed only, never behaviour (`docs/internals/opt-hints.md`).
 const OPT_HINTS: &[&str] = &["inline", "cold", "hot"];
@@ -391,7 +391,11 @@ fn validate_attrs<'x, 'a>(
                 span.into_range(),
             ));
         }
-        if attr.name == "memory" && !matches!(&attr.args, AttrArgs::Idents(names) if names.len() == 1) {
+        if attr.name == "allocator" && (target != "class" || !matches!(&attr.args, AttrArgs::Idents(names) if names.len() == 1) && !matches!(&attr.args, AttrArgs::Named(..))) {
+            messages.push(Message::error(ErrorCode::MemoryStrategy,
+                "`#[allocator(Name)]` registers one name on a class".to_string(), span.into_range()));
+        }
+        if attr.name == "memory" && !matches!(&attr.args, AttrArgs::Idents(names) if names.len() == 1) && !matches!(&attr.args, AttrArgs::Named(..)) {
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
                 "`#[memory(Strategy)]` names one memory strategy".to_string(),
@@ -615,11 +619,12 @@ fn region_exit(node: &Output<'_>, in_loop: bool) -> Option<(&'static str, Simple
 
 /// The strategy `#[memory(Strategy)]` on a program's top-level `fn main`
 /// names, with the function's span.
-pub fn program_memory<'a>(ast: &Output<'a>) -> Option<(&'a str, SimpleSpan)> {
+pub fn program_memory<'a, 'b>(ast: &'b Output<'a>) -> Option<(&'a str, SimpleSpan, &'b AttrArgs<'a>)> {
     let Expression::Program(children) = ast.1.as_ref() else { return None };
     children.iter().find_map(|d| match d.1.as_ref() {
         Expression::Function { name: "main", attrs, .. } => attrs.iter().find(|a| a.name == "memory").and_then(|a| match &a.args {
-            AttrArgs::Idents(names) => names.first().map(|n| (*n, d.0)),
+            AttrArgs::Idents(names) => names.first().map(|n| (*n, d.0, &a.args)),
+            AttrArgs::Named(name, _) => Some((*name, d.0, &a.args)),
             _ => None,
         }),
         _ => None,

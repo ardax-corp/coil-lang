@@ -224,6 +224,8 @@ pub enum AttrArgs<'expr> {
     Empty,
     /// `#[derive(Show, Eq)]` — comma-separated identifiers.
     Idents(Vec<&'expr str>),
+    /// A leading identifier followed by named literal options.
+    Named(&'expr str, Vec<(&'expr str, AttrLit<'expr>)>),
     /// `#[ffi(lib = "c", name = "sym")]` — key/value pairs. In a mix with
     /// positional literals (`#[retry(3, times = 2)]`), each positional one
     /// has an empty key, in the order written.
@@ -1280,6 +1282,13 @@ impl<'a> Display for Attribute<'a> {
             AttrArgs::Empty => {}
             AttrArgs::Idents(idents) => {
                 write!(f, "({})", idents.join(", "))?;
+            }
+            AttrArgs::Named(name, pairs) => {
+                write!(f, "({name}")?;
+                for (key, value) in pairs {
+                    write!(f, ", {key} = {}", fmt_attr_lit(value))?;
+                }
+                write!(f, ")")?;
             }
             AttrArgs::KeyValues(kvs) => {
                 let parts: Vec<String> = kvs
