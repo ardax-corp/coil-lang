@@ -33,6 +33,11 @@ impl Heap {
     pub(crate) fn cycles_ran(&mut self) {
         self.counting.cycle_runs += 1;
         self.gc_next_threshold = self.counts.alloc_bytes.saturating_mul(self.gc_growth_factor.max(2)).max(GC_NEXT_THRESHOLD).min(self.byte_cap);
+        // The `rc-check` build traces again after a little more allocation.
+        #[cfg(feature = "rc-check")]
+        if self.memory.traces() {
+            self.gc_next_threshold = self.counts.alloc_bytes + super::super::RC_CHECK_TRACE_BYTES;
+        }
     }
 
     /// Objects of class `type_id` can close a reference cycle (the

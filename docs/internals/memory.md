@@ -1,16 +1,99 @@
-# Memory: reference counts and the cycle collector
+# Memory: strategies, reference counts and the collectors
 
-Coil frees objects by reference count. The compiler inserts the count operations into MIR and
-elides most of them; a cycle collector runs only for the objects that can close a cycle. Nothing
-traces the heap and nothing moves. This replaced the tracing collector (mark, lazy sweep, nursery,
-evacuation; the old notes were `gc-incremental.md` and `gc-evacuation.md`, in git history) on
-`feature/native` in coil-lang#2889. The plan and its decisions are in the project files
-(`gc-free/rc-plan.md`, `gc-free/dropping-the-gc.md`).
+A program's memory belongs to a *strategy* chosen at compile time: `#[memory(Name)]` on the entry
+module's `fn main`, or `--memory` (spool: `[memory] strategy` in `coil.toml`). The compiler emits
+ownership events and type metadata; the strategy decides what each event costs, which objects are
+counted, what frees them and whether a collector runs. The archive records the strategy, and a
+runtime refuses an archive of another. The plan, its decisions and the step-by-step numbers are in
+[memory-strategy.md](memory-strategy.md).
+
+| Strategy | `--memory` | What is counted | What frees the rest | Collector |
+|----------|------------|-----------------|---------------------|-----------|
+| `Counting` (default) | `rc` | every object | its count reaching zero, early frees, reuse in place | cycle collector, for the classes that can close a cycle |
+| `Arena` | `arena` | resource objects only | its heap's end (a thread, a fork), or a region's end | none |
+| `MarkSweep` | `gc` | resource objects only | the tracing collector's sweep, or its heap's end | mark and sweep, conservative stacks |
+| `NoFree` | `none` | nothing | its heap's end | none (experimental) |
+
+A *resource object* is an instance of a class with a `drop`, a coroutine, a stream or a handle:
+it keeps its count under every strategy (decision 4), so its `drop` runs when its last counted
+owner goes, at the end of its scope as under `Counting`.
+
+## The contract
+
+**Capabilities.** `common::MemoryStrategy` answers what the passes ask; nothing else in the
+compiler names a strategy:
+
+| Capability | True for | What reads it |
+|------------|----------|---------------|
+| `counts` | `Counting`, `Arena`, `MarkSweep` | count insertion (`rc_insert`), the runtime's count ops |
+| `counts_all` | `Counting` | reuse in place (`RcReuse`), copy-on-write's count test |
+| `frees` | `Counting` | early frees free (else they run only `drop`s); a finished job's heap is absorbed |
+| `collects` | `Counting`, `MarkSweep` | allocation pressure and `gc::collect` run the collector (`Heap::cycles_due`) |
+| `traces` | `MarkSweep` | objects are born with the traced mark; `collect.rs` runs the tracing collector |
+
+**Events.** The compiler lowers ownership to MIR ops every engine runs: `Alloc` / `AllocAt`,
+`RcInc` / `RcDec`, `FreeEarly`, `Cow*`, the heap stores, `RcReuse`, safepoints. Which of them a
+body carries depends on the capabilities above.
+
+**Hooks.** A strategy's fast paths are Coil: the embedded modules `mem_rc`, `mem_arena`, `mem_gc`
+and `mem_region` (`compiler/src/prelude/mem_*.coil`), `#[no_alloc]` ([no-alloc.md](no-alloc.md)),
+over `mem::raw` (loads, stores, `layout(which)` for the runtime's offsets, which native code folds
+to a constant) and the strategy's slow paths (`mem::counting::count_shared` / `release_last`,
+`counters`, `bumps`). Native code emits a hook's MIR in place of each count op and allocation it
+lowers (`Lower::emit_hook`), so the analyses keep reading the MIR ops. The MIR interpreter and wasm
+call the runtime for the same events.
+
+**Born header.** An object's first header word comes from its heap (`counting.born_header` per
+kind, `Plan::born_count` / `Plan::born_traced` in native images): a count of one under `Counting`;
+under `Arena` and `MarkSweep` the immortal count for every kind but a resource, so no count op
+touches it, and under `MarkSweep` the `TRACED` byte too, which tells the sweep it is the
+collector's to free.
+
+**Runtime.** The slab (`memory/slab.rs`, "The allocator" below) is shared by every strategy. The
+counting strategy is `memory/counting/` (`rc.rs` counts, `cycles.rs` and `collector.rs` the cycle
+collector); the arena's regions are `memory/region.rs`; the tracing collector is
+`memory/tracing.rs` over `conservative.rs`. `collect.rs` runs the program's collector
+(`strategy_collect`) and walks the precise roots (`for_each_root`).
+
+## Regions
+
+`#[memory(Arena)] region { … }` in a `Counting` program (or a bare `region { }`, which names the
+program's strategy) places the region's objects in chunks of its own. The compiler picks them at
+compile time from the escape facts (`HirFlags::REGION`: an allocation whose value reaches no
+escaping or returned sink and no local read after the region; `MirFunc::region_allocs`); native
+code bumps them through the `mem_region` hook with the immortal count. `Heap::region_exit` releases
+what they hold of the heap's counted objects, drops their payloads, poisons their slots and gives
+the chunks back. Control may not leave a region past its end (`return`, `raise`, `?`, `yield`,
+`defer`, `break`: E0416). A region outside the entry module that names a strategy needs
+`--allow-memory=MODULE` (E0414). The MIR interpreter and wasm allocate region objects counted.
+
+## The tracing collector
+
+Under `MarkSweep`, `gc::collect` and allocation pressure mark from the precise roots, from every
+object the collector never frees (a counted resource, a constant, an object shared with another
+heap or pinned for C), and from conservative words, then sweep the traced objects left unmarked:
+what they hold of counted objects is given back first, so a resource only garbage held is dropped
+right after (`memory/tracing.rs`). Each heap collects its own chunks only.
+
+The conservative words (`machine/src/conservative.rs`, decision 6) are the callee-saved registers
+spilled where the host call that collects was entered (`from_here`), every word of the running
+thread's stacks from there up (its own, then each fiber it switched into), the stack of each
+suspended fiber (a generator at a `yield`; a task that waits, with every generator fiber it waits
+inside), and the interpreter's register buffers of those stacks. A word that lies in or inside a
+live slot keeps that object. Where the stacks cannot all be read (wasm, `COIL_NO_FIBERS`) nothing
+is collected. A dead local of a frame that still runs keeps what it named until the frame returns.
+
+# The counting strategy
+
+The rest of this page is the default strategy: every object counted, and the cycle collector. It
+replaced an earlier tracing collector on `feature/native` in coil-lang#2889; the slab and the
+checks at the end serve every strategy.
 
 ## The count
 
 Every heap object starts with a `GcHeader` (`machine/src/memory/heap.rs`): kind, flags,
-generation and a 32-bit `count`. The count is the number of places that own the object:
+generation, the tracing collector's `traced` mark and a 32-bit `count`. The count is the number of
+places that own the object:
 
 - heap words the runtime and native code store (fields, elements, captures, enum payloads, a
   coroutine's arguments before it starts, task records, FFI roots, statics);
@@ -21,7 +104,7 @@ generation and a 32-bit `count`. The count is the number of places that own the 
 variants, `()`, the comptime snapshot's objects and statics' constant data. Increments saturate
 below it, so a count can stick but never wrap.
 
-An object is freed when its count reaches zero (`machine/src/memory/rc.rs`): its children are
+An object is freed when its count reaches zero (`machine/src/memory/counting/rc.rs`): its children are
 decremented in turn by the same rules (`rc_dec_children`, which reads each word's kind; a scalar
 word or a leaf object is skipped), its weak handles clear, and its slot goes back to its size
 class. A class with `fn drop()` or a suspended closeable generator is not freed on the spot: it goes
@@ -174,7 +257,7 @@ The steal epoch, in which a fork's jobs shared the spawner's heap, is gone (B3.1
 
 A write to a shared value copies it, so only an identity object can close a cycle: a `shared` or
 `drop` class whose type graph reaches back to itself, or one holding a function or a coroutine. The
-compiler registers those classes (`Heap::register_cyclic_type`). `machine/src/memory/cycles.rs` is a
+compiler registers those classes (`Heap::register_cyclic_type`). `machine/src/memory/counting/cycles.rs` is a
 synchronous trial-deletion collector (Bacon and Rajan) that starts only from objects of those
 classes: each object's count less the owners other heap objects account for is what owns it from
 outside the heap; an object with such an owner, a runtime root (statics, handles, tasks, FFI) or
@@ -251,20 +334,34 @@ reference (the decrement is undone), calls the runtime with flag 3 (`coil_native
 the word as a slot start without a slot search. Nursery classes find their cursor through a direct
 index (`Slab::young_small`), as old ones do.
 
-The `region` hooks (host ids 177/178) are no-ops kept so later ids do not move.
+The host natives `gc_region_enter` / `gc_region_exit` (ids 177/178) enter and leave a region on the
+interpreter (see "Regions" above).
 
 ## Checks
 
 - **rc-check build** (`coil-test` built with `--features rc-check`, CI's opt-in `harness rc-check` cell
-  (label `ci:extended`, or nightly), `--cell rc-check`): the cycle collector runs at every safepoint, and before each run
-  `Heap::rc_check` verifies that no pointer word names a freed slot and that each object's count is
-  at least the number of heap words that own it. A failure names the object and its holders.
+  (label `ci:extended`, or nightly), `--cell rc-check`): the program's collector runs at every
+  safepoint, and `Heap::rc_check` verifies that no pointer word names a freed slot and that each
+  counted object's count is at least the number of heap words that own it: before each cycle
+  collection, after each tracing sweep and at each region's exit. A failure names the object and its
+  holders. The `rc-check-gc` and `rc-check-arena` cells run the corpus under those strategies (the
+  tracing collector after every 64 KiB allocated there).
 - **`COIL_RC_LEAKS=1`**: at exit the heap prints what is still allocated that no static reaches
-  (`coil rc-leaks: N objects, B bytes (kinds)`); `tests/rc_leaks_cli.rs`.
+  (`coil rc-leaks: N objects, B bytes (kinds)`; under another strategy than `Counting` the line names
+  it, `coil rc-leaks (gc): …`, and only counted objects can be left); `tests/rc_leaks_cli.rs`.
+- **`coil debug`**: `info memory` shows the strategy, the live objects by kind and by what frees
+  them, the collections run and the regions open ([debugger.md](debugger.md)).
 - Debug builds and `COIL_MIR_VERIFY=1` check the count ops like any other MIR op.
+- The `memory-arena` and `memory-gc` cells of opt-in CI run every corpus under those strategies; a
+  file about counting says why it is left out on its `// @skip memory-arena|memory-gc <why>` line.
 
 ## Known gaps
 
 - A cycle through a suspended generator whose frame has a counted home past the 64th leaks.
 - A frame that unwinds through a panic past code without unwind homes, and a coroutine abandoned
   before it finishes, can leave objects to the leak report.
+- Under `Arena`, a resource held by an uncounted object drops at its heap's end, not at its
+  owner's scope end.
+- Under `MarkSweep`, a resource in a cycle through traced objects stays until its heap ends (the
+  collector never frees a counted object nor what it holds), and a weak handle clears only when a
+  collection frees its target.

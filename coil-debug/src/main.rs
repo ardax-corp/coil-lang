@@ -34,6 +34,10 @@ struct DebugCli {
     /// Non-interactive (use -x or stdin); exit after script
     #[arg(long)]
     batch: bool,
+    /// Memory strategy the program is compiled for: rc (default), arena,
+    /// gc or none; the same as `#[memory(...)]` on its `fn main`, if any
+    #[arg(long, value_name = "rc|arena|gc|none", value_parser = common::MemoryStrategy::parse)]
+    memory: Option<common::MemoryStrategy>,
     /// Debug Adapter Protocol over stdio (program from the DAP launch)
     #[arg(long)]
     dap: bool,
@@ -61,7 +65,7 @@ fn parse_args(args: &[String]) -> Result<Option<Parsed>, String> {
         return Ok(None);
     };
     if cli.dap {
-        if cli.file.is_some() || cli.script.is_some() || cli.batch || cli.log.is_set() {
+        if cli.file.is_some() || cli.script.is_some() || cli.batch || cli.log.is_set() || cli.memory.is_some() {
             return Err("--dap cannot be combined with REPL flags or a positional file".into());
         }
         return Ok(Some(Parsed::Dap {
@@ -83,6 +87,7 @@ fn parse_args(args: &[String]) -> Result<Option<Parsed>, String> {
             batch: cli.batch,
             grants: cli.grants.into_grants(),
             extra_roots: cli.roots.root,
+            memory: cli.memory,
         },
     )))
 }

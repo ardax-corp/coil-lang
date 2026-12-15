@@ -190,6 +190,9 @@ fn trace<H: GcHost + ?Sized>(h: &mut H) {
     let rt = std::ptr::from_ref(h.rt()) as usize;
     crate::conservative::for_each_word(rt..rt + std::mem::size_of::<Runtime>(), &mut |w| words.push(w));
     h.rt_mut().heap.trace_and_sweep(&roots, &words);
+    // No object the sweep left names one it freed.
+    #[cfg(feature = "rc-check")]
+    h.rt().heap.rc_check();
     h.rt_mut().heap.cycles_ran();
     if !h.rt().heap.counting.due.is_empty() {
         h.run_due_drops();

@@ -753,3 +753,25 @@ fn a_skip_line_keeps_a_file_out_of_its_cell() {
     assert_eq!((plain.passed, plain.failed, plain.skipped), (2, 1, 0), "broken.coil does not compile");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `--cell a,b` is both cells at once: either name's `// @skip` keeps a file
+/// out, and either name's `// @xfail` makes it a known failure.
+#[test]
+fn a_cell_list_applies_every_names_lines() {
+    let root = unique_tmp("cell_list");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("slow.coil"), "// @skip slow takes too long there\ntest(\"no\") {\n  let x: int = \"s\";\n}\n").unwrap();
+    std::fs::write(root.join("gc.coil"), "// @skip gc counts frees\ntest(\"no\") {\n  let x: int = \"s\";\n}\n").unwrap();
+    std::fs::write(root.join("known.coil"), "// @xfail gc #1 broken there\ntest(\"no\") {\n  let x: int = \"s\";\n}\n").unwrap();
+    std::fs::write(root.join("fine.coil"), "test(\"ok\") {}\n").unwrap();
+
+    let both = TestOptions { cell: Some("slow,gc".to_string()), ..options(&root, false) };
+    let result = run_test_suite(ReportConfig::default(), &both).expect("suite runs");
+    assert_eq!((result.passed, result.failed, result.skipped), (1, 0, 2), "{:?}", result.failures);
+    assert_eq!(result.known_failures, 1);
+
+    let one = TestOptions { cell: Some("slow".to_string()), ..options(&root, false) };
+    let result = run_test_suite(ReportConfig::default(), &one).expect("suite runs");
+    assert_eq!((result.skipped, result.known_failures), (1, 0), "only slow's lines apply");
+    let _ = std::fs::remove_dir_all(&root);
+}

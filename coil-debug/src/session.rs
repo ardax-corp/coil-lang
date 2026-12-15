@@ -363,14 +363,20 @@ pub struct DebugSession {
 }
 
 impl DebugSession {
+    /// Compile `filename` for a debug run, for the memory strategy `memory`
+    /// (`--memory`; the program's own `#[memory(...)]` when `None`).
     pub fn compile(
         config: ReportConfig,
         filename: &str,
         reporter: Box<dyn std::io::Write + Send>,
         grants: HostGrants,
         extra_roots: Vec<PathBuf>,
+        memory: Option<common::MemoryStrategy>,
     ) -> Result<Self, ()> {
         let mut pipeline = Pipeline::with_reporter(config, reporter);
+        if let Some(memory) = memory {
+            pipeline.set_memory(memory);
+        }
         pipeline.set_debugger_attached(true);
         pipeline.set_opt_level(compiler::OptLevel::None);
         pipeline.set_host_grants(grants);
@@ -647,6 +653,15 @@ impl DebugSession {
     /// The MIR of function `name`, as `disassemble` shows it.
     pub fn mir_of(&self, name: &str) -> Option<&str> {
         self.mir_text.get(name).map(String::as_str)
+    }
+
+    /// The program's memory at the stop: its strategy, live objects and
+    /// collections (`info memory`).
+    pub fn memory(&self) -> Result<machine::DebugMemory, String> {
+        if !self.inspectable() {
+            return Err("The program is not being run.".into());
+        }
+        self.dbg.memory().ok_or_else(|| "no heap at this stop".into())
     }
 
     pub fn stack_frames(&self) -> Vec<StackFrameInfo> {
@@ -1250,7 +1265,44 @@ mod tests {
             Box::new(std::io::sink()),
             grants,
             Pipeline::workspace_language_extra_roots(),
+            None,
         )
+    }
+
+    /// `info memory` at a stop: the strategy the program runs under, and
+    /// who frees its live objects (counts under `Counting`; the tracing
+    /// collector under `MarkSweep`).
+    #[test]
+    fn memory_shows_the_strategy_and_who_frees_what() {
+        let dir = std::env::temp_dir().join(format!("coil_debug_memory_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("main.coil");
+        std::fs::write(
+            &path,
+            "class Point {\n    pub x: int,\n}\n\n#[inline(never)]\nfn look(Vec<Point> ps) -> int {\n    return ps.len();\n}\n\n\
+             fn main() {\n    let ps: Vec<Point> = [];\n    let i = 0;\n    while i < 50 {\n        ps.push(new Point(i));\n        i += 1;\n    }\n    let n = look(ps);\n}\n",
+        )
+        .expect("write source");
+        let path = path.display().to_string();
+        for (memory, name) in [(None, "Counting"), (Some(common::MemoryStrategy::MarkSweep), "MarkSweep")] {
+            let config = ReportConfig::from_cli_flags(false, false).expect("report config");
+            let mut session = DebugSession::compile(config, &path, Box::new(std::io::sink()), HostGrants::deny_all(), Vec::new(), memory)
+                .expect("compile");
+            assert!(session.memory().is_err(), "nothing runs before `run`");
+            session.set_function_breakpoint("look").expect("break look");
+            assert!(matches!(session.start(), StopReason::Breakpoint { .. }));
+            let m = session.memory().expect("memory at a stop");
+            assert_eq!(m.strategy, name);
+            assert!(m.objects >= 50, "{m:?}");
+            assert!(m.by_kind.iter().any(|(k, n, _)| *k == "instance" && *n >= 50), "{m:?}");
+            if name == "MarkSweep" {
+                assert!(m.traced >= 50, "{m:?}");
+            } else {
+                assert_eq!(m.traced, 0, "{m:?}");
+                assert!(m.counted >= 50, "{m:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn compile_fib() -> DebugSession {

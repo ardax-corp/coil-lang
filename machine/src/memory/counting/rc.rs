@@ -1263,11 +1263,15 @@ impl Heap {
         obj.visit_slots(self, &mut Dec(self, stack));
     }
 
-    /// The `rc-check` build's heap check, at every cycle collection: no
-    /// pointer word names a freed slot, and no object's count is below the
-    /// heap words that own one of it (the words [`Self::rc_dec_children`]
-    /// releases). Frames and runtime roots own counts too, so a count may
-    /// be above that, never below. Panics naming the first object wrong.
+    /// The `rc-check` build's heap check, under every strategy that counts:
+    /// before each cycle collection, after each tracing sweep and at each
+    /// region's exit. No pointer word names a freed slot (what a sweep or a
+    /// region frees is named by nothing live), and no counted object's count
+    /// is below the heap words that own one of it (the words
+    /// [`Self::rc_dec_children`] releases; an immortal or traced object has
+    /// no count to check). Frames and runtime roots own counts too, so a
+    /// count may be above that, never below. Panics naming the first object
+    /// wrong.
     #[cfg(any(test, feature = "rc-check"))]
     pub(crate) fn rc_check(&self) {
         if !self.rc_counts_live() {
@@ -1338,7 +1342,13 @@ impl Heap {
         }
         let (n, bytes) = by_kind.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         let kinds: Vec<String> = by_kind.iter().map(|(k, (c, _))| format!("{k} {c}")).collect();
-        eprintln!("coil rc-leaks: {n} objects, {bytes} bytes ({})", kinds.join(", "));
+        // Under another strategy than counting, the line names it: only its
+        // counted (resource) objects can be left.
+        let strategy = match self.memory() {
+            common::MemoryStrategy::Counting => String::new(),
+            m => format!(" ({})", m.name()),
+        };
+        eprintln!("coil rc-leaks{strategy}: {n} objects, {bytes} bytes ({})", kinds.join(", "));
     }
 
     /// [`Self::report_leaks`] leaves out `roots` (the statics' words as the

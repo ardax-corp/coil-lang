@@ -16,6 +16,8 @@ pub struct DebugArgs {
     pub batch: bool,
     pub grants: HostGrants,
     pub extra_roots: Vec<std::path::PathBuf>,
+    /// `--memory`: the strategy the program is compiled for.
+    pub memory: Option<common::MemoryStrategy>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub fn cmd_debug(config: ReportConfig, args: DebugArgs) {
         writer_for(format),
         args.grants,
         args.extra_roots,
+        args.memory,
     ) {
         Ok(s) => s,
         Err(()) => exit(1),
@@ -176,7 +179,8 @@ fn exec_line(session: &mut DebugSession, line: &str) -> Result<CmdResult, String
                     println!("ip={ip}  sp={sp}  depth={depth}");
                 }
                 "locals" => cmd_info_locals(session)?,
-                _ => return Err("usage: info break | info registers | info locals".into()),
+                "memory" | "mem" => cmd_info_memory(session)?,
+                _ => return Err("usage: info break | info registers | info locals | info memory".into()),
             }
             Ok(CmdResult::ContinuePrompt)
         }
@@ -288,6 +292,19 @@ fn cmd_info_locals(session: &DebugSession) -> Result<(), String> {
             None => println!("  {} = {}", loc.name, loc.value),
         }
     }
+    Ok(())
+}
+
+fn cmd_info_memory(session: &DebugSession) -> Result<(), String> {
+    let m = session.memory()?;
+    println!("strategy     {} (--memory {})", m.strategy, m.flag);
+    println!("live         {} objects, {} bytes", m.objects, m.bytes);
+    println!("freed by     count {}, tracing {}, never {}", m.counted, m.traced, m.immortal);
+    for (kind, n, bytes) in &m.by_kind {
+        println!("  {kind:<10} {n:>8} objects {bytes:>10} bytes");
+    }
+    println!("collections  {}", m.collections);
+    println!("regions      {} open", m.regions);
     Ok(())
 }
 

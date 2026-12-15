@@ -1381,7 +1381,26 @@ impl Heap {
     pub fn cycles_due(&self) -> bool {
         // The strategy last: past the threshold is rare, so the check a
         // safepoint makes stays one compare.
-        (cfg!(feature = "rc-check") || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && self.memory.collects()
+        (self.rc_check_due() || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && self.memory.collects()
+    }
+
+    /// The `rc-check` build collects at every safepoint, and the tracing
+    /// collector once its heap has grown by [`RC_CHECK_TRACE_BYTES`] since
+    /// its last trace: each trace reads the running thread's stacks, which in
+    /// a program of many threads costs a hundred times what the cycle
+    /// collector's pass does.
+    #[inline(always)]
+    fn rc_check_due(&self) -> bool {
+        #[cfg(feature = "rc-check")]
+        {
+            if !self.memory.traces() {
+                return true;
+            }
+            let next = if self.counting.cycle_runs == 0 { RC_CHECK_TRACE_BYTES } else { self.gc_next_threshold };
+            self.counts.alloc_bytes > next
+        }
+        #[cfg(not(feature = "rc-check"))]
+        false
     }
 
     /// Whether allocation pressure runs the cycle collector
@@ -5095,6 +5114,17 @@ pub const FLAG_XHEAP: u8 = 1 << 6;
 /// A count that never changes: interned and constant objects that live as
 /// long as the program.
 pub const COUNT_IMMORTAL: u32 = u32::MAX;
+
+/// What a heap of the tracing strategy allocates between two traces in the
+/// `rc-check` build ([`Heap::cycles_due`]).
+#[cfg(feature = "rc-check")]
+pub(crate) const RC_CHECK_TRACE_BYTES: usize = 64 * 1024;
+
+/// A kind's name, as the leak report, the count check and a debugger's
+/// `info memory` print it.
+pub(crate) fn kind_name(obj: Object) -> &'static str {
+    counting::rc::kind_name(obj)
+}
 
 /// What [`Heap::cow_share`] did with a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

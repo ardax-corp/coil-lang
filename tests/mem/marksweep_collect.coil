@@ -6,9 +6,10 @@
 // running keeps what it named, so the functions that make garbage here are
 // not inlined into the tests.
 // @memory gc
+// @skip memory-arena checks that the tracing collector frees garbage; an Arena program frees at heap end
 // @needs fibers
 use tests::assert;
-use gc::{collect, heap_bytes};
+use gc::{collect, heap_bytes, upgrade, weak, Weak};
 use thread::{join, spawn};
 
 static let closed: int = 0;
@@ -52,20 +53,6 @@ fn litter(int n) -> int {
 }
 
 #[inline(never)]
-fn ring(int n) -> int {
-    let first = new Node(Option::None, 0);
-    let last = first;
-    let i = 1;
-    while i < n {
-        let node = new Node(Option::Some(last), i);
-        last = node;
-        i += 1;
-    }
-    first.next = Option::Some(last);
-    return n;
-}
-
-#[inline(never)]
 fn lose_a_file(int fd) -> int {
     let h = new Holder(new File(fd));
     return h.file.fd;
@@ -95,19 +82,41 @@ test("garbage goes at a collect") {
     assert!(heap_bytes() - before < 100000);
 }
 
-// A stale stack word may still name one ring (the stack is read
-// conservatively), but not twenty.
-test("rings no one names go") {
-    collect();
-    let before = heap_bytes();
-    let i = 0;
-    while i < 20 {
-        assert!(ring(500) == 500);
+// A ring whose first node only a weak handle names.
+#[inline(never)]
+fn lost_ring(int n) -> Weak<Node> {
+    let first = new Node(Option::None, 0);
+    let last = first;
+    let i = 1;
+    while i < n {
+        let node = new Node(Option::Some(last), i);
+        last = node;
         i += 1;
     }
-    let made = heap_bytes() - before;
+    first.next = Option::Some(last);
+    return weak(first);
+}
+
+// A stale stack word may still name a ring or two (the stack is read
+// conservatively), but not twenty. Counted by weak handles, which the sweep
+// clears, so a collection while they are made (allocation pressure, or
+// the rc-check build's collection at every safepoint) changes nothing.
+test("rings no one names go") {
+    let rings: Vec<Weak<Node>> = [];
+    let i = 0;
+    while i < 20 {
+        rings.push(lost_ring(500));
+        i += 1;
+    }
     collect();
-    assert!((heap_bytes() - before) * 4 < made);
+    let gone = 0;
+    for w in rings {
+        gone += match upgrade(w) {
+            Option::Some(_) => 0,
+            Option::None => 1,
+        };
+    }
+    assert!(gone >= 15);
 }
 
 test("what locals name stays") {

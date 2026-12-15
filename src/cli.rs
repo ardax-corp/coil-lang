@@ -372,6 +372,10 @@ enum RawCommand {
         /// Non-interactive (use -x or stdin); exit after script
         #[arg(long)]
         batch: bool,
+        /// Memory strategy the program is compiled for: rc (default), arena,
+        /// gc or none; the same as `#[memory(...)]` on its `fn main`, if any
+        #[arg(long, value_name = "rc|arena|gc|none", value_parser = common::MemoryStrategy::parse)]
+        memory: Option<common::MemoryStrategy>,
         /// Debug Adapter Protocol over stdio
         #[arg(long)]
         dap: bool,
@@ -883,6 +887,7 @@ impl RawCli {
                 entry_flag,
                 script,
                 batch,
+                memory,
                 dap,
                 file,
             }) => {
@@ -904,6 +909,8 @@ impl RawCli {
                     if dap {
                         return Err("--dap cannot be combined with a positional .coil file".into());
                     }
+                    // `coil-debug` reads `--memory` from the same argv.
+                    let _ = memory;
                     Command::Debug {
                         filename: Some(filename),
                         script,
