@@ -296,7 +296,7 @@ fn packed_kinds(f: &MirFunc, words: &[ValueId]) -> common::PackedKinds {
 /// `a op b` on ints, as [`common::int_arith`] defines it (and the constant
 /// folders fold it): `Err` is the trap.
 #[inline(always)]
-fn ibin(op: MirBinOp, a: i64, b: i64) -> Result<i64, u64> {
+pub(super) fn ibin(op: MirBinOp, a: i64, b: i64) -> Result<i64, u64> {
     use common::int_arith::{self as ia, IntTrap};
     let r = match op {
         MirBinOp::Add => ia::add(a, b),
@@ -334,7 +334,7 @@ fn fbin(op: MirBinOp, a: f64, b: f64) -> f64 {
 }
 
 #[inline(always)]
-fn icmp(op: MirCmpOp, a: i64, b: i64) -> bool {
+pub(super) fn icmp(op: MirCmpOp, a: i64, b: i64) -> bool {
     match op {
         MirCmpOp::Lt => a < b,
         MirCmpOp::Le => a <= b,

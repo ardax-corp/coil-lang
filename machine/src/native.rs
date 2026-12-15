@@ -782,8 +782,30 @@ pub fn is_strategy_pc(pc: u32) -> bool {
     STRATEGY_PCS.contains(&pc)
 }
 
-/// A table operation takes page services, the table and a request or address.
-pub(crate) type SlabFn = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+/// Interpreter entry for one built-in operation. The body belongs to
+/// the program kept by NativeCode. Running it must not enter the driver.
+pub type InterpretHook = unsafe fn(usize, *const u64, u64, u64) -> u64;
+
+pub(crate) type NativeSlabFn = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SlabFn {
+    Native(NativeSlabFn),
+    Interpreted(InterpretHook, usize),
+}
+
+impl SlabFn {
+    #[inline]
+    pub(crate) unsafe fn call(self, ctx: *const u64, a: u64, b: u64) -> u64 {
+        // SAFETY: the owner keeps the program and the operation's context alive.
+        unsafe {
+            match self {
+                Self::Native(run) => run(ctx, a, b),
+                Self::Interpreted(run, body) => run(body, ctx, a, b),
+            }
+        }
+    }
+}
 
 macro_rules! strategy_table {
     ($($name:ident),*) => {
@@ -791,23 +813,31 @@ macro_rules! strategy_table {
         /// corresponding fallback for engines without native code.
         #[derive(Clone, Copy, Debug, Default)]
         pub struct StrategyTable {
-            pub alloc: Option<StrategyAllocFn>,
-            pub refill: Option<StrategyAllocFn>,
+            pub(crate) alloc: Option<SlabFn>,
+            pub(crate) refill: Option<SlabFn>,
             $(pub(crate) $name: Option<SlabFn>,)*
         }
 
         impl StrategyTable {
+            fn interpreted(run: InterpretHook, body: impl Fn(&str) -> Option<usize>) -> Self {
+                let hook = |name| body(name).map(|p| SlabFn::Interpreted(run, p));
+                Self {
+                    alloc: hook("mem_rc::alloc").or_else(|| hook("mem_arena::alloc")).or_else(|| hook("mem_gc::alloc")),
+                    refill: hook("mem_slab::refill"),
+                    $($name: hook(concat!("mem_slab::", stringify!($name))),)*
+                }
+            }
+
             fn extract(entries: &mut Vec<NativeEntry>) -> (Self, Option<NativeEntryFn>, Option<NativeEntryFn>) {
                 let [alloc, stack, free_stack, refill, $($name),*] = STRATEGY_PCS.map(|pc| {
                     entries.iter().position(|e| e.pc == pc).map(|k| entries.swap_remove(k).entry)
                 });
                 // SAFETY: define_strategy_entries emits these C ABIs in
                 // the same order. Remove them before indexing by pc.
-                let to_alloc = |f| unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(f) };
-                let to_slab = |f| unsafe { std::mem::transmute::<NativeEntryFn, SlabFn>(f) };
+                let to_slab = |f| unsafe { SlabFn::Native(std::mem::transmute::<NativeEntryFn, NativeSlabFn>(f)) };
                 let table = Self {
-                    alloc: alloc.map(to_alloc),
-                    refill: refill.map(to_alloc),
+                    alloc: alloc.map(to_slab),
+                    refill: refill.map(to_slab),
                     $($name: $name.map(to_slab),)*
                 };
                 (table, stack, free_stack)
@@ -827,6 +857,15 @@ pub const STRATEGY_PCS: [u32; 3 + common::SLAB_HOOKS.len()] = {
     }
     assert!(pcs[0] == STRATEGY_ALLOC_PC && pcs[3] == STRATEGY_REFILL_PC);
     pcs
+};
+
+/// The strategy context is a word array. Native targets mirror
+/// NativeCtx. Two adjacent wasm32 pointers would otherwise alias.
+pub const STRATEGY_COUNTS: usize = NATIVE_CTX_ALLOC_COUNTS as usize / 8;
+pub const STRATEGY_BUMPS: usize = if cfg!(target_pointer_width = "32") {
+    STRATEGY_COUNTS + 1
+} else {
+    NATIVE_CTX_ALLOC_BUMPS as usize / 8
 };
 
 /// Words of a strategy call's context ([`StrategyAllocFn`]).
@@ -993,6 +1032,16 @@ impl NativeCode {
             #[cfg(not(target_family = "wasm"))]
             stack_hooks,
         }
+    }
+
+    /// Install the embedded strategy's MIR operations on an interpreter-only program.
+    ///
+    /// # Safety
+    /// The resolver must return only the named, compiler-owned hook bodies,
+    /// each valid for calls to `run` for the lifetime of this program.
+    pub unsafe fn with_interpreted_strategy(mut self, run: InterpretHook, body: impl Fn(&str) -> Option<usize>) -> Self {
+        self.strategy = StrategyTable::interpreted(run, body);
+        self
     }
 
     /// The program's strategy's entries, for the runtime's allocations.

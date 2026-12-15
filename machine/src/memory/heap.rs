@@ -117,8 +117,13 @@ pub struct HeapCounts {
     pub fin_words: u64,
     pub fin_len: u64,
     pub alloc_bytes: usize,
+    // The strategy reads and writes whole words on wasm32 as well.
+    #[cfg(target_pointer_width = "32")]
+    alloc_high: u32,
     /// Live object count (alloc +1, sweep/dealloc −1). Not a membership set.
     pub live_count: usize,
+    #[cfg(target_pointer_width = "32")]
+    live_high: u32,
 }
 
 /// `$body` with `$r` bound to `$obj`'s handle, whatever its kind.
@@ -1379,8 +1384,8 @@ impl Heap {
     fn strategy_ctx_ptr(&mut self) -> *mut u64 {
         let (counts, bumps) = self.inline_alloc_ptrs();
         let ctx = &mut self.strategy_ctx;
-        ctx[crate::native::NATIVE_CTX_ALLOC_COUNTS as usize / 8] = counts as u64;
-        ctx[crate::native::NATIVE_CTX_ALLOC_BUMPS as usize / 8] = bumps as u64;
+        ctx[crate::native::STRATEGY_COUNTS] = counts as u64;
+        ctx[crate::native::STRATEGY_BUMPS] = bumps as u64;
         ctx.as_mut_ptr()
     }
 
@@ -1406,13 +1411,13 @@ impl Heap {
         let ctx = self.strategy_ctx_ptr();
         // SAFETY: the backend's entry for this ABI; the context names this
         // heap's counters and cursors, which outlive the call.
-        let mut p = unsafe { f(ctx, class as i64, slot as i64) };
+        let mut p = unsafe { f.call(ctx, class as u64, slot as u64) };
         if p == 0 {
             // No spare chunk: one more, then the strategy takes it.
             self.slab.add_spare_chunk(class);
             let ctx = self.strategy_ctx_ptr();
             // SAFETY: as above.
-            p = unsafe { f(ctx, class as i64, slot as i64) };
+            p = unsafe { f.call(ctx, class as u64, slot as u64) };
         }
         match NonNull::new(p as usize as *mut u8) {
             Some(p) => p,
@@ -1433,7 +1438,7 @@ impl Heap {
         let ctx = self.strategy_ctx_ptr();
         // SAFETY: the backend's entry for this ABI; the context names this
         // heap's counters and cursors, which outlive the call.
-        let p = unsafe { f(ctx, class as i64, slot as i64) };
+        let p = unsafe { f.call(ctx, class as u64, slot as u64) };
         NonNull::new(p as usize as *mut u8)
     }
 
