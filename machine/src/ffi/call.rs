@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_void, CStr};
 
 use common::Value;
-use libffi::middle::{Arg, Cif, CodePtr, Type};
+use libffi::middle::{Cif, CodePtr, Type};
 
 use crate::memory::{CStructLayout, FfiType, Heap, ObjString, Object};
 
@@ -1006,24 +1006,23 @@ pub fn invoke_via_libffi(
         }
     }
 
-    let ffi_args: Vec<Arg> = slots
+    // A pointer to each argument's bytes, which libffi and a call stub
+    // both take.
+    let arg_ptrs: Vec<*const u8> = slots
         .iter()
         .map(|slot| match *slot {
-            ArgSlot::I64(i) => Arg::new(&i64_storage[i]),
-            ArgSlot::I8(i) => Arg::new(&i8_storage[i]),
-            ArgSlot::I16(i) => Arg::new(&i16_storage[i]),
-            ArgSlot::I32(i) => Arg::new(&i32_storage[i]),
-            ArgSlot::U8(i) => Arg::new(&u8_storage[i]),
-            ArgSlot::U16(i) => Arg::new(&u16_storage[i]),
-            ArgSlot::U32(i) => Arg::new(&u32_storage[i]),
-            ArgSlot::U64(i) => Arg::new(&u64_storage[i]),
-            ArgSlot::F64(i) => Arg::new(&f64_storage[i]),
-            ArgSlot::F32(i) => Arg::new(&f32_storage[i]),
-            ArgSlot::Ptr(i) => Arg::new(&ptr_storage[i]),
-            ArgSlot::Struct(i) => {
-                // CIF type is the struct; libffi wants a pointer to the bytes.
-                Arg::new(unsafe { &*struct_bufs[i].as_ptr() })
-            }
+            ArgSlot::I64(i) => (&raw const i64_storage[i]).cast::<u8>(),
+            ArgSlot::I8(i) => (&raw const i8_storage[i]).cast::<u8>(),
+            ArgSlot::I16(i) => (&raw const i16_storage[i]).cast::<u8>(),
+            ArgSlot::I32(i) => (&raw const i32_storage[i]).cast::<u8>(),
+            ArgSlot::U8(i) => (&raw const u8_storage[i]).cast::<u8>(),
+            ArgSlot::U16(i) => (&raw const u16_storage[i]).cast::<u8>(),
+            ArgSlot::U32(i) => (&raw const u32_storage[i]).cast::<u8>(),
+            ArgSlot::U64(i) => (&raw const u64_storage[i]).cast::<u8>(),
+            ArgSlot::F64(i) => (&raw const f64_storage[i]).cast::<u8>(),
+            ArgSlot::F32(i) => (&raw const f32_storage[i]).cast::<u8>(),
+            ArgSlot::Ptr(i) => (&raw const ptr_storage[i]).cast::<u8>(),
+            ArgSlot::Struct(i) => struct_bufs[i].as_ptr(),
         })
         .collect();
 
@@ -1036,96 +1035,15 @@ pub fn invoke_via_libffi(
         | FfiType::Structs(_)
         | FfiType::ConstStructs(_)
         | FfiType::StructRef(_)
-        | FfiType::StructMut(_) => Err(FfiError::Unsupported(
-            "Bytes, ConstBytes, a Vec of float32 or a sized integer, a Vec of an extern struct and a struct by pointer are argument types; return a Ptr or the struct instead".into(),
-        )),
-        FfiType::Array(..) => Err(FfiError::Unsupported("a C array is a struct field type, not a result type".into())),
-        FfiType::Void => {
-            unsafe {
-                cif.call::<()>(prepared.addr, &ffi_args);
-            }
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(None)
+        | FfiType::StructMut(_) => {
+            return Err(FfiError::Unsupported(
+                "Bytes, ConstBytes, a Vec of float32 or a sized integer, a Vec of an extern struct and a struct by pointer are argument types; return a Ptr or the struct instead".into(),
+            ));
         }
-        FfiType::Int | FfiType::Int32 | FfiType::Int16 | FfiType::Int8 => {
-            let ret = unsafe { cif.call::<i64>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret)))
-        }
-        FfiType::UInt8 | FfiType::UInt16 | FfiType::UInt32 | FfiType::UInt64 => {
-            let ret = unsafe { cif.call::<u64>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret as i64)))
-        }
-        FfiType::Float => {
-            let ret = unsafe { cif.call::<f64>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret)))
-        }
-        FfiType::Float32 => {
-            let ret = unsafe { cif.call::<f32>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(f64::from(ret))))
-        }
-        FfiType::Bool => {
-            let ret = unsafe { cif.call::<u8>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret != 0)))
-        }
-        FfiType::String => {
-            let ret = unsafe { cif.call::<*mut c_char>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            if ret.is_null() {
-                Ok(Some(Value::from(0u64)))
-            } else {
-                let s = unsafe { CStr::from_ptr(ret) };
-                let data = s.to_string_lossy();
-                let (obj, _gc) = ctx
-                    .heap()
-                    .alloc(ObjString::from(data.as_ref()), Object::String);
-                Ok(Some(Value::from(obj.addr())))
-            }
-        }
-        FfiType::Ptr => {
-            let ret = unsafe { cif.call::<*mut c_void>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret as u64)))
-        }
-        // Opaque function pointer — same representation as Ptr. Re-invoking
-        // requires a host/`declare` of the pointed-to symbol; no trampoline
-        // is built from a returned callback address in this phase.
-        FfiType::Callback(_) => {
-            let ret = unsafe { cif.call::<*mut c_void>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret as u64)))
-        }
+        FfiType::Array(..) => return Err(FfiError::Unsupported("a C array is a struct field type, not a result type".into())),
+        _ => {}
+    }
+    let ret_layout = match sig.ret {
         FfiType::Struct(id) => {
             let layouts: &[CStructLayout] = ctx.layouts_for_call();
             let layout = layouts
@@ -1133,25 +1051,75 @@ pub fn invoke_via_libffi(
                 .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?
                 .clone();
             let nbytes = struct_byte_size(&layout, layouts)?;
-            // libffi may write at least a full register; pad the buffer.
-            let buf_len = nbytes.max(16);
-            let mut ret_buf = vec![0u8; buf_len];
-            unsafe {
-                libffi::raw::ffi_call(
-                    cif.as_raw_ptr(),
-                    Some(*prepared.addr.as_safe_fun()),
-                    ret_buf.as_mut_ptr() as *mut c_void,
-                    ffi_args.as_ptr() as *mut *mut c_void,
-                );
-            }
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            let val = unpack_struct(ctx.heap(), &layout, layouts, &ret_buf[..nbytes])?;
-            Ok(Some(val))
+            Some((layout, nbytes))
         }
+        _ => None,
+    };
+    // A call stub stores a struct's registers whole; libffi may write at
+    // least a full register.
+    let mut ret_buf = vec![0u64; ret_layout.as_ref().map_or(0, |(_, n)| *n).max(32).div_ceil(8) + 1];
+    let ret_at = ret_buf.as_mut_ptr().cast::<u8>();
+    let stub_sig = || -> Result<super::stub::StubSig, FfiError> {
+        let layouts = ctx.layouts();
+        let c = |t: &FfiType| super::stub::c_type(*t, layouts);
+        Ok(super::stub::StubSig {
+            params: effective_types[..nfixed].iter().map(c).collect::<Result<_, _>>()?,
+            variadic: if sig.variadic { Some(effective_types[nfixed..].iter().map(c).collect::<Result<_, _>>()?) } else { None },
+            ret: if sig.ret == FfiType::Void { None } else { Some(super::stub::c_type(sig.ret, layouts)?) },
+        })
+    };
+    let stub = if super::stub::installed() { Some(super::stub::call_stub(&stub_sig()?)?) } else { None };
+    match stub {
+        // SAFETY: the stub follows the signature the arguments were packed
+        // for; the result buffer holds what it stores.
+        Some(stub) => unsafe { stub(prepared.addr.as_ptr(), arg_ptrs.as_ptr(), ret_at) },
+        // SAFETY: as above, through libffi's CIF for the same signature.
+        None => unsafe {
+            libffi::raw::ffi_call(
+                cif.as_raw_ptr(),
+                Some(*prepared.addr.as_safe_fun()),
+                ret_at.cast::<c_void>(),
+                arg_ptrs.as_ptr() as *mut *mut c_void,
+            );
+        },
     }
+    copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
+    copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+    copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+    copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
+    // The result, from the buffer: an integer extended to a word (libffi's
+    // `ffi_arg`), a `float` in its first bytes.
+    let word = ret_buf[0];
+    Ok(Some(match sig.ret {
+        FfiType::Void => return Ok(None),
+        FfiType::Int | FfiType::Int32 | FfiType::Int16 | FfiType::Int8 => Value::from(word as i64),
+        FfiType::UInt8 | FfiType::UInt16 | FfiType::UInt32 | FfiType::UInt64 => Value::from(word as i64),
+        FfiType::Float => Value::from(f64::from_bits(word)),
+        FfiType::Float32 => Value::from(f64::from(f32::from_bits(word as u32))),
+        FfiType::Bool => Value::from(word as u8 != 0),
+        FfiType::String => {
+            if word == 0 {
+                Value::from(0u64)
+            } else {
+                // SAFETY: C returned a NUL-terminated string.
+                let s = unsafe { CStr::from_ptr(word as *const c_char) };
+                let data = s.to_string_lossy();
+                let (obj, _gc) = ctx.heap().alloc(ObjString::from(data.as_ref()), Object::String);
+                Value::from(obj.addr())
+            }
+        }
+        // An opaque function pointer is a `ptr`: calling it again needs a
+        // declaration of the function.
+        FfiType::Ptr | FfiType::Callback(_) => Value::from(word),
+        FfiType::Struct(_) => {
+            let (layout, nbytes) = ret_layout.expect("a struct result has its layout");
+            let layouts: &[CStructLayout] = ctx.layouts_for_call();
+            // SAFETY: the buffer holds at least `nbytes`.
+            let bytes = unsafe { std::slice::from_raw_parts(ret_buf.as_ptr().cast::<u8>(), nbytes) };
+            unpack_struct(ctx.heap(), &layout, layouts, bytes)?
+        }
+        _ => unreachable!("argument-only result types were refused above"),
+    }))
 }
 
 #[cfg(test)]

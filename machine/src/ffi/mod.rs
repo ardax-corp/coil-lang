@@ -15,6 +15,8 @@ mod resolve;
 mod runtime;
 mod signature;
 mod static_libs;
+#[cfg(not(target_family = "wasm"))]
+mod stub;
 
 #[cfg(not(target_family = "wasm"))]
 pub use call::{
@@ -53,6 +55,8 @@ pub use resolve::{
     DLOAD_PRODUCTION_STEMS, dload_request_stem, is_libc_alias, is_production_dload_stem,
     library_candidates, platform_shared_lib_filename, resolve_library,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use stub::{CallStub, StubMaker, StubSig, ThunkMaker, ThunkState, coil_ffi_thunk_entry, install_call_stubs};
 pub use static_libs::{StaticLibrary, StaticSymbol, install_static_symbols, static_library};
 pub use runtime::{check_native_libraries, packaged_app_ffi_startup_check, probe_system_libffi};
 pub use signature::{FfiError, FfiSignature, FfiSignatureBuilder};
