@@ -14,13 +14,8 @@
 mod dwarf;
 mod gdb_jit;
 mod image;
-#[cfg(not(target_family = "wasm"))]
 mod stub;
-#[cfg(not(target_family = "wasm"))]
 pub use stub::install as install_call_stubs;
-/// No C calls on wasm.
-#[cfg(target_family = "wasm")]
-pub fn install_call_stubs() {}
 pub mod section;
 
 pub use image::load as load_image;

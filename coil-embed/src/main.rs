@@ -16,6 +16,7 @@ static RUNNER_MARKER: &[u8] = b"coil-embed-runner:v1";
 fn main() {
     // Keep the marker in the image through LTO and section GC.
     std::hint::black_box(RUNNER_MARKER);
+    #[cfg(not(target_family = "wasm"))]
     coil_native::install_call_stubs();
     if let Some(panicked) = coil_cli::try_run_embedded_with(coil_native::install_section) {
         // Q5: language `panic` aborts (exit 1). Uncaught `raise` is Result.Err, exit 0.
