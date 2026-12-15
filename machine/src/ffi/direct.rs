@@ -1,5 +1,5 @@
 //! Pointer arguments of direct extern calls from native code, and the
-//! copies a call needs, without libffi (`coil_native_ffi_arg`).
+//! copies a call needs (`coil_native_ffi_arg`).
 
 use std::ffi::c_void;
 
@@ -26,6 +26,9 @@ pub enum DirectPtr {
     /// A `Vec<intN>`: a packed C array of the sized integer `aux` names
     /// ([`common::tag::INTS`]), written back widened unless `readonly`.
     Ints(u32),
+    /// A `readonly Vec<string>` as `const char *const *`
+    /// ([`common::tag::STRINGS`]): each a NUL-terminated copy.
+    Strings,
 }
 
 /// The copies the pointer arguments of one direct extern call made, until
@@ -40,6 +43,8 @@ pub struct DirectCopies {
     singles_back: Vec<(u64, usize)>,
     structs: Vec<StructArray>,
     sized: Vec<SizedInts>,
+    /// What struct arguments' pointer and lending fields point at.
+    lends: Vec<super::Lends>,
 }
 
 impl DirectCopies {
@@ -83,6 +88,12 @@ impl DirectCopies {
                 self.sized.push(array);
                 p
             }
+            DirectPtr::Strings => {
+                let mut lends = super::Lends::default();
+                let p = super::strings_arg(heap, &value, &mut lends)?;
+                self.lends.push(lends);
+                p
+            }
         })
     }
 
@@ -110,7 +121,18 @@ impl DirectCopies {
         self.singles_back.clear();
         self.structs.clear();
         self.sized.clear();
+        self.lends.clear();
         heap.reset_ffi_strings();
+    }
+
+    /// Struct `id`'s C bytes of the record `value` into `out`, with
+    /// `string`, `ptr` and lending fields: what they point at lives until
+    /// [`Self::finish`].
+    pub fn pack_struct(&mut self, heap: &mut Heap, value: Value, id: u32, layouts: &[crate::memory::CStructLayout], out: &mut [u8]) -> Result<(), FfiError> {
+        let mut lends = super::Lends::default();
+        super::pack_struct_lending(heap, value, id, layouts, out, &mut lends)?;
+        self.lends.push(lends);
+        Ok(())
     }
 
     /// After the call: write the copies back and drop them, with the

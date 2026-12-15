@@ -138,6 +138,8 @@ fn run(compiled: Compiled, pipeline: &Pipeline, entry: Option<&Path>) -> Run {
 
 /// What [`run`] printed.
 fn run_compiled(compiled: Compiled, pipeline: &Pipeline, entry: Option<&Path>) -> String {
+    // Extern calls go through the native engine's call stubs.
+    coil_native::install_call_stubs();
     run(compiled, pipeline, entry).output
 }
 

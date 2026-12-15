@@ -12,6 +12,8 @@ use coil_test::runner::cmd_test;
 fn main() {
     coil_build_id::check_parent("coil-test");
     comptime::install();
+    #[cfg(not(target_family = "wasm"))]
+    coil_native::install_call_stubs();
     let raw: Vec<String> = std::env::args().collect();
     let first = raw.get(1).map(String::as_str);
     if first == Some(SPEC_FLAG) || (first == Some(MUTATE) && raw.get(2).map(String::as_str) == Some(SPEC_FLAG)) {

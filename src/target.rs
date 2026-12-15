@@ -235,13 +235,6 @@ impl Target {
         self.os == Os::Linux && self.env != Env::Musl
     }
 
-    /// Whether `coil package` stubs the libffi symbols the runtime imports
-    /// when the program needs none (`coil_native::AotEntryPoints::libffi_stubs`):
-    /// on Windows the linker keeps them otherwise.
-    pub fn stubs_libffi(self) -> bool {
-        self.os == Os::Windows
-    }
-
     /// The system libraries the runtime needs on a host link (`cc`), and
     /// dropping what nothing the program runs references.
     pub fn cc_system_libs(self) -> &'static [&'static str] {

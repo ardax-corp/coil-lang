@@ -24,9 +24,10 @@ parking_lot = "0.12"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libloading = "0.9"
-libffi = "5.1.1"
 # Native code in tasks runs on per-task stacks (`native_fiber.rs`).
 corosensei = "0.3.4"
 
 [dev-dependencies]
 libc = "0.2"
+# The test stand-in for the native engine's call stubs (`ffi::stub`).
+libffi = "5.1.1"

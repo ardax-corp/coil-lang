@@ -1,9 +1,10 @@
-//! libffi call preparation and invocation.
+//! Extern call preparation and invocation: the arguments packed as C
+//! takes them, the call made through the native engine's Cranelift stub
+//! for its signature (docs/internals/c-abi-layer.md).
 
 use std::ffi::{c_char, c_void, CStr};
 
 use common::Value;
-use libffi::middle::{Arg, Cif, CodePtr, Type};
 
 use crate::memory::{CStructLayout, FfiType, Heap, ObjString, Object};
 
@@ -13,21 +14,25 @@ use super::direct::{
 };
 use super::signature::{FfiError, FfiSignature};
 
+/// A declared C function: its address, once resolved, and the call stub
+/// for its signature, kept after the first call (a variadic call's stub
+/// depends on its arguments, so it is looked up each time).
+#[derive(Clone)]
 pub struct PreparedCall {
-    pub cif: Cif,
-    pub addr: CodePtr,
+    pub addr: u64,
+    stub: std::sync::OnceLock<super::stub::CallStub>,
 }
 
 impl PreparedCall {
     /// The C function's address, for a direct call.
     pub fn address(&self) -> u64 {
-        self.addr.as_ptr() as u64
+        self.addr
     }
 
     /// This call's signature at the C function `addr` (a function pointer
     /// call, #3272).
     pub fn at(&self, addr: u64) -> PreparedCall {
-        PreparedCall { cif: self.cif.clone(), addr: CodePtr::from_ptr(addr as *mut c_void) }
+        PreparedCall { addr, stub: self.stub.clone() }
     }
 }
 
@@ -61,7 +66,7 @@ impl InvokeContext {
 
     fn heap(&mut self) -> &mut Heap {
         // SAFETY: runtime is single-threaded; reentrant callbacks may borrow the heap
-        // while libffi is active, so this cannot overlap with `&mut Heap` borrows
+        // while a C call is active, so this cannot overlap with `&mut Heap` borrows
         // held across the native call.
         unsafe { &mut *self.heap }
     }
@@ -81,93 +86,17 @@ impl InvokeContext {
     }
 }
 
-fn ffi_type_to_libffi(ty: FfiType, layouts: &[CStructLayout]) -> Result<Type, FfiError> {
-    match ty {
-        FfiType::Int => Ok(Type::i64()),
-        FfiType::Float => Ok(Type::f64()),
-        FfiType::Float32 => Ok(Type::f32()),
-        FfiType::String
-        | FfiType::Ptr
-        | FfiType::Bytes
-        | FfiType::ConstBytes
-        | FfiType::Floats32
-        | FfiType::Ints(_)
-        | FfiType::Strings
-        | FfiType::Structs(_)
-        | FfiType::ConstStructs(_)
-        | FfiType::StructRef(_)
-        | FfiType::StructMut(_)
-        | FfiType::Callback(_) => {
-            Ok(Type::pointer())
-        }
-        FfiType::Void => Ok(Type::void()),
-        FfiType::Bool => Ok(Type::u8()),
-        FfiType::Int8 => Ok(Type::i8()),
-        FfiType::Int16 => Ok(Type::i16()),
-        FfiType::Int32 => Ok(Type::i32()),
-        FfiType::UInt8 => Ok(Type::u8()),
-        FfiType::UInt16 => Ok(Type::u16()),
-        FfiType::UInt32 => Ok(Type::u32()),
-        FfiType::UInt64 => Ok(Type::u64()),
-        FfiType::Struct(id) => {
-            let layout = layouts
-                .get(id as usize)
-                .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
-            let fields: Result<Vec<Type>, FfiError> = layout
-                .fields
-                .iter()
-                .map(|(_, fty)| ffi_type_to_libffi(*fty, layouts))
-                .collect();
-            Ok(Type::structure(fields?))
-        }
-        // libffi has no array type: a C array lays out (and classifies)
-        // as a struct of its elements.
-        FfiType::Array(..) => {
-            let (elem, len) = ty.as_array().expect("an array");
-            let elem = ffi_type_to_libffi(elem, layouts)?;
-            Ok(Type::structure(std::iter::repeat_n(elem, len)))
-        }
+/// Check that `sig` has a C calling convention (every parameter and the
+/// result a C type the stubs pass): what declaring it needs. The address
+/// is set once the symbol resolves.
+pub fn prepare_call(sig: &FfiSignature, layouts: &[CStructLayout]) -> Result<PreparedCall, FfiError> {
+    for &t in &sig.args {
+        super::stub::c_type(t, layouts)?;
     }
-}
-
-pub fn prepare_cif(
-    sig: &FfiSignature,
-    layouts: &[CStructLayout],
-) -> Result<PreparedCall, FfiError> {
-    let arg_types: Result<Vec<Type>, FfiError> = sig
-        .args
-        .iter()
-        .copied()
-        .map(|t| ffi_type_to_libffi(t, layouts))
-        .collect();
-    let ret_type = ffi_type_to_libffi(sig.ret, layouts)?;
-    let cif = Cif::new(arg_types?, ret_type);
-    Ok(PreparedCall {
-        cif,
-        addr: CodePtr::from_ptr(std::ptr::null_mut()),
-    })
-}
-
-/// Prepare a per-invoke CIF for a C varargs call (`ffi_prep_cif_var`).
-pub fn prepare_variadic_cif(
-    arg_types: &[FfiType],
-    nfixed: usize,
-    ret: FfiType,
-    layouts: &[CStructLayout],
-) -> Result<Cif, FfiError> {
-    if nfixed > arg_types.len() {
-        return Err(FfiError::ArityMismatch {
-            expected: nfixed,
-            got: arg_types.len(),
-        });
+    if sig.ret != FfiType::Void {
+        super::stub::c_type(sig.ret, layouts)?;
     }
-    let libffi_args: Result<Vec<Type>, FfiError> = arg_types
-        .iter()
-        .copied()
-        .map(|t| ffi_type_to_libffi(t, layouts))
-        .collect();
-    let ret_type = ffi_type_to_libffi(ret, layouts)?;
-    Ok(Cif::new_variadic(libffi_args?, nfixed, ret_type))
+    Ok(PreparedCall { addr: 0, stub: std::sync::OnceLock::new() })
 }
 
 /// Default C argument promotions for the `...` region.
@@ -183,21 +112,18 @@ pub fn promote_variadic_arg_type(ty: FfiType) -> FfiType {
     }
 }
 
-pub fn prepare_cif_for_symbol(
+pub fn prepare_call_for_symbol(
     sig: &FfiSignature,
     library: &libloading::Library,
     symbol: &str,
     layouts: &[CStructLayout],
 ) -> Result<PreparedCall, FfiError> {
-    // Variadic: resolve symbol now; CIF is rebuilt per invoke. We still
-    // prepare a fixed-prefix CIF as a placeholder so `PreparedCall` stays
-    // uniform (call path ignores it when `sig.variadic`).
-    let mut prepared = prepare_cif(sig, layouts)?;
+    let mut prepared = prepare_call(sig, layouts)?;
     prepared.addr = resolve_symbol(library, symbol)?;
     Ok(prepared)
 }
 
-pub fn resolve_symbol(library: &libloading::Library, symbol: &str) -> Result<CodePtr, FfiError> {
+pub fn resolve_symbol(library: &libloading::Library, symbol: &str) -> Result<u64, FfiError> {
     type FnPtr = unsafe extern "C" fn();
     let sym_bytes: &[u8] = symbol.as_bytes();
     let sym: libloading::Symbol<FnPtr> = unsafe {
@@ -208,7 +134,7 @@ pub fn resolve_symbol(library: &libloading::Library, symbol: &str) -> Result<Cod
             })?
     };
     let ptr: *mut c_void = unsafe { std::mem::transmute(sym.into_raw()) };
-    Ok(CodePtr::from_ptr(ptr))
+    Ok(ptr as u64)
 }
 
 fn intern_string_arg(heap: &mut Heap, value: &Value) -> Result<*const c_char, FfiError> {
@@ -345,7 +271,7 @@ fn lend_field(heap: &mut Heap, val: &Value, fty: FfiType, layouts: &[CStructLayo
 
 /// A `readonly Vec<string>` as C's `const char *const *` (#3272): each
 /// string NUL-terminated for the call (the heap's call strings).
-fn strings_arg(heap: &mut Heap, val: &Value, lends: &mut Lends) -> Result<u64, FfiError> {
+pub fn strings_arg(heap: &mut Heap, val: &Value, lends: &mut Lends) -> Result<u64, FfiError> {
     let elements = match heap.find_object_by_addr(val.bits()) {
         Some(Object::Array(gc)) => gc.as_ref().iter().collect::<Vec<_>>(),
         _ => return Err(FfiError::Unsupported("a const char ** must be a Vec<string>".into())),
@@ -501,6 +427,25 @@ pub fn pack_struct_into(heap: &mut Heap, value: Value, id: u32, layouts: &[CStru
         }
     }
     layouts.get(id as usize).is_some_and(|layout| put(heap, value.bits(), layout, layouts, out, 0, 0).is_some())
+}
+
+/// Struct `id`'s C bytes of the record `value` into `out` (at least the
+/// layout's size) as the runtime's call packs them: `string`, `ptr`,
+/// callback and lending fields too, the data they point at kept in `lends`
+/// until the call returns.
+pub fn pack_struct_lending(heap: &mut Heap, value: Value, id: u32, layouts: &[CStructLayout], out: &mut [u8], lends: &mut Lends) -> Result<(), FfiError> {
+    let layout = layouts.get(id as usize).ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+    let mut buf = Vec::new();
+    pack_struct(heap, &value, layout, layouts, &mut buf, lends)?;
+    out.get_mut(..buf.len()).ok_or_else(|| FfiError::Unsupported("struct buffer too small".into()))?.copy_from_slice(&buf);
+    Ok(())
+}
+
+/// A new record of struct `id` from its C bytes `buf` as the runtime's
+/// call makes one: `string` and `ptr` fields too.
+pub fn unpack_struct_any(heap: &mut Heap, id: u32, layouts: &[CStructLayout], buf: &[u8]) -> Result<Value, FfiError> {
+    let layout = layouts.get(id as usize).ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+    unpack_struct(heap, layout, layouts, buf)
 }
 
 /// A new record of struct `id` from its C bytes `buf`, as a direct extern
@@ -723,7 +668,7 @@ fn copy_struct_arrays_back(ctx: &mut InvokeContext, arrays: &[StructArray], size
     Ok(())
 }
 
-pub fn invoke_via_libffi(
+pub fn invoke_extern(
     prepared: &PreparedCall,
     sig: &FfiSignature,
     args: &[Value],
@@ -774,18 +719,8 @@ pub fn invoke_via_libffi(
         std::borrow::Cow::Borrowed(sig.args.as_slice())
     };
 
-    // For variadic calls, build a fresh CIF; fixed-arity uses the declare-time CIF.
-    let variadic_cif;
-    let cif: &Cif = if sig.variadic {
-        variadic_cif = prepare_variadic_cif(&effective_types, nfixed, sig.ret, ctx.layouts())?;
-        &variadic_cif
-    } else {
-        &prepared.cif
-    };
-
-    // libffi 5's `Arg<'arg>` borrows the marshalling storage, so we cannot
-    // push into a Vec while an Arg still holds a reference into it. Phase 1
-    // fills typed storage; phase 2 builds Args from the finished buffers.
+    // Phase 1 fills typed storage; phase 2 takes a pointer into each
+    // finished buffer.
     enum ArgSlot {
         I64(usize),
         I8(usize),
@@ -987,24 +922,22 @@ pub fn invoke_via_libffi(
         }
     }
 
-    let ffi_args: Vec<Arg> = slots
+    // A pointer to each argument's bytes, which the call stub takes.
+    let arg_ptrs: Vec<*const u8> = slots
         .iter()
         .map(|slot| match *slot {
-            ArgSlot::I64(i) => Arg::new(&i64_storage[i]),
-            ArgSlot::I8(i) => Arg::new(&i8_storage[i]),
-            ArgSlot::I16(i) => Arg::new(&i16_storage[i]),
-            ArgSlot::I32(i) => Arg::new(&i32_storage[i]),
-            ArgSlot::U8(i) => Arg::new(&u8_storage[i]),
-            ArgSlot::U16(i) => Arg::new(&u16_storage[i]),
-            ArgSlot::U32(i) => Arg::new(&u32_storage[i]),
-            ArgSlot::U64(i) => Arg::new(&u64_storage[i]),
-            ArgSlot::F64(i) => Arg::new(&f64_storage[i]),
-            ArgSlot::F32(i) => Arg::new(&f32_storage[i]),
-            ArgSlot::Ptr(i) => Arg::new(&ptr_storage[i]),
-            ArgSlot::Struct(i) => {
-                // CIF type is the struct; libffi wants a pointer to the bytes.
-                Arg::new(unsafe { &*struct_bufs[i].as_ptr() })
-            }
+            ArgSlot::I64(i) => (&raw const i64_storage[i]).cast::<u8>(),
+            ArgSlot::I8(i) => (&raw const i8_storage[i]).cast::<u8>(),
+            ArgSlot::I16(i) => (&raw const i16_storage[i]).cast::<u8>(),
+            ArgSlot::I32(i) => (&raw const i32_storage[i]).cast::<u8>(),
+            ArgSlot::U8(i) => (&raw const u8_storage[i]).cast::<u8>(),
+            ArgSlot::U16(i) => (&raw const u16_storage[i]).cast::<u8>(),
+            ArgSlot::U32(i) => (&raw const u32_storage[i]).cast::<u8>(),
+            ArgSlot::U64(i) => (&raw const u64_storage[i]).cast::<u8>(),
+            ArgSlot::F64(i) => (&raw const f64_storage[i]).cast::<u8>(),
+            ArgSlot::F32(i) => (&raw const f32_storage[i]).cast::<u8>(),
+            ArgSlot::Ptr(i) => (&raw const ptr_storage[i]).cast::<u8>(),
+            ArgSlot::Struct(i) => struct_bufs[i].as_ptr(),
         })
         .collect();
 
@@ -1017,96 +950,15 @@ pub fn invoke_via_libffi(
         | FfiType::Structs(_)
         | FfiType::ConstStructs(_)
         | FfiType::StructRef(_)
-        | FfiType::StructMut(_) => Err(FfiError::Unsupported(
-            "Bytes, ConstBytes, a Vec of float32 or a sized integer, a Vec of an extern struct and a struct by pointer are argument types; return a Ptr or the struct instead".into(),
-        )),
-        FfiType::Array(..) => Err(FfiError::Unsupported("a C array is a struct field type, not a result type".into())),
-        FfiType::Void => {
-            unsafe {
-                cif.call::<()>(prepared.addr, &ffi_args);
-            }
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(None)
+        | FfiType::StructMut(_) => {
+            return Err(FfiError::Unsupported(
+                "Bytes, ConstBytes, a Vec of float32 or a sized integer, a Vec of an extern struct and a struct by pointer are argument types; return a Ptr or the struct instead".into(),
+            ));
         }
-        FfiType::Int | FfiType::Int32 | FfiType::Int16 | FfiType::Int8 => {
-            let ret = unsafe { cif.call::<i64>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret)))
-        }
-        FfiType::UInt8 | FfiType::UInt16 | FfiType::UInt32 | FfiType::UInt64 => {
-            let ret = unsafe { cif.call::<u64>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret as i64)))
-        }
-        FfiType::Float => {
-            let ret = unsafe { cif.call::<f64>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret)))
-        }
-        FfiType::Float32 => {
-            let ret = unsafe { cif.call::<f32>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(f64::from(ret))))
-        }
-        FfiType::Bool => {
-            let ret = unsafe { cif.call::<u8>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret != 0)))
-        }
-        FfiType::String => {
-            let ret = unsafe { cif.call::<*mut c_char>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            if ret.is_null() {
-                Ok(Some(Value::from(0u64)))
-            } else {
-                let s = unsafe { CStr::from_ptr(ret) };
-                let data = s.to_string_lossy();
-                let (obj, _gc) = ctx
-                    .heap()
-                    .alloc(ObjString::from(data.as_ref()), Object::String);
-                Ok(Some(Value::from(obj.addr())))
-            }
-        }
-        FfiType::Ptr => {
-            let ret = unsafe { cif.call::<*mut c_void>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret as u64)))
-        }
-        // Opaque function pointer — same representation as Ptr. Re-invoking
-        // requires a host/`declare` of the pointed-to symbol; no trampoline
-        // is built from a returned callback address in this phase.
-        FfiType::Callback(_) => {
-            let ret = unsafe { cif.call::<*mut c_void>(prepared.addr, &ffi_args) };
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            Ok(Some(Value::from(ret as u64)))
-        }
+        FfiType::Array(..) => return Err(FfiError::Unsupported("a C array is a struct field type, not a result type".into())),
+        _ => {}
+    }
+    let ret_layout = match sig.ret {
         FfiType::Struct(id) => {
             let layouts: &[CStructLayout] = ctx.layouts_for_call();
             let layout = layouts
@@ -1114,25 +966,81 @@ pub fn invoke_via_libffi(
                 .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?
                 .clone();
             let nbytes = struct_byte_size(&layout, layouts)?;
-            // libffi may write at least a full register; pad the buffer.
-            let buf_len = nbytes.max(16);
-            let mut ret_buf = vec![0u8; buf_len];
-            unsafe {
-                libffi::raw::ffi_call(
-                    cif.as_raw_ptr(),
-                    Some(*prepared.addr.as_safe_fun()),
-                    ret_buf.as_mut_ptr() as *mut c_void,
-                    ffi_args.as_ptr() as *mut *mut c_void,
-                );
-            }
-            copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
-            copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
-            copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
-            copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
-            let val = unpack_struct(ctx.heap(), &layout, layouts, &ret_buf[..nbytes])?;
-            Ok(Some(val))
+            Some((layout, nbytes))
         }
-    }
+        _ => None,
+    };
+    // A call stub stores a struct's registers whole.
+    // Most results fit on the stack; a large struct gets a buffer.
+    let ret_words = ret_layout.as_ref().map_or(0, |(_, n)| *n).max(32).div_ceil(8) + 1;
+    let mut ret_small = [0u64; 8];
+    let mut ret_big = Vec::new();
+    let ret_buf: &mut [u64] = if ret_words <= ret_small.len() {
+        &mut ret_small
+    } else {
+        ret_big.resize(ret_words, 0u64);
+        &mut ret_big
+    };
+    let ret_at = ret_buf.as_mut_ptr().cast::<u8>();
+    let stub_sig = || -> Result<super::stub::StubSig, FfiError> {
+        let layouts = ctx.layouts();
+        let c = |t: &FfiType| super::stub::c_type(*t, layouts);
+        Ok(super::stub::StubSig {
+            params: effective_types[..nfixed].iter().map(c).collect::<Result<_, _>>()?,
+            variadic: if sig.variadic { Some(effective_types[nfixed..].iter().map(c).collect::<Result<_, _>>()?) } else { None },
+            ret: if sig.ret == FfiType::Void { None } else { Some(super::stub::c_type(sig.ret, layouts)?) },
+        })
+    };
+    let stub = match prepared.stub.get() {
+        Some(&stub) => stub,
+        None => {
+            let stub = super::stub::call_stub(&stub_sig()?)?;
+            if !sig.variadic {
+                let _ = prepared.stub.set(stub);
+            }
+            stub
+        }
+    };
+    // SAFETY: the stub follows the signature the arguments were packed for;
+    // the result buffer holds what it stores.
+    unsafe { stub(prepared.addr as *const c_void, arg_ptrs.as_ptr(), ret_at) };
+    copy_array_buffers_back(ctx.heap(), &array_copy_back, &array_buffers);
+    copy_byte_buffers_back(ctx.heap(), &byte_copy_back, &byte_buffers);
+    copy_singles_buffers_back(ctx.heap(), &singles_copy_back, &singles_buffers);
+    copy_struct_arrays_back(ctx, &struct_arrays, &sized)?;
+    // The result, from the buffer: an integer extended to a word, a
+    // `float` in its first bytes.
+    let word = ret_buf[0];
+    Ok(Some(match sig.ret {
+        FfiType::Void => return Ok(None),
+        FfiType::Int | FfiType::Int32 | FfiType::Int16 | FfiType::Int8 => Value::from(word as i64),
+        FfiType::UInt8 | FfiType::UInt16 | FfiType::UInt32 | FfiType::UInt64 => Value::from(word as i64),
+        FfiType::Float => Value::from(f64::from_bits(word)),
+        FfiType::Float32 => Value::from(f64::from(f32::from_bits(word as u32))),
+        FfiType::Bool => Value::from(word as u8 != 0),
+        FfiType::String => {
+            if word == 0 {
+                Value::from(0u64)
+            } else {
+                // SAFETY: C returned a NUL-terminated string.
+                let s = unsafe { CStr::from_ptr(word as *const c_char) };
+                let data = s.to_string_lossy();
+                let (obj, _gc) = ctx.heap().alloc(ObjString::from(data.as_ref()), Object::String);
+                Value::from(obj.addr())
+            }
+        }
+        // An opaque function pointer is a `ptr`: calling it again needs a
+        // declaration of the function.
+        FfiType::Ptr | FfiType::Callback(_) => Value::from(word),
+        FfiType::Struct(_) => {
+            let (layout, nbytes) = ret_layout.expect("a struct result has its layout");
+            let layouts: &[CStructLayout] = ctx.layouts_for_call();
+            // SAFETY: the buffer holds at least `nbytes`.
+            let bytes = unsafe { std::slice::from_raw_parts(ret_buf.as_ptr().cast::<u8>(), nbytes) };
+            unpack_struct(ctx.heap(), &layout, layouts, bytes)?
+        }
+        _ => unreachable!("argument-only result types were refused above"),
+    }))
 }
 
 #[cfg(test)]
@@ -1165,23 +1073,23 @@ mod tests {
     }
 
     #[test]
-    fn prepare_cif_accepts_int_int_to_int() {
+    fn prepare_call_accepts_int_int_to_int() {
         let sig = FfiSignature::from_parts("add", vec![FfiType::Int, FfiType::Int], FfiType::Int)
             .unwrap();
-        assert!(prepare_cif(&sig, &[]).is_ok());
+        assert!(prepare_call(&sig, &[]).is_ok());
     }
 
     #[test]
-    fn invoke_rust_fn_via_libffi() {
+    fn invoke_rust_fn() {
         let sig = FfiSignature::from_parts("add", vec![FfiType::Int, FfiType::Int], FfiType::Int)
             .unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(add_two as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = add_two as *const () as u64;
         let mut heap = Heap::default();
         let args = [Value::from(40_i64), Value::from(2_i64)];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let ret = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures)
+        let ret = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures)
             .unwrap()
             .unwrap();
         assert_eq!(ret.as_int(), 42);
@@ -1195,13 +1103,13 @@ mod tests {
             HITS.fetch_add(v as usize, Ordering::SeqCst);
         }
         let sig = FfiSignature::from_parts("touch", vec![FfiType::Int], FfiType::Void).unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(touch as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = touch as *const () as u64;
         let mut heap = Heap::default();
         let args = [Value::from(3_i64)];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let ret = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap();
+        let ret = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap();
         assert!(ret.is_none());
         assert_eq!(HITS.load(Ordering::SeqCst), 3);
     }
@@ -1224,8 +1132,8 @@ mod tests {
             FfiType::Int,
         )
         .unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(sum_then_fill as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = sum_then_fill as *const () as u64;
         let mut heap = Heap::default();
         let (obj, gc) = heap.alloc(
             ObjArray::new(vec![Value::from(1_i64), Value::from(2_i64), Value::from(255_i64)]),
@@ -1234,7 +1142,7 @@ mod tests {
         let args = [Value::from(obj.addr()), Value::from(3_i64)];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let ret = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures)
+        let ret = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures)
             .unwrap()
             .unwrap();
         assert_eq!(ret.as_int(), 258);
@@ -1245,12 +1153,12 @@ mod tests {
     #[test]
     fn invoke_bytes_return_is_rejected() {
         let sig = FfiSignature::from_parts("f", vec![], FfiType::Bytes).unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(add_two as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = add_two as *const () as u64;
         let mut heap = Heap::default();
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let err = invoke_via_libffi(&prepared, &sig, &[], None, &mut ctx, &mut closures);
+        let err = invoke_extern(&prepared, &sig, &[], None, &mut ctx, &mut closures);
         assert!(matches!(err, Err(FfiError::Unsupported(_))));
     }
 
@@ -1274,11 +1182,11 @@ mod tests {
             FfiType::Int,
         )
         .unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(sum_const_bytes as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = sum_const_bytes as *const () as u64;
         let mut ctx = InvokeContext::new(heap, &[]);
         let mut closures = Vec::new();
-        invoke_via_libffi(&prepared, &sig, &[arg, Value::from(n)], None, &mut ctx, &mut closures)
+        invoke_extern(&prepared, &sig, &[arg, Value::from(n)], None, &mut ctx, &mut closures)
     }
 
     #[test]
@@ -1328,11 +1236,11 @@ mod tests {
         let mut types = vec![ty; args.len() - 1];
         types.push(FfiType::Int);
         let sig = FfiSignature::from_parts("f", types, FfiType::Int).unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(f);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = (f) as u64;
         let mut ctx = InvokeContext::new(heap, &[]).lending_arrays(lend);
         let mut closures = Vec::new();
-        invoke_via_libffi(&prepared, &sig, args, None, &mut ctx, &mut closures)
+        invoke_extern(&prepared, &sig, args, None, &mut ctx, &mut closures)
     }
 
     #[test]
@@ -1431,11 +1339,11 @@ mod tests {
         let err = const_bytes_call(&mut heap, Value::from(5_i64), 0);
         assert!(matches!(err, Err(FfiError::Unsupported(_))));
         let sig = FfiSignature::from_parts("f", vec![], FfiType::ConstBytes).unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(add_two as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = add_two as *const () as u64;
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let err = invoke_via_libffi(&prepared, &sig, &[], None, &mut ctx, &mut closures);
+        let err = invoke_extern(&prepared, &sig, &[], None, &mut ctx, &mut closures);
         assert!(matches!(err, Err(FfiError::Unsupported(_))));
     }
 
@@ -1447,13 +1355,13 @@ mod tests {
         let sig =
             FfiSignature::from_parts("mul", vec![FfiType::Float, FfiType::Float], FfiType::Float)
                 .unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(mul as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = mul as *const () as u64;
         let mut heap = Heap::default();
         let args = [Value::from(2.5_f64), Value::from(4.0_f64)];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let ret = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures)
+        let ret = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures)
             .unwrap()
             .unwrap();
         assert!((ret.as_float() - 10.0).abs() < f64::EPSILON);
@@ -1461,7 +1369,7 @@ mod tests {
 
     #[cfg(not(target_os = "windows"))]
     #[test]
-    fn invoke_libc_strlen_via_libffi() {
+    fn invoke_libc_strlen() {
         let lib = match open_libc_ungated() {
             Some(l) => l,
             None => {
@@ -1473,7 +1381,7 @@ mod tests {
             }
         };
         let sig = FfiSignature::from_parts("strlen", vec![FfiType::String], FfiType::Int).unwrap();
-        let prepared = match prepare_cif_for_symbol(&sig, &lib, "strlen", &[]) {
+        let prepared = match prepare_call_for_symbol(&sig, &lib, "strlen", &[]) {
             Ok(p) => p,
             Err(e) => {
                 if std::env::var_os("CI").is_some() {
@@ -1488,7 +1396,7 @@ mod tests {
         let args = [Value::from(obj.addr())];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let ret = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures)
+        let ret = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures)
             .unwrap()
             .unwrap();
         assert_eq!(ret.as_int(), 5);
@@ -1552,7 +1460,7 @@ mod tests {
             FfiType::Int,
         )
         .unwrap();
-        let prepared = prepare_cif_for_symbol(&sig, &lib, "apply_cb", &[]).unwrap();
+        let prepared = prepare_call_for_symbol(&sig, &lib, "apply_cb", &[]).unwrap();
         let mut heap = Heap::default();
         let args = [
             Value::from(doubler as *const () as u64),
@@ -1560,50 +1468,24 @@ mod tests {
         ];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let ret = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures)
+        let ret = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures)
             .unwrap()
             .unwrap();
         assert_eq!(ret.as_int(), 42);
     }
 
     #[test]
-    fn libffi_closure_int_to_int_trampoline_only() {
-        use libffi::middle::{Cif, Type};
-        use std::ffi::c_void;
-        use std::sync::atomic::{AtomicI64, Ordering};
-        static LAST: AtomicI64 = AtomicI64::new(0);
-        unsafe extern "C" fn tramp(
-            _cif: &libffi::low::ffi_cif,
-            result: &mut i64,
-            args: *const *const c_void,
-            _userdata: &(),
-        ) {
-            let arg_ptr = unsafe { *args };
-            let arg = unsafe { *(arg_ptr as *const i64) };
-            LAST.store(arg, Ordering::SeqCst);
-            *result = arg * 2;
-        }
-        let cif = Cif::new(vec![Type::i64()], Type::i64());
-        let ud = ();
-        let closure = libffi::middle::Closure::new(cif, tramp, &ud);
-        type Cb = unsafe extern "C" fn(i64) -> i64;
-        let cb: Cb = unsafe { std::mem::transmute(*closure.code_ptr()) };
-        assert_eq!(unsafe { cb(21) }, 42);
-        assert_eq!(LAST.load(Ordering::SeqCst), 21);
-    }
-
-    #[test]
     fn invoke_fails_on_wrong_arity() {
         let sig = FfiSignature::from_parts("add", vec![FfiType::Int, FfiType::Int], FfiType::Int)
             .unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(add_two as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = add_two as *const () as u64;
         let mut heap = Heap::default();
         let args = [Value::from(1_i64)];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
         let err =
-            invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
+            invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
         assert!(matches!(
             err,
             FfiError::ArityMismatch {
@@ -1633,13 +1515,13 @@ mod tests {
             .variadic()
             .build()
             .unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(add_two as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = add_two as *const () as u64;
         let mut heap = Heap::default();
         let args: [Value; 0] = [];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let err = invoke_via_libffi(&prepared, &sig, &args, Some(&[]), &mut ctx, &mut closures)
+        let err = invoke_extern(&prepared, &sig, &args, Some(&[]), &mut ctx, &mut closures)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -1658,15 +1540,15 @@ mod tests {
             .variadic()
             .build()
             .unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(add_two as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = add_two as *const () as u64;
         let mut heap = Heap::default();
         let (obj, _gc) = heap.alloc(ObjString::from("hi"), Object::String);
         let args = [Value::from(obj.addr())];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
         let err =
-            invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
+            invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
         assert!(matches!(err, FfiError::Unsupported(_)));
     }
 
@@ -1695,7 +1577,7 @@ mod tests {
             .variadic()
             .build()
             .unwrap();
-        let prepared = match prepare_cif_for_symbol(&sig, &lib, "snprintf", &[]) {
+        let prepared = match prepare_call_for_symbol(&sig, &lib, "snprintf", &[]) {
             Ok(p) => p,
             Err(e) => {
                 if std::env::var_os("CI").is_some() {
@@ -1718,7 +1600,7 @@ mod tests {
         let tags = [FfiType::Ptr, FfiType::Int, FfiType::String, FfiType::Int];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let ret = invoke_via_libffi(&prepared, &sig, &args, Some(&tags), &mut ctx, &mut closures)
+        let ret = invoke_extern(&prepared, &sig, &args, Some(&tags), &mut ctx, &mut closures)
             .unwrap()
             .unwrap();
         assert!(ret.as_int() > 0);
@@ -1730,14 +1612,14 @@ mod tests {
     fn invoke_int_rejects_stream_argument() {
         extern "C" fn sink(_v: i64) {}
         let sig = FfiSignature::from_parts("sink", vec![FfiType::Int], FfiType::Void).unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(sink as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = sink as *const () as u64;
         let mut heap = Heap::default();
         let stream = crate::io::stream_stdout(&mut heap).expect("stdout stream");
         let args = [stream];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let result = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures);
+        let result = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures);
         assert!(
             result.is_err(),
             "FFI Int must not coerce a Stream (no silent fd())"
@@ -1824,30 +1706,30 @@ mod tests {
         let layouts = vec![layout];
         let sig = FfiSignature::from_parts("check_padded", vec![FfiType::Struct(0)], FfiType::Int)
             .unwrap();
-        let mut prepared = prepare_cif(&sig, &layouts).unwrap();
-        prepared.addr = CodePtr::from_ptr(check_padded as *mut c_void);
+        let mut prepared = prepare_call(&sig, &layouts).unwrap();
+        prepared.addr = check_padded as *const () as u64;
         let args = [value];
         let mut ctx = InvokeContext::new(&mut heap, &layouts);
         let mut closures = Vec::new();
-        let ret = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures)
+        let ret = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures)
             .unwrap()
             .unwrap();
-        assert_eq!(ret.as_int(), 1, "libffi must pass the padded C layout");
+        assert_eq!(ret.as_int(), 1, "the call must pass the padded C layout");
     }
 
     #[test]
     fn invoke_string_interior_nul_is_error() {
         extern "C" fn sink(_s: *const c_char) {}
         let sig = FfiSignature::from_parts("sink", vec![FfiType::String], FfiType::Void).unwrap();
-        let mut prepared = prepare_cif(&sig, &[]).unwrap();
-        prepared.addr = CodePtr::from_ptr(sink as *mut c_void);
+        let mut prepared = prepare_call(&sig, &[]).unwrap();
+        prepared.addr = sink as *const () as u64;
         let mut heap = Heap::default();
         let (obj, _) = heap.alloc(ObjString::from("a\0b"), Object::String);
         let args = [Value::from(obj.addr())];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
         let err =
-            invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
+            invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
         assert!(matches!(err, FfiError::InteriorNul));
         assert_eq!(heap.ffi_string_live_count(), 0);
     }
@@ -1866,7 +1748,7 @@ mod tests {
             }
         };
         let sig = FfiSignature::from_parts("strlen", vec![FfiType::String], FfiType::Int).unwrap();
-        let prepared = match prepare_cif_for_symbol(&sig, &lib, "strlen", &[]) {
+        let prepared = match prepare_call_for_symbol(&sig, &lib, "strlen", &[]) {
             Ok(p) => p,
             Err(e) => {
                 if std::env::var_os("CI").is_some() {
@@ -1882,7 +1764,7 @@ mod tests {
         for _ in 0..10_000 {
             let mut ctx = InvokeContext::new(&mut heap, &[]);
             let mut closures = Vec::new();
-            let ret = invoke_via_libffi(&prepared, &sig, &args, None, &mut ctx, &mut closures)
+            let ret = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures)
                 .unwrap()
                 .unwrap();
             assert_eq!(ret.as_int(), 5);

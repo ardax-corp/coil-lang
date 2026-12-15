@@ -3790,6 +3790,8 @@ pub const FFI_ARG_STRUCTS: u64 = 5;
 /// element tag, with `common::ffi::INTS_CONST` for a `readonly` one, in
 /// bits 16 to 31 of the kind.
 pub const FFI_ARG_INTS: u64 = 6;
+/// A `readonly Vec<string>` as `const char *const *` (#3272).
+pub const FFI_ARG_STRINGS: u64 = 7;
 /// [`FFI_ARG_STRUCTS`] flag: C gets a `const` pointer, nothing goes back.
 pub const FFI_STRUCTS_CONST: u64 = 1 << 9;
 /// [`FFI_ARG_STRUCTS`] flag: the word is one record passed by pointer
@@ -3844,6 +3846,7 @@ pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, wor
         FFI_ARG_BYTES => DirectPtr::Bytes,
         FFI_ARG_FLOATS32 => DirectPtr::Floats32,
         FFI_ARG_INTS => DirectPtr::Ints(((kind >> 16) & 0xFFFF) as u32),
+        FFI_ARG_STRINGS => DirectPtr::Strings,
         _ => DirectPtr::Ptr,
     };
     let lend = kind & FFI_ARG_SHARED == 0;
@@ -4084,6 +4087,50 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
     own_ffi_copies(|| unsafe { (c.host.callback)(c.machine, ctx, CB_CALL, pc, aux, words, n as usize) })
 }
 
+/// A direct extern call's callback argument whose function is a value
+/// (not known where the call is): a C function pointer that runs body
+/// `pc` of callback signature `aux` as a compiled thunk does
+/// ([`coil_native_callback`]), made once per body and signature and kept.
+/// `0`, the call's panic set, when none can be made.
+///
+/// # Safety
+/// `ctx` is the call's [`NativeCtx`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_cb_fn(ctx: *mut NativeCtx, pc: u64, aux: u64) -> u64 {
+    type Fns = std::collections::HashMap<(u32, u32), usize>;
+    static FNS: std::sync::Mutex<Option<Fns>> = std::sync::Mutex::new(None);
+    unsafe fn run(_program: *mut std::ffi::c_void, pc: u32, aux: u32, words: *const u64, n: usize) -> u64 {
+        // SAFETY: the closure passes its `n` argument words.
+        unsafe { coil_native_callback(u64::from(pc), u64::from(aux), words, n as u64) }
+    }
+    let key = (common::Value::from(pc).as_int() as u32, aux as u32);
+    let mut fns = FNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&at) = fns.get_or_insert_with(Fns::default).get(&key) {
+        return at as u64;
+    }
+    match crate::ffi::make_callback(std::ptr::null_mut(), key.0, key.1, run) {
+        Ok(closure) => {
+            // A thunk lives for the process: C may hold it.
+            let at = closure.code_ptr_usize();
+            fns.get_or_insert_with(Fns::default).insert(key, at);
+            at as u64
+        }
+        Err(e) => {
+            drop(fns);
+            let c = unsafe { &mut *ctx };
+            c.trap = TRAP_MESSAGE;
+            // SAFETY: `call` set `message` for the call.
+            unsafe { *c.message = format!("cannot make a C callback: {e}") };
+            unsafe { bail(ctx) }
+        }
+    }
+}
+
+/// `f` on this thread's direct extern call copies ([`FFI_COPIES`]).
+pub(crate) fn with_ffi_copies<R>(f: impl FnOnce(&mut crate::ffi::DirectCopies) -> R) -> R {
+    FFI_COPIES.with_borrow_mut(f)
+}
+
 /// `run` with [`FFI_COPIES`] of its own: a callback's extern calls make
 /// and write back their copies while the call that C runs it from still
 /// holds its own, which it writes back once C returns.
@@ -4175,6 +4222,24 @@ pub extern "C" fn coil_native_va_call_f() {
 #[cfg(not(target_arch = "x86_64"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn coil_native_va_call_f() {
+    std::process::abort()
+}
+
+/// [`coil_native_va_call`] for a call whose arguments take every integer
+/// and vector register: the caller puts the C function's address in the
+/// pinned register (`r15`, callee-saved in C, and put back to the context
+/// by the caller after the call).
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_native_va_call_p() {
+    core::arch::naked_asm!("mov r11, r15", "mov al, 8", "jmp r11")
+}
+
+/// Only x86-64 System V calls through [`coil_native_va_call_p`] there.
+#[cfg(not(target_arch = "x86_64"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_native_va_call_p() {
     std::process::abort()
 }
 
@@ -4570,9 +4635,11 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
         ("coil_native_cb_enter", coil_native_cb_enter as *const u8),
         ("coil_native_cb_leave", coil_native_cb_leave as *const u8),
         ("coil_native_callback", coil_native_callback as *const u8),
+        ("coil_native_cb_fn", coil_native_cb_fn as *const u8),
         ("coil_native_export", coil_native_export as *const u8),
         ("coil_native_va_call", coil_native_va_call as *const u8),
         ("coil_native_va_call_f", coil_native_va_call_f as *const u8),
+        ("coil_native_va_call_p", coil_native_va_call_p as *const u8),
         ("coil_native_defer", coil_native_defer as *const u8),
         ("coil_native_claim", coil_native_claim as *const u8),
         ("coil_native_collect", coil_native_collect as *const u8),
@@ -4582,7 +4649,7 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
     &TABLE.0
 }
 
-const HELPERS: usize = 63;
+const HELPERS: usize = 65;
 
 #[cfg(test)]
 mod pin_tests {
@@ -4611,6 +4678,19 @@ mod pin_tests {
             (coil_native_alloc(&mut ctx, ALLOC_FN, words.as_ptr(), 2, extra), coil_native_alloc(&mut ctx, ALLOC_FN, words.as_ptr(), 2, extra))
         };
         assert!(c != d && c != a);
+    }
+
+    /// A callback argument's C pointer made at run time
+    /// ([`coil_native_cb_fn`]): one per body and signature, kept.
+    #[test]
+    fn a_run_time_callback_pointer_is_made_once_per_body() {
+        let mut ctx = NativeCtx::new(0);
+        let aux = u64::from(common::encode_callback_sig(&[common::tag::INT], common::tag::INT).expect("signature"));
+        // SAFETY: `ctx` is a live context; no C code calls the pointers.
+        let (a, b, c) = unsafe { (coil_native_cb_fn(&mut ctx, 7, aux), coil_native_cb_fn(&mut ctx, 7, aux), coil_native_cb_fn(&mut ctx, 8, aux)) };
+        assert_ne!(a, 0);
+        assert_eq!(a, b, "one pointer per body and signature");
+        assert!(c != 0 && c != a);
     }
 
     /// The interpreter's `CowPin` / `CowUnpin` ([`cow_pin`], [`cow_unpin`]):

@@ -4,7 +4,8 @@ name: CI
 # and slow ones (the rc-check count check, auto-par, the MIR cells, macOS)
 # live in ci-extended.yml and run only when asked: see the top of that file.
 #
-#   Linux:    clippy, fmt, test (two halves), test corpus, test (release
+#   Linux:    clippy, fmt, test (two halves), test corpus, c abi (aarch64
+#             under qemu), test (release
 #             checks), harness builds and cells, wasm, wasm codegen parity
 #             ->  `linux-ok`
 #   Windows:  clippy, test (two halves), harness. Starts once clippy and fmt
@@ -220,6 +221,32 @@ jobs:
 
       - name: coil fmt round trip over the corpus
         run: cargo test -p parser --test fmt_round_trip
+
+
+  # The C ABI classifier (`common::c_abi`) against the AArch64 Linux C
+  # compiler, run under qemu: there is no AArch64 Linux runner. The x86-64
+  # check runs in `test` (docs/internals/c-abi-layer.md).
+  c-abi-arm64:
+    name: c abi (aarch64-linux, qemu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the AArch64 cross compiler and qemu
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Classifier against aarch64-linux-gnu-gcc
+        env:
+          COIL_ABI_TARGET: arm64
+          COIL_ABI_CC: aarch64-linux-gnu-gcc
+          COIL_ABI_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+        run: cargo test -p common --test c_abi_cc
 
 
   # Release-profile checks.
@@ -498,6 +525,7 @@ jobs:
       - fmt
       - test
       - test-corpus
+      - c-abi-arm64
       - test-release
       - harness-build-debug
       - harness-build-release

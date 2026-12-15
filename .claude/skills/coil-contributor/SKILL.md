@@ -14,6 +14,8 @@ coil is a Rust workspace: parse → HM typecheck → HIR (inlining + optimizatio
 
 Read [AGENTS.md](../../../AGENTS.md) for user preferences and global invariants — this skill covers **where to change code** and **verification**.
 
+Use [coil-security](../coil-security/SKILL.md) when changing grants, archive trust, FFI, collection hashing or resource limits.
+
 ## Locate the failing stage
 
 Start with a [focused regression](../coil-testing/SKILL.md) and a checkout
