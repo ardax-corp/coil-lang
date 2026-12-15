@@ -3596,6 +3596,7 @@ struct Ids {
     ffi_struct_out: FuncId,
     va_call: FuncId,
     va_call_f: FuncId,
+    va_call_p: FuncId,
     /// A program whose C code may call back ([`Plan::ffi_callbacks`]): its
     /// direct calls' trampolines and its callbacks' thunks.
     cb: Option<CbIds>,
@@ -3744,14 +3745,20 @@ type CShape = (Vec<AbiParam>, Vec<Type>);
 /// [`CShape`] of a direct call passing `params` and taking `ret` (`va` for
 /// a variadic one with `nfixed` declared parameters), as
 /// [`Lower::direct_extern_call`] makes it.
-fn c_shape(params: &[CArg], ret: CRet, va: Option<CVa>, nfixed: usize) -> CShape {
+fn c_shape(call: &CCall, nfixed: usize) -> CShape {
     use cranelift_codegen::ir::ArgumentPurpose;
+    let CCall { ref params, ret, va, ref image } = *call;
     let word = AbiParam::new;
     let mut ps = Vec::new();
-    if let CRet::Struct { n: 0, .. } = ret {
+    if let Some(image) = image {
+        ps.extend(image.slots().into_iter().map(|(s, t)| match s {
+            ImageSlot::Sret => AbiParam::special(t, ArgumentPurpose::StructReturn),
+            _ => word(t),
+        }));
+    } else if let CRet::Struct { n: 0, .. } = ret {
         ps.push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
     }
-    for (i, p) in params.iter().enumerate() {
+    for (i, p) in params.iter().enumerate().filter(|_| image.is_none()) {
         if let (Some(CVa::Stack { gpad, fpad }), true) = (va, i == nfixed) {
             ps.extend(std::iter::repeat_n(word(types::I64), usize::from(gpad)));
             ps.extend(std::iter::repeat_n(word(types::F64), usize::from(fpad)));
@@ -3875,6 +3882,63 @@ enum CVa {
     Stack { gpad: u8, fpad: u8 },
 }
 
+/// A direct extern call as [`direct_extern`] places it: each argument's
+/// value, the result, and either the per-argument placement (`va` for a
+/// variadic call) or an [`Image`].
+#[derive(Clone)]
+struct CCall {
+    params: Vec<CArg>,
+    ret: CRet,
+    va: Option<CVa>,
+    image: Option<Image>,
+}
+
+/// A direct extern call placed register by register and stack word by
+/// stack word from the classifier's plan: every argument register is a
+/// parameter (zero where the plan leaves it free), then the stack
+/// arguments as 8-byte words, which Cranelift puts in that order from the
+/// stack pointer, where the plan has laid them out. The shapes the
+/// per-argument placement cannot say go here: a struct the AArch64 plan
+/// puts on the stack, Apple arm64's packed stack arguments, and an x86-64
+/// System V variadic call that takes every register.
+#[derive(Clone)]
+struct Image {
+    plan: common::c_abi::CallPlan,
+    /// The argument registers of each kind.
+    gprs: u8,
+    fprs: u8,
+    /// x86-64 System V variadic: through
+    /// [`machine::native::coil_native_va_call_p`], with the C function's
+    /// address in the pinned register.
+    va: bool,
+}
+
+/// A parameter of an [`Image`] call.
+#[derive(Clone, Copy)]
+enum ImageSlot {
+    /// AArch64's indirect result pointer (`x8`).
+    Sret,
+    Gpr(u8),
+    Fpr(u8),
+    /// The stack word at this byte offset.
+    Word(u32),
+}
+
+impl Image {
+    /// The call's parameters in order, with their Cranelift types.
+    fn slots(&self) -> Vec<(ImageSlot, Type)> {
+        use common::c_abi::{Reg, RetPlan};
+        let mut out = Vec::new();
+        if self.plan.ret == (RetPlan::Indirect { reg: Reg::Gpr(8) }) {
+            out.push((ImageSlot::Sret, types::I64));
+        }
+        out.extend((0..self.gprs).map(|n| (ImageSlot::Gpr(n), types::I64)));
+        out.extend((0..self.fprs).map(|n| (ImageSlot::Fpr(n), types::F64)));
+        out.extend((0..self.plan.stack_size).step_by(8).map(|off| (ImageSlot::Word(off), types::I64)));
+        out
+    }
+}
+
 /// The C calling convention a direct extern call follows, as far as
 /// passing structs by value and variadic arguments differs.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3994,10 +4058,10 @@ fn piece_regs(pieces: &[common::c_abi::Piece], abi: CAbi) -> Option<([Type; 4], 
 /// variadic function's arguments after the declared ones (`...`) as C's
 /// default promotions make them, but for structs, with the [`CVa`] the
 /// convention needs. Where each value goes is `common::c_abi::classify`'s
-/// plan. `None`: it has another struct or callback type, a struct the plan
-/// puts on the AArch64 stack, or (x86-64 System V) a variadic call uses
-/// every integer and vector register, and goes through the runtime.
-fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<(Vec<CArg>, CRet, Option<CVa>)> {
+/// plan, placed per argument, or word by word ([`Image`]) where that
+/// cannot say it. `None`: it has another struct or callback type, and
+/// goes through the runtime.
+fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<CCall> {
     use common::c_abi::{ArgPlan, CType, Loc, RetPlan, Scalar};
     use common::tag;
     use machine::native::{FFI_ARG_BYTES, FFI_ARG_CONST_BYTES, FFI_ARG_CSTR, FFI_ARG_FLOATS32, FFI_ARG_INTS, FFI_ARG_PTR};
@@ -4077,7 +4141,12 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
     for &t in tail.unwrap_or_default() {
         let (p, c) = match common::decode_tag_operand(t) {
             // A `bool` is promoted to `int`.
-            (tag::INT | tag::BOOL, _) => (CArg::Word(types::I64), Scalar::I64),
+            (tag::INT | tag::BOOL | tag::UINT64, _) => (CArg::Word(types::I64), Scalar::I64),
+            // A sized integer too, sign or zero extended.
+            (t @ (tag::INT8 | tag::INT16 | tag::INT32 | tag::UINT8 | tag::UINT16 | tag::UINT32), _) => {
+                let (ty, signed) = sized_int(t);
+                (CArg::Int(ty, signed), Scalar::I64)
+            }
             // Windows x64 reads a variadic `double` from the integer
             // register of its position.
             // A C `float` is promoted to `double`, which the word already is.
@@ -4105,6 +4174,17 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
         },
         r => r,
     };
+    let (ng, nf) = c_abi.arg_regs();
+    let image = |plan: common::c_abi::CallPlan, params: Vec<CArg>, va: bool| Some(CCall { params, ret, va: None, image: Some(Image { plan, gprs: ng, fprs: nf, va }) });
+    // Apple arm64 packs stack arguments at their own size, which a
+    // Cranelift parameter (a whole word for a sized integer) does not.
+    let on_stack = |a: &ArgPlan| match a {
+        ArgPlan::Direct(pieces) => pieces.iter().any(|p| matches!(p.loc, Loc::Stack(_))),
+        ArgPlan::Indirect { loc } => matches!(loc, Loc::Stack(_)),
+    };
+    if abi == (CAbi::Arm64 { apple: true }) && plan.args[..sig.params.len()].iter().any(on_stack) {
+        return image(plan, params, false);
+    }
     for (p, a) in params.iter_mut().zip(&plan.args) {
         let CArg::Struct { how, .. } = p else { continue };
         *how = match a {
@@ -4117,32 +4197,33 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
                 // Windows x64: a struct of 1, 2, 4 or 8 bytes past the
                 // fourth position, a word Cranelift puts on the stack.
                 None if abi == CAbi::Win64 && pieces.len() == 1 => SPass::Regs([types::I64; 4], [0; 4], 1),
-                // AArch64: a struct after the registers ran out, which this
-                // path does not lay out.
-                None => return None,
+                // AArch64: a struct after the registers ran out (the next
+                // register number set to 8), which Cranelift does not do.
+                None => return image(plan, params, false),
             },
         };
     }
     let Some(_) = tail else {
-        return Some((params, ret, None));
+        return Some(CCall { params, ret, va: None, image: None });
     };
-    let (ng, nf) = c_abi.arg_regs();
     let va = match abi {
         // The C function's address takes an integer register of its own.
         CAbi::SysV64 if plan.gprs_used < ng => CVa::Thunk { pad: ng - plan.gprs_used - 1 },
         // Otherwise the last vector register it has left.
         CAbi::SysV64 if plan.fprs_used < nf => CVa::ThunkF { pad: nf - plan.fprs_used - 1 },
+        // Otherwise the pinned register.
+        CAbi::SysV64 => return image(plan, params, true),
         // Apple arm64: the registers the declared arguments leave are padded.
         CAbi::Arm64 { apple: true } => {
             let fixed = common::c_abi::classify(c_abi, &c_params, None, ret_c.as_ref()).ok()?;
             CVa::Stack { gpad: ng - fixed.gprs_used, fpad: nf - fixed.fprs_used }
         }
         CAbi::Arm64 { apple: false } | CAbi::Win64 => CVa::Plain,
-        CAbi::SysV64 | CAbi::Other => return None,
+        CAbi::Other => return None,
     };
     // Every tail argument in its own slot on Apple arm64, as the plan says.
     debug_assert!(!matches!(va, CVa::Stack { .. }) || plan.args[sig.params.len()..].iter().all(|a| matches!(a, ArgPlan::Direct(p) if p.iter().all(|p| matches!(p.loc, Loc::Stack(_))))));
-    Some((params, ret, Some(va)))
+    Some(CCall { params, ret, va: Some(va), image: None })
 }
 
 /// A host call native code runs in place (`Lower::lower_map_op`).
@@ -4416,6 +4497,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     // Its signature is each call's own (it jumps to the C function).
     let va_call = module.declare_function("coil_native_va_call", Linkage::Import, &module.make_signature()).map_err(e)?;
     let va_call_f = module.declare_function("coil_native_va_call_f", Linkage::Import, &module.make_signature()).map_err(e)?;
+    let va_call_p = module.declare_function("coil_native_va_call_p", Linkage::Import, &module.make_signature()).map_err(e)?;
     let cb = if plan.ffi_callbacks { Some(declare_callbacks(module, bodies, plan)?) } else { None };
     Ok(Ids {
         imp,
@@ -4482,6 +4564,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         ffi_struct_out,
         va_call,
         va_call_f,
+        va_call_p,
         cb,
         runtime_ffi: Default::default(),
         // Helpers that return at most one word, switch no frame and call
@@ -4511,9 +4594,9 @@ fn declare_callbacks(module: &mut impl Module, bodies: &[NativeBody], plan: &Pla
         let pcs = code_ptr_pcs(f, plan);
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             let MirInst::ExternCall { sig, args, .. } = inst else { continue };
-            let Some((params, ret, va)) = direct_extern(sig, abi) else { continue };
-            shapes.insert(c_shape(&params, ret, va, sig.params.len()));
-            for (k, p) in params.iter().enumerate() {
+            let Some(call) = direct_extern(sig, abi) else { continue };
+            shapes.insert(c_shape(&call, sig.params.len()));
+            for (k, p) in call.params.iter().enumerate() {
                 if let CArg::Callback(aux) = *p
                     && let Some(key) = thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied())
                 {
@@ -5130,6 +5213,7 @@ struct Lower<'a> {
     ffi_struct_out: FuncRef,
     va_call: FuncRef,
     va_call_f: FuncRef,
+    va_call_p: FuncRef,
     /// The body's direct extern calls run in a program whose C code may
     /// call back: through a [`CbIds::calls`] trampoline.
     cb: Option<CbRefs>,
@@ -5399,6 +5483,7 @@ impl<'a> Lower<'a> {
         let ffi_struct_out = module.declare_func_in_func(ids.ffi_struct_out, func);
         let va_call = module.declare_func_in_func(ids.va_call, func);
         let va_call_f = module.declare_func_in_func(ids.va_call_f, func);
+        let va_call_p = module.declare_func_in_func(ids.va_call_p, func);
         let cb = ids.cb.as_ref().map(|cb| {
             // Only what the body's extern calls use.
             let pcs = code_ptr_pcs(body, plan);
@@ -5406,12 +5491,12 @@ impl<'a> Lower<'a> {
             let (mut calls, mut thunks) = (HashMap::default(), HashMap::default());
             for inst in body.blocks.iter().flat_map(|b| &b.insts) {
                 let MirInst::ExternCall { sig, args, .. } = inst else { continue };
-                let Some((params, ret, va)) = direct_extern(sig, abi) else { continue };
-                let shape = c_shape(&params, ret, va, sig.params.len());
+                let Some(call) = direct_extern(sig, abi) else { continue };
+                let shape = c_shape(&call, sig.params.len());
                 if let Some(&id) = cb.calls.get(&shape) {
                     calls.entry(shape).or_insert_with(|| module.declare_func_in_func(id, func));
                 }
-                for (k, p) in params.iter().enumerate() {
+                for (k, p) in call.params.iter().enumerate() {
                     if let CArg::Callback(aux) = *p
                         && let Some(key) = thunk_key(aux, args.get(3 + k).and_then(|a| pcs.get(a)).copied())
                         && let Some(&id) = cb.thunks.get(&key)
@@ -5514,6 +5599,7 @@ impl<'a> Lower<'a> {
             ffi_struct_out,
         va_call,
         va_call_f,
+        va_call_p,
             body_index: None,
             pins: false,
             is_pad: false,
@@ -5589,10 +5675,10 @@ impl<'a> Lower<'a> {
     /// where a C callback may interrupt it: a trampoline for its shape and
     /// a thunk for each callback. (Its buffers are copies there:
     /// [`Self::direct_extern_call`].)
-    fn cb_call_ok(&self, sig: &compiler::native_mir::MirExternSig, args: &[ValueId], params: &[CArg], ret: CRet, va: Option<CVa>) -> bool {
+    fn cb_call_ok(&self, sig: &compiler::native_mir::MirExternSig, args: &[ValueId], call: &CCall) -> bool {
         let Some(cb) = &self.cb else { return true };
-        cb.calls.contains_key(&c_shape(params, ret, va, sig.params.len()))
-            && params.iter().enumerate().all(|(k, p)| match *p {
+        cb.calls.contains_key(&c_shape(call, sig.params.len()))
+            && call.params.iter().enumerate().all(|(k, p)| match *p {
                 CArg::Callback(aux) => thunk_key(aux, args.get(3 + k).and_then(|a| cb.pcs.get(a)).copied()).is_some_and(|key| cb.thunks.contains_key(&key)),
                 _ => true,
             })
@@ -8775,8 +8861,8 @@ impl<'a> Lower<'a> {
                 self.view_of(f, *dest);
             }
             MirInst::ExternCall { dest, sig, args } => {
-                let w = match direct_extern(sig, self.c_abi).filter(|(p, r, va)| self.direct_externs && self.cb_call_ok(sig, args, p, *r, *va)) {
-                    Some((params, ret, va)) => self.direct_extern_call(f, *dest, sig, args, &params, ret, va),
+                let w = match direct_extern(sig, self.c_abi).filter(|call| self.direct_externs && self.cb_call_ok(sig, args, call)) {
+                    Some(call) => self.direct_extern_call(f, *dest, sig, args, &call),
                     None => self.runtime_extern_call(f, *dest, sig, args),
                 };
                 self.drop_views();
@@ -10610,11 +10696,10 @@ impl<'a> Lower<'a> {
         dest: ValueId,
         sig: &compiler::native_mir::MirExternSig,
         args: &[ValueId],
-        params: &[CArg],
-        ret: CRet,
-        va: Option<CVa>,
+        call: &CCall,
     ) -> cranelift_codegen::ir::Value {
         use cranelift_codegen::ir::{ArgumentPurpose, StackSlotData, StackSlotKind};
+        let (params, ret, va) = (call.params.as_slice(), call.ret, call.va);
         let words = &args[3..];
         let ptrs: Vec<usize> = (0..params.len()).filter(|&i| matches!(params[i], CArg::Ptr(_))).collect();
         let structs: Vec<usize> = (0..params.len()).filter(|&i| matches!(params[i], CArg::Struct { .. })).collect();
@@ -10677,7 +10762,9 @@ impl<'a> Lower<'a> {
             CRet::Struct { size, .. } => Some(self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size.max(32), 4))),
             _ => None,
         };
-        if let (CRet::Struct { n: 0, .. }, Some(slot)) = (ret, ret_slot) {
+        if let Some(image) = &call.image {
+            self.image_args(f, image, words, params, &made, &packed, ret_slot, &mut csig, &mut cargs);
+        } else if let (CRet::Struct { n: 0, .. }, Some(slot)) = (ret, ret_slot) {
             csig.params.push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
             cargs.push(self.b.ins().stack_addr(types::I64, slot, 0));
         }
@@ -10687,49 +10774,12 @@ impl<'a> Lower<'a> {
                 cargs.push(if ty == types::F64 { b.ins().f64const(0.0) } else { b.ins().iconst(types::I64, 0) });
             }
         };
-        for (i, (&a, p)) in words.iter().zip(params).enumerate() {
+        for (i, (&a, p)) in words.iter().zip(params).enumerate().filter(|_| call.image.is_none()) {
             if let (Some(CVa::Stack { gpad, fpad }), true) = (va, i == sig.params.len()) {
                 zero_words(&mut self.b, &mut csig, &mut cargs, types::I64, gpad);
                 zero_words(&mut self.b, &mut csig, &mut cargs, types::F64, fpad);
             }
             match *p {
-                CArg::Callback(aux) => {
-                    csig.params.push(AbiParam::new(types::I64));
-                    let cb = self.cb.as_ref().expect("a callback argument runs in a program that calls back");
-                    let key = thunk_key(aux, cb.pcs.get(&a).copied()).expect("a callback argument has its thunk");
-                    let thunk = cb.thunks[&key];
-                    cargs.push(self.b.ins().func_addr(types::I64, thunk));
-                }
-                CArg::Ptr(_) => {
-                    csig.params.push(AbiParam::new(types::I64));
-                    let (slot, k) = made[&i];
-                    cargs.push(self.b.ins().stack_load(types::I64, types::I64, slot, (k * 8) as i32));
-                }
-                CArg::Word(t) => {
-                    csig.params.push(AbiParam::new(t));
-                    let w = self.get(f, a);
-                    cargs.push(match t {
-                        types::F64 => self.coerce(w, types::F64),
-                        // A C `float`: the `float` word rounded to 32 bits.
-                        types::F32 => {
-                            let w = self.coerce(w, types::F64);
-                            self.b.ins().fdemote(types::F32, w)
-                        }
-                        types::I64 => self.coerce(w, types::I64),
-                        // A `bool` word is `0` or `1`: its low byte.
-                        _ => {
-                            let w = self.coerce(w, types::I64);
-                            self.b.ins().ireduce(t, w)
-                        }
-                    });
-                }
-                CArg::Int(t, signed) => {
-                    csig.params.push(AbiParam::new(types::I64));
-                    let w = self.get(f, a);
-                    let w = self.coerce(w, types::I64);
-                    let narrow = self.b.ins().ireduce(t, w);
-                    cargs.push(if signed { self.b.ins().sextend(types::I64, narrow) } else { self.b.ins().uextend(types::I64, narrow) });
-                }
                 CArg::Struct { size, how, .. } => {
                     let slot = packed[&i];
                     match how {
@@ -10748,6 +10798,11 @@ impl<'a> Lower<'a> {
                             cargs.push(self.b.ins().stack_addr(types::I64, slot, 0));
                         }
                     }
+                }
+                _ => {
+                    let v = self.c_arg_value(f, i, a, *p, &made);
+                    csig.params.push(AbiParam::new(self.b.func.dfg.value_type(v)));
+                    cargs.push(v);
                 }
             }
         }
@@ -10772,6 +10827,13 @@ impl<'a> Lower<'a> {
             cargs.push(self.b.ins().bitcast(types::F64, MemFlagsData::new(), addr));
             addr = self.b.ins().func_addr(types::I64, self.va_call_f);
         }
+        // Every register is an argument: the C function's address goes in
+        // the pinned register for the call alone, the context put back
+        // after it.
+        let target = match &call.image {
+            Some(Image { va: true, .. }) => Some(std::mem::replace(&mut addr, self.b.ins().func_addr(types::I64, self.va_call_p))),
+            _ => None,
+        };
         let results: Vec<_> = if let Some(cb) = &self.cb {
             // A callback may run coil code: the trampoline records the
             // context the callback runs in, and a panic in it bails here.
@@ -10782,16 +10844,25 @@ impl<'a> Lower<'a> {
             targs.extend(cargs);
             let roots = self.epoch_mark();
             let prev = self.push_call();
+            let pin = target.map(|t| self.pin_for_call(t));
             let call = self.b.ins().call(tramp, &targs);
             let results = self.b.inst_results(call).to_vec();
+            if let Some(old) = pin {
+                self.b.ins().set_pinned_reg(old);
+            }
             self.pop_call(prev);
             self.epoch_check(roots);
             self.bail_on_helper();
             results
         } else {
             let csig = self.b.import_signature(csig);
+            let pin = target.map(|t| self.pin_for_call(t));
             let call = self.b.ins().call_indirect(csig, addr, &cargs);
-            self.b.inst_results(call).to_vec()
+            let results = self.b.inst_results(call).to_vec();
+            if let Some(old) = pin {
+                self.b.ins().set_pinned_reg(old);
+            }
+            results
         };
         let r = results.first().copied();
         let out = match (ret, r) {
@@ -10828,6 +10899,183 @@ impl<'a> Lower<'a> {
             self.b.ins().call(self.ffi_done, &[cx]);
         }
         self.coerce(out, want)
+    }
+
+    /// A direct extern call's argument `i` (on `a`, passed as `p`, not a
+    /// struct) as its C type: an `i64`, `f64`, `f32` or (a `bool`) `i8`.
+    fn c_arg_value(&mut self, f: &MirFunc, i: usize, a: ValueId, p: CArg, made: &HashMap<usize, (cranelift_codegen::ir::StackSlot, usize)>) -> cranelift_codegen::ir::Value {
+        match p {
+            CArg::Callback(aux) => {
+                let cb = self.cb.as_ref().expect("a callback argument runs in a program that calls back");
+                let key = thunk_key(aux, cb.pcs.get(&a).copied()).expect("a callback argument has its thunk");
+                let thunk = cb.thunks[&key];
+                self.b.ins().func_addr(types::I64, thunk)
+            }
+            CArg::Ptr(_) => {
+                let (slot, k) = made[&i];
+                self.b.ins().stack_load(types::I64, types::I64, slot, (k * 8) as i32)
+            }
+            CArg::Word(t) => {
+                let w = self.get(f, a);
+                match t {
+                    types::F64 => self.coerce(w, types::F64),
+                    // A C `float`: the `float` word rounded to 32 bits.
+                    types::F32 => {
+                        let w = self.coerce(w, types::F64);
+                        self.b.ins().fdemote(types::F32, w)
+                    }
+                    types::I64 => self.coerce(w, types::I64),
+                    // A `bool` word is `0` or `1`: its low byte.
+                    _ => {
+                        let w = self.coerce(w, types::I64);
+                        self.b.ins().ireduce(t, w)
+                    }
+                }
+            }
+            CArg::Int(t, signed) => {
+                let w = self.get(f, a);
+                let w = self.coerce(w, types::I64);
+                let narrow = self.b.ins().ireduce(t, w);
+                if signed { self.b.ins().sextend(types::I64, narrow) } else { self.b.ins().uextend(types::I64, narrow) }
+            }
+            CArg::Struct { .. } => unreachable!("a struct argument is passed from its buffer"),
+        }
+    }
+
+    /// The parameters of an [`Image`] call: each argument's pieces put in
+    /// the registers and stack bytes its plan names (a struct's from its
+    /// buffer in `packed`, an indirect one's address, the result buffer's
+    /// address where the plan takes one), then each register and stack
+    /// word as a parameter.
+    #[allow(clippy::too_many_arguments)]
+    fn image_args(
+        &mut self,
+        f: &MirFunc,
+        image: &Image,
+        words: &[ValueId],
+        params: &[CArg],
+        made: &HashMap<usize, (cranelift_codegen::ir::StackSlot, usize)>,
+        packed: &HashMap<usize, cranelift_codegen::ir::StackSlot>,
+        ret_slot: Option<cranelift_codegen::ir::StackSlot>,
+        csig: &mut Signature,
+        cargs: &mut Vec<cranelift_codegen::ir::Value>,
+    ) {
+        use common::c_abi::{ArgPlan, Loc, Reg, RetPlan};
+        use cranelift_codegen::ir::{ArgumentPurpose, StackSlotData, StackSlotKind, Value};
+        // A narrow integer stored whole up to 4 bytes past its own may run
+        // past the last argument.
+        let stack = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, image.plan.stack_size + 8, 3));
+        let mut regs: HashMap<Reg, Value> = HashMap::default();
+        if let (RetPlan::Indirect { reg }, Some(slot)) = (&image.plan.ret, ret_slot) {
+            let at = self.b.ins().stack_addr(types::I64, slot, 0);
+            regs.insert(*reg, at);
+        }
+        // A register's value from a scalar: the bits as they are.
+        let as_gpr = |b: &mut FunctionBuilder, v: Value| match b.func.dfg.value_type(v) {
+            types::I64 => v,
+            types::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), v),
+            types::F32 => {
+                let x = b.ins().bitcast(types::I32, MemFlagsData::new(), v);
+                b.ins().uextend(types::I64, x)
+            }
+            _ => b.ins().uextend(types::I64, v),
+        };
+        let as_fpr = |b: &mut FunctionBuilder, v: Value| match b.func.dfg.value_type(v) {
+            types::F64 => v,
+            _ => {
+                let x = as_gpr(b, v);
+                b.ins().bitcast(types::F64, MemFlagsData::new(), x)
+            }
+        };
+        for (i, ((&a, &p), plan)) in words.iter().zip(params).zip(&image.plan.args).enumerate() {
+            let buf = packed.get(&i).copied();
+            let pieces: Vec<(Option<Value>, common::c_abi::Piece)> = match plan {
+                ArgPlan::Indirect { loc } => {
+                    let at = self.b.ins().stack_addr(types::I64, buf.expect("an indirect argument is a struct"), 0);
+                    vec![(Some(at), common::c_abi::Piece { src: 0, size: 8, loc: *loc, width: 8, fill: common::c_abi::Fill::Bytes })]
+                }
+                ArgPlan::Direct(pieces) => {
+                    let v = if buf.is_some() { None } else { Some(self.c_arg_value(f, i, a, p, made)) };
+                    pieces.iter().map(|&pc| (v, pc)).collect()
+                }
+            };
+            for (v, pc) in pieces {
+                match (v, pc.loc) {
+                    (Some(v), Loc::Reg(r @ Reg::Gpr(_))) => {
+                        regs.insert(r, as_gpr(&mut self.b, v));
+                    }
+                    (Some(v), Loc::Reg(r @ Reg::Fpr(_))) => {
+                        regs.insert(r, as_fpr(&mut self.b, v));
+                    }
+                    (Some(v), Loc::Stack(off)) => {
+                        let ty = self.b.func.dfg.value_type(v);
+                        let v = match ty {
+                            types::F64 | types::F32 => v,
+                            // An integer as its slot takes it: a whole word,
+                            // or (Apple arm64) its own size, extended to
+                            // 32 bits as C callers do.
+                            _ if pc.width >= 8 => as_gpr(&mut self.b, v),
+                            types::I64 if pc.size == 8 => v,
+                            types::I64 => self.b.ins().ireduce(types::I32, v),
+                            _ => self.b.ins().uextend(types::I32, v),
+                        };
+                        self.b.ins().stack_store(types::I64, v, stack, off as i32);
+                    }
+                    (None, loc) => {
+                        let slot = buf.expect("a struct argument has its buffer");
+                        let src = pc.src as i32;
+                        match loc {
+                            Loc::Reg(r @ Reg::Gpr(_)) => {
+                                let w = self.b.ins().stack_load(types::I64, types::I64, slot, src);
+                                regs.insert(r, w);
+                            }
+                            Loc::Reg(r @ Reg::Fpr(_)) => {
+                                let w = if pc.size == 4 {
+                                    let x = self.b.ins().stack_load(types::I64, types::F32, slot, src);
+                                    as_fpr(&mut self.b, x)
+                                } else {
+                                    self.b.ins().stack_load(types::I64, types::F64, slot, src)
+                                };
+                                regs.insert(r, w);
+                            }
+                            // The bytes copied as they are.
+                            Loc::Stack(off) => {
+                                let mut k = 0;
+                                for (n, ty) in [(8, types::I64), (4, types::I32), (2, types::I16), (1, types::I8)] {
+                                    while pc.size - k >= n {
+                                        let w = self.b.ins().stack_load(types::I64, ty, slot, src + k as i32);
+                                        self.b.ins().stack_store(types::I64, w, stack, (off + k) as i32);
+                                        k += n;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (s, t) in image.slots() {
+            let v = match s {
+                ImageSlot::Sret => {
+                    csig.params.push(AbiParam::special(t, ArgumentPurpose::StructReturn));
+                    cargs.push(regs[&Reg::Gpr(8)]);
+                    continue;
+                }
+                ImageSlot::Gpr(n) => regs.get(&Reg::Gpr(n)).copied().unwrap_or_else(|| self.b.ins().iconst(types::I64, 0)),
+                ImageSlot::Fpr(n) => regs.get(&Reg::Fpr(n)).copied().unwrap_or_else(|| self.b.ins().f64const(0.0)),
+                ImageSlot::Word(off) => self.b.ins().stack_load(types::I64, types::I64, stack, off as i32),
+            };
+            csig.params.push(AbiParam::new(t));
+            cargs.push(v);
+        }
+    }
+
+    /// Put `target` in the pinned register for the call that follows: the
+    /// value to put back after it.
+    fn pin_for_call(&mut self, target: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let old = self.b.ins().get_pinned_reg(types::I64);
+        self.b.ins().set_pinned_reg(target);
+        old
     }
 
     /// [`Self::words_slot`] with the constants `tail` after the words.
@@ -13970,6 +14218,54 @@ mod tests {
     use super::*;
     use compiler::native_mir::{MirBlock, Terminator};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
+
+    /// How [`direct_extern`] places a call on each convention: per
+    /// argument where Cranelift's own placement agrees with the plan, word
+    /// by word ([`Image`]) where it cannot.
+    #[test]
+    fn direct_extern_places_every_shape_the_classifier_plans() {
+        use common::tag;
+        let pair = compiler::native_mir::MirCStruct { id: 1, size: 16, align: 8, fields: vec![(0, tag::INT), (8, tag::INT)] };
+        let sig = |params: Vec<u32>, ret: u32, variadic: Option<Vec<u32>>| compiler::native_mir::MirExternSig {
+            symbol: "f".into(),
+            params,
+            ret,
+            variadic,
+            structs: vec![pair.clone()],
+        };
+        let st = common::encode_tag_operand(tag::STRUCT, 1);
+        let image = |s: &compiler::native_mir::MirExternSig, abi: CAbi| direct_extern(s, abi).map(|c| c.image.map(|i| i.va));
+        let (linux, apple) = (CAbi::Arm64 { apple: false }, CAbi::Arm64 { apple: true });
+        // Seven words, then a two-word struct: on AArch64 it goes on the
+        // stack (no register split), so the call is placed word by word.
+        let mut ps = vec![tag::INT; 7];
+        ps.extend([st, tag::INT]);
+        let late = sig(ps, tag::INT, None);
+        assert_eq!(image(&late, linux), Some(Some(false)));
+        assert_eq!(image(&late, apple), Some(Some(false)));
+        assert_eq!(image(&late, CAbi::SysV64), Some(None));
+        assert_eq!(image(&late, CAbi::Win64), Some(None));
+        // Nine `int32`s: Apple packs the ninth at four bytes.
+        let narrow = sig(vec![tag::INT32; 9], tag::INT, None);
+        assert_eq!(image(&narrow, apple), Some(Some(false)));
+        assert_eq!(image(&narrow, linux), Some(None));
+        // A variadic call taking all six integer and eight vector
+        // registers: through the pinned register on x86-64 System V.
+        let mut tail = vec![tag::INT; 6];
+        tail.extend([tag::FLOAT; 9]);
+        let va = sig(vec![tag::INT; 5], tag::FLOAT, Some(tail.clone()));
+        assert_eq!(image(&va, CAbi::SysV64), Some(Some(true)));
+        assert_eq!(image(&va, linux), Some(None));
+        // One vector register left: the existing thunk.
+        tail.pop();
+        tail.pop();
+        let va = sig(vec![tag::INT; 5], tag::FLOAT, Some(tail));
+        assert_eq!(direct_extern(&va, CAbi::SysV64).and_then(|c| c.va), Some(CVa::ThunkF { pad: 0 }));
+        // Sized integers after `...` are promoted, as C does.
+        let va = sig(vec![tag::STRING], tag::INT, Some(vec![tag::STRING, tag::INT8, tag::UINT32]));
+        assert!(direct_extern(&va, CAbi::SysV64).is_some());
+        assert_eq!(direct_extern(&late, CAbi::Other).map(|_| ()), None);
+    }
 
     fn run(entry: &NativeEntry, args: &[u64]) -> (u64, u64) {
         let marker = 0u8;
