@@ -6,6 +6,7 @@
 // running keeps what it named, so the functions that make garbage here are
 // not inlined into the tests.
 // @memory gc
+// @skip memory-arena checks that the tracing collector frees garbage; an Arena program frees at heap end
 // @needs fibers
 use tests::assert;
 use gc::{collect, heap_bytes, upgrade, weak, Weak};
