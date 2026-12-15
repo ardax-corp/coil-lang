@@ -69,12 +69,17 @@ fn here() -> usize {
 }
 
 /// The calling thread switches onto the fiber stack whose base is `base`.
+///
+/// The chain is kept whether or not a strategy traces: a process may start
+/// tracing while a thread is inside a fiber (a test harness runs programs
+/// of every strategy on one reactor), and a collection on that thread must
+/// still know which stack it runs on, or its scan runs off the fiber's
+/// stack.
 pub(crate) fn enter(base: usize) {
-    if !on() {
-        return;
-    }
     let at = here();
-    SUSPENDED.lock().retain(|&(b, _)| b != base);
+    if on() {
+        SUSPENDED.lock().retain(|&(b, _)| b != base);
+    }
     CHAIN.with_borrow_mut(|c| {
         if c.is_empty() {
             c.push((thread_stack_base(), 0));
@@ -86,11 +91,9 @@ pub(crate) fn enter(base: usize) {
     });
 }
 
-/// The calling thread is back from the innermost fiber stack it entered.
+/// The calling thread is back from the innermost fiber stack it entered
+/// (kept whether or not a strategy traces, as [`enter`]).
 pub(crate) fn leave() {
-    if !on() {
-        return;
-    }
     CHAIN.with_borrow_mut(|c| {
         c.pop();
         if let Some(top) = c.last_mut() {
@@ -149,7 +152,7 @@ pub(crate) struct Inner {
 /// task was entered from. [`resume_task`] undoes this once the task runs.
 pub(crate) fn suspend_task() -> Inner {
     let base = TASK.get();
-    if !on() || base == 0 {
+    if base == 0 {
         return Inner::default();
     }
     let at = here();
@@ -157,6 +160,9 @@ pub(crate) fn suspend_task() -> Inner {
         let Some(i) = c.iter().rposition(|t| t.0 == base) else { return Inner::default() };
         let stacks: Vec<(usize, usize)> = c.drain(i + 1..).collect();
         let task_left = c[i].1;
+        if !on() {
+            return Inner { task_left, stacks };
+        }
         let mut s = SUSPENDED.lock();
         let n = stacks.len();
         let task = (base, if n == 0 { at } else { task_left });
@@ -172,10 +178,12 @@ pub(crate) fn suspend_task() -> Inner {
 /// The task [`suspend_task`] suspended runs again (its own stack entered
 /// once more): the generators it waited inside are the chain's again.
 pub(crate) fn resume_task(inner: Inner) {
-    if !on() || inner.stacks.is_empty() {
+    if inner.stacks.is_empty() {
         return;
     }
-    SUSPENDED.lock().retain(|&(b, _)| !inner.stacks.iter().any(|t| t.0 == b));
+    if on() {
+        SUSPENDED.lock().retain(|&(b, _)| !inner.stacks.iter().any(|t| t.0 == b));
+    }
     CHAIN.with_borrow_mut(|c| {
         if let Some(top) = c.last_mut() {
             top.1 = inner.task_left;
