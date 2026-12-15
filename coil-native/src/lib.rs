@@ -13556,6 +13556,17 @@ impl<'a> Lower<'a> {
                         };
                         (*dest, x)
                     }
+                    // A negative literal, as an unoptimized body (`coil
+                    // debug`, `-O0`) leaves it; `!` of a test.
+                    MirInst::Unary { dest, op: MirUnaryOp::Neg, src } if known.contains_key(src) => {
+                        let k = known[src].wrapping_neg();
+                        known.insert(*dest, k);
+                        (*dest, self.b.ins().iconst(types::I64, k))
+                    }
+                    MirInst::Unary { dest, op: MirUnaryOp::Not, src } if hook.types.get(src.0 as usize) == Some(&MirTy::Bool) => {
+                        let x = v(src);
+                        (*dest, self.b.ins().bxor_imm_u(x, 1))
+                    }
                     MirInst::Cmp { dest, op, ty, lhs, rhs } if !ty.is_float() => {
                         let cc = match op {
                             MirCmpOp::Lt => IntCC::SignedLessThan,
