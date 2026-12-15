@@ -1381,7 +1381,27 @@ impl Heap {
     pub fn cycles_due(&self) -> bool {
         // The strategy last: past the threshold is rare, so the check a
         // safepoint makes stays one compare.
-        (cfg!(feature = "rc-check") || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && self.memory.collects()
+        (self.rc_check_due() || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && self.memory.collects()
+    }
+
+    /// The `rc-check` build collects at every safepoint, and the tracing
+    /// collector at every 16th: each of its collections reads the running
+    /// thread's stacks, which in a program of many threads costs a hundred
+    /// times what the cycle collector's pass does.
+    #[inline(always)]
+    fn rc_check_due(&self) -> bool {
+        #[cfg(feature = "rc-check")]
+        {
+            thread_local! {
+                static TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            }
+            !self.memory.traces() || TICK.with(|t| {
+                t.set(t.get().wrapping_add(1));
+                t.get() % 16 == 0
+            })
+        }
+        #[cfg(not(feature = "rc-check"))]
+        false
     }
 
     /// Whether allocation pressure runs the cycle collector

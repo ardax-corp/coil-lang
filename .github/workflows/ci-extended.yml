@@ -4,7 +4,8 @@ name: CI extended
 # pull request and every push to main runs; this file adds:
 #
 #   extended   Linux: rc-check (the cycle collector and a check of every
-#              count at each safepoint, `Heap::rc_check`), auto-par, mir-opt,
+#              count at each safepoint, `Heap::rc_check`; rc-check-gc and
+#              rc-check-arena under those strategies), auto-par, mir-opt,
 #              mir-verify, mir-parked, clone-budget-0, memory-arena, memory-gc, and the
 #              debug O0 and leak-smoke cells. Windows: the corpus-wide tests
 #              (HIR and the `coil fmt` round trip). macOS: rc-check (only with `macos`).
@@ -124,6 +125,8 @@ jobs:
           - { mode: release, variant: auto-par }
           # The rc-check build's coil-test (harness-bin/rc-check/).
           - { mode: rc-check, variant: rc-check }
+          - { mode: rc-check, variant: rc-check-gc }
+          - { mode: rc-check, variant: rc-check-arena }
     env: &harness-env
       MODE: ${{ matrix.mode }}
       RUST_BACKTRACE: "1"
