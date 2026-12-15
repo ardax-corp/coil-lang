@@ -361,21 +361,24 @@ the default build stays identical to `main` until a program picks another strate
      (object_walk, json_walk) is walked again at each doubling of the heap.
      `Counting` stays the default.
 6. Tooling and docs. Sub-steps, each a PR into the feature branch:
-   - 6a. The heap check and the leak report under every strategy. The
-     `rc-check` build's heap check (`Heap::rc_check`: no word names a freed
-     slot, no count below its heap owners) runs before each cycle
+   - 6a. Done: the heap check and the leak report under every strategy.
+     The `rc-check` build's heap check (`Heap::rc_check`: no word names a
+     freed slot, no count below its heap owners) runs before each cycle
      collection, after each tracing sweep and at each region's exit; the
      `rc-check-gc` and `rc-check-arena` opt-in CI cells run the corpus
-     under those strategies with it (the tracing collector at every 16th
-     safepoint: each trace reads the thread's stacks). It found a task that
-     waits inside a generator left its own stack out of the scan. `COIL_RC_LEAKS=1` names the strategy when it is not
-     `Counting` (`coil rc-leaks (gc): …`): what an arena or a tracing
-     program leaves is counted (resource) objects only.
-   - 6b. `info memory` in `coil debug`: the strategy, live objects and bytes
-     by kind (counted, traced, immortal), collections run, open regions.
-   - 6c. `docs/internals/memory.md` rewritten around the contract: the
-     events the compiler emits, the capabilities that switch passes, the
-     hooks, and each strategy's runtime side.
+     under those strategies with it (`--cell rc-check,memory-gc`, so both
+     cells' skips apply; the tracing collector after every 64 KiB
+     allocated, since each trace reads the thread's stacks). It found that
+     a task waiting inside a generator left its own stack out of the scan.
+     `COIL_RC_LEAKS=1` names the strategy when it is not `Counting`
+     (`coil rc-leaks (gc): …`): what an arena or a tracing program leaves
+     is counted (resource) objects only.
+   - 6b. Done: `info memory` in `coil debug` (and `coil debug --memory`):
+     the strategy, live objects and bytes by kind (counted, traced,
+     immortal), collections run, open regions.
+   - 6c. Done: `docs/internals/memory.md` rewritten around the contract:
+     the events the compiler emits, the capabilities that switch passes,
+     the hooks, and each strategy's runtime side.
    - 6d. User docs: a coil-website page on memory strategies (`#[memory(…)]`
      on `fn main`, `region { }`, `#[no_alloc]`, `--allow-memory`, what each
      strategy costs, with the step 5e numbers), the `coil-language` skill,

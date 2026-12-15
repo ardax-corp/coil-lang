@@ -56,12 +56,13 @@ cell() {
       # And the frames parked on the heap, as on wasm.
       COIL_NO_FIBERS=1 $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --cell rc-check $FLAGS ;;
     # The count check under the other strategies that count resource
-    # objects: after each tracing sweep (the collector runs at every 16th
-    # safepoint) and at each region's exit, no object names one they freed.
+    # objects: after each tracing sweep (the collector runs after every 64 KiB
+    # allocated) and at each region's exit, no object names one they freed.
+    # Both cells' `// @skip` and `// @xfail` lines apply.
     rc-check-gc)
-      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory gc --cell memory-gc $FLAGS ;;
+      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory gc --cell rc-check,memory-gc $FLAGS ;;
     rc-check-arena)
-      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory arena --cell memory-arena $FLAGS ;;
+      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory arena --cell rc-check,memory-arena $FLAGS ;;
     # Every corpus on native code (`docs/internals/native.md`). Each
     # run also records the bodies native code refused
     # (`scripts/native_inventory.py`, next step). Every program goes

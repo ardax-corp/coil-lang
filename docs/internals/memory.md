@@ -345,7 +345,7 @@ interpreter (see "Regions" above).
   counted object's count is at least the number of heap words that own it: before each cycle
   collection, after each tracing sweep and at each region's exit. A failure names the object and its
   holders. The `rc-check-gc` and `rc-check-arena` cells run the corpus under those strategies (the
-  tracing collector at every 16th safepoint there).
+  tracing collector after every 64 KiB allocated there).
 - **`COIL_RC_LEAKS=1`**: at exit the heap prints what is still allocated that no static reaches
   (`coil rc-leaks: N objects, B bytes (kinds)`; under another strategy than `Counting` the line names
   it, `coil rc-leaks (gc): …`, and only counted objects can be left); `tests/rc_leaks_cli.rs`.
