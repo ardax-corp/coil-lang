@@ -143,7 +143,7 @@ fn start() -> Option<Box<Foreign>> {
     }
     rt.program_strings = Arc::clone(&program.strings);
     rt.program_string_cache = vec![Value::default(); program.strings.len()];
-    rt.heap.owned_mut().set_strategy(native.strategy());
+    rt.heap.owned_mut().set_strategy(&native);
     rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
     rt.statics = vec![Value::default(); program.static_slot_count as usize];
     for (i, arg) in statics.into_iter().enumerate().take(rt.statics.len()) {

@@ -69,3 +69,127 @@ fn stack_hooks_guard_and_release_the_exact_mapping() {
     unsafe { free(pages, addr, 65536) };
     assert_eq!(CALLS.take(), [unmap]);
 }
+
+#[test]
+fn compiled_table_grows_and_finds_slots_across_segments() {
+    use machine::{Heap, ObjInstance, Object};
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    assert_eq!(entries.len(), machine::native::STRATEGY_PCS.len());
+    let code = std::sync::Arc::new(machine::native::NativeCode::new(entries, vec![]));
+    for nursery in [false, true] {
+        let mut heap = Heap::default();
+        heap.set_nursery(nursery);
+        heap.set_strategy(&code);
+        let mut addresses = Vec::new();
+        // More than the first 64 chunks. Repeat after teardown to exercise
+        // directory levels and chunks returned by the previous heap.
+        for _ in 0..160_000 {
+            let (o, _) = heap.alloc(ObjInstance::with_type_id_and_fields(5, 1), Object::Instance);
+            addresses.push(o.addr());
+        }
+        assert!(heap.slab_chunk_count() > 64);
+        for &addr in addresses.iter().rev() {
+            assert!(heap.contains_addr(addr));
+            assert!(!heap.contains_addr(addr + 8));
+        }
+        if !nursery {
+            let addr = addresses[42];
+            assert_eq!(heap.free_early(addr.into(), false, false, &|_| false), 1);
+            assert!(!heap.contains_addr(addr));
+            let (o, _) = heap.alloc(ObjInstance::with_type_id_and_fields(5, 1), Object::Instance);
+            assert_eq!(o.addr(), addr);
+        }
+    }
+}
+
+#[test]
+fn concurrent_heaps_recycle_pages_with_and_without_native_hooks() {
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let code = std::sync::Arc::new(machine::native::NativeCode::new(entries, vec![]));
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let code = code.clone();
+            scope.spawn(move || {
+                for round in 0..32 {
+                    let mut heap = machine::Heap::default();
+                    if (worker + round) % 2 == 0 {
+                        heap.set_strategy(&code);
+                    }
+                    let (obj, _) = heap.alloc(machine::ObjString::from("live"), machine::Object::String);
+                    assert!(heap.contains_addr(obj.addr()));
+                    assert_eq!(heap.live_object_count(), 1);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn scan_respects_release_budget_spares_and_live_slots() {
+    use common::memory_layout as l;
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let index = compiler::macros::SLAB_HOOKS.iter().position(|&s| s == "mem_slab::scan").unwrap() + 3;
+    type Scan = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+    // SAFETY: this entry reads a segment and the six-word scan request.
+    let scan = unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Scan>(entries[index].entry) };
+    let words = |id| machine::layout_value(id) as usize / 4;
+    let mut records = vec![0_u32; 5 * words(l::CHUNK_BYTES)];
+    for c in records.chunks_exact_mut(words(l::CHUNK_BYTES)) {
+        c[words(l::CHUNK_SLOT_SIZE)] = 48;
+        c[words(l::CHUNK_FIRST)] = 16;
+        c[words(l::CHUNK_END)] = 65536;
+    }
+    let counts = [1364_u64, 1365, u64::MAX - 1, u64::MAX, 1365];
+    let mut empty = [0_u8; 5];
+    let mut retired = [0_u8; 5];
+    let mut args = [5, counts.as_ptr() as u64, empty.as_mut_ptr() as u64, retired.as_mut_ptr() as u64, 1, 1];
+    // SAFETY: all five records are in bounds. No page provider is used.
+    let bytes = unsafe { scan(std::ptr::null(), records.as_ptr() as u64, args.as_mut_ptr() as u64) };
+    assert_eq!(bytes, 131072);
+    assert_eq!(empty, [0, 1, 0, 1, 0]);
+    assert_eq!(retired, [0, 1, 0, 0, 0]);
+    assert_eq!(&args[4..], &[0, 0]);
+}
+
+#[test]
+fn nested_region_restore_and_heap_publication() {
+    use machine::{Heap, ObjString, Object, published_owner};
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let code = std::sync::Arc::new(machine::native::NativeCode::new(entries, vec![]));
+    let mut heap = Heap::default();
+    heap.set_strategy(&code);
+    let id = heap.publish_for_threads();
+    heap.region_enter();
+    let outer = heap.region_alloc(ObjString::from("outer"), Object::String).unwrap().addr();
+    assert_eq!(published_owner(outer), Some(id));
+    heap.region_enter();
+    let inner = heap.region_alloc(ObjString::from("inner"), Object::String).unwrap().addr();
+    assert_ne!(outer, inner);
+    assert!(heap.in_region_object(outer) && heap.in_region_object(inner));
+    heap.region_exit();
+    assert!(heap.in_region_object(outer));
+    assert!(!heap.in_region_object(inner));
+    let next = heap.region_alloc(ObjString::from("next"), Object::String).unwrap().addr();
+    assert!(next > outer && next - outer < 65536);
+    heap.region_exit();
+    assert_eq!(heap.region_depth(), 0);
+    assert!(!heap.in_region_object(outer));
+    heap.set_rc_counting(true);
+    heap.set_rc_frees(true);
+    // Cross two page boundaries before the owner processes any frees.
+    let mut batch = Vec::new();
+    for _ in 0..1025 {
+        let (obj, _) = heap.alloc(ObjString::from("remote"), Object::String);
+        assert_eq!(obj.rc_count(), 0);
+        batch.push(obj.addr());
+    }
+    std::thread::spawn(move || {
+        for addr in batch {
+            assert!(machine::remote_free(addr));
+        }
+    }).join().unwrap();
+    assert_eq!(heap.drain_remote_frees(), 1025);
+    assert_eq!(heap.drain_remote_frees(), 0);
+    drop(heap);
+    assert_ne!(published_owner(outer), Some(id));
+}

@@ -9,11 +9,17 @@
 // first, and the spare ones, reset with every slot poisoned. Records link
 // through `CHUNK_LINK`.
 use mem::raw::layout;
+use mem::raw::cas64;
+use mem::os::map;
+use mem::os::release;
+use mem::os::unmap;
 use mem::raw::load32;
+use mem::raw::load8;
+use mem::raw::store8;
 use mem::raw::load64;
 use mem::raw::store64;
 use mem::counting::bumps;
-use prelude::num::{wrapping_add, wrapping_mul};
+use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
 
 // Class `class`'s current chunk and freed slots are spent (slots of
 // `slot` bytes): its next spare chunk becomes the current one, at the
@@ -39,4 +45,461 @@ fn refill(int class, int slot) -> int {
         wrapping_add(base, load32(wrapping_add(c, LAYOUT_CHUNK_END))),
     );
     return first;
+}
+
+// Append one record. The sole writer publishes the initialized record
+// before its directory buckets. A reader sees either the previous table
+// or a fully written record. The request starts with a Chunk followed by
+// two words for the new directory levels the owner must reclaim.
+#[no_alloc]
+fn add_chunk(int table, int request) -> int {
+    let count = wrapping_add(table, LAYOUT_TABLE_LEN);
+    let i = load64(count);
+    let off = i;
+    let n = 64;
+    let cell = wrapping_add(table, LAYOUT_TABLE_SEGS);
+    while off >= n {
+        off = wrapping_sub(off, n);
+        n = n << 1;
+        cell = wrapping_add(cell, 8);
+    }
+    let segment = load64(cell);
+    if segment == 0 {
+        segment = map(wrapping_mul(n, LAYOUT_CHUNK_BYTES));
+        let _ = cas64(cell, 0, segment);
+    }
+    let start = load64(wrapping_add(request, LAYOUT_CHUNK_PTR));
+    if start == 0 {
+        start = map(65536);
+        store64(wrapping_add(request, LAYOUT_CHUNK_PTR), start);
+    }
+    let rec = wrapping_add(segment, wrapping_mul(off, LAYOUT_CHUNK_BYTES));
+    let word = 0;
+    while word < LAYOUT_CHUNK_BYTES {
+        store64(wrapping_add(rec, word), load64(wrapping_add(request, word)));
+        word = wrapping_add(word, 8);
+    }
+    store64(wrapping_add(rec, LAYOUT_CHUNK_INDEX), i);
+    let lo = wrapping_add(table, LAYOUT_TABLE_LO);
+    let hi = wrapping_add(table, LAYOUT_TABLE_HI);
+    let low = load64(lo);
+    let high = load64(hi);
+    let end = wrapping_add(start, 65536);
+    if low == -1 || start < low {
+        let _ = cas64(lo, low, start);
+    }
+    if high < end {
+        let _ = cas64(hi, high, end);
+    }
+    let tag = wrapping_add(i, 1);
+    let _ = cas64(count, i, tag);
+
+    let root_at = wrapping_add(table, LAYOUT_TABLE_ROOT);
+    let root = load64(root_at);
+    if root == 0 {
+        root = map(524288);
+        let _ = cas64(root_at, 0, root);
+    }
+    let made = wrapping_add(request, LAYOUT_CHUNK_BYTES);
+    let bucket = start & -65536;
+    while bucket < end {
+        let upper = bucket >> 32;
+        if upper >= 65536 {
+            return rec;
+        }
+        let at = wrapping_add(root, upper << 3);
+        let leaf = load64(at);
+        if leaf == 0 {
+            leaf = map(524288);
+            let _ = cas64(at, 0, leaf);
+            store64(made, wrapping_add(upper, 1));
+            made = wrapping_add(made, 8);
+        }
+        let entry = wrapping_add(leaf, (bucket >> 13) & 524280);
+        let old = load64(entry);
+        let packed = tag;
+        if old != 0 {
+            packed = old | (tag << 32);
+        }
+        let _ = cas64(entry, old, packed);
+        bucket = wrapping_add(bucket, 65536);
+    }
+    return rec;
+}
+
+// Return index + 1 or zero. A 64 KiB directory bucket can straddle two
+// mappings. Validate both candidates against the actual chunk bounds.
+#[no_alloc]
+fn chunk_of(int table, int addr) -> int {
+    if addr < 0 || (addr >> 32) >= 65536 {
+        return 0;
+    }
+    let root = load64(wrapping_add(table, LAYOUT_TABLE_ROOT));
+    if root == 0 {
+        return 0;
+    }
+    let leaf = load64(wrapping_add(root, (addr >> 32) << 3));
+    if leaf == 0 {
+        return 0;
+    }
+    let pair = load64(wrapping_add(leaf, (addr >> 13) & 524280));
+    let tag = pair & 4294967295;
+    let second = (pair >> 32) & 4294967295;
+    while tag != 0 {
+        let off = wrapping_sub(tag, 1);
+        let n = 64;
+        let cell = wrapping_add(table, LAYOUT_TABLE_SEGS);
+        while off >= n {
+            off = wrapping_sub(off, n);
+            n = n << 1;
+            cell = wrapping_add(cell, 8);
+        }
+        let rec = wrapping_add(load64(cell), wrapping_mul(off, LAYOUT_CHUNK_BYTES));
+        let start = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+        if addr >= start && addr < wrapping_add(start, 65536) {
+            return tag;
+        }
+        tag = second;
+        second = 0;
+    }
+    return 0;
+}
+
+// OldSpace is 64 one-byte class indices, a word count and up to 255
+// pairs of (packed size and alignment, free head). The small class
+// index stores a one-based position, zero when unused.
+#[no_alloc]
+fn old_class(int table, int key) -> int {
+    let count = wrapping_add(table, 64);
+    let len = load64(count);
+    let list = wrapping_add(table, 72);
+    let size = key & 4294967295;
+    let small = 0;
+    if (key >> 32) == 8 && (size & 7) == 0 && size < 512 {
+        small = wrapping_add(table, size >> 3);
+        let tag = load8(small);
+        if tag != 0 {
+            return wrapping_add(list, wrapping_sub(tag, 1) << 4);
+        }
+    } else {
+        let i = 0;
+        while i < len {
+            let at = wrapping_add(list, i << 4);
+            if load64(at) == key {
+                return at;
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    if len == 255 {
+        return 0;
+    }
+    let rec = wrapping_add(list, len << 4);
+    store64(rec, key);
+    let tag = wrapping_add(len, 1);
+    store64(count, tag);
+    if small != 0 {
+        store8(small, tag);
+    }
+    return rec;
+}
+
+// The free link follows the poisoned header. A zero result asks the
+// runtime to acquire a page and call carve.
+#[no_alloc]
+fn alloc_old(int class, int unused) -> int {
+    let head = wrapping_add(class, 8);
+    let addr = load64(head);
+    if addr != 0 {
+        store64(head, load64(wrapping_add(addr, LAYOUT_BUMP_FREE_LINK)));
+    }
+    return addr;
+}
+
+#[no_alloc]
+fn free(int class, int addr) -> int {
+    let head = wrapping_add(class, 8);
+    store64(wrapping_add(addr, LAYOUT_BUMP_FREE_LINK), load64(head));
+    store64(head, addr);
+    return 0;
+}
+
+// Prepend the slots from last to first, so that successive allocations
+// return them in address order. The caller takes the first immediately.
+#[no_alloc]
+fn carve(int class, int bounds) -> int {
+    let head = wrapping_add(class, 8);
+    let size = load64(class) & 4294967295;
+    let first = load64(bounds);
+    let at = load64(wrapping_add(bounds, 8));
+    let next = load64(head);
+    while at > first {
+        store64(wrapping_add(at, LAYOUT_BUMP_FREE_LINK), next);
+        next = at;
+        at = wrapping_sub(at, size);
+    }
+    store64(head, next);
+    return first;
+}
+
+// A bounded, process-wide list per block size. Hold the lock only while
+// changing links and counts. Mapping, zeroing and unmapping happen outside.
+// A null address takes a block. Giving returns zero when the stock is full.
+#[no_alloc]
+fn stock(int list, int addr) -> int {
+    while cas64(list, 0, 1) != 0 {}
+    let head = wrapping_add(list, 8);
+    let count = wrapping_add(list, 16);
+    let size = load64(count);
+    let first = load64(head);
+    let result = 0;
+    if addr == 0 {
+        if first != 0 {
+            store64(head, load64(first));
+            store64(first, 0);
+            store64(count, wrapping_sub(size, 1));
+            result = first;
+        }
+    } else if size < load64(wrapping_add(list, 24)) {
+        store64(addr, first);
+        store64(head, addr);
+        store64(count, wrapping_add(size, 1));
+        result = 1;
+    }
+    let _ = cas64(list, 1, 0);
+    return result;
+}
+
+// Both old-space lists belong to the receiving heap during absorption.
+#[no_alloc]
+fn absorb(int class, int first) -> int {
+    if first != 0 {
+        let link = wrapping_add(first, LAYOUT_BUMP_FREE_LINK);
+        let next = load64(link);
+        while next != 0 {
+            link = wrapping_add(next, LAYOUT_BUMP_FREE_LINK);
+            next = load64(link);
+        }
+        let head = wrapping_add(class, 8);
+        store64(link, load64(head));
+        store64(head, first);
+    }
+    return 0;
+}
+
+// A segment's free counts include unallocated tails. -1 denotes a spare
+// chunk, -2 an already released or retired chunk. Do not release pages
+// until the owner has unlinked all slots selected by this scan.
+#[no_alloc]
+fn scan(int segment, int request) -> int {
+    let count = load64(request);
+    let tally = load64(wrapping_add(request, 8));
+    let empty = load64(wrapping_add(request, 16));
+    let retired = load64(wrapping_add(request, 24));
+    let retire = load64(wrapping_add(request, 32));
+    let give = load64(wrapping_add(request, 40));
+    let total = 0;
+    let i = 0;
+    while i < count {
+        let c = wrapping_add(segment, wrapping_mul(i, LAYOUT_CHUNK_BYTES));
+        let n = load64(wrapping_add(tally, i << 3));
+        let first = load32(wrapping_add(c, LAYOUT_CHUNK_FIRST));
+        let end = load32(wrapping_add(c, LAYOUT_CHUNK_END));
+        let size = load32(wrapping_add(c, LAYOUT_CHUNK_SLOT_SIZE));
+        if n == -1 || wrapping_add(first, wrapping_mul(n, size)) == end {
+            if retire != 0 {
+                store8(wrapping_add(retired, i), 1);
+                retire = wrapping_sub(retire, 1);
+            } else if give != 0 {
+                give = wrapping_sub(give, 1);
+            } else {
+                break;
+            }
+            store8(wrapping_add(empty, i), 1);
+            total = wrapping_add(total, 65536);
+        }
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(request, 32), retire);
+    store64(wrapping_add(request, 40), give);
+    return total;
+}
+
+#[no_alloc]
+fn release_pages(int ptr, int bytes) -> int {
+    release(ptr, bytes);
+    return 0;
+}
+
+// Both opening and closing exchange the active cursors with a saved
+// frame. The opening frame is zero. At outermost close discard it.
+#[no_alloc]
+fn region_switch(int active, int saved) -> int {
+    let off = 0;
+    while off < wrapping_mul(32, LAYOUT_BUMP_BYTES) {
+        let p = wrapping_add(active, off);
+        let old = load64(p);
+        if saved == 0 {
+            store64(p, 0);
+        } else {
+            let q = wrapping_add(saved, off);
+            store64(p, load64(q));
+            store64(q, old);
+        }
+        off = wrapping_add(off, 8);
+    }
+    return 0;
+}
+
+// A null record pops a spare. Otherwise link this reset record at the head.
+#[no_alloc]
+fn spare(int cursor, int rec) -> int {
+    let at = wrapping_add(cursor, LAYOUT_BUMP_SPARE);
+    let head = load64(at);
+    if rec != 0 {
+        store64(wrapping_add(rec, LAYOUT_CHUNK_LINK), head);
+        store64(at, rec);
+    } else if head != 0 {
+        store64(at, load64(wrapping_add(head, LAYOUT_CHUNK_LINK)));
+        return wrapping_add(load64(wrapping_add(head, LAYOUT_CHUNK_INDEX)), 1);
+    }
+    return 0;
+}
+
+#[no_alloc]
+fn region_refill(int cursor, int rec) -> int {
+    let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+    let first = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_FIRST)));
+    let size = load32(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_NEXT), wrapping_add(first, size));
+    let end = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_END)));
+    store64(wrapping_add(cursor, LAYOUT_BUMP_END), end);
+    return first;
+}
+
+// A nursery walk follows the used list. Region records arrive in order
+// from the active frame. Only the current chunk has a live cursor.
+#[no_alloc]
+fn span(int rec, int out) -> int {
+    let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+    let first = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_FIRST)));
+    let end = load64(out);
+    if end == 0 {
+        end = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_END)));
+    }
+    store64(out, load64(wrapping_add(rec, LAYOUT_CHUNK_INDEX)));
+    store64(wrapping_add(out, 8), first);
+    store64(wrapping_add(out, 16), end);
+    store64(wrapping_add(out, 24), load32(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE)));
+    return load64(wrapping_add(rec, LAYOUT_CHUNK_LINK));
+}
+
+// Enter a chunk at its last whole slot. The runtime steps backwards to
+// the returned lower bound without crossing the ABI for each object.
+#[no_alloc]
+fn next_slot(int rec, int out) -> int {
+    let base = load64(wrapping_add(rec, LAYOUT_CHUNK_PTR));
+    let first = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_FIRST)));
+    let end = wrapping_add(base, load32(wrapping_add(rec, LAYOUT_CHUNK_END)));
+    let size = load32(wrapping_add(rec, LAYOUT_CHUNK_SLOT_SIZE));
+    store64(out, first);
+    store64(wrapping_add(out, 8), size);
+    if first == end {
+        return 0;
+    }
+    return wrapping_sub(end, size);
+}
+
+// A heap id is reserved while its owner or its orphans can be reached.
+// The caller holds the process id lock. Id zero requests a new one.
+#[no_alloc]
+fn heap_id(int ids, int id) -> int {
+    if id != 0 {
+        store8(wrapping_add(ids, id), 0);
+        return 0;
+    }
+    let i = 1;
+    while i < 4096 {
+        let p = wrapping_add(ids, i);
+        if load8(p) == 0 {
+            store8(p, 1);
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
+// A published 64 KiB bucket has two independent atomic entries. The
+// upper bits hold the heap id. An untagged record asks to remove it.
+#[no_alloc]
+fn publish(int pair, int word) -> int {
+    let second = wrapping_add(pair, 8);
+    if word >> 48 != 0 {
+        if cas64(pair, 0, word) == 0 {
+            return 1;
+        }
+        if cas64(second, 0, word) == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    let at = pair;
+    while at <= second {
+        let old = load64(at);
+        if (old & 281474976710655) == word {
+            let _ = cas64(at, old, 0);
+        }
+        at = wrapping_add(at, 8);
+    }
+    return 1;
+}
+
+// A locked queue of machine words. Each mapped page holds its next
+// pointer, a count and up to 510 words. No payload of a remotely freed
+// object is touched until the owning heap processes it.
+#[no_alloc]
+fn enqueue(int queue, int value) -> int {
+    let last = wrapping_add(queue, 8);
+    let tail = load64(last);
+    let n = 0;
+    if tail != 0 {
+        n = load64(wrapping_add(tail, 8));
+    }
+    if tail == 0 || n == 510 {
+        let block = map(4096);
+        if tail == 0 {
+            store64(queue, block);
+        } else {
+            store64(tail, block);
+        }
+        tail = block;
+        store64(last, tail);
+        n = 0;
+    }
+    store64(wrapping_add(tail, wrapping_add(16, n << 3)), value);
+    store64(wrapping_add(tail, 8), wrapping_add(n, 1));
+    return 0;
+}
+
+// Drain in insertion order. The caller owns the output storage.
+#[no_alloc]
+fn drain(int queue, int dest) -> int {
+    let block = load64(queue);
+    let out = dest;
+    while block != 0 {
+        let next = load64(block);
+        let n = load64(wrapping_add(block, 8));
+        let i = 0;
+        while i < n {
+            store64(out, load64(wrapping_add(block, wrapping_add(16, i << 3))));
+            out = wrapping_add(out, 8);
+            i = wrapping_add(i, 1);
+        }
+        unmap(block, 4096);
+        block = next;
+    }
+    store64(queue, 0);
+    store64(wrapping_add(queue, 8), 0);
+    return out;
 }

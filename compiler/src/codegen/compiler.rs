@@ -8976,9 +8976,7 @@ impl Compiler {
                 }
                 // And the slab's nursery refill, which native code
                 // compiles as an entry the runtime calls (step 9a).
-                if self.functions.contains_key(crate::macros::MEM_SLAB_REFILL) {
-                    roots.push(crate::macros::MEM_SLAB_REFILL.to_string());
-                }
+                roots.extend(crate::macros::SLAB_HOOKS.into_iter().filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 roots
             } else {
                 self.functions.keys().filter(|name| !no_mir.contains(*name)).cloned().collect()

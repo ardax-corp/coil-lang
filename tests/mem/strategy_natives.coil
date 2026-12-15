@@ -30,7 +30,7 @@ test("the layout names the runtime's offsets") {
     // The header count word is at 4, the flags byte at 1.
     assert!(layout(0) == 4 && layout(1) == 1);
     // Unknown names are -1.
-    assert!(layout(54) == -1 && layout(-1) == -1);
+    assert!(layout(62) == -1 && layout(-1) == -1);
     let k = 4;
     assert!(layout(k) == layout(4));
 }

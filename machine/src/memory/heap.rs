@@ -117,8 +117,13 @@ pub struct HeapCounts {
     pub fin_words: u64,
     pub fin_len: u64,
     pub alloc_bytes: usize,
+    // The strategy reads and writes whole words on wasm32 as well.
+    #[cfg(target_pointer_width = "32")]
+    alloc_high: u32,
     /// Live object count (alloc +1, sweep/dealloc −1). Not a membership set.
     pub live_count: usize,
+    #[cfg(target_pointer_width = "32")]
+    live_high: u32,
 }
 
 /// `$body` with `$r` bound to `$obj`'s handle, whatever its kind.
@@ -1351,15 +1356,23 @@ impl Heap {
         heap.counting.frees = self.counting.frees;
         heap.counting.resources_only = self.counting.resources_only;
         heap.counting.born_header = self.counting.born_header;
-        heap.set_strategy(self.strategy);
+        if let Some(code) = self.slab.code() {
+            heap.set_strategy(code);
+        }
         heap.sync_free_gate();
         heap
+    }
+
+    pub(super) fn slab_code(&self) -> Option<&std::sync::Arc<crate::native::NativeCode>> {
+        self.slab.code()
     }
 
     /// Take young slots from the program's strategy's compiled entries
     /// ([`crate::native::NativeCode::strategy`]); empty: from the Rust
     /// slab.
-    pub fn set_strategy(&mut self, table: crate::native::StrategyTable) {
+    pub fn set_strategy(&mut self, code: &std::sync::Arc<crate::native::NativeCode>) {
+        self.slab.set_code(code);
+        let table = code.strategy();
         self.strategy = table;
         if (table.alloc.is_some() || table.refill.is_some()) && self.strategy_ctx.is_empty() {
             self.strategy_ctx = vec![0u64; crate::native::STRATEGY_CTX_WORDS].into_boxed_slice();
@@ -1371,8 +1384,8 @@ impl Heap {
     fn strategy_ctx_ptr(&mut self) -> *mut u64 {
         let (counts, bumps) = self.inline_alloc_ptrs();
         let ctx = &mut self.strategy_ctx;
-        ctx[crate::native::NATIVE_CTX_ALLOC_COUNTS as usize / 8] = counts as u64;
-        ctx[crate::native::NATIVE_CTX_ALLOC_BUMPS as usize / 8] = bumps as u64;
+        ctx[crate::native::STRATEGY_COUNTS] = counts as u64;
+        ctx[crate::native::STRATEGY_BUMPS] = bumps as u64;
         ctx.as_mut_ptr()
     }
 
@@ -1398,13 +1411,13 @@ impl Heap {
         let ctx = self.strategy_ctx_ptr();
         // SAFETY: the backend's entry for this ABI; the context names this
         // heap's counters and cursors, which outlive the call.
-        let mut p = unsafe { f(ctx, class as i64, slot as i64) };
+        let mut p = unsafe { f.call(ctx, class as u64, slot as u64) };
         if p == 0 {
             // No spare chunk: one more, then the strategy takes it.
             self.slab.add_spare_chunk(class);
             let ctx = self.strategy_ctx_ptr();
             // SAFETY: as above.
-            p = unsafe { f(ctx, class as i64, slot as i64) };
+            p = unsafe { f.call(ctx, class as u64, slot as u64) };
         }
         match NonNull::new(p as usize as *mut u8) {
             Some(p) => p,
@@ -1425,7 +1438,7 @@ impl Heap {
         let ctx = self.strategy_ctx_ptr();
         // SAFETY: the backend's entry for this ABI; the context names this
         // heap's counters and cursors, which outlive the call.
-        let p = unsafe { f(ctx, class as i64, slot as i64) };
+        let p = unsafe { f.call(ctx, class as u64, slot as u64) };
         NonNull::new(p as usize as *mut u8)
     }
 
@@ -5377,6 +5390,14 @@ pub fn layout_value(which: i64) -> i64 {
         l::HEAP_CLASS_PLAIN_LEN => HEAP_CLASS_PLAIN_LEN_OFFSET as i64,
         l::RECORD_TYPE_BASE => i64::from(common::RECORD_TYPE_ID_BASE),
         l::RECORD_TYPE_END => i64::from(common::RECORD_TYPE_ID_END),
+        l::TABLE_SEGS => super::slab::TABLE_SEGS as i64,
+        l::TABLE_LEN => super::slab::TABLE_LEN as i64,
+        l::TABLE_LO => super::slab::TABLE_LO as i64,
+        l::TABLE_HI => super::slab::TABLE_HI as i64,
+        l::TABLE_ROOT => super::slab::TABLE_ROOT as i64,
+        l::CHUNK_BYTES => super::slab::CHUNK_BYTES as i64,
+        l::CHUNK_INDEX => super::slab::CHUNK_INDEX as i64,
+        l::CHUNK_SLOT_SIZE => super::slab::CHUNK_SLOT_SIZE as i64,
         l::BUMP_USED => std::mem::offset_of!(super::Bump, used) as i64,
         l::BUMP_SPARE => std::mem::offset_of!(super::Bump, spare) as i64,
         l::CHUNK_PTR => super::slab::CHUNK_PTR_OFFSET as i64,

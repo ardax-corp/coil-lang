@@ -267,8 +267,17 @@ pub mod layout {
     pub const CHUNK_LINK: i64 = 51;
     pub const CHUNK_FIRST: i64 = 52;
     pub const CHUNK_END: i64 = 53;
+    /// Table offsets and chunk record layout for mem_slab.
+    pub const TABLE_SEGS: i64 = 54;
+    pub const TABLE_LEN: i64 = 55;
+    pub const TABLE_LO: i64 = 56;
+    pub const TABLE_HI: i64 = 57;
+    pub const TABLE_ROOT: i64 = 58;
+    pub const CHUNK_BYTES: i64 = 59;
+    pub const CHUNK_INDEX: i64 = 60;
+    pub const CHUNK_SLOT_SIZE: i64 = 61;
     /// The number of entries.
-    pub const ENTRIES: i64 = 54;
+    pub const ENTRIES: i64 = 62;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -326,5 +335,37 @@ pub mod layout {
         "CHUNK_LINK",
         "CHUNK_FIRST",
         "CHUNK_END",
+        "TABLE_SEGS",
+        "TABLE_LEN",
+        "TABLE_LO",
+        "TABLE_HI",
+        "TABLE_ROOT",
+        "CHUNK_BYTES",
+        "CHUNK_INDEX",
+        "CHUNK_SLOT_SIZE",
     ];
 }
+
+/// Slab entry order is part of the strategy ABI. Keep the nursery refill
+/// first (its context is the heap). All following entries take page services.
+/// Append only so older archives keep their entry ids.
+#[macro_export]
+macro_rules! slab_entries {
+    ($consumer:ident) => {
+        $consumer! {
+            add_chunk, chunk_of, old_class, alloc_old, free, carve,
+            stock, absorb, scan, release_pages, region_switch, spare,
+            region_refill, span, next_slot, heap_id, publish, enqueue, drain
+        }
+    };
+}
+
+macro_rules! slab_names {
+    ($($name:ident),*) => {
+        pub const SLAB_HOOKS: [&str; 1 + [$(stringify!($name)),*].len()] =
+            ["mem_slab::refill", $(concat!("mem_slab::", stringify!($name))),*];
+        pub const SLAB_SYMBOLS: [&str; SLAB_HOOKS.len()] =
+            ["coil_strategy_refill", $(concat!("coil_strategy_", stringify!($name))),*];
+    };
+}
+slab_entries!(slab_names);

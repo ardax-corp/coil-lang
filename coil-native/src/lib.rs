@@ -1151,7 +1151,7 @@ struct Plan {
     /// test's) take [`embedded_hooks`].
     hooks: [MirFunc; 5],
     stack_hooks: [Option<MirFunc>; 2],
-    slab_refill: Option<MirFunc>,
+    slab_hooks: [Option<MirFunc>; compiler::macros::SLAB_HOOKS.len()],
     /// The count of an object native code makes in place, before a frame
     /// counts it: zero, or the immortal count under a strategy that counts
     /// only resource objects (the arena), which native code never makes in
@@ -2098,7 +2098,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_refill: hook(compiler::macros::MEM_SLAB_REFILL), born_count, born_traced, region_alloc }
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -4851,11 +4851,13 @@ fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mu
     if hook.params.len() != 4 {
         return Ok(());
     }
-    for (index, symbol) in [STRATEGY_ALLOC_SYMBOL, "coil_strategy_stack", "coil_strategy_free_stack", "coil_strategy_refill"].into_iter().enumerate() {
+    let symbols = [STRATEGY_ALLOC_SYMBOL, "coil_strategy_stack", "coil_strategy_free_stack"]
+        .into_iter().chain(common::SLAB_SYMBOLS);
+    for (index, symbol) in symbols.enumerate() {
         let Some(hook) = (match index {
             0 => Some(hook),
             1 | 2 => plan.stack_hooks[index - 1].as_ref(),
-            _ => plan.slab_refill.as_ref().filter(|h| h.params.len() == 2),
+            _ => plan.slab_hooks[index - 3].as_ref().filter(|h| h.params.len() == 2),
         }) else { continue };
         let fcfg = module.isa().frontend_config();
         let mut fbc = FunctionBuilderContext::new();
@@ -4882,7 +4884,7 @@ fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mu
                     let args = [(params[1], None), (params[2], None), (size, Some(0)), (no_type, Some(-1))];
                     lower.emit_hook_with(ALLOC, &args, None).expect("alloc returns its slot")
                 }
-                3 => lower.emit_hook_body(hook, true, &[(params[1], None), (params[2], None)], None).expect("refill returns its slot"),
+                3.. => lower.emit_hook_body(hook, true, &[(params[1], None), (params[2], None)], None).expect("slab hook returns a word"),
                 1 => lower.emit_hook_body(hook, true, &[(params[1], None)], None).expect("stack returns its mapping"),
                 _ => {
                     lower.emit_hook_body(hook, false, &[(params[1], None), (params[2], None)], None);
@@ -13641,6 +13643,9 @@ impl<'a> Lower<'a> {
                             common::MEM_LOAD8_ID => self.b.ins().uload8(types::I64, t, a[0], 0),
                             common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, t, a[0], 0),
                             common::MEM_LOAD32_ID => self.b.ins().uload32(t, a[0], 0),
+                            // Concurrent slab readers pair with the writer's publishing CAS.
+                            common::MEM_LOAD64_ID if matches!(hook.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish") =>
+                                self.b.ins().atomic_load(types::I64, t, a[0]),
                             common::MEM_LOAD64_ID => self.b.ins().load(types::I64, t, a[0], 0),
                             common::MEM_STORE8_ID => {
                                 self.b.ins().istore8(t, a[1], a[0], 0);
@@ -13717,11 +13722,12 @@ impl<'a> Lower<'a> {
                                 self.b.ins().call(self.rc, &[cx, a[0], how]);
                                 unit(self)
                             }
+                            common::MEM_CAS64_ID => self.b.ins().atomic_cas(t, a[0], a[1], a[2]),
                             common::MEM_FETCH_ADD64_ID => self.b.ins().atomic_rmw(types::I64, t, AtomicRmwOp::Add, a[0], a[1]),
                             // A region's next chunk and OS pages: the
                             // runtime's host call, on the words in a stack
                             // slot.
-                            common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID if compiler::macros::STACK_HOOKS.contains(&hook.name.as_str()) => {
+                            common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID if compiler::macros::STACK_HOOKS.contains(&hook.name.as_str()) || compiler::macros::SLAB_HOOKS.contains(&hook.name.as_str()) => {
                                 // A stack can outlive the heap. Its context is the OS page
                                 // callback itself, including when freeing a parked fiber.
                                 let mut sig = Signature::new(self.c_conv);
@@ -13732,7 +13738,15 @@ impl<'a> Lower<'a> {
                                 let zero = self.b.ins().iconst(types::I64, 0);
                                 let mut args = [id, zero, zero, zero];
                                 args[1..][..a.len()].copy_from_slice(&a);
-                                let call = self.b.ins().call_indirect(sig, self.ctx, &args);
+                                let provider = if compiler::macros::SLAB_HOOKS.contains(&hook.name.as_str()) {
+                                    // The slab also passes its stock entry to the page provider.
+                                    assert!(a.len() <= 2);
+                                    args[3] = self.b.ins().load(types::I64, t, self.ctx, 8);
+                                    self.b.ins().load(types::I64, t, self.ctx, 0)
+                                } else {
+                                    self.ctx
+                                };
+                                let call = self.b.ins().call_indirect(sig, provider, &args);
                                 self.b.inst_results(call)[0]
                             }
                             common::MEM_REGION_REFILL_ID | common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID => {

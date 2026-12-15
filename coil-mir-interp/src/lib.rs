@@ -27,6 +27,7 @@
 
 pub mod debug;
 mod exec;
+mod strategy;
 mod frame;
 
 use std::collections::HashMap;
@@ -289,9 +290,10 @@ pub fn install_section(bytes: &[u8]) -> Result<(), String> {
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot run: {why}"));
     }
-    // Its entries point into it for the rest of the process.
-    std::mem::forget(program.keep);
-    machine::native::install_for_next_run(program.entries, program.sites, true);
+    // SAFETY: the package's compiler-owned memory modules supply the
+    // reserved hooks. Keep their bodies together with the other entries.
+    let code = unsafe { program.into_code(true) };
+    machine::native::install_shared_for_next_run(Arc::new(code));
     Ok(())
 }
 
@@ -309,8 +311,10 @@ pub fn install_section_mixed(bytes: &[u8], compiled: &HashMap<u32, machine::nati
     if let Some((name, why)) = program.refused.iter().find(|(name, _)| pcs.get(name).is_none_or(|pc| !compiled.contains_key(pc))) {
         return Err(format!("`{name}` cannot run: {why}"));
     }
-    std::mem::forget(program.keep);
-    machine::native::install_for_next_run(program.entries, program.sites, true);
+    // SAFETY: the package's compiler-owned memory modules supply the
+    // reserved hooks. Keep their bodies together with the other entries.
+    let code = unsafe { program.into_code(true) };
+    machine::native::install_shared_for_next_run(Arc::new(code));
     Ok(())
 }
 
