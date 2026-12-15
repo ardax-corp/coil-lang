@@ -10,6 +10,7 @@ default = []
 rc-check = []
 
 [dependencies]
+allocator-api2 = "0.2.21"
 stacker = "0.1.25"
 common = { path = "../common" }
 coil-simd = { path = "../coil-simd" }

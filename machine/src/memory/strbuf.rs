@@ -23,6 +23,8 @@
 //! share the heap.
 
 use std::alloc::{self, Layout};
+use allocator_api2::alloc::Allocator;
+use super::ByteAllocator;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
@@ -72,10 +74,10 @@ impl SharedBuf {
         let used: usize = parts.iter().map(|p| p.len()).sum();
         debug_assert!(used <= cap);
         // SAFETY: the layout has non-zero size (the header).
-        let raw = unsafe { alloc::alloc(Self::layout(cap)) }.cast::<Header>();
-        let Some(hdr) = NonNull::new(raw) else {
+        let Ok(raw) = ByteAllocator.allocate(Self::layout(cap)) else {
             alloc::handle_alloc_error(Self::layout(cap));
         };
+        let hdr = raw.cast::<Header>();
         unsafe {
             hdr.as_ptr().write(Header {
                 refs: AtomicUsize::new(1),
@@ -142,7 +144,35 @@ impl Drop for SharedBuf {
         fence(Ordering::Acquire);
         let cap = self.header().cap;
         // SAFETY: last handle; allocated with this layout in `with_parts`.
-        unsafe { alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap)) };
+        unsafe { ByteAllocator.deallocate(self.0.cast(), Self::layout(cap)) };
+    }
+}
+
+/// UTF-8 bytes held in the same three words as other strategy buffers.
+/// Only valid strings construct one and readers get an immutable view.
+#[repr(transparent)]
+pub struct OwnedText(super::RawBuf<u8>);
+
+impl From<&str> for OwnedText {
+    fn from(s: &str) -> Self {
+        let mut bytes = super::rawbuf::with_capacity(s.len());
+        bytes.extend_from_slice(s.as_bytes());
+        Self(bytes)
+    }
+}
+
+impl From<String> for OwnedText {
+    fn from(s: String) -> Self {
+        Self(super::rawbuf::from_vec(s.into_bytes()))
+    }
+}
+
+impl Deref for OwnedText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        // SAFETY: constructed from a string, never mutated.
+        unsafe { str::from_utf8_unchecked(&self.0) }
     }
 }
 
@@ -156,7 +186,7 @@ pub enum StrData {
     Inline { len: u8, bytes: [u8; INLINE_MAX] },
     /// Exact-size string longer than [`INLINE_MAX`] (literals, `format`,
     /// decoded bytes).
-    Owned(String),
+    Owned(OwnedText),
     /// `[start, start + len)` of a growable buffer (concat results and
     /// slices of them). `accounted` is the part of the buffer this string is
     /// charged for in heap accounting.
@@ -174,10 +204,10 @@ pub enum StrData {
 const _: () = assert!(mem::size_of::<StrData>() == 32);
 
 impl StrData {
-    /// A copy of `s`: inline when it fits, else an exact-size `String`.
+    /// A copy of `s`: inline when it fits, else an exact-size strategy buffer.
     #[inline]
     pub fn copy_of(s: &str) -> Self {
-        Self::inline(s).unwrap_or_else(|| Self::Owned(s.to_owned()))
+        Self::inline(s).unwrap_or_else(|| Self::Owned(s.into()))
     }
 
     /// `s` inline, or `None` when it is longer than [`INLINE_MAX`].
@@ -260,7 +290,20 @@ impl StrData {
         }
         let cap = total.saturating_mul(2).max(MIN_SHARED_CAP);
         let buf = SharedBuf::with_parts(cap, &[head.as_bytes(), tail.as_bytes()]);
-        Self::shared(buf, 0, total, cap).unwrap_or_else(|| Self::Owned([head, tail].concat()))
+        Self::shared(buf, 0, total, cap).unwrap_or_else(|| Self::Owned([head, tail].concat().into()))
+    }
+
+    /// Reuse a packed byte array without changing allocators. Return
+    /// ownership intact to the caller if UTF-8 validation fails.
+    pub(crate) fn take_utf8(bytes: super::RawBuf<u8>) -> Result<Self, super::RawBuf<u8>> {
+        let Ok(text) = str::from_utf8(&bytes) else { return Err(bytes) };
+        if let Some(inline) = Self::inline(text) {
+            return Ok(inline);
+        }
+        if text.len() >= SLICEABLE_MIN && let Some(shared) = Self::shared_copy(text) {
+            return Ok(shared);
+        }
+        Ok(Self::Owned(OwnedText(bytes)))
     }
 
     /// `s` decoded from a buffer: inline when it fits, a shared buffer when
@@ -311,7 +354,7 @@ impl StrData {
         {
             return Some(view);
         }
-        Some(Self::shared_copy(part).unwrap_or_else(|| Self::Owned(part.to_owned())))
+        Some(Self::shared_copy(part).unwrap_or_else(|| Self::Owned(part.into())))
     }
 }
 
@@ -328,7 +371,7 @@ impl From<String> for StrData {
     fn from(s: String) -> Self {
         match Self::inline(&s) {
             Some(inline) => inline,
-            None => Self::Owned(s),
+            None => Self::Owned(s.into()),
         }
     }
 }
@@ -424,13 +467,13 @@ pub(crate) fn view_layout() -> ViewLayout {
     let (inline_len_at, inline_bytes_at) = (at(&inline, ptr::from_ref(len)), at(&inline, bytes.as_ptr()));
     let mut text = String::with_capacity(2 * INLINE_MAX + 2);
     text.push_str(&"x".repeat(INLINE_MAX + 1));
-    let owned = StrData::Owned(text);
+    let owned = StrData::Owned(text.into());
     let StrData::Owned(s) = &owned else { unreachable!("an owned string") };
-    // SAFETY: a `String` is a `Vec<u8>`: three words, its capacity, pointer
+    // SAFETY: `OwnedText` wraps a `RawBuf<u8>`: three words, its capacity, pointer
     // and length in some order.
     let words: [usize; 3] = unsafe { mem::transmute_copy(s) };
-    let find = |w: usize| words.iter().position(|&x| x == w).expect("a String word") * mem::size_of::<usize>();
-    assert!(s.len() != s.capacity());
+    let find = |w: usize| words.iter().position(|&x| x == w).expect("an owned buffer word") * mem::size_of::<usize>();
+    assert!(s.len() != s.0.capacity());
     let string_at = at(&owned, ptr::from_ref(s).cast());
     let (owned_ptr_at, owned_len_at) = (string_at + find(s.as_ptr() as usize), string_at + find(s.len()));
     let shared = StrData::shared(SharedBuf::with_parts(MIN_SHARED_CAP, &[b"abc"]), 1, 2, MIN_SHARED_CAP).expect("small view");
@@ -607,7 +650,7 @@ mod tests {
         }
         // A long slice of an owned string copies into a shared buffer, so
         // slicing it again is a view.
-        let o = StrData::Owned("w".repeat(300));
+        let o = StrData::Owned("w".repeat(300).into());
         let p = o.slice(10, 300).unwrap();
         let q = p.slice(10, 200).unwrap();
         assert_eq!(buf_of(&p), buf_of(&q));

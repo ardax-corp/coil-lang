@@ -1177,6 +1177,7 @@ thread_local! {
 
 /// Per-run host runtime binding.
 pub(crate) struct MachineHostState {
+    buffers: Option<crate::memory::rawbuf::Binding>,
     raw: *mut (),
     call_function: unsafe fn(*mut (), u32, &[Value]) -> Value,
     speculative_out: unsafe fn(*mut (), Arc<JoinState>),
@@ -1190,6 +1191,13 @@ pub(crate) struct MachineHostState {
 
 thread_local! {
     static HOST_STATE: RefCell<Option<MachineHostState>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn buffer_pool() -> Option<Arc<crate::memory::rawbuf::Pool>> {
+    HOST_STATE
+        .try_with(|state| state.try_borrow().ok()?.as_ref()?.buffers.as_ref()?.pool())
+        .ok()
+        .flatten()
 }
 
 pub(crate) struct HostStateGuard {
@@ -1210,6 +1218,7 @@ impl HostStateGuard {
         let prev = HOST_STATE.with(|c| c.borrow_mut().take());
         HOST_STATE.with(|c| {
             *c.borrow_mut() = Some(MachineHostState {
+                buffers: None,
                 raw: std::ptr::null_mut(),
                 call_function: no_call,
                 speculative_out: no_out,
@@ -1229,6 +1238,7 @@ impl HostStateGuard {
         let cpu_reactor = Some(Arc::clone(&d.rt.reactor));
         HOST_STATE.with(|c| {
             *c.borrow_mut() = Some(MachineHostState {
+                buffers: Some(d.buffer_binding()),
                 raw: std::ptr::from_mut(d).cast(),
                 call_function: Self::driver_call,
                 speculative_out: Self::driver_speculative_out,

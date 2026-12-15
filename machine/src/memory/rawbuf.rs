@@ -1,0 +1,292 @@
+//! Storage that can outlive the driver, including a buffer transferred
+//! to another thread. A single word before the data owns the allocating
+//! pool. The array itself stays three machine words for inline access.
+
+use super::slab::Slab;
+use crate::native::NativeCode;
+use allocator_api2::alloc::{AllocError, Allocator};
+use parking_lot::Mutex;
+use std::alloc::{self, Layout};
+use std::cell::OnceCell;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+pub type RawBuf<T> = allocator_api2::vec::Vec<T, ByteAllocator>;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ByteAllocator;
+
+pub(crate) fn with_capacity<T>(n: usize) -> RawBuf<T> {
+    RawBuf::with_capacity_in(n, ByteAllocator)
+}
+
+pub(super) fn from_vec<T: Copy>(values: Vec<T>) -> RawBuf<T> {
+    let mut out = with_capacity(values.capacity());
+    out.extend_from_slice(&values);
+    out
+}
+
+pub(crate) struct Binding {
+    code: Arc<NativeCode>,
+    pool: OnceCell<Arc<Pool>>,
+}
+
+impl Binding {
+    pub(crate) fn new(code: &Arc<NativeCode>) -> Self {
+        Self {
+            code: code.clone(),
+            pool: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn pool(&self) -> Option<Arc<Pool>> {
+        let t = self.code.strategy();
+        t.alloc_bytes?;
+        t.realloc_bytes?;
+        t.free_bytes?;
+        Some(
+            self.pool
+                .get_or_init(|| {
+                    let mut slab = Slab::new();
+                    slab.set_code(&self.code);
+                    Arc::new(Pool {
+                        code: self.code.clone(),
+                        slab: Mutex::new(slab),
+                    })
+                })
+                .clone(),
+        )
+    }
+}
+
+pub(crate) struct Pool {
+    code: Arc<NativeCode>,
+    slab: Mutex<Slab>,
+}
+
+// SAFETY: the slab is private, never published, and touched only while
+// locked. The bookkeeping never dereferences a live buffer's bytes.
+unsafe impl Send for Pool {}
+unsafe impl Sync for Pool {}
+
+impl Pool {
+    fn services(&self) -> [u64; 2] {
+        [provide as *const () as u64, std::ptr::from_ref(self) as u64]
+    }
+}
+
+// Small mappings use the pool's size classes. A large one owns its OS
+// pages. The compiled hook supplies the same length at unmap.
+unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
+    if id == u64::from(common::MEM_COPY_ID) {
+        // SAFETY: two disjoint buffers, bounded by the smaller length.
+        unsafe { std::ptr::copy_nonoverlapping(b as *const u8, a as *mut u8, arg as usize) };
+        return 0;
+    }
+    // SAFETY: a strong reference covers the entire call.
+    let pool = unsafe { &*(arg as *const Pool) };
+    let map = id == u64::from(common::MEM_OS_MAP_ID);
+    let len = if map { a } else { b } as usize;
+    if len <= 32768 {
+        let layout = Layout::from_size_align(len.next_power_of_two(), 8).expect("buffer class");
+        let mut slab = pool.slab.lock();
+        if map {
+            return slab.alloc(layout).as_ptr() as u64;
+        }
+        slab.free_in_class(
+            Slab::class_of(layout),
+            NonNull::new(a as *mut u8).expect("live buffer"),
+        );
+    } else if map {
+        return crate::os_pages::try_map(len) as u64;
+    } else {
+        // SAFETY: this mapping came from try_map with the same length.
+        unsafe { crate::os_pages::unmap(a as *mut u8, len) };
+    }
+    0
+}
+
+const PREFIX: usize = 8;
+fn padded(layout: Layout) -> Result<(Layout, usize), AllocError> {
+    let offset = layout.align().max(PREFIX);
+    let n = layout.size().checked_add(offset).ok_or(AllocError)?;
+    Ok((
+        Layout::from_size_align(n, offset).map_err(|_| AllocError)?,
+        offset,
+    ))
+}
+
+type Owner = Option<Arc<Pool>>;
+const _: () = assert!(size_of::<Owner>() <= PREFIX && align_of::<Owner>() <= PREFIX);
+
+fn slice(p: NonNull<u8>, len: usize) -> NonNull<[u8]> {
+    NonNull::slice_from_raw_parts(p, len)
+}
+
+// SAFETY: each allocation carries its own owner. No thread-local binding
+// is needed to resize or release an existing buffer.
+unsafe impl Allocator for ByteAllocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        Self::allocate_in(layout, crate::thread::buffer_pool)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        let (full, offset) = padded(layout).expect("allocated layout");
+        unsafe {
+            let base = ptr.sub(offset);
+            if let Some(pool) = base.cast::<Owner>().read() {
+                let free = pool.code.strategy().free_bytes.expect("buffer release");
+                free.call(
+                    pool.services().as_ptr(),
+                    base.as_ptr() as u64,
+                    full.size() as u64,
+                );
+            } else {
+                alloc::dealloc(base.as_ptr(), full);
+            }
+        }
+    }
+
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { self.resize(ptr, old, new) }
+    }
+
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { self.resize(ptr, old, new) }
+    }
+}
+
+impl ByteAllocator {
+    fn allocate_in(
+        layout: Layout,
+        pool: impl FnOnce() -> Owner,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let (full, offset) = padded(layout)?;
+        let owner = if offset == PREFIX { pool() } else { None };
+        let raw = match &owner {
+            Some(pool) => {
+                let alloc = pool.code.strategy().alloc_bytes.expect("buffer allocator");
+                unsafe {
+                    alloc.call(
+                        pool.services().as_ptr(),
+                        full.size() as u64,
+                        full.align() as u64,
+                    ) as *mut u8
+                }
+            }
+            None => unsafe { alloc::alloc(full) },
+        };
+        let base = NonNull::new(raw).ok_or(AllocError)?;
+        unsafe {
+            base.cast::<Owner>().write(owner);
+            Ok(slice(base.add(offset), layout.size()))
+        }
+    }
+
+    unsafe fn resize(
+        self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let (before, off) = padded(old)?;
+        let (after, next) = padded(new)?;
+        unsafe {
+            if off != next {
+                let fresh = self.allocate(new)?;
+                std::ptr::copy_nonoverlapping(
+                    ptr.as_ptr(),
+                    fresh.cast::<u8>().as_ptr(),
+                    old.size().min(new.size()),
+                );
+                self.deallocate(ptr, old);
+                return Ok(fresh);
+            }
+            let base = ptr.sub(off);
+            // The hook moves the owning word with the data. A failed
+            // resize leaves both the word and the old allocation intact.
+            let keep = base.cast::<Owner>().as_ref().clone();
+            let raw = if let Some(pool) = keep {
+                let grow = pool.code.strategy().realloc_bytes.expect("buffer resize");
+                let sizes = [before.size() as u64, after.size() as u64];
+                grow.call(
+                    pool.services().as_ptr(),
+                    base.as_ptr() as u64,
+                    sizes.as_ptr() as u64,
+                ) as *mut u8
+            } else {
+                alloc::realloc(base.as_ptr(), before, after.size())
+            };
+            let base = NonNull::new(raw).ok_or(AllocError)?;
+            Ok(slice(base.add(next), new.size()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Minimal interpreter stand-ins for the three byte hooks. Exercise the
+    // real page provider and the owner word without a driver on the receiver.
+    unsafe fn hook(op: usize, ctx: *const u64, a: u64, b: u64) -> u64 {
+        unsafe {
+            let pool = *ctx.add(1);
+            let map = |n| provide(common::MEM_OS_MAP_ID.into(), n, 0, pool);
+            let free = |p, n| provide(common::MEM_OS_UNMAP_ID.into(), p, n, pool);
+            match op {
+                1 => map(a),
+                2 => {
+                    let [old, new] = *(b as *const [u64; 2]);
+                    let dst = map(new);
+                    assert_ne!(dst, 0);
+                    provide(common::MEM_COPY_ID.into(), dst, a, old.min(new));
+                    free(a, old);
+                    dst
+                }
+                3 => free(a, b),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn resize_after_driver_exit_on_another_thread() {
+        let code = Arc::new(unsafe {
+            NativeCode::new(vec![], vec![]).with_interpreted_strategy(hook, |name| match name {
+                "mem_slab::alloc_bytes" => Some(1),
+                "mem_slab::realloc_bytes" => Some(2),
+                "mem_slab::free_bytes" => Some(3),
+                _ => None,
+            })
+        });
+        let weak = Arc::downgrade(&code);
+        let owner = Binding::new(&code).pool();
+        drop(code);
+        let layout = Layout::array::<u64>(4).unwrap();
+        let p = ByteAllocator::allocate_in(layout, || owner).unwrap();
+        // SAFETY: exactly four uninitialized u64 slots with the allocator's prefix.
+        let mut words =
+            unsafe { RawBuf::<u64>::from_raw_parts_in(p.cast().as_ptr(), 0, 4, ByteAllocator) };
+        words.push(42);
+        std::thread::spawn(move || {
+            words.reserve(65536);
+            assert_eq!(words[0], 42);
+            words.shrink_to_fit();
+            assert_eq!(words[0], 42);
+        })
+        .join()
+        .unwrap();
+        assert!(weak.upgrade().is_none());
+    }
+}

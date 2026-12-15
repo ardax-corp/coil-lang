@@ -10,6 +10,7 @@
 // through `CHUNK_LINK`.
 use mem::raw::layout;
 use mem::raw::cas64;
+use mem::raw::copy;
 use mem::os::map;
 use mem::os::release;
 use mem::os::unmap;
@@ -502,4 +503,44 @@ fn drain(int queue, int dest) -> int {
     store64(queue, 0);
     store64(wrapping_add(queue, 8), 0);
     return out;
+}
+
+// Buffer lengths include the word that keeps the supplying heap alive.
+// A buffer's provider serves small requests from size classes and large
+// ones from dedicated OS mappings. A failed resize keeps the old buffer.
+#[no_alloc]
+fn alloc_bytes(int size, int align) -> int {
+    if align > 8 {
+        return 0;
+    }
+    return map(size);
+}
+
+#[no_alloc]
+fn realloc_bytes(int addr, int sizes) -> int {
+    let old = load64(sizes);
+    let size = load64(wrapping_add(sizes, 8));
+    let n = 16;
+    while n < old && n < 32768 {
+        n = n << 1;
+    }
+    if old <= n && size <= n && (size > (n >> 1) || n == 16) {
+        return addr;
+    }
+    let fresh = map(size);
+    if fresh != 0 {
+        let count = size;
+        if old < size {
+            count = old;
+        }
+        copy(fresh, addr, count);
+        unmap(addr, old);
+    }
+    return fresh;
+}
+
+#[no_alloc]
+fn free_bytes(int addr, int size) -> int {
+    unmap(addr, size);
+    return 0;
 }

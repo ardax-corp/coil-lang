@@ -321,18 +321,9 @@ fn services(stock: Option<SlabFn>) -> [u64; 2] {
     [pages as *const () as u64, stock.and_then(|f| match f { SlabFn::Native(f) => Some(f), _ => None }).map_or(0, |f| f as *const () as u64)]
 }
 
-/// Page operations used by the MIR interpreter's embedded slab hooks.
-///
-/// # Safety
-/// For release and unmap the address and size must name a live mapping
-/// owned exclusively by the caller, with no remaining live slots.
-pub unsafe fn interpret_slab_pages(id: u16, a: u64, b: u64) -> u64 {
-    // SAFETY: the same contract as the compiled callback.
-    unsafe { pages(u64::from(id), a, b, None) }
-}
-
-unsafe extern "C" fn pages(id: u64, a: u64, b: u64, stock: Option<crate::native::NativeSlabFn>) -> u64 {
-    let stock = stock.map(SlabFn::Native);
+unsafe extern "C" fn pages(id: u64, a: u64, b: u64, entry: u64) -> u64 {
+    // SAFETY: services supplies a native stock entry or zero.
+    let stock = unsafe { std::mem::transmute::<usize, Option<crate::native::NativeSlabFn>>(entry as usize) }.map(SlabFn::Native);
     if id == u64::from(common::MEM_OS_UNMAP_ID) {
         unmap(a as *mut u8, b as usize);
         return 0;

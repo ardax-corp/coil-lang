@@ -2899,7 +2899,7 @@ impl Drop for EnumPayload {
             && cap != 0
         {
             // SAFETY: an owned spill is a `Vec`'s parts ([`Self::from_vec`]).
-            drop(unsafe { Vec::from_raw_parts(ptr.as_ptr(), len, cap) });
+            drop(unsafe { RawBuf::from_raw_parts_in(ptr.as_ptr(), len, cap, super::ByteAllocator) });
         }
     }
 }
@@ -2989,7 +2989,7 @@ impl EnumPayload {
 
     /// Own `words` as a spill.
     fn spill(words: Vec<Value>) -> Self {
-        let mut words = std::mem::ManuallyDrop::new(words);
+        let mut words = std::mem::ManuallyDrop::new(rawbuf::from_vec(words));
         let (len, cap) = (words.len(), words.capacity());
         // SAFETY: a `Vec`'s pointer is never null.
         let ptr = unsafe { NonNull::new_unchecked(words.as_mut_ptr()) };
@@ -3092,7 +3092,7 @@ impl EnumPayload {
             // SAFETY: the caller's; an owned spill is a `Vec`'s parts.
             unsafe {
                 ptr::copy_nonoverlapping(ptr.as_ptr(), tail.as_ptr(), *len);
-                drop(Vec::from_raw_parts(ptr.as_ptr(), 0, *cap));
+                drop(RawBuf::from_raw_parts_in(ptr.as_ptr(), 0, *cap, super::ByteAllocator));
             }
             *ptr = tail;
             *cap = 0;
@@ -3287,23 +3287,25 @@ impl From<&str> for ObjString {
 /// The element capacity a word array's first growth by a push takes.
 const SMALL_ARRAY_GROWTH: usize = 8;
 
+use super::{RawBuf, rawbuf};
+
 #[repr(u8)]
 enum ArrayData {
     /// One word per element.
-    Words(Vec<Value>),
-    Bytes(Vec<u8>),
+    Words(RawBuf<Value>),
+    Bytes(RawBuf<u8>),
     /// `k` words per element, element `i` at `words[i * k..][..k]`: a
     /// `Vec` of a two-word type (`Option<int>`, `(int, float)`) keeps
     /// both words in place (`MakeArrayK` stamps it from the element
     /// layout). One-word reads and writes refuse it: only the lane API
     /// below and code that knows the stride touch it.
     /// `k` is [`ObjArray::stride`].
-    Lanes { words: Vec<Value> },
+    Lanes { words: RawBuf<Value> },
     /// One `f32` per element (a `Vec<float32>`, stamped
     /// [`common::WORD_F32`]). Lossless like `Bytes`: it holds only words
     /// that are a double whose value an `f32` holds exactly (every
     /// `float32`), and a read widens the single back to that same word.
-    Singles(Vec<f32>),
+    Singles(RawBuf<f32>),
 }
 
 /// `coil_native_view`'s state for a view (`0`: no view): loads and
@@ -3535,7 +3537,7 @@ pub const STRING_HASH_SET_BIT: u32 = HASH_SET.trailing_zeros();
 
 /// Where a `Vec`'s pointer, length and capacity words sit, as offsets from
 /// `base`, probed from `v` (its length differs from its capacity).
-fn vec_slots<T>(base: *const u8, v: &Vec<T>) -> [u32; 3] {
+fn vec_slots<T>(base: *const u8, v: &RawBuf<T>) -> [u32; 3] {
     // SAFETY: a `Vec` is three words, its capacity, pointer and length in
     // some order.
     let words: [usize; 3] = unsafe { std::mem::transmute_copy(v) };
@@ -3594,6 +3596,10 @@ pub fn array_slots() -> ArraySlots {
 impl ObjArray {
     /// Conservative: any element may be a reference.
     pub fn new(elements: Vec<Value>) -> Self {
+        Self::from_raw_words(rawbuf::from_vec(elements))
+    }
+
+    pub(crate) fn from_raw_words(elements: RawBuf<Value>) -> Self {
         let may_hold_refs = !elements.is_empty();
         Self {
             accounted: elements.capacity() * mem::size_of::<Value>(),
@@ -3610,7 +3616,7 @@ impl ObjArray {
         let may_hold_refs = elements.iter().any(|v| heap.may_be_ref(*v));
         Self {
             accounted: elements.capacity() * mem::size_of::<Value>(),
-            data: ArrayData::Words(elements),
+            data: ArrayData::Words(rawbuf::from_vec(elements)),
             may_hold_refs,
             elem_kind: common::WORD_UNKNOWN,
             stride: 1,
@@ -3628,7 +3634,7 @@ impl ObjArray {
     pub fn with_capacity(n: usize) -> Self {
         Self {
             accounted: n * mem::size_of::<Value>(),
-            data: ArrayData::Words(Vec::with_capacity(n)),
+            data: ArrayData::Words(rawbuf::with_capacity(n)),
             may_hold_refs: false,
             elem_kind: common::WORD_UNKNOWN,
             stride: 1,
@@ -3640,7 +3646,7 @@ impl ObjArray {
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
             accounted: bytes.capacity(),
-            data: ArrayData::Bytes(bytes),
+            data: ArrayData::Bytes(rawbuf::from_vec(bytes)),
             may_hold_refs: false,
             elem_kind: common::WORD_UNKNOWN,
             stride: 1,
@@ -3652,7 +3658,7 @@ impl ObjArray {
     pub fn from_singles(singles: Vec<f32>) -> Self {
         Self {
             accounted: singles.capacity() * mem::size_of::<f32>(),
-            data: ArrayData::Singles(singles),
+            data: ArrayData::Singles(rawbuf::from_vec(singles)),
             may_hold_refs: false,
             elem_kind: common::WORD_SCALAR,
             stride: 1,
@@ -3666,7 +3672,7 @@ impl ObjArray {
         assert!(k >= 2, "a lane array has two or more words per element");
         Self {
             accounted: n * k * mem::size_of::<Value>(),
-            data: ArrayData::Lanes { words: Vec::with_capacity(n * k) },
+            data: ArrayData::Lanes { words: rawbuf::with_capacity(n * k) },
             may_hold_refs: tag_mask != 0,
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
@@ -3680,7 +3686,7 @@ impl ObjArray {
         Self {
             accounted: words.capacity() * mem::size_of::<Value>(),
             may_hold_refs: tag_mask != 0 && !words.is_empty(),
-            data: ArrayData::Lanes { words },
+            data: ArrayData::Lanes { words: rawbuf::from_vec(words) },
             elem_kind: common::WORD_UNKNOWN,
             stride: Self::stride_of(k),
             tag_mask,
@@ -3699,7 +3705,7 @@ impl ObjArray {
     pub fn lanes_into_words(&mut self, boxes: Vec<Value>) {
         debug_assert_eq!(boxes.len(), self.len(), "a box per element");
         self.may_hold_refs = !boxes.is_empty();
-        self.data = ArrayData::Words(boxes);
+        self.data = ArrayData::Words(rawbuf::from_vec(boxes));
         self.stride = 1;
         self.elem_kind = common::WORD_POINTER;
         self.tag_mask = 0;
@@ -3898,7 +3904,7 @@ impl ObjArray {
         let ArrayData::Words(words) = &self.data else {
             return;
         };
-        let mut singles = Vec::with_capacity(words.capacity());
+        let mut singles = rawbuf::with_capacity(words.capacity());
         for v in words {
             match single_of(*v) {
                 Some(s) => singles.push(s),
@@ -3921,7 +3927,7 @@ impl ObjArray {
     /// `f32` storage for in-place writes of singles (no unpack, no new
     /// references).
     #[inline]
-    pub fn singles_mut(&mut self) -> Option<&mut Vec<f32>> {
+    pub fn singles_mut(&mut self) -> Option<&mut RawBuf<f32>> {
         match &mut self.data {
             ArrayData::Singles(s) => Some(s),
             _ => None,
@@ -3939,7 +3945,7 @@ impl ObjArray {
         let ArrayData::Words(words) = &self.data else {
             return;
         };
-        let mut bytes = Vec::with_capacity(words.capacity());
+        let mut bytes = rawbuf::with_capacity(words.capacity());
         for v in words {
             match byte_of(*v) {
                 Some(b) => bytes.push(b),
@@ -3956,12 +3962,12 @@ impl ObjArray {
     fn unpack(&mut self) {
         match &self.data {
             ArrayData::Bytes(bytes) => {
-                let mut words = Vec::with_capacity(bytes.capacity());
+                let mut words = rawbuf::with_capacity(bytes.capacity());
                 words.extend(bytes.iter().map(|b| word_of(*b)));
                 self.data = ArrayData::Words(words);
             }
             ArrayData::Singles(singles) => {
-                let mut words = Vec::with_capacity(singles.capacity());
+                let mut words = rawbuf::with_capacity(singles.capacity());
                 words.extend(singles.iter().map(|s| word_of_single(*s)));
                 self.data = ArrayData::Words(words);
             }
@@ -3971,7 +3977,7 @@ impl ObjArray {
 
     /// Word storage, unpacking first when needed.
     #[inline]
-    fn words_vec(&mut self) -> &mut Vec<Value> {
+    fn words_vec(&mut self) -> &mut RawBuf<Value> {
         if let ArrayData::Bytes(_) | ArrayData::Singles(_) = self.data {
             self.unpack();
         }
@@ -4002,7 +4008,7 @@ impl ObjArray {
 
     /// Packed bytes for in-place byte writes (no unpack, no new references).
     #[inline]
-    pub fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+    pub fn bytes_mut(&mut self) -> Option<&mut RawBuf<u8>> {
         match &mut self.data {
             ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
             ArrayData::Bytes(b) => Some(b),
@@ -4024,21 +4030,24 @@ impl ObjArray {
     /// with the same element kind (the same words, so a pointer kind still
     /// holds).
     pub fn copy(&self) -> Self {
-        let k = &usize::from(self.stride);
-        let mut copy = match &self.data {
-            ArrayData::Words(w) => Self::new(w.clone()),
-            ArrayData::Bytes(b) => Self::from_bytes(b.clone()),
-            ArrayData::Singles(s) => Self::from_singles(s.clone()),
-            ArrayData::Lanes { words } => Self::from_lanes(words.clone(), *k, self.tag_mask),
+        let data = match &self.data {
+            ArrayData::Words(w) => ArrayData::Words(w.clone()),
+            ArrayData::Bytes(b) => ArrayData::Bytes(b.clone()),
+            ArrayData::Singles(s) => ArrayData::Singles(s.clone()),
+            ArrayData::Lanes { words } => ArrayData::Lanes { words: words.clone() },
         };
-        copy.elem_kind = self.elem_kind;
+        let mut copy = Self {
+            data, may_hold_refs: self.may_hold_refs, elem_kind: self.elem_kind,
+            stride: self.stride, tag_mask: self.tag_mask, accounted: 0,
+        };
+        copy.accounted = copy.storage_bytes();
         copy
     }
 
     /// Copy of the elements as words.
     pub fn to_vec(&self) -> Vec<Value> {
         match &self.data {
-            ArrayData::Words(w) => w.clone(),
+            ArrayData::Words(w) => w.to_vec(),
             ArrayData::Bytes(b) => b.iter().map(|b| word_of(*b)).collect(),
             ArrayData::Singles(s) => s.iter().map(|s| word_of_single(*s)).collect(),
             ArrayData::Lanes { .. } => lane_misuse(),
@@ -4525,22 +4534,22 @@ impl ObjArray {
     /// The elements narrowed to bytes (`as u8`): one copy when packed.
     /// Packed bytes moved out, leaving the array empty
     /// ([`Self::restore_bytes`] puts them back); `None` for word storage.
-    pub fn take_bytes(&mut self) -> Option<Vec<u8>> {
+    pub fn take_bytes(&mut self) -> Option<RawBuf<u8>> {
         match &mut self.data {
             ArrayData::Words(..) | ArrayData::Singles(_) | ArrayData::Lanes { .. } => None,
-            ArrayData::Bytes(b) => Some(std::mem::take(b)),
+            ArrayData::Bytes(b) => Some(std::mem::replace(b, rawbuf::with_capacity(0))),
         }
     }
 
     /// Put back the bytes [`Self::take_bytes`] took.
-    pub fn restore_bytes(&mut self, bytes: Vec<u8>) {
+    pub fn restore_bytes(&mut self, bytes: RawBuf<u8>) {
         self.data = ArrayData::Bytes(bytes);
     }
 
     pub fn to_byte_vec(&self) -> Vec<u8> {
         match &self.data {
             ArrayData::Words(w) => w.iter().map(|v| v.as_int() as u8).collect(),
-            ArrayData::Bytes(b) => b.clone(),
+            ArrayData::Bytes(b) => b.to_vec(),
             ArrayData::Singles(s) => s.iter().map(|&s| word_of_single(s).as_int() as u8).collect(),
             ArrayData::Lanes { .. } => lane_misuse(),
         }
@@ -4579,7 +4588,7 @@ impl ObjArray {
     /// byte array and marks the array as possibly holding references
     /// (always safe).
     #[inline(always)]
-    pub fn words_mut(&mut self) -> &mut Vec<Value> {
+    pub fn words_mut(&mut self) -> &mut RawBuf<Value> {
         self.may_hold_refs = true;
         if let ArrayData::Bytes(_) | ArrayData::Singles(_) = self.data {
             self.unpack();

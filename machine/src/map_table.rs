@@ -108,22 +108,18 @@ fn array(heap: &Heap, v: Value) -> Option<Gc<ObjArray>> {
 }
 
 /// The words of a well-formed table, for writing, and its cell count.
-fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut Vec<Value>, usize)> {
+fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut crate::RawBuf<Value>, usize)> {
     let cap = table_cap(gc.as_ref().words()?)?;
     Some((gc.payload_mut().words_mut(), cap))
 }
 
 /// A fresh table with `cap` cells and room for `room` slots before its
-/// storage grows, seeded with `seed`. Its words come zeroed from the
-/// allocator (large ones as fresh pages), so the empty cells cost no stores.
-fn fresh(cap: usize, room: usize, seed: u64) -> Vec<Value> {
+/// storage grows, seeded with `seed`. A recycled small buffer may still
+/// contain old bytes. Initialize only the header and cells, leaving the slot room spare.
+fn fresh(cap: usize, room: usize, seed: u64) -> crate::RawBuf<Value> {
     let len = HEADER + cap;
-    let mut words = vec![0u64; len + room];
-    words.truncate(len);
-    let mut words = std::mem::ManuallyDrop::new(words);
-    // SAFETY: `Value` is `repr(transparent)` over a `u64` word and `0` is
-    // the number `0`: same size, alignment and allocation.
-    let mut ix = unsafe { Vec::from_raw_parts(words.as_mut_ptr().cast::<Value>(), words.len(), words.capacity()) };
+    let mut ix = crate::memory::rawbuf::with_capacity(len + room);
+    ix.resize(len, Value::from(0u64));
     ix[0] = Value::from((cap - 1) as i64);
     ix[SEED] = Value::from(seed as i64);
     ix
@@ -135,7 +131,7 @@ pub fn host_map_table(heap: &mut Heap, args: &[Value]) -> Value {
     // As `key_index::table`: no presize past 2^28 entries (wasm32).
     let n = arg(args, 0).as_int().clamp(0, 1 << 28) as usize;
     let words = fresh(cap_for(n), n, crate::hash_seed::seed());
-    let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
+    let (obj, _) = heap.alloc(ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR), Object::Array);
     Value::from(obj.addr())
 }
 
@@ -199,7 +195,7 @@ pub fn host_map_find(heap: &mut Heap, args: &[Value]) -> Value {
 /// Rebuild the cells of `ix` at `cap` cells over the live slots. With
 /// `renumber`, the removed slots are dropped and the live ones numbered
 /// from `0` in order; otherwise every slot keeps its number.
-fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
+fn rebuild(ix: &mut crate::RawBuf<Value>, old_cap: usize, cap: usize, renumber: bool) {
     let tail = HEADER + old_cap;
     let slots = ix.len() - tail;
     // Room for the slots the new cells take before they grow again.
@@ -239,7 +235,7 @@ fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
 /// Register a new slot with hash `h` (the caller has checked its key is
 /// absent): grow when the cells would pass half full, take the first empty
 /// or tombstone cell of its probe sequence. Returns the slot.
-fn add(ix: &mut Vec<Value>, cap: usize, h: i64) -> i64 {
+fn add(ix: &mut crate::RawBuf<Value>, cap: usize, h: i64) -> i64 {
     let used = ix[1].as_int().max(0) as usize;
     let cap = if (used + 1) * 2 > cap {
         let live = ix[2].as_int().max(0) as usize;

@@ -355,7 +355,8 @@ macro_rules! slab_entries {
         $consumer! {
             add_chunk, chunk_of, old_class, alloc_old, free, carve,
             stock, absorb, scan, release_pages, region_switch, spare,
-            region_refill, span, next_slot, heap_id, publish, enqueue, drain
+            region_refill, span, next_slot, heap_id, publish, enqueue, drain,
+            alloc_bytes, realloc_bytes, free_bytes
         }
     };
 }

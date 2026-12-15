@@ -327,6 +327,8 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 74 adds the byte buffer allocation, resize and release hooks.
+
 Minor 73 adds the slab hooks for chunk insertion and lookup, old-space
 free lists, stock, page release, region cursors, slot walks, publication
 and remote frees. Layout entries 54 through 61 describe the table's

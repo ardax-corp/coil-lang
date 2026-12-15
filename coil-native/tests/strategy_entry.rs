@@ -193,3 +193,57 @@ fn nested_region_restore_and_heap_publication() {
     drop(heap);
     assert_ne!(published_owner(outer), Some(id));
 }
+
+#[test]
+fn buffer_resize_keeps_the_old_mapping_on_failure() {
+    type Hook = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+    struct Provider {
+        first: [u8; 32],
+        second: [u8; 64],
+        fail: bool,
+        freed: Vec<(u64, u64)>,
+    }
+    unsafe extern "C" fn pages(id: u64, a: u64, b: u64, arg: u64) -> u64 {
+        if id == u64::from(common::MEM_COPY_ID) {
+            assert!(arg <= 32);
+            unsafe { std::ptr::copy_nonoverlapping(b as *const u8, a as *mut u8, arg as usize) };
+            return 0;
+        }
+        let p = unsafe { &mut *(arg as *mut Provider) };
+        match id as u16 {
+            common::MEM_OS_MAP_ID if p.fail => 0,
+            common::MEM_OS_MAP_ID if a <= 32 => p.first.as_mut_ptr() as u64,
+            common::MEM_OS_MAP_ID if a <= 64 => p.second.as_mut_ptr() as u64,
+            common::MEM_OS_UNMAP_ID => { p.freed.push((a, b)); 0 }
+            _ => 0,
+        }
+    }
+
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let hook = |name| {
+        let n = common::SLAB_HOOKS.iter().position(|&s| s == name).unwrap() + 3;
+        // SAFETY: all three entries take page services and two arguments.
+        unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) }
+    };
+    let alloc = hook("mem_slab::alloc_bytes");
+    let resize = hook("mem_slab::realloc_bytes");
+    let free = hook("mem_slab::free_bytes");
+    let mut p = Provider { first: [42; 32], second: [0; 64], fail: false, freed: Vec::new() };
+    let ctx = [pages as *const () as u64, std::ptr::from_mut(&mut p) as u64];
+    // SAFETY: the provider and all requests live through the last call.
+    unsafe {
+        let ptr = alloc(ctx.as_ptr(), 24, 8);
+        assert_eq!(ptr, p.first.as_ptr() as u64);
+        assert_eq!(resize(ctx.as_ptr(), ptr, [24u64, 32].as_ptr() as u64), ptr);
+        let sizes = [32u64, 64];
+        p.fail = true;
+        assert_eq!(resize(ctx.as_ptr(), ptr, sizes.as_ptr() as u64), 0);
+        assert!(p.freed.is_empty());
+        p.fail = false;
+        let new = resize(ctx.as_ptr(), ptr, sizes.as_ptr() as u64);
+        assert_eq!(new, p.second.as_ptr() as u64);
+        assert_eq!(&p.second[..32], &p.first);
+        free(ctx.as_ptr(), new, 64);
+        assert_eq!(p.freed, [(ptr, 32), (new, 64)]);
+    }
+}
