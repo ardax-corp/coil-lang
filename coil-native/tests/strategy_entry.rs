@@ -272,3 +272,53 @@ fn cycle_pass_preserves_every_live_descendant() {
         }
     }
 }
+
+#[test]
+fn collector_hooks_respect_span_bounds_and_cleanup_order() {
+    type Hook = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let hook = |name| {
+        let n = common::SLAB_HOOKS.iter().position(|&s| s == name).unwrap() + 3;
+        // SAFETY: all five entries have the two-argument slab signature.
+        unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) }
+    };
+    let ctx = std::ptr::null();
+    let words = [1u64, 16, 25, 32, 40, 48];
+    let base = words.as_ptr() as u64;
+    let mut out = [99u64; 6];
+    let dst = out.as_mut_ptr() as u64;
+    let stack = [base + 1, base + 47, base + 16, base + 25];
+    // SAFETY: the aligned interior is readable and fits in out.
+    assert_eq!(unsafe { hook("mem_slab::stack_words")(ctx, stack.as_ptr() as u64, dst) }, 2);
+    assert_eq!(out, [16, 40, 99, 99, 99, 99]);
+
+    let kinds = [common::WORD_POINTER, common::WORD_SCALAR, common::WORD_POINTER];
+    let span = [base, kinds.as_ptr() as u64, kinds.len() as u64, dst];
+    // SAFETY: six words with three known kinds and six output slots.
+    assert_eq!(unsafe { hook("mem_slab::root_slots")(ctx, span.as_ptr() as u64, 6) }, 4);
+    assert_eq!(out, [2, 3, 4, 5, 99, 99]);
+
+    let bits = [1u64 << 63, 1];
+    let mut rows = [[0u64, 2], [63, 1], [64, 0], [64, 3], [64, u64::from(u32::MAX)], [128, 1]];
+    let batch = [bits.as_ptr() as u64, 2, rows.as_mut_ptr() as u64];
+    // SAFETY: six pairs compact in place. Type 128 lies past the bitmap.
+    assert_eq!(unsafe { hook("mem_slab::cycle_seeds")(ctx, batch.as_ptr() as u64, 6) }, 2);
+    assert_eq!(rows[0], [1, 3]);
+
+    let mut actions = [[10u64, 0], [20, 2], [30, 0], [40, 1]];
+    let mut frame = [0, actions.as_mut_ptr() as u64];
+    let schedule = hook("mem_slab::cycle_drops");
+    // SAFETY: the second call takes only the compacted prefix.
+    assert_eq!(unsafe { schedule(ctx, frame.as_ptr() as u64, 4) }, 2);
+    assert_eq!(actions[..2], [[20, 2], [40, 1]]);
+    frame[0] = 1;
+    assert_eq!(unsafe { schedule(ctx, frame.as_ptr() as u64, 2) }, u64::MAX);
+
+    let mut slot = [0u64; 3];
+    let mut head = 88u64;
+    let addr = slot.as_mut_ptr() as u64;
+    // SAFETY: the slot has space for its first payload word.
+    unsafe { hook("mem_slab::free_young")(ctx, std::ptr::from_mut(&mut head) as u64, addr) };
+    assert_eq!(head, addr);
+    assert_eq!(slot[machine::native::BUMP_FREE_LINK as usize / 8], 88);
+}

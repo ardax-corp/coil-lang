@@ -615,3 +615,102 @@ fn cycle_pass(int graph, int count) -> int {
     }
     return wrapping_sub(tail, queue) >> 3;
 }
+
+// Type and count pairs from live instances. Compact eligible indices
+// into the start of the same buffer, preserving slab order.
+#[no_alloc]
+fn cycle_seeds(int batch, int count) -> int {
+    let bitmap = load64(batch);
+    let len = load64(wrapping_add(batch, 8));
+    let rows = load64(wrapping_add(batch, 16));
+    let i = 0;
+    let n = 0;
+    while i < count {
+        let row = wrapping_add(rows, i << 4);
+        let id = load64(row);
+        let rc = load64(wrapping_add(row, 8));
+        let word = id >> 6;
+        if rc != 0 && rc != 4294967295 && word < len {
+            let bits = load64(wrapping_add(bitmap, word << 3));
+            if (bits & (1 << (id & 63))) != 0 {
+                store64(wrapping_add(rows, n << 3), i);
+                n = wrapping_add(n, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// Leave unknown slots in the result. The host checks heap membership
+// and needs the original slot index to rewrite precise roots.
+#[no_alloc]
+fn root_slots(int span, int count) -> int {
+    let words = load64(span);
+    let kinds = load64(wrapping_add(span, 8));
+    let len = load64(wrapping_add(span, 16));
+    let indices = load64(wrapping_add(span, 24));
+    let i = 0;
+    let n = 0;
+    while i < count {
+        if i >= len || load8(wrapping_add(kinds, i)) != 1 {
+            if (load64(wrapping_add(words, i << 3)) & -2) != 0 {
+                store64(wrapping_add(indices, n << 3), i);
+                n = wrapping_add(n, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// The host pins the stack and excludes its own Runtime by address.
+#[no_alloc]
+fn stack_words(int span, int dst) -> int {
+    let p = wrapping_add(load64(span), 7) & -8;
+    let end = load64(wrapping_add(span, 8));
+    let low = load64(wrapping_add(span, 16));
+    let high = load64(wrapping_add(span, 24));
+    let out = dst;
+    while wrapping_add(p, 8) <= end {
+        if p < low || p >= high {
+            store64(out, load64(p));
+            out = wrapping_add(out, 8);
+        }
+        p = wrapping_add(p, 8);
+    }
+    return wrapping_sub(out, dst) >> 3;
+}
+
+// One action per garbage object. Zero means no work, one closes a
+// generator and higher values encode a drop PC plus two. A second
+// snapshot owing any action must wait until the next collection.
+#[no_alloc]
+fn cycle_drops(int actions, int count) -> int {
+    let pass = load64(actions);
+    let rows = load64(wrapping_add(actions, 8));
+    let i = 0;
+    let n = 0;
+    while i < count {
+        let row = wrapping_add(rows, i << 4);
+        let action = load64(wrapping_add(row, 8));
+        if action != 0 {
+            if pass != 0 {
+                return -1;
+            }
+            let dst = wrapping_add(rows, n << 4);
+            store64(dst, load64(row));
+            store64(wrapping_add(dst, 8), action);
+            n = wrapping_add(n, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+#[no_alloc]
+fn free_young(int head, int addr) -> int {
+    store64(wrapping_add(addr, LAYOUT_BUMP_FREE_LINK), load64(head));
+    store64(head, addr);
+    return 0;
+}

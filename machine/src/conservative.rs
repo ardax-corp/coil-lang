@@ -262,24 +262,20 @@ pub(crate) fn from_here<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// Call `visit` on every word the program's code may hold: the calling
+/// Collect every word the program's code may hold: the calling
 /// thread's registers and stacks, every suspended fiber's stack and every
 /// named word buffer.
 /// The words at addresses in `skip` (the runtime's own state, whose roots
 /// the collector takes precisely) are left out.
 #[inline(never)]
-pub(crate) fn for_each_word(skip: std::ops::Range<usize>, visit: &mut dyn FnMut(u64)) {
+pub(crate) fn collect_words(skip: std::ops::Range<usize>, hook: Option<crate::native::SlabFn>, out: &mut Vec<u64>) {
     let regs = spill_registers();
-    for &w in &regs {
-        visit(w);
-    }
+    out.extend_from_slice(&regs);
     // Where the host call that collects was entered, or the collector's
     // own frame, the spilled registers in it included.
     let at = match ENTRY.get() {
         Some((at, entry)) => {
-            for w in entry {
-                visit(w);
-            }
+            out.extend_from_slice(&entry);
             at
         }
         None => here().min(regs.as_ptr() as usize),
@@ -289,23 +285,21 @@ pub(crate) fn for_each_word(skip: std::ops::Range<usize>, visit: &mut dyn FnMut(
     for (i, &(base, left_at)) in chain.iter().enumerate() {
         let from = if i + 1 == n { at } else { left_at.saturating_sub(BELOW) };
         // SAFETY: the stack is in use from below `from` up to its base.
-        unsafe { scan(from, base, &skip, visit) };
+        unsafe { scan(from, base, &skip, hook, out) };
     }
     // Held to the end: no suspended fiber runs again meanwhile.
     let suspended = SUSPENDED.lock();
     for &(base, at) in suspended.iter() {
         // SAFETY: a suspended fiber's stack is in use from below where it
         // suspended up to its base, and stays so while the table names it.
-        unsafe { scan(at.saturating_sub(BELOW), base, &skip, visit) };
+        unsafe { scan(at.saturating_sub(BELOW), base, &skip, hook, out) };
     }
     let ours = |base: usize| chain.iter().any(|t| t.0 == base) || suspended.iter().any(|t| t.0 == base);
     for &(_, v) in WORDS.lock().iter().filter(|w| ours(w.0)) {
         // SAFETY: a registered buffer stays put until it is unregistered,
         // and nothing else runs on its stack meanwhile.
         let words = unsafe { &*(v as *const Vec<u64>) };
-        for &w in words {
-            visit(w);
-        }
+        out.extend_from_slice(words);
     }
     std::hint::black_box(&regs);
 }
@@ -314,7 +308,24 @@ pub(crate) fn for_each_word(skip: std::ops::Range<usize>, visit: &mut dyn FnMut(
 ///
 /// # Safety
 /// The range is mapped and readable.
-unsafe fn scan(from: usize, to: usize, skip: &std::ops::Range<usize>, visit: &mut dyn FnMut(u64)) {
+unsafe fn scan(from: usize, to: usize, skip: &std::ops::Range<usize>, hook: Option<crate::native::SlabFn>, out: &mut Vec<u64>) {
+    let capacity = to.saturating_sub(from) / 8;
+    if capacity == 0 {
+        return;
+    }
+    // Only native code may directly sample arbitrary stack bytes. An
+    // interpreted load would materialize an uninitialized Rust integer.
+    if let Some(scan @ crate::native::SlabFn::Native(_)) = hook {
+        let span = [from as u64, to as u64, skip.start as u64, skip.end as u64];
+        let start = out.len();
+        out.resize(start + capacity, 0);
+        // SAFETY: the stack remains pinned. Aligning the lower end up
+        // and skipping words only reduce the number of complete words.
+        let n = unsafe { scan.call(std::ptr::null(), span.as_ptr() as u64, out[start..].as_mut_ptr() as u64) };
+        assert!(n <= capacity as u64);
+        out.truncate(start + n as usize);
+        return;
+    }
     let mut p = from.next_multiple_of(8);
     while p + 8 <= to {
         if skip.contains(&p) {
@@ -322,7 +333,7 @@ unsafe fn scan(from: usize, to: usize, skip: &std::ops::Range<usize>, visit: &mu
             continue;
         }
         // SAFETY: as the caller promises.
-        visit(unsafe { std::ptr::read_volatile(p as *const u64) });
+        out.push(unsafe { std::ptr::read_volatile(p as *const u64) });
         p += 8;
     }
 }
@@ -433,8 +444,9 @@ mod tests {
     fn a_word_on_the_stack_is_found() {
         turn_on();
         let token = std::hint::black_box(0x5eed_f00d_u64);
-        let mut seen = false;
-        for_each_word(0..0, &mut |w| seen |= w == token);
+        let mut found = Vec::new();
+        collect_words(0..0, None, &mut found);
+        let seen = found.contains(&token);
         assert!(seen);
         std::hint::black_box(&token);
     }
@@ -444,8 +456,9 @@ mod tests {
         turn_on();
         let words = vec![1u64, 0xabcd_ef01];
         register_words(&words);
-        let mut seen = false;
-        for_each_word(0..0, &mut |w| seen |= w == 0xabcd_ef01);
+        let mut found = Vec::new();
+        collect_words(0..0, None, &mut found);
+        let seen = found.contains(&0xabcd_ef01);
         unregister_words(&words);
         assert!(seen);
     }

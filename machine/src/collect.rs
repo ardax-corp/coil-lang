@@ -48,26 +48,47 @@ pub(crate) trait GcHost {
 }
 
 impl Runtime {
+    fn root_slots(&self, words: &[Value], kinds: &[u8], mut visit: impl FnMut(usize)) {
+        if words.is_empty() {
+            return;
+        }
+        let Some(select) = self.heap.slab_code().and_then(|code| code.strategy().root_slots) else {
+            for (i, v) in words.iter().enumerate() {
+                if kinds.get(i) != Some(&common::WORD_SCALAR) && v.heap_addr() != 0 {
+                    visit(i);
+                }
+            }
+            return;
+        };
+        let mut indices = vec![0u64; words.len()];
+        let span = [words.as_ptr() as u64, kinds.as_ptr() as u64, kinds.len() as u64, indices.as_mut_ptr() as u64];
+        // SAFETY: Value is a transparent word. The hook checks the kind
+        // array's separate bound and writes at most one index per word.
+        let n = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, words.len() as u64) };
+        for &i in &indices[..n as usize] {
+            visit(i as usize);
+        }
+    }
+
     /// Static slots by their compile-time word kind (archive minor 29): a
     /// scalar static is no root, a pointer static is a precise root (a
     /// moving collector rewrites it), anything else stays ambiguous.
     pub(crate) fn for_each_static_root(&self, visit: &mut dyn FnMut(usize, u64, RootKind)) {
         let heap = &self.heap;
         let kinds = STATIC_KINDS.with_borrow(Arc::clone);
-        for (i, v) in self.statics.iter().enumerate() {
+        self.root_slots(&self.statics, &kinds, |i| {
             let kind = match kinds.get(i).copied().unwrap_or(common::WORD_UNKNOWN) {
-                common::WORD_SCALAR => continue,
                 common::WORD_POINTER => RootKind::Precise,
                 _ => RootKind::Ambiguous,
             };
-            let addr = v.heap_addr();
+            let addr = self.statics[i].heap_addr();
             let live = addr != 0 && heap.find_object_by_addr(addr).is_some();
             #[cfg(feature = "rc-check")]
             assert!(addr == 0 || live || kind != RootKind::Precise, "rc-check: pointer static {i} holds a non-object");
             if live {
                 visit(i, addr, kind);
             }
-        }
+        });
     }
 
     /// The Runtime's roots outside the statics and native frames. None can
@@ -89,12 +110,12 @@ impl Runtime {
             visit(addr, RootKind::Pinned);
         }
         // In-flight FFI arguments: C may hold pointers into them.
-        for &v in &self.ffi_arg_roots {
-            let addr = v.heap_addr();
+        self.root_slots(&self.ffi_arg_roots, &[], |i| {
+            let addr = self.ffi_arg_roots[i].heap_addr();
             if addr != 0 && self.heap.find_object_by_addr(addr).is_some() {
                 visit(addr, RootKind::Pinned);
             }
-        }
+        });
     }
 
     /// Every Runtime root that resolves to a live object.
@@ -188,7 +209,8 @@ fn trace<H: GcHost + ?Sized>(h: &mut H) {
     // The runtime itself (on the stack of an embedding or the driver) holds
     // its roots precisely, and stale words of its own (a chunk's bounds).
     let rt = std::ptr::from_ref(h.rt()) as usize;
-    crate::conservative::for_each_word(rt..rt + std::mem::size_of::<Runtime>(), &mut |w| words.push(w));
+    let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
+    crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
     h.rt_mut().heap.trace_and_sweep(&roots, &words);
     // No object the sweep left names one it freed.
     #[cfg(feature = "rc-check")]
