@@ -2,7 +2,7 @@
 //! (docs/internals/c-abi-layer.md, step 4): a call stub per C signature and
 //! a thunk per callback, made on first use and kept for the process. The
 //! MIR interpreter (and native code's calls through the runtime) call C
-//! through these instead of libffi once [`install`] ran.
+//! through these once [`install`] ran.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -30,7 +30,7 @@ unsafe impl Send for Stubs {}
 static STUBS: Mutex<Option<Stubs>> = Mutex::new(None);
 
 /// Make the runtime's extern calls and callbacks go through Cranelift
-/// stubs and thunks rather than libffi.
+/// stubs and thunks.
 pub fn install() {
     machine::install_call_stubs(make_stub, make_thunk);
 }
@@ -403,7 +403,6 @@ mod tests {
         install();
         let aux = common::encode_callback_sig(&[common::tag::INT, common::tag::INT], common::tag::INT).expect("signature");
         let c = machine::make_callback(std::ptr::null_mut(), 100, aux, twice).expect("thunk");
-        assert!(matches!(c, machine::OwnedClosure::Thunk(_)));
         // SAFETY: a thunk of signature `(int, int) -> int`.
         let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(c.code_ptr_usize()) };
         assert_eq!(f(3, 4), 114);

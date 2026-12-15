@@ -1,5 +1,5 @@
 //! Pointer arguments of direct extern calls from native code, and the
-//! copies a call needs, without libffi (`coil_native_ffi_arg`).
+//! copies a call needs (`coil_native_ffi_arg`).
 
 use std::ffi::c_void;
 

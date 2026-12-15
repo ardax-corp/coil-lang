@@ -244,7 +244,7 @@ impl Runtime {
         }
         let sig = crate::ffi::FfiSignature { name: String::new(), args: params.iter().map(|&w| ty(w)).collect(), ret: ty(ret), variadic: false };
         if !self.ffi.at_calls.contains_key(tags) {
-            let prepared = crate::ffi::prepare_cif(&sig, &self.ffi.struct_layouts).map_err(error)?;
+            let prepared = crate::ffi::prepare_call(&sig, &self.ffi.struct_layouts).map_err(error)?;
             self.ffi.at_calls.insert(tags.to_vec(), prepared);
         }
         let prepared = self.ffi.at_calls[tags].at(addr);
@@ -252,7 +252,7 @@ impl Runtime {
         let mut closure_ptrs = Vec::new();
         let roots_len = self.ffi_arg_roots.len();
         self.ffi_arg_roots.extend_from_slice(args);
-        let result = crate::ffi::invoke_via_libffi(&prepared, &sig, args, None, &mut ctx, &mut closure_ptrs);
+        let result = crate::ffi::invoke_extern(&prepared, &sig, args, None, &mut ctx, &mut closure_ptrs);
         self.ffi_arg_roots.truncate(roots_len);
         result.map(Option::unwrap_or_default).map_err(error)
     }
@@ -301,7 +301,7 @@ impl Runtime {
         let mut closure_ptrs = Vec::new();
         let roots_len = self.ffi_arg_roots.len();
         self.ffi_arg_roots.extend_from_slice(args);
-        let result = crate::ffi::invoke_via_libffi(&registered.prepared, sig, args, arg_types, &mut ctx, &mut closure_ptrs);
+        let result = crate::ffi::invoke_extern(&registered.prepared, sig, args, arg_types, &mut ctx, &mut closure_ptrs);
         self.ffi_arg_roots.truncate(roots_len);
         result.map(Option::unwrap_or_default).map_err(error)
     }
