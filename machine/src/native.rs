@@ -807,6 +807,9 @@ impl SlabFn {
     }
 }
 
+#[path = "bootstrap.rs"]
+pub mod bootstrap;
+
 macro_rules! strategy_table {
     ($($name:ident),*) => {
         /// Runtime entries compiled from Coil. An absent entry uses the

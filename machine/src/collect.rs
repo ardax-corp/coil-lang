@@ -52,14 +52,8 @@ impl Runtime {
         if words.is_empty() {
             return;
         }
-        let Some(select) = self.heap.slab_code().and_then(|code| code.strategy().root_slots) else {
-            for (i, v) in words.iter().enumerate() {
-                if kinds.get(i) != Some(&common::WORD_SCALAR) && v.heap_addr() != 0 {
-                    visit(i);
-                }
-            }
-            return;
-        };
+        let select = self.heap.slab_code().and_then(|code| code.strategy().root_slots)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::root_slots));
         let mut indices = vec![0u64; words.len()];
         let span = [words.as_ptr() as u64, kinds.as_ptr() as u64, kinds.len() as u64, indices.as_mut_ptr() as u64];
         // SAFETY: Value is a transparent word. The hook checks the kind

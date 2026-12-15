@@ -322,3 +322,149 @@ fn collector_hooks_respect_span_bounds_and_cleanup_order() {
     assert_eq!(head, addr);
     assert_eq!(slot[machine::native::BUMP_FREE_LINK as usize / 8], 88);
 }
+
+fn custom_source() -> String {
+    let policy = include_str!("../../examples/memory_policy.coil");
+    let start = policy.find("#[memory_strategy").unwrap();
+    let end = policy.find("#[allocator").unwrap();
+    format!("use mem::Strategy;\nuse mem::raw::{{load64, store64}};\nuse prelude::num::wrapping_add;\n{}", &policy[start..end])
+}
+
+#[test]
+fn managed_slots_call_configured_size_class_methods() {
+    use machine::{Heap, ObjInstance, Object};
+    let mut counters = [[0u64; 2]; 2];
+    let mut programs = Vec::new();
+    for pair in &mut counters {
+        let src = format!(r#"{}
+impl Batch {{
+    #[no_alloc]
+    pub static fn alloc_old(int table, int unused) -> int {{
+        store64(Batch::size, wrapping_add(load64(Batch::size), 1));
+        let head = wrapping_add(table, 8);
+        let addr = load64(head);
+        if addr != 0 {{
+            store64(head, load64(wrapping_add(addr, 8)));
+        }}
+        return addr;
+    }}
+
+    #[no_alloc]
+    pub static fn free(int table, int addr) -> int {{
+        let calls = wrapping_add(Batch::size, 8);
+        store64(calls, wrapping_add(load64(calls), 1));
+        let head = wrapping_add(table, 8);
+        store64(wrapping_add(addr, 8), load64(head));
+        store64(head, addr);
+        return 0;
+    }}
+}}
+#[allocator(Batch, size = {})]
+fn main() {{}}
+"#, custom_source(), pair.as_mut_ptr() as usize);
+        let bodies = configured_bodies(&src).expect("valid user hooks");
+        let entries = coil_native::strategy_entries(&bodies);
+        programs.push(std::sync::Arc::new(machine::native::NativeCode::new(entries, vec![])));
+    }
+    // Both counter arrays outlive both heaps and all calls. A policy-only
+    // cache key would send both heaps' events to the first array.
+    for code in programs {
+        let mut heap = Heap::default();
+        heap.set_nursery(false);
+        heap.set_strategy(&code);
+        let (o, _) = heap.alloc(ObjInstance::with_type_id_and_fields(5, 1), Object::Instance);
+        let addr = o.addr();
+        assert_eq!(heap.free_early(addr.into(), false, false, &|_| false), 1);
+        let (again, _) = heap.alloc(ObjInstance::with_type_id_and_fields(5, 1), Object::Instance);
+        assert_eq!(again.addr(), addr);
+    }
+    assert_eq!(counters, [[2, 1], [2, 1]]);
+}
+
+fn configured_bodies(src: &str) -> Option<Vec<compiler::native_mir::NativeBody>> {
+    compiler::native_mir::without_native_capture(|| {
+        compiler::native_mir::start_native_capture();
+        let mut pipeline = compiler::Pipeline::new();
+        let mut grants = compiler::HostGrants::deny_all();
+        grants.allow_memory.push(String::new());
+        pipeline.set_host_grants(grants);
+        let result = pipeline.compile_src(src);
+        let bodies = compiler::native_mir::take_native_capture();
+        result.ok().map(|_| bodies)
+    })
+}
+
+#[test]
+fn allocator_rejects_bad_signatures_and_unsafe_call_contexts() {
+    for method in [
+        "pub static fn free(int a, int b) -> int { return 0; }",
+        "#[no_alloc] pub static fn free(int a) -> int { return 0; }",
+        "#[no_alloc] pub static fn alloc_bytes(int a, int b) -> int { return 0; }",
+        "#[no_alloc] pub static fn stack(int a) -> int { return 0; }",
+        "#[no_alloc] pub static fn next_slot(int a, int b) -> int { return a + b; }",
+    ] {
+        let src = format!("{}\nimpl Batch {{ {method} }}\n#[allocator(Batch)]\nfn main() {{}}", custom_source());
+        assert!(configured_bodies(&src).is_none(), "{method}");
+    }
+}
+
+#[test]
+fn managed_nursery_uses_the_selected_bump_cursor() {
+    use machine::{Heap, ObjInstance, Object};
+    let mut calls = 0u64;
+    let src = format!(r#"{}
+impl Batch {{
+    #[no_alloc]
+    pub static fn alloc(int class, int slot, int size, int type_id) -> int {{
+        // Delegate accounting and the allocation to take_young.
+        return 0;
+    }}
+
+    #[no_alloc]
+    pub static fn take_young(int cursor, int slot) -> int {{
+        let at = load64(cursor);
+        let after = wrapping_add(at, slot);
+        if after > load64(wrapping_add(cursor, 8)) {{
+            return 0;
+        }}
+        store64(Batch::size, wrapping_add(load64(Batch::size), 1));
+        store64(cursor, after);
+        return at;
+    }}
+}}
+#[allocator(Batch, size = {})]
+fn main() {{}}
+"#, custom_source(), std::ptr::from_mut(&mut calls) as usize);
+    let bodies = configured_bodies(&src).expect("bump hooks");
+    let entries = coil_native::strategy_entries(&bodies);
+    let code = std::sync::Arc::new(machine::native::NativeCode::new(entries, vec![]));
+    let mut heap = Heap::default();
+    heap.set_nursery(true);
+    heap.set_strategy(&code);
+    for _ in 0..10 {
+        let (o, _) = heap.alloc(ObjInstance::with_type_id_and_fields(5, 1), Object::Instance);
+        assert!(heap.contains_addr(o.addr()));
+    }
+    // A refill provides the first slot. The next nine use the bump.
+    assert_eq!(calls, 9);
+}
+
+#[test]
+fn trace_pass_protects_shared_pinned_and_rooted_descendants() {
+    type Hook = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let n = common::SLAB_HOOKS.iter().position(|&s| s == "mem_slab::trace_pass").unwrap() + 3;
+    // SAFETY: reserved two-word slab call.
+    let trace = unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) };
+    let edges = [1u64, 1, 0, 2];
+    for flags in [0, 1, 3, 5, 9] {
+        let mut rows = [[flags, 0u64, 2, 0], [1, 2, 3, 0], [1, 3, 4, 0]];
+        let mut queue = [0u64; 3];
+        let graph = [rows.as_mut_ptr() as u64, edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
+        // SAFETY: all three edge ranges are in bounds and the queue has
+        // room for each row, including the case where no object survives.
+        let dead = unsafe { trace(std::ptr::null(), graph.as_ptr() as u64, 3) };
+        let expected: &[u64] = if flags == 1 { &[0, 1, 2] } else { &[2] };
+        assert_eq!(&queue[..dead as usize], expected);
+    }
+}

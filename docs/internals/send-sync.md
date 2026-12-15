@@ -234,7 +234,7 @@ changes while the buffer lives, so a loop loads it once.
 The plan (option B, step B2) keeps a heap per thread and lets threads name
 each other's objects instead of copying them. In place so far:
 
-- **Process-wide chunk directory** (B2.1, `machine/src/memory/slab.rs`,
+- **Process-wide chunk directory** (B2.1, `machine/src/memory/slab/mod.rs`,
   `mod global`). `Heap::publish` gives a heap an id (1 to 254) and puts each
   of its chunks, then and later, in one radix keyed by `addr >> 16`, each
   bucket two words `(id << 56) | chunk entry`, written by compare-and-swap.
@@ -293,7 +293,7 @@ each other's objects instead of copying them. In place so far:
   (`Heap::cow_reclaim`): every word that crossed carried an owner, so no
   other thread names it. A job's heap lives as long as the job, so a
   dropped heap gives its chunks and its directory levels back to a
-  bounded stock the next heap takes from (`slab.rs`, `mod reuse`),
+  bounded stock the next heap takes from (`slab/reuse.rs`),
   instead of an unmap and a fresh map per job.
 - **Heaps that outlive their thread** (`machine/src/memory/orphans.rs`).
   Each heap id counts its marked objects that are alive. A job whose heap

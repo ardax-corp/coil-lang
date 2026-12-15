@@ -122,6 +122,18 @@ impl BodyTable {
         false
     }
 
+    pub(crate) fn install_hook(&mut self, hook: &str, name: &str) -> Result<(), String> {
+        let find = |key: &str| self.bodies.iter().position(|f| f.name == key)
+            .ok_or_else(|| format!("missing allocator hook body `{key}`"));
+        let src = find(name)?;
+        let dst = find(hook)?;
+        let mut mir = self.bodies[src].mir.clone().ok_or_else(|| format!("cannot lower allocator hook `{name}`"))?;
+        crate::strategy::check_hook(&mir, hook)?;
+        mir.name = hook.to_owned();
+        self.bodies[dst].mir = Some(mir);
+        Ok(())
+    }
+
     pub fn funcs(&self) -> &[Body] {
         &self.bodies
     }

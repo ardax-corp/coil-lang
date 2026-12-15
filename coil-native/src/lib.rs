@@ -159,17 +159,15 @@ pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u3
 /// 7c): the pseudo entries [`jit`] gives a program
 /// (`machine::native::STRATEGY_ALLOC_PC`), compiled from the program's own
 /// hooks, so the runtime takes its young slots from the same Coil code as
-/// under native code. Append them onto the interpreter's entries. The hooks of
-/// a strategy are the same in every program of a process (their layout
-/// reads fold to this runtime's), so each strategy compiles once and its
-/// code stays for the rest of the process. Empty when it does not compile.
+/// under native code. Append them onto the interpreter's entries. Each
+/// distinct set of compiled hook bodies, including folded allocator fields,
+/// keeps its own entries for the life of the process. Empty on failure.
 pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
-    static ENTRIES: std::sync::Mutex<Vec<(String, Vec<NativeEntry>)>> = std::sync::Mutex::new(Vec::new());
+    static ENTRIES: std::sync::Mutex<Vec<(Vec<u8>, Vec<NativeEntry>)>> = std::sync::Mutex::new(Vec::new());
     let hooks: Vec<NativeBody> = bodies.iter().filter(|b| compiler::macros::is_memory_hook(&b.name)).cloned().collect();
-    // The strategy, by the `alloc` hook its program carries.
-    let mut key: Vec<&str> = hooks.iter().map(|b| b.name.as_str()).collect();
-    key.sort_unstable();
-    let key = key.join(",");
+    // Two classes can select the same policy with different bodies or
+    // folded settings. Never reuse their executable code by name alone.
+    let key = compiler::native_mir::archive::encode(&hooks, &Default::default(), &[]);
     let mut entries = ENTRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
         return entry.clone();
@@ -4707,7 +4705,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         cb_fn,
         cb,
         runtime_ffi: Default::default(),
-        strategy_ids: Default::default(),
+        strategy_ids: std::array::from_fn(|_| Default::default()),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
         // or counts: their "cold" paths run often enough that saving every
@@ -13898,7 +13896,7 @@ impl<'a> Lower<'a> {
                             common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, t, a[0], 0),
                             common::MEM_LOAD32_ID => self.b.ins().uload32(t, a[0], 0),
                             // Concurrent slab readers pair with the writer's publishing CAS.
-                            common::MEM_LOAD64_ID if matches!(hook.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish") =>
+                            common::MEM_LOAD64_ID if matches!(hook.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish" | "mem_slab::unlink_chunk") =>
                                 self.b.ins().atomic_load(types::I64, t, a[0]),
                             common::MEM_LOAD64_ID => self.b.ins().load(types::I64, t, a[0], 0),
                             common::MEM_STORE8_ID => {

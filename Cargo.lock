@@ -1350,6 +1350,7 @@ dependencies = [
  "allocator-api2",
  "coil-simd",
  "common",
+ "compiler",
  "corosensei",
  "crossbeam-deque",
  "getrandom 0.3.4",

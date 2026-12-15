@@ -611,11 +611,19 @@ fn build_coil_rt_once(coil_bin: &Path) -> PathBuf {
     cargo.args(&args);
     // A section per function, as `scripts/build_runtime.sh` builds it there:
     // the windows-gnu target has none.
+    let mut output = target_dir;
     if cfg!(all(windows, target_env = "gnu")) {
-        cargo.env("RUSTC_BOOTSTRAP", "1").env("RUSTFLAGS", "-Zfunction-sections=yes");
+        // An explicit target keeps RUSTFLAGS off host build scripts. The
+        // compiler linked into machine's slab builder overflows MinGW
+        // relocations when every function gets its own section.
+        let host = Command::new("rustc").args(["--print", "host-tuple"]).output().expect("rustc host");
+        assert!(host.status.success());
+        let triple = std::str::from_utf8(&host.stdout).unwrap().trim();
+        cargo.args(["--target", triple]).env("RUSTC_BOOTSTRAP", "1").env("RUSTFLAGS", "-Zfunction-sections=yes");
+        output.push(triple);
     }
     let status = cargo.status().expect("spawn cargo build -p coil-rt");
-    let lib = target_dir.join(&profile_dir).join("libcoil.a");
+    let lib = output.join(&profile_dir).join("libcoil.a");
     assert!(status.success() && lib.is_file(), "libcoil.a missing at {}", lib.display());
     lib
 }

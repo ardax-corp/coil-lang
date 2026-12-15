@@ -31,3 +31,8 @@ corosensei = "0.3.4"
 libc = "0.2"
 # The test stand-in for the native engine's call stubs (`ffi::stub`).
 libffi = "5.1.1"
+
+[build-dependencies]
+# Compile the embedded slab for heaps that predate a loaded program.
+compiler = { path = "../compiler" }
+common = { path = "../common" }

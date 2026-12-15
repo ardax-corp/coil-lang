@@ -48,17 +48,54 @@ and no entry-point attribute it prints `one` from the field's default.
   `allow = ["policy"]` passes the selection and grant separately.
   At a debugger stop, `info memory` reports the class, key and policy.
 
+### Optional low-level hooks
+
+In an inherent `impl Batch`, define a method as
+`#[no_alloc] pub static fn`. All arguments and results are `int` words
+except the result of `free_stack`, which returns unit. The selected
+class replaces the corresponding built-in entry before MIR capture.
+Unspecified entries keep the built-in implementation. Only a trusted
+module granted memory access may supply these methods.
+
+| Method and arguments | Contract |
+| --- | --- |
+| `alloc(class, slot, size, type_id)` | Inline allocation. Return a counted slot or zero for the runtime path. Preserve the accounting and finalizer checks in `mem_rc.coil`. |
+| `take_young(cursor, slot)` | Take an uncounted slot from a nursery cursor. The caller accounts for it. Zero requests a refill. |
+| `refill(class, slot)` | Move a spare chunk into use and return its first slot. |
+| `free_young(head, addr)` | Link a poisoned nursery slot to its class. Return zero. |
+| `alloc_old(table, unused)`, `free(table, addr)` | Pop or link a slot of one size class. A zero allocation requests a new page. Release returns zero. |
+| `next_slot(record, out)`, `scan(segment, request)` | Start a chunk walk or classify empty pages within the supplied budgets. Preserve the output layouts in `mem_slab.coil`. |
+| `alloc_bytes(size, align)`, `realloc_bytes(addr, sizes)`, `free_bytes(addr, size)` | Implement all three. Sizes include the ownership prefix. Resize receives the old and new sizes in adjacent words. Return zero on allocation failure and keep the original live on failed resize. Release returns zero. |
+| `stack(size)`, `free_stack(addr, size)` | Implement both for native stacks. Include the low guard page, keep it inaccessible, and release the entire mapping. |
+
+Use raw loads, stores, bit operations, comparisons and wrapping arithmetic.
+The compiler folds references to the selected class's literal integer and
+boolean fields in these methods. Hooks run outside the ordinary call frame.
+They cannot access runtime statics, allocate managed objects or call
+arbitrary functions. Byte hooks may use `mem::host` or the buffer mapping
+provider. Stack hooks use `mem::os`. See the
+[host buffer example](../../tests/mem/custom_bytes.coil).
+
+Cursor, table and scratch addresses are borrowed only during a call.
+Never keep them in a field. A returned slot must belong to the requested
+class and be writable for its entire size. Keep the header and free-link
+layout compatible with the other hooks. Buffers and stacks can outlive
+the allocating thread. Their release methods must work on another thread.
+Raw hook implementations can corrupt the heap if they violate these
+contracts. The compiler checks signatures and operations, and cannot
+prove pointer validity.
+
 ## Where each operation runs
 
 | Operation | Coil | Runtime and platform |
 | --- | --- | --- |
 | Allocation | Embedded strategies bump young and region cursors. Slab hooks refill, carve and reuse slots. | Rust maintains heap ownership, object layouts, headers, limits and safepoints. The OS or host supplies mappings. |
 | Release | Counting handles ordinary count operations, eligible young strings, plain enums and small plain instances. | Rust handles other releases, shared owners, weak handles, finalizers and drops. |
-| Slabs | Embedded hooks update chunk directories, stock, free lists, region cursors, remote queues and span walks. | Rust coordinates mapping lifetime, publication, heap transfer and fallback paths for bootstrap or missing hooks. |
+| Slabs | Embedded hooks update chunk directories, stock, free lists, region cursors, remote queues and span walks. | Rust coordinates mapping lifetime, synchronization and heap transfer. Bootstrap uses the same Coil slab compiled at build time. |
 | Buffers | Coil hooks decide when to grow, copy and release storage. | Rust retains the owner, supplies size classes and mappings, and manages scratch data. |
 | Stacks | Native Coil hooks request guard pages and release mappings. | Rust switches stacks via corosensei and handles platform protection and fallback stacks. |
-| Counting cycles | Coil subtracts internal edges and traces live candidates. | Rust enumerates candidates and roots, runs finalizers, rechecks the graph and reclaims slots. |
-| MarkSweep | The policy selects tracing. | Rust scans stacks and registers, marks objects and sweeps. |
+| Counting cycles | Coil selects cyclic seeds, subtracts internal edges, traces live candidates and schedules drops. | Rust supplies typed edges, atomic counts and host roots, calls drops and destroys payloads. |
+| MarkSweep | Coil scans pinned native stack ranges, traces local edges and selects unreachable slots. | Rust captures registers, suspends fibers, resolves typed references and releases resources. |
 
 Native execution compiles the hooks. Native MIR execution and debugging
 use JIT entries for the strategy. Compile-time evaluation and WASI can
@@ -96,7 +133,7 @@ under `Arena` and `MarkSweep` the immortal count for every kind but a resource, 
 touches it, and under `MarkSweep` the `TRACED` byte too, which tells the sweep it is the
 collector's to free.
 
-**Runtime.** The slab (`memory/slab.rs`, "The allocator" below) is shared by every strategy. The
+**Runtime.** The slab (`memory/slab/mod.rs`, "The allocator" below) is shared by every strategy. The
 counting strategy is `memory/counting/` (`rc.rs` counts, `cycles.rs` and `collector.rs` the cycle
 collector); the arena's regions are `memory/region.rs`; the tracing collector is
 `memory/tracing.rs` over `conservative.rs`. `collect.rs` runs the program's collector
@@ -121,6 +158,15 @@ object the collector never frees (a counted resource, a constant, an object shar
 heap or pinned for C), and from conservative words, then sweep the traced objects left unmarked:
 what they hold of counted objects is given back first, so a resource only garbage held is dropped
 right after (`memory/tracing.rs`). Each heap collects its own chunks only.
+
+The runtime assigns each local object an index. It snapshots its traced,
+shared, pinned and root flags and a range of child indices. Edges into
+other heaps stay outside this table. `mem_slab::trace_pass` marks roots
+before enqueueing them, follows each marked row once, then reuses the
+queue to return unreachable indices in slab order. The snapshot requires
+scratch space linear in local objects and edges. The runtime discards
+the graph before running resource drops. Debug builds compare the marks
+to an independent walk before freeing any slot.
 
 The conservative words (`machine/src/conservative.rs`, decision 6) are the callee-saved registers
 spilled where the host call that collects was entered (`from_here`), every word of the running
@@ -331,7 +377,7 @@ If more actions are due on this second pass, Coil defers reclamation
 until the next collection. Otherwise Rust releases outgoing references,
 clears weak handles and destroys typed payloads. Coil links the recycled
 slots into nursery (`free_young`) or old-space (`free`) lists. Heaps
-without the hooks use Rust fallbacks. Debug builds compare trial deletion
+without program hooks use the build-time Coil entries. Debug builds compare trial deletion
 and live propagation with the reference pass row by row.
 
 Counting uses explicit roots and frame ownership information.
@@ -363,7 +409,15 @@ on `gc::collect`. A program with no cyclic class pays nothing.
 
 ## The allocator
 
-`machine/src/memory/slab.rs`: 64 KiB chunks per `(slot size, align)` class, free lists per class,
+The first heap can exist before a program is loaded. `machine/build.rs`
+compiles the embedded `mem_slab.coil` using the host compiler. It lowers
+the restricted MIR to Rust for the target toolchain, including WASI.
+The runtime uses these entries for bootstrap and for individual entries
+missing from an older program. The build fails if a required body is
+absent or uses unsupported instructions. Both this code and the embedded
+interpreter share the raw memory and page service interface.
+
+`machine/src/memory/slab/mod.rs` holds the host-side records for 64 KiB chunks per `(slot size, align)` class, free lists per class,
 and a 4096-entry recent-chunk cache for address lookups (`find_object_by_addr`). Most objects are
 bump-allocated in *young* chunks (instances, payload enums, tuples, arrays, closures); native code
 allocates and frees there inline (`memory/inline.rs` describes the layout native code reads). A
@@ -375,12 +429,12 @@ A young class's chunks in use and its spare chunks are lists linked through the 
 records, headed in the class's cursor (`Bump::used`, `Bump::spare`). When a class's chunk and freed
 slots are spent, the runtime calls the slab's `refill`, written in Coil (`mem_slab.coil`, compiled
 as the strategy entry `coil_strategy_refill`): it moves the next spare chunk to the used list and
-points the cursor at it; with none spare the runtime adds one first. Engines without native code
-(compile-time code, wasm32) run its Rust twin (`Slab::young_refill`). `memory-in-coil.md`, step 9,
-moves the rest of the slab the same way.
+points the cursor at it. With none spare the runtime adds one first. Compile-time evaluation
+and WASI can interpret the reserved Coil body. If an entry is missing, the runtime uses
+the build-time version of that body.
 
 A dropped heap (a finished job's, or an orphan once it is reaped) gives its chunks and its chunk
-directory's levels back to a bounded process-wide stock (`mod reuse` in `slab.rs`: 256 chunks,
+directory's levels back to a bounded process-wide stock (`slab/reuse.rs`: 256 chunks,
 32 levels), which the next heap takes from before it maps new ones. A heap that took job heaps
 over gives its empty chunks to the same stock (a retired chunk leaves its table's directories and
 slot walk for good). A job's heap lives only as
