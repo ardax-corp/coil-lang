@@ -1382,6 +1382,14 @@ impl Checker {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[int()], unit_ty())
             }
+            "mem_release_tree" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int()], unit_ty())
+            }
+            "mem_release_word" => {
+                self.gate_raw_memory(range.clone());
+                Ty::fun(&[int(), int()], unit_ty())
+            }
             "mem_layout" => {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[int()], int())

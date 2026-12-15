@@ -185,8 +185,48 @@ pub mod layout {
     /// (one per young size class, laid out as the nursery's): what a
     /// region's code bumps (step 4c).
     pub const HEAP_REGION_BUMPS: i64 = 17;
+    /// Byte offsets in a heap of its free gate (non-zero while a last
+    /// owner may be freed in place) and of the flag a free sets
+    /// (`docs/internals/memory-in-coil.md`, step 8).
+    pub const HEAP_FREE_GATE: i64 = 18;
+    pub const HEAP_FREED_EARLY: i64 = 19;
+    /// The bits of an object's header word a freed slot keeps.
+    pub const HEADER_KEEP: i64 = 20;
+    /// A header word's bits a free in place reads (the kind, the flags of
+    /// a weak target and of a shared object, the young generation) and
+    /// their value for a young string no weak handle names.
+    pub const STRING_HEADER_MASK: i64 = 21;
+    pub const STRING_HEADER_WANT: i64 = 22;
+    /// A young string: its nursery class, the bytes the heap counts for it,
+    /// the byte offset and values of its storage's tag (inline bytes or a
+    /// view of a shared buffer), and a view's buffer pointer, the bytes it
+    /// counts and the offset of the buffer's reference count.
+    pub const STRING_CLASS: i64 = 23;
+    pub const STRING_SIZE: i64 = 24;
+    pub const STRING_TAG_AT: i64 = 25;
+    pub const STRING_INLINE_TAG: i64 = 26;
+    pub const STRING_SHARED_TAG: i64 = 27;
+    pub const STRING_BUF_AT: i64 = 28;
+    pub const STRING_ACCOUNTED_AT: i64 = 29;
+    pub const STRING_REFS_AT: i64 = 30;
+    /// [`STRING_HEADER_MASK`]'s bits of a young enum no weak handle names.
+    pub const ENUM_HEADER_WANT: i64 = 31;
+    /// Byte offset of an enum's type (non-zero for a type with a `drop`).
+    pub const ENUM_TYPE_ID_AT: i64 = 32;
+    /// A product object's store (an enum's payload, an instance's
+    /// fields): the offset and inline value of its tag, the offsets of
+    /// its slot count, its packed word kinds and its first slot.
+    pub const STORE_TAG_AT: i64 = 33;
+    pub const STORE_INLINE_TAG: i64 = 34;
+    pub const STORE_LEN_AT: i64 = 35;
+    pub const STORE_KINDS_AT: i64 = 36;
+    pub const STORE_SLOTS_AT: i64 = 37;
+    /// A young enum with an inline payload: its nursery class and the
+    /// bytes the heap counts for it.
+    pub const ENUM_CLASS: i64 = 38;
+    pub const ENUM_SIZE: i64 = 39;
     /// The number of entries.
-    pub const ENTRIES: i64 = 18;
+    pub const ENTRIES: i64 = 40;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -208,5 +248,27 @@ pub mod layout {
         "BUMP_BYTES",
         "BUMP_FREE_LINK",
         "HEAP_REGION_BUMPS",
+        "HEAP_FREE_GATE",
+        "HEAP_FREED_EARLY",
+        "HEADER_KEEP",
+        "STRING_HEADER_MASK",
+        "STRING_HEADER_WANT",
+        "STRING_CLASS",
+        "STRING_SIZE",
+        "STRING_TAG_AT",
+        "STRING_INLINE_TAG",
+        "STRING_SHARED_TAG",
+        "STRING_BUF_AT",
+        "STRING_ACCOUNTED_AT",
+        "STRING_REFS_AT",
+        "ENUM_HEADER_WANT",
+        "ENUM_TYPE_ID_AT",
+        "STORE_TAG_AT",
+        "STORE_INLINE_TAG",
+        "STORE_LEN_AT",
+        "STORE_KINDS_AT",
+        "STORE_SLOTS_AT",
+        "ENUM_CLASS",
+        "ENUM_SIZE",
     ];
 }

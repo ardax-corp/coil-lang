@@ -708,6 +708,18 @@ host_natives! {
     293 "mem_os_protect" (3) RAW_WRITE, NO_CAP, LEAF => MEM_OS_PROTECT_ID, MEM_OS_PROTECT_NATIVE;
     /// `mem::os::page_size()` (archive 8.68): the OS's page size.
     294 "mem_os_page_size" (0) PURE, NO_CAP, LEAF => MEM_OS_PAGE_SIZE_ID, MEM_OS_PAGE_SIZE_NATIVE;
+    /// `mem::counting::release_word(word, typed)` (archive 8.69): the
+    /// runtime's release of `word`'s object, for what a strategy's Coil
+    /// release does not free itself (`docs/internals/memory-in-coil.md`,
+    /// step 8): `typed` 0 loses an owner of any word, 1 takes the last
+    /// owner of a typed object word (a slot start whose count read 1).
+    295 "mem_release_word" (2) HEAP_R, NO_CAP => MEM_RELEASE_WORD_ID, MEM_RELEASE_WORD_NATIVE;
+    /// `mem::counting::release_tree(word)` (archive 8.69): release the
+    /// young enum `word` names, whose last owner let go, and each enum its
+    /// words held the last owner of: native code calls the strategy's
+    /// `tree` hook, compiled out of line; elsewhere the runtime releases
+    /// it as `release_word(word, 1)` does.
+    296 "mem_release_tree" (1) HEAP_R, NO_CAP => MEM_RELEASE_TREE_ID, MEM_RELEASE_TREE_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -851,7 +863,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 295);
+    assert!(HOST_NATIVES.len() == 297);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

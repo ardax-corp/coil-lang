@@ -210,6 +210,31 @@ pub fn host_mem_os_page_size(_heap: &mut Heap, _args: &[Value]) -> Value {
     Value::from(crate::os_pages::page_size() as i64)
 }
 
+/// `release_word(word, typed)`: the runtime's release of `word`'s object
+/// (step 8 of `docs/internals/memory-in-coil.md`): `typed` 0 loses an
+/// owner, 1 takes the last owner of a typed object word.
+pub fn host_mem_release_word(heap: &mut Heap, args: &[Value]) -> Value {
+    let word = args.first().copied().unwrap_or_default();
+    if args.get(1).is_some_and(|t| t.as_int() == 1) {
+        heap.rc_drop_typed(word);
+    } else {
+        heap.rc_drop(word);
+    }
+    unit()
+}
+
+/// HostInvoke wiring for `mem::counting::release_word` (8.69), after
+/// `mem::os`.
+pub const RELEASE_WORD_WIRING: &[(&str, usize, crate::HostValueFn)] =
+    &[(common::MEM_RELEASE_WORD_NATIVE, 2, host_mem_release_word), (common::MEM_RELEASE_TREE_NATIVE, 1, host_mem_release_tree)];
+
+/// `release_tree(word)`: off native code, the runtime's release of a last
+/// owner ([`host_mem_release_word`]'s typed one).
+pub fn host_mem_release_tree(heap: &mut Heap, args: &[Value]) -> Value {
+    heap.rc_drop_typed(args.first().copied().unwrap_or_default());
+    unit()
+}
+
 /// HostInvoke wiring for `mem::os` (8.68), after the strategy natives.
 pub const OS_PAGES_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::MEM_OS_MAP_NATIVE, 1, host_mem_os_map),
