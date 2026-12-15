@@ -1137,10 +1137,12 @@ struct Plan {
     /// The counting hooks written in Coil (`mem_rc::retain`, `release`,
     /// `alloc`; memory strategies step 3): each count change of a word
     /// that is an object or null, and each young object native code makes,
-    /// is their body emitted in place ([`Lower::emit_hook`]).
+    /// is their body emitted in place ([`Lower::emit_hook`]); `last`, a
+    /// last owner's release, is compiled once as `coil_rc_last`
+    /// ([`define_rc_last`]).
     /// The program carries them; bodies that carry none (a hand-built
     /// test's) take [`embedded_hooks`].
-    hooks: [MirFunc; 3],
+    hooks: [MirFunc; 5],
     /// The count of an object native code makes in place, before a frame
     /// counts it: zero, or the immortal count under a strategy that counts
     /// only resource objects (the arena), which native code never makes in
@@ -1181,7 +1183,7 @@ fn define_all<M: Module>(
     if let Some(cb) = &ids.cb {
         define_callbacks(module, cb, recorder.as_deref_mut())?;
     }
-    define_rc_last(module, &ids, recorder.as_deref_mut())?;
+    define_rc_last(module, &ids, plan, recorder.as_deref_mut())?;
     define_strategy_entries(module, &ids, plan, recorder.as_deref_mut())?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
@@ -2074,9 +2076,9 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
         compiler::macros::MEM_ARENA_HOOKS.map(hook),
         compiler::macros::MEM_RC_HOOKS.map(hook),
     ) {
-        ([Some(retain), Some(release), Some(alloc)], ..) => ([retain, release, alloc], true, true),
-        (_, [Some(retain), Some(release), Some(alloc)], _) => ([retain, release, alloc], true, false),
-        (.., [Some(retain), Some(release), Some(alloc)]) => ([retain, release, alloc], false, false),
+        ([Some(retain), Some(release), Some(alloc), Some(last), Some(tree)], ..) => ([retain, release, alloc, last, tree], true, true),
+        (_, [Some(retain), Some(release), Some(alloc), Some(last), Some(tree)], _) => ([retain, release, alloc, last, tree], true, false),
+        (.., [Some(retain), Some(release), Some(alloc), Some(last), Some(tree)]) => ([retain, release, alloc, last, tree], false, false),
         _ => (embedded_hooks().clone(), false, false),
     };
     // Under the arena the objects native code makes are born immortal: no
@@ -2096,12 +2098,17 @@ const RETAIN: usize = 0;
 const RELEASE: usize = 1;
 /// [`Plan::hooks`]' young allocation hook.
 const ALLOC: usize = 2;
+/// [`Plan::hooks`]' last owner's release, compiled out of line
+/// ([`define_rc_last`]).
+const LAST: usize = 3;
+/// [`Plan::hooks`]' young enum tree release, compiled out of line too.
+const TREE: usize = 4;
 
 /// The embedded counting hooks (`mem_rc`), compiled once, for bodies that
 /// carry none: a program's compile keeps them (memory strategies, step 3),
 /// a hand-built body has none.
-fn embedded_hooks() -> &'static [MirFunc; 3] {
-    static HOOKS: std::sync::OnceLock<[MirFunc; 3]> = std::sync::OnceLock::new();
+fn embedded_hooks() -> &'static [MirFunc; 5] {
+    static HOOKS: std::sync::OnceLock<[MirFunc; 5]> = std::sync::OnceLock::new();
     HOOKS.get_or_init(|| {
         let bodies = compiler::native_mir::without_native_capture(|| {
             compiler::native_mir::start_native_capture();
@@ -3654,6 +3661,8 @@ struct Ids {
     rc: FuncId,
     /// A decrement's last owner ([`define_rc_last`]), generated per module.
     rc_last: FuncId,
+    /// A young enum tree's release ([`define_rc_last`]'s `tree` hook).
+    rc_tree: FuncId,
     /// `coil_native_index` and `coil_native_store_index` behind calls that
     /// clobber no register ([`define_quiet_helpers`]), generated per module.
     quiet_index: FuncId,
@@ -4508,6 +4517,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let cow_index = module.declare_function("coil_native_cow_index", Linkage::Import, &s3).map_err(e)?;
     let rc = module.declare_function("coil_native_rc", Linkage::Import, &s3).map_err(e)?;
     let rc_last = module.declare_function("coil_rc_last", Linkage::Local, &s2).map_err(e)?;
+    let rc_tree = module.declare_function("coil_rc_tree", Linkage::Local, &s2).map_err(e)?;
     let quiet = |n: usize| {
         let mut sig = Signature::new(CallConv::PreserveAll);
         sig.params.extend((0..n).map(|_| AbiParam::new(types::I64)));
@@ -4591,6 +4601,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         cow_index,
         rc,
         rc_last,
+        rc_tree,
         quiet_index,
         quiet_store_index,
         rc_reuse,
@@ -4875,108 +4886,48 @@ fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, re
 }
 
 /// Define the module's `coil_rc_last(ctx, word)`, which an inline
-/// decrement calls when it reads the last owner of a typed object word: a
-/// young string that no weak handle names, held
-/// inline or as a view of a buffer some other string still holds, is freed
-/// here, in generated code, when the heap's free gate is open
-/// (`machine::native::string_free`): it drops its hold on the buffer, the
-/// header is poisoned, the counters are taken down and the slot goes on the
-/// string class's nursery free list. Anything else, and a view that held
-/// its buffer's last reference, goes to the runtime (`coil_native_rc`, flag
-/// three: a slot start, no slot search). Returns `0`.
-fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, recorder: Option<&mut image::Recorder>) -> Result<(), String> {
-    use machine::native::{BUMP_BYTES, BUMP_FREE, BUMP_FREE_LINK, COUNTS_ALLOC_BYTES, COUNTS_LIVE_COUNT, NATIVE_CTX_ALLOC_BUMPS, NATIVE_CTX_ALLOC_COUNTS};
+/// decrement calls when it reads the last owner of an object word: the
+/// strategy's `last` hook ([`Plan::hooks`], `mem_rc::last` under the
+/// counting strategy), compiled from Coil as a function of its own
+/// (`docs/internals/memory-in-coil.md`, step 8). It frees what it can in
+/// place and hands the rest to the runtime (`coil_native_rc`). Returns `0`.
+/// And `coil_rc_tree(ctx, object)`, the `tree` hook a last owner's young
+/// enum goes to, apart so that `last` saves no registers for its loop.
+fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
+    for (id, which) in [(ids.rc_last, LAST), (ids.rc_tree, TREE)] {
     let mut sig = module.make_signature();
     sig.params.extend([AbiParam::new(types::I64), AbiParam::new(types::I64)]);
     sig.returns.push(AbiParam::new(types::I64));
     ctx.func.signature = sig;
-    let rc = module.declare_func_in_func(ids.rc, &mut ctx.func);
-    let t = MemFlagsData::trusted();
-    let sf = machine::native::string_free();
-    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-    let entry = b.create_block();
-    b.append_block_params_for_function_params(entry);
-    let (gated, header, tagged, view_test, view, kept_buf, last_buf, free, call) =
-        (b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block());
-    b.append_block_param(free, types::I64);
-    b.switch_to_block(entry);
-    let (c_ctx, s) = (b.block_params(entry)[0], b.block_params(entry)[1]);
-    let o = b.ins().band_imm_u(s, !1i64);
-    // At zero already (a count the runtime keeps): the runtime's.
-    let c = b.ins().uload32(t, o, machine::HEADER_COUNT_OFFSET);
-    let one = b.ins().icmp_imm_s(IntCC::Equal, c, 1);
-    b.ins().brif(one, gated, &[], call, &[]);
-    b.switch_to_block(gated);
-    let heap = b.ins().load(types::I64, t, c_ctx, NATIVE_CTX_HEAP);
-    let gate = b.ins().uload8(types::I64, t, heap, machine::HEAP_FREE_GATE_OFFSET);
-    b.ins().brif(gate, header, &[], call, &[]);
-    b.switch_to_block(header);
-    let h = b.ins().load(types::I64, t, o, 0);
-    let bits = b.ins().band_imm_u(h, sf.header_mask as i64);
-    let plain = b.ins().icmp_imm_s(IntCC::Equal, bits, sf.header_want as i64);
-    b.ins().brif(plain, tagged, &[], call, &[]);
-    b.switch_to_block(tagged);
-    let tag = b.ins().uload8(types::I64, t, o, sf.tag_at as i32);
-    let is_inline = b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sf.inline_tag));
-    let no_bytes = b.ins().iconst(types::I64, 0);
-    b.ins().brif(is_inline, free, &[no_bytes.into()], view_test, &[]);
-    b.switch_to_block(view_test);
-    let is_view = b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(sf.shared_tag));
-    b.ins().brif(is_view, view, &[], call, &[]);
-    // A view lets go of its buffer as `SharedBuf`'s drop does; when it held
-    // the last reference, it takes it back (no other holder can see it) and
-    // the runtime frees both.
-    b.switch_to_block(view);
-    let buf = b.ins().load(types::I64, t, o, sf.buf_at as i32);
-    let refs = b.ins().iadd_imm_s(buf, i64::from(sf.refs_at));
-    let one = b.ins().iconst(types::I64, 1);
-    let was = b.ins().atomic_rmw(types::I64, t, AtomicRmwOp::Sub, refs, one);
-    let last = b.ins().icmp_imm_s(IntCC::Equal, was, 1);
-    b.ins().brif(last, last_buf, &[], kept_buf, &[]);
-    b.set_cold_block(last_buf);
-    b.switch_to_block(last_buf);
-    b.ins().atomic_rmw(types::I64, t, AtomicRmwOp::Add, refs, one);
-    b.ins().jump(call, &[]);
-    b.switch_to_block(kept_buf);
-    let accounted = b.ins().uload32(t, o, sf.accounted_at as i32);
-    b.ins().jump(free, &[accounted.into()]);
-    b.switch_to_block(free);
-    let accounted = b.block_params(free)[0];
-    let kept = b.ins().band_imm_u(h, sf.header_keep as i64);
-    b.ins().store(t, kept, o, 0);
-    let counts = b.ins().load(types::I64, t, c_ctx, NATIVE_CTX_ALLOC_COUNTS);
-    let bytes = b.ins().load(types::I64, t, counts, COUNTS_ALLOC_BYTES);
-    let bytes = b.ins().isub(bytes, accounted);
-    let bytes = b.ins().iadd_imm_s(bytes, -i64::from(sf.size));
-    b.ins().store(t, bytes, counts, COUNTS_ALLOC_BYTES);
-    let live = b.ins().load(types::I64, t, counts, COUNTS_LIVE_COUNT);
-    let live = b.ins().iadd_imm_s(live, -1);
-    b.ins().store(t, live, counts, COUNTS_LIVE_COUNT);
-    let bumps = b.ins().load(types::I64, t, c_ctx, NATIVE_CTX_ALLOC_BUMPS);
-    let cursor = b.ins().iadd_imm_s(bumps, i64::from(sf.class) * i64::from(BUMP_BYTES));
-    let head = b.ins().load(types::I64, t, cursor, BUMP_FREE);
-    b.ins().store(t, head, o, BUMP_FREE_LINK);
-    b.ins().store(t, o, cursor, BUMP_FREE);
-    let yes = b.ins().iconst(types::I8, 1);
-    b.ins().store(t, yes, heap, machine::HEAP_FREED_EARLY_OFFSET);
-    let zero = b.ins().iconst(types::I64, 0);
-    b.ins().return_(&[zero]);
-    b.set_cold_block(call);
-    b.switch_to_block(call);
-    let typed = b.ins().iconst(types::I64, 3);
-    b.ins().call(rc, &[c_ctx, s, typed]);
-    let zero = b.ins().iconst(types::I64, 0);
-    b.ins().return_(&[zero]);
-    b.seal_all_blocks();
-    b.finalize(fcfg);
-    module.define_function(ids.rc_last, &mut ctx).map_err(|e| format!("cranelift rc_last: {e:?}"))?;
-    if let (Some(r), Some(func)) = (recorder, image::Func::of(ids.rc_last, &ctx)) {
+    let hook = &plan.hooks[which];
+    {
+        let mut sites = Vec::new();
+        let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, hook);
+        let entry_block = lower.b.current_block().expect("entry block");
+        let params = lower.b.block_params(entry_block).to_vec();
+        // The hook reads its context from `ctx` itself: it calls no body,
+        // so the pinned register stays the caller's.
+        lower.ctx = params[0];
+        lower.pinned = false;
+        lower.emit_hook_with(which, &[(params[1], None)], None);
+        let zero = lower.b.ins().iconst(types::I64, 0);
+        lower.b.ins().return_(&[zero]);
+        // Nothing bails in a hook: the bail block only returns.
+        lower.b.switch_to_block(lower.bail);
+        let zero = lower.b.ins().iconst(types::I64, 0);
+        lower.b.ins().return_(&[zero]);
+        lower.b.seal_all_blocks();
+        lower.b.finalize(fcfg);
+    }
+    module.define_function(id, &mut ctx).map_err(|e| format!("cranelift {}: {e:?}", hook.name))?;
+    if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
         r.add(func);
     }
     module.clear_context(&mut ctx);
+    }
     Ok(())
 }
 
@@ -5305,6 +5256,7 @@ struct Lower<'a> {
     cow_index: FuncRef,
     rc: FuncRef,
     rc_last: FuncRef,
+    rc_tree: FuncRef,
     /// [`Ids::quiet_index`] and [`Ids::quiet_store_index`].
     quiet_index: FuncRef,
     quiet_store_index: FuncRef,
@@ -5576,6 +5528,7 @@ impl<'a> Lower<'a> {
         let cow_index = module.declare_func_in_func(ids.cow_index, func);
         let rc = module.declare_func_in_func(ids.rc, func);
         let rc_last = module.declare_func_in_func(ids.rc_last, func);
+        let rc_tree = module.declare_func_in_func(ids.rc_tree, func);
         let quiet_index = module.declare_func_in_func(ids.quiet_index, func);
         let quiet_store_index = module.declare_func_in_func(ids.quiet_store_index, func);
         let rc_reuse = module.declare_func_in_func(ids.rc_reuse, func);
@@ -5691,6 +5644,7 @@ impl<'a> Lower<'a> {
             cow_index,
             rc,
             rc_last,
+            rc_tree,
             rc_reuse,
             quiet_index,
             quiet_store_index,
@@ -13547,7 +13501,7 @@ impl<'a> Lower<'a> {
             }
         }
         self.b.ins().jump(blocks[&hook.entry], &[]);
-        let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID || id == common::MEM_REGION_REFILL_ID || (common::MEM_OS_MAP_ID..common::MEM_OS_PAGE_SIZE_ID).contains(&id);
+        let slow = |id: u16| id == common::MEM_COUNT_SHARED_ID || id == common::MEM_RELEASE_LAST_ID || id == common::MEM_RELEASE_WORD_ID || id == common::MEM_RELEASE_TREE_ID || id == common::MEM_REGION_REFILL_ID || (common::MEM_OS_MAP_ID..common::MEM_OS_PAGE_SIZE_ID).contains(&id);
         for bb in &hook.blocks {
             let block = blocks[&bb.id];
             if bb.insts.iter().any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if slow(*native_id))) {
@@ -13709,6 +13663,28 @@ impl<'a> Lower<'a> {
                                 self.b.ins().call(self.rc_last, &[cx, a[0]]);
                                 unit(self)
                             }
+                            common::MEM_RELEASE_TREE_ID => {
+                                let cx = self.cx();
+                                self.b.ins().call(self.rc_tree, &[cx, a[0]]);
+                                unit(self)
+                            }
+                            // The runtime's release: `typed` 1 is
+                            // `coil_native_rc`'s three (a slot start at its
+                            // last owner), 0 its plain decrement.
+                            common::MEM_RELEASE_WORD_ID => {
+                                let cx = self.cx();
+                                let how = match known.get(&args[1]) {
+                                    Some(1) => self.b.ins().iconst(types::I64, 3),
+                                    Some(_) => self.b.ins().iconst(types::I64, 1),
+                                    None => {
+                                        let typed = self.b.ins().ishl_imm_u(a[1], 1);
+                                        self.b.ins().bor_imm_u(typed, 1)
+                                    }
+                                };
+                                self.b.ins().call(self.rc, &[cx, a[0], how]);
+                                unit(self)
+                            }
+                            common::MEM_FETCH_ADD64_ID => self.b.ins().atomic_rmw(types::I64, t, AtomicRmwOp::Add, a[0], a[1]),
                             // A region's next chunk and OS pages: the
                             // runtime's host call, on the words in a stack
                             // slot.
