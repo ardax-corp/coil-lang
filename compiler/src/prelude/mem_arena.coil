@@ -25,6 +25,7 @@ use mem::counting::counters;
 use mem::counting::bumps;
 use prelude::num::{wrapping_add, wrapping_mul};
 use mem::raw::store64;
+use mem::counting::release_word;
 
 #[no_alloc]
 fn retain(int s) {
@@ -131,4 +132,18 @@ fn alloc(int class, int slot, int size, int type_id) -> int {
         wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
     );
     return at;
+}
+
+// The last owner of object word `s` let go: the runtime releases it (only
+// resource objects are counted here, and none is freed in place).
+#[no_alloc]
+fn last(int s) {
+    release_word(s, 1);
+}
+
+// A young enum tree's release: the runtime's (never reached here: `last`
+// hands nothing to it).
+#[no_alloc]
+fn tree(int o) {
+    release_word(o, 1);
 }

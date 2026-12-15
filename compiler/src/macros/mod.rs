@@ -81,8 +81,10 @@ pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", 
 pub const MEM_RC_MODULE: &str = "mem_rc";
 
 /// The bodies of [`MEM_RC_MODULE`] native code emits: an increment's hook,
-/// a decrement's, then a young object's allocation.
-pub const MEM_RC_HOOKS: [&str; 3] = ["mem_rc::retain", "mem_rc::release", "mem_rc::alloc"];
+/// a decrement's, then a young object's allocation, and the last owner's
+/// release and its young enum tree's, which native code calls out of
+/// line.
+pub const MEM_RC_HOOKS: [&str; 5] = ["mem_rc::retain", "mem_rc::release", "mem_rc::alloc", "mem_rc::last", "mem_rc::tree"];
 
 /// Module path of the arena strategy's inline hooks (step 4a): the
 /// counting strategy's `retain` and `release`, and an `alloc` that only
@@ -91,7 +93,7 @@ pub const MEM_ARENA_MODULE: &str = "mem_arena";
 
 /// The bodies of [`MEM_ARENA_MODULE`] native code emits, as
 /// [`MEM_RC_HOOKS`].
-pub const MEM_ARENA_HOOKS: [&str; 3] = ["mem_arena::retain", "mem_arena::release", "mem_arena::alloc"];
+pub const MEM_ARENA_HOOKS: [&str; 5] = ["mem_arena::retain", "mem_arena::release", "mem_arena::alloc", "mem_arena::last", "mem_arena::tree"];
 
 /// Module path of the tracing collector's inline hooks (step 5a): the
 /// arena's, under a name of their own, so native code that emits them
@@ -99,7 +101,7 @@ pub const MEM_ARENA_HOOKS: [&str; 3] = ["mem_arena::retain", "mem_arena::release
 pub const MEM_GC_MODULE: &str = "mem_gc";
 
 /// The bodies of [`MEM_GC_MODULE`] native code emits, as [`MEM_RC_HOOKS`].
-pub const MEM_GC_HOOKS: [&str; 3] = ["mem_gc::retain", "mem_gc::release", "mem_gc::alloc"];
+pub const MEM_GC_HOOKS: [&str; 5] = ["mem_gc::retain", "mem_gc::release", "mem_gc::alloc", "mem_gc::last", "mem_gc::tree"];
 
 /// Module path of a region's allocation hook (step 4c): native code emits
 /// its `alloc` for the body of a `#[memory(Arena)] region { }` in a
@@ -113,7 +115,7 @@ pub const MEM_REGION_ALLOC: &str = "mem_region::alloc";
 /// counting strategy's but under the arena. A strategy that counts
 /// nothing emits no count change and allocates through the counting
 /// strategy's `alloc`.
-pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 3] {
+pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 5] {
     match memory {
         common::MemoryStrategy::Arena => MEM_ARENA_HOOKS,
         common::MemoryStrategy::MarkSweep => MEM_GC_HOOKS,
