@@ -83,7 +83,10 @@ pub struct TestOptions {
     /// What runs the compiled code (`--engine`).
     pub engine: Engine,
     /// `--cell`: the name of this run's configuration, which selects the
-    /// `// @xfail` header lines that apply ([`known_failure`]).
+    /// `// @xfail` and `// @skip` header lines that apply
+    /// ([`known_failure`], [`skipped_in`]). A comma-separated list names a
+    /// cell that is several at once (`rc-check,memory-gc`): every name's
+    /// lines apply.
     pub cell: Option<String>,
 }
 
@@ -412,11 +415,17 @@ pub fn skipped_in(src: &str, cell: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// [`skipped_in`] for `path` in this run's `--cell`.
+/// The names in this run's `--cell` (one, or a comma-separated list).
+fn cell_names(options: &TestOptions) -> impl Iterator<Item = &str> {
+    options.cell.as_deref().into_iter().flat_map(|c| c.split(',')).map(str::trim).filter(|c| !c.is_empty())
+}
+
+/// [`skipped_in`] for `path` in this run's `--cell`: the first of its names
+/// that skips the file.
 fn cell_skip(options: &TestOptions, path: &Path) -> Option<Result<String, String>> {
-    let cell = options.cell.as_deref()?;
+    options.cell.as_ref()?;
     let src = std::fs::read_to_string(path).ok()?;
-    skipped_in(&src, cell).transpose()
+    cell_names(options).find_map(|cell| skipped_in(&src, cell).transpose())
 }
 
 /// The stdout a `fn main()`-only file declares on the `// @output` line of
@@ -769,9 +778,10 @@ fn finish_file(run: &Run<'_>, file: PendingFile, result: &mut SuiteResult) -> us
     if skipped {
         result.skipped += 1;
     }
-    let known = run.options.cell.as_deref().filter(|_| !skipped && !is_compile_fail(&file.path)).and_then(|cell| {
+    let known = run.options.cell.as_deref().filter(|_| !skipped && !is_compile_fail(&file.path)).and_then(|_| {
         let src = std::fs::read_to_string(&file.path).unwrap_or_default();
-        known_failure(&src, cell).map(|why| why.map(|why| (cell, why))).transpose()
+        cell_names(run.options)
+            .find_map(|cell| known_failure(&src, cell).map(|why| why.map(|why| (cell, why))).transpose())
     });
     let mut xfail = None;
     match known {

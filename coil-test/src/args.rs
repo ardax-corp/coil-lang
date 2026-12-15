@@ -121,8 +121,10 @@ struct TestCli {
     #[arg(long, value_name = "native|mir", value_parser = Engine::parse)]
     engine: Option<Engine>,
     /// Name this run's configuration: a file whose header lists it
-    /// (`// @xfail NAME #issue`) must fail, and fails the run if it passes
-    #[arg(long, value_name = "NAME")]
+    /// (`// @xfail NAME #issue`) must fail, and fails the run if it passes;
+    /// `// @skip NAME <why>` keeps a file out. A comma-separated list
+    /// (`rc-check,memory-gc`) applies every name's lines
+    #[arg(long, value_name = "NAME[,NAME]")]
     cell: Option<String>,
     /// Test files and directories (default: ./tests)
     #[arg(value_name = "PATH")]
