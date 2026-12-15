@@ -46,8 +46,8 @@ impl Candidates {
         i
     }
 
-    /// The compiler and standalone heaps can run before a strategy is
-    /// loaded. Keep a reference pass for those heaps and debug cross-checks.
+    /// Independent oracle for debug builds only.
+    #[cfg(debug_assertions)]
     fn fallback(rows: &mut [Row], edges: &[u64]) {
         for &child in edges {
             rows[child as usize].trial -= 1;
@@ -72,10 +72,8 @@ impl Candidates {
     }
 
     fn classify(&mut self, heap: &Heap) {
-        let Some(pass) = heap.slab_code().and_then(|code| code.strategy().cycle_pass) else {
-            Self::fallback(&mut self.rows, &self.edges);
-            return;
-        };
+        let pass = heap.slab_code().and_then(|code| code.strategy().cycle_pass)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_pass));
         #[cfg(debug_assertions)]
         let mut reference = self.rows.clone();
         let mut queue = vec![0u64; self.rows.len()];
@@ -121,31 +119,17 @@ impl Heap {
         self.counting.cyclic_types[word] |= 1 << (type_id % 64);
     }
 
-    /// Whether `obj` may be in a cycle that only its own objects own: an
-    /// instance of a class [`Self::register_cyclic_type`] named.
-    fn cycle_start(&self, obj: Object) -> bool {
-        match obj {
-            Object::Instance(gc) => {
-                let t = gc.as_ref().type_id as usize;
-                self.counting.cyclic_types.get(t / 64).is_some_and(|w| w & (1 << (t % 64)) != 0)
-            }
-            _ => false,
-        }
-    }
-
     // Snapshot typed headers in bounded batches. Rust must use the
     // object's count accessor, which handles shared atomic counters.
     fn cycle_seeds(&self) -> impl Iterator<Item = Object> + '_ {
-        let hook = self.slab_code().and_then(|code| code.strategy().cycle_seeds);
+        let select = self.slab_code().and_then(|code| code.strategy().cycle_seeds)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_seeds));
         let mut objects = self.objects();
         let mut batch = Vec::new();
         let mut rows = Vec::new();
         let mut selected = 0;
         let mut next = 0;
         std::iter::from_fn(move || {
-            let Some(select) = hook else {
-                return objects.find(|&o| self.cycle_start(o));
-            };
             while next == selected {
                 batch.clear();
                 rows.clear();

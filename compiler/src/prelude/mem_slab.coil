@@ -714,3 +714,55 @@ fn free_young(int head, int addr) -> int {
     store64(head, addr);
     return 0;
 }
+
+// Runtime allocations whose count and size are accounted for by the
+// caller. Consume the cursor before reusing a poisoned slot.
+#[no_alloc]
+fn take_young(int cursor, int slot) -> int {
+    let next = wrapping_add(cursor, LAYOUT_BUMP_NEXT);
+    let at = load64(next);
+    let after = wrapping_add(at, slot);
+    if after <= load64(wrapping_add(cursor, LAYOUT_BUMP_END)) {
+        store64(next, after);
+        return at;
+    }
+    let head = wrapping_add(cursor, LAYOUT_BUMP_FREE);
+    let ptr = load64(head);
+    if ptr != 0 {
+        store64(head, load64(wrapping_add(ptr, LAYOUT_BUMP_FREE_LINK)));
+    }
+    return ptr;
+}
+
+// A zero tag clears both candidates during table teardown. Retirement
+// removes only the named mapping, keeping the other tag in the low half.
+#[no_alloc]
+fn unlink_chunk(int root, int request) -> int {
+    let start = load64(request);
+    let tag = load64(wrapping_add(request, 8));
+    let bucket = start & -65536;
+    while bucket < wrapping_add(start, 65536) {
+        let upper = bucket >> 32;
+        if upper >= 65536 || upper < 0 {
+            return 0;
+        }
+        let leaf = load64(wrapping_add(root, upper << 3));
+        if leaf != 0 {
+            let at = wrapping_add(leaf, (bucket >> 13) & 524280);
+            let pair = load64(at);
+            let low = pair & 4294967295;
+            let high = (pair >> 32) & 4294967295;
+            let left = pair;
+            if tag == 0 {
+                left = 0;
+            } else if low == tag {
+                left = high;
+            } else if high == tag {
+                left = low;
+            }
+            let _ = cas64(at, pair, left);
+        }
+        bucket = wrapping_add(bucket, 65536);
+    }
+    return 0;
+}

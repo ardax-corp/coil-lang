@@ -127,12 +127,6 @@ impl ChunkDir {
         }
     }
 
-    fn split(addr: u64) -> Option<(usize, usize)> {
-        let key = addr >> 16;
-        let hi = (key >> DIR_BITS) as usize;
-        (hi < DIR_LEN).then_some((hi, (key as usize) & (DIR_LEN - 1)))
-    }
-
     /// A zeroed level: one a dropped heap gave back ([`reuse`]), else
     /// mapped as a chunk is (fresh pages, resident once touched). Through
     /// the allocator, a heap made after another was dropped (a job's, B2.4)
@@ -142,114 +136,20 @@ impl ChunkDir {
         reuse::take(reuse::Kind::Level, stock).unwrap_or_else(|| map_chunk(reuse::LEVEL)).cast()
     }
 
-    /// Take the entries [`Self::insert`] made for the chunk at `start` out
-    /// again, so the levels go back zeroed ([`Self::drop`]).
-    fn clear(&self, start: u64) {
+    // Teardown can outlive the program. Use the embedded Coil operation
+    // when the owning program no longer has a table of entries.
+    fn unlink(&self, start: u64, tag: u64, hook: Option<SlabFn>) {
         let root = self.root.load(Ordering::Acquire);
         if root.is_null() {
             return;
         }
-        let mut key_addr = start & !0xffff;
-        while key_addr < start + CHUNK as u64 {
-            let Some((hi, lo)) = Self::split(key_addr) else {
-                return;
-            };
-            let leaf = unsafe { &(*root)[hi] }.load(Ordering::Acquire);
-            if !leaf.is_null() {
-                unsafe { &(*leaf)[lo] }.store(0, Ordering::Relaxed);
-            }
-            key_addr += 1 << 16;
-        }
+        let args = [start, tag];
+        let unlink = hook.unwrap_or(SlabFn::Native(crate::native::bootstrap::unlink_chunk));
+        // SAFETY: the single writer owns the directory. All published
+        // leaves stay mapped until recycle and bucket updates are atomic.
+        unsafe { unlink.call(std::ptr::null(), root as u64, args.as_ptr() as u64) };
     }
 
-    /// Take chunk `index`, at `start`, out again, leaving the other chunk
-    /// a bucket may hold ([`Slab::retire`]). Single writer.
-    fn remove(&self, start: u64, index: usize) {
-        let root = self.root.load(Ordering::Acquire);
-        if root.is_null() {
-            return;
-        }
-        let tag = index as u64 + 1;
-        let mut key_addr = start & !0xffff;
-        while key_addr < start + CHUNK as u64 {
-            let Some((hi, lo)) = Self::split(key_addr) else {
-                return;
-            };
-            let leaf = unsafe { &(*root)[hi] }.load(Ordering::Acquire);
-            if !leaf.is_null() {
-                let entry = unsafe { &(*leaf)[lo] };
-                let cur = entry.load(Ordering::Relaxed);
-                let (low, high) = (cur & 0xffff_ffff, cur >> 32);
-                // The other chunk stays, in the low half where an insert
-                // looks first.
-                let left = if low == tag {
-                    high
-                } else if high == tag {
-                    low
-                } else {
-                    cur
-                };
-                entry.store(left, Ordering::Release);
-            }
-            key_addr += 1 << 16;
-        }
-    }
-
-    /// Single writer, like [`ChunkTable::push`].
-    fn insert(&self, start: u64, index: usize) {
-        let mut root = self.root.load(Ordering::Acquire);
-        if root.is_null() {
-            root = Self::zeroed(None);
-            self.root.store(root, Ordering::Release);
-        }
-        let tag = index as u64 + 1;
-        let mut key_addr = start & !0xffff;
-        while key_addr < start + CHUNK as u64 {
-            let Some((hi, lo)) = Self::split(key_addr) else {
-                return;
-            };
-            let slot = unsafe { &(*root)[hi] };
-            let mut leaf = slot.load(Ordering::Acquire);
-            if leaf.is_null() {
-                leaf = Self::zeroed(None);
-                // SAFETY: single writer; `leaves` is only read by `Drop`.
-                unsafe { (*self.leaves.get()).push((hi, leaf)) };
-                slot.store(leaf, Ordering::Release);
-            }
-            let entry = unsafe { &(*leaf)[lo] };
-            let cur = entry.load(Ordering::Relaxed);
-            let packed = if cur & 0xffff_ffff == 0 {
-                cur | tag
-            } else {
-                debug_assert!(cur >> 32 == 0, "more than two chunks in one 64 KiB bucket");
-                cur | (tag << 32)
-            };
-            entry.store(packed, Ordering::Release);
-            key_addr += 1 << 16;
-        }
-    }
-
-    /// Candidate chunk indices for `addr` (at most two).
-    fn candidates(&self, addr: u64) -> [usize; 2] {
-        let none = [usize::MAX; 2];
-        let root = self.root.load(Ordering::Acquire);
-        let Some((hi, lo)) = Self::split(addr) else {
-            return none;
-        };
-        if root.is_null() {
-            return none;
-        }
-        let leaf = unsafe { &(*root)[hi] }.load(Ordering::Acquire);
-        if leaf.is_null() {
-            return none;
-        }
-        let e = unsafe { &(*leaf)[lo] }.load(Ordering::Acquire);
-        let at = |t: u64| if t == 0 { usize::MAX } else { t as usize - 1 };
-        [at(e & 0xffff_ffff), at(e >> 32)]
-    }
-}
-
-impl ChunkDir {
     fn recycle(&mut self, stock: Option<SlabFn>) {
         let root = self.root.load(Ordering::Relaxed);
         if root.is_null() {
@@ -381,44 +281,26 @@ impl ChunkTable {
     }
 
     /// Single writer (caller holds the heap alloc lock when shared).
-    fn push(&mut self, mut c: Chunk) {
+    fn push(&mut self, c: Chunk) {
         let i = self.len.load(Ordering::Relaxed) as usize;
-        let (k, off) = Self::seg_of(i);
+        let (k, _) = Self::seg_of(i);
         assert!(k < SEGS, "gc slab chunk table full");
-        if let Some(add) = self.code.as_ref().and_then(|code| code.strategy().add_chunk) {
-            let mut request = Append { record: c, leaves: [0; 2] };
-            // SAFETY: this is the table's only writer. The compiled hook
-            // initializes one record and publishes it before any directory
-            // entry. The request belongs to this call only.
-            let record = unsafe { add.call(services(self.code.as_ref().and_then(|code| code.strategy().stock)).as_ptr(), std::ptr::from_mut(self) as u64, std::ptr::from_mut(&mut request) as u64) };
-            for slot in request.leaves.into_iter().filter(|&s| s != 0) {
-                let hi = slot as usize - 1;
-                let root = self.dir.root.load(Ordering::Acquire);
-                // SAFETY: add_chunk just installed this leaf.
-                let leaf = unsafe { &(*root)[hi] }.load(Ordering::Acquire);
-                self.dir.leaves.get_mut().push((hi, leaf));
-            }
-            if self.published != 0 {
-                // SAFETY: the published table record never moves.
-                global::insert(self.published, unsafe { &*(record as *const Chunk) }, self.code.as_ref().and_then(|code| code.strategy().publish));
-            }
-            return;
+        let add = self.code.as_ref().and_then(|code| code.strategy().add_chunk).unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::add_chunk));
+        let mut request = Append { record: c, leaves: [0; 2] };
+        // SAFETY: this is the table's only writer. The compiled hook
+        // initializes one record and publishes it before any directory
+        // entry. The request belongs to this call only.
+        let record = unsafe { add.call(services(self.code.as_ref().and_then(|code| code.strategy().stock)).as_ptr(), std::ptr::from_mut(self) as u64, std::ptr::from_mut(&mut request) as u64) };
+        for slot in request.leaves.into_iter().filter(|&s| s != 0) {
+            let hi = slot as usize - 1;
+            let root = self.dir.root.load(Ordering::Acquire);
+            // SAFETY: add_chunk just installed this leaf.
+            let leaf = unsafe { &(*root)[hi] }.load(Ordering::Acquire);
+            self.dir.leaves.get_mut().push((hi, leaf));
         }
-        c.index = i as u64;
-        let mut seg = self.segs[k].load(Ordering::Relaxed);
-        if seg.is_null() {
-            seg = map_chunk(Self::seg_layout(k).size()).cast::<Chunk>();
-            self.segs[k].store(seg, Ordering::Release);
-        }
-        let start = c.ptr as u64;
-        unsafe { seg.add(off).write(c) };
-        self.lo.fetch_min(start, Ordering::Release);
-        self.hi.fetch_max(start + CHUNK as u64, Ordering::Release);
-        self.len.store((i + 1) as u64, Ordering::Release);
-        self.dir.insert(start, i);
         if self.published != 0 {
-            // SAFETY: written above, and segments never move.
-            global::insert(self.published, unsafe { &*seg.add(off) }, None);
+            // SAFETY: the published table record never moves.
+            global::insert(self.published, unsafe { &*(record as *const Chunk) }, self.code.as_ref().and_then(|code| code.strategy().publish));
         }
     }
 
@@ -439,24 +321,17 @@ impl ChunkTable {
     /// Index of the chunk containing `addr` (the miss path of every
     /// heap-pointer probe): two directory loads, then a range check.
     fn position(&self, addr: u64) -> Option<usize> {
-        if let Some(find) = self.code.as_ref().and_then(|code| code.strategy().chunk_of) {
-            // SAFETY: the entry reads this stable table with atomic loads.
-            let tag = unsafe { find.call(std::ptr::null(), std::ptr::from_ref(self) as u64, addr) };
-            return (tag as usize).checked_sub(1);
-        }
-        self.dir.candidates(addr).into_iter().find(|&i| {
-            self.get(i).is_some_and(|c| {
-                let start = c.ptr as u64;
-                addr >= start && addr < start + CHUNK as u64
-            })
-        })
+        let find = self.code.as_ref().and_then(|code| code.strategy().chunk_of).unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::chunk_of));
+        // SAFETY: the entry reads this stable table with atomic loads.
+        let tag = unsafe { find.call(std::ptr::null(), std::ptr::from_ref(self) as u64, addr) };
+        (tag as usize).checked_sub(1)
     }
 }
 
 impl Drop for ChunkTable {
     fn drop(&mut self) {
         for c in self.segments().flatten() {
-            self.dir.clear(c.ptr as u64);
+            self.dir.unlink(c.ptr as u64, 0, None);
         }
         self.dir.recycle(self.code.as_ref().and_then(|code| code.strategy().stock));
         for (k, seg) in self.segs.iter().enumerate() {
@@ -469,18 +344,16 @@ impl Drop for ChunkTable {
 }
 
 /// A FIFO of addresses under its owner's lock. Native queues keep their
-/// program alive through the last page unmap. The interpreter keeps the
-/// same insertion order without exposing its storage to native code.
+/// program alive through the last page unmap.
 pub(super) struct WordQueue {
     code: Option<std::sync::Arc<crate::native::NativeCode>>,
     pages: [u64; 2],
     len: usize,
-    fallback: Vec<u64>,
 }
 
 impl WordQueue {
     pub(super) const fn new() -> Self {
-        Self { code: None, pages: [0; 2], len: 0, fallback: Vec::new() }
+        Self { code: None, pages: [0; 2], len: 0 }
     }
 
     pub(super) fn set_code(&mut self, code: Option<&std::sync::Arc<crate::native::NativeCode>>) {
@@ -493,29 +366,23 @@ impl WordQueue {
     }
 
     pub(super) fn push(&mut self, addr: u64) {
-        if let Some(enqueue) = self.code.as_ref().and_then(|code| code.strategy().enqueue) {
-            // SAFETY: this queue owns both endpoints and all linked pages.
-            unsafe { enqueue.call(services(None).as_ptr(), self.pages.as_mut_ptr() as u64, addr) };
-        } else {
-            self.fallback.push(addr);
-        }
+        let enqueue = self.code.as_ref().and_then(|code| code.strategy().enqueue).unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::enqueue));
+        // SAFETY: this queue owns both endpoints and all linked pages.
+        unsafe { enqueue.call(services(None).as_ptr(), self.pages.as_mut_ptr() as u64, addr) };
         self.len += 1;
     }
 
     pub(super) fn take(&mut self) -> Vec<u64> {
         let n = std::mem::take(&mut self.len);
         if n == 0 { return Vec::new(); }
-        if let Some(drain) = self.code.as_ref().and_then(|code| code.strategy().drain) {
-            let mut out = vec![0u64; n];
-            let start = out.as_mut_ptr() as u64;
-            // SAFETY: one output word per push. The queue is exclusive
-            // until the hook has reset its endpoints and freed every page.
-            let end = unsafe { drain.call(services(None).as_ptr(), self.pages.as_mut_ptr() as u64, start) };
-            assert_eq!(end - start, n as u64 * 8);
-            out
-        } else {
-            std::mem::take(&mut self.fallback)
-        }
+        let drain = self.code.as_ref().and_then(|code| code.strategy().drain).unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::drain));
+        let mut out = vec![0u64; n];
+        let start = out.as_mut_ptr() as u64;
+        // SAFETY: one output word per push. The queue is exclusive
+        // until the hook has reset its endpoints and freed every page.
+        let end = unsafe { drain.call(services(None).as_ptr(), self.pages.as_mut_ptr() as u64, start) };
+        assert_eq!(end - start, n as u64 * 8);
+        out
     }
 
     pub(super) fn len(&self) -> usize {
@@ -551,238 +418,7 @@ const _: () = assert!(MAX_HEAPS == 4096); // mem_slab::heap_id
 /// words: [`Slab`]'s drop takes its chunks out of the directory before it
 /// unmaps them, but a lookup already past the directory would read freed
 /// memory. Today only the frozen arena publishes, and it is never dropped.
-mod global {
-    use super::{CHUNK, Chunk, DIR_LEN, DirLeafPair, HeapId, Layout, MAX_HEAPS, PageMeta};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-
-    static ROOT: [AtomicPtr<DirLeafPair>; DIR_LEN] = [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_LEN];
-    /// Set once any heap publishes, so a program that never shares pays one
-    /// load on a lookup miss.
-    static ANY: AtomicBool = AtomicBool::new(false);
-    /// Heap ids in use, `1..MAX_HEAPS` (0: unpublished).
-    static IDS: Mutex<[bool; MAX_HEAPS]> = Mutex::new([false; MAX_HEAPS]);
-    /// Per heap id: the objects another thread took the last owner of,
-    /// for the owning heap to free ([`super::remote_free`]). The lists
-    /// allocate their first page on the first handover.
-    static REMOTE_DUE: [AtomicBool; MAX_HEAPS] = [const { AtomicBool::new(false) }; MAX_HEAPS];
-    static REMOTE_LIST: [Mutex<super::WordQueue>; MAX_HEAPS] = [const { Mutex::new(super::WordQueue::new()) }; MAX_HEAPS];
-
-    pub(super) fn remote_list(id: HeapId) -> &'static Mutex<super::WordQueue> {
-        &REMOTE_LIST[id as usize]
-    }
-
-    /// `[lo, hi)` of every published chunk ever: a cheap reject that only
-    /// grows. Native code's object test reads it too
-    /// ([`super::published_span`]).
-    #[repr(C)]
-    pub(super) struct Span {
-        pub(super) lo: AtomicU64,
-        pub(super) hi: AtomicU64,
-    }
-    pub(super) static SPAN: Span = Span { lo: AtomicU64::new(u64::MAX), hi: AtomicU64::new(0) };
-
-    /// A chunk entry's address bits; the heap id sits above them.
-    const PTR_BITS: u32 = 48;
-    const PTR_MASK: u64 = (1 << PTR_BITS) - 1;
-
-    pub(super) fn alloc_id(hook: Option<super::SlabFn>) -> HeapId {
-        let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reserve) = hook {
-            // SAFETY: the id lock covers all 4096 bytes, and the hook
-            // sets only a previously unused id to true.
-            let id = unsafe { reserve.call(std::ptr::null(), ids.as_mut_ptr() as u64, 0) };
-            assert_ne!(id, 0, "no free heap id");
-            return id as HeapId;
-        }
-        let Some(id) = (1..MAX_HEAPS).find(|&i| !ids[i]) else {
-            panic!("more than {} thread heaps hold values that are still alive", MAX_HEAPS - 1);
-        };
-        ids[id] = true;
-        id as HeapId
-    }
-
-    pub(super) fn free_id(id: HeapId, hook: Option<super::SlabFn>) {
-        XLIVE[id as usize].store(0, Ordering::Release);
-        ORPHANED[id as usize].store(false, Ordering::Release);
-        *remote_list(id).lock().unwrap_or_else(|e| e.into_inner()) = super::WordQueue::new();
-        REMOTE_DUE[id as usize].store(false, Ordering::Release);
-        let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(release) = hook {
-            // SAFETY: release a valid reserved id under the same lock.
-            unsafe { release.call(std::ptr::null(), ids.as_mut_ptr() as u64, u64::from(id)) };
-        } else {
-            ids[id as usize] = false;
-        }
-    }
-
-    pub(super) fn remote_push(id: HeapId, addr: u64) {
-        remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).push(addr);
-        REMOTE_DUE[id as usize].store(true, Ordering::Release);
-        if ORPHANED[id as usize].load(Ordering::Acquire) {
-            ORPHAN_DUE.store(true, Ordering::Release);
-        }
-    }
-
-    /// Per heap id: how many of its objects other heaps may name
-    /// ([`super::super::FLAG_XHEAP`]) are alive. A heap whose thread ends
-    /// with some still alive outlives it as an orphan.
-    static XLIVE: [AtomicU64; MAX_HEAPS] = [const { AtomicU64::new(0) }; MAX_HEAPS];
-    /// Per heap id: its thread ended and it lives on as an orphan.
-    static ORPHANED: [AtomicBool; MAX_HEAPS] = [const { AtomicBool::new(false) }; MAX_HEAPS];
-    /// Some orphan has objects to free ([`remote_push`]).
-    static ORPHAN_DUE: AtomicBool = AtomicBool::new(false);
-
-    pub(super) fn xlive_add(id: HeapId, n: u64) {
-        XLIVE[id as usize].fetch_add(n, Ordering::AcqRel);
-    }
-
-    pub(super) fn xlive_sub(id: HeapId) {
-        XLIVE[id as usize].fetch_sub(1, Ordering::AcqRel);
-    }
-
-    pub(super) fn xlive(id: HeapId) -> u64 {
-        XLIVE[id as usize].load(Ordering::Acquire)
-    }
-
-    pub(super) fn set_orphaned(id: HeapId, on: bool) {
-        ORPHANED[id as usize].store(on, Ordering::Release);
-        if on && remote_due(id) {
-            ORPHAN_DUE.store(true, Ordering::Release);
-        }
-    }
-
-    pub(super) fn orphan_due() -> bool {
-        ORPHAN_DUE.load(Ordering::Acquire)
-    }
-
-    pub(super) fn take_orphan_due() -> bool {
-        ORPHAN_DUE.load(Ordering::Acquire) && ORPHAN_DUE.swap(false, Ordering::AcqRel)
-    }
-
-    pub(super) fn remote_due(id: HeapId) -> bool {
-        id != 0 && REMOTE_DUE[id as usize].load(Ordering::Acquire)
-    }
-
-    pub(super) fn remote_take(id: HeapId) -> Vec<u64> {
-        REMOTE_DUE[id as usize].store(false, Ordering::Release);
-        remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-
-    fn split(addr: u64) -> Option<(usize, usize)> {
-        let key = addr >> 16;
-        let hi = (key >> super::DIR_BITS) as usize;
-        (hi < DIR_LEN).then_some((hi, (key as usize) & (DIR_LEN - 1)))
-    }
-
-    fn leaf(hi: usize, create: bool) -> *mut DirLeafPair {
-        let slot = &ROOT[hi];
-        let leaf = slot.load(Ordering::Acquire);
-        if !leaf.is_null() || !create {
-            return leaf;
-        }
-        let layout = Layout::new::<DirLeafPair>();
-        // SAFETY: a zeroed array of atomics is all empty buckets.
-        let fresh = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<DirLeafPair>();
-        if fresh.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        match slot.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => fresh,
-            Err(won) => {
-                unsafe { std::alloc::dealloc(fresh.cast(), layout) };
-                won
-            }
-        }
-    }
-
-    /// The buckets a chunk at `start` covers (one or two).
-    fn buckets(start: u64) -> impl Iterator<Item = (usize, usize)> {
-        let first = start & !0xffff;
-        (0..2u64).map(move |k| first + (k << 16)).filter(move |&b| b < start + CHUNK as u64).filter_map(split)
-    }
-
-    pub(super) fn insert(id: HeapId, chunk: &Chunk, hook: Option<super::SlabFn>) {
-        let start = chunk.ptr as u64;
-        let entry = std::ptr::from_ref(chunk) as u64;
-        assert!(entry <= PTR_MASK, "a chunk entry above the directory's address bits");
-        let word = (u64::from(id) << PTR_BITS) | entry;
-        for (hi, lo) in buckets(start) {
-            let leaf = leaf(hi, true);
-            // SAFETY: leaves are never freed.
-            let pair = unsafe { &(*leaf)[lo] };
-            let placed = if let Some(publish) = hook {
-                // SAFETY: both entries are atomic and live permanently.
-                unsafe { publish.call(std::ptr::null(), pair.as_ptr() as u64, word) != 0 }
-            } else {
-                pair.iter().any(|e| e.compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire).is_ok())
-            };
-            assert!(placed, "more than two published chunks in one 64 KiB bucket");
-        }
-        SPAN.lo.fetch_min(start, Ordering::AcqRel);
-        SPAN.hi.fetch_max(start + CHUNK as u64, Ordering::AcqRel);
-        ANY.store(true, Ordering::Release);
-    }
-
-    pub(super) fn remove(chunk: &Chunk, hook: Option<super::SlabFn>) {
-        let entry = std::ptr::from_ref(chunk) as u64 & PTR_MASK;
-        for (hi, lo) in buckets(chunk.ptr as u64) {
-            let leaf = leaf(hi, false);
-            if leaf.is_null() {
-                continue;
-            }
-            let pair = unsafe { &(*leaf)[lo] };
-            if let Some(remove) = hook {
-                // SAFETY: the untagged pointer removes only the matching entry.
-                unsafe { remove.call(std::ptr::null(), pair.as_ptr() as u64, entry) };
-                continue;
-            }
-            for e in pair {
-                let cur = e.load(Ordering::Acquire);
-                if cur & PTR_MASK == entry {
-                    let _ = e.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn may_contain(addr: u64) -> bool {
-        ANY.load(Ordering::Acquire) && addr >= SPAN.lo.load(Ordering::Acquire) && addr < SPAN.hi.load(Ordering::Acquire)
-    }
-
-    /// The id of the published heap with an object slot at `addr`.
-    pub(super) fn owner_of_slot(addr: u64) -> Option<HeapId> {
-        if !may_contain(addr) {
-            return None;
-        }
-        let (hi, lo) = split(addr)?;
-        let leaf = leaf(hi, false);
-        if leaf.is_null() {
-            return None;
-        }
-        let pair = unsafe { &(*leaf)[lo] };
-        pair.iter().find_map(|e| {
-            let w = e.load(Ordering::Acquire);
-            if w == 0 {
-                return None;
-            }
-            // SAFETY: a published chunk's entry lives while its slab does
-            // (see the module note).
-            let c = unsafe { &*((w & PTR_MASK) as *const Chunk) };
-            let start = c.ptr as u64;
-            (addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start)).then_some((w >> PTR_BITS) as HeapId)
-        })
-    }
-
-    /// Whether offset `off` of a chunk with `meta` starts a whole slot.
-    pub(super) fn slot_at(meta: &PageMeta, off: u64) -> bool {
-        let off = off as u32;
-        off >= meta.first_off
-            && meta.is_slot_offset(off - meta.first_off)
-            && (off as usize) + (meta.slot_size as usize) <= CHUNK
-    }
-}
+mod global;
 
 /// One process-wide directory bucket: two `(heap id, chunk)` words.
 type DirLeafPair = [[AtomicU64; 2]; DIR_LEN];
@@ -858,14 +494,6 @@ impl FreeClass {
         unsafe { ((addr + FREE_LINK) as *mut u64).write_unaligned(next) };
     }
 
-    fn prepend(&mut self, head: u64) {
-        if head == 0 { return }
-        let mut tail = head;
-        while Self::next(tail) != 0 { tail = Self::next(tail); }
-        Self::link(tail, self.head);
-        self.head = head;
-    }
-
     fn retain(&mut self, keep: impl Fn(u64) -> bool) {
         let mut at = self.head;
         let mut prev = 0;
@@ -907,31 +535,14 @@ impl OldSpace {
 
     fn class(&mut self, key: (u32, u32), hook: Option<crate::native::SlabFn>) -> &mut FreeClass {
         let packed = u64::from(key.0) | (u64::from(key.1) << 32);
-        if let Some(find) = hook {
-            // SAFETY: exclusive table, and the compiled entry returns
-            // the matching record inside it or zero if it is full.
-            let ptr = unsafe { find.call(std::ptr::null(), std::ptr::from_mut(self) as u64, packed) };
-            if ptr == 0 {
-                return self.overflow.get_or_insert_with(|| Box::new(Self::new())).class(key, hook);
-            }
-            return unsafe { &mut *(ptr as *mut FreeClass) };
-        }
-        let n = self.len as usize;
-        let small = small_index(key);
-        let found = match small {
-            Some(i) => (self.small[i] as usize).checked_sub(1),
-            None => self.classes[..n].iter().position(|c| c.key == packed),
-        };
-        if let Some(i) = found {
-            return &mut self.classes[i];
-        }
-        if n == self.classes.len() {
+        let find = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::old_class));
+        // SAFETY: exclusive table, and the compiled entry returns
+        // the matching record inside it or zero if it is full.
+        let ptr = unsafe { find.call(std::ptr::null(), std::ptr::from_mut(self) as u64, packed) };
+        if ptr == 0 {
             return self.overflow.get_or_insert_with(|| Box::new(Self::new())).class(key, hook);
         }
-        self.classes[n].key = packed;
-        self.len += 1;
-        if let Some(i) = small { self.small[i] = self.len as u8; }
-        &mut self.classes[n]
+        unsafe { &mut *(ptr as *mut FreeClass) }
     }
 }
 
@@ -1176,7 +787,7 @@ impl Slab {
             if id != 0 {
                 global::remove(c, other.hooks().publish);
             }
-            other.chunks.dir.clear(c.ptr as u64);
+            other.chunks.dir.unlink(c.ptr as u64, 0, None);
             at.push(self.chunks.len());
             self.chunks.push(Chunk::new(c.ptr, PageMeta::new(c.meta.slot_size, c.meta.slot_align, c.meta.first_off)));
         }
@@ -1193,12 +804,9 @@ impl Slab {
             for class in &old.classes[..old.len as usize] {
                 let hook = self.hooks().absorb;
                 let dst = self.class_mut(class.unpack());
-                if let Some(absorb) = hook {
-                    // SAFETY: the source has transferred all these slots to us.
-                    unsafe { absorb.call(std::ptr::null(), std::ptr::from_mut(dst) as u64, class.head) };
-                } else {
-                    dst.prepend(class.head);
-                }
+                let absorb = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::absorb));
+                // SAFETY: the source has transferred all these slots to us.
+                unsafe { absorb.call(std::ptr::null(), std::ptr::from_mut(dst) as u64, class.head) };
             }
             group = old.overflow.as_deref();
         }
@@ -1278,20 +886,10 @@ impl Slab {
     pub fn alloc_young_fast(&mut self, layout: Layout) -> Option<NonNull<u8>> {
         let (slot_size, _) = slot_dims(layout);
         let cursor = self.young_cursor(Self::class_of(layout))?;
-        let bump = &mut self.bumps[cursor];
-        if bump.next + slot_size as u64 <= bump.end {
-            let p = bump.next;
-            bump.next += slot_size as u64;
-            return Some(unsafe { NonNull::new_unchecked(p as *mut u8) });
-        }
-        if bump.free != 0 {
-            let p = bump.free;
-            // SAFETY: a freed young slot holds the next one's address
-            // at `FREE_LINK` (`free_young`).
-            bump.free = unsafe { *((p + FREE_LINK) as *const u64) };
-            return Some(unsafe { NonNull::new_unchecked(p as *mut u8) });
-        }
-        None
+        let take = self.hooks().take_young.unwrap_or(SlabFn::Native(crate::native::bootstrap::take_young));
+        let cursor = std::ptr::from_mut(&mut self.bumps[cursor]) as u64;
+        // SAFETY: the cursor and all its freed slots belong to this class.
+        NonNull::new(unsafe { take.call(std::ptr::null(), cursor, slot_size as u64) } as *mut u8)
     }
 
     /// The nursery class of `layout`, made if new: its index in
@@ -1333,39 +931,17 @@ impl Slab {
         self.bumps.as_mut_ptr()
     }
 
-    /// The refill of a class whose chunk and freed slots are spent, where
-    /// no strategy code does it (`mem_slab::refill`, which this mirrors:
-    /// the engines without native code until step 9f of
-    /// `docs/internals/memory-in-coil.md`): the next spare chunk, after a
-    /// fresh one is added when none waits.
-    #[inline(never)]
     fn young_refill(&mut self, slot_size: usize, align: usize) -> NonNull<u8> {
-        let at = self.young_class_at(slot_size, align);
-        if self.bumps[at].spare == 0 {
-            self.add_spare_chunk(at);
+        let class = self.young_class_at(slot_size, align);
+        if self.bumps[class].spare == 0 {
+            self.add_spare_chunk(class);
         }
-        self.refill_from_spare(at).expect("a spare nursery chunk")
-    }
-
-    /// Move class `cursor`'s next spare chunk to its used list and point
-    /// the cursor past its first slot, which it returns: `None` with no
-    /// spare chunk. `mem_slab::refill` in Rust.
-    fn refill_from_spare(&mut self, cursor: usize) -> Option<NonNull<u8>> {
-        let b = &mut self.bumps[cursor];
-        let at = b.spare;
-        if at == 0 {
-            return None;
-        }
-        // SAFETY: the spare list holds records of this slab's table.
-        let c = unsafe { record(at) };
-        b.spare = c.link.load(Ordering::Relaxed);
-        c.link.store(b.used, Ordering::Relaxed);
-        b.used = at;
-        let base = c.ptr as u64;
-        let first = base + u64::from(c.meta.first_off);
-        b.next = first + u64::from(c.meta.slot_size);
-        b.end = base + u64::from(c.meta.slots_end);
-        NonNull::new(first as *mut u8)
+        let mut ctx = [0; crate::native::STRATEGY_CTX_WORDS];
+        ctx[crate::native::STRATEGY_BUMPS] = self.bumps_ptr() as u64;
+        let refill = self.hooks().refill.unwrap_or(SlabFn::Native(crate::native::bootstrap::refill));
+        // SAFETY: the exclusive cursor owns a spare chunk of this class.
+        let ptr = unsafe { refill.call(ctx.as_ptr(), class as u64, slot_size as u64) };
+        NonNull::new(ptr as *mut u8).expect("a spare nursery chunk")
     }
 
     /// Put a chunk for nursery class `cursor` on its spare list: a released
@@ -1388,32 +964,17 @@ impl Slab {
     fn push_spare(&mut self, cursor: usize, i: usize) {
         let at = self.record_addr(i);
         debug_assert!(at != 0, "spare chunk {i} is not in the table");
-        if let Some(push) = self.hooks().spare {
-            // SAFETY: the owner links a reset chunk of this class.
-            unsafe { push.call(std::ptr::null(), std::ptr::from_mut(&mut self.bumps[cursor]) as u64, at) };
-            return;
-        }
-        let b = &mut self.bumps[cursor];
-        // SAFETY: a record of this slab's table.
-        unsafe { record(at) }.link.store(b.spare, Ordering::Relaxed);
-        b.spare = at;
+        let push = self.hooks().spare.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::spare));
+        // SAFETY: the owner links a reset chunk of this class.
+        unsafe { push.call(std::ptr::null(), std::ptr::from_mut(&mut self.bumps[cursor]) as u64, at) };
     }
 
     /// Take the next chunk off class `cursor`'s spare list.
     fn pop_spare(&mut self, cursor: usize) -> Option<usize> {
-        if let Some(pop) = self.hooks().spare {
-            // SAFETY: the spare list contains stable chunk records.
-            let tag = unsafe { pop.call(std::ptr::null(), std::ptr::from_mut(&mut self.bumps[cursor]) as u64, 0) };
-            return (tag as usize).checked_sub(1);
-        }
-        let b = &mut self.bumps[cursor];
-        if b.spare == 0 {
-            return None;
-        }
-        // SAFETY: the spare list holds records of this slab's table.
-        let c = unsafe { record(b.spare) };
-        b.spare = c.link.load(Ordering::Relaxed);
-        Some(c.index as usize)
+        let pop = self.hooks().spare.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::spare));
+        // SAFETY: the spare list contains stable chunk records.
+        let tag = unsafe { pop.call(std::ptr::null(), std::ptr::from_mut(&mut self.bumps[cursor]) as u64, 0) };
+        (tag as usize).checked_sub(1)
     }
 
     /// A chunk of the class for the nursery: a released one of that class,
@@ -1429,7 +990,7 @@ impl Slab {
             // The page provider guarantees 4096-byte alignment. Let
             // add_chunk obtain the mapping unless stronger alignment
             // requires computing the offset from its actual base here.
-            let ptr = if align <= 4096 && self.chunks.code.as_ref().is_some_and(|c| c.strategy().add_chunk.is_some()) {
+            let ptr = if align <= 4096 {
                 std::ptr::null_mut()
             } else {
                 reuse::chunk(self.hooks().stock)
@@ -1475,14 +1036,9 @@ impl Slab {
         let hook = self.hooks().free_young;
         let head = &mut self.bumps[cursor].free;
         let addr = ptr.as_ptr() as u64;
-        if let Some(push) = hook {
-            // SAFETY: exclusive head and dead payload, as promised above.
-            unsafe { push.call(std::ptr::null(), std::ptr::from_mut(head) as u64, addr) };
-        } else {
-            // SAFETY: the first payload word holds the link.
-            unsafe { *((addr + FREE_LINK) as *mut u64) = *head };
-            *head = addr;
-        }
+        let push = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::free_young));
+        // SAFETY: exclusive head and dead payload, as promised above.
+        unsafe { push.call(std::ptr::null(), std::ptr::from_mut(head) as u64, addr) };
     }
 
     /// Whether any nursery chunk holds objects.
@@ -1498,38 +1054,19 @@ impl Slab {
     pub fn young_spans(&self) -> Vec<(usize, u64, u64, u64)> {
         let mut out = Vec::new();
         for class in &self.young {
-            if let Some(span) = self.hooks().span {
-                let start = out.len();
-                let mut at = self.bumps[class.cursor].used;
-                let mut end = self.bumps[class.cursor].next;
-                while at != 0 {
-                    let mut words = [end, 0, 0, 0];
-                    // SAFETY: the used list contains stable records and
-                    // only its head has a partially filled range.
-                    at = unsafe { span.call(std::ptr::null(), at, words.as_mut_ptr() as u64) };
-                    out.push((words[0] as usize, words[1], words[2], words[3]));
-                    end = 0;
-                }
-                out[start..].reverse();
-                continue;
+            let span = self.hooks().span.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::span));
+            let start = out.len();
+            let mut at = self.bumps[class.cursor].used;
+            let mut end = self.bumps[class.cursor].next;
+            while at != 0 {
+                let mut words = [end, 0, 0, 0];
+                // SAFETY: the used list contains stable records and
+                // only its head has a partially filled range.
+                at = unsafe { span.call(std::ptr::null(), at, words.as_mut_ptr() as u64) };
+                out.push((words[0] as usize, words[1], words[2], words[3]));
+                end = 0;
             }
-            // Oldest first, the current chunk last, as they were taken.
-            let mut used = list_indices(self.bumps[class.cursor].used);
-            used.reverse();
-            let last = used.len();
-            for (n, &i) in used.iter().enumerate() {
-                let Some(c) = self.chunks.get(i) else {
-                    continue;
-                };
-                let size = u64::from(c.meta.slot_size);
-                let first = c.ptr as u64 + u64::from(c.meta.first_off);
-                let end = if n + 1 == last {
-                    self.bumps[class.cursor].next
-                } else {
-                    first + (CHUNK as u64 - u64::from(c.meta.first_off)) / size * size
-                };
-                out.push((i, first, end, size));
-            }
+            out[start..].reverse();
         }
         out
     }
@@ -1579,15 +1116,10 @@ impl Slab {
     }
 
     fn switch_region(&mut self, frame: Option<&mut [Bump; YOUNG_CLASSES]>) {
-        if let Some(switch) = self.hooks().region_switch {
-            let saved = frame.map_or(0, |f| f.as_mut_ptr() as u64);
-            // SAFETY: both arrays are exclusive and have 32 cursors.
-            unsafe { switch.call(std::ptr::null(), self.region_bumps.as_mut_ptr() as u64, saved) };
-        } else if let Some(saved) = frame {
-            std::mem::swap(&mut *self.region_bumps, saved);
-        } else {
-            *self.region_bumps = [Bump::default(); YOUNG_CLASSES];
-        }
+        let switch = self.hooks().region_switch.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::region_switch));
+        let saved = frame.map_or(0, |f| f.as_mut_ptr() as u64);
+        // SAFETY: both arrays are exclusive and have 32 cursors.
+        unsafe { switch.call(std::ptr::null(), self.region_bumps.as_mut_ptr() as u64, saved) };
     }
 
     /// Whether a region is open.
@@ -1617,22 +1149,11 @@ impl Slab {
         }
         self.region_mask[i] = true;
         self.region_used.push((class, i));
-        if let Some(refill) = self.hooks().region_refill {
-            let rec = self.record_addr(i);
-            let cursor = std::ptr::from_mut(&mut self.region_bumps[class]) as u64;
-            // SAFETY: an empty chunk of this class and its exclusive cursor.
-            return NonNull::new(unsafe { refill.call(std::ptr::null(), cursor, rec) } as *mut u8);
-        }
-        let c = self.chunks.get(i).expect("region chunk");
-        let first = c.ptr as u64 + u64::from(c.meta.first_off);
-        let slots = (CHUNK as u64 - u64::from(c.meta.first_off)) / slot_size as u64;
-        self.region_bumps[class] = Bump {
-            next: first + slot_size as u64,
-            end: first + slots * slot_size as u64,
-            ..Bump::default()
-        };
-        // SAFETY: a slot of a mapped chunk.
-        Some(unsafe { NonNull::new_unchecked(first as *mut u8) })
+        let refill = self.hooks().region_refill.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::region_refill));
+        let rec = self.record_addr(i);
+        let cursor = std::ptr::from_mut(&mut self.region_bumps[class]) as u64;
+        // SAFETY: an empty chunk of this class and its exclusive cursor.
+        NonNull::new(unsafe { refill.call(std::ptr::null(), cursor, rec) } as *mut u8)
     }
 
     /// The open region's chunks as [`Self::young_spans`] gives the
@@ -1641,23 +1162,13 @@ impl Slab {
         let mut out = Vec::with_capacity(self.region_used.len());
         for (n, &(class, i)) in self.region_used.iter().enumerate() {
             let Some(c) = self.chunks.get(i) else { continue };
-            let size = u64::from(c.meta.slot_size);
-            let first = c.ptr as u64 + u64::from(c.meta.first_off);
             // The class's current chunk is the last of its class here.
             let current = !self.region_used[n + 1..].iter().any(|&(k, _)| k == class);
-            if let Some(span) = self.hooks().span {
-                let mut words = [if current { self.region_bumps[class].next } else { 0 }, 0, 0, 0];
-                // SAFETY: one region record and four output words.
-                unsafe { span.call(std::ptr::null(), std::ptr::from_ref(c) as u64, words.as_mut_ptr() as u64) };
-                out.push((words[0] as usize, words[1], words[2], words[3]));
-                continue;
-            }
-            let end = if current {
-                self.region_bumps[class].next
-            } else {
-                first + (CHUNK as u64 - u64::from(c.meta.first_off)) / size * size
-            };
-            out.push((i, first, end, size));
+            let span = self.hooks().span.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::span));
+            let mut words = [if current { self.region_bumps[class].next } else { 0 }, 0, 0, 0];
+            // SAFETY: one region record and four output words.
+            unsafe { span.call(std::ptr::null(), std::ptr::from_ref(c) as u64, words.as_mut_ptr() as u64) };
+            out.push((words[0] as usize, words[1], words[2], words[3]));
         }
         out
     }
@@ -1725,18 +1236,11 @@ impl Slab {
             if self.released_mask.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            let top = if let Some(enter) = self.hooks().next_slot {
-                let mut out = [0u64; 2];
-                // SAFETY: an immutable record and two output words.
-                let top = unsafe { enter.call(std::ptr::null(), std::ptr::from_ref(c) as u64, out.as_mut_ptr() as u64) };
-                [cur.first, cur.slot_size] = out;
-                top
-            } else {
-                cur.first = c.ptr as u64 + u64::from(c.meta.first_off);
-                cur.slot_size = u64::from(c.meta.slot_size);
-                let end = c.ptr as u64 + u64::from(c.meta.slots_end);
-                if end == cur.first { 0 } else { end - cur.slot_size }
-            };
+            let enter = self.hooks().next_slot.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::next_slot));
+            let mut out = [0u64; 2];
+            // SAFETY: an immutable record and two output words.
+            let top = unsafe { enter.call(std::ptr::null(), std::ptr::from_ref(c) as u64, out.as_mut_ptr() as u64) };
+            [cur.first, cur.slot_size] = out;
             if top == 0 { continue; }
             cur.next = top.saturating_sub(cur.slot_size);
             return Some(top);
@@ -1759,14 +1263,9 @@ impl Slab {
         let (size, align) = slot_dims(layout);
         let hook = self.hooks().alloc_old;
         let class = self.class_mut((size as u32, align as u32));
-        let p = if let Some(pop) = hook {
-            // SAFETY: the class owns the linked slots until the pop.
-            unsafe { pop.call(std::ptr::null(), std::ptr::from_mut(class) as u64, 0) }
-        } else {
-            let p = class.head;
-            if p != 0 { class.head = FreeClass::next(p); }
-            p
-        };
+        let pop = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::alloc_old));
+        // SAFETY: the class owns the linked slots until the pop.
+        let p = unsafe { pop.call(std::ptr::null(), std::ptr::from_mut(class) as u64, 0) };
         NonNull::new(p as *mut u8).unwrap_or_else(|| self.alloc_slow(size, align))
     }
 
@@ -1798,13 +1297,9 @@ impl Slab {
         let hook = self.hooks().free;
         let class = self.class_mut(key);
         let addr = ptr.as_ptr() as u64;
-        if let Some(push) = hook {
-            // SAFETY: a poisoned slot whose payload is no longer live.
-            unsafe { push.call(std::ptr::null(), std::ptr::from_mut(class) as u64, addr) };
-        } else {
-            FreeClass::link(addr, class.head);
-            class.head = addr;
-        }
+        let push = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::free));
+        // SAFETY: a poisoned slot whose payload is no longer live.
+        unsafe { push.call(std::ptr::null(), std::ptr::from_mut(class) as u64, addr) };
     }
 
     /// Debug builds: `ptr` is a slot of a chunk of class `key`.
@@ -1918,59 +1413,28 @@ impl Slab {
         let mut empty = vec![false; n];
         let mut retiring = vec![false; n];
         let mut bytes = 0;
-        if let Some(scan) = self.hooks().scan {
-            for class in &self.young {
-                for i in list_indices(self.bumps[class.cursor].spare) {
-                    free[i] = u64::MAX;
-                }
+        let scan = self.hooks().scan.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::scan));
+        for class in &self.young {
+            for i in list_indices(self.bumps[class.cursor].spare) {
+                free[i] = u64::MAX;
             }
-            for (i, released) in self.released_mask.iter().take(n).enumerate() {
-                if *released { free[i] = u64::MAX - 1; }
-            }
-            let mut start = 0;
-            for seg in self.chunks.segments() {
-                let mut request = [
-                    seg.len() as u64, free[start..].as_ptr() as u64,
-                    empty[start..].as_mut_ptr() as u64, retiring[start..].as_mut_ptr() as u64,
-                    retire as u64, release as u64,
-                ];
-                // SAFETY: each array covers this segment. The hook writes only
-                // one to the bool arrays and updates the two budgets.
-                bytes += unsafe { scan.call(std::ptr::null(), seg.as_ptr() as u64, request.as_mut_ptr() as u64) } as usize;
-                retire = request[4] as usize;
-                release = request[5] as usize;
-                start += seg.len();
-            }
-        } else {
-            for (i, e) in empty.iter_mut().enumerate() {
-                let Some(c) = self.chunks.get(i) else { continue };
-                let slots = (CHUNK - c.meta.first_off as usize) / c.meta.slot_size as usize;
-                *e = free[i] == slots as u64 && !self.released_mask.get(i).copied().unwrap_or(false);
-            }
-            for class in &self.young {
-                for i in list_indices(self.bumps[class.cursor].spare) {
-                    if !self.released_mask.get(i).copied().unwrap_or(false) {
-                        empty[i] = true;
-                    }
-                }
-            }
-            // Which empty chunks go, and how: retired first, then released.
-            for i in 0..n {
-                if !empty[i] {
-                    continue;
-                }
-                if retire > 0 {
-                    retire -= 1;
-                    retiring[i] = true;
-                } else if release > 0 {
-                    release -= 1;
-                } else {
-                    // Kept as it is: its slots stay on the lists.
-                    empty[i] = false;
-                    continue;
-                }
-                bytes += CHUNK;
-            }
+        }
+        for (i, released) in self.released_mask.iter().take(n).enumerate() {
+            if *released { free[i] = u64::MAX - 1; }
+        }
+        let mut start = 0;
+        for seg in self.chunks.segments() {
+            let mut request = [
+                seg.len() as u64, free[start..].as_ptr() as u64,
+                empty[start..].as_mut_ptr() as u64, retiring[start..].as_mut_ptr() as u64,
+                retire as u64, release as u64,
+            ];
+            // SAFETY: each array covers this segment. The hook writes only
+            // one to the bool arrays and updates the two budgets.
+            bytes += unsafe { scan.call(std::ptr::null(), seg.as_ptr() as u64, request.as_mut_ptr() as u64) } as usize;
+            retire = request[4] as usize;
+            release = request[5] as usize;
+            start += seg.len();
         }
         if bytes == 0 {
             return 0;
@@ -2030,12 +1494,9 @@ impl Slab {
             }
             let Some(c) = self.chunks.get(i) else { continue };
             let (ptr, key) = (c.ptr, (c.meta.slot_size, c.meta.slot_align));
-            if let Some(release) = self.hooks().release_pages {
-                // SAFETY: the scan removed all links to this empty chunk.
-                unsafe { release.call(services(None).as_ptr(), ptr as u64, CHUNK as u64) };
-            } else {
-                release_pages(ptr, CHUNK);
-            }
+            let release = self.hooks().release_pages.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_pages));
+            // SAFETY: the scan removed all links to this empty chunk.
+            unsafe { release.call(services(None).as_ptr(), ptr as u64, CHUNK as u64) };
             self.set_released(i, true);
             match self.released.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, list)) => list.push(i),
@@ -2056,7 +1517,7 @@ impl Slab {
         if self.chunks.published != 0 {
             global::remove(c, self.hooks().publish);
         }
-        self.chunks.dir.remove(start, i);
+        self.chunks.dir.unlink(start, i as u64 + 1, self.hooks().unlink_chunk);
         let entry = std::ptr::from_ref(c).cast_mut();
         for addr in [start, start + CHUNK as u64 - 1] {
             let _ = self.recent[Self::recent_index(addr)].compare_exchange(entry, std::ptr::null_mut(), Ordering::Relaxed, Ordering::Relaxed);
@@ -2137,19 +1598,11 @@ impl Slab {
         let hook = self.hooks().carve;
         let class = self.class_mut(key);
         let last = first + ((end - first) / slot_size - 1) * slot_size;
-        if let Some(carve) = hook {
-            // SAFETY: the whole range is available, and every slot is
-            // poisoned. Carve retains all slots after the first.
-            let mut range = [first as u64, last as u64];
-            unsafe { carve.call(std::ptr::null(), std::ptr::from_mut(class) as u64, range.as_mut_ptr() as u64) };
-        } else {
-            let mut at = last;
-            while at > first {
-                FreeClass::link(at as u64, class.head);
-                class.head = at as u64;
-                at -= slot_size;
-            }
-        }
+        let carve = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::carve));
+        // SAFETY: the whole range is available, and every slot is
+        // poisoned. Carve retains all slots after the first.
+        let mut range = [first as u64, last as u64];
+        unsafe { carve.call(std::ptr::null(), std::ptr::from_mut(class) as u64, range.as_mut_ptr() as u64) };
         if new_chunk {
             self.chunks.push(Chunk::new(ptr, PageMeta::new(slot_size as u32, align as u32, first_off as u32)));
         }
@@ -2211,127 +1664,7 @@ impl Drop for Slab {
 /// each chunk anew costs more than the job's own work on a small one; an
 /// unmap stops every thread to flush its TLB as well. A bounded stock: what
 /// does not fit is unmapped.
-mod reuse {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use super::SlabFn;
-
-    use super::{CHUNK, map_chunk, unmap};
-
-    #[derive(Clone, Copy)]
-    pub(super) enum Kind {
-        Chunk,
-        /// A [`super::ChunkDir`] root or leaf: both [`LEVEL`] bytes.
-        Level,
-    }
-
-    pub(super) const LEVEL: usize = std::mem::size_of::<super::DirLeaf>();
-    const _: () = assert!(std::mem::size_of::<[super::TablePtr<super::DirLeaf>; super::DIR_LEN]>() <= LEVEL);
-
-    /// At most this many chunks (16 MiB) and levels wait.
-    const CHUNKS: usize = 256;
-    const LEVELS: usize = 32;
-
-    // mem_slab::stock and the non-native path share this lock. All
-    // accesses to the links and count are inside the critical section.
-    #[repr(C)]
-    struct Stock {
-        lock: AtomicU64,
-        head: AtomicU64,
-        len: AtomicU64,
-        cap: u64,
-    }
-
-    impl Stock {
-        const fn new(cap: usize) -> Self {
-            Self { lock: AtomicU64::new(0), head: AtomicU64::new(0), len: AtomicU64::new(0), cap: cap as u64 }
-        }
-
-        fn acquire(&self) {
-            while self.lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
-                std::hint::spin_loop();
-            }
-        }
-
-        fn exchange(&self, addr: u64, hook: Option<SlabFn>) -> u64 {
-            if let Some(exchange) = hook {
-                // SAFETY: only this operation owns the supplied block.
-                // All access to the shared list is under the CAS lock.
-                return unsafe { exchange.call(std::ptr::null(), std::ptr::from_ref(self) as u64, addr) };
-            }
-            self.acquire();
-            let head = self.head.load(Ordering::Relaxed);
-            let len = self.len.load(Ordering::Relaxed);
-            let result = if addr == 0 && head != 0 {
-                // SAFETY: the list owns this mapped block until we unlink it.
-                let next = unsafe { (head as *mut u64).replace(0) };
-                self.head.store(next, Ordering::Relaxed);
-                self.len.store(len - 1, Ordering::Relaxed);
-                head
-            } else if addr != 0 && len < self.cap {
-                // SAFETY: a whole block returned by its only owner.
-                unsafe { (addr as *mut u64).write(head) };
-                self.head.store(addr, Ordering::Relaxed);
-                self.len.store(len + 1, Ordering::Relaxed);
-                1
-            } else {
-                0
-            };
-            self.lock.store(0, Ordering::Release);
-            result
-        }
-    }
-
-    fn stock(kind: Kind) -> &'static Stock {
-        static PAGES: Stock = Stock::new(CHUNKS);
-        static DIRECTORY: Stock = Stock::new(LEVELS);
-        match kind {
-            Kind::Chunk => &PAGES,
-            Kind::Level => &DIRECTORY,
-        }
-    }
-
-    fn len_of(kind: Kind) -> usize {
-        match kind {
-            Kind::Chunk => CHUNK,
-            Kind::Level => LEVEL,
-        }
-    }
-
-    /// A zeroed block of `kind` from the stock, if one waits.
-    pub(super) fn take(kind: Kind, hook: Option<SlabFn>) -> Option<*mut u8> {
-        let ptr = stock(kind).exchange(0, hook) as *mut u8;
-        if ptr.is_null() { return None; }
-        if let Kind::Chunk = kind {
-            // A chunk comes back with its objects in it: an untouched slot
-            // must read as a poisoned header (`kind == 0`).
-            // SAFETY: a whole chunk nothing else names.
-            unsafe { std::ptr::write_bytes(ptr, 0, CHUNK) };
-        }
-        Some(ptr)
-    }
-
-    /// Give `ptr` (a block of `kind`, a level zeroed) back to the stock, or
-    /// unmap it when the stock is full.
-    pub(super) fn give(kind: Kind, ptr: *mut u8, hook: Option<SlabFn>) {
-        if stock(kind).exchange(ptr as u64, hook) == 0 {
-            unmap(ptr, len_of(kind));
-        }
-    }
-
-    /// How many more blocks of `kind` the stock takes.
-    pub(super) fn room(kind: Kind) -> usize {
-        let list = stock(kind);
-        list.acquire();
-        let room = list.cap.saturating_sub(list.len.load(Ordering::Relaxed)) as usize;
-        list.lock.store(0, Ordering::Release);
-        room
-    }
-
-    /// A chunk: from the stock, else a new mapping.
-    pub(super) fn chunk(hook: Option<SlabFn>) -> *mut u8 {
-        take(Kind::Chunk, hook).unwrap_or_else(|| map_chunk(CHUNK))
-    }
-}
+mod reuse;
 
 /// The [`OldSpace::small`] entry of class `key`, if it is a small 8-aligned one.
 #[inline]
@@ -2373,146 +1706,4 @@ fn release_pages(ptr: *mut u8, len: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A chunk taken out of the directory leaves the other chunk of a
-    /// 64 KiB bucket they share findable (#2927).
-    #[test]
-    fn removing_a_chunk_keeps_its_bucket_neighbour() {
-        let dir = ChunkDir::new();
-        let a = 0x7000_0000_8000_u64;
-        let b = a + CHUNK as u64;
-        dir.insert(a, 0);
-        dir.insert(b, 1);
-        // `b` starts in the bucket `a` ends in.
-        assert!(dir.candidates(b).contains(&1));
-        dir.remove(a, 0);
-        assert!(dir.candidates(b).contains(&1), "the neighbour is still found");
-        assert!(!dir.candidates(a).contains(&0));
-        dir.insert(a, 2);
-        assert!(dir.candidates(b).contains(&1) && dir.candidates(b).contains(&2));
-        dir.remove(a, 2);
-        dir.remove(b, 1);
-        assert_eq!(dir.candidates(b), [usize::MAX; 2]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn empty_nursery_chunks_go_back_and_are_carved_again() {
-        let mut slab = Slab::new();
-        let layout = Layout::from_size_align(32, 8).unwrap();
-        let per_chunk = CHUNK / 32;
-        let slots: Vec<NonNull<u8>> = (0..per_chunk * 10).map(|_| slab.alloc_young(layout)).collect();
-        // Keep one slot, marked, in the first chunk; free the rest.
-        let kept = slots[0];
-        unsafe { *(kept.as_ptr().add(16) as *mut u64) = 0xC011 };
-        for &p in &slots[1..] {
-            slab.free_young(p);
-        }
-        let before = slab.resident_bytes();
-        let released = slab.release_empty_chunks();
-        assert!(released >= 8 * CHUNK, "released {released}");
-        assert_eq!(slab.resident_bytes(), before - released);
-        // Nothing left to release, and the kept slot is intact.
-        assert_eq!(slab.release_empty_chunks(), 0);
-        assert_eq!(unsafe { *(kept.as_ptr().add(16) as *const u64) }, 0xC011);
-        // Allocation goes on: the freed slots left, then released chunks.
-        let again: Vec<NonNull<u8>> = (0..per_chunk * 10).map(|_| slab.alloc_young(layout)).collect();
-        assert!(!again.contains(&kept));
-        let mut uniq: Vec<usize> = again.iter().map(|p| p.as_ptr() as usize).collect();
-        uniq.sort_unstable();
-        uniq.dedup();
-        assert_eq!(uniq.len(), again.len());
-        // The released chunks were carved again, not new ones mapped.
-        assert!(slab.chunk_count() <= 11, "{} chunks", slab.chunk_count());
-    }
-
-    /// A release takes the slots of the chunks it gives back off the
-    /// nursery free list and keeps every other freed slot on it, however
-    /// the two are interleaved (#3291: the relink reads no link again).
-    #[cfg(unix)]
-    #[test]
-    fn a_release_keeps_the_other_freed_nursery_slots() {
-        let mut slab = Slab::new();
-        let layout = Layout::from_size_align(32, 8).unwrap();
-        let per_chunk = CHUNK / 32;
-        let slots: Vec<NonNull<u8>> = (0..per_chunk * 3).map(|_| slab.alloc_young(layout)).collect();
-        let (a, b) = (&slots[..per_chunk], &slots[per_chunk..per_chunk * 2]);
-        // All of the first chunk and every other slot of the second,
-        // freed alternately; the third chunk stays in use.
-        let mut kept: Vec<usize> = Vec::new();
-        for k in 0..per_chunk {
-            slab.free_young(a[k]);
-            if k % 2 == 1 {
-                slab.free_young(b[k]);
-                kept.push(b[k].as_ptr() as usize);
-            }
-        }
-        assert_eq!(slab.release_empty_chunks(), CHUNK);
-        // The next allocations take exactly the second chunk's freed slots.
-        let mut again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
-        again.sort_unstable();
-        kept.sort_unstable();
-        assert_eq!(again, kept);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn empty_old_chunks_go_back() {
-        let mut slab = Slab::new();
-        let layout = Layout::from_size_align(48, 8).unwrap();
-        let slots: Vec<NonNull<u8>> = (0..(CHUNK / 48) * 6).map(|_| slab.alloc(layout)).collect();
-        let mapped = slab.chunk_count();
-        for &p in &slots {
-            slab.free(p);
-        }
-        assert_eq!(slab.release_empty_chunks(), mapped * CHUNK);
-        assert_eq!(slab.resident_bytes(), 0);
-        // A new allocation re-carves a released chunk instead of mapping one.
-        let p = slab.alloc(layout);
-        assert_eq!(slab.chunk_count(), mapped);
-        slab.free(p);
-    }
-
-    #[test]
-    fn slot_offset_test_matches_remainder() {
-        for size in [1u32, 8, 16, 24, 40, 48, 56, 72, 96, 120, 136, 4096, 65536] {
-            let meta = PageMeta::new(size, 8, 0);
-            for rel in (0..70_000u32).chain([u32::MAX - 7, u32::MAX]) {
-                assert_eq!(meta.is_slot_offset(rel), rel % size == 0, "size {size} rel {rel}");
-            }
-        }
-    }
-
-    #[test]
-    fn chunk_table_keeps_entries_across_segment_growth() {
-        let mut t = ChunkTable::new();
-        let n = SEG0 * 7 + 5;
-        // Fake, non-overlapping chunk ranges (never dereferenced), offset so
-        // they straddle 64 KiB buckets like real `mmap` results do.
-        let first = |i: usize| ((i + 1) * CHUNK + 0x1234) as *mut u8;
-        for i in 0..n {
-            t.push(Chunk::new(first(i), PageMeta::new(8, 8, 0)));
-            if i == 0 {
-                let p0: *const Chunk = t.get(0).unwrap();
-                assert_eq!(unsafe { (*p0).ptr }, first(0));
-            }
-        }
-        assert_eq!(t.len(), n);
-        for i in 0..n {
-            assert_eq!(t.get(i).unwrap().ptr, first(i), "entry {i}");
-        }
-        assert!(t.get(n).is_none());
-        // The directory resolves every address inside a chunk, and nothing
-        // just past the last one.
-        for i in [0, 1, SEG0, n - 1] {
-            let start = first(i) as u64;
-            for addr in [start, start + 1, start + CHUNK as u64 - 1] {
-                assert_eq!(t.position(addr), Some(i), "chunk {i} addr {addr:#x}");
-            }
-        }
-        assert_eq!(t.position(first(n - 1) as u64 + CHUNK as u64), None);
-        assert_eq!(t.position(0x10), None);
-    }
-}
+mod tests;

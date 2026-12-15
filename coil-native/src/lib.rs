@@ -4707,7 +4707,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         cb_fn,
         cb,
         runtime_ffi: Default::default(),
-        strategy_ids: Default::default(),
+        strategy_ids: std::array::from_fn(|_| Default::default()),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
         // or counts: their "cold" paths run often enough that saving every
@@ -13898,7 +13898,7 @@ impl<'a> Lower<'a> {
                             common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, t, a[0], 0),
                             common::MEM_LOAD32_ID => self.b.ins().uload32(t, a[0], 0),
                             // Concurrent slab readers pair with the writer's publishing CAS.
-                            common::MEM_LOAD64_ID if matches!(hook.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish") =>
+                            common::MEM_LOAD64_ID if matches!(hook.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish" | "mem_slab::unlink_chunk") =>
                                 self.b.ins().atomic_load(types::I64, t, a[0]),
                             common::MEM_LOAD64_ID => self.b.ins().load(types::I64, t, a[0], 0),
                             common::MEM_STORE8_ID => {

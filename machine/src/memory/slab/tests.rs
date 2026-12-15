@@ -1,0 +1,144 @@
+use super::*;
+
+/// A chunk taken out of the directory leaves the other chunk of a
+/// 64 KiB bucket they share findable (#2927).
+#[test]
+fn removing_a_chunk_keeps_its_bucket_neighbour() {
+    let mut table = ChunkTable::new();
+    // These synthetic addresses are directory keys only. Neither
+    // lookup nor dropping a ChunkTable touches the payload.
+    let a = 0x7000_8000_u64;
+    let b = a + CHUNK as u64;
+    let chunk = |addr| Chunk::new(addr as *mut u8, PageMeta::new(32, 8, 0));
+    table.push(chunk(a));
+    table.push(chunk(b));
+    assert_eq!(table.position(b), Some(1));
+    table.dir.unlink(a, 1, None);
+    assert_eq!(table.position(b), Some(1));
+    assert_eq!(table.position(a), None);
+    table.push(chunk(a));
+    assert_eq!(table.position(b - 1), Some(2));
+    assert_eq!(table.position(b), Some(1));
+    table.dir.unlink(a, 3, None);
+    table.dir.unlink(b, 2, None);
+    assert_eq!(table.position(b), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_nursery_chunks_go_back_and_are_carved_again() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let per_chunk = CHUNK / 32;
+    let slots: Vec<NonNull<u8>> = (0..per_chunk * 10).map(|_| slab.alloc_young(layout)).collect();
+    // Keep one slot, marked, in the first chunk; free the rest.
+    let kept = slots[0];
+    unsafe { *(kept.as_ptr().add(16) as *mut u64) = 0xC011 };
+    for &p in &slots[1..] {
+        slab.free_young(p);
+    }
+    let before = slab.resident_bytes();
+    let released = slab.release_empty_chunks();
+    assert!(released >= 8 * CHUNK, "released {released}");
+    assert_eq!(slab.resident_bytes(), before - released);
+    // Nothing left to release, and the kept slot is intact.
+    assert_eq!(slab.release_empty_chunks(), 0);
+    assert_eq!(unsafe { *(kept.as_ptr().add(16) as *const u64) }, 0xC011);
+    // Allocation goes on: the freed slots left, then released chunks.
+    let again: Vec<NonNull<u8>> = (0..per_chunk * 10).map(|_| slab.alloc_young(layout)).collect();
+    assert!(!again.contains(&kept));
+    let mut uniq: Vec<usize> = again.iter().map(|p| p.as_ptr() as usize).collect();
+    uniq.sort_unstable();
+    uniq.dedup();
+    assert_eq!(uniq.len(), again.len());
+    // The released chunks were carved again, not new ones mapped.
+    assert!(slab.chunk_count() <= 11, "{} chunks", slab.chunk_count());
+}
+
+/// A release takes the slots of the chunks it gives back off the
+/// nursery free list and keeps every other freed slot on it, however
+/// the two are interleaved (#3291: the relink reads no link again).
+#[cfg(unix)]
+#[test]
+fn a_release_keeps_the_other_freed_nursery_slots() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let per_chunk = CHUNK / 32;
+    let slots: Vec<NonNull<u8>> = (0..per_chunk * 3).map(|_| slab.alloc_young(layout)).collect();
+    let (a, b) = (&slots[..per_chunk], &slots[per_chunk..per_chunk * 2]);
+    // All of the first chunk and every other slot of the second,
+    // freed alternately; the third chunk stays in use.
+    let mut kept: Vec<usize> = Vec::new();
+    for k in 0..per_chunk {
+        slab.free_young(a[k]);
+        if k % 2 == 1 {
+            slab.free_young(b[k]);
+            kept.push(b[k].as_ptr() as usize);
+        }
+    }
+    assert_eq!(slab.release_empty_chunks(), CHUNK);
+    // The next allocations take exactly the second chunk's freed slots.
+    let mut again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
+    again.sort_unstable();
+    kept.sort_unstable();
+    assert_eq!(again, kept);
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_old_chunks_go_back() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(48, 8).unwrap();
+    let slots: Vec<NonNull<u8>> = (0..(CHUNK / 48) * 6).map(|_| slab.alloc(layout)).collect();
+    let mapped = slab.chunk_count();
+    for &p in &slots {
+        slab.free(p);
+    }
+    assert_eq!(slab.release_empty_chunks(), mapped * CHUNK);
+    assert_eq!(slab.resident_bytes(), 0);
+    // A new allocation re-carves a released chunk instead of mapping one.
+    let p = slab.alloc(layout);
+    assert_eq!(slab.chunk_count(), mapped);
+    slab.free(p);
+}
+
+#[test]
+fn slot_offset_test_matches_remainder() {
+    for size in [1u32, 8, 16, 24, 40, 48, 56, 72, 96, 120, 136, 4096, 65536] {
+        let meta = PageMeta::new(size, 8, 0);
+        for rel in (0..70_000u32).chain([u32::MAX - 7, u32::MAX]) {
+            assert_eq!(meta.is_slot_offset(rel), rel % size == 0, "size {size} rel {rel}");
+        }
+    }
+}
+
+#[test]
+fn chunk_table_keeps_entries_across_segment_growth() {
+    let mut t = ChunkTable::new();
+    let n = SEG0 * 7 + 5;
+    // Fake, non-overlapping chunk ranges (never dereferenced), offset so
+    // they straddle 64 KiB buckets like real `mmap` results do.
+    let first = |i: usize| ((i + 1) * CHUNK + 0x1234) as *mut u8;
+    for i in 0..n {
+        t.push(Chunk::new(first(i), PageMeta::new(8, 8, 0)));
+        if i == 0 {
+            let p0: *const Chunk = t.get(0).unwrap();
+            assert_eq!(unsafe { (*p0).ptr }, first(0));
+        }
+    }
+    assert_eq!(t.len(), n);
+    for i in 0..n {
+        assert_eq!(t.get(i).unwrap().ptr, first(i), "entry {i}");
+    }
+    assert!(t.get(n).is_none());
+    // The directory resolves every address inside a chunk, and nothing
+    // just past the last one.
+    for i in [0, 1, SEG0, n - 1] {
+        let start = first(i) as u64;
+        for addr in [start, start + 1, start + CHUNK as u64 - 1] {
+            assert_eq!(t.position(addr), Some(i), "chunk {i} addr {addr:#x}");
+        }
+    }
+    assert_eq!(t.position(first(n - 1) as u64 + CHUNK as u64), None);
+    assert_eq!(t.position(0x10), None);
+}

@@ -54,7 +54,7 @@ and no entry-point attribute it prints `one` from the field's default.
 | --- | --- | --- |
 | Allocation | Embedded strategies bump young and region cursors. Slab hooks refill, carve and reuse slots. | Rust maintains heap ownership, object layouts, headers, limits and safepoints. The OS or host supplies mappings. |
 | Release | Counting handles ordinary count operations, eligible young strings, plain enums and small plain instances. | Rust handles other releases, shared owners, weak handles, finalizers and drops. |
-| Slabs | Embedded hooks update chunk directories, stock, free lists, region cursors, remote queues and span walks. | Rust coordinates mapping lifetime, publication, heap transfer and fallback paths for bootstrap or missing hooks. |
+| Slabs | Embedded hooks update chunk directories, stock, free lists, region cursors, remote queues and span walks. | Rust coordinates mapping lifetime, synchronization and heap transfer. Bootstrap uses the same Coil slab compiled at build time. |
 | Buffers | Coil hooks decide when to grow, copy and release storage. | Rust retains the owner, supplies size classes and mappings, and manages scratch data. |
 | Stacks | Native Coil hooks request guard pages and release mappings. | Rust switches stacks via corosensei and handles platform protection and fallback stacks. |
 | Counting cycles | Coil subtracts internal edges and traces live candidates. | Rust enumerates candidates and roots, runs finalizers, rechecks the graph and reclaims slots. |
@@ -96,7 +96,7 @@ under `Arena` and `MarkSweep` the immortal count for every kind but a resource, 
 touches it, and under `MarkSweep` the `TRACED` byte too, which tells the sweep it is the
 collector's to free.
 
-**Runtime.** The slab (`memory/slab.rs`, "The allocator" below) is shared by every strategy. The
+**Runtime.** The slab (`memory/slab/mod.rs`, "The allocator" below) is shared by every strategy. The
 counting strategy is `memory/counting/` (`rc.rs` counts, `cycles.rs` and `collector.rs` the cycle
 collector); the arena's regions are `memory/region.rs`; the tracing collector is
 `memory/tracing.rs` over `conservative.rs`. `collect.rs` runs the program's collector
@@ -331,7 +331,7 @@ If more actions are due on this second pass, Coil defers reclamation
 until the next collection. Otherwise Rust releases outgoing references,
 clears weak handles and destroys typed payloads. Coil links the recycled
 slots into nursery (`free_young`) or old-space (`free`) lists. Heaps
-without the hooks use Rust fallbacks. Debug builds compare trial deletion
+without program hooks use the build-time Coil entries. Debug builds compare trial deletion
 and live propagation with the reference pass row by row.
 
 Counting uses explicit roots and frame ownership information.
@@ -363,7 +363,15 @@ on `gc::collect`. A program with no cyclic class pays nothing.
 
 ## The allocator
 
-`machine/src/memory/slab.rs`: 64 KiB chunks per `(slot size, align)` class, free lists per class,
+The first heap can exist before a program is loaded. `machine/build.rs`
+compiles the embedded `mem_slab.coil` using the host compiler. It lowers
+the restricted MIR to Rust for the target toolchain, including WASI.
+The runtime uses these entries for bootstrap and for individual entries
+missing from an older program. The build fails if a required body is
+absent or uses unsupported instructions. Both this code and the embedded
+interpreter share the raw memory and page service interface.
+
+`machine/src/memory/slab/mod.rs` holds the host-side records for 64 KiB chunks per `(slot size, align)` class, free lists per class,
 and a 4096-entry recent-chunk cache for address lookups (`find_object_by_addr`). Most objects are
 bump-allocated in *young* chunks (instances, payload enums, tuples, arrays, closures); native code
 allocates and frees there inline (`memory/inline.rs` describes the layout native code reads). A
@@ -380,7 +388,7 @@ points the cursor at it; with none spare the runtime adds one first. Engines wit
 moves the rest of the slab the same way.
 
 A dropped heap (a finished job's, or an orphan once it is reaped) gives its chunks and its chunk
-directory's levels back to a bounded process-wide stock (`mod reuse` in `slab.rs`: 256 chunks,
+directory's levels back to a bounded process-wide stock (`slab/reuse.rs`: 256 chunks,
 32 levels), which the next heap takes from before it maps new ones. A heap that took job heaps
 over gives its empty chunks to the same stock (a retired chunk leaves its table's directories and
 slot walk for good). A job's heap lives only as

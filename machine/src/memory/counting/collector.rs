@@ -32,21 +32,16 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
             let action = if crate::memory::Heap::cycle_closes(o) { 1 } else { h.rt().pending_finalizer(o).map_or(0, |pc| u64::from(pc) + 2) };
             [o.addr(), action]
         }).collect();
-        if let Some(schedule) = h.rt().heap.slab_code().and_then(|code| code.strategy().cycle_drops) {
-            let frame = [pass, drops.as_mut_ptr() as u64];
-            // SAFETY: compaction writes at most the input length and
-            // finishes before any user code can mutate the heap.
-            let n = unsafe { schedule.call(std::ptr::null(), frame.as_ptr() as u64, drops.len() as u64) };
-            if n == u64::MAX {
-                return;
-            }
-            drops.truncate(n as usize);
-        } else {
-            drops.retain(|row| row[1] != 0);
-            if pass != 0 && !drops.is_empty() {
-                return;
-            }
+        let schedule = h.rt().heap.slab_code().and_then(|code| code.strategy().cycle_drops)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_drops));
+        let frame = [pass, drops.as_mut_ptr() as u64];
+        // SAFETY: compaction writes at most the input length and
+        // finishes before any user code can mutate the heap.
+        let n = unsafe { schedule.call(std::ptr::null(), frame.as_ptr() as u64, drops.len() as u64) };
+        if n == u64::MAX {
+            return;
         }
+        drops.truncate(n as usize);
         if drops.is_empty() {
             h.rt_mut().heap.free_cycles(&garbage);
             return;

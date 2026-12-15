@@ -464,7 +464,7 @@ impl Heap {
                     counted = true;
                     p
                 }
-                None => self.young_slot(layout),
+                None => self.slab.alloc_young(layout),
             },
             (0, ..) => self.slab.alloc(layout),
             (addr, l, was_young) if l == layout && was_young == young => {
@@ -478,7 +478,7 @@ impl Heap {
             // An offered slot lasts to the next allocation only.
             _ => {
                 self.drop_offered_slot();
-                if young { self.young_slot(layout) } else { self.slab.alloc(layout) }
+                if young { self.slab.alloc_young(layout) } else { self.slab.alloc(layout) }
             }
         };
         let header = if T::BORN == Born::Uncounted { self.counting.born_header } else { header_word(0) };
@@ -1368,8 +1368,7 @@ impl Heap {
     }
 
     /// Take young slots from the program's strategy's compiled entries
-    /// ([`crate::native::NativeCode::strategy`]); empty: from the Rust
-    /// slab.
+    /// ([`crate::native::NativeCode::strategy`]) or the embedded Coil slab.
     pub fn set_strategy(&mut self, code: &std::sync::Arc<crate::native::NativeCode>) {
         self.slab.set_code(code);
         let table = code.strategy();
@@ -1387,42 +1386,6 @@ impl Heap {
         ctx[crate::native::STRATEGY_COUNTS] = counts as u64;
         ctx[crate::native::STRATEGY_BUMPS] = bumps as u64;
         ctx.as_mut_ptr()
-    }
-
-    /// A young slot of `layout` from the slab, the strategy's (Coil)
-    /// `refill` taking the class's next chunk once the current one and the
-    /// freed slots are spent; the Rust slab's own refill without one.
-    #[inline]
-    fn young_slot(&mut self, layout: Layout) -> NonNull<u8> {
-        if let Some(p) = self.slab.alloc_young_fast(layout) {
-            return p;
-        }
-        self.young_refill(layout)
-    }
-
-    /// [`Self::young_slot`]'s refill.
-    #[inline(never)]
-    fn young_refill(&mut self, layout: Layout) -> NonNull<u8> {
-        let Some(f) = self.strategy.refill else {
-            return self.slab.alloc_young(layout);
-        };
-        let (slot, _) = super::slab::slot_dims(layout);
-        let class = self.slab.young_class(layout);
-        let ctx = self.strategy_ctx_ptr();
-        // SAFETY: the backend's entry for this ABI; the context names this
-        // heap's counters and cursors, which outlive the call.
-        let mut p = unsafe { f.call(ctx, class as u64, slot as u64) };
-        if p == 0 {
-            // No spare chunk: one more, then the strategy takes it.
-            self.slab.add_spare_chunk(class);
-            let ctx = self.strategy_ctx_ptr();
-            // SAFETY: as above.
-            p = unsafe { f.call(ctx, class as u64, slot as u64) };
-        }
-        match NonNull::new(p as usize as *mut u8) {
-            Some(p) => p,
-            None => self.slab.alloc_young(layout),
-        }
     }
 
     /// A young slot of `layout` from the strategy's `alloc`, which counts
