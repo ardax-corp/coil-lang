@@ -1,0 +1,171 @@
+# Memory in Coil (plan)
+
+Work on `feature/memory-strategy`, after steps 0 to 6 of
+[memory-strategy.md](memory-strategy.md). Dimitar's ask (2026-12-15):
+
+1. expose the allocator API to userland;
+2. drop the slab, the heap's allocation and the stacks implemented in Rust, in
+   favour of the same machinery written in Coil and compiled by Cranelift, so
+   that Coil manages its own memory;
+3. expose `mem::Strategy` so a program can define its own strategy (allocator
+   and memory handling), not only pick one of the built-in four, marked with an
+   attribute as `Result` is (`#[lang(result)]`).
+
+Each step below is one PR into `feature/memory-strategy`, gated by local
+verification, with callgrind numbers on the realistic suite.
+
+## Where memory lives today (feature tip 35cf2e6)
+
+| Piece | Rust today | Lines |
+|-------|------------|------:|
+| Fast paths: count changes, young bump, region bump | already Coil (`mem_rc`, `mem_arena`, `mem_gc`, `mem_region`) over `mem::raw` | 490 |
+| Slab: 64 KiB chunks, size classes, bump and free lists, chunk directory (address lookups), page release, the chunk stock across heaps, absorb, region chunks, published spans | `memory/slab.rs` | 2,100 |
+| Object allocation and free in the runtime: `Heap::alloc*`, `dealloc_gc`, accounting, born headers | `memory/heap.rs` (part of 6,570) | ~600 |
+| Release of a last owner: children decrements by kind, the worklist, drops due, weak lists | `memory/counting/rc.rs` | 1,720 |
+| Collectors: trial deletion, mark-sweep, conservative scan | `counting/cycles.rs`, `tracing.rs`, `conservative.rs` | ~800 |
+| Object buffers: array storage, long strings, shared string buffers, map tables, wide payloads | Rust `Vec` / `String` through the system `malloc` | n/a |
+| Stacks: task, generator and deep stacks | `corosensei::DefaultStack` (`mmap` + guard page) | small |
+
+### What it costs now
+
+Share of instructions (callgrind, packaged AOT, `-O aggressive --auto-par off`,
+the dashboard's small inputs) spent in the Rust memory code, by group:
+
+| Bench | Release and free (Rust) | Allocation (Rust) | Slab upkeep | `malloc` / `free` (buffers) | Total |
+|-------|------:|------:|------:|------:|------:|
+| binary_trees | 44.9% | 0.0% | 0.0% | 0.0% | 45.0% |
+| hashmap | 3.0% | 1.6% | 0.1% | 0.6% | 5.3% |
+| strings | 6.1% + 4.0% `coil_rc_last` | 8.4% | 0.2% | 9.9% | 28.6% |
+| word_freq | 5.1% + 2.4% | 6.7% | 0.0% | 0.3% | 14.6% |
+| object_walk | 39.5% | 0.0% | 0.1% | 0.3% | 39.9% |
+| json_walk | 17.8% | 3.2% | 3.8% | 4.4% | 29.4% |
+| csv_group | 14.1% | 6.9% | 4.3% | 8.0% | 33.7% |
+| logparse | 11.7% | 4.7% | 0.9% | 9.8% | 29.0% |
+
+So the allocation fast path is already Coil and cheap; what Rust still does,
+and does generically, is **freeing**: `rc_release_worklist` alone is 44% of
+binary_trees, 16% of object_walk and 14% of json_walk. It dispatches on each
+object's kind at run time and pushes every child on a worklist, where the
+compiler knows each type's layout statically. That is the part where moving
+to Coil can *gain* (type-specialised release code, as Rust's drop glue is),
+not only cost. The buffers' `malloc` is the second-largest piece (up to 10%).
+
+## Design
+
+**One contract, two halves.** A strategy is a Coil type that implements the
+built-in trait `mem::Strategy` (marked `#[lang(memory_strategy)]` in the
+embedded `mem` module, as `Result` is `#[lang(result)]`; the checker verifies
+its shape). Its methods are `static fn`, `#[no_alloc]`, over `mem::raw` and
+`mem::os`:
+
+- *capabilities*: `static fn counts() -> bool`, `counts_all`, `frees`,
+  `collects`, `traces`. They must fold to constants; the compiler reads them
+  where it reads `common::MemoryStrategy` today, so the passes need no
+  strategy names.
+- *fast paths* (emitted in place by native code, as the hooks are now):
+  `retain(int)`, `release(int)`, `alloc(class, slot, size, type_id) -> int`.
+- *slow paths* (called): `refill(class) -> int`, `free(addr, class)`,
+  `alloc_bytes(size, align) -> int`, `realloc_bytes`, `free_bytes`,
+  `stack(size) -> int`, `free_stack`, `heap_start` / `heap_end`
+  (thread and fork heaps), `collect()`.
+- *walks* the runtime needs: `owns(addr) -> bool`, `slot_containing(addr)`,
+  `next_slot(cursor)` (leak report, sweep, conservative scan, rc-check).
+
+The built-in `Counting`, `Arena`, `MarkSweep` and `NoFree` become ordinary
+`impl mem::Strategy` types in embedded Coil modules. A program picks one with
+`#[memory(Name)]` on `fn main` as today, and `Name` may now be its own type
+(a user strategy needs `--allow-memory`, since it uses `mem::raw`).
+
+**The slab is Coil.** `mem_slab.coil` holds the chunk table, the size classes,
+the bump cursors and free lists in memory it maps itself (`mem::os::map`), in
+a layout the runtime reads through `common::memory_layout` as the hooks do
+now. The Rust `Slab` goes; `coil_set_chunk_allocator` (embedding) feeds
+`mem::os::map`.
+
+**The runtime calls the strategy.** Rust code that allocates (host natives:
+strings, `Vec` growth, maps, the interpreter) calls the strategy's entry
+points through a table of function pointers the program installs before its
+first heap exists (`StrategyTable`, one per program, in `NativeCtx` and
+`Heap`). Native code calls them directly. The core runtime keeps the object
+layouts and the OS page calls; nothing else of memory.
+
+**Release is compiled.** The compiler emits a release body per class and enum
+(`T$release`, `#[no_alloc]`: decrement each counted field, free the slot), so
+a last owner's release in native code is a call to the type's own code, not
+the generic worklist. A word of unknown type (a generic slot, a host
+result) goes through `mem_rc::release_any`, which dispatches on the header's
+kind and type id to the same bodies. Deep structures keep an explicit
+worklist in the strategy's state, so a long list does not recurse.
+
+**Buffers are the strategy's.** Array storage, long strings, shared string
+buffers and map tables move from Rust `Vec`/`String` to raw buffers the
+strategy allocates (`alloc_bytes` and friends; a `RawBuf` type in `machine`
+replaces the `Vec` fields). The runtime's own bookkeeping (intern tables,
+side lists, the compiler) stays on the system allocator.
+
+**Stacks are the strategy's.** Task, generator and deep stacks come from
+`stack(size)` (mapped pages and a guard page, `mem::os::protect`), through
+corosensei's `Stack` trait.
+
+**Collectors.** The cycle collector, the tracing collector and the
+conservative scan stay runtime services a strategy calls
+(`mem::counting::collect_cycles`, `mem::tracing::collect`) in this plan; they
+read the slab only through the walks above. Porting them to Coil is a later,
+separate step (they need stack and register access).
+
+## Engines without native code
+
+The MIR interpreter (comptime, `coil debug`, `--engine mir`) and wasm have no
+Cranelift code of the program. Decision 1 below (decided): the strategy's
+module is JIT-compiled where Cranelift runs (the compiler process for
+comptime and `coil debug`, the runner for `--engine mir`), so every engine on
+a native host runs the same Coil allocator; on wasm32 the strategy's MIR
+runs in the interpreter until the wasm emitter (#3167) compiles it.
+
+## Steps
+
+7. **OS pages and the strategy table.** `mem::os::{map, unmap, release,
+   protect, page_size}` natives (honouring the embedding's chunk
+   allocator); `StrategyTable` (function pointers to compiled Coil entry
+   points, C ABI wrappers that set the context register), installed before
+   the first heap; JIT-compiling the strategy for the interpreter engines.
+   Prototype gate: the runtime's string and array allocations through the
+   table on the realistic suite; report the cost before going on.
+   - 7a. Done: `mem::os` (host natives 290 to 294, archive 8.68,
+     `machine/src/os_pages.rs`): `map`, `unmap`, `release`, `protect`,
+     `page_size`, gated as `mem::raw` and allowed in `#[no_alloc]` bodies;
+     the embedding's chunk allocator moved there, and the slab maps its
+     chunks through it. Windows maps with `VirtualAlloc`, as the slab's
+     chunks now do too (they were `alloc_zeroed`).
+8. **Release glue.** Per-type `T$release` bodies, `release_any`, the
+   counting strategy's `release_last` in Coil calling them; drops due, weak
+   lists and shared objects stay calls into the runtime's services.
+   Expected gain on binary_trees, object_walk and json_walk.
+9. **The slab in Coil.** `mem_slab.coil`: chunks, classes, bump and free
+   lists, chunk directory, page release, the stock, absorb, region chunks,
+   published spans; the walks; `slab.rs` deleted. `Heap::alloc*` and
+   `dealloc_gc` call the table.
+10. **Buffers.** `alloc_bytes` / `realloc_bytes` / `free_bytes`; `RawBuf`
+    replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
+    in heap objects.
+11. **Stacks.** `stack` / `free_stack` through corosensei's `Stack` trait.
+12. **`mem::Strategy` public.** The `#[lang(memory_strategy)]` trait, the
+    built-ins as `impl`s, `#[memory(MyStrategy)]` for a program's own type,
+    the shape check (E04xx), capabilities folded at compile time, the
+    archive records the strategy's module; a user allocator example and
+    test (a bump allocator, a size-class allocator over the built-in
+    release glue).
+13. **Docs and tooling.** memory.md, the website's memory page, spool's
+    `[memory] strategy` naming a type, `info memory` for user strategies.
+
+Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
+13: 2-3 d; 36-54 days.
+
+## Decisions
+
+| # | Question | Recommendation |
+|---|----------|----------------|
+| 1 | Engines without native code | **Decided 2026-12-15:** JIT the strategy where Cranelift runs; wasm32 interprets it until the wasm emitter compiles it. One allocator, no Rust fallback. |
+| 2 | Rust's own allocations (runtime bookkeeping, compiler) | Stay on the system allocator; only what Coil code can reach (objects, their buffers, stacks) is the strategy's. |
+| 3 | Collectors | Stay runtime services the strategy calls; port later. |
+| 4 | Marker spelling | `#[lang(memory_strategy)] trait Strategy` in the embedded `mem` module; user types `impl mem::Strategy`; `#[memory(T)]` names one. |
