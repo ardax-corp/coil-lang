@@ -35,6 +35,7 @@ impl Isolate {
         rt.statics = vec![Value::default(); program.static_slots as usize];
         rt.program_string_cache = vec![Value::default(); program.strings.len()];
         rt.program_strings = program.strings;
+        rt.heap.get_mut().set_strategy_alloc(program.native.strategy_alloc());
         rt.native = Some(Box::new(NativeTable::new(Arc::clone(&program.native))));
         Self { rt, constants: program.constants, debug: Arc::new(program.debug), native: program.native, panicked: false }
     }

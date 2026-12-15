@@ -185,6 +185,13 @@ pub struct Heap {
     runtime_allocs: u64,
     /// Array storage grown ([`Self::account_resize`]).
     array_grows: u64,
+    /// The program's strategy's `alloc`, compiled from Coil, which the
+    /// runtime's young allocations take their slots from
+    /// (`docs/internals/memory-in-coil.md`, step 7b), and the context it
+    /// runs on (a [`crate::native::NativeCtx`]'s words: its heap, counters
+    /// and cursors are this heap's). `None` without native code.
+    strategy_alloc: Option<crate::native::StrategyAllocFn>,
+    strategy_ctx: Box<[u64]>,
     /// The live and resident bytes at the last release of empty chunks
     /// ([`Self::release_chunks_if_due`]).
     release_live: usize,
@@ -290,6 +297,8 @@ impl Default for Heap {
             watch: false,
             runtime_allocs: 0,
             array_grows: 0,
+            strategy_alloc: None,
+            strategy_ctx: Box::default(),
             release_live: 0,
             release_resident: 0,
             counting: counting::CountingState::default(),
@@ -428,8 +437,16 @@ impl Heap {
             && self.nursery
             && (self.finalizer_types.is_empty()
                 || data.finalizer_type_id().is_none_or(|t| !self.has_finalizer(t)));
+        // A slot the strategy gave is counted live there.
+        let mut counted = false;
         let slot = match self.reuse {
-            (0, ..) if young => self.slab.alloc_young(layout),
+            (0, ..) if young => match self.strategy_young_slot(layout) {
+                Some(p) => {
+                    counted = true;
+                    p
+                }
+                None => self.slab.alloc_young(layout),
+            },
             (0, ..) => self.slab.alloc(layout),
             (addr, l, was_young) if l == layout && was_young == young => {
                 self.reuse = (0, layout, false);
@@ -454,7 +471,7 @@ impl Heap {
         }
         let size = object.size();
         self.counts.alloc_bytes += size;
-        self.counts.live_count += 1;
+        self.counts.live_count += usize::from(!counted);
         self.runtime_allocs += 1;
         if young {
             content.header.generation.set(GEN_YOUNG);
@@ -1305,8 +1322,40 @@ impl Heap {
         heap.counting.frees = self.counting.frees;
         heap.counting.resources_only = self.counting.resources_only;
         heap.counting.born_header = self.counting.born_header;
+        heap.set_strategy_alloc(self.strategy_alloc);
         heap.sync_free_gate();
         heap
+    }
+
+    /// Take young slots from the program's strategy's compiled `alloc`
+    /// ([`crate::native::NativeCode::strategy_alloc`]); `None`: from the
+    /// slab.
+    pub fn set_strategy_alloc(&mut self, f: Option<crate::native::StrategyAllocFn>) {
+        self.strategy_alloc = f;
+        if f.is_some() && self.strategy_ctx.is_empty() {
+            self.strategy_ctx = vec![0u64; crate::native::STRATEGY_CTX_WORDS].into_boxed_slice();
+        }
+    }
+
+    /// A young slot of `layout` from the strategy's `alloc`, which counts
+    /// it as one live object; `None` when it has none to give (no strategy
+    /// code, a class native code does not bump, its gate shut or its chunk
+    /// spent).
+    #[inline]
+    fn strategy_young_slot(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+        let f = self.strategy_alloc?;
+        let (slot, _) = super::slab::slot_dims(layout);
+        let class = self.slab.young_cursor(super::slab::Slab::class_of(layout))?;
+        let (counts, bumps) = self.inline_alloc_ptrs();
+        // The hook reads the counters and cursors only (the cursors move as
+        // classes are made).
+        let ctx = &mut self.strategy_ctx;
+        ctx[crate::native::NATIVE_CTX_ALLOC_COUNTS as usize / 8] = counts as u64;
+        ctx[crate::native::NATIVE_CTX_ALLOC_BUMPS as usize / 8] = bumps as u64;
+        // SAFETY: the backend's entry for this ABI; the context names this
+        // heap's counters and cursors, which outlive the call.
+        let p = unsafe { f(ctx.as_mut_ptr(), class as i64, slot as i64) };
+        NonNull::new(p as usize as *mut u8)
     }
 
     /// The cap from [`Self::set_byte_cap`].
