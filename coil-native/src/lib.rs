@@ -292,6 +292,17 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             bytes[at + off..at + off + 4].copy_from_slice(&twin.to_le_bytes());
             relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), ids.entry[&i]));
         }
+        // The strategy's `alloc`, as the pseudo entry of no body
+        // (`machine::native::STRATEGY_ALLOC_PC`).
+        if let Some(id) = ids.strategy_alloc.get() {
+            let at = bytes.len();
+            bytes.resize(at + ENTRY_BYTES, 0);
+            bytes[at..at + 4].copy_from_slice(&machine::native::STRATEGY_ALLOC_PC.to_le_bytes());
+            bytes[at + 4..at + 6].copy_from_slice(&2u16.to_le_bytes());
+            bytes[at + 6..at + 8].copy_from_slice(&2u16.to_le_bytes());
+            bytes[at + 8] = 1;
+            relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), id));
+        }
         let count = bytes.len() / ENTRY_BYTES;
         if bytes.is_empty() {
             bytes.resize(ENTRY_BYTES, 0);
@@ -989,6 +1000,11 @@ fn jit_once(
         entries.push(native);
         entry_funcs.push(image::Entry { func: ids.entry[&i], entry: native });
     }
+    if let Some(id) = ids.strategy_alloc.get() {
+        let native = strategy_entry(module.get_finalized_function(id));
+        entries.push(native);
+        entry_funcs.push(image::Entry { func: id, entry: native });
+    }
     // A program with refused bodies does not run on native code alone.
     let image = recorder.filter(|_| refused.is_empty()).and_then(|recorder| {
         image::encode(image::Parts { module: &module, reserve, recorder, entries: &entry_funcs, sites: &sites, compiled: &compiled })
@@ -1134,6 +1150,7 @@ fn define_all<M: Module>(
         define_callbacks(module, cb, recorder.as_deref_mut())?;
     }
     define_rc_last(module, &ids, recorder.as_deref_mut())?;
+    define_strategy_entries(module, &ids, plan, recorder.as_deref_mut())?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -3675,6 +3692,10 @@ struct Ids {
     /// Set when a lowered body calls an extern function through the
     /// runtime's libffi call ([`Lower::runtime_extern_call`]).
     runtime_ffi: std::cell::Cell<bool>,
+    /// The strategy's `alloc` hook as a function the runtime calls
+    /// ([`define_strategy_entries`], `docs/internals/memory-in-coil.md`
+    /// step 7b): `extern "C" (ctx, class, slot) -> addr`.
+    strategy_alloc: std::cell::Cell<Option<FuncId>>,
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -4581,6 +4602,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         va_call_f,
         cb,
         runtime_ffi: Default::default(),
+        strategy_alloc: Default::default(),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
         // or counts: their "cold" paths run often enough that saving every
@@ -4751,6 +4773,73 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, e
         }
     }
     b.seal_all_blocks();
+}
+
+/// The pseudo entry that carries the strategy's `alloc` at `ptr` through
+/// the entry tables (`machine::native::STRATEGY_ALLOC_PC`).
+fn strategy_entry(ptr: *const u8) -> NativeEntry {
+    // SAFETY: only carried: `NativeCode::new` takes it out and calls it with
+    // the `StrategyAllocFn` ABI `define_strategy_entries` gave it.
+    let entry: NativeEntryFn = unsafe { std::mem::transmute::<*const u8, NativeEntryFn>(ptr) };
+    NativeEntry { pc: machine::native::STRATEGY_ALLOC_PC, arity: 2, suspends: false, reads: 2, ret_words: 1, generator: false, cleanup: false, entry, data: 0, twin: 0 }
+}
+
+/// Name of the strategy's allocation entry ([`define_strategy_entries`]).
+pub const STRATEGY_ALLOC_SYMBOL: &str = "coil_strategy_alloc";
+
+/// Define the strategy's entry points the runtime calls
+/// (`docs/internals/memory-in-coil.md`, step 7b): `coil_strategy_alloc`,
+/// the program's `alloc` hook ([`Plan::hooks`]) as a function of the C
+/// convention, `(ctx, class, slot) -> addr` (no bytes counted, no type's
+/// `drop` to check: the runtime does both), on `ctx` (a
+/// context whose heap, counters and cursors are the allocating heap's): the
+/// hook's body, which [`Lower`] emits as it does in place. The runtime's own
+/// allocations take their young slots there, so the strategy's Coil code
+/// is the one allocator of native code and of the runtime.
+fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let hook = &plan.hooks[ALLOC];
+    if hook.params.len() != 4 {
+        return Ok(());
+    }
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    let mut sig = Signature::new(module.isa().default_call_conv());
+    sig.params.extend((0..3).map(|_| AbiParam::new(types::I64)));
+    sig.returns.push(AbiParam::new(types::I64));
+    let entry = module.declare_function(STRATEGY_ALLOC_SYMBOL, Linkage::Export, &sig).map_err(e)?;
+    ctx.func.signature = sig;
+    {
+        let mut sites = Vec::new();
+        let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, hook);
+        let entry_block = lower.b.current_block().expect("entry block");
+        let params = lower.b.block_params(entry_block).to_vec();
+        // The hook reads its context from `ctx` itself: it calls no body,
+        // so the pinned register stays the caller's.
+        lower.ctx = params[0];
+        lower.pinned = false;
+        // The runtime counts the bytes itself and has checked the type's
+        // `drop`: the size and type are constants the hook's branches fold.
+        let size = lower.b.ins().iconst(types::I64, 0);
+        let no_type = lower.b.ins().iconst(types::I64, -1);
+        let args = [(params[1], None), (params[2], None), (size, Some(0)), (no_type, Some(-1))];
+        let r = lower.emit_hook_with(ALLOC, &args, None).expect("the alloc hook returns its slot");
+        lower.b.ins().return_(&[r]);
+        // Nothing bails in a hook: the bail block only returns.
+        lower.b.switch_to_block(lower.bail);
+        let zero = lower.b.ins().iconst(types::I64, 0);
+        lower.b.ins().return_(&[zero]);
+        lower.b.seal_all_blocks();
+        lower.b.finalize(fcfg);
+    }
+    module.define_function(entry, &mut ctx).map_err(|e| format!("cranelift strategy entry: {e:?}"))?;
+    if let (Some(r), Some(func)) = (recorder, image::Func::of(entry, &ctx)) {
+        r.add(func);
+    }
+    module.clear_context(&mut ctx);
+    ids.strategy_alloc.set(Some(entry));
+    Ok(())
 }
 
 /// Define the module's `coil_rc_last(ctx, word)`, which an inline
