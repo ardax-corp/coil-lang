@@ -3599,6 +3599,7 @@ struct Ids {
     va_call: FuncId,
     va_call_f: FuncId,
     va_call_p: FuncId,
+    cb_fn: FuncId,
     /// A program whose C code may call back ([`Plan::ffi_callbacks`]): its
     /// direct calls' trampolines and its callbacks' thunks.
     cb: Option<CbIds>,
@@ -4150,13 +4151,9 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
                     tag::STRUCT_REF => FFI_STRUCTS_ONE | FFI_STRUCTS_CONST,
                     _ => FFI_STRUCTS_ONE,
                 };
-                // A `mut S` writes back numbers and bools only: one with a
-                // pointer, string or lending field goes through the
-                // runtime's call.
+                // A `mut S` writes back as the runtime's call does: a
+                // lending field keeps its data.
                 let st = sig.struct_layout(id)?;
-                if t == tag::STRUCT_MUT && !st.fields.iter().all(|&(_, t)| c_plain_field(t)) {
-                    return None;
-                }
                 (CArg::Ptr(machine::native::ffi_arg_structs(id, st.size, flags)), ptr)
             }
             (tag::PTR, _) => (CArg::Ptr(FFI_ARG_PTR), ptr),
@@ -4534,6 +4531,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let va_call = module.declare_function("coil_native_va_call", Linkage::Import, &module.make_signature()).map_err(e)?;
     let va_call_f = module.declare_function("coil_native_va_call_f", Linkage::Import, &module.make_signature()).map_err(e)?;
     let va_call_p = module.declare_function("coil_native_va_call_p", Linkage::Import, &module.make_signature()).map_err(e)?;
+    let cb_fn = module.declare_function("coil_native_cb_fn", Linkage::Import, &s3).map_err(e)?;
     let cb = if plan.ffi_callbacks { Some(declare_callbacks(module, bodies, plan)?) } else { None };
     Ok(Ids {
         imp,
@@ -4601,6 +4599,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         va_call,
         va_call_f,
         va_call_p,
+        cb_fn,
         cb,
         runtime_ffi: Default::default(),
         // Helpers that return at most one word, switch no frame and call
@@ -5250,6 +5249,9 @@ struct Lower<'a> {
     va_call: FuncRef,
     va_call_f: FuncRef,
     va_call_p: FuncRef,
+    /// A callback argument's C pointer made at run time
+    /// ([`machine::native::coil_native_cb_fn`]).
+    cb_fn: FuncRef,
     /// The body's direct extern calls run in a program whose C code may
     /// call back: through a [`CbIds::calls`] trampoline.
     cb: Option<CbRefs>,
@@ -5520,6 +5522,7 @@ impl<'a> Lower<'a> {
         let va_call = module.declare_func_in_func(ids.va_call, func);
         let va_call_f = module.declare_func_in_func(ids.va_call_f, func);
         let va_call_p = module.declare_func_in_func(ids.va_call_p, func);
+        let cb_fn = module.declare_func_in_func(ids.cb_fn, func);
         let cb = ids.cb.as_ref().map(|cb| {
             // Only what the body's extern calls use.
             let pcs = code_ptr_pcs(body, plan);
@@ -5636,6 +5639,7 @@ impl<'a> Lower<'a> {
         va_call,
         va_call_f,
         va_call_p,
+        cb_fn,
             body_index: None,
             pins: false,
             is_pad: false,
@@ -5709,13 +5713,14 @@ impl<'a> Lower<'a> {
 
     /// Whether the direct extern call passing `params` on `args` can run
     /// where a C callback may interrupt it: a trampoline for its shape and
-    /// a thunk for each callback. (Its buffers are copies there:
+    /// a thunk for each callback whose function is known here. (Its buffers are copies there:
     /// [`Self::direct_extern_call`].)
     fn cb_call_ok(&self, sig: &compiler::native_mir::MirExternSig, args: &[ValueId], call: &CCall) -> bool {
         let Some(cb) = &self.cb else { return true };
         cb.calls.contains_key(&c_shape(call, sig.params.len()))
             && call.params.iter().enumerate().all(|(k, p)| match *p {
-                CArg::Callback(aux) => thunk_key(aux, args.get(3 + k).and_then(|a| cb.pcs.get(a)).copied()).is_some_and(|key| cb.thunks.contains_key(&key)),
+                // A function not known here gets its C pointer at run time.
+                CArg::Callback(aux) => thunk_key(aux, args.get(3 + k).and_then(|a| cb.pcs.get(a)).copied()).is_none_or(|key| cb.thunks.contains_key(&key)),
                 _ => true,
             })
     }
@@ -10786,8 +10791,23 @@ impl<'a> Lower<'a> {
             self.b.ins().call(self.ffi_struct_in, &[cx, id_v, w, at]);
             packed.insert(i, slot);
         }
+        // A callback argument whose function is a value: its C pointer,
+        // made (once per function) at run time.
+        let mut made_fns = HashMap::default();
+        for (i, p) in params.iter().enumerate() {
+            let CArg::Callback(aux) = *p else { continue };
+            let known = self.cb.as_ref().is_some_and(|cb| thunk_key(aux, cb.pcs.get(&words[i]).copied()).is_some());
+            if !known {
+                let w = self.get(f, words[i]);
+                let w = self.coerce(w, types::I64);
+                let aux_v = self.b.ins().iconst(types::I64, i64::from(aux));
+                let cx = self.cx();
+                let call = self.b.ins().call(self.cb_fn, &[cx, w, aux_v]);
+                made_fns.insert(i, self.b.inst_results(call)[0]);
+            }
+        }
         // An argument that cannot be passed has set its panic.
-        if !ptrs.is_empty() || !structs.is_empty() {
+        if !ptrs.is_empty() || !structs.is_empty() || !made_fns.is_empty() {
             self.bail_on_helper();
         }
         let mut csig = Signature::new(self.c_conv);
@@ -10799,7 +10819,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         if let Some(image) = &call.image {
-            self.image_args(f, image, words, params, &made, &packed, ret_slot, &mut csig, &mut cargs);
+            self.image_args(f, image, words, params, &made, &made_fns, &packed, ret_slot, &mut csig, &mut cargs);
         } else if let (CRet::Struct { n: 0, .. }, Some(slot)) = (ret, ret_slot) {
             csig.params.push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
             cargs.push(self.b.ins().stack_addr(types::I64, slot, 0));
@@ -10836,7 +10856,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 _ => {
-                    let v = self.c_arg_value(f, i, a, *p, &made);
+                    let v = self.c_arg_value(f, i, a, *p, &made, &made_fns);
                     csig.params.push(AbiParam::new(self.b.func.dfg.value_type(v)));
                     cargs.push(v);
                 }
@@ -10939,13 +10959,25 @@ impl<'a> Lower<'a> {
 
     /// A direct extern call's argument `i` (on `a`, passed as `p`, not a
     /// struct) as its C type: an `i64`, `f64`, `f32` or (a `bool`) `i8`.
-    fn c_arg_value(&mut self, f: &MirFunc, i: usize, a: ValueId, p: CArg, made: &HashMap<usize, (cranelift_codegen::ir::StackSlot, usize)>) -> cranelift_codegen::ir::Value {
+    fn c_arg_value(
+        &mut self,
+        f: &MirFunc,
+        i: usize,
+        a: ValueId,
+        p: CArg,
+        made: &HashMap<usize, (cranelift_codegen::ir::StackSlot, usize)>,
+        made_fns: &HashMap<usize, cranelift_codegen::ir::Value>,
+    ) -> cranelift_codegen::ir::Value {
         match p {
             CArg::Callback(aux) => {
                 let cb = self.cb.as_ref().expect("a callback argument runs in a program that calls back");
-                let key = thunk_key(aux, cb.pcs.get(&a).copied()).expect("a callback argument has its thunk");
-                let thunk = cb.thunks[&key];
-                self.b.ins().func_addr(types::I64, thunk)
+                match thunk_key(aux, cb.pcs.get(&a).copied()) {
+                    Some(key) => {
+                        let thunk = cb.thunks[&key];
+                        self.b.ins().func_addr(types::I64, thunk)
+                    }
+                    None => made_fns[&i],
+                }
             }
             CArg::Ptr(_) => {
                 let (slot, k) = made[&i];
@@ -10991,6 +11023,7 @@ impl<'a> Lower<'a> {
         words: &[ValueId],
         params: &[CArg],
         made: &HashMap<usize, (cranelift_codegen::ir::StackSlot, usize)>,
+        made_fns: &HashMap<usize, cranelift_codegen::ir::Value>,
         packed: &HashMap<usize, cranelift_codegen::ir::StackSlot>,
         ret_slot: Option<cranelift_codegen::ir::StackSlot>,
         csig: &mut Signature,
@@ -11031,7 +11064,7 @@ impl<'a> Lower<'a> {
                     vec![(Some(at), common::c_abi::Piece { src: 0, size: 8, loc: *loc, width: 8, fill: common::c_abi::Fill::Bytes })]
                 }
                 ArgPlan::Direct(pieces) => {
-                    let v = if buf.is_some() { None } else { Some(self.c_arg_value(f, i, a, p, made)) };
+                    let v = if buf.is_some() { None } else { Some(self.c_arg_value(f, i, a, p, made, made_fns)) };
                     pieces.iter().map(|&pc| (v, pc)).collect()
                 }
             };

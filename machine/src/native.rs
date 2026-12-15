@@ -3932,6 +3932,46 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
     own_ffi_copies(|| unsafe { (c.host.callback)(c.machine, ctx, CB_CALL, pc, aux, words, n as usize) })
 }
 
+/// A direct extern call's callback argument whose function is a value
+/// (not known where the call is): a C function pointer that runs body
+/// `pc` of callback signature `aux` as a compiled thunk does
+/// ([`coil_native_callback`]), made once per body and signature and kept.
+/// `0`, the call's panic set, when none can be made.
+///
+/// # Safety
+/// `ctx` is the call's [`NativeCtx`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_native_cb_fn(ctx: *mut NativeCtx, pc: u64, aux: u64) -> u64 {
+    type Fns = std::collections::HashMap<(u32, u32), usize>;
+    static FNS: std::sync::Mutex<Option<Fns>> = std::sync::Mutex::new(None);
+    unsafe fn run(_program: *mut std::ffi::c_void, pc: u32, aux: u32, words: *const u64, n: usize) -> u64 {
+        // SAFETY: the closure passes its `n` argument words.
+        unsafe { coil_native_callback(u64::from(pc), u64::from(aux), words, n as u64) }
+    }
+    let key = (common::Value::from(pc).as_int() as u32, aux as u32);
+    let mut fns = FNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&at) = fns.get_or_insert_with(Fns::default).get(&key) {
+        return at as u64;
+    }
+    match crate::ffi::make_callback(std::ptr::null_mut(), key.0, key.1, run) {
+        Ok(closure) => {
+            // Kept for the life of the process: C may hold it.
+            let closure = std::mem::ManuallyDrop::new(closure);
+            let at = closure.code_ptr_usize();
+            fns.get_or_insert_with(Fns::default).insert(key, at);
+            at as u64
+        }
+        Err(e) => {
+            drop(fns);
+            let c = unsafe { &mut *ctx };
+            c.trap = TRAP_MESSAGE;
+            // SAFETY: `call` set `message` for the call.
+            unsafe { *c.message = format!("cannot make a C callback: {e}") };
+            unsafe { bail(ctx) }
+        }
+    }
+}
+
 /// `f` on this thread's direct extern call copies ([`FFI_COPIES`]).
 pub(crate) fn with_ffi_copies<R>(f: impl FnOnce(&mut crate::ffi::DirectCopies) -> R) -> R {
     FFI_COPIES.with_borrow_mut(f)
@@ -4441,6 +4481,7 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
         ("coil_native_cb_enter", coil_native_cb_enter as *const u8),
         ("coil_native_cb_leave", coil_native_cb_leave as *const u8),
         ("coil_native_callback", coil_native_callback as *const u8),
+        ("coil_native_cb_fn", coil_native_cb_fn as *const u8),
         ("coil_native_export", coil_native_export as *const u8),
         ("coil_native_va_call", coil_native_va_call as *const u8),
         ("coil_native_va_call_f", coil_native_va_call_f as *const u8),
@@ -4454,7 +4495,7 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
     &TABLE.0
 }
 
-const HELPERS: usize = 64;
+const HELPERS: usize = 65;
 
 #[cfg(test)]
 mod pin_tests {
@@ -4483,6 +4524,19 @@ mod pin_tests {
             (coil_native_alloc(&mut ctx, ALLOC_FN, words.as_ptr(), 2, extra), coil_native_alloc(&mut ctx, ALLOC_FN, words.as_ptr(), 2, extra))
         };
         assert!(c != d && c != a);
+    }
+
+    /// A callback argument's C pointer made at run time
+    /// ([`coil_native_cb_fn`]): one per body and signature, kept.
+    #[test]
+    fn a_run_time_callback_pointer_is_made_once_per_body() {
+        let mut ctx = NativeCtx::new(0);
+        let aux = u64::from(common::encode_callback_sig(&[common::tag::INT], common::tag::INT).expect("signature"));
+        // SAFETY: `ctx` is a live context; no C code calls the pointers.
+        let (a, b, c) = unsafe { (coil_native_cb_fn(&mut ctx, 7, aux), coil_native_cb_fn(&mut ctx, 7, aux), coil_native_cb_fn(&mut ctx, 8, aux)) };
+        assert_ne!(a, 0);
+        assert_eq!(a, b, "one pointer per body and signature");
+        assert!(c != 0 && c != a);
     }
 
     /// The interpreter's `CowPin` / `CowUnpin` ([`cow_pin`], [`cow_unpin`]):

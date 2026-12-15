@@ -1054,7 +1054,9 @@ fn calls_placed_word_by_word_from_the_plan() {
         double va_all(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, ...) {\n\
             va_list ap; va_start(ap, e); double t = a + b + c + d + e + va_arg(ap, int64_t);\n\
             for (int i = 0; i < 9; i++) t += va_arg(ap, double) * (i + 2);\n\
-            t += va_arg(ap, int64_t) * 1000; t += va_arg(ap, int64_t) * 10000; va_end(ap); return t; }\n";
+            t += va_arg(ap, int64_t) * 1000; t += va_arg(ap, int64_t) * 10000; va_end(ap); return t; }\n\
+        int64_t va_sum(int64_t n, ...) {\n\
+            va_list ap; va_start(ap, n); int64_t t = 0; for (int64_t i = 0; i < n; i++) t += va_arg(ap, int64_t) * (i % 2 ? -1 : 1); va_end(ap); return t; }\n";
     std::fs::write(dir.join("calls.c"), c).expect("write C source");
     let lib = dir.join(if cfg!(target_os = "macos") { "libcalls.dylib" } else { "libcalls.so" });
     let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(dir.join("calls.c")).status();
@@ -1077,6 +1079,7 @@ fn calls_placed_word_by_word_from_the_plan() {
                  fn i32_late(int32 a1, int32 a2, int32 a3, int32 a4, int32 a5, int32 a6, int32 a7, int32 a8, int32 a9, int8 a10, int32 a11) -> int;\n\
                  fn va_all(int a, int b, int c, int d, int e, ...) -> float;\n\
                  fn named_len(Named s) -> int;\n\
+                 fn va_sum(int n, ...) -> int;\n\
              }}\n\
              fn main() {{\n\
                  let _ = println(format(\"%i\", pair_late(1, 2, 3, 4, 5, 6, 7, {{ x: 8, y: 9 }}, 3)));\n\
@@ -1086,13 +1089,15 @@ fn calls_placed_word_by_word_from_the_plan() {
                  let _ = println(format(\"%i\", i32_late(1, 2, 3, 4, 5, 6, 7, 8, -2, -3, 4)));\n\
                  let _ = println(format(\"%f\", va_all(1, 2, 3, 4, 5, 6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 7, 8)));\n\
                  let _ = println(format(\"%i\", named_len({{ name: \"abc\", n: 4 }})));\n\
+                 let _ = println(format(\"%i\", va_sum(40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40)));\n\
              }}\n"
         ),
     )
     .expect("write source");
     // 28 + 800 + 9000 + 30000; 28 + 100 + 2000 + 30000 + 400000; 1 + 8;
-    // 36 - 200 - 3000 + 40000; 21 + (2 + .. + 10) + 7000 + 80000.
-    let want = "39828\n432128.0\n9 5 6\n36836\n87075.0\n304\n";
+    // 36 - 200 - 3000 + 40000; 21 + (2 + .. + 10) + 7000 + 80000; 304;
+    // 1 - 2 + 3 - .. - 40 (83 words: past the old 64-word limit).
+    let want = "39828\n432128.0\n9 5 6\n36836\n87075.0\n304\n-20\n";
     for native in [true, false] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "calls", "--dload-trusted", "calls", "--ffi-search-path"]).arg(&dir);
