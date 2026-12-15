@@ -152,17 +152,16 @@ pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u3
     jit_with(bodies, body_ids, &[], true, None).map(|(p, _)| p)
 }
 
-/// The strategy's entries for an engine that interprets `bodies`
+/// The strategy's runtime entries for an engine that interprets `bodies`
 /// (`--engine mir`, `coil debug`; `docs/internals/memory-in-coil.md`, step
 /// 7c): the pseudo entries [`jit`] gives a program
-/// (`machine::native::STRATEGY_ALLOC_PC`, and `STRATEGY_REFILL_PC` since
-/// step 9a), compiled from the program's own hooks, so the runtime takes
-/// its young slots from the same Coil code as under native code. Push them
-/// onto the interpreter's entries. The hooks of a strategy are the same in
-/// every program of a process (their layout reads fold to this runtime's),
-/// so each strategy compiles once and its code stays for the rest of the
-/// process. Empty when they do not compile.
-pub fn strategy_entry(bodies: &[NativeBody]) -> Vec<NativeEntry> {
+/// (`machine::native::STRATEGY_ALLOC_PC`), compiled from the program's own
+/// hooks, so the runtime takes its young slots from the same Coil code as
+/// under native code. Append them onto the interpreter's entries. The hooks of
+/// a strategy are the same in every program of a process (their layout
+/// reads fold to this runtime's), so each strategy compiles once and its
+/// code stays for the rest of the process. Empty when it does not compile.
+pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     static ENTRIES: std::sync::Mutex<Vec<(String, Vec<NativeEntry>)>> = std::sync::Mutex::new(Vec::new());
     let hooks: Vec<NativeBody> = bodies.iter().filter(|b| compiler::macros::is_memory_hook(&b.name)).cloned().collect();
     // The strategy, by the `alloc` hook its program carries.
@@ -173,15 +172,12 @@ pub fn strategy_entry(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
         return entry.clone();
     }
-    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None).map_or_else(
-        |_| Vec::new(),
-        |(program, _)| {
-            let entries: Vec<NativeEntry> = program.entries.iter().filter(|e| machine::native::is_strategy_pc(e.pc)).copied().collect();
-            // Its code runs for the rest of the process.
-            std::mem::forget(program.keep);
-            entries
-        },
-    );
+    let entry = jit_with(&hooks, &StdHashMap::new(), &[], false, None).ok().map(|(program, _)| {
+        let entry = program.entries.into_iter().filter(|e| machine::native::STRATEGY_PCS.contains(&e.pc)).collect::<Vec<_>>();
+        // Its code runs for the rest of the process.
+        std::mem::forget(program.keep);
+        entry
+    }).unwrap_or_default();
     entries.push((key, entry.clone()));
     entry
 }
@@ -326,10 +322,9 @@ pub fn aot(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &
             bytes[at + off..at + off + 4].copy_from_slice(&twin.to_le_bytes());
             relocs.push((at + std::mem::offset_of!(machine::native::AotEntry, entry), ids.entry[&i]));
         }
-        // The strategy's `alloc`, as the pseudo entry of no body
-        // (`machine::native::STRATEGY_ALLOC_PC`).
-        for (pc, id) in [(machine::native::STRATEGY_ALLOC_PC, ids.strategy_alloc.get()), (machine::native::STRATEGY_REFILL_PC, ids.strategy_refill.get())] {
-            let Some(id) = id else { continue };
+        // Runtime hooks have reserved pcs and no ordinary body.
+        for (pc, id) in machine::native::STRATEGY_PCS.into_iter().zip(&ids.strategy_ids) {
+            let Some(id) = id.get() else { continue };
             let at = bytes.len();
             bytes.resize(at + ENTRY_BYTES, 0);
             bytes[at..at + 4].copy_from_slice(&pc.to_le_bytes());
@@ -993,7 +988,7 @@ fn jit_once(
     plan.ffi_callbacks |= !exports.is_empty();
     let refused = plan.refused.clone();
     // With no body to compile, the strategy's entries still compile when
-    // the program carries its hooks ([`strategy_entry`]).
+    // the program carries its hooks ([`strategy_entries`]).
     if plan.compile.is_empty() && !bodies.iter().any(|b| compiler::macros::is_memory_hook(&b.name)) {
         let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, keep: Arc::new(()) };
         return Ok(Attempt::Done(program, Vec::new()));
@@ -1037,8 +1032,8 @@ fn jit_once(
         entries.push(native);
         entry_funcs.push(image::Entry { func: ids.entry[&i], entry: native });
     }
-    for (pc, id) in [(machine::native::STRATEGY_ALLOC_PC, ids.strategy_alloc.get()), (machine::native::STRATEGY_REFILL_PC, ids.strategy_refill.get())] {
-        let Some(id) = id else { continue };
+    for (pc, id) in machine::native::STRATEGY_PCS.into_iter().zip(&ids.strategy_ids) {
+        let Some(id) = id.get() else { continue };
         let native = strategy_pseudo_entry(pc, module.get_finalized_function(id));
         entries.push(native);
         entry_funcs.push(image::Entry { func: id, entry: native });
@@ -1149,6 +1144,8 @@ struct Plan {
     /// The program carries them; bodies that carry none (a hand-built
     /// test's) take [`embedded_hooks`].
     hooks: [MirFunc; 5],
+    stack_hooks: [Option<MirFunc>; 2],
+    slab_refill: Option<MirFunc>,
     /// The count of an object native code makes in place, before a frame
     /// counts it: zero, or the immortal count under a strategy that counts
     /// only resource objects (the arena), which native code never makes in
@@ -1164,10 +1161,6 @@ struct Plan {
     /// chunks, born immortal. `None` in a program with no region, or under
     /// the arena.
     region_alloc: Option<MirFunc>,
-    /// The slab's nursery refill (`mem_slab::refill`, memory in Coil step
-    /// 9a), compiled as the runtime's `coil_strategy_refill`
-    /// ([`define_strategy_entries`]); `None` in a program that carries none.
-    slab_refill: Option<MirFunc>,
 }
 
 /// What [`define_all`] made: the declared ids, the bodies defined, the
@@ -2099,8 +2092,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    let slab_refill = hook(compiler::macros::MEM_SLAB_REFILL);
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, born_count, born_traced, region_alloc, slab_refill }
+    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_refill: hook(compiler::macros::MEM_SLAB_REFILL), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -3744,13 +3736,8 @@ struct Ids {
     /// Set when a lowered body calls an extern function through the
     /// runtime's libffi call ([`Lower::runtime_extern_call`]).
     runtime_ffi: std::cell::Cell<bool>,
-    /// The strategy's `alloc` hook as a function the runtime calls
-    /// ([`define_strategy_entries`], `docs/internals/memory-in-coil.md`
-    /// step 7b): `extern "C" (ctx, class, slot) -> addr`.
-    strategy_alloc: std::cell::Cell<Option<FuncId>>,
-    /// The slab's `refill` as a function the runtime calls, of the same
-    /// convention (step 9a).
-    strategy_refill: std::cell::Cell<Option<FuncId>>,
+    /// Runtime hooks in [`machine::native::STRATEGY_PCS`] order.
+    strategy_ids: [std::cell::Cell<Option<FuncId>>; machine::native::STRATEGY_PCS.len()],
     /// The runtime helpers a cold call in a loop may take through a
     /// wrapper that clobbers no register ([`quiet_cold_calls`]).
     quietable: HashSet<FuncId>,
@@ -4659,8 +4646,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         va_call_f,
         cb,
         runtime_ffi: Default::default(),
-        strategy_alloc: Default::default(),
-        strategy_refill: Default::default(),
+        strategy_ids: Default::default(),
         // Helpers that return at most one word, switch no frame and call
         // none of the program's own code. Not frees, allocations, pushes
         // or counts: their "cold" paths run often enough that saving every
@@ -4833,20 +4819,16 @@ fn thunk_body(b: &mut FunctionBuilder<'_>, callee: FuncRef, pc: u32, aux: u64, e
     b.seal_all_blocks();
 }
 
-/// The pseudo entry that carries a strategy entry at `ptr` through the
-/// entry tables (`machine::native::STRATEGY_ALLOC_PC`, `STRATEGY_REFILL_PC`).
+/// Carry one runtime hook through the JIT and code image entry tables.
 fn strategy_pseudo_entry(pc: u32, ptr: *const u8) -> NativeEntry {
     // SAFETY: only carried: `NativeCode::new` takes it out and calls it with
-    // the `StrategyAllocFn` ABI `define_strategy_entries` gave it.
+    // the C ABI `define_strategy_entries` gave it.
     let entry: NativeEntryFn = unsafe { std::mem::transmute::<*const u8, NativeEntryFn>(ptr) };
     NativeEntry { pc, arity: 2, suspends: false, reads: 2, ret_words: 1, generator: false, cleanup: false, entry, data: 0, twin: 0 }
 }
 
 /// Name of the strategy's allocation entry ([`define_strategy_entries`]).
 pub const STRATEGY_ALLOC_SYMBOL: &str = "coil_strategy_alloc";
-
-/// Name of the slab's nursery refill entry ([`define_strategy_entries`]).
-pub const STRATEGY_REFILL_SYMBOL: &str = "coil_strategy_refill";
 
 /// Define the strategy's entry points the runtime calls
 /// (`docs/internals/memory-in-coil.md`, step 7b): `coil_strategy_alloc`,
@@ -4857,88 +4839,65 @@ pub const STRATEGY_REFILL_SYMBOL: &str = "coil_strategy_refill";
 /// hook's body, which [`Lower`] emits as it does in place. The runtime's own
 /// allocations take their young slots there, so the strategy's Coil code
 /// is the one allocator of native code and of the runtime.
-///
-/// And `coil_strategy_refill`, the slab's `refill` (`mem_slab::refill`,
-/// step 9a) of the same convention, `(ctx, class, slot) -> addr`: the
-/// runtime calls it when a nursery class's chunk and freed slots are
-/// spent. Native code never emits it in place, so its own allocations
-/// still reach the runtime, and its safepoints, once a chunk is spent.
 fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
-    if let Some(refill) = plan.slab_refill.as_ref().filter(|h| h.params.len() == 2) {
-        let e = |e: cranelift_module::ModuleError| e.to_string();
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let hook = &plan.hooks[ALLOC];
+    if hook.params.len() != 4 {
+        return Ok(());
+    }
+    for (index, symbol) in [STRATEGY_ALLOC_SYMBOL, "coil_strategy_stack", "coil_strategy_free_stack", "coil_strategy_refill"].into_iter().enumerate() {
+        let Some(hook) = (match index {
+            0 => Some(hook),
+            1 | 2 => plan.stack_hooks[index - 1].as_ref(),
+            _ => plan.slab_refill.as_ref().filter(|h| h.params.len() == 2),
+        }) else { continue };
         let fcfg = module.isa().frontend_config();
         let mut fbc = FunctionBuilderContext::new();
         let mut ctx = module.make_context();
         let mut sig = Signature::new(module.isa().default_call_conv());
         sig.params.extend((0..3).map(|_| AbiParam::new(types::I64)));
         sig.returns.push(AbiParam::new(types::I64));
-        let entry = module.declare_function(STRATEGY_REFILL_SYMBOL, Linkage::Export, &sig).map_err(e)?;
+        let entry = module.declare_function(symbol, Linkage::Export, &sig).map_err(e)?;
         ctx.func.signature = sig;
         {
             let mut sites = Vec::new();
-            let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, refill);
+            let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, hook);
             let entry_block = lower.b.current_block().expect("entry block");
             let params = lower.b.block_params(entry_block).to_vec();
-            // As the `alloc` entry: the context comes in `ctx`.
+            // The hook reads its context from `ctx` itself: it calls no body,
+            // so the pinned register stays the caller's.
             lower.ctx = params[0];
             lower.pinned = false;
-            let r = lower.emit_hook_body(refill, true, &[(params[1], None), (params[2], None)], None).expect("`refill` returns its slot");
+            let r = match index {
+                0 => {
+                    // Heap::alloc counted the bytes and checked the type's drop.
+                    let size = lower.b.ins().iconst(types::I64, 0);
+                    let no_type = lower.b.ins().iconst(types::I64, -1);
+                    let args = [(params[1], None), (params[2], None), (size, Some(0)), (no_type, Some(-1))];
+                    lower.emit_hook_with(ALLOC, &args, None).expect("alloc returns its slot")
+                }
+                3 => lower.emit_hook_body(hook, true, &[(params[1], None), (params[2], None)], None).expect("refill returns its slot"),
+                1 => lower.emit_hook_body(hook, true, &[(params[1], None)], None).expect("stack returns its mapping"),
+                _ => {
+                    lower.emit_hook_body(hook, false, &[(params[1], None), (params[2], None)], None);
+                    lower.b.ins().iconst(types::I64, 0)
+                }
+            };
             lower.b.ins().return_(&[r]);
+            // Nothing bails in a hook: the bail block only returns.
             lower.b.switch_to_block(lower.bail);
             let zero = lower.b.ins().iconst(types::I64, 0);
             lower.b.ins().return_(&[zero]);
             lower.b.seal_all_blocks();
             lower.b.finalize(fcfg);
         }
-        module.define_function(entry, &mut ctx).map_err(|e| format!("cranelift strategy refill: {e:?}"))?;
+        module.define_function(entry, &mut ctx).map_err(|e| format!("cranelift strategy entry: {e:?}"))?;
         if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(entry, &ctx)) {
             r.add(func);
         }
         module.clear_context(&mut ctx);
-        ids.strategy_refill.set(Some(entry));
+        ids.strategy_ids[index].set(Some(entry));
     }
-    let e = |e: cranelift_module::ModuleError| e.to_string();
-    let hook = &plan.hooks[ALLOC];
-    if hook.params.len() != 4 {
-        return Ok(());
-    }
-    let fcfg = module.isa().frontend_config();
-    let mut fbc = FunctionBuilderContext::new();
-    let mut ctx = module.make_context();
-    let mut sig = Signature::new(module.isa().default_call_conv());
-    sig.params.extend((0..3).map(|_| AbiParam::new(types::I64)));
-    sig.returns.push(AbiParam::new(types::I64));
-    let entry = module.declare_function(STRATEGY_ALLOC_SYMBOL, Linkage::Export, &sig).map_err(e)?;
-    ctx.func.signature = sig;
-    {
-        let mut sites = Vec::new();
-        let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, ids, plan, &mut sites, hook);
-        let entry_block = lower.b.current_block().expect("entry block");
-        let params = lower.b.block_params(entry_block).to_vec();
-        // The hook reads its context from `ctx` itself: it calls no body,
-        // so the pinned register stays the caller's.
-        lower.ctx = params[0];
-        lower.pinned = false;
-        // The runtime counts the bytes itself and has checked the type's
-        // `drop`: the size and type are constants the hook's branches fold.
-        let size = lower.b.ins().iconst(types::I64, 0);
-        let no_type = lower.b.ins().iconst(types::I64, -1);
-        let args = [(params[1], None), (params[2], None), (size, Some(0)), (no_type, Some(-1))];
-        let r = lower.emit_hook_with(ALLOC, &args, None).expect("the alloc hook returns its slot");
-        lower.b.ins().return_(&[r]);
-        // Nothing bails in a hook: the bail block only returns.
-        lower.b.switch_to_block(lower.bail);
-        let zero = lower.b.ins().iconst(types::I64, 0);
-        lower.b.ins().return_(&[zero]);
-        lower.b.seal_all_blocks();
-        lower.b.finalize(fcfg);
-    }
-    module.define_function(entry, &mut ctx).map_err(|e| format!("cranelift strategy entry: {e:?}"))?;
-    if let (Some(r), Some(func)) = (recorder, image::Func::of(entry, &ctx)) {
-        r.add(func);
-    }
-    module.clear_context(&mut ctx);
-    ids.strategy_alloc.set(Some(entry));
     Ok(())
 }
 
@@ -13745,6 +13704,20 @@ impl<'a> Lower<'a> {
                             // A region's next chunk and OS pages: the
                             // runtime's host call, on the words in a stack
                             // slot.
+                            common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID if compiler::macros::STACK_HOOKS.contains(&hook.name.as_str()) => {
+                                // A stack can outlive the heap. Its context is the OS page
+                                // callback itself, including when freeing a parked fiber.
+                                let mut sig = Signature::new(self.c_conv);
+                                sig.params.extend((0..4).map(|_| AbiParam::new(types::I64)));
+                                sig.returns.push(AbiParam::new(types::I64));
+                                let sig = self.b.import_signature(sig);
+                                let id = self.b.ins().iconst(types::I64, i64::from(*native_id));
+                                let zero = self.b.ins().iconst(types::I64, 0);
+                                let mut args = [id, zero, zero, zero];
+                                args[1..][..a.len()].copy_from_slice(&a);
+                                let call = self.b.ins().call_indirect(sig, self.ctx, &args);
+                                self.b.inst_results(call)[0]
+                            }
                             common::MEM_REGION_REFILL_ID | common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID => {
                                 let MirInst::HostInvoke { layout, .. } = inst else { unreachable!() };
                                 let slot = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, (8 * a.len()) as u32, 3));

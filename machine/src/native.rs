@@ -775,11 +775,11 @@ pub const STRATEGY_ALLOC_PC: u32 = u32::MAX;
 /// [`StrategyAllocFn`]: `(ctx, class, slot) -> addr`, the first slot of
 /// the class's next spare nursery chunk, now its current one; `0` when no
 /// spare chunk waits.
-pub const STRATEGY_REFILL_PC: u32 = u32::MAX - 1;
+pub const STRATEGY_REFILL_PC: u32 = u32::MAX - 3;
 
 /// Whether `pc` is a strategy entry's pseudo pc, not a body's.
 pub fn is_strategy_pc(pc: u32) -> bool {
-    pc == STRATEGY_ALLOC_PC || pc == STRATEGY_REFILL_PC
+    STRATEGY_PCS.contains(&pc)
 }
 
 /// The program's strategy's entry points the runtime calls, compiled from
@@ -792,6 +792,8 @@ pub struct StrategyTable {
     /// The slab's nursery `refill` ([`STRATEGY_REFILL_PC`]).
     pub refill: Option<StrategyAllocFn>,
 }
+/// Reserved entries in order: alloc, stack, free_stack, refill.
+pub const STRATEGY_PCS: [u32; 4] = [STRATEGY_ALLOC_PC, u32::MAX - 1, u32::MAX - 2, STRATEGY_REFILL_PC];
 
 /// Words of a strategy call's context ([`StrategyAllocFn`]).
 pub const STRATEGY_CTX_WORDS: usize = std::mem::size_of::<NativeCtx>().div_ceil(8);
@@ -922,20 +924,27 @@ pub struct NativeCode {
     /// The program's strategy's entries (the [`STRATEGY_ALLOC_PC`] and
     /// [`STRATEGY_REFILL_PC`] entries).
     strategy: StrategyTable,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) stack_hooks: Option<crate::stacks::StackHooks>,
 }
 
 impl NativeCode {
     /// `sites` are the panic sites the code names.
     pub fn new(mut entries: Vec<NativeEntry>, sites: Vec<NativeSite>) -> Self {
-        let mut take = |pc: u32| {
-            entries.iter().position(|e| e.pc == pc).map(|k| {
-                let e = entries.swap_remove(k);
-                // SAFETY: the backend gave the entry this ABI
-                // (`define_strategy_entries`).
-                unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(e.entry) }
-            })
-        };
-        let strategy = StrategyTable { alloc: take(STRATEGY_ALLOC_PC), refill: take(STRATEGY_REFILL_PC) };
+        let [alloc, stack, free, refill] = STRATEGY_PCS.map(|pc| {
+            entries.iter().position(|e| e.pc == pc).map(|k| entries.swap_remove(k).entry)
+        });
+        // SAFETY: the backend gave these entries their respective C ABIs
+        // in define_strategy_entries. Remove them before indexing by pc.
+        let to_alloc = |f| unsafe { std::mem::transmute::<NativeEntryFn, StrategyAllocFn>(f) };
+        let strategy = StrategyTable { alloc: alloc.map(to_alloc), refill: refill.map(to_alloc) };
+        #[cfg(not(target_family = "wasm"))]
+        let stack_hooks = stack.zip(free).map(|(stack, free)| unsafe {
+            use crate::stacks::StackFn;
+            (std::mem::transmute::<NativeEntryFn, StackFn>(stack), std::mem::transmute::<NativeEntryFn, StackFn>(free))
+        });
+        #[cfg(target_family = "wasm")]
+        let _ = (stack, free);
         let code_len = entries.iter().map(|e| e.pc as usize + 1).max().unwrap_or(0);
         let mut by_pc = vec![0u32; code_len];
         let mut kept = Vec::with_capacity(entries.len());
@@ -952,7 +961,10 @@ impl NativeCode {
                 fast[e.pc as usize] = word | (u64::from(e.arity) << FAST_ARITY_SHIFT);
             }
         }
-        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None, strategy }
+        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None, strategy,
+            #[cfg(not(target_family = "wasm"))]
+            stack_hooks,
+        }
     }
 
     /// The program's strategy's entries, for the runtime's allocations.
@@ -3628,7 +3640,7 @@ thread_local! {
 /// send it a word, a yield gives back the yielded word and the parked
 /// call's context, and it returns the body's outcome.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, usize), NativeOutcome, corosensei::stack::DefaultStack>;
+pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, usize), NativeOutcome, crate::stacks::FiberStack>;
 
 /// The native side of a generator whose body runs natively: owned by its
 /// `ObjCoroutine` while it is suspended (`gen_fiber.rs`).

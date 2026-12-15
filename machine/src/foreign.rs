@@ -122,6 +122,7 @@ fn start() -> Option<Box<Foreign>> {
     rt.natives = natives;
     rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
     rt.heap.owned_mut().set_memory(program.memory);
+    rt.heap.owned_mut().set_memory_options(program.memory_options);
     crate::collect::swap_static_word_kinds(Arc::clone(&program.static_word_kinds));
     rt.live_threads = live_threads;
     rt.worker_cap = crate::thread::WorkerCap::from_count(reactor.worker_count());

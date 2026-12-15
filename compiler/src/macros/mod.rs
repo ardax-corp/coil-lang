@@ -75,6 +75,13 @@ pub const THREAD_LOCKS_SOURCE: &str = include_str!("../prelude/thread_locks.coil
 /// of one is a `use thread_locks::x` ([`forward_thread_uses`]).
 pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", "try_read", "try_write", "Shared", "Atomic", "SharedBuffer", "BufferElement"];
 
+/// Public memory strategy contract, alongside the mem::raw and mem::os natives.
+pub const MEM_MODULE: &str = "mem";
+
+pub fn mem_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem.coil")
+}
+
 /// Module path of the counting strategy's inline hooks
 /// (`docs/internals/memory-strategy.md`, step 3a): `retain` and `release`,
 /// which native code emits in place of each count change.
@@ -85,6 +92,9 @@ pub const MEM_RC_MODULE: &str = "mem_rc";
 /// release and its young enum tree's, which native code calls out of
 /// line.
 pub const MEM_RC_HOOKS: [&str; 5] = ["mem_rc::retain", "mem_rc::release", "mem_rc::alloc", "mem_rc::last", "mem_rc::tree"];
+
+/// Stack hooks shared by all built-in strategies.
+pub const STACK_HOOKS: [&str; 2] = ["mem_rc::stack", "mem_rc::free_stack"];
 
 /// Module path of the arena strategy's inline hooks (step 4a): the
 /// counting strategy's `retain` and `release`, and an `alloc` that only
@@ -134,7 +144,7 @@ pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 5] {
 /// Whether `name` is a strategy's hook: a body native code emits in place
 /// and no body calls.
 pub fn is_memory_hook(name: &str) -> bool {
-    MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC || name == MEM_SLAB_REFILL
+    STACK_HOOKS.contains(&name) || MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC || name == MEM_SLAB_REFILL
 }
 
 /// `src` with each `LAYOUT_<name>` written as `layout(index)`
@@ -405,6 +415,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(STREAM_IO_SOURCE)
     } else if path == ffi_buffers_module_path() {
         Some(FFI_BUFFERS_SOURCE)
+    } else if path == mem_module_path() {
+        Some(include_str!("../prelude/mem.coil"))
     } else if path == mem_rc_module_path() {
         Some(mem_rc_source())
     } else if path == mem_arena_module_path() {
@@ -421,7 +433,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 15] = [
+pub const EMBEDDED_MODULES: [&str; 16] = [
+    MEM_MODULE,
     MACRO_MODULE,
     DERIVE_MODULE,
     TASK_MODULE,
@@ -461,6 +474,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(STREAM_IO_MODULE)
     } else if path == ffi_buffers_module_path() {
         Some(FFI_BUFFERS_MODULE)
+    } else if path == mem_module_path() {
+        Some(MEM_MODULE)
     } else if path == mem_rc_module_path() {
         Some(MEM_RC_MODULE)
     } else if path == mem_arena_module_path() {
@@ -502,6 +517,9 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == FFI_BUFFERS_MODULE {
         return Some((ffi_buffers_module_path(), FFI_BUFFERS_MODULE));
+    }
+    if head == MEM_MODULE && path.len() <= 1 {
+        return Some((mem_module_path(), MEM_MODULE));
     }
     if head == MEM_RC_MODULE {
         return Some((mem_rc_module_path(), MEM_RC_MODULE));

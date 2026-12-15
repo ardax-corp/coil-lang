@@ -150,13 +150,7 @@ impl DapServer {
                     io::Error::other(e.to_string())
                 })?;
                 let grants = merge_launch_grants(&self.grants, &args);
-                let memory = match args.get("memory").and_then(|v| v.as_str()).map(common::MemoryStrategy::parse) {
-                    Some(Err(e)) => {
-                        self.send_error(writer, request_seq, command, &e)?;
-                        return Ok(true);
-                    }
-                    m => m.and_then(Result::ok),
-                };
+                let memory = args.get("memory").and_then(|v| v.as_str()).map(str::to_owned);
                 match DebugSession::compile(
                     config,
                     &path_str,

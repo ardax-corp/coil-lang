@@ -32,7 +32,9 @@ impl Heap {
     /// grow by the growth factor.
     pub(crate) fn cycles_ran(&mut self) {
         self.counting.cycle_runs += 1;
-        self.gc_next_threshold = self.counts.alloc_bytes.saturating_mul(self.gc_growth_factor.max(2)).max(GC_NEXT_THRESHOLD).min(self.byte_cap);
+        let growth = Self::option_or(self.options.growth_factor, GC_GROWTH_FACTOR).max(2);
+        let floor = Self::option_or(self.options.gc_threshold, GC_NEXT_THRESHOLD);
+        self.gc_next_threshold = self.counts.alloc_bytes.saturating_mul(growth).max(floor).min(self.byte_cap);
         // The `rc-check` build traces again after a little more allocation.
         #[cfg(feature = "rc-check")]
         if self.memory.traces() {
@@ -139,14 +141,21 @@ impl Heap {
         // target's trial count. An object something outside the walk owns
         // keeps a count above zero.
         let holders: Vec<Object> = self.objects().filter(|&o| self.cycle_start(o)).collect();
+        let mut live = Vec::new();
         for &h in &holders {
             let c = h.rc_count();
             if c == 0 || c == COUNT_IMMORTAL || seen.contains_key(&h.addr()) {
                 continue;
             }
             seen.insert(h.addr(), (Color::Gray, i64::from(c)));
-            work.push(h);
-            while let Some(o) = work.pop() {
+            work.push((h, 0u64));
+            while let Some((o, depth)) = work.pop() {
+                // Leave outgoing counts intact and retain the frontier.
+                // The live walk below must always run to completion.
+                if self.options.max_depth != 0 && depth >= self.options.max_depth {
+                    live.push(o);
+                    continue;
+                }
                 kids.clear();
                 self.rc_children(o, &mut kids);
                 for &k in &kids {
@@ -155,7 +164,7 @@ impl Heap {
                         continue;
                     }
                     let e = seen.entry(k.addr()).or_insert_with(|| {
-                        work.push(k);
+                        work.push((k, depth + 1));
                         (Color::Gray, i64::from(c))
                     });
                     e.1 -= 1;
@@ -164,7 +173,7 @@ impl Heap {
         }
         // Live: an outside owner, a runtime root, a kind kept whole; and
         // everything they reach.
-        let mut live: Vec<Object> = Vec::new();
+
         for (&addr, &(_, trial)) in &seen {
             // SAFETY: `seen` holds only live objects' addresses.
             let Some(o) = (unsafe { Object::from_header(addr) }) else { continue };

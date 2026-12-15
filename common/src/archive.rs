@@ -490,6 +490,9 @@ pub struct ArchivedProgram {
     /// The memory strategy the bodies were compiled for
     /// ([`crate::MemoryStrategy::code`]); the runtime runs them under it.
     pub memory: u8,
+    pub memory_options: crate::MemoryOptions,
+    /// Selected Coil type. The entry module has an empty namespace.
+    pub strategy_type: String,
 }
 
 /// An `extern fn` as an archive keeps it ([`crate::ExportedFn`]).
@@ -653,6 +656,8 @@ mod tests {
             exports: Vec::new(),
             fn_locals: Vec::new(),
             memory: 0,
+            memory_options: Default::default(),
+            strategy_type: "mem::Counting".into(),
         };
         rkyv::to_bytes::<rkyv::rancor::Error>(&p).unwrap().to_vec()
     }

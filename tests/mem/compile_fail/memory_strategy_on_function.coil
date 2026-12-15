@@ -1,0 +1,3 @@
+// @expected E0416
+#[memory_strategy(MyAllocator)]
+fn main() {}

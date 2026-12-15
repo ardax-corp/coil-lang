@@ -109,6 +109,7 @@ fn run_on(rt: &mut Runtime, job: Job) {
         // pointer (B2.3).
         rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
         rt.heap.owned_mut().set_memory(program.memory);
+        rt.heap.owned_mut().set_memory_options(program.memory_options);
         rt.heap.owned_mut().publish_for_threads();
         rt.live_threads = Arc::clone(&live_threads);
         rt.reactor = Arc::clone(&reactor);

@@ -18,7 +18,7 @@ use reporting::{ErrorCode, Message};
 
 use crate::macros::{CallPosition, MacroDecl, MacroKind, PendingMacro};
 
-const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "memory", "doc"];
+const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "memory", "allocator", "memory_strategy", "doc"];
 
 /// Optimizer hints: speed only, never behaviour (`docs/internals/opt-hints.md`).
 const OPT_HINTS: &[&str] = &["inline", "cold", "hot"];
@@ -391,7 +391,16 @@ fn validate_attrs<'x, 'a>(
                 span.into_range(),
             ));
         }
-        if attr.name == "memory" && !matches!(&attr.args, AttrArgs::Idents(names) if names.len() == 1) {
+        let single = matches!(&attr.args, AttrArgs::Idents(names) if names.len() == 1);
+        if attr.name == "memory_strategy" && (target != "class" || !single) {
+            messages.push(Message::error(ErrorCode::MemoryStrategy,
+                "`#[memory_strategy(Name)]` registers one name on a class".to_string(), span.into_range()));
+        }
+        if attr.name == "allocator" && (target != "function" || !(single || matches!(&attr.args, AttrArgs::Named(..)))) {
+            messages.push(Message::error(ErrorCode::MemoryStrategy,
+                "`#[allocator(Strategy)]` selects a strategy on `fn main` with optional constant arguments".to_string(), span.into_range()));
+        }
+        if attr.name == "memory" && !single {
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
                 "`#[memory(Strategy)]` names one memory strategy".to_string(),
@@ -615,11 +624,12 @@ fn region_exit(node: &Output<'_>, in_loop: bool) -> Option<(&'static str, Simple
 
 /// The strategy `#[memory(Strategy)]` on a program's top-level `fn main`
 /// names, with the function's span.
-pub fn program_memory<'a>(ast: &Output<'a>) -> Option<(&'a str, SimpleSpan)> {
+pub fn program_memory<'a, 'b>(ast: &'b Output<'a>) -> Option<(&'a str, SimpleSpan, &'b AttrArgs<'a>)> {
     let Expression::Program(children) = ast.1.as_ref() else { return None };
     children.iter().find_map(|d| match d.1.as_ref() {
-        Expression::Function { name: "main", attrs, .. } => attrs.iter().find(|a| a.name == "memory").and_then(|a| match &a.args {
-            AttrArgs::Idents(names) => names.first().map(|n| (*n, d.0)),
+        Expression::Function { name: "main", attrs, .. } => attrs.iter().find(|a| matches!(a.name, "memory" | "allocator")).and_then(|a| match &a.args {
+            AttrArgs::Idents(names) => names.first().map(|n| (*n, d.0, &a.args)),
+            AttrArgs::Named(name, _) => Some((*name, d.0, &a.args)),
             _ => None,
         }),
         _ => None,
@@ -692,10 +702,15 @@ fn expand_decls<'a>(decls: &mut Vec<Output<'a>>, pending: &mut Vec<PendingMacro>
         // next round (in the macro's output).
         if let Expression::Function { attrs, body, is_coro, name, .. } = decls[i].1.as_mut() {
             let is_ffi_sig = body.is_none();
-            if *name != "main" && attrs.iter().any(|a| a.name == "memory") {
+            let selections = attrs.iter().filter(|a| matches!(a.name, "memory" | "allocator")).count();
+            if selections > 1 {
+                messages.push(Message::error(ErrorCode::MemoryStrategy,
+                    "choose the program allocator only once".to_string(), span.into_range()));
+            }
+            if *name != "main" && selections != 0 {
                 messages.push(Message::error(
                     ErrorCode::MemoryStrategy,
-                    "`#[memory(...)]` on a function chooses the program's memory strategy: it goes on the entry module's `fn main`".to_string(),
+                    "`#[allocator(...)]` or `#[memory(...)]` on a function chooses the program's memory strategy: it goes on the entry module's `fn main`".to_string(),
                     span.into_range(),
                 ));
             }
