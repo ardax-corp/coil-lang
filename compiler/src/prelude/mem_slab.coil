@@ -559,6 +559,36 @@ fn free_bytes(int addr, int size) -> int {
     return 0;
 }
 
+// The stock entry declines the optional pass. Installed methods return
+// bool (0 or 1), including for the empty (0, 0) availability probe.
+#[no_alloc]
+fn cycle_keep(int owners, int incoming) -> int {
+    return -1;
+}
+
+// Borrow the mark queue before trial deletion. Count parallel edges
+// separately, using only the stopped graph's dense indices.
+#[no_alloc]
+fn cycle_incoming(int graph, int count) -> int {
+    let edges = load64(graph);
+    let queue = load64(wrapping_add(graph, 16));
+    let i = 0;
+    while i < count {
+        store64(wrapping_add(queue, i << 3), 0);
+        i = wrapping_add(i, 1);
+    }
+    // Discovery order and edge emission order can differ.
+    let stop = load64(wrapping_add(graph, 8));
+    i = 0;
+    while i < stop {
+        let child = load64(wrapping_add(edges, i << 3));
+        let slot = wrapping_add(queue, child << 3);
+        store64(slot, wrapping_add(load64(slot), 1));
+        i = wrapping_add(i, 1);
+    }
+    return count;
+}
+
 // Counting's trial deletion over a stopped heap. The runtime lends a
 // table of four-word rows (count, first edge, past last edge, live),
 // a flat list of child indices and one queue slot per row. Only the

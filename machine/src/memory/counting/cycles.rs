@@ -73,9 +73,32 @@ impl Candidates {
     fn classify(&mut self, heap: &Heap) {
         let pass = heap.slab_code().and_then(|code| code.strategy().cycle_pass)
             .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_pass));
+        // Both Coil walks initialize each queue slot before reading it.
+        let mut queue = Vec::<u64>::with_capacity(self.rows.len());
+        if let Some(strategy) = heap.slab_code().map(|code| code.strategy())
+            && let (Some(keep), Some(incoming)) = (strategy.cycle_keep, strategy.cycle_incoming)
+            // SAFETY: cycle_keep is a pure scalar predicate. Only the
+            // stock entry can return the reserved word -1.
+            && unsafe { keep.call(std::ptr::null(), 0, 0) } != u64::MAX
+        {
+            let span = [self.edges.as_ptr() as u64, self.edges.len() as u64, queue.as_mut_ptr() as u64];
+            // SAFETY: each child index was assigned by insert. The
+            // trusted prepass writes one incoming count per row.
+            unsafe {
+                let n = incoming.call(std::ptr::null(), span.as_ptr() as u64, self.rows.len() as u64);
+                assert_eq!(n as usize, self.rows.len());
+                queue.set_len(self.rows.len());
+            }
+            for (row, &n) in self.rows.iter_mut().zip(&queue) {
+                // SAFETY: no graph addresses or context reach user code.
+                // Only add seeds. Trial deletion still proves every release.
+                if unsafe { keep.call(std::ptr::null(), row.trial as u64, n) } != 0 {
+                    row.live = 1;
+                }
+            }
+        }
         #[cfg(debug_assertions)]
         let mut reference = self.rows.clone();
-        let mut queue = vec![0u64; self.rows.len()];
         let graph = [self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
         // SAFETY: all indices were assigned by insert. Each range covers
         // a slice of edges. Only the hook accesses the rows and queue for

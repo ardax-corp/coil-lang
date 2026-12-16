@@ -374,6 +374,29 @@ the trial count, a half-open edge range and a live flag. The runtime
 seeds explicit roots, objects that cannot be freed, and the depth limit's
 frontier. A root outside the table can still keep a candidate child alive.
 
+A selected class with Counting's capabilities may supply
+`#[no_alloc] pub static fn cycle_keep(int owners, int incoming) -> bool`.
+See [FanIn](../../examples/collector/policy.coil) and its
+[entry point](../../examples/collector/main.coil). The usual defining-module
+memory grant still applies. The compiler folds literal class settings and
+checks the installed MIR for an acyclic scalar computation. It refuses
+raw loads, stores, host services and calls other than wrapping arithmetic.
+This is a retention policy for Counting. It cannot change ownership
+lowering, run finalizers, force reclamation or request a tracing pass.
+
+When the optional predicate is present, `mem_slab::cycle_incoming`
+initializes a counter per candidate in the borrowed mark queue and counts
+every edge, including duplicates. The host supplies the exact edge length
+because a depth-first walk may emit the last row's edges before other
+rows. For each row the predicate sees its original strong count and
+incoming count. True seeds liveness. False preserves all existing seeds.
+There are no addresses, heap contexts or writable metadata in this call.
+The stock entry returns the reserved word -1 for a (0, 0) probe. A user
+predicate returns a boolean even for that input. Both stock programs and
+older archives without the entries skip the prepass. Scratch allocation
+and lifetime stay with the host. Coil initializes and reuses the same
+linear queue for propagation, with no second edge list or per-node allocation.
+
 `mem_slab::cycle_pass` subtracts each internal edge. A remaining positive
 count means an outside owner. The hook traces from these owners and the
 seeded rows using a queue bounded by the candidate count. The live walk
