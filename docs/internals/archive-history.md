@@ -327,10 +327,6 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
-Minor 84 appends `root_set`, the Coil half of a root snapshot. Programs
-without the entry use the build-time one. Only the parity check calls it;
-the collectors' roots are unchanged.
-
 Minor 83 adds the Roots command to the Counting graph cursor. Earlier
 runtimes cannot verify closed-set proposals. The hook order, frame layout
 and MIR format are unchanged. Older cursors reject Roots conservatively.

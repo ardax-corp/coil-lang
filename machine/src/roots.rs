@@ -156,11 +156,11 @@ pub(crate) struct RootSet {
     pub(crate) scalars: u64,
 }
 
-/// Enumerate `snap` with the program's (or the build-time) Coil entry, and
-/// validate its answer: every id in range, once, with known kind bits.
-pub(crate) fn enumerate(heap: &Heap, snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
-    let select = heap.slab_code().and_then(|code| code.strategy().root_set)
-        .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::root_set));
+/// Enumerate `snap` with the build-time Coil entry (no program or archive
+/// supplies it), and validate its answer: every id in range, once, with
+/// known kind bits.
+pub(crate) fn enumerate(snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
+    let select = crate::native::SlabFn::Native(crate::native::bootstrap::root_set);
     let v = snap.objects.len();
     let mut masks = vec![0u64; v];
     let mut out = vec![0u64; v];
@@ -224,7 +224,7 @@ pub(crate) fn shadow<H: GcHost + ?Sized>(h: &H) {
         return;
     }
     let snap = RootSnapshot::capture(h, limit());
-    let new = enumerate(&h.rt().heap, &snap);
+    let new = enumerate(&snap);
     let line = match &new {
         Ok(set) => {
             check(h, &snap, set);

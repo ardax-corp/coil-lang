@@ -514,8 +514,10 @@ returns each root once in first-seen order with its merged kind bits. An
 incomplete snapshot returns -2 and the caller must keep every object; an
 unknown source or kind returns -1, which the host treats the same way.
 The host checks every returned id is in range, appears once and carries
-known kind bits. The entry is trusted (no strategy can override it) and
-older archives use the build-time one.
+known kind bits. The entry is trusted: it is compiled into the runtime at
+build time only (`common::BOOTSTRAP_HOOKS`, Cranelift or wasm32 object),
+so no strategy overrides it, no program carries or compiles it and the
+archive format is unchanged.
 
 The collectors still take their roots from `for_each_root`. Right after
 reading them, `roots::shadow` captures a snapshot at the same point of the
