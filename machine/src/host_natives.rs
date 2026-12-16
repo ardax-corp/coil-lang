@@ -1449,7 +1449,11 @@ mod tests {
         assert_eq!(names.get(290).map(String::as_str), Some(common::MEM_OS_MAP_NATIVE));
         assert_eq!(names.get(294).map(String::as_str), Some(common::MEM_OS_PAGE_SIZE_NATIVE));
         assert_eq!(names.get(295).map(String::as_str), Some(common::MEM_RELEASE_WORD_NATIVE));
-        assert_eq!(names.last().map(String::as_str), Some(common::MEM_RELEASE_TREE_NATIVE));
+        assert_eq!(names.get(296).map(String::as_str), Some(common::MEM_RELEASE_TREE_NATIVE));
+        assert_eq!(names.get(297).map(String::as_str), Some(common::MEM_HOST_AVAILABLE_NATIVE));
+        assert_eq!(names.get(298).map(String::as_str), Some(common::MEM_HOST_ALLOC_NATIVE));
+        assert_eq!(names.get(299).map(String::as_str), Some(common::MEM_HOST_RESIZE_NATIVE));
+        assert_eq!(names.get(300).map(String::as_str), Some(common::MEM_HOST_FREE_NATIVE));
         assert_eq!(attach, 119);
     }
 
@@ -1962,7 +1966,11 @@ mod tests {
             registrations.get(end + 154).map(|(n, _)| n.as_str()),
             Some(common::MEM_OS_MAP_NATIVE)
         );
-        assert_eq!(registrations.len(), end + 161);
+        assert_eq!(
+            registrations.get(end + 164).map(|(n, _)| n.as_str()),
+            Some(common::MEM_HOST_FREE_NATIVE)
+        );
+        assert_eq!(registrations.len(), end + 165);
     }
 
     #[test]
