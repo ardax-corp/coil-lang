@@ -5986,11 +5986,12 @@ fn nursery_hooks_own_both_sides_of_managed_list_churn() {
 }
 
 fn run_list_strategy(class: &str, take_free: &str) {
-    // All runs are synchronous and single-threaded. The three aligned words
+    // All runs are synchronous and single-threaded. The five aligned words
     // outlive every heap and hook that receives their address.
-    let mut events = [0u64; 3];
+    let mut events = [0u64; 5];
     let src = format!(r#"
 use mem::Strategy;
+use mem::os::{{page_size, map, unmap, protect}};
 use mem::raw::{{load64, store64}};
 use prelude::num::wrapping_add;
 #[memory_strategy(list_policy)]
@@ -6003,6 +6004,26 @@ impl Strategy for {class} {{
     #[no_alloc] pub static fn traces() -> bool {{ return false; }}
 }}
 impl {class} {{
+    #[no_alloc]
+    pub static fn stack(int size) -> int {{
+        let page = page_size();
+        let len = wrapping_add(size, page);
+        let addr = map(len);
+        if addr == 0 {{ return 0; }}
+        if !protect(addr, page, 0) {{
+            unmap(addr, len);
+            return 0;
+        }}
+        let stacks = wrapping_add({class}::events, 24);
+        store64(stacks, wrapping_add(load64(stacks), 1));
+        return addr;
+    }}
+    #[no_alloc]
+    pub static fn free_stack(int addr, int size) {{
+        unmap(addr, wrapping_add(size, page_size()));
+        let unmapped = wrapping_add({class}::events, 32);
+        store64(unmapped, wrapping_add(load64(unmapped), 1));
+    }}
     #[no_alloc]
     pub static fn take_young(int cursor, int slot) -> int {{
         {take_free}
@@ -6069,7 +6090,8 @@ fn main() {{
         let run = run_with_code(program.clone(), Arc::new(code), start);
         assert!(!run.panicked, "{engine}: {}", run.output);
         // Refill supplies the first node. Runtime setup may allocate too.
-        let [bumped, freed, reused] = events;
+        let [bumped, freed, reused, stacks, unmapped] = events;
+        assert!(stacks > 0 && stacks == unmapped, "{class} {engine}: {events:?}");
         assert!(bumped + reused >= 256 && freed >= 257, "{class} {engine}: {events:?}");
         assert_eq!(reused != 0, !take_free.is_empty(), "{class} {engine}: {events:?}");
     }
