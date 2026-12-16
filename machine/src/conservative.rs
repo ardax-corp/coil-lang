@@ -239,7 +239,27 @@ fn remove_words(words: *const Vec<u64>) {
 const BELOW: usize = 4096;
 
 fn saved_stack_start(at: usize) -> usize {
-    at.saturating_sub(BELOW)
+    let from = at.saturating_sub(BELOW);
+    // Windows commits stacks on demand. Only the extra margin can extend
+    // into the moving guard. Query it while the stack is pinned, after the
+    // switch has saved its registers, so we keep every newly committed word.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualQuery};
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let size = std::mem::size_of_val(&info);
+        // SAFETY: VirtualQuery writes only to info. It does not read the
+        // stack or clear PAGE_GUARD. Never guess a shorter span on error.
+        let written = unsafe { VirtualQuery(from as *const _, &mut info, size) };
+        assert_eq!(written, size, "could not query the saved stack");
+        assert_eq!(info.State, MEM_COMMIT, "uncommitted saved stack margin");
+        if info.Protect & PAGE_GUARD != 0 {
+            let end = (info.BaseAddress as usize).checked_add(info.RegionSize).unwrap();
+            assert!(end <= at, "stack marker inside the guard");
+            return end;
+        }
+    }
+    from
 }
 
 #[cfg(all(test, windows))]
@@ -251,8 +271,8 @@ fn saved_stack_margin_stops_at_the_moving_guard() {
     let low = stack.teb_fields().StackLimit;
     // A new stack has a single usable page above its moving guard.
     // Compare bounds only, without touching or consuming the guard.
-    assert_eq!(saved_stack_start(low + 16), low);
-    assert_eq!(saved_stack_start(top), top - BELOW);
+    assert!(saved_stack_start(low + 16) == low);
+    assert!(saved_stack_start(top) == top - BELOW);
 }
 
 thread_local! {
