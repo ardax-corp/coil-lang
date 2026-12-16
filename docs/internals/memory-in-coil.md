@@ -265,9 +265,15 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
       `#[no_alloc]`. Embeddings can install the three C callbacks together
       with `coil_set_buffer_allocator` before use (see [embedding.md](embedding.md)).
       The built-in strategies use them for heap buffers when installed.
-      Still open: route user allocation, release, heap walks, buffers
-      and stacks through the strategy methods as their runtime interfaces
-      land, and exercise the bump and size-class allocators.
+      The compiler now binds optional [low-level methods](memory.md#optional-low-level-hooks)
+      to the selected program's reserved entries. Custom nursery methods
+      take precedence over built-in cursor and free-list shortcuts.
+      Native MIR and the debugger use the JIT table. The WASI runner and
+      test harness bind the same restricted MIR as interpreted packages.
+      Native stacks require compiled stack hooks. A compile-time isolate
+      uses its own embedded strategy and sandbox permissions. A runtime
+      grant does not authorize running the application allocator inside
+      the compiler. Arbitrary extern calls remain outside the hook ABI.
 13. **Docs and tooling.** memory.md, the website's memory page, spool's
     `[memory] strategy` naming a type, `info memory` for user strategies.
 

@@ -5970,35 +5970,52 @@ fn generator_protocol_removes_step_wrappers_for_delegation_and_objects() {
 
 #[test]
 fn nursery_hooks_own_both_sides_of_managed_list_churn() {
-    // All runs are synchronous and single-threaded. The two aligned words
+    run_list_strategy("Bump", "");
+    // A second class with identical policy prefers a previously released
+    // slot of this size to extending the bump pointer.
+    let reuse = format!(r#"
+        let head = wrapping_add(cursor, {});
+        let ptr = load64(head);
+        if ptr != 0 {{
+            store64(head, load64(wrapping_add(ptr, {})));
+            let reused = wrapping_add(Recycle::events, 16);
+            store64(reused, wrapping_add(load64(reused), 1));
+            return ptr;
+        }}"#, machine::native::BUMP_FREE, machine::native::BUMP_FREE_LINK);
+    run_list_strategy("Recycle", &reuse);
+}
+
+fn run_list_strategy(class: &str, take_free: &str) {
+    // All runs are synchronous and single-threaded. The three aligned words
     // outlive every heap and hook that receives their address.
-    let mut events = [0u64; 2];
+    let mut events = [0u64; 3];
     let src = format!(r#"
 use mem::Strategy;
 use mem::raw::{{load64, store64}};
 use prelude::num::wrapping_add;
-#[memory_strategy(bump)]
-class Bump {{ pub static events: int = 0, }}
-impl Strategy for Bump {{
+#[memory_strategy(list_policy)]
+class {class} {{ pub static events: int = 0, }}
+impl Strategy for {class} {{
     #[no_alloc] pub static fn counts() -> bool {{ return true; }}
     #[no_alloc] pub static fn counts_all() -> bool {{ return true; }}
     #[no_alloc] pub static fn frees() -> bool {{ return true; }}
     #[no_alloc] pub static fn collects() -> bool {{ return true; }}
     #[no_alloc] pub static fn traces() -> bool {{ return false; }}
 }}
-impl Bump {{
+impl {class} {{
     #[no_alloc]
     pub static fn take_young(int cursor, int slot) -> int {{
+        {take_free}
         let at = load64(cursor);
         let after = wrapping_add(at, slot);
         if after > load64(wrapping_add(cursor, 8)) {{ return 0; }}
         store64(cursor, after);
-        store64(Bump::events, wrapping_add(load64(Bump::events), 1));
+        store64({class}::events, wrapping_add(load64({class}::events), 1));
         return at;
     }}
     #[no_alloc]
     pub static fn free_young(int head, int addr) -> int {{
-        let frees = wrapping_add(Bump::events, 8);
+        let frees = wrapping_add({class}::events, 8);
         store64(frees, wrapping_add(load64(frees), 1));
         store64(wrapping_add(addr, {}), load64(head));
         store64(head, addr);
@@ -6006,11 +6023,10 @@ impl Bump {{
     }}
 }}
 class Node {{ pub value: int, pub next: Option<Node>, }}
-#[allocator(Bump, events = {})]
-fn main() {{
+fn churn(int n) -> int {{
     let head: Option<Node> = Option::None;
     let i = 0;
-    while i < 128 {{
+    while i < n {{
         head = Option::Some(new Node(i, head));
         i += 1;
     }}
@@ -6019,14 +6035,18 @@ fn main() {{
         total += node.value;
         head = node.next;
     }}
-    if total != 8128 {{ panic("bad list"); }}
+    return total;
+}}
+#[allocator({class}, events = {})]
+fn main() {{
+    if churn(128) + churn(129) != 16384 {{ panic("bad list"); }}
 }}
 "#, machine::native::BUMP_FREE_LINK, events.as_mut_ptr() as usize);
     let mut pipeline = Pipeline::new();
     let mut grants = compiler::HostGrants::deny_all();
     grants.allow_memory.push(String::new());
     pipeline.set_host_grants(grants);
-    let compiled = compile(&mut pipeline, &src).expect("bump program");
+    let compiled = compile(&mut pipeline, &src).expect("list program");
     let pcs = body_ids(&pipeline);
     let program = thread_program(&compiled.constants, &pipeline);
     for engine in ["native", "mir", "interpreted hooks"] {
@@ -6049,6 +6069,8 @@ fn main() {{
         let run = run_with_code(program.clone(), Arc::new(code), start);
         assert!(!run.panicked, "{engine}: {}", run.output);
         // Refill supplies the first node. Runtime setup may allocate too.
-        assert!(events[0] >= 127 && events[1] >= 128, "{engine}: {events:?}");
+        let [bumped, freed, reused] = events;
+        assert!(bumped + reused >= 256 && freed >= 257, "{class} {engine}: {events:?}");
+        assert_eq!(reused != 0, !take_free.is_empty(), "{class} {engine}: {events:?}");
     }
 }
