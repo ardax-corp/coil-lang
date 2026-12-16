@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
-# The workspace test suite in two halves, for CI's `test (…, 1/2)` and
-# `test (…, 2/2)` jobs: `cargo test` runs one test binary after another, and a
-# handful of slow CLI binaries make up half of the time, so two runners each
-# take about half instead of one taking all of it.
+# CI runs the slow group on one runner and alternates the other integration
+# targets between two more runners to bound link space and wall time.
 #
 #   scripts/ci_test.sh 1     the slow binaries listed in SHARD1
-#   scripts/ci_test.sh 2     every other test binary, plus every lib and bin
-#   scripts/ci_test.sh all   both, in one cargo invocation (no sharding)
+#   scripts/ci_test.sh 2     even indices of the rest, plus every lib and bin
+#   scripts/ci_test.sh 3     odd indices of the rest
+#   scripts/ci_test.sh all   one cargo invocation (no sharding)
 #
 # Extra arguments go to the test binaries (after `--`), e.g. `--skip NAME`.
-# A test binary added later lands in shard 2 on its own.
-#
 # Works in the bash of every CI runner (msys2 on Windows): no jq or python.
 set -euo pipefail
 
-shard="${1:?usage: scripts/ci_test.sh 1|2|all [test args]}"
+shard="${1:?usage: scripts/ci_test.sh 1|2|3|all [test args]}"
 shift
 
 # About half of the suite's run time on a 4-core Linux runner (2026-12).
@@ -24,7 +21,7 @@ SHARD1="package_cli auto_par_cli debug_cli pipeline"
 # target's "kind" first, then "crate_types", then "name".
 all_tests=$(cargo metadata --no-deps --format-version 1 \
   | grep -o '"kind":\["test"\],"crate_types":\["bin"\],"name":"[^"]*"' \
-  | sed 's/.*"name":"//; s/"$//' | sort -u)
+  | sed 's/.*"name":"//; s/"$//' | LC_ALL=C sort -u)
 
 args=()
 case "$shard" in
@@ -36,13 +33,16 @@ case "$shard" in
       fi
       args+=(--test "$t")
     done ;;
-  2)
-    args+=(--lib --bins)
+  2|3)
+    if [[ $shard == 2 ]]; then args+=(--lib --bins); fi
+    index=0
     while read -r t; do
-      case " $SHARD1 " in *" $t "*) ;; *) args+=(--test "$t") ;; esac
+      case " $SHARD1 " in *" $t "*) continue ;; esac
+      if (( index % 2 == shard - 2 )); then args+=(--test "$t"); fi
+      index=$((index + 1))
     done <<<"$all_tests" ;;
   all) args+=(--lib --tests --bins) ;;
-  *) echo "usage: scripts/ci_test.sh 1|2|all [test args]" >&2; exit 2 ;;
+  *) echo "usage: scripts/ci_test.sh 1|2|3|all [test args]" >&2; exit 2 ;;
 esac
 
 # A FAILED summary with exit 0 must still fail the job.
