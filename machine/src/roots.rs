@@ -176,9 +176,14 @@ pub(crate) fn enumerate(snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
     // and output buffers hold one word per object id, and every distinct
     // id is written to the output once. The span is private to this call.
     let n = unsafe { select.call(std::ptr::null(), span.as_mut_ptr() as u64, snap.records.len() as u64) };
+    validate(snap.complete, n, &out, &masks, [span[5], span[6], span[7]])
+}
+
+fn validate(complete: bool, n: u64, out: &[u64], masks: &[u64], [accepted, unresolved, scalars]: [u64; 3]) -> Result<RootSet, RetainAll> {
+    let v = masks.len();
     match n as i64 {
-        -2 if !snap.complete => return Err(RetainAll::Incomplete),
-        _ if !snap.complete => return Err(RetainAll::Protocol),
+        -2 if !complete => return Err(RetainAll::Incomplete),
+        _ if !complete => return Err(RetainAll::Protocol),
         n if n < 0 || n as usize > v => return Err(RetainAll::Protocol),
         _ => {}
     }
@@ -191,7 +196,7 @@ pub(crate) fn enumerate(snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
         }
         roots.push((id, mask));
     }
-    Ok(RootSet { roots, accepted: span[5], unresolved: span[6], scalars: span[7] })
+    Ok(RootSet { roots, accepted, unresolved, scalars })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
