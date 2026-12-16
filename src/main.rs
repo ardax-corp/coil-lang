@@ -545,8 +545,9 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
             eprintln!("error: `{name}` cannot run: {why}");
             complete = false;
         }
-        std::mem::forget(program.keep);
-        machine::native::install_for_next_run(program.entries, program.sites, complete);
+        // SAFETY: the compiler binds the reserved memory entries before capture.
+        let code = unsafe { program.into_code(complete) };
+        machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
         return;
     }
     // The strategy's hooks run compiled under the interpreter too.
@@ -560,9 +561,9 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
         eprintln!("error: `{name}` cannot run: {why}");
     }
     let complete = program.refused.is_empty();
-    // Its entries point into it for the rest of the process.
-    std::mem::forget(program.keep);
-    machine::native::install_for_next_run(program.entries, program.sites, complete);
+    // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+    let code = unsafe { program.into_code(complete) };
+    machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
 }
 
 /// Install an archive's MIR for the coming run. `name` is what the error

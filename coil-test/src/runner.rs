@@ -159,7 +159,8 @@ fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBo
             inventory(&format!("refused\t{file}\t{name}\t{why}"));
         }
         let complete = refused.is_empty();
-        let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
+        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+        let code = unsafe { program.into_code(complete) };
         return (!code.is_empty()).then(|| Arc::new(code));
     }
     if engine == Engine::Mir || cfg!(target_family = "wasm") {
@@ -175,7 +176,8 @@ fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBo
             inventory(&format!("refused\t{file}\t{name}\t{why}"));
         }
         let complete = program.refused.is_empty();
-        let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
+        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+        let code = unsafe { program.into_code(complete) };
         return (!code.is_empty()).then(|| Arc::new(code));
     }
     jitted_code(&bodies, &pcs, file)

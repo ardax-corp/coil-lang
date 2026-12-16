@@ -22,11 +22,18 @@ impl crate::InterpProgram {
     /// The program owns the bodies for as long as a heap uses their entries.
     ///
     /// # Safety
-    /// The embedded strategies must be compiler-owned, with the names
-    /// and ABI reserved for these modules.
+    /// Reserved entries must come from the compiler, including validated
+    /// overrides from trusted memory modules. Any attached native strategy
+    /// must cover the program's hooks and outlive the resulting code.
     pub unsafe fn into_code(self, complete: bool) -> machine::native::NativeCode {
+        // Native MIR and the debugger attach JIT entries. WASI (including
+        // mixed code) and compile-time execution use the same bodies here.
+        let native = self.entries.iter().any(|e| e.pc == machine::native::STRATEGY_ALLOC_PC);
         let code =
             machine::native::NativeCode::new(self.entries, self.sites).with_complete(complete);
+        if native {
+            return code.with_keep(self.keep);
+        }
         let resolve = |name: &str| {
             let body = self.keep.bodies.iter().find(|b| b.mir.name == name)?;
             if !fits(&body.mir) || body.refused {
