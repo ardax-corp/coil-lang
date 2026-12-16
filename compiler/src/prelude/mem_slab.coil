@@ -1055,3 +1055,38 @@ fn release_edges(int span, int count) -> int {
     }
     return n;
 }
+
+// Scan only after a material change and when resident bytes exceed
+// twice the live bytes plus slack. Subtract first to avoid overflow.
+// All inputs are nonnegative address-space sizes.
+#[no_alloc]
+fn release_due(int snapshot, int slack) -> int {
+    let resident = load64(snapshot);
+    let live = load64(wrapping_add(snapshot, 8));
+    let previous = load64(wrapping_add(snapshot, 16));
+    let before = load64(wrapping_add(snapshot, 24));
+    let excess = wrapping_sub(resident, slack);
+    if excess <= live || wrapping_sub(excess, live) <= live {
+        return 0;
+    }
+    if excess >= previous || wrapping_sub(before, live) >= slack {
+        return 1;
+    }
+    return 0;
+}
+
+// A pending finalizer or close owns one turn, even if a temporary
+// retain drops back to zero before the driver drains the batch.
+#[no_alloc]
+fn cleanup_due(int span, int candidate) -> int {
+    let entries = load64(span);
+    let count = load64(wrapping_add(span, 8));
+    let i = 0;
+    while i < count {
+        if load64(wrapping_add(entries, i << 3)) == candidate {
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+    return 1;
+}

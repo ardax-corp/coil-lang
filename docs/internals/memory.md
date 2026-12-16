@@ -414,7 +414,9 @@ If more actions are due on this second pass, Coil defers reclamation
 until the next collection. Otherwise `mem_slab::release_edges` selects
 every outgoing count to return before any dead slot is destroyed.
 `mem_slab::release_action` selects keep, release or defer for zero-count
-work. The runtime applies atomic decrements, clears weak handles and
+work. `mem_slab::cleanup_due` checks the pending queue before adding
+a deferred callback, preserving first-in order across temporary retains.
+The runtime applies atomic decrements, clears weak handles and
 destroys typed payloads. Coil links the recycled
 slots into nursery (`free_young`) or old-space (`free`) lists. Heaps
 without program hooks use the build-time Coil entries. Debug builds compare trial deletion
@@ -430,7 +432,7 @@ locates stack bounds and holds suspended fibers still while the native
 `mem_slab::stack_words` hook copies complete aligned words outside the
 runtime's own address range. The host appends register snapshots and
 registered word buffers. Without a program hook the Cranelift bootstrap
-entry performs the same scan. If it cannot account for every stack, MarkSweep skips collection.
+entry performs the same scan. If it cannot account for every stack, including on WASI, MarkSweep skips collection.
 These operations require cooperation from the execution engine and OS.
 A foreign calling convention alone cannot guarantee a stable snapshot.
 
@@ -484,7 +486,8 @@ over gives its empty chunks to the same stock (a retired chunk leaves its table'
 slot walk for good). A job's heap lives only as
 long as the job, and an unmap stops every thread to flush its TLB.
 
-Chunks stay mapped. Freed slots are reused; once the slab's resident bytes run more than
+Chunks stay mapped. Freed slots are reused. `mem_slab::release_due` checks current
+and previous resident and live sizes. Once the slab's resident bytes run more than
 `RELEASE_SLACK` (32 MiB) past twice the live bytes, `Heap::release_chunks_if_due` gives the pages
 of every empty chunk back to the OS (`Slab::release_empty_chunks`, `madvise(MADV_DONTNEED)`, unix
 only). It runs after a release or an early free of at least 4096 objects and after a cycle pass,

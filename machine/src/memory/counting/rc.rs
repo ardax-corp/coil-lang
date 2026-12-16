@@ -798,7 +798,12 @@ impl Heap {
             match self.release_action(obj) {
                 0 => continue,
                 2 => {
-                    if !self.counting.due.contains(&obj.addr()) {
+                    let due = self.slab_code().and_then(|code| code.strategy().cleanup_due)
+                        .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cleanup_due));
+                    let span = [self.counting.due.as_ptr() as u64, self.counting.due.len() as u64];
+                    // SAFETY: the trusted hook compares opaque words in the
+                    // borrowed queue. No object is dereferenced.
+                    if unsafe { due.call(std::ptr::null(), span.as_ptr() as u64, obj.addr()) } != 0 {
                         self.counting.due.push(obj.addr());
                     }
                     continue;

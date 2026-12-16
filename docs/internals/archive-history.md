@@ -328,7 +328,8 @@ arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
 Minor 81 appends `cycle_incoming` and `cycle_keep` for optional Counting policies.
-Older archives have neither entry and continue to use ordinary trial deletion.
+It also appends `release_due` and `cleanup_due`. Older archives continue to use
+ordinary trial deletion and get the two scheduling decisions from bootstrap.
 
 Minor 80 adds owned slot traversal, root discovery, cleanup sequencing and release hooks.
 
