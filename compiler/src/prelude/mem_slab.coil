@@ -1090,3 +1090,79 @@ fn cleanup_due(int span, int candidate) -> int {
     }
     return 1;
 }
+
+// A zero initial command skips traversal, including scratch allocation.
+#[no_alloc]
+fn cycle_walk(int previous, int reply) -> int {
+    return 0;
+}
+
+// Trusted cursor over the same dense graph as cycle_pass. Only this
+// body sees the frame. The policy supplies an opcode, never an index.
+// Frame: rows, edges, stack, depth labels, count, depth, root, focus.
+// Stack frames hold a node and its next outgoing edge. Depth labels
+// are zero for unseen, positive while active and -1 when finished.
+#[no_alloc]
+fn cycle_cursor(int frame, int op) -> int {
+    let rows = load64(frame);
+    let edges = load64(wrapping_add(frame, 8));
+    let stack = load64(wrapping_add(frame, 16));
+    let labels = load64(wrapping_add(frame, 24));
+    let count = load64(wrapping_add(frame, 32));
+    let level = wrapping_add(frame, 40);
+    let depth = load64(level);
+    let root = wrapping_add(frame, 48);
+    let focus = wrapping_add(frame, 56);
+    let node = load64(focus);
+    store64(focus, count);
+    if op == 1 {
+        if depth == 0 {
+            node = load64(root);
+            while node < count && load64(wrapping_add(labels, node << 3)) != 0 {
+                node = wrapping_add(node, 1);
+            }
+            if node == count {
+                return -2;
+            }
+            store64(root, wrapping_add(node, 1));
+        } else {
+            let top = wrapping_add(stack, wrapping_sub(depth, 1) << 4);
+            let row = wrapping_add(rows, load64(top) << 5);
+            let cursor = wrapping_add(top, 8);
+            let edge = load64(cursor);
+            if edge == load64(wrapping_add(row, 16)) {
+                return -2;
+            }
+            node = load64(wrapping_add(edges, edge << 3));
+            store64(cursor, wrapping_add(edge, 1));
+        }
+        store64(focus, node);
+        return load64(wrapping_add(labels, node << 3));
+    }
+    if op == 3 && depth > 0 {
+        depth = wrapping_sub(depth, 1);
+        let done = load64(wrapping_add(stack, depth << 4));
+        store64(wrapping_add(labels, done << 3), -1);
+        store64(level, depth);
+        return depth;
+    }
+    if node == count {
+        return -3;
+    }
+    let label = wrapping_add(labels, node << 3);
+    let row = wrapping_add(rows, node << 5);
+    if op == 2 && depth < count && load64(label) == 0 {
+        let slot = wrapping_add(stack, depth << 4);
+        store64(slot, node);
+        store64(wrapping_add(slot, 8), load64(wrapping_add(row, 8)));
+        depth = wrapping_add(depth, 1);
+        store64(level, depth);
+        store64(label, depth);
+        return depth;
+    }
+    if op == 4 {
+        store64(wrapping_add(row, 24), 1);
+        return depth;
+    }
+    return -3;
+}

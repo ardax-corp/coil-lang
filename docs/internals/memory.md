@@ -397,6 +397,36 @@ older archives without the entries skip the prepass. Scratch allocation
 and lifetime stay with the host. Coil initializes and reuses the same
 linear queue for propagation, with no second edge list or per-node allocation.
 
+Counting can additionally run a strategy-authored depth-first walk.
+See [LongCycles](../../examples/graph_collector/policy.coil) and its
+[driver](../../examples/graph_collector/main.coil). The compiler applies
+the same acyclic scalar restrictions to
+`#[no_alloc] pub static fn cycle_walk(int previous, int reply) -> int`.
+Starting with (0, 0), each call returns zero to stop or a command. The
+next call sees that command verbatim and the cursor's scalar reply.
+Only the low three command bits reach the trusted `mem_slab::cycle_cursor`.
+The other bits are private strategy state.
+
+| Low bits | Cursor operation |
+| --- | --- |
+| 1 | Next unseen start at depth zero, otherwise next outgoing target. Reply 0 for unseen, positive active depth, -1 finished, -2 exhausted. |
+| 2 | Enter the selected unseen vertex. Reply with the new one-based depth. |
+| 3 | Leave the top vertex, pruning any remaining edges. Reply with the new depth. |
+| 4 | Add the selected vertex to the live seeds. Reply with the current depth. |
+
+Only a successful Next leaves a selection. Every Enter consumes one
+unseen vertex, so the stack fits in two words per candidate (index and
+edge cursor). The existing queue holds depth labels until propagation.
+The cursor derives all indices from validated rows and edges. User code
+cannot rewrite a label, cursor, count or existing mark. A full walk needs
+at most V + E successful advances, V + 1 exhausted advances, V pops and
+V + E selections acted on. The host enforces that bound (4V + 2E + 1)
+even for a policy that repeatedly asks for the end of a list. A protocol
+error (private reply -3) or budget exhaustion retains the whole batch.
+The stock first command is zero and older archives omit the entry, so
+neither path allocates a traversal stack. A new snapshot after callbacks
+starts a fresh walk. The optional predicates and traversal only add seeds.
+
 `mem_slab::cycle_pass` subtracts each internal edge. A remaining positive
 count means an outside owner. The hook traces from these owners and the
 seeded rows using a queue bounded by the candidate count. The live walk

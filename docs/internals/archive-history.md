@@ -327,6 +327,9 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 82 appends `cycle_walk` and `cycle_cursor`. Programs without these
+entries keep the existing Counting and optional `cycle_keep` paths.
+
 Minor 81 appends `cycle_incoming` and `cycle_keep` for optional Counting policies.
 It also appends `release_due` and `cleanup_due`. Older archives continue to use
 ordinary trial deletion and get the two scheduling decisions from bootstrap.

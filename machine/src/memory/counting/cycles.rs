@@ -70,6 +70,51 @@ impl Candidates {
         }
     }
 
+    /// The installed policy sees only its previous command and a scalar
+    /// reply. All cursor movement and scratch indexing belong to the
+    /// trusted Coil entry. A failed walk conservatively keeps this batch.
+    fn walk(&mut self, heap: &Heap, labels: &mut Vec<u64>) -> bool {
+        let Some(code) = heap.slab_code() else { return true };
+        let strategy = code.strategy();
+        let Some(policy) = strategy.cycle_walk else { return true };
+        // SAFETY: the compiler validates a bounded, scalar-only method.
+        let mut command = unsafe { policy.call(std::ptr::null(), 0, 0) };
+        if command == 0 {
+            return true;
+        }
+        let cursor = strategy.cycle_cursor
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_cursor));
+        let n = self.rows.len();
+        // Reuse the incoming counts / mark queue for DFS depth labels.
+        labels.clear();
+        labels.resize(n, 0);
+        let mut stack = vec![[0u64; 2]; n];
+        let mut frame = [
+            self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64,
+            stack.as_mut_ptr() as u64, labels.as_mut_ptr() as u64,
+            n as u64, 0, 0, n as u64,
+        ];
+        // A complete walk needs at most one advance and one action per
+        // root/edge, one exhausted advance and pop per vertex, and EOF.
+        // Bound repeated exhausted advances independently of user state.
+        let budget = 4 * n as u64 + 2 * self.edges.len() as u64 + 1;
+        for _ in 0..budget {
+            // SAFETY: ranges and child indices come from graph discovery.
+            // Each vertex enters the stack at most once. Only the trusted
+            // cursor sees the frame, and it can only add liveness seeds.
+            let reply = unsafe { cursor.call(std::ptr::null(), frame.as_mut_ptr() as u64, command & 7) };
+            if reply == (-3i64) as u64 {
+                return false;
+            }
+            // SAFETY: neither scalar is an address or runtime capability.
+            command = unsafe { policy.call(std::ptr::null(), command, reply) };
+            if command == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     fn classify(&mut self, heap: &Heap) {
         let pass = heap.slab_code().and_then(|code| code.strategy().cycle_pass)
             .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_pass));
@@ -96,6 +141,12 @@ impl Candidates {
                     row.live = 1;
                 }
             }
+        }
+        if !self.walk(heap, &mut queue) {
+            for row in &mut self.rows {
+                row.live = 1;
+            }
+            return;
         }
         #[cfg(debug_assertions)]
         let mut reference = self.rows.clone();
