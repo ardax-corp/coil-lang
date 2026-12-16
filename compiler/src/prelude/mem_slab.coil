@@ -382,6 +382,25 @@ fn region_refill(int cursor, int rec) -> int {
     return first;
 }
 
+// Rows are [chunk index, free slot count]. Spare (-1) and previously
+// released (-2) markers follow the counts, in scan precedence order.
+#[no_alloc]
+fn count_free_slots(int rows, int request) -> int {
+    let count = load64(request);
+    let tally = load64(wrapping_add(request, 8));
+    while count != 0 {
+        let cell = wrapping_add(tally, load64(rows) << 3);
+        let value = load64(wrapping_add(rows, 8));
+        if value >= 0 {
+            value = wrapping_add(load64(cell), value);
+        }
+        store64(cell, value);
+        rows = wrapping_add(rows, 16);
+        count = wrapping_sub(count, 1);
+    }
+    return 0;
+}
+
 // Keep the survivor order while removing chunks selected for return.
 // The host supplies one byte per chunk and owns every record in the list.
 #[no_alloc]

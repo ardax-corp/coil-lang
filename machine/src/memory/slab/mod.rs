@@ -656,6 +656,39 @@ fn list_indices(head: u64) -> Vec<usize> {
     out
 }
 
+// Use fixed-width words even on wasm32. Bound scratch space independently
+// of the number of slots in old space.
+const ROW_BATCH: usize = 256;
+
+struct Occupancy<'a> {
+    free: &'a mut [u64],
+    rows: Vec<[u64; 2]>,
+}
+
+impl Occupancy<'_> {
+    fn push(&mut self, index: usize, count: u64) {
+        assert!(index < self.free.len());
+        self.rows.push([index as u64, count]);
+        if self.rows.len() == ROW_BATCH {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let request = [self.rows.len() as u64, self.free.as_mut_ptr() as u64];
+        // SAFETY: push checked every index against this exclusive tally.
+        unsafe {
+            crate::native::bootstrap::count_free_slots(
+                std::ptr::null(), self.rows.as_ptr() as u64, request.as_ptr() as u64,
+            );
+        }
+        self.rows.clear();
+    }
+}
+
 /// Keep the nursery chunks not selected for return, in list order.
 fn prune_nursery_chunks(head: u64, empty: &[bool]) -> u64 {
     // SAFETY: the owner holds all linked records, and each record's
@@ -1357,10 +1390,11 @@ impl Slab {
             Some(i)
         };
         let chunks = &self.chunks;
+        let mut occupancy = Occupancy { free: &mut free, rows: Vec::new() };
         let mut tally = |addr: u64, k: usize| {
             let i = position(chunks, addr);
             if let Some(i) = i {
-                free[i] += k as u64;
+                occupancy.push(i, k as u64);
             }
             i
         };
@@ -1401,12 +1435,13 @@ impl Slab {
         let scan = self.hooks().scan.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::scan));
         for class in &self.young {
             for i in list_indices(self.bumps[class.cursor].spare) {
-                free[i] = u64::MAX;
+                occupancy.push(i, u64::MAX);
             }
         }
         for (i, released) in self.released_mask.iter().take(n).enumerate() {
-            if *released { free[i] = u64::MAX - 1; }
+            if *released { occupancy.push(i, u64::MAX - 1); }
         }
+        occupancy.flush();
         let mut start = 0;
         for seg in self.chunks.segments() {
             let mut request = [
