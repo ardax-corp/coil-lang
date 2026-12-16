@@ -234,19 +234,41 @@ impl Candidates {
 }
 
 impl Heap {
-    /// A cycle pass ran on allocation pressure with no tracing collector
-    /// ([`super::rc::rc_trace_off`]): the next one waits until the live bytes
-    /// grow by the growth factor.
+    /// A collection ran, the counting strategy's cycle pass or the
+    /// tracing collector's mark and sweep: the next one waits until the
+    /// live bytes grow by the growth factor. Coil computes the threshold
+    /// ([`Self::next_threshold`]); the check each safepoint makes against it
+    /// ([`Self::cycles_due`]) stays here.
     pub(crate) fn cycles_ran(&mut self) {
         self.counting.cycle_runs += 1;
-        let growth = Self::option_or(self.options.growth_factor, GC_GROWTH_FACTOR).max(2);
-        let floor = Self::option_or(self.options.gc_threshold, GC_NEXT_THRESHOLD);
-        self.gc_next_threshold = self.counts.alloc_bytes.saturating_mul(growth).max(floor).min(self.byte_cap);
+        self.gc_next_threshold = self.next_threshold();
         // The `rc-check` build traces again after a little more allocation.
         #[cfg(feature = "rc-check")]
         if self.memory.traces() {
             self.gc_next_threshold = self.counts.alloc_bytes + super::super::RC_CHECK_TRACE_BYTES;
         }
+    }
+
+    /// The threshold after a collection: the live bytes times the growth
+    /// factor (at least two), saturating, at least the threshold option, at
+    /// most the byte cap (`mem_slab::next_threshold`, run from the runtime's
+    /// build-time object, never from a program's strategy). Its inputs are
+    /// plain words, the options as the program gave them (0: the default).
+    pub(crate) fn next_threshold(&self) -> usize {
+        let limits = [
+            self.options.growth_factor,
+            self.options.gc_threshold,
+            self.byte_cap as u64,
+            GC_GROWTH_FACTOR as u64,
+            GC_NEXT_THRESHOLD as u64,
+        ];
+        // SAFETY: the hook only reads the five words of `limits`, which
+        // outlives the call.
+        let next = unsafe {
+            crate::native::bootstrap::next_threshold(std::ptr::null(), self.counts.alloc_bytes as u64, limits.as_ptr() as u64)
+        };
+        // At most the byte cap, so it fits a `usize` on every target.
+        usize::try_from(next).unwrap_or(self.byte_cap)
     }
 
     /// Objects of class `type_id` can close a reference cycle (the
