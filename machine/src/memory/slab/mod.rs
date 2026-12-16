@@ -482,7 +482,7 @@ impl FreeClass {
 
     fn next(addr: u64) -> u64 {
         debug_assert_ne!(addr, 0);
-        // SAFETY: only called on a slot in an old class's free list,
+        // SAFETY: only called on a slot in a class's free list,
         // before any of the pages holding that list are released.
         unsafe { ((addr + FREE_LINK) as *const u64).read_unaligned() }
     }
@@ -494,19 +494,56 @@ impl FreeClass {
         unsafe { ((addr + FREE_LINK) as *mut u64).write_unaligned(next) };
     }
 
-    fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+    // The host follows the original links and resolves membership before
+    // Coil writes a batch of edits. No page is returned until all classes
+    // have committed their edits, including the final tail cut.
+    fn prune(&mut self, empty: &[bool], position: impl Fn(u64) -> Option<usize>, rows: &mut Vec<[u64; 2]>) {
         let mut at = self.head;
-        let mut prev = 0;
+        let mut filter = SlotFilter::default();
         while at != 0 {
-            let next = Self::next(at);
-            if keep(at) {
-                prev = at;
-            } else if prev == 0 {
-                self.head = next;
-            } else {
-                Self::link(prev, next);
+            rows.push(slot_row(at, position(at)));
+            at = Self::next(at);
+            if at == 0 || rows.len() == ROW_BATCH {
+                filter.apply(rows, empty, at == 0);
+                rows.clear();
             }
-            at = next;
+        }
+        self.head = filter.first;
+    }
+}
+
+fn slot_row(addr: u64, index: Option<usize>) -> [u64; 2] {
+    [addr, index.map_or(u64::MAX, |i| i as u64)]
+}
+
+#[derive(Default)]
+struct SlotFilter {
+    first: u64,
+    tail: u64,
+    gap: u64,
+}
+
+impl SlotFilter {
+    fn apply(&mut self, rows: &mut [[u64; 2]], empty: &[bool], last: bool) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut request = [
+            rows.len() as u64, empty.as_ptr() as u64, self.first, self.tail, self.gap, last as u64,
+        ];
+        // SAFETY: indices come from this slab's directory or are the
+        // missing sentinel. Each edit replaces at least one consumed row.
+        // The carried tail is still owned and mapped, even across batches.
+        let edits = unsafe {
+            crate::native::bootstrap::filter_free_slots(
+                std::ptr::null(), rows.as_mut_ptr() as u64, request.as_mut_ptr() as u64,
+            )
+        };
+        self.first = request[2];
+        self.tail = request[3];
+        self.gap = request[4];
+        for &[slot, next] in &rows[..edits as usize] {
+            FreeClass::link(slot, next);
         }
     }
 }
@@ -1413,14 +1450,14 @@ impl Slab {
         // a relink below then reads no link again. The list runs through
         // memory in the order the slots were freed, so a walk of it misses
         // the cache on most slots (#3291).
-        let mut young_free: Vec<Vec<(u64, usize)>> = Vec::with_capacity(self.young.len());
+        let mut young_free: Vec<Vec<[u64; 2]>> = Vec::with_capacity(self.young.len());
         for class in &self.young {
             let b = self.bumps[class.cursor];
             let mut list = Vec::new();
             let mut p = b.free;
             while p != 0 {
                 let i = tally(p, 1);
-                list.push((p, i.unwrap_or(usize::MAX)));
+                list.push(slot_row(p, i));
                 // SAFETY: a freed nursery slot links the next at `FREE_LINK`.
                 p = unsafe { *((p + FREE_LINK) as *const u64) };
             }
@@ -1464,10 +1501,11 @@ impl Slab {
         // another heap's once it is in the stock).
         let chunks = &self.chunks;
         let gone = |addr: u64| position(chunks, addr).is_some_and(|i| empty[i]);
+        let mut rows = Vec::new();
         let mut group = self.old.as_deref_mut();
         while let Some(old) = group {
             for class in &mut old.classes[..old.len as usize] {
-                class.retain(|p| !gone(p));
+                class.prune(&empty, |p| position(chunks, p), &mut rows);
             }
             group = old.overflow.as_deref_mut();
         }
@@ -1480,32 +1518,9 @@ impl Slab {
                 b.next = 0;
                 b.end = 0;
             }
-            // Unlink the freed slots that go, keeping the others' order:
-            // only a kept slot whose next one went is written.
-            let list = &young_free[k];
-            let going = |&(_, i): &(u64, usize)| i != usize::MAX && empty[i];
-            if !list.iter().any(going) {
-                continue;
-            }
-            let mut prev: Option<usize> = None;
-            for j in 0..list.len() {
-                if going(&list[j]) {
-                    continue;
-                }
-                match prev {
-                    None => b.free = list[j].0,
-                    // SAFETY: a freed slot of this class, kept; no page
-                    // has gone yet.
-                    Some(q) if q + 1 != j => unsafe { *((list[q].0 + FREE_LINK) as *mut u64) = list[j].0 },
-                    Some(_) => {}
-                }
-                prev = Some(j);
-            }
-            match prev {
-                None => b.free = 0,
-                Some(q) if q + 1 != list.len() => unsafe { *((list[q].0 + FREE_LINK) as *mut u64) = 0 },
-                Some(_) => {}
-            }
+            let mut filter = SlotFilter::default();
+            filter.apply(&mut young_free[k], &empty, true);
+            b.free = filter.first;
         }
         for i in (0..n).filter(|&i| empty[i]) {
             if retiring[i] {

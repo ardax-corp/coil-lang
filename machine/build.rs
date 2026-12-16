@@ -6,9 +6,11 @@ use compiler::native_mir::{self, MirConst, MirFunc, MirInst, MirUnaryOp, Termina
 
 // These helpers belong to the linked bootstrap object only.
 fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
-    common::SLAB_HOOKS
-        .into_iter()
-        .chain(["mem_slab::count_free_slots", "mem_slab::prune_nursery_chunks"])
+    common::SLAB_HOOKS.into_iter().chain([
+        "mem_slab::count_free_slots",
+        "mem_slab::filter_free_slots",
+        "mem_slab::prune_nursery_chunks",
+    ])
 }
 
 fn main() {

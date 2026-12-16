@@ -401,6 +401,51 @@ fn count_free_slots(int rows, int request) -> int {
     return 0;
 }
 
+// Consume [slot, chunk] in list order. A missing chunk (-1) survives.
+// Compact only the changed [slot, next] links into the consumed prefix.
+// Carry the first and last survivor and any gap across old-space batches.
+// A final cut consumes a dropped row, so output never exceeds input.
+#[no_alloc]
+fn filter_free_slots(int rows, int request) -> int {
+    let count = load64(request);
+    let empty = load64(wrapping_add(request, 8));
+    let first = load64(wrapping_add(request, 16));
+    let tail = load64(wrapping_add(request, 24));
+    let gap = load64(wrapping_add(request, 32));
+    let last = load64(wrapping_add(request, 40));
+    let edits = 0;
+    let out = rows;
+    while count != 0 {
+        let slot = load64(rows);
+        let index = load64(wrapping_add(rows, 8));
+        if index != -1 && load8(wrapping_add(empty, index)) != 0 {
+            gap = 1;
+        } else {
+            if first == 0 {
+                first = slot;
+            } else if gap != 0 {
+                store64(out, tail);
+                store64(wrapping_add(out, 8), slot);
+                out = wrapping_add(out, 16);
+                edits = wrapping_add(edits, 1);
+            }
+            tail = slot;
+            gap = 0;
+        }
+        rows = wrapping_add(rows, 16);
+        count = wrapping_sub(count, 1);
+    }
+    if last != 0 && gap != 0 && tail != 0 {
+        store64(out, tail);
+        store64(wrapping_add(out, 8), 0);
+        edits = wrapping_add(edits, 1);
+    }
+    store64(wrapping_add(request, 16), first);
+    store64(wrapping_add(request, 24), tail);
+    store64(wrapping_add(request, 32), gap);
+    return edits;
+}
+
 // Keep the survivor order while removing chunks selected for return.
 // The host supplies one byte per chunk and owns every record in the list.
 #[no_alloc]

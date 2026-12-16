@@ -164,6 +164,7 @@ fn prune_nursery_chunks_keeps_survivors_in_list_order() {
 }
 
 #[test]
+#[cfg(unix)]
 fn old_release_preserves_free_order_across_chunks_and_batches() {
     let mut slab = Slab::new();
     let layout = Layout::from_size_align(32, 8).unwrap();
@@ -209,10 +210,38 @@ fn transferred_slots_receive_remote_frees_before_release() {
         }
     }).join().unwrap();
     assert!(owner.remote_frees_due());
-    assert_eq!(owner.release_empty_chunks(), 0);
+    assert_eq!(owner.drop_empty_chunks(0, 1), 0);
     assert_eq!(owner.take_remote_frees(), addresses);
     assert!(!owner.remote_frees_due());
     owner.free(a);
     owner.free(b);
-    assert_eq!(owner.release_empty_chunks(), CHUNK);
+    assert_eq!(owner.drop_empty_chunks(0, 1), CHUNK);
+    assert!(!owner.contains_slot(addresses[0]));
+}
+
+#[test]
+fn slot_filter_preserves_order_at_every_batch_boundary() {
+    // All masks and splits of six slots, including unknown membership.
+    for mask in 0..64 {
+        for split in 1..=6 {
+            let mut slots = [[0u64; 2]; 6];
+            let addresses = slots.each_mut().map(|s| s.as_mut_ptr() as u64);
+            let empty: [bool; 6] = std::array::from_fn(|i| mask & (1 << i) != 0);
+            let mut rows: Vec<_> = addresses.iter().enumerate().map(|(i, &addr)| {
+                FreeClass::link(addr, addresses.get(i + 1).copied().unwrap_or(0));
+                slot_row(addr, (empty[i] || i % 2 == 0).then_some(i))
+            }).collect();
+            let mut filter = SlotFilter::default();
+            filter.apply(&mut rows[..split], &empty, split == 6);
+            filter.apply(&mut rows[split..], &empty, true);
+            let mut at = filter.first;
+            for i in 0..6 {
+                if !empty[i] {
+                    assert_eq!(at, addresses[i]);
+                    at = FreeClass::next(at);
+                }
+            }
+            assert_eq!(at, 0);
+        }
+    }
 }
