@@ -315,27 +315,18 @@ unsafe fn scan(from: usize, to: usize, skip: &std::ops::Range<usize>, hook: Opti
     }
     // Only native code may directly sample arbitrary stack bytes. An
     // interpreted load would materialize an uninitialized Rust integer.
-    if let Some(scan @ crate::native::SlabFn::Native(_)) = hook {
-        let span = [from as u64, to as u64, skip.start as u64, skip.end as u64];
-        let start = out.len();
-        out.resize(start + capacity, 0);
-        // SAFETY: the stack remains pinned. Aligning the lower end up
-        // and skipping words only reduce the number of complete words.
-        let n = unsafe { scan.call(std::ptr::null(), span.as_ptr() as u64, out[start..].as_mut_ptr() as u64) };
-        assert!(n <= capacity as u64);
-        out.truncate(start + n as usize);
-        return;
-    }
-    let mut p = from.next_multiple_of(8);
-    while p + 8 <= to {
-        if skip.contains(&p) {
-            p = skip.end.next_multiple_of(8);
-            continue;
-        }
-        // SAFETY: as the caller promises.
-        out.push(unsafe { std::ptr::read_volatile(p as *const u64) });
-        p += 8;
-    }
+    let scan = match hook {
+        Some(scan @ crate::native::SlabFn::Native(_)) => scan,
+        _ => crate::native::SlabFn::Native(crate::native::bootstrap::stack_words),
+    };
+    let span = [from as u64, to as u64, skip.start as u64, skip.end as u64];
+    let start = out.len();
+    out.resize(start + capacity, 0);
+    // SAFETY: complete() admits only targets with native bootstrap.
+    // The pinned range covers at most capacity complete aligned words.
+    let n = unsafe { scan.call(std::ptr::null(), span.as_ptr() as u64, out[start..].as_mut_ptr() as u64) };
+    assert!(n <= capacity as u64);
+    out.truncate(start + n as usize);
 }
 
 /// The callee-saved registers, which may hold the words of the frames

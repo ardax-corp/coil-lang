@@ -57,9 +57,33 @@ pub unsafe fn primitive(ctx: *const u64, id: u16, [a, b, c]: [u64; 3], atomic: b
     }
 }
 
-#[allow(unused_mut, unused_variables, unused_assignments, dead_code, clippy::all)]
-mod generated {
-    use super::primitive;
-    include!(concat!(env!("OUT_DIR"), "/slab.rs"));
+// These are declarations only. Both backends link the same reserved
+// Coil bodies and the same raw primitive ABI.
+macro_rules! bootstrap_entries {
+    ($($name:ident),*) => {
+        // Byte hooks require a program-owned provider and are never called on a bare heap.
+        #[allow(dead_code)]
+        unsafe extern "C" {
+            #[link_name = "coil_bootstrap_refill"]
+            pub(crate) fn refill(ctx: *const u64, a: u64, b: u64) -> u64;
+            $(
+                #[link_name = concat!("coil_bootstrap_", stringify!($name))]
+                pub(crate) fn $name(ctx: *const u64, a: u64, b: u64) -> u64;
+            )*
+        }
+    };
 }
-pub(crate) use generated::*;
+common::slab_entries!(bootstrap_entries);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn coil_bootstrap_primitive(
+    ctx: *const u64,
+    id: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    atomic: u64,
+) -> u64 {
+    // SAFETY: the embedded hooks use the same validated spans as native entries.
+    unsafe { primitive(ctx, id as u16, [a, b, c], atomic != 0) }
+}
