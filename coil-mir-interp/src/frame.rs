@@ -165,3 +165,22 @@ pub(crate) fn frame_homes(frame: &Frame, regs: *mut u64, f: &MirFunc) -> *mut u6
         frame.homes
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_activation_reuses_small_buffers_without_pinning_deep_stacks() {
+        // Only exercise the storage pool. No context is linked or executed.
+        let mut act = Activation::new(std::ptr::null_mut());
+        act.regs.reserve(64);
+        act.release();
+        let mut reused = Activation::new(std::ptr::null_mut());
+        assert!(reused.regs.capacity() >= 64);
+        reused.regs.reserve(1 << 20);
+        reused.release();
+        let next = Activation::new(std::ptr::null_mut());
+        assert!(next.regs.capacity() < 1 << 20);
+    }
+}
