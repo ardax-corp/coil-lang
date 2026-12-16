@@ -1,4 +1,4 @@
-name: Trace Windows harness on 127f865e
+name: Check Windows saved stack bounds
 on:
   push:
     branches: [codex/measure-shard2-7e0ce1de]
@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 127f865e58ad827ca38fb963c15d51fd51a54114
+          ref: deb22949c074f488f4eb3ece3b97e8068f758771
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -63,12 +63,6 @@ jobs:
             exit 1
           fi
 
-      - name: Record in-flight fixture names in this diagnostic build
-        shell: bash
-        run: |
-          sed -i '/let file = start_file(run, Dispatch::Pool, &files\[index\]);/i\                        eprintln!("START {index} {}", files[index].path.display());' coil-test/src/runner.rs
-          sed -i '/let failed = finish_file(run, file, &mut result);/a\        eprintln!("DONE {}", result.files_run.last().unwrap().display());' coil-test/src/runner.rs
-          git diff --stat
       - name: Build coil and coil-test
         shell: msys2 {0}
         run: |
@@ -77,6 +71,13 @@ jobs:
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build --profile ci-debug --bin coil --bin coil-test
 
+      - name: Check Windows stack bound and waiting task
+        shell: msys2 {0}
+        run: |
+          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
+          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
+          cargo test --profile ci-debug -p machine --lib saved_stack_margin_stops_at_the_moving_guard
+          ./target/ci-debug/coil.exe test --verbose --seed 0x904b1820f08fbb15 --root .deps/coil-stdlib/src tests/mem/marksweep_task_wait.coil
       - name: Language harness (`coil test`)
         shell: msys2 {0}
         run: |
