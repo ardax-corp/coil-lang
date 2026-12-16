@@ -1115,10 +1115,19 @@ fn cycle_cursor(int frame, int op) -> int {
     let focus = wrapping_add(frame, 56);
     let node = load64(focus);
     store64(focus, count);
-    if op == 1 {
+    // Roots advances only at depth zero. Skip unseeded components
+    // without entering them. A skipped start may still be reached by
+    // following an edge from a later root.
+    if op == 1 || (op == 5 && depth == 0) {
         if depth == 0 {
             node = load64(root);
-            while node < count && load64(wrapping_add(labels, node << 3)) != 0 {
+            while node < count {
+                if load64(wrapping_add(labels, node << 3)) == 0 {
+                    let candidate = wrapping_add(rows, node << 5);
+                    if op == 1 || load64(wrapping_add(candidate, 24)) != 0 {
+                        break;
+                    }
+                }
                 node = wrapping_add(node, 1);
             }
             if node == count {

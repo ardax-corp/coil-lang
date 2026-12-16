@@ -327,6 +327,10 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 83 adds the Roots command to the Counting graph cursor. Earlier
+runtimes cannot verify closed-set proposals. The hook order, frame layout
+and MIR format are unchanged. Older cursors reject Roots conservatively.
+
 Minor 82 appends `cycle_walk` and `cycle_cursor`. Programs without these
 entries keep the existing Counting and optional `cycle_keep` paths.
 
