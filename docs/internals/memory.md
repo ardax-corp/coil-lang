@@ -500,9 +500,10 @@ from enumerating them. The host reads every source `for_each_root` reads
 (the engine's running generators and waiting tasks' arguments, statics,
 scheduled task coroutines, loaded libraries, in-flight FFI arguments and
 objects a cleanup batch holds across its callbacks, objects waiting for
-their `drop`) at one stopped safepoint. It resolves each non-null word to
+their `drop`) at one stopped safepoint. It resolves each non-null candidate to
 an opaque id, a dense index into its own table of live objects, or -1
-for a word that names no object of this heap. A record holds the source,
+for a word that names no object of this heap. Scalar statics always get
+-1, even when their bits match a live address. A record holds the source,
 a detail byte (a static's word kind, a host root's kind) and the id. No
 address reaches Coil. The snapshot holds at most 2^20 records
 (`COIL_ROOT_SNAPSHOT_MAX` for tests); past that it is incomplete.
@@ -511,10 +512,11 @@ address reaches Coil. The snapshot holds at most 2^20 records
 a pointer static and a task coroutine are precise; a library and an FFI
 argument are pinned; the rest ambiguous), skips unresolved ids and
 returns each root once in first-seen order with its merged kind bits. An
-incomplete snapshot returns -2 and the caller must keep every object; an
+incomplete snapshot returns -2 and Counting keeps every object; an
 unknown source or kind returns -1, which the host treats the same way.
-The host checks every returned id is in range, appears once and carries
-known kind bits. The entry is trusted: it is compiled into the runtime at
+The host requires every assigned id exactly once in dense first-seen
+order, with a nonzero kind mask matching the mask table. The trusted
+entry is compiled into the runtime at
 build time only (`common::BOOTSTRAP_HOOKS`, Cranelift or wasm32 object),
 so no strategy overrides it, no program carries or compiles it and the
 archive format is unchanged.
@@ -528,12 +530,13 @@ next collection tries again). A protocol error is a runtime bug: it panics
 in a debug build and whenever parity is checked; a release build without
 the check keeps every object the same way. MarkSweep still takes its
 roots from `for_each_root`, and `roots::shadow` captures a snapshot at the
-same point of the same collection.
+same point of the same collection. An incomplete shadow snapshot skips
+only that comparison (`parity=skipped`). MarkSweep still traces and sweeps.
 
 `for_each_root` is the oracle. With parity checking on, the collector's
 snapshot set and the oracle's set are compared as ids with kind bits at
 the same safepoint, and a difference panics; the oracle is walked only
-then. Debug builds always compare; `COIL_ROOT_PARITY=1` compares in a
+then. Debug builds compare by default; `COIL_ROOT_PARITY=1` compares in a
 release build, `=report` also prints a line per collection with the
 records per source and where the collector took its roots from
 (`source=snapshot` for Counting, `source=walk` for MarkSweep), and `=0`

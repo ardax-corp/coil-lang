@@ -91,7 +91,15 @@ impl RootSnapshot {
             self.complete = false;
             return;
         }
-        let id = match heap.find_object_by_addr(word) {
+        // Keep scalar records for Coil's accounting, but never assign
+        // them an object id, even if the bits coincide with a live slot.
+        // Every assigned id must then occur in the reply.
+        let object = if source == Source::Static && detail == common::WORD_SCALAR {
+            None
+        } else {
+            heap.find_object_by_addr(word)
+        };
+        let id = match object {
             Some(o) => *self.index.entry(o.addr()).or_insert_with(|| {
                 self.objects.push(o);
                 self.objects.len() as u64 - 1
@@ -180,21 +188,21 @@ pub(crate) fn enumerate(snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
 }
 
 fn validate(complete: bool, n: u64, out: &[u64], masks: &[u64], [accepted, unresolved, scalars]: [u64; 3]) -> Result<RootSet, RetainAll> {
-    let v = masks.len();
-    match n as i64 {
-        -2 if !complete => return Err(RetainAll::Incomplete),
-        _ if !complete => return Err(RetainAll::Protocol),
-        n if n < 0 || n as usize > v => return Err(RetainAll::Protocol),
-        _ => {}
+    if !complete {
+        return Err(if n == (-2i64) as u64 { RetainAll::Incomplete } else { RetainAll::Protocol });
     }
-    let mut seen = vec![false; v];
-    let mut roots = Vec::with_capacity(n as usize);
-    for &w in &out[..n as usize] {
-        let (id, mask) = (w >> 3, (w & 7) as u8);
-        if id as usize >= v || mask == 0 || std::mem::replace(&mut seen[id as usize], true) {
+    // Both sides use first-seen order. Equality at full word width
+    // checks completeness and uniqueness even on 32-bit WASI.
+    if n != masks.len() as u64 || out.len() != masks.len() {
+        return Err(RetainAll::Protocol);
+    }
+    let mut roots = Vec::with_capacity(out.len());
+    for (i, (&word, &mask)) in out.iter().zip(masks).enumerate() {
+        let id = i as u64;
+        if word >> 3 != id || mask == 0 || word & 7 != mask {
             return Err(RetainAll::Protocol);
         }
-        roots.push((id, mask));
+        roots.push((id, mask as u8));
     }
     Ok(RootSet { roots, accepted, unresolved, scalars })
 }
@@ -268,7 +276,8 @@ fn verify<H: GcHost + ?Sized>(h: &H, mode: Mode, source: &str, snap: &RootSnapsh
             check(h, snap, set);
             format!("roots={} accepted={} unresolved={} scalars={} parity=ok", set.roots.len(), set.accepted, set.unresolved, set.scalars)
         }
-        // The collector keeps everything for this pass.
+        // MarkSweep has already walked the roots. Only its check is skipped.
+        Err(RetainAll::Incomplete) if source == "walk" => "parity=skipped".to_string(),
         Err(RetainAll::Incomplete) => "retain-all".to_string(),
         Err(RetainAll::Protocol) => protocol_broken(snap),
     };
@@ -360,6 +369,25 @@ mod tests {
         for bad in [0, 7, tag(Source::Host, 3), 1 << 16 | 1] {
             assert_eq!(run(&[[bad, 0]], 1, true).0, -1, "{bad:#x}");
         }
+    }
+
+    #[test]
+    fn scalar_statics_do_not_reserve_ids_and_the_limit_is_inclusive() {
+        let mut heap = Heap::default();
+        let a = heap.alloc_string("first".into()).as_ptr() as u64;
+        let b = heap.alloc_string("second".into()).as_ptr() as u64;
+        let mut snap = RootSnapshot::new(4);
+        snap.push(&heap, Source::Static, common::WORD_SCALAR, a);
+        snap.push(&heap, Source::Library, 0, b);
+        snap.push(&heap, Source::Due, 0, a);
+        snap.push(&heap, Source::Task, 0, a);
+        let set = enumerate(&snap).unwrap();
+        assert_eq!(set.roots, [(0, PINNED), (1, AMBIGUOUS | PRECISE)]);
+        assert_eq!(snap.object(0).addr(), b);
+        assert_eq!(snap.object(1).addr(), a);
+        assert_eq!(set.scalars, 1);
+        snap.push(&heap, Source::Task, 0, b);
+        assert_eq!(enumerate(&snap), Err(RetainAll::Incomplete));
     }
 
     #[test]
