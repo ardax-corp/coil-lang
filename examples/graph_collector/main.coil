@@ -1,0 +1,65 @@
+// @output 2\n8\n10\n
+// @flags --allow-memory=policy
+// @memory long_cycles
+use policy::LongCycles;
+use gc::{collect, upgrade, weak, Weak};
+use io::sync::println;
+use string::format;
+
+static let drops: int = 0;
+
+class Link {
+    pub next: Option<Link>,
+}
+
+impl Link {
+    fn drop() {
+        drops += 1;
+    }
+}
+
+class Handle {
+    pub item: Option<Link>,
+}
+
+fn ring(int size) -> Link {
+    let first = new Link(Option::None);
+    let last = first;
+    let i = 1;
+    while i < size {
+        last = new Link(Option::Some(last));
+        i += 1;
+    }
+    first.next = Option::Some(last);
+    return first;
+}
+
+fn discard() -> Weak<Link> {
+    let _short = ring(2);
+    return weak(ring(6));
+}
+
+fn cut(Weak<Link> handle) {
+    match upgrade(handle) {
+        Option::Some(a) => {
+            a.next = Option::None;
+        },
+        Option::None => {},
+    }
+}
+
+#[allocator(LongCycles, minimum = 5)]
+fn main() {
+    // This short ring is reachable through a live owner.
+    let control = new Handle(Option::Some(ring(2)));
+    let handle = discard();
+    collect();
+    let _ = println(format("%i", drops));
+    cut(handle);
+    collect();
+    let _ = println(format("%i", drops));
+    control.item = Option::None;
+    collect();
+    collect();
+    let _ = println(format("%i", drops));
+}

@@ -1,0 +1,74 @@
+use mem::Strategy;
+use prelude::num::wrapping_sub;
+
+const NEXT: int = 1;
+
+const ENTER: int = 2;
+
+const LEAVE: int = 3;
+
+const KEEP: int = 4;
+
+#[memory_strategy(long_cycles)]
+class LongCycles {
+    pub static minimum: int = 64,
+}
+
+impl Strategy for LongCycles {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+impl LongCycles {
+    // Depth-first search. Carry the current depth above the command
+    // bits while asking for another edge or an unseen starting point.
+    #[no_alloc]
+    pub static fn cycle_walk(int previous, int reply) -> int {
+        if (previous & 7) != NEXT {
+            // Start, or the new depth after entering, leaving or keeping.
+            return (reply << 3) | NEXT;
+        }
+        let depth = previous >> 3;
+        if reply == -2 {
+            if depth == 0 {
+                return 0;
+            }
+            return LEAVE;
+        }
+        if reply == 0 {
+            return ENTER;
+        }
+        if reply > 0 {
+            // A back edge closes a cycle on the active path. Its length
+            // counts candidate edges, including any enum payloads.
+            let distance = wrapping_sub(depth, reply);
+            if distance >= wrapping_sub(LongCycles::minimum, 1) {
+                return KEEP;
+            }
+        }
+        // Ignore short back edges and edges to completed subtrees.
+        return previous;
+    }
+}

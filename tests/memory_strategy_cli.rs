@@ -531,3 +531,65 @@ fn independent_cycle_policy_retains_a_shared_ring_until_its_extra_edge_goes() {
     std::fs::write(&policy, definition.split_once("impl FanIn {").unwrap().0).unwrap();
     assert_eq!(ok(run("fan_in"), "no predicate"), "4\n4\n");
 }
+
+#[test]
+fn cycle_walk_external_strategy_controls_traversal_and_preserves_owned_rings() {
+    let file = program("cycle-walk");
+    let dir = file.parent().unwrap();
+    let policy = dir.join("policy.coil");
+    let definition = include_str!("../examples/graph_collector/policy.coil");
+    let main = include_str!("../examples/graph_collector/main.coil");
+    let run = |key: &str| coil(&[
+        "--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(),
+        "--memory".as_ref(), key.as_ref(), file.as_os_str(),
+    ]);
+    std::fs::write(&policy, definition).unwrap();
+    std::fs::write(&file, main).unwrap();
+    // Two unrooted rings with identical per-node counts. Only walking
+    // the edges distinguishes them. A reachable short ring survives both.
+    assert_eq!(ok(run("long_cycles"), "DFS"), "2\n8\n10\n");
+    let plain = main.replace("#[allocator(LongCycles, minimum = 5)]", "");
+    std::fs::write(&file, plain).unwrap();
+    assert_eq!(ok(run("rc"), "default Counting"), "8\n8\n10\n");
+    assert_eq!(ok(run("long_cycles"), "class default"), "8\n8\n10\n");
+    // A client may skip every subtree. Even with the small threshold
+    // it then encounters no back edges and contributes no seeds.
+    std::fs::write(&file, main).unwrap();
+    std::fs::write(&policy, definition.replace("return ENTER;", "return NEXT;")).unwrap();
+    assert_eq!(ok(run("long_cycles"), "skip subtrees"), "8\n8\n10\n");
+}
+
+#[test]
+fn cycle_walk_rejects_non_scalar_and_unbounded_methods() {
+    let file = program("cycle-walk-types");
+    let src = include_str!("../examples/graph_collector/policy.coil");
+    let prefix = src.split_once("impl LongCycles {").unwrap().0;
+    for method in [
+        "#[no_alloc] pub static fn cycle_walk(int a, int b) -> bool { return true; }",
+        "#[no_alloc] pub static fn cycle_walk(int a, int b) -> int { if available() { return 1; } return 0; }",
+        "#[no_alloc] pub static fn cycle_walk(int a, int b) -> int { while b > 0 { b = b >> 1; } return b; }",
+    ] {
+        std::fs::write(&file, format!("use mem::host::available;\n{prefix}\nimpl LongCycles {{ {method} }}\n#[allocator(LongCycles)]\nfn main() {{}}")).unwrap();
+        let out = coil(&["--allow-memory".as_ref(), file.as_os_str()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("E0416") && err.contains("cycle_walk"), "{err}");
+    }
+}
+
+#[test]
+fn cycle_walk_incomplete_protocol_keeps_the_batch() {
+    let file = program("cycle-walk-incomplete");
+    let policy = file.parent().unwrap().join("policy.coil");
+    let definition = include_str!("../examples/graph_collector/policy.coil");
+    let prefix = definition.split_once("impl LongCycles {").unwrap().0;
+    let main = include_str!("../examples/graph_collector/main.coil").replace("cut(handle);", "");
+    std::fs::write(&file, main).unwrap();
+    // Enter without a selected target, or ask for Next after exhaustion.
+    // Neither can authorize a partial classification or stall the heap.
+    for command in ["ENTER", "NEXT"] {
+        let method = format!("{prefix}impl LongCycles {{ #[no_alloc] pub static fn cycle_walk(int a, int b) -> int {{ return {command}; }} }}");
+        std::fs::write(&policy, method).unwrap();
+        let out = coil(&["--root".as_ref(), file.parent().unwrap().as_os_str(), "--allow-memory=policy".as_ref(), file.as_os_str()]);
+        assert_eq!(ok(out, command), "0\n0\n0\n");
+    }
+}
