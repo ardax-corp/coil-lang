@@ -14,6 +14,7 @@
 
 use prelude::num::{wrapping_mul, wrapping_sub};
 use string::from_bytes;
+use target;
 
 /// An output buffer for a format of `fmt`.
 fn begin(string fmt) -> Vec<byte> {
@@ -151,7 +152,12 @@ fn push_word(Vec<byte> out, byte c, int v) {
             push_text(out, "false");
         }
     } else if c == 112 as byte {
-        push_radix(out, v, 4, 8);
+        // The runtime formats the address after casting the word to a pointer.
+        comptime if target::pointer_width() == 32 {
+            push_radix(out, v & 4294967295, 4, 8);
+        } else {
+            push_radix(out, v, 4, 8);
+        }
     } else {
         panic "format: a word argument for a `%f` or `%s` specifier";
     }

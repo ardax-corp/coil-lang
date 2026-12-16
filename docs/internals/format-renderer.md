@@ -31,7 +31,7 @@ runtime.
 
 What each letter writes is the runtime renderer's (`machine/src/format.rs`):
 `%i` decimal, `%u` the 64 bits unsigned, `%x` / `%b` lowercase hex / binary
-of the bits, `%p` hex padded to 8, `%z` `true` for a nonzero word, `%f` the
+of the bits, `%p` the target pointer bits in hex padded to at least 8 digits, `%z` `true` for a nonzero word, `%f` the
 runtime's float text (`float.show()`, `STRINGIFY`), `%s` the string, `%%` a
 `%`; an unknown `%X` and a trailing `%` stay text. A specifier past the
 last argument renders the zero word. Integers render without negating, so
