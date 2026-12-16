@@ -242,7 +242,9 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      owns the page provider, stable host records and heap coordination.
      Empty-chunk selection already uses the Coil `scan` entry; Rust
      still builds the occupancy snapshot, unlinks retired slots and
-     applies the result before pages go back. These are shared host
+     applies the result before pages go back. The build-time
+     `prune_nursery_chunks` helper filters the used and spare chunk
+     lists in place; it is not an archive entry. These are shared host
      algorithms, not alternatives selected when a program hook is
      missing. If moving the list rewrite, first preserve the order of
      surviving free slots and prove no link into a returned page

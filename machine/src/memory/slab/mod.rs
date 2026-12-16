@@ -656,26 +656,11 @@ fn list_indices(head: u64) -> Vec<usize> {
     out
 }
 
-/// Keep the chunks of the nursery list at `head` that `keep` takes (by
-/// index), in order.
-fn retain_list(head: &mut u64, mut keep: impl FnMut(usize) -> bool) {
-    let mut kept: Vec<u64> = Vec::new();
-    let mut c = *head;
-    while c != 0 {
-        // SAFETY: as in `list_indices`.
-        let r = unsafe { record(c) };
-        if keep(r.index as usize) {
-            kept.push(c);
-        }
-        c = r.link.load(Ordering::Relaxed);
-    }
-    let mut next = 0;
-    for &c in kept.iter().rev() {
-        // SAFETY: as above.
-        unsafe { record(c) }.link.store(next, Ordering::Relaxed);
-        next = c;
-    }
-    *head = next;
+/// Keep the nursery chunks not selected for return, in list order.
+fn prune_nursery_chunks(head: u64, empty: &[bool]) -> u64 {
+    // SAFETY: the owner holds all linked records, and each record's
+    // table index is covered by the byte-per-chunk selection.
+    unsafe { crate::native::bootstrap::prune_nursery_chunks(std::ptr::null(), head, empty.as_ptr() as u64) }
 }
 
 /// Position of a walk over every slot of the resident chunks (sweep, heap
@@ -1453,8 +1438,8 @@ impl Slab {
         }
         for (k, class) in self.young.iter().enumerate() {
             let b = &mut self.bumps[class.cursor];
-            retain_list(&mut b.used, |i| !empty[i]);
-            retain_list(&mut b.spare, |i| !empty[i]);
+            b.used = prune_nursery_chunks(b.used, &empty);
+            b.spare = prune_nursery_chunks(b.spare, &empty);
             if b.next < b.end && gone(b.next) {
                 // Its bump chunk went: the next allocation refills.
                 b.next = 0;

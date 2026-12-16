@@ -142,3 +142,24 @@ fn chunk_table_keeps_entries_across_segment_growth() {
     assert_eq!(t.position(first(n - 1) as u64 + CHUNK as u64), None);
     assert_eq!(t.position(0x10), None);
 }
+
+#[test]
+fn prune_nursery_chunks_keeps_survivors_in_list_order() {
+    let mut chunks = ChunkTable::new();
+    for i in 0..5 {
+        let address = (0x7000_0000 + i * CHUNK) as *mut u8;
+        chunks.push(Chunk::new(address, PageMeta::new(32, 8, 0)));
+    }
+    let record = |i| chunks.get(i).unwrap();
+    let mut head = 0;
+    for i in [3, 0, 4, 1, 2] {
+        let chunk = record(i);
+        chunk.link.store(head, Ordering::Relaxed);
+        head = std::ptr::from_ref(chunk) as u64;
+    }
+    assert_eq!(list_indices(head), [2, 1, 4, 0, 3]);
+    head = prune_nursery_chunks(head, &[false, false, true, true, true]);
+    assert_eq!(list_indices(head), [1, 0]);
+    assert_eq!(prune_nursery_chunks(head, &[true; 5]), 0);
+    assert_eq!(prune_nursery_chunks(0, &[]), 0);
+}

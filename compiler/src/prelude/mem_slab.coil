@@ -382,6 +382,34 @@ fn region_refill(int cursor, int rec) -> int {
     return first;
 }
 
+// Keep the survivor order while removing chunks selected for return.
+// The host supplies one byte per chunk and owns every record in the list.
+#[no_alloc]
+fn prune_nursery_chunks(int rec, int empty) -> int {
+    let first = 0;
+    let tail_link = 0;
+    let tail_next = 0;
+    while rec != 0 {
+        let link = wrapping_add(rec, LAYOUT_CHUNK_LINK);
+        let next = load64(link);
+        let index = load64(wrapping_add(rec, LAYOUT_CHUNK_INDEX));
+        if load8(wrapping_add(empty, index)) == 0 {
+            if tail_link == 0 {
+                first = rec;
+            } else if tail_next != rec {
+                store64(tail_link, rec);
+            }
+            tail_link = link;
+            tail_next = next;
+        }
+        rec = next;
+    }
+    if tail_link != 0 && tail_next != 0 {
+        store64(tail_link, 0);
+    }
+    return first;
+}
+
 // A nursery walk follows the used list. Region records arrive in order
 // from the active frame. Only the current chunk has a live cursor.
 #[no_alloc]
