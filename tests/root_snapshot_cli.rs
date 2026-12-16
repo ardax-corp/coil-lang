@@ -4,11 +4,13 @@
 //! collector's own, on each engine and strategy that collects, and a
 //! snapshot cut short keeps every object without changing the output. The
 //! counting cycle collector takes its roots from the snapshot
-//! (`source=snapshot`), MarkSweep from its own walk (`source=walk`).
+//! (`source=snapshot`), MarkSweep from its own walk (`source=walk`); with
+//! the snapshot cut short `tests/mem/cycle_roots.coil` frees no cycle.
 
 use std::process::{Command, Output};
 
 const PROGRAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mem/root_snapshot.coil");
+const CYCLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mem/cycle_roots.coil");
 
 fn expected(program: &str) -> String {
     let src = std::fs::read_to_string(program).expect("read program");
@@ -87,3 +89,15 @@ fn an_incomplete_snapshot_keeps_everything() {
     }
 }
 
+/// The counting cycle collector frees by the snapshot's roots: a ring a
+/// waiting task's generator names survives, lost rings go. A snapshot cut
+/// short keeps every object for the pass, so no ring's drops run.
+#[test]
+fn the_cycle_collector_frees_nothing_without_a_complete_snapshot() {
+    for (what, args) in [("native", &[][..]), ("mir", &["--mir"][..])] {
+        let (lines, _) = reports(&run(CYCLES, args, &[]), &expected(CYCLES), what);
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.contains(" complete source=snapshot ") && l.ends_with("parity=ok")), "{what}: {lines:#?}");
+        let (lines, _) = reports(&run(CYCLES, args, &[("COIL_ROOT_SNAPSHOT_MAX", "0")]), "held 15\ndrops 0\n", what);
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.contains(" incomplete source=snapshot ") && l.ends_with("retain-all")), "{what}: {lines:#?}");
+    }
+}
