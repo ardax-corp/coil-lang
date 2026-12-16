@@ -116,6 +116,15 @@ impl Activation {
     }
 
     pub(crate) fn release(mut self) {
+        // An exceptional recursion depth must not set the idle footprint
+        // of a worker. Bound the eight cached activations to 8 MiB total.
+        const MAX_CACHED_BYTES: usize = 1 << 20;
+        let bytes = (self.frames.capacity() * size_of::<Frame>())
+            .saturating_add(self.regs.capacity() * size_of::<u64>())
+            .saturating_add(self.scratch.capacity() * size_of::<u64>());
+        if bytes > MAX_CACHED_BYTES {
+            return;
+        }
         self.frames.clear();
         self.regs.clear();
         self.scratch.clear();
