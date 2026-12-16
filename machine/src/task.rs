@@ -1208,7 +1208,9 @@ impl crate::runtime::Runtime {
         let Some(rec) = s.tasks.get(&id) else {
             return false;
         };
-        if !rec.cancel_waits_for_children(!s.owned_children_finished(id)) {
+        // Only scan the scope map if running children could change this
+        // switch-in. The common, uncancelled case has no work to do.
+        if !rec.cancel_waits_for_children(true) || s.owned_children_finished(id) {
             return false;
         }
         let children: Vec<_> = s
