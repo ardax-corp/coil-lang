@@ -60,3 +60,39 @@ after removing that root, duplicate references exiting the ring, and
 reclamation both with and without a separate live owner of the target.
 It is intentionally not an immediate-reclamation guarantee for Arena
 or conservative MarkSweep.
+
+## First ABI-sized slice: wider plain releases
+
+Reuse `coil_rc_last` / `coil_rc_tree` first; this avoids introducing another
+call on every released object. Add an engine-shared, immutable release-plan
+table indexed by the existing class/type ID, with a plan ID of zero meaning
+“host fallback.” Each nonzero plan describes only a validated storage
+representation: the actual initialized field count and packed known pointer
+and scalar lane kinds. Publish it beside the current plain-class table and
+reject unknown lane kinds or representation mismatches. Begin with a single
+new supported layout, not arbitrary Rust payloads.
+
+- In `compiler/src/prelude/mem_rc.coil`, extract the duplicated trusted
+  eligibility checks shared by `last` and `tree`; consult the new plan only
+  outside the inline fast path. Visit owned pointer lanes via the existing
+  worklist. Preserve weak, shared, interned, pinned, finalized and
+  cross-heap exclusions.
+- In `machine/src/memory/heap.rs`, publish the table from the same
+  registration data that establishes the actual instance slot layout.
+  For an out-of-line representation, distinguish destruction of the
+  backing allocation from recycling the fixed-size object slot. Initially
+  return backing storage through an existing trusted byte-release path
+  only where authoritative allocator provenance is available, otherwise
+  retain the host path.
+- If the compiled hook reads new table or payload fields, append layout
+  entries under `common/src/memory.rs` and bump the archive minor;
+  preserve existing indices and old archives' fallback. Exercise JIT,
+  packaged AOT, cached images and interpreted MIR before defaulting to it.
+  The current small-inline layout bypasses payload destructors only when
+  that is equivalent to the host path; applying the same shortcut to a
+  wide store could otherwise leak its backing allocation.
+
+This slice is deliberately not implemented by changing a width or bit
+mask: the existing table uses packed kinds and an inline-store precondition,
+and `Gc::recycle` owns the backing payload's destructor. Resource kinds and
+independent ownership strategies are separate follow-ups.
