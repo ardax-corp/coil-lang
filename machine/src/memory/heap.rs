@@ -1443,8 +1443,11 @@ impl Heap {
     pub fn release_chunks_if_due(&mut self) -> usize {
         let live = self.counts.alloc_bytes;
         let resident = self.slab.resident_bytes();
-        let moved = resident >= self.release_resident + RELEASE_SLACK || live + RELEASE_SLACK <= self.release_live;
-        if resident <= live.saturating_mul(2) + RELEASE_SLACK || !moved {
+        let snapshot = [resident as u64, live as u64, self.release_resident as u64, self.release_live as u64];
+        let due = self.strategy.release_due
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_due));
+        // SAFETY: the trusted hook only reads the four byte counts.
+        if unsafe { due.call(std::ptr::null(), snapshot.as_ptr() as u64, RELEASE_SLACK as u64) } == 0 {
             return 0;
         }
         let bytes = self.slab.release_empty_chunks();
@@ -5976,6 +5979,31 @@ mod tests {
         heap.set_nursery(true);
         heap.publish_for_threads();
         heap
+    }
+
+    #[test]
+    fn bootstrap_release_requires_both_slack_and_movement() {
+        let due = |snapshot: [u64; 4]| {
+            // SAFETY: a full four-word snapshot with a ten-byte slack.
+            unsafe { crate::native::bootstrap::release_due(std::ptr::null(), snapshot.as_ptr() as u64, 10) }
+        };
+        assert_eq!(due([30, 10, 0, 0]), 0);
+        assert_eq!(due([31, 10, 21, 0]), 1);
+        assert_eq!(due([31, 10, 22, 19]), 0);
+        assert_eq!(due([31, 10, 31, 20]), 1);
+        assert_eq!(due([31, i64::MAX as u64, 0, 0]), 0);
+    }
+
+    #[test]
+    fn bootstrap_cleanup_queues_each_address_once() {
+        let entries = [16u64, 32, 48];
+        for (len, candidate, expected) in [(0, 16, 1), (3, 16, 0), (3, 48, 0), (3, 64, 1)] {
+            let span = [entries.as_ptr() as u64, len];
+            // SAFETY: the prefix is within entries, and the compared
+            // words are opaque queue identities.
+            let add = unsafe { crate::native::bootstrap::cleanup_due(std::ptr::null(), span.as_ptr() as u64, candidate) };
+            assert_eq!(add, expected);
+        }
     }
 
     /// Allocation pressure runs the program's strategy's collector: the

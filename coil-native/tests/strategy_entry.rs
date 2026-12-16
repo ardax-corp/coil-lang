@@ -524,3 +524,24 @@ fn collector_slots_roots_cleanup_and_release() {
     let n = unsafe { edges(ctx, span.as_ptr() as u64, 5) };
     assert_eq!(&kids[..n as usize], &[1, 3, 4]);
 }
+
+#[test]
+fn cycle_policy_is_a_bounded_scalar_counting_decision() {
+    let src = include_str!("../../examples/collector/policy.coil");
+    let check = |definition: &str| {
+        configured_bodies(&format!("use mem::host::available;\n{definition}\n#[allocator(FanIn)]\nfn main() {{}}"))
+    };
+    let bodies = check(src).expect("well-typed scalar decision");
+    assert!(bodies.iter().any(|b| b.name == "mem_slab::cycle_keep"));
+    for body in [
+        "return available();",
+        "while incoming > 0 { incoming = incoming >> 1; } return false;",
+    ] {
+        let start = src.find("if owners").unwrap();
+        let method = format!("{}{}\n    }}\n}}", &src[..start], body);
+        assert!(check(&method).is_none(), "{body}");
+    }
+    assert!(check(&src.replace("int incoming", "bool incoming")).is_none());
+    let arena = format!("{}\nimpl Batch {{ #[no_alloc] pub static fn cycle_keep(int a, int b) -> bool {{ return true; }} }}\n#[allocator(Batch)]\nfn main() {{}}", custom_source());
+    assert!(configured_bodies(&arena).is_none());
+}

@@ -505,3 +505,29 @@ fn builtin_collector_settings_travel_with_the_archive() {
     let options = loaded.memory_options;
     assert_eq!((options.max_depth, options.gc_threshold, options.growth_factor), (4, 8192, 3));
 }
+
+#[test]
+fn independent_cycle_policy_retains_a_shared_ring_until_its_extra_edge_goes() {
+    let file = program("fan-in");
+    let dir = file.parent().unwrap();
+    let policy = dir.join("policy.coil");
+    let definition = include_str!("../examples/collector/policy.coil");
+    let main = include_str!("../examples/collector/main.coil");
+    std::fs::write(&policy, definition).unwrap();
+    std::fs::write(&file, main).unwrap();
+    let run = |key: &str| coil(&[
+        "--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(),
+        "--memory".as_ref(), key.as_ref(), file.as_os_str(),
+    ]);
+    assert_eq!(ok(run("fan_in"), "configured fan-in"), "2\n4\n");
+    // A depth frontier protects both discarded rings regardless of the predicate.
+    std::fs::write(&file, main.replace("minimum = 2", "minimum = 2, max_depth = 1")).unwrap();
+    assert_eq!(ok(run("fan_in"), "depth frontier"), "0\n0\n");
+    // Selecting just the name uses the field default of three.
+    std::fs::write(&file, main.replace("#[allocator(FanIn, minimum = 2)]", "")).unwrap();
+    assert_eq!(ok(run("fan_in"), "default fan-in"), "4\n4\n");
+    assert_eq!(ok(run("rc"), "unselected policy"), "4\n4\n");
+    // Removing the optional method must leave ordinary Counting semantics.
+    std::fs::write(&policy, definition.split_once("impl FanIn {").unwrap().0).unwrap();
+    assert_eq!(ok(run("fan_in"), "no predicate"), "4\n4\n");
+}

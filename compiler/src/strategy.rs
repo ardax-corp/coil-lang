@@ -205,6 +205,7 @@ pub(crate) fn imported<'a>(ast: &'a Output<'_>, name: &str) -> Option<(&'a [Stri
 // methods are optional. The capability trait remains policy-only.
 fn entry(policy: MemoryStrategy, method: &str) -> Option<(&'static str, usize)> {
     match method {
+        "cycle_keep" => Some(("mem_slab::cycle_keep", 2)),
         "alloc" => Some((crate::macros::memory_hooks(policy)[2], 4)),
         "stack" => Some(("mem_rc::stack", 1)),
         "free_stack" => Some(("mem_rc::free_stack", 2)),
@@ -238,7 +239,13 @@ pub(crate) fn overrides(
             else {
                 return None;
             };
-            matches!(init.as_ref(), E::Integer(_) | E::Bool(_)).then(|| (name.1.to_string(), init.clone()))
+            // Parsed defaults have expression wrappers. Named allocator
+            // arguments replace them with bare literals before this pass.
+            let mut value = init.as_ref();
+            while let E::Expr(inner) = value {
+                value = inner.1.as_ref();
+            }
+            matches!(value, E::Integer(_) | E::Bool(_)).then(|| (name.1.to_string(), Box::new(value.clone())))
         })
         .collect();
     fn fold(expr: &mut Output<'static>, class: &str, constants: &HashMap<String, Box<E<'static>>>) {
@@ -282,11 +289,17 @@ pub(crate) fn overrides(
                 continue;
             };
             let Some((hook, n)) = entry(policy, name) else { continue };
+            let collector = *name == "cycle_keep";
+            if collector && policy != MemoryStrategy::Counting {
+                return Err("cycle_keep requires Counting ownership and collection".into());
+            }
             let valid_args = matches!(args.1.as_ref(), E::Fragment(v) if v.len()==n && v.iter().all(|(_,arg)| {
                 matches!(arg.as_ref(), E::Argument {ty:Some((_,ty)),is_rest:false,..} if matches!(ty.as_ref(),E::Type("int")))
             }));
             let unit = *name == "free_stack";
-            let valid_ret = if unit {
+            let valid_ret = if collector {
+                matches!(returns,Some((_,ty)) if matches!(ty.as_ref(),E::Type("bool")))
+            } else if unit {
                 returns.is_none()
             } else {
                 matches!(returns,Some((_,ty)) if matches!(ty.as_ref(),E::Type("int")))
@@ -300,7 +313,7 @@ pub(crate) fn overrides(
                 || !valid_ret
                 || body.is_none()
             {
-                let ret = if unit { "unit" } else { "int" };
+                let ret = if unit { "unit" } else if collector { "bool" } else { "int" };
                 return Err(format!(
                     "expected #[no_alloc] pub static fn {name} with {n} int arguments returning {ret}"
                 ));
@@ -328,6 +341,30 @@ pub(crate) fn overrides(
 // interpreter before allowing a user body into a trusted strategy slot.
 pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), String> {
     use crate::mir::{MirBinOp, MirConst, MirInst as I, MirUnaryOp, Terminator};
+    let collector = target == "mem_slab::cycle_keep";
+    if collector {
+        // A stopped heap cannot yield. Reject cycles even in branches
+        // that are not taken by the availability probe.
+        fn visit(f: &crate::mir::MirFunc, i: usize, state: &mut [u8]) -> bool {
+            if state[i] != 0 {
+                return state[i] == 2;
+            }
+            state[i] = 1;
+            if let Some(term) = &f.blocks[i].term {
+                for next in term.succs() {
+                    if !visit(f, next.index(), state) {
+                        return false;
+                    }
+                }
+            }
+            state[i] = 2;
+            true
+        }
+        let n = f.blocks.len();
+        if n > 512 || !visit(f, f.entry.index(), &mut vec![0; n]) {
+            return Err("cycle_keep must be acyclic with at most 512 blocks".into());
+        }
+    }
     let stack = crate::macros::STACK_HOOKS.contains(&target);
     let bytes = target.ends_with("_bytes");
     let alloc = target.ends_with("::alloc") || target.ends_with("::refill");
@@ -366,15 +403,14 @@ pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), St
                     dest_hi: None,
                     ..
                 } => match *native_id {
+                    common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID => true,
+                    _ if collector => false,
                     common::MEM_LOAD8_ID
                     | common::MEM_LOAD32_ID
                     | common::MEM_LOAD64_ID
                     | common::MEM_STORE8_ID
                     | common::MEM_STORE64_ID
-                    | common::MEM_CAS64_ID
-                    | common::NUM_WRAPPING_ADD_ID
-                    | common::NUM_WRAPPING_SUB_ID
-                    | common::NUM_WRAPPING_MUL_ID => true,
+                    | common::MEM_CAS64_ID => true,
                     common::MEM_BUMPS_ID | common::MEM_COUNTERS_ID => alloc,
                     common::MEM_LAYOUT_ID => constants.contains(&args[0]),
                     common::MEM_COPY_ID | common::MEM_HOST_AVAILABLE_ID..=common::MEM_HOST_FREE_ID => bytes,
@@ -384,6 +420,9 @@ pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), St
                 },
                 _ => false,
             };
+            if !ok && collector {
+                return Err("cycle_keep accepts only scalar decisions and wrapping arithmetic".into());
+            }
             if !ok {
                 return Err(format!(
                     "unsupported operation in allocator hook {}. Use raw word operations and wrapping arithmetic",

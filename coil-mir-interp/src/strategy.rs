@@ -173,6 +173,19 @@ mod tests {
         let n = unsafe { super::run(body, std::ptr::null(), span.as_ptr() as u64, 64) };
         assert_eq!(&out[..n as usize], &[4, 126]);
 
+        // A leaf discovered last need not own the last edge. Count
+        // repeated edges and overwrite all scratch, including zeroes.
+        let incoming = program.keep.bodies.iter()
+            .find(|b| b.mir.name == "mem_slab::cycle_incoming").unwrap();
+        let body = std::ptr::from_ref(&incoming.mir) as usize;
+        let edges = [2u64, 2, 3, 0, 0];
+        let mut counts = [u64::MAX; 4];
+        let span = [edges.as_ptr() as u64, edges.len() as u64, counts.as_mut_ptr() as u64];
+        // SAFETY: all five destinations are in 0..4.
+        let n = unsafe { super::run(body, std::ptr::null(), span.as_ptr() as u64, 4) };
+        assert_eq!(n, 4);
+        assert_eq!(counts, [2, 0, 2, 1]);
+
         // A rooted chain ending in a self-cycle. Its tail is live even
         // when only the head has an uncounted runtime root.
         let pass = program.keep.bodies.iter()
