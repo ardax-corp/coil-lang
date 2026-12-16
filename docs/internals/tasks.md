@@ -139,6 +139,22 @@ as `Cancelled`. Code cannot catch it.
   shield of the task returns.
 - A task that does not reach a suspension point is not interrupted.
 
+What a cancel does is decided by a pure Coil state machine,
+`machine/coil/task_cancel.coil`: `on_request` takes a task's state, its
+cancellation progress and whether it is the root, has started, is shielded or
+is the current task, and returns an action (ignore, drop, mark, or mark and
+wake); `wake_on_cancel` says how a woken task resumes (a thread or retried IO
+wait runs its native again); `on_switch_in` says whether a task switched in
+unwinds now. The runtime does not run that Coil: its generator,
+`machine/coil/task_cancel_table.coil`, writes every decision into
+`machine/src/task_cancel_table.rs`, and `task_request_cancel` and
+`task_take_cancel` read those tables and do the effects (task records, the
+run queue, reactor waits, coroutine teardown). `tests/task_cancel_table_cli.rs`
+fails when the tables and the Coil differ, on native code and on the MIR
+interpreter, and runs the decision-table cases in
+`machine/coil/task_cancel_test.coil`. Regenerate with
+`coil --root machine/coil machine/coil/task_cancel_table.coil > machine/src/task_cancel_table.rs`.
+
 ## Unwinding
 
 A function with a `defer` has a cleanup pad, a body of its own
