@@ -4,7 +4,7 @@
 //     coil test --root machine/coil --root ../coil-stdlib/src \
 //         machine/coil/task_cancel_test.coil
 use tests::assert;
-use task_cancel::{STATE_READY, STATE_RUNNING, STATE_BLOCKED, STATE_DONE, STATE_FAILED, STATE_DROPPED, STATE_ENDING, CANCEL_NONE, CANCEL_REQUESTED, CANCEL_UNWINDING, BLOCK_NONE, BLOCK_IO, BLOCK_JOIN, BLOCK_SCOPE, BLOCK_SLEEP, BLOCK_CANCEL, BLOCK_COND, BLOCK_THREAD, BLOCK_IO_RETRY, REQUEST_IGNORE, REQUEST_DROP, REQUEST_MARK, REQUEST_WAKE, WAKE_UNIT, WAKE_RETRY, SWITCH_RESUME, SWITCH_UNWIND, REQUEST_CANCEL_SHIFT, REQUEST_ROOT_BIT, REQUEST_STARTED_BIT, REQUEST_SHIELDED_BIT, REQUEST_CURRENT_BIT, SWITCH_SHIELDED_BIT, on_request, on_switch_in, wake_on_cancel, request_at, switch_at, wake_at};
+use task_cancel::{STATE_READY, STATE_RUNNING, STATE_BLOCKED, STATE_DONE, STATE_FAILED, STATE_DROPPED, STATE_ENDING, CANCEL_NONE, CANCEL_REQUESTED, CANCEL_UNWINDING, BLOCK_NONE, BLOCK_IO, BLOCK_JOIN, BLOCK_SCOPE, BLOCK_SLEEP, BLOCK_CANCEL, BLOCK_COND, BLOCK_THREAD, BLOCK_IO_RETRY, REQUEST_IGNORE, REQUEST_DROP, REQUEST_MARK, REQUEST_WAKE, WAKE_UNIT, WAKE_RETRY, SWITCH_RESUME, SWITCH_UNWIND, REQUEST_CANCEL_SHIFT, REQUEST_ROOT_BIT, REQUEST_STARTED_BIT, REQUEST_SHIELDED_BIT, REQUEST_CURRENT_BIT, SWITCH_SHIELDED_BIT, on_request, on_switch_in, wake_on_cancel, request_at, switch_at, wake_at, SHIELD_RETURN, SHIELD_DELIVER, CHILDREN_GO, CHILDREN_CANCEL, STOP_NONE, STOP_CANCEL_ALL, STOP_LEAVE, STOP_WAKE, END_DONE, END_DROPPED, END_FAILED, SHIELD_SHIELDED_BIT, SHIELD_ROOT_BIT, SHIELD_SWITCH_BIT, CHILDREN_RUNNING_BIT, STOP_STOPPING_BIT, STOP_CANCELLED_BIT, STOP_WAKE_BLOCK_SHIFT, END_PANICKED_BIT, END_MESSAGE_BIT, on_shield_exit, on_children, on_stop, on_stop_wake, on_body_end, shield_at, children_at, stop_at, stop_wake_at, end_at};
 
 // A started task's request, neither root, shielded nor current.
 fn plain(int state) -> int {
@@ -98,4 +98,69 @@ test("the table indexes decode to the same inputs") {
     );
     assert!(switch_at(3) == SWITCH_RESUME);
     assert!(wake_at(15) == WAKE_UNIT);
+}
+
+test("leaving the last shield delivers a pending cancel") {
+    assert!(on_shield_exit(CANCEL_REQUESTED, false, false, true) == SHIELD_DELIVER);
+    // Another shield is still open.
+    assert!(on_shield_exit(CANCEL_REQUESTED, true, false, true) == SHIELD_RETURN);
+    // No cancel to deliver.
+    assert!(on_shield_exit(CANCEL_NONE, false, false, true) == SHIELD_RETURN);
+    assert!(on_shield_exit(CANCEL_UNWINDING, false, false, true) == SHIELD_RETURN);
+    // The root task, and a shield left inside a native callback.
+    assert!(on_shield_exit(CANCEL_REQUESTED, false, true, true) == SHIELD_RETURN);
+    assert!(on_shield_exit(CANCEL_REQUESTED, false, false, false) == SHIELD_RETURN);
+}
+
+test("a cancelled task waits for the tasks of its scopes to stop first") {
+    assert!(on_children(CANCEL_REQUESTED, false, true) == CHILDREN_CANCEL);
+    assert!(on_children(CANCEL_REQUESTED, false, false) == CHILDREN_GO);
+    // Shielded: the cancel is not delivered yet, so nothing waits.
+    assert!(on_children(CANCEL_REQUESTED, true, true) == CHILDREN_GO);
+    assert!(on_children(CANCEL_NONE, false, true) == CHILDREN_GO);
+    assert!(on_children(CANCEL_UNWINDING, false, true) == CHILDREN_GO);
+}
+
+test("a signal stop cancels every task once") {
+    assert!(on_stop(true, false) == STOP_CANCEL_ALL);
+    assert!(on_stop(true, true) == STOP_NONE);
+    assert!(on_stop(false, false) == STOP_NONE);
+}
+
+test("a signal stop wakes the tasks its cancel left waiting") {
+    assert!(on_stop_wake(STATE_BLOCKED, BLOCK_SLEEP) == STOP_WAKE);
+    assert!(on_stop_wake(STATE_BLOCKED, BLOCK_THREAD) == STOP_WAKE);
+    // Waiting for its children to stop: they wake it.
+    assert!(on_stop_wake(STATE_BLOCKED, BLOCK_CANCEL) == STOP_LEAVE);
+    assert!(on_stop_wake(STATE_READY, BLOCK_NONE) == STOP_LEAVE);
+    assert!(on_stop_wake(STATE_RUNNING, BLOCK_NONE) == STOP_LEAVE);
+    assert!(on_stop_wake(STATE_DONE, BLOCK_NONE) == STOP_LEAVE);
+}
+
+test("a body that unwound a cancel ends dropped, a panic fails") {
+    assert!(on_body_end(CANCEL_NONE, false, false) == END_DONE);
+    // Returned although a cancel was pending (shielded to the end).
+    assert!(on_body_end(CANCEL_REQUESTED, false, false) == END_DONE);
+    assert!(on_body_end(CANCEL_UNWINDING, true, false) == END_DROPPED);
+    // A panic in a `defer` while it unwound.
+    assert!(on_body_end(CANCEL_UNWINDING, true, true) == END_FAILED);
+    assert!(on_body_end(CANCEL_NONE, true, true) == END_FAILED);
+    assert!(on_body_end(CANCEL_NONE, true, false) == END_FAILED);
+}
+
+test("the newer tables' indexes decode to the same inputs") {
+    assert!(shield_at(CANCEL_REQUESTED | SHIELD_SWITCH_BIT) == SHIELD_DELIVER);
+    assert!(shield_at(CANCEL_REQUESTED | SHIELD_SWITCH_BIT | SHIELD_SHIELDED_BIT) == SHIELD_RETURN);
+    assert!(shield_at(CANCEL_REQUESTED | SHIELD_SWITCH_BIT | SHIELD_ROOT_BIT) == SHIELD_RETURN);
+    assert!(children_at(CANCEL_REQUESTED | CHILDREN_RUNNING_BIT) == CHILDREN_CANCEL);
+    assert!(stop_at(STOP_STOPPING_BIT) == STOP_CANCEL_ALL);
+    assert!(stop_at(STOP_STOPPING_BIT | STOP_CANCELLED_BIT) == STOP_NONE);
+    assert!(stop_wake_at(STATE_BLOCKED | (BLOCK_JOIN << STOP_WAKE_BLOCK_SHIFT)) == STOP_WAKE);
+    assert!(stop_wake_at(STATE_BLOCKED | (BLOCK_CANCEL << STOP_WAKE_BLOCK_SHIFT)) == STOP_LEAVE);
+    assert!(end_at(CANCEL_UNWINDING | END_PANICKED_BIT) == END_DROPPED);
+    assert!(end_at(CANCEL_UNWINDING | END_PANICKED_BIT | END_MESSAGE_BIT) == END_FAILED);
+    // Codes no input uses.
+    assert!(shield_at(3 | SHIELD_SWITCH_BIT) == SHIELD_RETURN);
+    assert!(stop_wake_at(STATE_BLOCKED | (15 << STOP_WAKE_BLOCK_SHIFT)) == STOP_LEAVE);
+    assert!(end_at(3 | END_PANICKED_BIT) == END_FAILED);
 }

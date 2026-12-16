@@ -35,6 +35,27 @@ pub(crate) const REQUEST_STARTED_BIT: usize = 64;
 pub(crate) const REQUEST_SHIELDED_BIT: usize = 128;
 pub(crate) const REQUEST_CURRENT_BIT: usize = 256;
 pub(crate) const SWITCH_SHIELDED_BIT: usize = 4;
+pub(crate) const SHIELD_RETURN: u8 = 0;
+pub(crate) const SHIELD_DELIVER: u8 = 1;
+pub(crate) const CHILDREN_GO: u8 = 0;
+pub(crate) const CHILDREN_CANCEL: u8 = 1;
+pub(crate) const STOP_NONE: u8 = 0;
+pub(crate) const STOP_CANCEL_ALL: u8 = 1;
+pub(crate) const STOP_LEAVE: u8 = 0;
+pub(crate) const STOP_WAKE: u8 = 1;
+pub(crate) const END_DONE: u8 = 0;
+pub(crate) const END_DROPPED: u8 = 1;
+pub(crate) const END_FAILED: u8 = 2;
+pub(crate) const SHIELD_SHIELDED_BIT: usize = 4;
+pub(crate) const SHIELD_ROOT_BIT: usize = 8;
+pub(crate) const SHIELD_SWITCH_BIT: usize = 16;
+pub(crate) const CHILDREN_SHIELDED_BIT: usize = 4;
+pub(crate) const CHILDREN_RUNNING_BIT: usize = 8;
+pub(crate) const STOP_STOPPING_BIT: usize = 1;
+pub(crate) const STOP_CANCELLED_BIT: usize = 2;
+pub(crate) const STOP_WAKE_BLOCK_SHIFT: u32 = 3;
+pub(crate) const END_PANICKED_BIT: usize = 4;
+pub(crate) const END_MESSAGE_BIT: usize = 8;
 
 /// `on_request`, by `state | cancel << REQUEST_CANCEL_SHIFT | flags`.
 pub(crate) static REQUEST: [u8; 512] = [
@@ -64,4 +85,32 @@ pub(crate) static SWITCH_IN: [u8; 8] = [
 /// `wake_on_cancel`, by block code.
 pub(crate) static WAKE: [u8; 16] = [
     0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// `on_shield_exit`, by `cancel | flags`.
+pub(crate) static SHIELD_EXIT: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// `on_children`, by `cancel | flags`.
+pub(crate) static CHILDREN: [u8; 16] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+];
+
+/// `on_stop`, by flags.
+pub(crate) static STOP: [u8; 4] = [
+    0, 1, 0, 0,
+];
+
+/// `on_stop_wake`, by `state | block << STOP_WAKE_BLOCK_SHIFT`.
+pub(crate) static STOP_WAKES: [u8; 128] = [
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// `on_body_end`, by `cancel | flags`.
+pub(crate) static BODY_END: [u8; 16] = [
+    0, 0, 0, 2, 2, 2, 1, 2, 0, 0, 0, 2, 2, 2, 2, 2,
 ];

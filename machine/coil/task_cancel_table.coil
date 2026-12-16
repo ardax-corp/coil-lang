@@ -6,7 +6,7 @@
 //         > machine/src/task_cancel_table.rs
 use io::{stdout, write};
 use string::to_bytes;
-use task_cancel::{STATE_READY, STATE_RUNNING, STATE_BLOCKED, STATE_DONE, STATE_FAILED, STATE_DROPPED, STATE_ENDING, CANCEL_NONE, CANCEL_REQUESTED, CANCEL_UNWINDING, BLOCK_NONE, BLOCK_IO, BLOCK_JOIN, BLOCK_SCOPE, BLOCK_SLEEP, BLOCK_CANCEL, BLOCK_COND, BLOCK_THREAD, BLOCK_IO_RETRY, REQUEST_IGNORE, REQUEST_DROP, REQUEST_MARK, REQUEST_WAKE, WAKE_UNIT, WAKE_RETRY, SWITCH_RESUME, SWITCH_UNWIND, REQUEST_CANCEL_SHIFT, REQUEST_ROOT_BIT, REQUEST_STARTED_BIT, REQUEST_SHIELDED_BIT, REQUEST_CURRENT_BIT, REQUEST_LEN, SWITCH_SHIELDED_BIT, SWITCH_LEN, WAKE_LEN, request_at, switch_at, wake_at};
+use task_cancel::{STATE_READY, STATE_RUNNING, STATE_BLOCKED, STATE_DONE, STATE_FAILED, STATE_DROPPED, STATE_ENDING, CANCEL_NONE, CANCEL_REQUESTED, CANCEL_UNWINDING, BLOCK_NONE, BLOCK_IO, BLOCK_JOIN, BLOCK_SCOPE, BLOCK_SLEEP, BLOCK_CANCEL, BLOCK_COND, BLOCK_THREAD, BLOCK_IO_RETRY, REQUEST_IGNORE, REQUEST_DROP, REQUEST_MARK, REQUEST_WAKE, WAKE_UNIT, WAKE_RETRY, SWITCH_RESUME, SWITCH_UNWIND, REQUEST_CANCEL_SHIFT, REQUEST_ROOT_BIT, REQUEST_STARTED_BIT, REQUEST_SHIELDED_BIT, REQUEST_CURRENT_BIT, REQUEST_LEN, SWITCH_SHIELDED_BIT, SWITCH_LEN, WAKE_LEN, SHIELD_RETURN, SHIELD_DELIVER, CHILDREN_GO, CHILDREN_CANCEL, STOP_NONE, STOP_CANCEL_ALL, STOP_LEAVE, STOP_WAKE, END_DONE, END_DROPPED, END_FAILED, SHIELD_SHIELDED_BIT, SHIELD_ROOT_BIT, SHIELD_SWITCH_BIT, SHIELD_LEN, CHILDREN_SHIELDED_BIT, CHILDREN_RUNNING_BIT, CHILDREN_LEN, STOP_STOPPING_BIT, STOP_CANCELLED_BIT, STOP_LEN, STOP_WAKE_BLOCK_SHIFT, STOP_WAKE_LEN, END_PANICKED_BIT, END_MESSAGE_BIT, END_LEN, request_at, switch_at, wake_at, shield_at, children_at, stop_at, stop_wake_at, end_at};
 
 fn konst(string name, string ty, int value) -> string {
     return "pub(crate) const " + name + ": " + ty + " = " + value.show() + ";\n";
@@ -63,11 +63,42 @@ fn main() {
     out = out + konst("REQUEST_SHIELDED_BIT", "usize", REQUEST_SHIELDED_BIT);
     out = out + konst("REQUEST_CURRENT_BIT", "usize", REQUEST_CURRENT_BIT);
     out = out + konst("SWITCH_SHIELDED_BIT", "usize", SWITCH_SHIELDED_BIT);
+    out = out + konst("SHIELD_RETURN", "u8", SHIELD_RETURN);
+    out = out + konst("SHIELD_DELIVER", "u8", SHIELD_DELIVER);
+    out = out + konst("CHILDREN_GO", "u8", CHILDREN_GO);
+    out = out + konst("CHILDREN_CANCEL", "u8", CHILDREN_CANCEL);
+    out = out + konst("STOP_NONE", "u8", STOP_NONE);
+    out = out + konst("STOP_CANCEL_ALL", "u8", STOP_CANCEL_ALL);
+    out = out + konst("STOP_LEAVE", "u8", STOP_LEAVE);
+    out = out + konst("STOP_WAKE", "u8", STOP_WAKE);
+    out = out + konst("END_DONE", "u8", END_DONE);
+    out = out + konst("END_DROPPED", "u8", END_DROPPED);
+    out = out + konst("END_FAILED", "u8", END_FAILED);
+    out = out + konst("SHIELD_SHIELDED_BIT", "usize", SHIELD_SHIELDED_BIT);
+    out = out + konst("SHIELD_ROOT_BIT", "usize", SHIELD_ROOT_BIT);
+    out = out + konst("SHIELD_SWITCH_BIT", "usize", SHIELD_SWITCH_BIT);
+    out = out + konst("CHILDREN_SHIELDED_BIT", "usize", CHILDREN_SHIELDED_BIT);
+    out = out + konst("CHILDREN_RUNNING_BIT", "usize", CHILDREN_RUNNING_BIT);
+    out = out + konst("STOP_STOPPING_BIT", "usize", STOP_STOPPING_BIT);
+    out = out + konst("STOP_CANCELLED_BIT", "usize", STOP_CANCELLED_BIT);
+    out = out + konst("STOP_WAKE_BLOCK_SHIFT", "u32", STOP_WAKE_BLOCK_SHIFT);
+    out = out + konst("END_PANICKED_BIT", "usize", END_PANICKED_BIT);
+    out = out + konst("END_MESSAGE_BIT", "usize", END_MESSAGE_BIT);
     out = out + "\n/// `on_request`, by `state | cancel << REQUEST_CANCEL_SHIFT | flags`.\n";
     out = out + table("REQUEST", REQUEST_LEN, request_at);
     out = out + "\n/// `on_switch_in`, by `cancel | shielded`.\n";
     out = out + table("SWITCH_IN", SWITCH_LEN, switch_at);
     out = out + "\n/// `wake_on_cancel`, by block code.\n";
     out = out + table("WAKE", WAKE_LEN, wake_at);
+    out = out + "\n/// `on_shield_exit`, by `cancel | flags`.\n";
+    out = out + table("SHIELD_EXIT", SHIELD_LEN, shield_at);
+    out = out + "\n/// `on_children`, by `cancel | flags`.\n";
+    out = out + table("CHILDREN", CHILDREN_LEN, children_at);
+    out = out + "\n/// `on_stop`, by flags.\n";
+    out = out + table("STOP", STOP_LEN, stop_at);
+    out = out + "\n/// `on_stop_wake`, by `state | block << STOP_WAKE_BLOCK_SHIFT`.\n";
+    out = out + table("STOP_WAKES", STOP_WAKE_LEN, stop_wake_at);
+    out = out + "\n/// `on_body_end`, by `cancel | flags`.\n";
+    out = out + table("BODY_END", END_LEN, end_at);
     let _ = write(stdout(), to_bytes(out));
 }
