@@ -547,16 +547,16 @@ fn cycle_walk_external_strategy_controls_traversal_and_preserves_owned_rings() {
     std::fs::write(&file, main).unwrap();
     // Two unrooted rings with identical per-node counts. Only walking
     // the edges distinguishes them. A reachable short ring survives both.
-    assert_eq!(ok(run("long_cycles"), "DFS"), "2\n8\n10\n");
+    assert_eq!(ok(run("long_cycles"), "DFS"), "2\ncut\n8\n10\n");
     let plain = main.replace("#[allocator(LongCycles, minimum = 5)]", "");
     std::fs::write(&file, plain).unwrap();
-    assert_eq!(ok(run("rc"), "default Counting"), "8\n8\n10\n");
-    assert_eq!(ok(run("long_cycles"), "class default"), "8\n8\n10\n");
+    assert_eq!(ok(run("rc"), "default Counting"), "8\ngone\n8\n10\n");
+    assert_eq!(ok(run("long_cycles"), "class default"), "8\ngone\n8\n10\n");
     // A client may skip every subtree. Even with the small threshold
     // it then encounters no back edges and contributes no seeds.
     std::fs::write(&file, main).unwrap();
     std::fs::write(&policy, definition.replace("return ENTER;", "return NEXT;")).unwrap();
-    assert_eq!(ok(run("long_cycles"), "skip subtrees"), "8\n8\n10\n");
+    assert_eq!(ok(run("long_cycles"), "skip subtrees"), "8\ngone\n8\n10\n");
 }
 
 #[test]
@@ -582,7 +582,7 @@ fn cycle_walk_incomplete_protocol_keeps_the_batch() {
     let policy = file.parent().unwrap().join("policy.coil");
     let definition = include_str!("../examples/graph_collector/policy.coil");
     let prefix = definition.split_once("impl LongCycles {").unwrap().0;
-    let main = include_str!("../examples/graph_collector/main.coil").replace("cut(handle);", "");
+    let main = include_str!("../examples/graph_collector/main.coil").replace("let _ = println(cut(handle));", "");
     std::fs::write(&file, main).unwrap();
     // Enter without a selected target, or ask for Next after exhaustion.
     // Neither can authorize a partial classification or stall the heap.

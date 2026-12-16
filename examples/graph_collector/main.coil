@@ -1,4 +1,4 @@
-// @output 2\n8\n10\n
+// @output 2\ncut\n8\n10\n
 // @flags --allow-memory=policy
 // @memory long_cycles
 use policy::LongCycles;
@@ -39,12 +39,15 @@ fn discard() -> Weak<Link> {
     return weak(ring(6));
 }
 
-fn cut(Weak<Link> handle) {
+fn cut(Weak<Link> handle) -> string {
     match upgrade(handle) {
         Option::Some(a) => {
             a.next = Option::None;
+            return "cut";
         },
-        Option::None => {},
+        Option::None => {
+            return "gone";
+        },
     }
 }
 
@@ -55,7 +58,9 @@ fn main() {
     let handle = discard();
     collect();
     let _ = println(format("%i", drops));
-    cut(handle);
+    // Observe the weak upgrade separately from the later drop count.
+    // Cutting the ring can leave last-owner callbacks due at a safepoint.
+    let _ = println(cut(handle));
     collect();
     let _ = println(format("%i", drops));
     control.item = Option::None;
