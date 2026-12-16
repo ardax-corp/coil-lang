@@ -122,13 +122,36 @@ impl BodyTable {
         false
     }
 
-    pub(crate) fn install_hook(&mut self, hook: &str, name: &str) -> Result<(), String> {
+    pub(crate) fn install_hooks(&mut self, hooks: &crate::strategy::Overrides) -> Result<(), String> {
+        for (hook, name) in hooks {
+            self.install_hook(hook, name, true)?;
+        }
+        let supplied = |target: &str| hooks.iter().any(|(hook, _)| *hook == target);
+        let [_, _, alloc, last, _] = crate::macros::memory_hooks(crate::mir::native_memory());
+        // The default alloc consumes the cursor directly, before the slab
+        // ever sees a request. Route it through Heap::alloc when the user
+        // owns that cursor, unless they also supplied the inline path.
+        if supplied("mem_slab::take_young") && !supplied(alloc) {
+            self.install_hook(alloc, "mem_rc::runtime_alloc", false)?;
+        }
+        // Counting's last and tree link dead slots directly. Use the same
+        // runtime release as Arena so every eligible slot visits free_young.
+        // Only last enters tree, so this also covers recursive releases.
+        if supplied("mem_slab::free_young") && last == "mem_rc::last" {
+            self.install_hook(last, "mem_arena::last", false)?;
+        }
+        Ok(())
+    }
+
+    fn install_hook(&mut self, hook: &str, name: &str, user: bool) -> Result<(), String> {
         let find = |key: &str| self.bodies.iter().position(|f| f.name == key)
             .ok_or_else(|| format!("missing allocator hook body `{key}`"));
         let src = find(name)?;
         let dst = find(hook)?;
         let mut mir = self.bodies[src].mir.clone().ok_or_else(|| format!("cannot lower allocator hook `{name}`"))?;
-        crate::strategy::check_hook(&mir, hook)?;
+        if user {
+            crate::strategy::check_hook(&mir, hook)?;
+        }
         mir.name = hook.to_owned();
         self.bodies[dst].mir = Some(mir);
         Ok(())

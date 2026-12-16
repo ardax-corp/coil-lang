@@ -22,11 +22,18 @@ impl crate::InterpProgram {
     /// The program owns the bodies for as long as a heap uses their entries.
     ///
     /// # Safety
-    /// The embedded strategies must be compiler-owned, with the names
-    /// and ABI reserved for these modules.
+    /// Reserved entries must come from the compiler, including validated
+    /// overrides from trusted memory modules. Any attached native strategy
+    /// must cover the program's hooks and outlive the resulting code.
     pub unsafe fn into_code(self, complete: bool) -> machine::native::NativeCode {
+        // Native MIR and the debugger attach JIT entries. WASI (including
+        // mixed code) and compile-time execution use the same bodies here.
+        let native = self.entries.iter().any(|e| e.pc == machine::native::STRATEGY_ALLOC_PC);
         let code =
             machine::native::NativeCode::new(self.entries, self.sites).with_complete(complete);
+        if native {
+            return code.with_keep(self.keep);
+        }
         let resolve = |name: &str| {
             let body = self.keep.bodies.iter().find(|b| b.mir.name == name)?;
             if !fits(&body.mir) || body.refused {
@@ -50,6 +57,8 @@ unsafe fn run(body: usize, ctx: *const u64, a: u64, b: u64) -> u64 {
     for (&param, value) in f.params.iter().zip([a, b, 0, u64::MAX]) {
         regs[reg(param)] = value;
     }
+    #[cfg(not(target_family = "wasm"))]
+    let stack = compiler::macros::STACK_HOOKS.contains(&f.name.as_str());
     let atomic = matches!(f.name.as_str(), "mem_slab::chunk_of" | "mem_slab::publish" | "mem_slab::unlink_chunk");
     let mut block = f.entry;
     let mut prev = block;
@@ -109,6 +118,14 @@ unsafe fn run(body: usize, ctx: *const u64, a: u64, b: u64) -> u64 {
                     let mut words = [0; 3];
                     for (dst, &id) in words.iter_mut().zip(args) {
                         *dst = v(id);
+                    }
+                    // Stack pages need OS protection, never the slab or
+                    // host chunk provider. Their mapping can outlive a heap.
+                    #[cfg(not(target_family = "wasm"))]
+                    if stack && (common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID).contains(native_id) {
+                        // SAFETY: same guard and mapping contract as native stack hooks.
+                        regs[reg(*dest)] = unsafe { machine::native::stack_page(*native_id, words) };
+                        continue;
                     }
                     // SAFETY: the embedded hooks use the same raw memory
                     // operations and layouts as their native counterparts.

@@ -9,10 +9,30 @@ use std::sync::Arc;
 
 type Pages = unsafe extern "C" fn(u64, u64, u64, u64) -> u64;
 pub(crate) type StackFn = unsafe extern "C" fn(Pages, usize, usize) -> usize;
-pub(crate) type StackHooks = (StackFn, StackFn);
+#[derive(Clone, Copy)]
+pub(crate) enum StackHook {
+    Native(StackFn),
+    Interpreted(crate::native::InterpretHook, usize),
+}
+
+impl StackHook {
+    // SAFETY: the owning NativeCode must cover the call. Release receives
+    // exactly the mapping and usable size supplied at allocation.
+    unsafe fn call(self, a: usize, b: usize) -> usize {
+        unsafe {
+            match self {
+                Self::Native(f) => f(pages, a, b),
+                // Stack MIR calls stack_pages directly, with no heap context.
+                Self::Interpreted(run, body) => run(body, std::ptr::null(), a as u64, b as u64) as usize,
+            }
+        }
+    }
+}
+
+pub(crate) type StackHooks = (StackHook, StackHook);
 
 pub(crate) enum FiberStack {
-    // Compile-time or interpreter-only code with no compiled hooks.
+    // A runtime without program stack hooks.
     System(DefaultStack),
     Strategy { _registration: ValgrindStackRegistration, mapping: Mapping },
 }
@@ -22,7 +42,7 @@ pub(crate) struct Mapping {
     base: StackPointer,
     size: usize,
     _code: Arc<NativeCode>,
-    free: StackFn,
+    free: StackHook,
     #[cfg(windows)]
     teb: corosensei::stack::StackTebFields,
 }
@@ -39,7 +59,7 @@ impl FiberStack {
         let len = size.checked_add(page)?;
         // SAFETY: the built-in strategy takes a page-rounded size and
         // returns a guarded mapping of len bytes or zero on failure.
-        let limit = StackPointer::new(unsafe { stack(pages, size, 0) })?;
+        let limit = StackPointer::new(unsafe { stack.call(size, 0) })?;
         let base = StackPointer::new(limit.get() + len).unwrap();
         let mapping = Mapping {
             limit, base, size, _code: code.clone(), free,
@@ -59,7 +79,7 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: corosensei has finished with the stack. Its program
         // still owns the code and only this mapping owns the reservation.
-        unsafe { (self.free)(pages, self.limit.get(), self.size) };
+        unsafe { self.free.call(self.limit.get(), self.size) };
     }
 }
 
@@ -130,7 +150,7 @@ mod tests {
     #[test]
     fn stack_keeps_its_program_through_reuse_and_releases_it_on_drop() {
         let mut code = NativeCode::new(vec![], vec![]);
-        code.stack_hooks = Some((allocate, free));
+        code.stack_hooks = Some((StackHook::Native(allocate), StackHook::Native(free)));
         let code = Arc::new(code);
         let owner = Arc::downgrade(&code);
         let mut stack = FiberStack::new(&code, 1024 * 1024 + 1).unwrap();

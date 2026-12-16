@@ -403,7 +403,7 @@ fn cmd_build_and_run(
     {
         end_compile_progress();
         repeat_report(&report);
-        install_section(filename, &loaded.native_mir);
+        install_section(filename, &loaded);
         run_cached(pipeline, filename, &loaded);
         return;
     }
@@ -438,7 +438,7 @@ fn cmd_build_and_run(
     }
 
     maybe_warn_stale_default_out(pipeline, filename, &full);
-    install_native(bodies, &full);
+    install_native(bodies, &full, pipeline.registered_strategy().is_some());
     let entry = ffi_entry_path(Path::new(filename));
     let panicked = execute_pipeline(ExecutePipelineArgs {
         pipeline,
@@ -469,7 +469,7 @@ fn interprets() -> bool {
 }
 
 /// Hand the captured MIR to the engine that runs it for the coming run.
-fn install_native(bodies: Vec<compiler::native_mir::NativeBody>, debug: &common::ProgramDebug) {
+fn install_native(bodies: Vec<compiler::native_mir::NativeBody>, debug: &common::ProgramDebug, custom_strategy: bool) {
     let pcs = body_ids(debug);
     #[cfg(not(target_family = "wasm"))]
     // The same bytes as the archive's section (`archive_bytes`), inline
@@ -480,7 +480,7 @@ fn install_native(bodies: Vec<compiler::native_mir::NativeBody>, debug: &common:
     #[cfg(target_family = "wasm")]
     let key: Option<String> = None;
     if !install_cached_code(key.as_deref()) {
-        install_bodies(bodies, &pcs, key.as_deref());
+        install_bodies(bodies, &pcs, key.as_deref(), custom_strategy);
     }
 }
 
@@ -527,7 +527,7 @@ fn install_cached_code(key: Option<&str>) -> bool {
 
 /// Hand `bodies` to the engine that runs them, keeping the code under `key`.
 /// The interpreter runs what native code refuses.
-fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::collections::HashMap<String, u32>, key: Option<&str>) {
+fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::collections::HashMap<String, u32>, key: Option<&str>, _custom_strategy: bool) {
     #[cfg(not(target_family = "wasm"))]
     if !interprets() && install_native_bodies(&bodies, pcs, key) {
         return;
@@ -536,7 +536,7 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
     let _ = key;
     #[cfg(target_family = "wasm")]
     if !RUN_ON_MIR.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, pcs)
+        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, pcs, _custom_strategy)
     {
         let program = coil_mir_interp::prepare_mixed(bodies, pcs, &entries, sites);
         // A body the interpreter refuses runs compiled, if it is.
@@ -545,8 +545,9 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
             eprintln!("error: `{name}` cannot run: {why}");
             complete = false;
         }
-        std::mem::forget(program.keep);
-        machine::native::install_for_next_run(program.entries, program.sites, complete);
+        // SAFETY: the compiler binds the reserved memory entries before capture.
+        let code = unsafe { program.into_code(complete) };
+        machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
         return;
     }
     // The strategy's hooks run compiled under the interpreter too.
@@ -560,14 +561,16 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
         eprintln!("error: `{name}` cannot run: {why}");
     }
     let complete = program.refused.is_empty();
-    // Its entries point into it for the rest of the process.
-    std::mem::forget(program.keep);
-    machine::native::install_for_next_run(program.entries, program.sites, complete);
+    // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+    let code = unsafe { program.into_code(complete) };
+    machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
 }
 
 /// Install an archive's MIR for the coming run. `name` is what the error
 /// says.
-fn install_section(name: &str, section: &[u8]) {
+fn install_section(name: &str, loaded: &LoadedArchive) {
+    let section = &loaded.native_mir;
+    let custom_strategy = loaded.strategy_type.strip_prefix("mem::") != Some(loaded.memory.type_name());
     if section.is_empty() {
         return;
     }
@@ -579,7 +582,7 @@ fn install_section(name: &str, section: &[u8]) {
         return;
     }
     match compiler::native_mir::archive::decode(section) {
-        Ok((bodies, pcs)) => install_bodies(bodies, &pcs, key.as_deref()),
+        Ok((bodies, pcs)) => install_bodies(bodies, &pcs, key.as_deref(), custom_strategy),
         Err(e) => {
             eprintln!("error: `{name}`: {e}");
             exit(1);
@@ -748,7 +751,7 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str) {
         let _ = pipeline.finish_reporting();
     }
 
-    install_section(archive, &loaded.native_mir);
+    install_section(archive, &loaded);
 
     // Weak base_dir: archive parent, for relative FFI dload paths.
     // Allow flags are compile-time only; the artifact is the grant.

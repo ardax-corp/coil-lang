@@ -68,6 +68,20 @@ module granted memory access may supply these methods.
 | `alloc_bytes(size, align)`, `realloc_bytes(addr, sizes)`, `free_bytes(addr, size)` | Implement all three. Sizes include the ownership prefix. Resize receives the old and new sizes in adjacent words. Return zero on allocation failure and keep the original live on failed resize. Release returns zero. |
 | `stack(size)`, `free_stack(addr, size)` | Implement both for native stacks. Include the low guard page, keep it inaccessible, and release the entire mapping. |
 
+A custom `take_young` owns the nursery cursor. Without an explicit
+`alloc`, both generated code and the runtime request a slot through
+`take_young` before refill. If you also supply `alloc`, it gets the first
+attempt. Return zero to delegate to the runtime. In the runtime call
+`size` is zero and `type_id` is -1 because the caller handles byte
+accounting and type checks. A successful `alloc` still counts one live
+object. A successful `take_young` leaves all accounting to the caller.
+
+With a custom `free_young`, Counting routes last-owner release through
+the runtime so the inline string and tree paths cannot bypass the method.
+These hooks apply to physical slot operations. A refill supplies its first
+slot directly. In-place reuse, region allocation, and bulk reclamation
+do not imply individual nursery hook calls.
+
 Use raw loads, stores, bit operations, comparisons and wrapping arithmetic.
 The compiler folds references to the selected class's literal integer and
 boolean fields in these methods. Hooks run outside the ordinary call frame.
@@ -99,8 +113,13 @@ prove pointer validity.
 | MarkSweep | Coil scans pinned native stacks, resolves exact and interior roots, traces local edges and selects unreachable slots. | The runtime captures registers, holds fibers still, validates addresses and releases resources. |
 
 Native execution compiles the hooks. Native MIR execution and debugging
-use JIT entries for the strategy. Compile-time evaluation and WASI can
-interpret the embedded slab MIR directly. The allocator cannot re-enter
+use JIT entries for the strategy. Interpreter-only native hosts run the
+same restricted methods, including stack hooks, from program-owned MIR.
+WASI runs those methods on the interpreter even in compiled packages.
+It parks frames without requesting native stacks. Compiled WASI bodies
+use the runtime allocation helper for custom strategies so even fixed-size
+objects reach the selected hooks. Compile-time evaluation interprets its
+own embedded strategy with independent grants. The allocator cannot re-enter
 the driver while a slot is being allocated.
 
 ## The contract

@@ -1,0 +1,149 @@
+// Run with --allow-memory and --memory bump or --memory recycle.
+// Layout IDs from common/src/memory.rs name next (12), end (13), free (14),
+// cursor stride (15), free link (16) and the instance size class (42).
+use mem::Strategy;
+use mem::raw::load64;
+use mem::raw::store64;
+use prelude::num::wrapping_add;
+use mem::raw::layout;
+use mem::counting::bumps;
+use io::sync::println;
+use string::format;
+
+#[memory_strategy(bump)]
+class Bump {}
+
+impl Strategy for Bump {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return true;
+    }
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return true;
+    }
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return true;
+    }
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+impl Bump {
+    #[no_alloc]
+    pub static fn take_young(int cursor, int slot) -> int {
+        let at = load64(cursor);
+        let after = wrapping_add(at, slot);
+        if after > load64(wrapping_add(cursor, layout(13))) {
+            return 0;
+        }
+        store64(cursor, after);
+        return at;
+    }
+    #[no_alloc]
+    pub static fn free_young(int head, int addr) -> int {
+        store64(wrapping_add(addr, layout(16)), load64(head));
+        store64(head, addr);
+        return 0;
+    }
+}
+
+#[memory_strategy(recycle)]
+class Recycle {}
+
+impl Strategy for Recycle {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return true;
+    }
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return true;
+    }
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return true;
+    }
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+impl Recycle {
+    #[no_alloc]
+    pub static fn take_young(int cursor, int slot) -> int {
+        let head = wrapping_add(cursor, layout(14));
+        let ptr = load64(head);
+        if ptr != 0 {
+            store64(head, load64(wrapping_add(ptr, layout(16))));
+            return ptr;
+        }
+        let at = load64(cursor);
+        let after = wrapping_add(at, slot);
+        if after > load64(wrapping_add(cursor, layout(13))) {
+            return 0;
+        }
+        store64(cursor, after);
+        return at;
+    }
+    #[no_alloc]
+    pub static fn free_young(int head, int addr) -> int {
+        store64(wrapping_add(addr, layout(16)), load64(head));
+        store64(head, addr);
+        return 0;
+    }
+}
+
+class Node {
+    pub value: int,
+    pub next: Option<Node>,
+}
+
+fn churn(int n) -> int {
+    let head: Option<Node> = Option::None;
+    let i = 0;
+    while i < n {
+        head = Option::Some(new Node(i, head));
+        i += 1;
+    }
+    let total = 0;
+    while let Option::Some(node) = head {
+        total += node.value;
+        head = node.next;
+    }
+    return total;
+}
+
+// Read the instance class cursor before any printing allocates more objects.
+fn cursor() -> int {
+    return bumps() + layout(42) * layout(15);
+}
+
+fn main() {
+    let first = churn(128);
+    let next = load64(cursor() + layout(12));
+    let free = load64(cursor() + layout(14));
+    let second = churn(127);
+    let after = load64(cursor() + layout(12));
+    let _ = println(format("sum %i", first + second));
+    if free != 0 {
+        let _ = println("released slots available");
+    }
+    if next == after {
+        let _ = println("second list reused slots");
+    } else {
+        let _ = println("second list advanced cursor");
+    }
+}

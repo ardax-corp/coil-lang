@@ -8923,10 +8923,7 @@ impl Compiler {
     }
 
     pub(crate) fn install_allocator_hooks(&mut self, hooks: &crate::strategy::Overrides) -> Result<(), String> {
-        for (hook, name) in hooks {
-            self.bodies.install_hook(hook, name)?;
-        }
-        Ok(())
+        self.bodies.install_hooks(hooks)
     }
 
     /// Resolve labels and link the bodies into program code.

@@ -42,14 +42,14 @@ pub struct Standalone {
 /// `abi` is its `machine::native::WASM_ABI`, `direct` its host natives
 /// called straight (`(id, function table index)`), and `data_at` where
 /// the host keeps the data compiled code reads.
-pub fn compile_standalone(bodies: &[NativeBody], pcs: &HashMap<String, u32>, abi: &[u32], direct: &[(u16, u32)], data_at: u32) -> Result<Standalone, String> {
+pub fn compile_standalone(bodies: &[NativeBody], pcs: &HashMap<String, u32>, abi: &[u32], direct: &[(u16, u32)], data_at: u32, custom_strategy: bool) -> Result<Standalone, String> {
     let helpers: HashMap<&'static str, u32> = emit::HELPERS.iter().enumerate().map(|(i, h)| (h.0, i as u32)).collect();
     let n_helpers = emit::HELPERS.len() as u32;
     let direct_funcs: HashMap<u16, u32> = direct.iter().enumerate().map(|(k, &(id, _))| (id, n_helpers + k as u32)).collect();
     let n_imports = n_helpers + direct.len() as u32;
     // Globals: the stack pointer (0) and the table base (1) are imported,
     // the stack budget (2) is the module's.
-    let env = env_from_abi(abi, helpers, direct_funcs, Globals { fold_mul: n_imports, depth: 2, sp: 0, data_at })?;
+    let env = env_from_abi(abi, helpers, direct_funcs, Globals { custom_strategy, fold_mul: n_imports, depth: 2, sp: 0, data_at })?;
     let l = lower_all(&env, bodies, pcs);
 
     let mut types: Vec<FuncType> = Vec::new();
