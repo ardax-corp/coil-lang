@@ -28,6 +28,9 @@ struct Row {
 }
 const _: () = assert!(size_of::<Row>() == 32);
 
+// Only an exact initial Roots command opts into whole-set classification.
+const ROOTS: u64 = 5;
+
 #[derive(Default)]
 struct Candidates {
     index: HashMap<u64, usize>,
@@ -70,6 +73,33 @@ impl Candidates {
         }
     }
 
+    /// Finished vertices form the proposed live set. It must include every
+    /// mandatory seed and be closed under all outgoing counted edges. Then
+    /// no outside owner or live path can reach the complement. Commit only
+    /// after checking the whole proposal against the stopped snapshot.
+    fn accept_closed_set(&mut self, labels: &[u64]) -> bool {
+        if labels.len() != self.rows.len() {
+            return false;
+        }
+        for (row, &label) in self.rows.iter().zip(labels) {
+            match label {
+                0 if row.live == 0 => {}
+                u64::MAX => {
+                    let children = &self.edges[row.first as usize..row.end as usize];
+                    if children.iter().any(|&i| labels[i as usize] != u64::MAX) {
+                        return false;
+                    }
+                }
+                // Omitted seed or unfinished DFS frame.
+                _ => return false,
+            }
+        }
+        for (row, &label) in self.rows.iter_mut().zip(labels) {
+            row.live = u64::from(label != 0);
+        }
+        true
+    }
+
     /// The installed policy sees only its previous command and a scalar
     /// reply. All cursor movement and scratch indexing belong to the
     /// trusted Coil entry. A failed walk conservatively keeps this batch.
@@ -80,6 +110,7 @@ impl Candidates {
         mut command: u64,
         scratch: &mut Vec<u64>,
     ) -> bool {
+        let classify = command == ROOTS;
         let n = self.rows.len();
         // The queue prefix changes from incoming counts to depth labels.
         // The trusted cursor writes both words of a frame before publishing
@@ -99,6 +130,9 @@ impl Candidates {
         // Bound repeated exhausted advances independently of user state.
         let budget = 4 * n as u64 + 2 * self.edges.len() as u64 + 1;
         for _ in 0..budget {
+            if command & 7 == ROOTS && !classify {
+                return false;
+            }
             // SAFETY: ranges and child indices come from graph discovery.
             // Each vertex enters the stack at most once. Only the trusted
             // cursor sees the frame, and it can only add liveness seeds.
@@ -113,6 +147,12 @@ impl Candidates {
             }
         }
         false
+    }
+
+    fn retain_batch(&mut self) {
+        for row in &mut self.rows {
+            row.live = 1;
+        }
     }
 
     fn classify(&mut self, heap: &Heap, work: Vec<[u64; 2]>) {
@@ -130,10 +170,18 @@ impl Candidates {
         debug_assert!(work.is_empty());
         let mut queue = work.into_flattened();
         queue.reserve_exact(if walk.is_some() { 3 * self.rows.len() } else { self.rows.len() });
-        if let (Some(keep), Some(incoming)) = (strategy.cycle_keep, strategy.cycle_incoming)
+        let classify = matches!(walk, Some((_, ROOTS)));
+        let keep = strategy.cycle_keep.filter(|keep| {
             // SAFETY: cycle_keep is a pure scalar predicate. Only the
             // stock entry can return the reserved word -1.
-            && unsafe { keep.call(std::ptr::null(), 0, 0) } != u64::MAX
+            unsafe { keep.call(std::ptr::null(), 0, 0) != u64::MAX }
+        });
+        if classify && strategy.cycle_incoming.is_none() {
+            self.retain_batch();
+            return;
+        }
+        if let Some(incoming) = strategy.cycle_incoming
+            && (classify || keep.is_some())
         {
             let span = [self.edges.as_ptr() as u64, self.edges.len() as u64, queue.as_mut_ptr() as u64];
             // SAFETY: each child index was assigned by insert. The
@@ -145,8 +193,10 @@ impl Candidates {
             }
             for (row, &n) in self.rows.iter_mut().zip(&queue) {
                 // SAFETY: no graph addresses or context reach user code.
-                // Only add seeds. Trial deletion still proves every release.
-                if unsafe { keep.call(std::ptr::null(), row.trial as u64, n) } != 0 {
+                // Only an exact match accounts for every owner internally.
+                if (classify && row.trial as u64 != n)
+                    || keep.is_some_and(|k| unsafe { k.call(std::ptr::null(), row.trial as u64, n) != 0 })
+                {
                     row.live = 1;
                 }
             }
@@ -155,8 +205,12 @@ impl Candidates {
             let cursor = strategy.cycle_cursor
                 .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_cursor));
             if !self.walk(policy, cursor, first, &mut queue) {
-                for row in &mut self.rows {
-                    row.live = 1;
+                self.retain_batch();
+                return;
+            }
+            if classify {
+                if !self.accept_closed_set(&queue) {
+                    self.retain_batch();
                 }
                 return;
             }
@@ -443,5 +497,35 @@ impl Heap {
             n += self.rc_release(k);
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::{Candidates, Row};
+
+    #[test]
+    fn closed_set_requires_seeds_and_every_descendant() {
+        // A live start reaches a second object twice. A disconnected
+        // self-cycle is optional. No physical object access is needed.
+        let mut graph = Candidates {
+            rows: vec![
+                Row { trial: 1, first: 0, end: 2, live: 1 },
+                Row { trial: 2, first: 2, end: 2, live: 0 },
+                Row { trial: 1, first: 2, end: 3, live: 0 },
+            ],
+            edges: vec![1, 1, 2],
+            ..Candidates::default()
+        };
+        let done = u64::MAX;
+        assert!(!graph.accept_closed_set(&[0, done, 0]));
+        assert!(!graph.accept_closed_set(&[done, 0, 0]));
+        assert!(!graph.accept_closed_set(&[done, done, 1]));
+        assert_eq!(graph.rows[1].live, 0);
+        assert!(graph.accept_closed_set(&[done, done, 0]));
+        assert_eq!(graph.rows[1].live, 1);
+        assert_eq!(graph.rows[2].live, 0);
+        assert!(graph.accept_closed_set(&[done, done, done]));
+        assert_eq!(graph.rows[2].live, 1);
     }
 }
