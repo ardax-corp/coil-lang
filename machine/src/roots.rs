@@ -363,6 +363,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_root_reply_can_drive_collection() {
+        let masks = [PRECISE as u64, PINNED as u64];
+        let out = [1, 1 << 3 | 4];
+        let check = |n, words: &[u64]| validate(true, n, words, &masks, [2, 0, 0]);
+        assert_eq!(check(2, &out).unwrap().roots, [(0, PRECISE), (1, PINNED)]);
+        assert_eq!(check(1, &out), Err(RetainAll::Protocol));
+        assert_eq!(check(2, &[1, 1]), Err(RetainAll::Protocol));
+        assert_eq!(check(2, &[1, 1 << 3 | 2]), Err(RetainAll::Protocol));
+    }
+
+    #[test]
     fn an_empty_snapshot_has_no_roots() {
         assert_eq!(run(&[], 0, true).0, 0);
     }

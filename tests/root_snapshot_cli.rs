@@ -101,3 +101,17 @@ fn the_cycle_collector_frees_nothing_without_a_complete_snapshot() {
         assert!(!lines.is_empty() && lines.iter().all(|l| l.contains(" incomplete source=snapshot ") && l.ends_with("retain-all")), "{what}: {lines:#?}");
     }
 }
+
+#[test]
+fn marksweep_still_walks_when_the_shadow_snapshot_is_incomplete() {
+    for args in [&["--memory", "gc"][..], &["--memory", "gc", "--mir"][..]] {
+        let (lines, _) = reports(&run(PROGRAM, args, &[("COIL_ROOT_SNAPSHOT_MAX", "0")]), &expected(PROGRAM), "marksweep");
+        assert!(lines.iter().any(|l| l.contains(" incomplete ")), "{lines:#?}");
+        for line in lines {
+            assert!(line.contains(" source=walk "), "{line}");
+            if line.contains(" incomplete ") {
+                assert!(line.ends_with("parity=skipped"), "{line}");
+            }
+        }
+    }
+}
