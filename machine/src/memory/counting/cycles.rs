@@ -362,10 +362,10 @@ impl Heap {
     }
 
     /// The garbage cycles of this heap: the objects only other garbage owns.
-    /// `roots` are the addresses the runtime holds without a count; they
-    /// and what they reach are live. Empty unless counts are kept and live
+    /// `roots` are the objects the runtime holds without a count; they and
+    /// what they reach are live. Empty unless counts are kept and live
     /// and no collection is under way.
-    pub(crate) fn cycle_garbage(&self, roots: &[u64]) -> Vec<Object> {
+    pub(crate) fn cycle_garbage(&self, roots: &[Object]) -> Vec<Object> {
         if !self.rc_counts_live() || self.counting.cyclic_types.is_empty() {
             return Vec::new();
         }
@@ -417,7 +417,7 @@ impl Heap {
         }
         // Uncounted roots can sit outside the candidate set. Seed their
         // immediate candidate children, just as for a truncated walk.
-        for o in roots.iter().filter_map(|&addr| self.find_object_by_addr(addr)) {
+        for &o in roots {
             if let Some(&i) = graph.index.get(&o.addr()) {
                 graph.rows[i].live = 1;
             } else {

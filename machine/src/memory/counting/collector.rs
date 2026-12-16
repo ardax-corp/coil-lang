@@ -2,13 +2,15 @@
 //! cycle collector's pass over a host's roots, which the core runtime runs
 //! through the program's strategy (`crate::collect`'s `strategy_collect`).
 
-use crate::collect::{GcHost, for_each_root};
+use crate::collect::GcHost;
 
 /// The counting strategy's collection: free the garbage cycles counts
 /// cannot ([`crate::memory::Heap::cycle_garbage`],
 /// reference-count plan step 9). Their `drop`s run first, the objects owned
 /// meanwhile; a cycle a `drop` let go of is then freed by its counts, and
-/// what is left by a second pass.
+/// what is left by a second pass. Each pass takes its roots from a root
+/// snapshot ([`crate::roots::cycle_roots`]); one that keeps every object
+/// ends the collection.
 pub(crate) fn collect<H: GcHost + ?Sized>(h: &mut H) {
     cycles(h);
     h.rt_mut().heap.cycles_ran();
@@ -18,9 +20,9 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
     #[cfg(feature = "rc-check")]
     h.rt().heap.rc_check();
     for pass in 0..2 {
-        let mut roots = Vec::new();
-        for_each_root(h, &mut |addr, _| roots.push(addr));
-        crate::roots::shadow(h);
+        let Some(roots) = crate::roots::cycle_roots(h) else {
+            return;
+        };
         let garbage = h.rt().heap.cycle_garbage(&roots);
         if garbage.is_empty() {
             return;
