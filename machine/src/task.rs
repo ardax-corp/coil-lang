@@ -221,14 +221,83 @@ impl TaskRec {
         t::REQUEST[i]
     }
 
-    /// Switched in: whether its pending cancel is delivered now (it unwinds).
+    /// Its cancellation progress and, if it is inside a `shield`, `shielded`:
+    /// the low bits of the tables indexed by both.
+    fn cancel_index(&self, shielded: usize) -> usize {
+        usize::from(self.cancel.code()) | if self.shield > 0 { shielded } else { 0 }
+    }
+
+    /// Switched in, or about to suspend: whether its pending cancel is
+    /// delivered now (it unwinds).
     pub(crate) fn cancel_unwinds_on_switch_in(&self) -> bool {
         use cancel_table as t;
-        let mut i = usize::from(self.cancel.code());
-        if self.shield > 0 {
-            i |= t::SWITCH_SHIELDED_BIT;
+        t::SWITCH_IN[self.cancel_index(t::SWITCH_SHIELDED_BIT)] == t::SWITCH_UNWIND
+    }
+
+    /// Left a `shield`: whether to switch out and back in, which delivers
+    /// its pending cancel. `root`: it is [`ROOT`]; `can_switch`: it may
+    /// suspend here.
+    pub(crate) fn cancel_on_shield_exit(&self, root: bool, can_switch: bool) -> bool {
+        use cancel_table as t;
+        let mut i = self.cancel_index(t::SHIELD_SHIELDED_BIT);
+        if root {
+            i |= t::SHIELD_ROOT_BIT;
         }
-        t::SWITCH_IN[i] == t::SWITCH_UNWIND
+        if can_switch {
+            i |= t::SHIELD_SWITCH_BIT;
+        }
+        t::SHIELD_EXIT[i] == t::SHIELD_DELIVER
+    }
+
+    /// About to be switched in while `children` (the tasks of the scopes
+    /// it opened) still run: whether to cancel them and wait for them first.
+    pub(crate) fn cancel_waits_for_children(&self, children: bool) -> bool {
+        use cancel_table as t;
+        let mut i = self.cancel_index(t::CHILDREN_SHIELDED_BIT);
+        if children {
+            i |= t::CHILDREN_RUNNING_BIT;
+        }
+        t::CHILDREN[i] == t::CHILDREN_CANCEL
+    }
+
+    /// A `signal` stop cancelled every task: whether to take this one out
+    /// of its wait.
+    pub(crate) fn stop_wakes(&self) -> bool {
+        use cancel_table as t;
+        let i = usize::from(self.state.cancel_code()) | (usize::from(block_code(self.block)) << t::STOP_WAKE_BLOCK_SHIFT);
+        t::STOP_WAKES[i] == t::STOP_WAKE
+    }
+}
+
+/// Whether a `signal` stop cancels every task now: `stopping`, and not
+/// `cancelled` for it already.
+pub(crate) fn stop_cancels_all(stopping: bool, cancelled: bool) -> bool {
+    use cancel_table as t;
+    let mut i = 0;
+    if stopping {
+        i |= t::STOP_STOPPING_BIT;
+    }
+    if cancelled {
+        i |= t::STOP_CANCELLED_BIT;
+    }
+    t::STOP[i] == t::STOP_CANCEL_ALL
+}
+
+/// How a task whose body stopped running ends: it returned, or unwound
+/// (`panicked`, with a panic `message` or none) with progress `cancel`.
+pub(crate) fn body_end(cancel: Cancel, panicked: bool, message: bool) -> TaskState {
+    use cancel_table as t;
+    let mut i = usize::from(cancel.code());
+    if panicked {
+        i |= t::END_PANICKED_BIT;
+    }
+    if message {
+        i |= t::END_MESSAGE_BIT;
+    }
+    match t::BODY_END[i] {
+        t::END_DONE => TaskState::Done,
+        t::END_DROPPED => TaskState::Dropped,
+        _ => TaskState::Failed,
     }
 }
 
@@ -950,7 +1019,7 @@ impl crate::runtime::Runtime {
         const THREAD_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
         // A `signal` stop: cancel every task once, so each unwinds from
         // its wait and runs its `defer`s (shielded ones finish first).
-        if crate::thread::stopping() && !self.sched.as_ref().is_some_and(|s| s.stop_cancelled) {
+        if crate::task::stop_cancels_all(crate::thread::stopping(), self.sched.as_ref().is_some_and(|s| s.stop_cancelled)) {
             let s = self.sched.as_mut().expect("scheduler");
             s.stop_cancelled = true;
             // Children first, by id, the root last: they unwind before the
@@ -966,16 +1035,13 @@ impl crate::runtime::Runtime {
             let s = self.sched.as_mut().expect("scheduler");
             for id in ids {
                 let Some(rec) = s.tasks.get_mut(&id) else { continue };
-                if rec.state != TaskState::Blocked || matches!(rec.block, Some(Block::Cancel)) {
+                if !rec.stop_wakes() {
                     continue;
                 }
                 let block = rec.block.take();
                 rec.timer_seq = None;
                 rec.state = TaskState::Ready;
-                rec.wake = Some(match block {
-                    Some(Block::Thread(_) | Block::IoRetry(_)) => Wake::Retry,
-                    _ => Wake::Unit,
-                });
+                rec.wake = Some(crate::task::cancel_wake(block));
                 s.run_queue.push_back(id);
                 s.drop_wait(id, block);
             }
@@ -1137,12 +1203,12 @@ impl crate::runtime::Runtime {
     /// Task `id` has a cancel to deliver but its scopes still have running
     /// tasks: cancel those and block until they stop (so they unwind first).
     pub(crate) fn task_cancel_waits_for_children(&mut self, id: crate::task::TaskId) -> bool {
-        use crate::task::{Block, Cancel, TaskState};
+        use crate::task::{Block, TaskState};
         let s = self.sched.as_mut().expect("scheduler");
         let Some(rec) = s.tasks.get(&id) else {
             return false;
         };
-        if rec.cancel != Cancel::Requested || rec.shield > 0 || s.owned_children_finished(id) {
+        if !rec.cancel_waits_for_children(!s.owned_children_finished(id)) {
             return false;
         }
         let children: Vec<_> = s
@@ -1155,10 +1221,11 @@ impl crate::runtime::Runtime {
             self.task_request_cancel(c);
         }
         let s = self.sched.as_mut().expect("scheduler");
-        if s.owned_children_finished(id) {
+        let children = !s.owned_children_finished(id);
+        let rec = s.tasks.get_mut(&id).expect("task");
+        if !rec.cancel_waits_for_children(children) {
             return false;
         }
-        let rec = s.tasks.get_mut(&id).expect("task");
         rec.state = TaskState::Blocked;
         rec.block = Some(Block::Cancel);
         true
@@ -1243,6 +1310,31 @@ mod tests {
         assert!(matches!(cancel_wake(Some(Block::IoRetry(crate::io_reactor::WaitToken(1)))), Wake::Retry));
         assert!(matches!(cancel_wake(Some(Block::Sleep)), Wake::Unit));
         assert!(matches!(cancel_wake(Some(Block::Cond(1))), Wake::Unit));
+        rec.cancel = Cancel::Requested;
+        assert!(rec.cancel_on_shield_exit(false, true));
+        assert!(!rec.cancel_on_shield_exit(true, true), "root");
+        assert!(!rec.cancel_on_shield_exit(false, false), "cannot switch");
+        assert!(rec.cancel_waits_for_children(true));
+        assert!(!rec.cancel_waits_for_children(false));
+        rec.shield = 1;
+        assert!(!rec.cancel_on_shield_exit(false, true), "still shielded");
+        assert!(!rec.cancel_waits_for_children(true), "shielded");
+        rec.shield = 0;
+        rec.state = TaskState::Blocked;
+        rec.block = Some(Block::Sleep);
+        assert!(rec.stop_wakes());
+        rec.block = Some(Block::Cancel);
+        assert!(!rec.stop_wakes(), "waits for its children");
+        rec.state = TaskState::Ready;
+        rec.block = None;
+        assert!(!rec.stop_wakes(), "ready");
+        assert!(stop_cancels_all(true, false));
+        assert!(!stop_cancels_all(true, true));
+        assert!(!stop_cancels_all(false, false));
+        assert_eq!(body_end(Cancel::None, false, false), TaskState::Done);
+        assert_eq!(body_end(Cancel::Unwinding, true, false), TaskState::Dropped);
+        assert_eq!(body_end(Cancel::Unwinding, true, true), TaskState::Failed);
+        assert_eq!(body_end(Cancel::None, true, false), TaskState::Failed);
     }
     use std::sync::Arc;
 
