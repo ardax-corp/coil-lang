@@ -144,12 +144,18 @@ What a cancel does is decided by a pure Coil state machine,
 cancellation progress and whether it is the root, has started, is shielded or
 is the current task, and returns an action (ignore, drop, mark, or mark and
 wake); `wake_on_cancel` says how a woken task resumes (a thread or retried IO
-wait runs its native again); `on_switch_in` says whether a task switched in
-unwinds now. The runtime does not run that Coil: its generator,
-`machine/coil/task_cancel_table.coil`, writes every decision into
-`machine/src/task_cancel_table.rs`, and `task_request_cancel` and
-`task_take_cancel` read those tables and do the effects (task records, the
-run queue, reactor waits, coroutine teardown). `tests/task_cancel_table_cli.rs`
+wait runs its native again); `on_switch_in` says whether a task switched in,
+or about to suspend, unwinds now; `on_shield_exit` whether leaving a shield
+delivers a waiting cancel; `on_children` whether a cancelled task first
+cancels the tasks of its scopes and waits for them; `on_stop` and
+`on_stop_wake` what a `signal` stop cancels and wakes; `on_body_end` whether a
+task whose body stopped ends done, dropped or failed. The runtime does not run
+that Coil: its generator, `machine/coil/task_cancel_table.coil`, writes every
+decision into `machine/src/task_cancel_table.rs`, and the scheduler
+(`task_request_cancel`, `task_take_cancel`, `task_cancel_waits_for_children`,
+`task_wait_events`, and the driver's shield exit, `suspend` and task end)
+reads those tables and does the effects (task records, the run queue,
+reactor waits, coroutine teardown). `tests/task_cancel_table_cli.rs`
 fails when the tables and the Coil differ, on native code and on the MIR
 interpreter, and runs the decision-table cases in
 `machine/coil/task_cancel_test.coil`. Regenerate with
