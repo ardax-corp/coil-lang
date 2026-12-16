@@ -1,0 +1,101 @@
+// The cancellation decision table (`task_cancel.coil`), row by row: the
+// cases the scheduler relies on.
+//
+//     coil test --root machine/coil --root ../coil-stdlib/src \
+//         machine/coil/task_cancel_test.coil
+use tests::assert;
+use task_cancel::{STATE_READY, STATE_RUNNING, STATE_BLOCKED, STATE_DONE, STATE_FAILED, STATE_DROPPED, STATE_ENDING, CANCEL_NONE, CANCEL_REQUESTED, CANCEL_UNWINDING, BLOCK_NONE, BLOCK_IO, BLOCK_JOIN, BLOCK_SCOPE, BLOCK_SLEEP, BLOCK_CANCEL, BLOCK_COND, BLOCK_THREAD, BLOCK_IO_RETRY, REQUEST_IGNORE, REQUEST_DROP, REQUEST_MARK, REQUEST_WAKE, WAKE_UNIT, WAKE_RETRY, SWITCH_RESUME, SWITCH_UNWIND, REQUEST_CANCEL_SHIFT, REQUEST_ROOT_BIT, REQUEST_STARTED_BIT, REQUEST_SHIELDED_BIT, REQUEST_CURRENT_BIT, SWITCH_SHIELDED_BIT, on_request, on_switch_in, wake_on_cancel, request_at, switch_at, wake_at};
+
+// A started task's request, neither root, shielded nor current.
+fn plain(int state) -> int {
+    return on_request(state, CANCEL_NONE, false, true, false, false);
+}
+
+test("the root task is never cancelled") {
+    assert!(on_request(STATE_BLOCKED, CANCEL_NONE, true, true, false, false) == REQUEST_IGNORE);
+    assert!(on_request(STATE_READY, CANCEL_NONE, true, false, false, false) == REQUEST_IGNORE);
+}
+
+test("an ended or ending task is left as it is") {
+    assert!(plain(STATE_DONE) == REQUEST_IGNORE);
+    assert!(plain(STATE_FAILED) == REQUEST_IGNORE);
+    assert!(plain(STATE_DROPPED) == REQUEST_IGNORE);
+    assert!(plain(STATE_ENDING) == REQUEST_IGNORE);
+    // Before it started too: an ended task is not dropped again.
+    assert!(on_request(STATE_DROPPED, CANCEL_NONE, false, false, false, false) == REQUEST_IGNORE);
+}
+
+test("a task already cancelled is not cancelled again") {
+    assert!(
+        on_request(STATE_BLOCKED, CANCEL_REQUESTED, false, true, false, false) == REQUEST_IGNORE,
+    );
+    assert!(
+        on_request(STATE_BLOCKED, CANCEL_UNWINDING, false, true, false, false) == REQUEST_IGNORE,
+    );
+    assert!(
+        on_request(STATE_READY, CANCEL_REQUESTED, false, false, false, false) == REQUEST_IGNORE,
+    );
+}
+
+test("a task that never started is dropped") {
+    assert!(on_request(STATE_READY, CANCEL_NONE, false, false, false, false) == REQUEST_DROP);
+    // A shield cannot hold a task that never ran.
+    assert!(on_request(STATE_READY, CANCEL_NONE, false, false, true, false) == REQUEST_DROP);
+}
+
+test("a shielded task is marked and finishes its shield first") {
+    assert!(on_request(STATE_BLOCKED, CANCEL_NONE, false, true, true, false) == REQUEST_MARK);
+    assert!(on_switch_in(CANCEL_REQUESTED, true) == SWITCH_RESUME);
+    // Once it left the shield, its next switch-in unwinds it.
+    assert!(on_switch_in(CANCEL_REQUESTED, false) == SWITCH_UNWIND);
+}
+
+test("a task that is not waiting is marked for its next suspension") {
+    assert!(plain(STATE_READY) == REQUEST_MARK);
+    assert!(plain(STATE_RUNNING) == REQUEST_MARK);
+    // The current task cancelling itself, even at a wait.
+    assert!(on_request(STATE_BLOCKED, CANCEL_NONE, false, true, false, true) == REQUEST_MARK);
+}
+
+test("a blocked task is woken to unwind") {
+    assert!(plain(STATE_BLOCKED) == REQUEST_WAKE);
+}
+
+test("thread and retried IO waits run their native again") {
+    assert!(wake_on_cancel(BLOCK_THREAD) == WAKE_RETRY);
+    assert!(wake_on_cancel(BLOCK_IO_RETRY) == WAKE_RETRY);
+    assert!(wake_on_cancel(BLOCK_IO) == WAKE_UNIT);
+    assert!(wake_on_cancel(BLOCK_JOIN) == WAKE_UNIT);
+    assert!(wake_on_cancel(BLOCK_SCOPE) == WAKE_UNIT);
+    assert!(wake_on_cancel(BLOCK_SLEEP) == WAKE_UNIT);
+    assert!(wake_on_cancel(BLOCK_CANCEL) == WAKE_UNIT);
+    assert!(wake_on_cancel(BLOCK_COND) == WAKE_UNIT);
+    assert!(wake_on_cancel(BLOCK_NONE) == WAKE_UNIT);
+}
+
+test("a switch-in without a pending cancel resumes") {
+    assert!(on_switch_in(CANCEL_NONE, false) == SWITCH_RESUME);
+    // Unwinding already: its defers run, it is not cancelled again.
+    assert!(on_switch_in(CANCEL_UNWINDING, false) == SWITCH_RESUME);
+}
+
+test("the table indexes decode to the same inputs") {
+    let i = STATE_BLOCKED | (CANCEL_NONE << REQUEST_CANCEL_SHIFT) | REQUEST_STARTED_BIT;
+    assert!(request_at(i) == REQUEST_WAKE);
+    assert!(request_at(i | REQUEST_SHIELDED_BIT) == REQUEST_MARK);
+    assert!(request_at(i | REQUEST_CURRENT_BIT) == REQUEST_MARK);
+    assert!(request_at(i | REQUEST_ROOT_BIT) == REQUEST_IGNORE);
+    assert!(request_at(STATE_READY) == REQUEST_DROP);
+    assert!(request_at(STATE_READY | (CANCEL_UNWINDING << REQUEST_CANCEL_SHIFT)) == REQUEST_IGNORE);
+    assert!(switch_at(CANCEL_REQUESTED) == SWITCH_UNWIND);
+    assert!(switch_at(CANCEL_REQUESTED | SWITCH_SHIELDED_BIT) == SWITCH_RESUME);
+    assert!(wake_at(BLOCK_THREAD) == WAKE_RETRY);
+    // Codes no input uses.
+    assert!(request_at(7 | REQUEST_STARTED_BIT) == REQUEST_IGNORE);
+    assert!(
+        request_at(STATE_BLOCKED | (3 << REQUEST_CANCEL_SHIFT) | REQUEST_STARTED_BIT) ==
+        REQUEST_IGNORE,
+    );
+    assert!(switch_at(3) == SWITCH_RESUME);
+    assert!(wake_at(15) == WAKE_UNIT);
+}
