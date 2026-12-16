@@ -1,5 +1,6 @@
 // Run with --allow-memory. The strategy owns this scratch space explicitly.
 // The embedding can change the byte provider with coil_set_buffer_allocator.
+// @output (not checked: needs `--allow-memory`, see memory_examples_require_a_grant_and_print_their_output in memory_strategy_cli)
 use mem::Strategy;
 use mem::host::alloc;
 use mem::host::resize;
