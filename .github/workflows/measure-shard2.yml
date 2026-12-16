@@ -1,13 +1,13 @@
-name: Check Windows saved stack bounds
+name: Compare MIR growth on the failing functions seed
 on:
   push:
     branches: [codex/measure-shard2-7e0ce1de]
 permissions:
   contents: read
 jobs:
-  harness:
-    runs-on: windows-latest
-    timeout-minutes: 60
+  functions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
     env:
       CI: "true"
       CARGO_INCREMENTAL: "0"
@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: deb22949c074f488f4eb3ece3b97e8068f758771
+          ref: 8e5d4fdcb879f9aae908d078c767f4972cc55128
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -23,64 +23,67 @@ jobs:
           path: .deps/coil-stdlib
           ref: 5fd11a3c43116a521287c09b53bff6d82c05d368
           persist-credentials: false
-      - &msys2
-        name: Install system deps (Windows)
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          cache: false
-          install: >-
-            base-devel
-            mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-lld
-            mingw-w64-ucrt-x86_64-libffi
-            mingw-w64-ucrt-x86_64-pkgconf
-
-      - &msys2-pkgconfig
-        name: Configure pkg-config (Windows)
-        shell: msys2 {0}
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev build-essential
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CI debug profile
         run: |
-          echo "PKG_CONFIG=$MINGW_PREFIX/bin/pkgconf.exe" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$MINGW_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "$MINGW_PREFIX/bin" >> "$GITHUB_PATH"
-          pkgconf --exists libffi
-
-      - &rust-windows-gnu
-        name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-x86_64-pc-windows-gnu
-
-      - &verify-host-triple
-        name: Verify host triple
-        shell: bash
+          scripts/ci_harness_build.sh debug
+          cat >"$RUNNER_TEMP/replay" <<'SH'
+          set -eu
+          b=harness-bin/coil-test
+          ulimit -c 0
+          ulimit -v "$(( $(size -d "$b"|awk 'NR==2 {print $4}')/1024 +262144 ))"
+          export MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1
+          exec /usr/bin/time -f 'elapsed=%e maxrss_kib=%M' "$b" tests/functions -j 1 --engine mir --cell leak-smoke --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src --seed 0xdcea76dfcfce086e --verbose
+          SH
+      - name: Baseline on staging
+        run: bash "$RUNNER_TEMP/replay"
+      - name: Compare bounded growth under the same limit
+        if: always()
         run: |
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          echo "rustc host=$host"
-          if [[ "$host" != "x86_64-pc-windows-gnu" ]]; then
-            echo "::error::runner host triple '$host' is not x86_64-pc-windows-gnu"
-            exit 1
-          fi
-
-      - name: Build coil and coil-test
-        shell: msys2 {0}
-        run: |
-          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
-          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          cargo build --profile ci-debug --bin coil --bin coil-test
-
-      - name: Check Windows stack bound and waiting task
-        shell: msys2 {0}
-        run: |
-          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          cargo test --profile ci-debug -p machine --lib saved_stack_margin_stops_at_the_moving_guard
-          ./target/ci-debug/coil.exe test --verbose --seed 0x904b1820f08fbb15 --root .deps/coil-stdlib/src tests/mem/marksweep_task_wait.coil
-      - name: Language harness (`coil test`)
-        shell: msys2 {0}
-        run: |
-          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          "/c/Program Files/PowerShell/7/pwsh.exe" -NoProfile -Command '& ./target/ci-debug/coil.exe test --verbose --seed 0x904b1820f08fbb15 --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src; $rc = $LASTEXITCODE; Write-Host "Harness exit $rc"; exit $rc'
+          git apply --unidiff-zero <<'PATCH'
+          diff --git a/coil-mir-interp/src/exec.rs b/coil-mir-interp/src/exec.rs
+          index b9f571c8..ec40843d 100644
+          --- a/coil-mir-interp/src/exec.rs
+          +++ b/coil-mir-interp/src/exec.rs
+          @@ -281 +281 @@ fn push(act: &mut Activation, body: &Body, homes: *mut u64) -> bool {
+          -    act.regs.resize(base + words, 0);
+          +    act.resize_regs(base + words);
+          diff --git a/coil-mir-interp/src/frame.rs b/coil-mir-interp/src/frame.rs
+          index e23be1ef..7551c249 100644
+          --- a/coil-mir-interp/src/frame.rs
+          +++ b/coil-mir-interp/src/frame.rs
+          @@ -117,0 +118,13 @@ impl Activation {
+          +    #[inline]
+          +    pub(crate) fn resize_regs(&mut self, end: usize) {
+          +        // Keep Vec's normal growth for small stacks. Doubling a large
+          +        // buffer can reserve more than the entire register limit even
+          +        // when the next frame fits. At most 16 chunks span MAX_WORDS.
+          +        const CHUNK: usize = 1 << 20; // 8 MiB
+          +        debug_assert!(end <= MAX_WORDS);
+          +        if end > CHUNK && end > self.regs.capacity() {
+          +            self.regs.reserve_exact(end.next_multiple_of(CHUNK) - self.regs.len());
+          +        }
+          +        self.regs.resize(end, 0);
+          +    }
+          +
+          @@ -181,0 +195,14 @@ mod tests {
+          +    #[test]
+          +    fn deep_register_growth_bounds_spare_capacity_and_zeroes_new_words() {
+          +        let mut act = Activation::new(std::ptr::null_mut());
+          +        // A non-power-of-two starting capacity can double past MAX_WORDS
+          +        // while the requested frame still fits comfortably.
+          +        let old = 17 << 19;
+          +        act.regs = Vec::with_capacity(old);
+          +        act.regs.push(123);
+          +        act.resize_regs(old + 1);
+          +        assert!(act.regs.capacity() <= old + (1 << 20));
+          +        assert_eq!(act.regs[0], 123);
+          +        assert_eq!(act.regs[old], 0);
+          +    }
+          +
+          PATCH
+          scripts/ci_harness_build.sh debug
+          bash "$RUNNER_TEMP/replay"
