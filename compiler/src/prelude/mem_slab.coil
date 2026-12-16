@@ -1211,7 +1211,10 @@ fn next_threshold(int bytes, int limits) -> int {
     let growth_lo = growth & half;
     let next = -1;
     if bytes_hi == 0 || growth_hi == 0 {
-        let cross = wrapping_add(wrapping_mul(bytes_hi, growth_lo), wrapping_mul(bytes_lo, growth_hi));
+        let cross = wrapping_add(
+            wrapping_mul(bytes_hi, growth_lo),
+            wrapping_mul(bytes_lo, growth_hi),
+        );
         if (cross >> 32) == 0 {
             let low = wrapping_mul(bytes_lo, growth_lo);
             let sum = wrapping_add(wrapping_mul(cross, 4294967296), low);
