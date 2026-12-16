@@ -76,4 +76,4 @@ jobs:
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
-          pwsh.exe -NoProfile -Command '& ./target/ci-debug/coil.exe test --verbose --seed 0x904b1820f08fbb15 --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src; $rc = $LASTEXITCODE; Write-Host "Harness exit $rc"; exit $rc'
+          "/c/Program Files/PowerShell/7/pwsh.exe" -NoProfile -Command '& ./target/ci-debug/coil.exe test --verbose --seed 0x904b1820f08fbb15 --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src; $rc = $LASTEXITCODE; Write-Host "Harness exit $rc"; exit $rc'
