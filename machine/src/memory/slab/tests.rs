@@ -78,9 +78,8 @@ fn a_release_keeps_the_other_freed_nursery_slots() {
     }
     assert_eq!(slab.release_empty_chunks(), CHUNK);
     // The next allocations take exactly the second chunk's freed slots.
-    let mut again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
-    again.sort_unstable();
-    kept.sort_unstable();
+    let again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
+    kept.reverse();
     assert_eq!(again, kept);
 }
 
@@ -162,4 +161,58 @@ fn prune_nursery_chunks_keeps_survivors_in_list_order() {
     assert_eq!(list_indices(head), [1, 0]);
     assert_eq!(prune_nursery_chunks(head, &[true; 5]), 0);
     assert_eq!(prune_nursery_chunks(0, &[]), 0);
+}
+
+#[test]
+fn old_release_preserves_free_order_across_chunks_and_batches() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let n = CHUNK / 32;
+    let slots: Vec<_> = (0..n * 3).map(|_| slab.alloc(layout)).collect();
+    let mut kept = Vec::new();
+    for i in 0..n {
+        slab.free(slots[i]);
+        if i % 2 == 0 {
+            let slot = slots[n + i];
+            kept.push(slot);
+            slab.free(slot);
+        }
+    }
+    // A whole consecutive chunk between survivors spans many batches.
+    for &slot in &slots[2 * n..] {
+        slab.free(slot);
+    }
+    slab.free(slots[n + 1]);
+    kept.push(slots[n + 1]);
+    assert_eq!(slab.release_empty_chunks(), 2 * CHUNK);
+    for expected in kept.into_iter().rev() {
+        assert_eq!(slab.alloc(layout), expected);
+    }
+    assert_eq!(slab.release_empty_chunks(), 0);
+}
+
+#[test]
+fn transferred_slots_receive_remote_frees_before_release() {
+    let mut source = Slab::new();
+    source.publish();
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let a = source.alloc(layout);
+    let b = source.alloc(layout);
+    let mut owner = Slab::new();
+    let id = owner.publish();
+    owner.absorb(source);
+    let addresses = [a.as_ptr() as u64, b.as_ptr() as u64];
+    std::thread::spawn(move || {
+        for addr in addresses {
+            assert_eq!(published_owner(addr), Some(id));
+            assert!(remote_free(addr));
+        }
+    }).join().unwrap();
+    assert!(owner.remote_frees_due());
+    assert_eq!(owner.release_empty_chunks(), 0);
+    assert_eq!(owner.take_remote_frees(), addresses);
+    assert!(!owner.remote_frees_due());
+    owner.free(a);
+    owner.free(b);
+    assert_eq!(owner.release_empty_chunks(), CHUNK);
 }
