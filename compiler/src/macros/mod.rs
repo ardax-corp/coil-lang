@@ -64,6 +64,14 @@ pub const CORE_MODULE: &str = "core";
 /// Source of the embedded `core` module.
 pub const CORE_SOURCE: &str = include_str!("../prelude/core.coil");
 
+/// Module path of the embedded `FORMAT` renderer, in Coil. Every program
+/// depends on it, as on [`CORE_MODULE`]: direct MIR lowers a `format` to
+/// calls of its functions (`mir::from_hir`'s `format`).
+pub const FMT_RENDER_MODULE: &str = "fmt_render";
+
+/// Source of the embedded `fmt_render` module.
+pub const FMT_RENDER_SOURCE: &str = include_str!("../prelude/fmt_render.coil");
+
 /// Module path of the embedded `thread::with_lock` family, in Coil over
 /// the `prelude::thread` lock primitives.
 pub const THREAD_LOCKS_MODULE: &str = "thread_locks";
@@ -245,6 +253,11 @@ pub fn stream_io_module_path() -> PathBuf {
     PathBuf::from("<coil>/stream_io.coil")
 }
 
+/// Pseudo path of the embedded `FORMAT` renderer module.
+pub fn fmt_render_module_path() -> PathBuf {
+    PathBuf::from("<coil>/fmt_render.coil")
+}
+
 /// Pseudo path of the core prelude module.
 pub fn core_module_path() -> PathBuf {
     PathBuf::from("<coil>/core.coil")
@@ -272,13 +285,15 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(STREAM_IO_SOURCE)
     } else if path == ffi_buffers_module_path() {
         Some(FFI_BUFFERS_SOURCE)
+    } else if path == fmt_render_module_path() {
+        Some(FMT_RENDER_SOURCE)
     } else {
         None
     }
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 10] = [
+pub const EMBEDDED_MODULES: [&str; 11] = [
     MACRO_MODULE,
     DERIVE_MODULE,
     TASK_MODULE,
@@ -289,6 +304,7 @@ pub const EMBEDDED_MODULES: [&str; 10] = [
     THREAD_LOCKS_MODULE,
     STREAM_IO_MODULE,
     FFI_BUFFERS_MODULE,
+    FMT_RENDER_MODULE,
 ];
 
 /// Module path of an embedded pseudo path.
@@ -313,6 +329,8 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(STREAM_IO_MODULE)
     } else if path == ffi_buffers_module_path() {
         Some(FFI_BUFFERS_MODULE)
+    } else if path == fmt_render_module_path() {
+        Some(FMT_RENDER_MODULE)
     } else {
         None
     }

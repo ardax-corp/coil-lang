@@ -1,0 +1,257 @@
+// The portable `FORMAT` renderer, in Coil. Embedded in the compiler as
+// module `fmt_render`; every program depends on it, as on `core`, so a
+// packaged binary carries it and needs no stdlib to run it.
+//
+// Direct MIR lowers a `format` call (and the format strings the compiler
+// writes, such as a tuple's `show`) to calls here (`from_hir::format`):
+// `begin`, then for each argument in order `int_arg`, `bool_arg`,
+// `float_arg` or `str_arg`, each of which walks the format string to its
+// next specifier and renders the argument by that letter, then `finish`.
+// A format of no arguments is `literal`. A leading `%s` and a format of
+// only `%s` stay the runtime's string append, and a float's text stays the
+// runtime's. The `FORMAT` op older archives hold keeps the runtime's
+// renderer (`machine/src/format.rs`); this one writes the same bytes.
+
+use prelude::num::{wrapping_mul, wrapping_sub};
+use string::from_bytes;
+
+/// An output buffer for a format of `fmt`.
+fn begin(string fmt) -> Vec<byte> {
+    return Vec::with_capacity(fmt.len() + 16);
+}
+
+/// Whether `c` is a letter that takes an argument (`%i`, `%u`, `%x`, `%b`,
+/// `%z`, `%p`, `%f`, `%s`).
+fn takes_argument(byte c) -> bool {
+    return c == 105 as byte ||
+           c == 117 as byte ||
+           c == 120 as byte ||
+           c == 98 as byte ||
+           c == 122 as byte ||
+           c == 112 as byte ||
+           c == 102 as byte ||
+           c == 115 as byte;
+}
+
+/// Copy `fmt` from byte `at` to `out` up to its next specifier that takes
+/// an argument: `%%` as `%`, and an unknown `%X` or a trailing `%` as they
+/// are. Returns the index of that specifier's letter, or `fmt.len()` when
+/// there is none.
+fn walk(string fmt, int at, Vec<byte> out) -> int {
+    let n = fmt.len();
+    let i = at;
+    while i < n {
+        let c = fmt[i];
+        if c != 37 as byte {
+            out.push(c);
+            i = i + 1;
+        } else if i + 1 == n {
+            out.push(c);
+            return n;
+        } else if fmt[i + 1] == 37 as byte {
+            out.push(c);
+            i = i + 2;
+        } else if takes_argument(fmt[i + 1]) {
+            return i + 1;
+        } else {
+            // The letter after it is text again (`%q`, `%é`).
+            out.push(c);
+            i = i + 1;
+        }
+    }
+    return n;
+}
+
+/// Append bytes `from..to` of `s` to `out` (a loop the compiler turns into
+/// one copy).
+fn copy_run(string s, int from, int to, Vec<byte> out) {
+    let i = from;
+    while i < to {
+        out.push(s[i]);
+        i = i + 1;
+    }
+}
+
+/// Append `s`'s bytes to `out`.
+fn push_text(Vec<byte> out, string s) {
+    copy_run(s, 0, s.len(), out);
+}
+
+/// Append the decimal digits of `-v`, for `v <= 0` (so `int`'s least value
+/// has digits too).
+fn push_neg_digits(Vec<byte> out, int v) {
+    let scale = 1;
+    while v / scale <= -10 {
+        scale = scale * 10;
+    }
+    while scale > 0 {
+        let q = v / scale;
+        out.push((48 - (q - (q / 10) * 10)) as byte);
+        scale = scale / 10;
+    }
+}
+
+/// Append `v` in decimal, as `%i` writes it.
+fn push_int(Vec<byte> out, int v) {
+    if v < 0 {
+        out.push(45 as byte);
+        push_neg_digits(out, v);
+    } else {
+        push_neg_digits(out, 0 - v);
+    }
+}
+
+/// Append `v`'s 64 bits as an unsigned decimal, as `%u` writes it.
+fn push_uint(Vec<byte> out, int v) {
+    if v >= 0 {
+        push_neg_digits(out, 0 - v);
+        return;
+    }
+    // The unsigned value over 10: half of it (a logical shift) over 5.
+    let q = ((v >> 1) & 9223372036854775807) / 5;
+    let r = wrapping_sub(v, wrapping_mul(q, 10));
+    push_neg_digits(out, 0 - q);
+    out.push((48 + r) as byte);
+}
+
+/// Append `v`'s 64 bits in base `1 << bits` (4: lowercase hex, 1: binary),
+/// with at least `width` digits.
+fn push_radix(Vec<byte> out, int v, int bits, int width) {
+    let mask = (1 << bits) - 1;
+    let shift = 64 - bits;
+    let started = false;
+    while shift >= 0 {
+        let d = (v >> shift) & mask;
+        if d != 0 || started || shift < width * bits {
+            started = true;
+            if d < 10 {
+                out.push((48 + d) as byte);
+            } else {
+                out.push((87 + d) as byte);
+            }
+        }
+        shift = shift - bits;
+    }
+}
+
+/// Render word `v` as letter `c` asks: `%i`, `%u`, `%x`, `%b`, `%z`, `%p`.
+fn push_word(Vec<byte> out, byte c, int v) {
+    if c == 105 as byte {
+        push_int(out, v);
+    } else if c == 117 as byte {
+        push_uint(out, v);
+    } else if c == 120 as byte {
+        push_radix(out, v, 4, 1);
+    } else if c == 98 as byte {
+        push_radix(out, v, 1, 1);
+    } else if c == 122 as byte {
+        if v != 0 {
+            push_text(out, "true");
+        } else {
+            push_text(out, "false");
+        }
+    } else if c == 112 as byte {
+        push_radix(out, v, 4, 8);
+    } else {
+        panic "format: a word argument for a `%f` or `%s` specifier";
+    }
+}
+
+/// A float's text, the runtime's (`%f`).
+fn float_text(float v) -> string {
+    return v.show();
+}
+
+/// The next argument, a word (`int`, `byte` or a scalar enum's): copy `fmt`
+/// from `at` up to its next specifier and render `v` by it. Returns where
+/// the walk goes on.
+fn int_arg(string fmt, int at, Vec<byte> out, int v) -> int {
+    let k = walk(fmt, at, out);
+    if k == fmt.len() {
+        return k;
+    }
+    push_word(out, fmt[k], v);
+    return k + 1;
+}
+
+/// [`int_arg`] of a `bool`, which is the word `1` or `0`.
+fn bool_arg(string fmt, int at, Vec<byte> out, bool v) -> int {
+    if v {
+        return int_arg(fmt, at, out, 1);
+    }
+    return int_arg(fmt, at, out, 0);
+}
+
+/// [`int_arg`] of a `float`, which `%f` renders.
+fn float_arg(string fmt, int at, Vec<byte> out, float v) -> int {
+    let k = walk(fmt, at, out);
+    if k == fmt.len() {
+        return k;
+    }
+    if fmt[k] != 102 as byte {
+        panic "format: a float argument for a specifier other than `%f`";
+    }
+    push_text(out, float_text(v));
+    return k + 1;
+}
+
+/// [`int_arg`] of a `string`, which `%s` appends.
+fn str_arg(string fmt, int at, Vec<byte> out, string v) -> int {
+    let k = walk(fmt, at, out);
+    if k == fmt.len() {
+        return k;
+    }
+    if fmt[k] != 115 as byte {
+        panic "format: a string argument for a specifier other than `%s`";
+    }
+    push_text(out, v);
+    return k + 1;
+}
+
+/// The rest of `fmt` from `at`, then the text. A specifier past the last
+/// argument renders the zero word, as the runtime's does (`%s` nothing).
+fn finish(string fmt, int at, Vec<byte> out) -> string {
+    let n = fmt.len();
+    let k = walk(fmt, at, out);
+    while k < n {
+        let c = fmt[k];
+        if c == 102 as byte {
+            push_text(out, float_text(0.0));
+        } else if c != 115 as byte {
+            push_word(out, c, 0);
+        }
+        k = walk(fmt, k + 1, out);
+    }
+    return match from_bytes(out) {
+        Ok(text) => text,
+        Err(_) => panic "format: the text is not UTF-8",
+    };
+}
+
+/// A format of no arguments: `fmt` with each `%%` as `%`, the rest as it
+/// is (`fmt` itself when it has no `%%`).
+fn literal(string fmt) -> string {
+    let n = fmt.len();
+    let i = 0;
+    while i + 1 < n {
+        if fmt[i] == 37 as byte && fmt[i + 1] == 37 as byte {
+            let out = begin(fmt);
+            let j = 0;
+            while j < n {
+                if j + 1 < n && fmt[j] == 37 as byte && fmt[j + 1] == 37 as byte {
+                    out.push(37 as byte);
+                    j = j + 2;
+                } else {
+                    out.push(fmt[j]);
+                    j = j + 1;
+                }
+            }
+            return match from_bytes(out) {
+                Ok(text) => text,
+                Err(_) => panic "format: the text is not UTF-8",
+            };
+        }
+        i = i + 1;
+    }
+    return fmt;
+}
