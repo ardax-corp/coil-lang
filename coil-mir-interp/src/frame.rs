@@ -115,7 +115,16 @@ impl Activation {
         }
     }
 
+    #[inline]
     pub(crate) fn resize_regs(&mut self, end: usize) {
+        // Keep Vec's normal growth for small stacks. Doubling a large
+        // buffer can reserve more than the entire register limit even
+        // when the next frame fits. At most 16 chunks span MAX_WORDS.
+        const CHUNK: usize = 1 << 20; // 8 MiB
+        debug_assert!(end <= MAX_WORDS);
+        if end > CHUNK && end > self.regs.capacity() {
+            self.regs.reserve_exact(end.next_multiple_of(CHUNK) - self.regs.len());
+        }
         self.regs.resize(end, 0);
     }
 
@@ -192,7 +201,7 @@ mod tests {
         act.regs = Vec::with_capacity(old);
         act.regs.push(123);
         act.resize_regs(old + 1);
-        assert!(act.regs.capacity() <= MAX_WORDS);
+        assert!(act.regs.capacity() <= old + (1 << 20));
         assert_eq!(act.regs[0], 123);
         assert_eq!(act.regs[old], 0);
     }
