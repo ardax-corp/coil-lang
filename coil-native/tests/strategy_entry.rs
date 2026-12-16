@@ -468,3 +468,59 @@ fn trace_pass_protects_shared_pinned_and_rooted_descendants() {
         assert_eq!(&queue[..dead as usize], expected);
     }
 }
+
+#[test]
+fn collector_slots_roots_cleanup_and_release() {
+    type Hook = unsafe extern "C" fn(*const u64, u64, u64) -> u64;
+    let entries = coil_native::strategy_entries(&bodies("fn main() {}"));
+    let hook = |name| {
+        let n = common::SLAB_HOOKS.iter().position(|&s| s == name).unwrap() + 3;
+        assert_eq!(entries[n].pc, machine::native::STRATEGY_PCS[n]);
+        // SAFETY: all five hooks have the reserved two-word signature.
+        unsafe { std::mem::transmute::<machine::native::NativeEntryFn, Hook>(entries[n].entry) }
+    };
+    let slots = hook("mem_slab::owned_slots");
+    let discover = hook("mem_slab::discover_roots");
+    let cleanup = hook("mem_slab::cleanup_step");
+    let release = hook("mem_slab::release_action");
+    let edges = hook("mem_slab::release_edges");
+    let ctx = std::ptr::null();
+
+    // A tagged payload, a scalar tag, a generic pointer and an
+    // ambiguous field. The tag mask is at an unaligned byte offset.
+    let mut kinds = vec![4u8, 1, 0, 0, 1, 0];
+    kinds.extend_from_slice(&(1u64 << 63).to_le_bytes());
+    for tag in [0u64, 63, 64, u64::MAX] {
+        let words = [42u64, tag, 42, 42];
+        let mut out = [0u64; 4];
+        let span = [words.as_ptr() as u64, 0, 0, 2 << 4, kinds.as_ptr() as u64, kinds.len() as u64, out.as_mut_ptr() as u64];
+        // SAFETY: the inputs stay live and out has room for every slot.
+        let n = unsafe { slots(ctx, span.as_ptr() as u64, 4) };
+        let expected: &[u64] = if tag == 63 { &[1, 5, 6] } else { &[5, 6] };
+        assert_eq!(&out[..n as usize], expected);
+    }
+    let ranges = [[16u64, 32, 2], [40, 56, 1], [64, 88, 0]];
+    let mut rows = [[1u64, 0, 0, 0]; 3];
+    let exact = [17u64, 44];
+    let stack = [0u64, 32, 39, 56, 87, 88, u64::MAX];
+    let span = [ranges.as_ptr() as u64, rows.as_mut_ptr() as u64, exact.as_ptr() as u64, 2, stack.as_ptr() as u64, 7];
+    // SAFETY: the ranges name valid rows, with separate input arrays.
+    unsafe { discover(ctx, span.as_ptr() as u64, 3) };
+    assert_eq!(rows.map(|r| r[0]), [9, 1, 9]);
+
+    let mut state = [1u64, 0, 3];
+    let ptr = state.as_mut_ptr() as u64;
+    // SAFETY: the cursor covers the entire state. The action test
+    // below passes scalars only.
+    let ops = std::array::from_fn::<_, 11, _>(|_| unsafe { cleanup(ctx, ptr, 2) });
+    assert_eq!(ops, [1, 1, 1, 2, 3, 3, 4, 5, 5, 5, 0]);
+    for (count, flags, expected) in [(0, 0, 1), (0, 1, 2), (0, 2, 2), (1, 1, 0), (0, 4, 0), (0, 8, 0), (0, 16, 0)] {
+        assert_eq!(unsafe { release(ctx, count, flags) }, expected);
+    }
+    let dead = [16u64, 40];
+    let mut kids = [16u64, 24, 40, 24, 64];
+    let span = [dead.as_ptr() as u64, 2, kids.as_mut_ptr() as u64];
+    // SAFETY: sorted dead set, writable edge array with five entries.
+    let n = unsafe { edges(ctx, span.as_ptr() as u64, 5) };
+    assert_eq!(&kids[..n as usize], &[1, 3, 4]);
+}

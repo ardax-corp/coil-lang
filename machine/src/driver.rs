@@ -777,37 +777,33 @@ impl<'a> Driver<'a> {
         if drops.is_empty() {
             return true;
         }
-        // Rooted while they run: nothing else reaches them. With counts the
-        // runtime owns each meanwhile too, so a `drop` that lets go of the
-        // last other reference does not free its own object; the release
-        // after the `drop`s frees what nothing took.
+        use crate::collect::CleanupStep::*;
         let n = self.rt.ffi_arg_roots.len();
-        self.rt.ffi_arg_roots.push(v);
-        self.rt.ffi_arg_roots.extend(drops.iter().map(|o| Value::from(o.addr())));
-        for obj in drops {
-            self.rt.heap.rc_retain(Value::from(obj.addr()));
-        }
-        let ok = self.call_drops(drops);
-        self.rt.ffi_arg_roots.truncate(n);
-        for obj in drops {
-            self.rt.heap.rc_drop(Value::from(obj.addr()));
+        let mut ok = true;
+        for op in crate::collect::cleanup_steps(self.rt, drops.len(), drops.len()) {
+            match op {
+                Retain(i) => self.rt.heap.rc_retain(Value::from(drops[i].addr())),
+                Enter => {
+                    self.rt.ffi_arg_roots.push(v);
+                    self.rt.ffi_arg_roots.extend(drops.iter().map(|o| Value::from(o.addr())));
+                }
+                Invoke(i) => {
+                    // A panic stops calls but still unwinds all temporary owners.
+                    if !ok || self.finalizer_aborted {
+                        continue;
+                    }
+                    let obj = drops[i];
+                    let Some(pc) = self.rt.pending_finalizer(obj) else { continue };
+                    let val = Value::from(obj.addr());
+                    if self.rt.claim_finalizer(val) {
+                        ok = self.call(pc as usize, &[val]).is_some();
+                    }
+                }
+                Leave => self.rt.ffi_arg_roots.truncate(n),
+                Release(i) => { self.rt.heap.rc_drop(Value::from(drops[i].addr())); }
+            }
         }
         ok
-    }
-
-    /// [`Self::run_drops`]' calls.
-    fn call_drops(&mut self, drops: &[crate::memory::Object]) -> bool {
-        for obj in drops {
-            let Some(pc) = self.rt.pending_finalizer(*obj) else { continue };
-            let val = Value::from(obj.addr());
-            if self.finalizer_aborted || !self.rt.claim_finalizer(val) {
-                continue;
-            }
-            if self.call(pc as usize, &[val]).is_none() {
-                return false;
-            }
-        }
-        true
     }
 
     /// Run the `drop`s still owed, as a program's end does.
@@ -1925,26 +1921,7 @@ impl GcHost for Driver<'_> {
             if due.is_empty() {
                 return;
             }
-            // Rooted and owned while their `drop`s run ([`Self::run_drops`]);
-            // the last release frees what nothing took.
-            let n = self.rt.ffi_arg_roots.len();
-            self.rt.ffi_arg_roots.extend(due.iter().map(|&a| Value::from(a)));
-            for &addr in &due {
-                self.rt.heap.rc_retain(Value::from(addr));
-            }
-            for &addr in &due {
-                let Some(obj) = self.rt.heap.find_object_by_addr(addr) else { continue };
-                if let crate::memory::Object::Coroutine(_) = obj {
-                    // A suspended generator's close.
-                    GcHost::run_pending(self, Value::from(addr), None);
-                } else if let Some(pc) = self.rt.pending_finalizer(obj) {
-                    GcHost::run_pending(self, Value::from(addr), Some(pc));
-                }
-            }
-            self.rt.ffi_arg_roots.truncate(n);
-            for addr in due {
-                self.rt.heap.rc_drop(Value::from(addr));
-            }
+            crate::collect::run_cleanup(self, &due, None);
         }
     }
 

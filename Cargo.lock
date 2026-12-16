@@ -1348,10 +1348,16 @@ name = "machine"
 version = "0.1.0"
 dependencies = [
  "allocator-api2",
+ "ar_archive_writer",
+ "cc",
  "coil-simd",
  "common",
  "compiler",
  "corosensei",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-object",
  "crossbeam-deque",
  "getrandom 0.3.4",
  "libc",
@@ -1362,6 +1368,7 @@ dependencies = [
  "rkyv",
  "sha2",
  "stacker",
+ "target-lexicon",
 ]
 
 [[package]]

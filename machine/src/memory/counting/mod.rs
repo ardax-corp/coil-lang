@@ -9,6 +9,7 @@
 pub(crate) mod collector;
 pub(super) mod cycles;
 pub(super) mod rc;
+mod slots;
 
 use super::Object;
 

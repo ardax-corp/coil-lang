@@ -90,12 +90,13 @@ prove pointer validity.
 | Operation | Coil | Runtime and platform |
 | --- | --- | --- |
 | Allocation | Embedded strategies bump young and region cursors. Slab hooks refill, carve and reuse slots. | Rust maintains heap ownership, object layouts, headers, limits and safepoints. The OS or host supplies mappings. |
-| Release | Counting handles ordinary count operations, eligible young strings, plain enums and small plain instances. | Rust handles other releases, shared owners, weak handles, finalizers and drops. |
+| Release | Counting handles ordinary count operations. Coil selects zero-count actions and outgoing counts to return. | The runtime applies atomic decrements, clears weak handles and destroys typed payloads. |
+| Finalization | Coil retains the batch, schedules callbacks and releases temporary owners in order. | The engine pins callback arguments, claims finalizers and executes user code. |
 | Slabs | Embedded hooks update chunk directories, stock, free lists, region cursors, remote queues and span walks. | Rust coordinates mapping lifetime, synchronization and heap transfer. Bootstrap uses the same Coil slab compiled at build time. |
 | Buffers | Coil hooks decide when to grow, copy and release storage. | Rust retains the owner, supplies size classes and mappings, and manages scratch data. |
 | Stacks | Native Coil hooks request guard pages and release mappings. | Rust switches stacks via corosensei and handles platform protection and fallback stacks. |
-| Counting cycles | Coil selects cyclic seeds, subtracts internal edges, traces live candidates and schedules drops. | Rust supplies typed edges, atomic counts and host roots, calls drops and destroys payloads. |
-| MarkSweep | Coil scans pinned native stack ranges, traces local edges and selects unreachable slots. | Rust captures registers, suspends fibers, resolves typed references and releases resources. |
+| Counting cycles | Coil selects cyclic seeds, subtracts internal edges, traces live candidates and schedules drops. | The runtime lends typed spans and supplies atomic counts and host roots. |
+| MarkSweep | Coil scans pinned native stacks, resolves exact and interior roots, traces local edges and selects unreachable slots. | The runtime captures registers, holds fibers still, validates addresses and releases resources. |
 
 Native execution compiles the hooks. Native MIR execution and debugging
 use JIT entries for the strategy. Compile-time evaluation and WASI can
@@ -160,8 +161,12 @@ what they hold of counted objects is given back first, so a resource only garbag
 right after (`memory/tracing.rs`). Each heap collects its own chunks only.
 
 The runtime assigns each local object an index. It snapshots its traced,
-shared, pinned and root flags and a range of child indices. Edges into
-other heaps stay outside this table. `mem_slab::trace_pass` marks roots
+shared and pinned flags and a range of child indices. Edges into
+other heaps stay outside this table. The runtime sorts live slot ranges
+by address. `mem_slab::discover_roots` searches these half-open ranges
+for each candidate word. A tagged exact root must resolve to a slot
+start after clearing the low bit. A stack word may name any byte of
+a live slot. Gaps and end addresses outside the next slot are ignored. `mem_slab::trace_pass` marks roots
 before enqueueing them, follows each marked row once, then reuses the
 queue to return unreachable indices in slab order. The snapshot requires
 scratch space linear in local objects and edges. The runtime discards
@@ -355,9 +360,15 @@ compiler registers those classes (`Heap::register_cyclic_type`).
 Counting uses synchronous trial deletion (Bacon and Rajan). At a safepoint
 the runtime reads live instance types and atomic counts in batches of up
 to 256. `mem_slab::cycle_seeds` checks the compiler's cyclic type bitmap
-and selects mortal, nonzero candidates in slab order. The runtime
-enumerates the counted children using the layout for each object.
-It gives the strategy a row per candidate
+and selects mortal, nonzero candidates in slab order. The runtime lends the word storage for each
+object to `mem_slab::owned_slots`. Coil reads class rows and packed kinds,
+checks discriminants against tag masks and walks array lanes, closure
+captures and saved generator words. The result preserves the slot order
+and distinguishes precise pointers from ambiguous words. The runtime
+validates each reference and reads only the initialized homes of suspended
+frames. Debug builds compare these edges to the independent slot visitor.
+
+The runtime gives the strategy a row per candidate
 and one child index per counted word, including repeated edges. Rows hold
 the trial count, a half-open edge range and a live flag. The runtime
 seeds explicit roots, objects that cannot be freed, and the depth limit's
@@ -370,12 +381,18 @@ has no depth cutoff. An unmarked row is garbage. The pass uses scratch
 space linear in candidates and counted edges. No object header changes.
 
 `mem_slab::cycle_drops` compacts pending actions in address order.
-The runtime holds the garbage alive while it invokes the selected Coil
-drops and generator closes through the current execution engine. It takes
+For both cycles and last-owner releases, `mem_slab::cleanup_step`
+directs a batch through retain, enter callback scope, invoke, leave
+scope and release. A separate cursor for each invocation lets callbacks
+release more objects. The driver invokes Coil drops and generator closes
+through the current execution engine. It takes
 a fresh snapshot after user code runs so a resurrected cycle survives.
 If more actions are due on this second pass, Coil defers reclamation
-until the next collection. Otherwise Rust releases outgoing references,
-clears weak handles and destroys typed payloads. Coil links the recycled
+until the next collection. Otherwise `mem_slab::release_edges` selects
+every outgoing count to return before any dead slot is destroyed.
+`mem_slab::release_action` selects keep, release or defer for zero-count
+work. The runtime applies atomic decrements, clears weak handles and
+destroys typed payloads. Coil links the recycled
 slots into nursery (`free_young`) or old-space (`free`) lists. Heaps
 without program hooks use the build-time Coil entries. Debug builds compare trial deletion
 and live propagation with the reference pass row by row.
@@ -389,8 +406,8 @@ MarkSweep additionally scans registers and stacks. Rust spills registers,
 locates stack bounds and holds suspended fibers still while the native
 `mem_slab::stack_words` hook copies complete aligned words outside the
 runtime's own address range. The host appends register snapshots and
-registered word buffers. Without native hooks the host scans the ranges
-itself. If it cannot account for every stack, MarkSweep skips collection.
+registered word buffers. Without a program hook the Cranelift bootstrap
+entry performs the same scan. If it cannot account for every stack, MarkSweep skips collection.
 These operations require cooperation from the execution engine and OS.
 A foreign calling convention alone cannot guarantee a stable snapshot.
 
@@ -410,8 +427,12 @@ on `gc::collect`. A program with no cyclic class pays nothing.
 ## The allocator
 
 The first heap can exist before a program is loaded. `machine/build.rs`
-compiles the embedded `mem_slab.coil` using the host compiler. It lowers
-the restricted MIR to Rust for the target toolchain, including WASI.
+compiles the embedded `mem_slab.coil` using the host compiler.
+`machine/bootstrap_native.rs` lowers restricted MIR directly to a
+Cranelift object for x86-64 and AArch64. `machine/bootstrap_wasm.rs`
+uses the WebAssembly encoder to produce a relocatable wasm32 object.
+Both expose the same hook symbols. The compiler runs before the heap
+exists, so this path needs neither a runtime JIT nor a loaded archive.
 The runtime uses these entries for bootstrap and for individual entries
 missing from an older program. The build fails if a required body is
 absent or uses unsupported instructions. Both this code and the embedded

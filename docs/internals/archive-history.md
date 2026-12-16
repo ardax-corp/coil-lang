@@ -327,6 +327,8 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 80 adds owned slot traversal, root discovery, cleanup sequencing and release hooks.
+
 Minor 79 adds the MarkSweep mark and sweep selection entry.
 
 Minor 78 adds nursery cursor allocation and chunk directory removal hooks.

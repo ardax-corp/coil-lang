@@ -36,3 +36,10 @@ libffi = "5.1.1"
 # Compile the embedded slab for heaps that predate a loaded program.
 compiler = { path = "../compiler" }
 common = { path = "../common" }
+cc = "1"
+cranelift-codegen = { version = "0.138", features = ["x86", "arm64"] }
+cranelift-frontend = "0.138"
+cranelift-module = "0.138"
+cranelift-object = "0.138"
+target-lexicon = "0.13"
+ar_archive_writer = "0.5"

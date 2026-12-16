@@ -818,3 +818,210 @@ fn trace_pass(int graph, int count) -> int {
     }
     return n;
 }
+
+// Enumerate owned words. Each output is twice the slot index plus one
+// for a precise pointer. Masked-out frame homes may be uninitialized.
+#[no_alloc]
+fn owned_slots(int span, int count) -> int {
+    let words = load64(span);
+    let mode = load64(wrapping_add(span, 8));
+    let stride = load64(wrapping_add(span, 16));
+    let mask = load64(wrapping_add(span, 24));
+    let kinds = load64(wrapping_add(span, 32));
+    let len = load64(wrapping_add(span, 40));
+    let dst = load64(wrapping_add(span, 48));
+    let trailer = count;
+    let lane = 0;
+    let n = 0;
+    let i = 0;
+    while i < count {
+        let kind = 0;
+        if mode == 0 {
+            // Class rows override the two-bit construction kinds.
+            if i < len {
+                kind = load8(wrapping_add(kinds, i));
+            }
+            if kind == 4 {
+                kind = 0;
+                if wrapping_add(trailer, 10) <= len {
+                    let p = wrapping_add(kinds, trailer);
+                    let slot = load8(p) | (load8(wrapping_add(p, 1)) << 8);
+                    if slot < count {
+                        let tag = load64(wrapping_add(words, slot << 3));
+                        kind = 1;
+                        if tag >= 0 && tag < 64 && ((load64(wrapping_add(p, 2)) >> tag) & 1) != 0 {
+                            kind = 2;
+                        }
+                    }
+                    trailer = wrapping_add(trailer, 10);
+                }
+            } else if kind == 0 && i < 16 {
+                kind = (mask >> (i << 1)) & 3;
+            }
+        } else if mode == 1 {
+            // Single words, tagged pairs or product lanes.
+            kind = 1;
+            if stride == 1 {
+                kind = mask;
+            } else if stride == 2 {
+                if lane == 0 && wrapping_add(i, 1) < count {
+                    let tag = load64(wrapping_add(words, wrapping_add(i, 1) << 3));
+                    if tag >= 0 && tag < 64 && ((mask >> tag) & 1) != 0 {
+                        kind = 2;
+                    }
+                }
+            } else if ((mask >> lane) & 1) != 0 {
+                kind = 2;
+            }
+            lane = wrapping_add(lane, 1);
+            if lane == stride {
+                lane = 0;
+            }
+        } else if mode == 2 {
+            // The unmasked tail of a saved stack is ambiguous.
+            if mask != 0 && i < 64 {
+                kind = wrapping_add(1, (mask >> i) & 1);
+            }
+        } else if ((mask >> i) & 1) == 0 {
+            kind = 1;
+        }
+        if kind == 0 || kind == 2 {
+            store64(wrapping_add(dst, n << 3), (i << 1) | (kind >> 1));
+            n = wrapping_add(n, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}
+
+// Resolve roots against a sorted directory of live [start, end, row]
+// records. Only conservative words may point into the middle of a slot.
+#[no_alloc]
+fn discover_roots(int span, int count) -> int {
+    if count == 0 {
+        return 0;
+    }
+    let ranges = load64(span);
+    let rows = load64(wrapping_add(span, 8));
+    let input = load64(wrapping_add(span, 16));
+    let len = load64(wrapping_add(span, 24));
+    let exact = 1;
+    while exact >= 0 {
+        let i = 0;
+        while i < len {
+            let addr = load64(wrapping_add(input, i << 3));
+            if exact == 1 {
+                addr = addr & -2;
+            }
+            if addr >= load64(ranges) &&
+               addr < load64(wrapping_add(ranges, wrapping_sub(wrapping_mul(count, 24), 16))) {
+                let lo = 0;
+                let hi = count;
+                while lo < hi {
+                    let mid = wrapping_add(lo, hi) >> 1;
+                    let p = wrapping_add(ranges, wrapping_mul(mid, 24));
+                    if addr < load64(p) {
+                        hi = mid;
+                    } else if addr >= load64(wrapping_add(p, 8)) {
+                        lo = wrapping_add(mid, 1);
+                    } else {
+                        if exact == 0 || addr == load64(p) {
+                            let row = wrapping_add(rows, load64(wrapping_add(p, 16)) << 5);
+                            store64(row, load64(row) | 8);
+                        }
+                        lo = hi;
+                    }
+                }
+            }
+            i = wrapping_add(i, 1);
+        }
+        input = load64(wrapping_add(span, 32));
+        len = load64(wrapping_add(span, 40));
+        exact = wrapping_sub(exact, 1);
+    }
+    return 0;
+}
+
+// A batch owns all its members across arbitrary user callbacks. The
+// runtime performs one operation, then resumes here with the same cursor.
+// Phase 1 retains, 2 enters the callback scope, 3 invokes, 4 exits,
+// 5 releases. Releasing after the last callback preserves resurrection.
+#[no_alloc]
+fn cleanup_step(int state, int callbacks) -> int {
+    let phase = load64(state);
+    let cursor = wrapping_add(state, 8);
+    let i = load64(cursor);
+    let limit = load64(wrapping_add(state, 16));
+    if phase == 3 {
+        limit = callbacks;
+    }
+    if phase == 2 || phase == 4 {
+        limit = 1;
+    }
+    if i == limit {
+        phase = wrapping_add(phase, 1);
+        i = 0;
+        if phase == 3 && callbacks == 0 {
+            phase = 4;
+        }
+        store64(state, phase);
+    }
+    if phase > 5 {
+        return 0;
+    }
+    store64(cursor, wrapping_add(i, 1));
+    return phase;
+}
+
+// Header facts are borrowed. A finalizer or suspended generator must
+// get its turn before the slot can be reclaimed. Empty enum variants,
+// live root handles and libraries stay with their owner.
+#[no_alloc]
+fn release_action(int count, int flags) -> int {
+    if count != 0 {
+        return 0;
+    }
+    if (flags & 3) != 0 {
+        return 2;
+    }
+    if (flags & 28) != 0 {
+        return 0;
+    }
+    return 1;
+}
+
+// Select outgoing counts to return before recycling the dead set.
+// The cycle list is sorted by address. Under tracing only counted
+// children need a decrement. Repeated edges each own a count.
+#[no_alloc]
+fn release_edges(int span, int count) -> int {
+    let dead = load64(span);
+    let len = load64(wrapping_add(span, 8));
+    let edges = load64(wrapping_add(span, 16));
+    let i = 0;
+    let n = 0;
+    while i < count {
+        let addr = load64(wrapping_add(edges, i << 3));
+        let outside = (addr & 1) == 0;
+        let lo = 0;
+        let hi = len;
+        while lo < hi {
+            let mid = wrapping_add(lo, hi) >> 1;
+            let other = load64(wrapping_add(dead, mid << 3));
+            if addr < other {
+                hi = mid;
+            } else if addr > other {
+                lo = wrapping_add(mid, 1);
+            } else {
+                outside = false;
+                lo = hi;
+            }
+        }
+        if outside {
+            store64(wrapping_add(edges, n << 3), i);
+            n = wrapping_add(n, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return n;
+}

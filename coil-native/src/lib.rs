@@ -13749,7 +13749,9 @@ impl<'a> Lower<'a> {
     /// [`Self::emit_hook_with`] of hook body `hook`, which returns a word
     /// when `ret`.
     fn emit_hook_body(&mut self, hook: &MirFunc, ret: bool, args: &[(cranelift_codegen::ir::Value, Option<i64>)], zero: Option<Block>) -> Option<cranelift_codegen::ir::Value> {
-        let t = MemFlagsData::trusted();
+        // A class's tagged slot trailer stores its mask after a packed
+        // u16 slot number. Never promise natural alignment for that load.
+        let t = if hook.name == "mem_slab::owned_slots" { MemFlagsData::new().with_notrap() } else { MemFlagsData::trusted() };
         let join = self.b.create_block();
         if ret {
             self.b.append_block_param(join, types::I64);

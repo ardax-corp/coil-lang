@@ -6,7 +6,16 @@ use crate::{exec, reg};
 use compiler::native_mir::{MirConst, MirFunc, MirInst, MirUnaryOp, Terminator};
 use machine::native::bootstrap::primitive;
 
-const WORDS: usize = 512;
+// Only the largest simultaneous phi move needs storage beside the
+// register file. Keep the same total 8 KiB budget for both.
+const WORDS: usize = 1024;
+
+fn fits(f: &MirFunc) -> bool {
+    let Some(spare) = WORDS.checked_sub(f.types.len()) else { return false };
+    f.blocks.iter().all(|block| {
+        block.insts.iter().filter(|i| matches!(i, MirInst::Phi { .. })).count() <= spare
+    })
+}
 
 impl crate::InterpProgram {
     /// Bind the reserved memory operations of a compiler-produced program.
@@ -20,7 +29,7 @@ impl crate::InterpProgram {
             machine::native::NativeCode::new(self.entries, self.sites).with_complete(complete);
         let resolve = |name: &str| {
             let body = self.keep.bodies.iter().find(|b| b.mir.name == name)?;
-            if body.mir.types.len() > WORDS || body.refused {
+            if !fits(&body.mir) || body.refused {
                 return None;
             }
             Some(std::ptr::from_ref(&body.mir) as usize)
@@ -36,8 +45,8 @@ impl crate::InterpProgram {
 /// exactly the same preconditions as the native lowering of this hook.
 unsafe fn run(body: usize, ctx: *const u64, a: u64, b: u64) -> u64 {
     let f = unsafe { &*(body as *const MirFunc) };
-    let mut regs = [0u64; WORDS];
-    let mut moves = [0u64; WORDS];
+    let mut scratch = [0u64; WORDS];
+    let (regs, moves) = scratch.split_at_mut(f.types.len());
     for (&param, value) in f.params.iter().zip([a, b, 0, u64::MAX]) {
         regs[reg(param)] = value;
     }
@@ -149,10 +158,21 @@ mod tests {
                     .keep
                     .bodies
                     .iter()
-                    .any(|b| b.mir.name == name && b.mir.types.len() <= super::WORDS && !b.refused),
+                    .any(|b| b.mir.name == name && super::fits(&b.mir) && !b.refused),
                 "{name}"
             );
         }
+        // Run the large slot walker on the interpreter itself. A bare
+        // heap could otherwise hide an unbound hook behind bootstrap.
+        let slots = program.keep.bodies.iter()
+            .find(|b| b.mir.name == "mem_slab::owned_slots").unwrap();
+        let body = std::ptr::from_ref(&slots.mir) as usize;
+        let mut out = [0u64; 64];
+        let span = [0u64, 3, 0, (1 << 63) | 4, 0, 0, out.as_mut_ptr() as u64];
+        // SAFETY: frame mode reads the mask only. Output fits all homes.
+        let n = unsafe { super::run(body, std::ptr::null(), span.as_ptr() as u64, 64) };
+        assert_eq!(&out[..n as usize], &[4, 126]);
+
         // A rooted chain ending in a self-cycle. Its tail is live even
         // when only the head has an uncounted runtime root.
         let pass = program.keep.bodies.iter()

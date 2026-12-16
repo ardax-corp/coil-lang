@@ -2,8 +2,6 @@
 //! cycle collector's pass over a host's roots, which the core runtime runs
 //! through the program's strategy (`crate::collect`'s `strategy_collect`).
 
-use common::Value;
-
 use crate::collect::{GcHost, for_each_root};
 
 /// The counting strategy's collection: free the garbage cycles counts
@@ -46,18 +44,7 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
             h.rt_mut().heap.free_cycles(&garbage);
             return;
         }
-        let words: Vec<Value> = garbage.iter().map(|o| Value::from(o.addr())).collect();
-        for &w in &words {
-            h.rt().heap.rc_retain(w);
-        }
-        // No collection inside the `drop`s: they run on a heap mid-pass.
-        let was = std::mem::replace(&mut h.rt_mut().gc_in_progress, true);
-        for [addr, action] in drops {
-            h.run_pending(Value::from(addr), action.checked_sub(2).map(|pc| pc as u32));
-        }
-        h.rt_mut().gc_in_progress = was;
-        for w in words {
-            h.rt_mut().heap.rc_drop(w);
-        }
+        let owners: Vec<u64> = garbage.iter().map(|o| o.addr()).collect();
+        crate::collect::run_cleanup(h, &owners, Some(&drops));
     }
 }
