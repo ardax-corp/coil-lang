@@ -560,6 +560,27 @@ fn cycle_walk_external_strategy_controls_traversal_and_preserves_owned_rings() {
 }
 
 #[test]
+fn cycle_walk_reuses_discovery_storage_for_counts_labels_and_deep_frames() {
+    let file = program("cycle-scratch");
+    let dir = file.parent().unwrap();
+    // Discovery has little pending work on a chain. A full walk needs
+    // hundreds of active frames, and each incoming count starts nonzero.
+    let main = include_str!("../examples/graph_collector/main.coil").replace("ring(6)", "ring(512)");
+    let policy = include_str!("../examples/graph_collector/policy.coil").replace(
+        "impl LongCycles {",
+        r#"impl LongCycles {
+    #[no_alloc]
+    pub static fn cycle_keep(int owners, int incoming) -> bool {
+        return incoming >= 2;
+    }"#,
+    );
+    std::fs::write(&file, main).unwrap();
+    std::fs::write(dir.join("policy.coil"), policy).unwrap();
+    let out = coil(&["--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(), file.as_os_str()]);
+    assert_eq!(ok(out, "combined walk and fan-in"), "2\ncut\n514\n516\n");
+}
+
+#[test]
 fn cycle_walk_rejects_non_scalar_and_unbounded_methods() {
     let file = program("cycle-walk-types");
     let src = include_str!("../examples/graph_collector/policy.coil");

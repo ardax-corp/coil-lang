@@ -416,7 +416,13 @@ The other bits are private strategy state.
 
 Only a successful Next leaves a selection. Every Enter consumes one
 unseen vertex, so the stack fits in two words per candidate (index and
-edge cursor). The existing queue holds depth labels until propagation.
+edge cursor). Once the last root has been resolved, the host releases the address index
+and child buffer. The drained discovery stack becomes one flat word buffer.
+Its first V words serve as incoming counts, then zeroed depth labels, then
+the propagation queue. An active walk alone reserves another 2V words in
+the same buffer. The trusted cursor initializes both words on every push
+before publishing the depth. No stack frame is read before that push.
+No scratch pointers survive a collection or cross a finalizer callback.
 The cursor derives all indices from validated rows and edges. User code
 cannot rewrite a label, cursor, count or existing mark. A full walk needs
 at most V + E successful advances, V + 1 exhausted advances, V pops and
