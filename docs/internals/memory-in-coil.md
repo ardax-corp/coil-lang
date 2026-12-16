@@ -236,23 +236,29 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      lacks an individual hook, dispatch uses the linked Coil entry, not a
      second Rust implementation. Interpreter paths can also use the
      program's interpreted entries when supplied.
-   - Follow-up (#3382): distinguish removing algorithm duplication from
-     removing the host slab module. The old `slab.rs` is now
-     `machine/src/memory/slab/mod.rs` with sibling modules. Rust still
-     owns the page provider, stable host records and heap coordination.
-     Empty-chunk selection already uses the Coil `scan` entry; Rust
-     still builds the occupancy snapshot, unlinks retired slots and
-     applies the result before pages go back. The build-time
-     `prune_nursery_chunks` helper filters the used and spare chunk
-     lists in place; it is not an archive entry. These are shared host
-     algorithms, not alternatives selected when a program hook is
-     missing. If moving the list rewrite, first preserve the order of
-     surviving free slots and prove no link into a returned page
-     remains. Retain the existing bootstrap and compatible-archive
-     defaults. Check with bare-heap slab tests, older supported
-     archive replay, the embedding page provider, heap transfer and
-     remote frees, and native JIT/AOT, MIR, debugger, compile-time
-     and both WASI execution paths.
+   - Slab release (#3382). The host in `machine/src/memory/slab/`
+     walks the lists while it owns the pages and resolves slot membership.
+     Three helpers linked by `machine/build.rs` run on every heap. They
+     have no program hook IDs or archive entries.
+     - `count_free_slots` reduces bounded batches of chunk indices and
+       counts, then applies spare and already-released markers. The
+       existing `scan` hook selects chunks under the two budgets.
+     - `prune_nursery_chunks` unlinks selected records from used and
+       spare lists while the records are stable.
+     - `filter_free_slots` preserves survivor order and returns only
+       changed links. Old classes use bounded batches, carrying the
+       first survivor, tail and pending gap. Nursery classes reuse
+       their snapshot so no freed slot is read twice (#3291).
+     Rust commits links and cursor resets before publishing a chunk to
+     the stock or releasing pages. It retains directory membership,
+     allocation provenance, mapping and embedding callbacks, locking,
+     remote queue synchronization and heap transfer. Missing program
+     hooks for directory operations, class lookup, carve, allocation,
+     free, queue operations, publication, transfer splicing, scan and
+     page release already dispatch to linked Coil. A bare heap cannot
+     invoke a program-owned byte allocator. Direct platform calls from
+     Coil remain outside this step (#3378). Page discard via
+     `release_empty_chunks` is Unix-only. Stock retirement is separate.
 
 10. **Buffers.** `alloc_bytes` / `realloc_bytes` / `free_bytes`; `RawBuf`
     replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
