@@ -27,6 +27,9 @@ libloading = "0.9"
 # Native code in tasks runs on per-task stacks (`native_fiber.rs`).
 corosensei = "0.3.4"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
+
 [dev-dependencies]
 libc = "0.2"
 # The test stand-in for the native engine's call stubs (`ffi::stub`).

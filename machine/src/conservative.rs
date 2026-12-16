@@ -238,6 +238,43 @@ fn remove_words(words: *const Vec<u64>) {
 /// the registers of the code that left it in the frames below.
 const BELOW: usize = 4096;
 
+fn saved_stack_start(at: usize) -> usize {
+    let from = at.saturating_sub(BELOW);
+    // Windows commits stacks on demand. Only the extra margin can extend
+    // into the moving guard. Query it while the stack is pinned, after the
+    // switch has saved its registers, so we keep every newly committed word.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualQuery};
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let size = std::mem::size_of_val(&info);
+        // SAFETY: VirtualQuery writes only to info. It does not read the
+        // stack or clear PAGE_GUARD. Never guess a shorter span on error.
+        let written = unsafe { VirtualQuery(from as *const _, &mut info, size) };
+        assert_eq!(written, size, "could not query the saved stack");
+        assert_eq!(info.State, MEM_COMMIT, "uncommitted saved stack margin");
+        if info.Protect & PAGE_GUARD != 0 {
+            let end = (info.BaseAddress as usize).checked_add(info.RegionSize).unwrap();
+            assert!(end <= at, "stack marker inside the guard");
+            return end;
+        }
+    }
+    from
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn saved_stack_margin_stops_at_the_moving_guard() {
+    use corosensei::stack::{DefaultStack, Stack};
+    let stack = DefaultStack::new(1024 * 1024).unwrap();
+    let top = stack.base().get();
+    let low = stack.teb_fields().StackLimit;
+    // A new stack has a single usable page above its moving guard.
+    // Compare bounds only, without touching or consuming the guard.
+    assert!(saved_stack_start(low + 16) == low);
+    assert!(saved_stack_start(top) == top - BELOW);
+}
+
 thread_local! {
     /// Where the host call that collects was entered ([`from_here`]): the
     /// innermost span's scan starts there, not in the collector's own
@@ -283,7 +320,7 @@ pub(crate) fn collect_words(skip: std::ops::Range<usize>, hook: Option<crate::na
     let chain: Vec<(usize, usize)> = CHAIN.with_borrow(|c| if c.is_empty() { vec![(thread_stack_base(), 0)] } else { c.clone() });
     let n = chain.len();
     for (i, &(base, left_at)) in chain.iter().enumerate() {
-        let from = if i + 1 == n { at } else { left_at.saturating_sub(BELOW) };
+        let from = if i + 1 == n { at } else { saved_stack_start(left_at) };
         // SAFETY: the stack is in use from below `from` up to its base.
         unsafe { scan(from, base, &skip, hook, out) };
     }
@@ -292,7 +329,7 @@ pub(crate) fn collect_words(skip: std::ops::Range<usize>, hook: Option<crate::na
     for &(base, at) in suspended.iter() {
         // SAFETY: a suspended fiber's stack is in use from below where it
         // suspended up to its base, and stays so while the table names it.
-        unsafe { scan(at.saturating_sub(BELOW), base, &skip, hook, out) };
+        unsafe { scan(saved_stack_start(at), base, &skip, hook, out) };
     }
     let ours = |base: usize| chain.iter().any(|t| t.0 == base) || suspended.iter().any(|t| t.0 == base);
     for &(_, v) in WORDS.lock().iter().filter(|w| ours(w.0)) {

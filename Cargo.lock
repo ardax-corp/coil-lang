@@ -1369,6 +1369,7 @@ dependencies = [
  "sha2",
  "stacker",
  "target-lexicon",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
