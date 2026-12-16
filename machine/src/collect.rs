@@ -163,6 +163,75 @@ impl Runtime {
 
 }
 
+pub(crate) enum CleanupStep {
+    Retain(usize),
+    Enter,
+    Invoke(usize),
+    Leave,
+    Release(usize),
+}
+
+/// Keep the program alive across callbacks. A nested collection gets
+/// its own cursor, independent of the caller's progress.
+pub(crate) fn cleanup_steps(rt: &Runtime, owners: usize, callbacks: usize) -> impl Iterator<Item = CleanupStep> + use<> {
+    assert_ne!(owners, 0);
+    let code = rt.heap.slab_code().cloned();
+    let mut state = [1u64, 0, owners as u64];
+    std::iter::from_fn(move || {
+        let step = code.as_ref().and_then(|code| code.strategy().cleanup_step)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cleanup_step));
+        // SAFETY: the three-word cursor stays private to this iterator.
+        let op = unsafe { step.call(std::ptr::null(), state.as_mut_ptr() as u64, callbacks as u64) };
+        let index = || state[1] as usize - 1;
+        Some(match op {
+            0 => return None,
+            1 => CleanupStep::Retain(index()),
+            2 => CleanupStep::Enter,
+            3 => CleanupStep::Invoke(index()),
+            4 => CleanupStep::Leave,
+            5 => CleanupStep::Release(index()),
+            _ => unreachable!("invalid cleanup operation"),
+        })
+    })
+}
+
+/// Execute one Coil cleanup batch. Cycles have a precomputed list of
+/// callbacks and cannot re-enter collection. At zero count, look up each
+/// callback just before invoking it since an earlier drop can claim it.
+pub(crate) fn run_cleanup<H: GcHost + ?Sized>(h: &mut H, owners: &[u64], cycle: Option<&[[u64; 2]]>) {
+    if owners.is_empty() {
+        return;
+    }
+    use CleanupStep::*;
+    let callbacks = cycle.map_or(owners.len(), <[_]>::len);
+    let was = h.rt().gc_in_progress;
+    let base = h.rt().ffi_arg_roots.len();
+    for op in cleanup_steps(h.rt(), owners.len(), callbacks) {
+        match op {
+            Retain(i) => h.rt().heap.rc_retain(Value::from(owners[i])),
+            Enter if cycle.is_some() => h.rt_mut().gc_in_progress = true,
+            Enter => h.rt_mut().ffi_arg_roots.extend(owners.iter().copied().map(Value::from)),
+            Invoke(i) => {
+                if let Some(drops) = cycle {
+                    let [addr, action] = drops[i];
+                    h.run_pending(Value::from(addr), action.checked_sub(2).map(|pc| pc as u32));
+                } else {
+                    let addr = owners[i];
+                    let Some(obj) = h.rt().heap.find_object_by_addr(addr) else { continue };
+                    if let crate::memory::Object::Coroutine(_) = obj {
+                        h.run_pending(Value::from(addr), None);
+                    } else if let Some(pc) = h.rt().pending_finalizer(obj) {
+                        h.run_pending(Value::from(addr), Some(pc));
+                    }
+                }
+            }
+            Leave if cycle.is_some() => h.rt_mut().gc_in_progress = was,
+            Leave => h.rt_mut().ffi_arg_roots.truncate(base),
+            Release(i) => { h.rt_mut().heap.rc_drop(Value::from(owners[i])); }
+        }
+    }
+}
+
 /// Every root of `h` that resolves to a live heap object (the host's, then
 /// the Runtime's), tagged with how a moving collector could treat it.
 /// Heap-owned roots are seeded by [`crate::memory::Heap::take_gc_roots`].

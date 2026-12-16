@@ -795,38 +795,16 @@ impl Heap {
     fn rc_release_worklist(&mut self, mut stack: Vec<Object>) -> usize {
         let mut n = 0;
         while let Some(obj) = stack.pop() {
-            // The common case, an enum with a payload: its words released
-            // straight from their packed kinds, without the slot visitor,
-            // and the slot freed as an enum's (no kind dispatch).
-            if let Object::Enum(e) = obj
-                && obj.rc_count() == 0
-                && !e.as_ref().payload.is_empty()
-                && !self.pending_drop(obj)
-            {
-                self.rc_dec_payload(&e.as_ref().payload, &mut stack);
-                n += 1;
-                // SAFETY: as below.
-                unsafe { self.rc_free_typed(obj, e) };
-                continue;
-            }
-            // An instance likewise, from its class row's kinds.
-            if let Object::Instance(i) = obj
-                && obj.rc_count() == 0
-                && !self.pending_drop(obj)
-            {
-                self.rc_dec_fields(i.as_ref(), &mut stack);
-                n += 1;
-                // SAFETY: as below.
-                unsafe { self.rc_free_typed(obj, i) };
-                continue;
-            }
-            if !self.rc_releasable(obj) {
-                // Its `drop` runs first, at the runtime's next safepoint.
-                if obj.rc_count() == 0 && (self.pending_drop(obj) || Self::close_owed(obj)) && !self.counting.due.contains(&obj.addr()) {
-                    self.counting.due.push(obj.addr());
+            match self.release_action(obj) {
+                0 => continue,
+                2 => {
+                    if !self.counting.due.contains(&obj.addr()) {
+                        self.counting.due.push(obj.addr());
+                    }
                     continue;
                 }
-                continue;
+                1 => {}
+                _ => unreachable!("invalid release action"),
             }
             if let Object::Array(a) = obj
                 && a.as_ref().lanes() == 1
@@ -977,23 +955,6 @@ impl Heap {
     ///
     /// # Safety
     /// Nothing that will be read again names `obj`.
-    /// [`Self::rc_free`] of an enum or an instance, whose kind the caller
-    /// matched: neither is ever interned or a weak handle, so only a weak
-    /// handle naming it is left to clear.
-    ///
-    /// ## Safety
-    ///
-    /// As [`Self::rc_free`]; `gc` is `obj`'s.
-    #[inline(always)]
-    unsafe fn rc_free_typed<T: GcSized>(&mut self, obj: Object, gc: Gc<T>) {
-        if obj.is_weak_target() {
-            self.clear_weaks_to(obj.addr());
-        }
-        self.freed_early = true;
-        // SAFETY: the caller's.
-        unsafe { self.dealloc_gc(gc) };
-    }
-
     pub(crate) unsafe fn rc_free(&mut self, obj: Object) {
         if obj.is_weak_target() {
             self.clear_weaks_to(obj.addr());
@@ -1172,66 +1133,6 @@ impl Heap {
         o.addr()
     }
 
-    /// Each object an enum payload's words name loses an owner; those that
-    /// reach zero go on `stack`. The words [`Self::rc_dec_children`] reads
-    /// for an enum.
-    #[inline(always)]
-    fn rc_dec_payload(&self, payload: &EnumPayload, stack: &mut Vec<Object>) {
-        let kinds = payload.kinds();
-        // This heap's span, read once for the payload.
-        let (lo, hi) = self.slab.bounds();
-        for (i, v) in payload.as_slice().iter().enumerate() {
-            let kind = common::packed_word_kind(kinds, i);
-            let o = if kind == common::WORD_POINTER {
-                let addr = v.heap_addr() & !1;
-                if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !((lo..hi).contains(&addr) || crate::memory::published_may_contain(addr)) {
-                    continue;
-                }
-                // SAFETY: a pointer word in a heap's span names a live
-                // object's slot start, as [`Self::rc_object_of_kind`] reads one.
-                let header = unsafe { &*(addr as *const GcHeader) };
-                // An enum of this heap, a tree's common child: counted
-                // without the kind dispatch.
-                if header.kind.get() == KIND_ENUM && !header.flag(FLAG_XHEAP) {
-                    if header.dec() {
-                        // SAFETY: an enum's slot start, as above.
-                        stack.push(Object::Enum(unsafe { Gc::from_addr(addr) }));
-                    }
-                    continue;
-                }
-                // SAFETY: as above.
-                unsafe { Object::from_header(addr) }
-            } else {
-                self.rc_object_of_kind(*v, kind)
-            };
-            if let Some(o) = o
-                && self.rc_dec_obj(o)
-            {
-                stack.push(o);
-            }
-        }
-    }
-
-    /// Each object an instance's fields name loses an owner; those that
-    /// reach zero go on `stack`. The words [`Self::rc_dec_children`] reads
-    /// for an instance; a class of numbers only has none.
-    #[inline(always)]
-    fn rc_dec_fields(&self, inst: &ObjInstance, stack: &mut Vec<Object>) {
-        let slots = inst.storage.as_slice();
-        if self.class_leaf(inst.type_id, slots.len()) {
-            return;
-        }
-        let mut kinds = common::ClassSlotKinds::new(self.class_field_kinds(inst.type_id), slots.len()).with_own(inst.storage.kinds());
-        for v in slots {
-            let kind = kinds.next_kind(slots);
-            if let Some(o) = self.rc_object_of_kind(*v, kind)
-                && self.rc_dec_obj(o)
-            {
-                stack.push(o);
-            }
-        }
-    }
-
     /// Each object `obj`'s words name loses an owner; those that reach zero
     /// go on `stack` ([`Self::rc_release`]'s worklist). A started
     /// coroutine's saved words are its frame's, which counted them itself;
@@ -1241,26 +1142,17 @@ impl Heap {
         if matches!(obj, Object::Coroutine(c) if c.as_ref().started) {
             return;
         }
-        struct Dec<'a>(&'a Heap, &'a mut Vec<Object>);
-        impl SlotVisitor for Dec<'_> {
-            #[inline(always)]
-            fn word(&mut self, v: &Value, kind: u8) {
-                if let Some(o) = self.0.rc_object_of_kind(*v, kind)
-                    && self.0.rc_dec_obj(o)
-                {
-                    self.1.push(o);
-                }
-            }
-
-            fn member(&mut self, m: &Member) {
-                if let Member::Object(o) = m
-                    && self.0.rc_dec_obj(*o)
-                {
-                    self.1.push(*o);
-                }
+        let base = stack.len();
+        self.rc_children(obj, stack);
+        // Keep only the children that became unowned, in discovery order.
+        let mut next = base;
+        for i in base..stack.len() {
+            if self.rc_dec_obj(stack[i]) {
+                stack[next] = stack[i];
+                next += 1;
             }
         }
-        obj.visit_slots(self, &mut Dec(self, stack));
+        stack.truncate(next);
     }
 
     /// The `rc-check` build's heap check, under every strategy that counts:
@@ -1409,22 +1301,6 @@ impl Heap {
     /// owns. An object two doomed parents share counts two and is left to
     /// its count: its `drop` runs when that reaches zero.
     pub fn rc_doomed_drops(&self, v: Value) -> Vec<Object> {
-        struct Kids<'a>(&'a Heap, &'a mut Vec<Object>);
-        impl SlotVisitor for Kids<'_> {
-            fn word(&mut self, v: &Value, kind: u8) {
-                if (kind == common::WORD_POINTER || kind == common::WORD_UNKNOWN)
-                    && let Some(o) = self.0.rc_object(*v)
-                {
-                    self.1.push(o);
-                }
-            }
-
-            fn member(&mut self, m: &Member) {
-                if let Member::Object(o) = m {
-                    self.1.push(*o);
-                }
-            }
-        }
         let mut drops = Vec::new();
         if !self.rc_counts_live() || self.finalizer_types.is_empty() {
             return drops;
@@ -1447,7 +1323,7 @@ impl Heap {
                 continue;
             }
             kids.clear();
-            obj.visit_slots(self, &mut Kids(self, &mut kids));
+            self.rc_children(obj, &mut kids);
             doomed.extend(kids.iter().copied().filter(|k| k.rc_count() == 1));
         }
         drops
@@ -1458,27 +1334,21 @@ impl Heap {
         std::mem::take(&mut self.counting.due)
     }
 
-    /// Whether [`Self::rc_release`] may free `obj`.
+    /// The hook maps header and payload facts to keep, free or defer.
+    fn release_action(&self, obj: Object) -> u64 {
+        let flags = u64::from(self.pending_drop(obj))
+            | (u64::from(Self::close_owed(obj)) << 1)
+            | (u64::from(matches!(obj, Object::Enum(e) if e.as_ref().payload.is_empty())) << 2)
+            | (u64::from(matches!(obj, Object::Root(r) if r.as_ref().payload.is_some())) << 3)
+            | (u64::from(matches!(obj, Object::Library(_))) << 4);
+        let decide = self.slab_code().and_then(|code| code.strategy().release_action)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_action));
+        // SAFETY: both inputs are scalars. No pointers enter the hook.
+        unsafe { decide.call(std::ptr::null(), u64::from(obj.rc_count()), flags) }
+    }
+
     fn rc_releasable(&self, obj: Object) -> bool {
-        // A closure owns its captured and filled words: its allocation
-        // counted them ([`Self::rc_inc_slots`]).
-        // A coroutine goes once its body is done (its close released its
-        // frame's words). Freeing a stream closes its descriptor (a local
-        // one is kept to the end of its scope, `hir/early_free.rs`). A
-        // thread handle, channel end or lock drops its share of the
-        // runtime's state, as a sweep did.
-        (matches!(
-            obj,
-            Object::Fn(_) | Object::String(_) | Object::Weak(_) | Object::Stream(_) | Object::Thread(_) | Object::Sender(_) | Object::Receiver(_) | Object::Mutex(_) | Object::RwLock(_)
-        )
-            || matches!(obj, Object::Coroutine(c) if c.as_ref().state == CoroState::Done || !c.as_ref().started)
-            // A root pins its value whoever names it (a host may hold the
-            // handle as a number); once `unroot` emptied it, it is a plain
-            // object.
-            || matches!(obj, Object::Root(r) if r.as_ref().payload.is_none())
-            || matches!(obj, Object::Array(_) | Object::Enum(_) | Object::Instance(_)) && self.early_freeable(obj))
-            && !self.pending_drop(obj)
-            && obj.rc_count() == 0
+        self.release_action(obj) == 1
     }
 
 }

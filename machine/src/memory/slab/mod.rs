@@ -1558,14 +1558,20 @@ impl Slab {
     /// Whether `addr` lies in one of this slab's chunks (not another
     /// heap's).
     #[inline]
+    #[cfg(debug_assertions)]
     pub fn owns(&self, addr: u64) -> bool {
         self.chunk_for(addr).is_some()
+    }
+
+    pub(super) fn slot_end(&self, start: u64) -> u64 {
+        start + u64::from(self.chunk_for(start).expect("live slot").1.slot_size)
     }
 
     /// The origin of the slot of this slab's chunks that `addr` lies in,
     /// at its start or inside it (a conservative root word, which may
     /// point into an object): `None` outside every chunk, before the
     /// first slot and in a chunk's tail.
+    #[cfg(debug_assertions)]
     pub fn slot_containing(&self, addr: u64) -> Option<u64> {
         let (start, meta) = self.chunk_for(addr)?;
         let rel = (addr - start).checked_sub(u64::from(meta.first_off))?;

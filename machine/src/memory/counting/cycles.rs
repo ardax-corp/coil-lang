@@ -15,7 +15,6 @@
 //! and an interrupted pass changes nothing.
 
 use super::super::*;
-use std::collections::HashSet;
 
 /// Scratch rows shared with mem_slab::cycle_pass. Every field is an
 /// eight-byte word even on wasm32. No object address crosses this ABI.
@@ -161,7 +160,8 @@ impl Heap {
     /// The objects `obj`'s counted words name, as a release decrements them.
     /// A generator suspended at a yield owns the words its frame's counted
     /// homes hold ([`ObjCoroutine::frame`]), which its close releases.
-    pub(crate) fn rc_children(&self, obj: Object, out: &mut Vec<Object>) {
+    #[cfg(debug_assertions)]
+    pub(super) fn reference_children(&self, obj: Object, out: &mut Vec<Object>) {
         if let Some((homes, mask)) = Self::suspended_frame(obj) {
             for i in (0..64).filter(|i| mask & (1 << i) != 0) {
                 // SAFETY: a suspended generator's frame stays where it
@@ -194,7 +194,7 @@ impl Heap {
 
     /// The frame of generator `obj` suspended at a yield, when it is
     /// known: its homes and the counted ones.
-    fn suspended_frame(obj: Object) -> Option<(u64, u64)> {
+    pub(super) fn suspended_frame(obj: Object) -> Option<(u64, u64)> {
         let Object::Coroutine(c) = obj else { return None };
         let c = c.as_ref();
         (c.started && c.state == CoroState::Suspended && c.frame.0 != 0).then_some(c.frame)
@@ -305,20 +305,45 @@ impl Heap {
         if garbage.is_empty() || !self.rc_frees() {
             return 0;
         }
-        let inside: HashSet<u64> = garbage.iter().map(|o| o.addr()).collect();
-        let (mut kids, mut zero) = (Vec::new(), Vec::new());
-        for &o in garbage {
+        self.reclaim_batch(garbage, false, true)
+    }
+
+    /// Release edges before destroying any member of a dead set. Cycle
+    /// lists are sorted by address. Under tracing an edge to a traced
+    /// object never owns a count, irrespective of its reachability.
+    pub(crate) fn reclaim_batch(&mut self, garbage: &[Object], tracing: bool, counted: bool) -> usize {
+        let dead: Vec<u64> = if tracing { Vec::new() } else { garbage.iter().map(Object::addr).collect() };
+        debug_assert!(dead.windows(2).all(|p| p[0] < p[1]));
+        let select = self.slab_code().and_then(|code| code.strategy().release_edges)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_edges));
+        let (mut kids, mut zero, mut edges) = (Vec::new(), Vec::new(), Vec::new());
+        for &o in garbage.iter().filter(|_| counted) {
             kids.clear();
             self.rc_children(o, &mut kids);
-            for &k in &kids {
-                if !inside.contains(&k.addr()) && self.rc_dec_obj(k) {
+            if kids.is_empty() {
+                continue;
+            }
+            edges.clear();
+            edges.extend(kids.iter().map(|k| k.addr() | u64::from(tracing && k.is_traced())));
+            let span = [dead.as_ptr() as u64, dead.len() as u64, edges.as_mut_ptr() as u64];
+            // SAFETY: the hook compacts indices within the edge buffer.
+            let n = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, edges.len() as u64) };
+            #[cfg(debug_assertions)]
+            assert!(edges[..n as usize].iter().copied().eq(kids.iter().enumerate().filter_map(|(i, k)| {
+                let outside = if tracing { !k.is_traced() } else { dead.binary_search(&k.addr()).is_err() };
+                outside.then_some(i as u64)
+            })));
+            for &i in &edges[..n as usize] {
+                let k = kids[i as usize];
+                if self.rc_dec_obj(k) {
                     zero.push(k);
                 }
             }
         }
         for &o in garbage {
             o.rc_set_count(0);
-            // SAFETY: only other garbage named it, and that goes too.
+            // SAFETY: only other garbage names these slots and no further
+            // walk can dereference them.
             unsafe { self.rc_free(o) };
         }
         let mut n = garbage.len();

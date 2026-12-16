@@ -64,6 +64,7 @@ impl Heap {
 
     /// The live object of this heap a conservative word points at or
     /// into, if any.
+    #[cfg(debug_assertions)]
     fn conservative_object(&self, word: u64) -> Option<Object> {
         let (lo, hi) = self.slab.bounds();
         if word < lo || word >= hi {
@@ -94,15 +95,22 @@ impl Heap {
             edges.extend(kids.iter().filter_map(|k| index.get(&k.addr()).map(|&i| i as u64)));
             rows.push([flags, first, edges.len() as u64, 0]);
         }
-        let stack = words.iter().filter_map(|&w| self.conservative_object(w).map(|o| o.addr()));
-        for addr in roots.iter().map(|addr| addr & !1).chain(stack) {
-            if let Some(&i) = index.get(&addr) {
-                rows[i][0] |= 8;
-            }
-        }
+        drop(index);
+        let mut ranges: Vec<_> = objects.iter().enumerate().map(|(i, o)| {
+            let start = o.addr();
+            [start, self.slab.slot_end(start), i as u64]
+        }).collect();
+        ranges.sort_unstable_by_key(|r| r[0]);
+        let discover = self.slab_code().and_then(|code| code.strategy().discover_roots)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::discover_roots));
+        let span = [ranges.as_ptr() as u64, rows.as_mut_ptr() as u64, roots.as_ptr() as u64,
+            roots.len() as u64, words.as_ptr() as u64, words.len() as u64];
+        // SAFETY: ranges cover disjoint slots of this heap. Every index
+        // is in rows. Inputs are borrowed until the hook returns.
+        unsafe { discover.call(std::ptr::null(), span.as_ptr() as u64, ranges.len() as u64) };
+        drop(ranges);
         let trace = self.slab_code().and_then(|code| code.strategy().trace_pass)
             .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::trace_pass));
-        drop(index);
         let mut queue = vec![0u64; objects.len()];
         let graph = [rows.as_mut_ptr() as u64, edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
         // SAFETY: all edges come from index, each row covers a slice of
@@ -128,31 +136,7 @@ impl Heap {
     /// counted objects, and go. Returns how many went.
     pub(crate) fn trace_and_sweep(&mut self, roots: &[u64], words: &[u64]) -> usize {
         let (garbage, counted) = self.trace_garbage(roots, words);
-        // Every counted object is live (a root): garbage that holds one
-        // only gives back its count. A traced one it holds is garbage too
-        // or live, and has no count to change. With no counted object,
-        // there is nothing to give back.
-        let (mut kids, mut zero) = (Vec::new(), Vec::new());
-        for &o in garbage.iter().filter(|_| counted) {
-            kids.clear();
-            self.rc_children(o, &mut kids);
-            for &k in &kids {
-                if !k.is_traced() && self.rc_dec_obj(k) {
-                    zero.push(k);
-                }
-            }
-        }
-        for &o in &garbage {
-            o.rc_set_count(0);
-            // SAFETY: nothing live names it: only other garbage, which
-            // goes too, and stale words no code reads.
-            unsafe { self.rc_free(o) };
-        }
-        let mut n = garbage.len();
-        for k in zero {
-            n += self.rc_release(k);
-        }
-        n
+        self.reclaim_batch(&garbage, true, counted)
     }
 }
 
