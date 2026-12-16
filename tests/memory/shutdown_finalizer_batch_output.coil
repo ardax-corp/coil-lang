@@ -1,0 +1,33 @@
+// @output main;dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+// More than one planner batch, with inert heap objects mixed in.
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+
+shared class Noisy {
+    pub id: int,
+}
+
+class Inert {
+    pub id: int,
+}
+
+impl Noisy {
+    fn drop() {
+        let _ = write_all(stdout(), to_bytes("d"));
+    }
+}
+
+static let pending: Vec<Noisy> = [];
+
+static let inert: Vec<Inert> = [];
+
+fn main() {
+    let i = 0;
+    while i < 70 {
+        pending.push(new Noisy(i));
+        inert.push(new Inert(i));
+        i += 1;
+    }
+    let _ = write_all(stdout(), to_bytes("main;"));
+}
