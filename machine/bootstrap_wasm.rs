@@ -78,7 +78,7 @@ pub fn emit(funcs: &[&MirFunc], out: &std::path::Path) {
     // Cross builds need no external wasm assembler or archiver.
     static READER: ObjectReader = ObjectReader {
         get_symbols: |_, visit| {
-            for name in common::SLAB_HOOKS {
+            for name in common::SLAB_HOOKS.iter().chain(&common::BOOTSTRAP_HOOKS) {
                 visit(symbol(name).as_bytes())?;
             }
             Ok(true)

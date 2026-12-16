@@ -357,10 +357,16 @@ macro_rules! slab_entries {
             stock, absorb, scan, release_pages, region_switch, spare,
             region_refill, span, next_slot, heap_id, publish, enqueue, drain,
             alloc_bytes, realloc_bytes, free_bytes, cycle_pass, cycle_seeds, root_slots, stack_words, cycle_drops, free_young, take_young, unlink_chunk, trace_pass, owned_slots, discover_roots, cleanup_step, release_action, release_edges,
-            cycle_incoming, cycle_keep, release_due, cleanup_due, cycle_walk, cycle_cursor, root_set
+            cycle_incoming, cycle_keep, release_due, cleanup_due, cycle_walk, cycle_cursor
         }
     };
 }
+
+/// Coil entries the runtime only ever runs from its build-time object
+/// (`machine/build.rs`): trusted host-side normalizers no strategy
+/// overrides and no program or archive carries, so they cost a program
+/// nothing and are not part of the archive format.
+pub const BOOTSTRAP_HOOKS: [&str; 1] = ["mem_slab::root_set"];
 
 macro_rules! slab_names {
     ($($name:ident),*) => {
