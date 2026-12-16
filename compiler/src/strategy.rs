@@ -205,6 +205,7 @@ pub(crate) fn imported<'a>(ast: &'a Output<'_>, name: &str) -> Option<(&'a [Stri
 // methods are optional. The capability trait remains policy-only.
 fn entry(policy: MemoryStrategy, method: &str) -> Option<(&'static str, usize)> {
     match method {
+        "cycle_walk" => Some(("mem_slab::cycle_walk", 2)),
         "cycle_keep" => Some(("mem_slab::cycle_keep", 2)),
         "alloc" => Some((crate::macros::memory_hooks(policy)[2], 4)),
         "stack" => Some(("mem_rc::stack", 1)),
@@ -289,15 +290,15 @@ pub(crate) fn overrides(
                 continue;
             };
             let Some((hook, n)) = entry(policy, name) else { continue };
-            let collector = *name == "cycle_keep";
+            let collector = matches!(*name, "cycle_keep" | "cycle_walk");
             if collector && policy != MemoryStrategy::Counting {
-                return Err("cycle_keep requires Counting ownership and collection".into());
+                return Err(format!("{name} requires Counting ownership and collection"));
             }
             let valid_args = matches!(args.1.as_ref(), E::Fragment(v) if v.len()==n && v.iter().all(|(_,arg)| {
                 matches!(arg.as_ref(), E::Argument {ty:Some((_,ty)),is_rest:false,..} if matches!(ty.as_ref(),E::Type("int")))
             }));
             let unit = *name == "free_stack";
-            let valid_ret = if collector {
+            let valid_ret = if *name == "cycle_keep" {
                 matches!(returns,Some((_,ty)) if matches!(ty.as_ref(),E::Type("bool")))
             } else if unit {
                 returns.is_none()
@@ -313,7 +314,7 @@ pub(crate) fn overrides(
                 || !valid_ret
                 || body.is_none()
             {
-                let ret = if unit { "unit" } else if collector { "bool" } else { "int" };
+                let ret = if unit { "unit" } else if *name == "cycle_keep" { "bool" } else { "int" };
                 return Err(format!(
                     "expected #[no_alloc] pub static fn {name} with {n} int arguments returning {ret}"
                 ));
@@ -341,10 +342,10 @@ pub(crate) fn overrides(
 // interpreter before allowing a user body into a trusted strategy slot.
 pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), String> {
     use crate::mir::{MirBinOp, MirConst, MirInst as I, MirUnaryOp, Terminator};
-    let collector = target == "mem_slab::cycle_keep";
+    let collector = matches!(target, "mem_slab::cycle_keep" | "mem_slab::cycle_walk");
     if collector {
         // A stopped heap cannot yield. Reject cycles even in branches
-        // that are not taken by the availability probe.
+        // reached only on later steps of a traversal.
         fn visit(f: &crate::mir::MirFunc, i: usize, state: &mut [u8]) -> bool {
             if state[i] != 0 {
                 return state[i] == 2;
@@ -362,7 +363,7 @@ pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), St
         }
         let n = f.blocks.len();
         if n > 512 || !visit(f, f.entry.index(), &mut vec![0; n]) {
-            return Err("cycle_keep must be acyclic with at most 512 blocks".into());
+            return Err(format!("{target} must be acyclic with at most 512 blocks"));
         }
     }
     let stack = crate::macros::STACK_HOOKS.contains(&target);
@@ -421,7 +422,7 @@ pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), St
                 _ => false,
             };
             if !ok && collector {
-                return Err("cycle_keep accepts only scalar decisions and wrapping arithmetic".into());
+                return Err(format!("{target} accepts only scalar decisions and wrapping arithmetic"));
             }
             if !ok {
                 return Err(format!(
