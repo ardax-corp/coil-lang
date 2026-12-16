@@ -115,6 +115,10 @@ impl Activation {
         }
     }
 
+    pub(crate) fn resize_regs(&mut self, end: usize) {
+        self.regs.resize(end, 0);
+    }
+
     pub(crate) fn release(mut self) {
         // An exceptional recursion depth must not set the idle footprint
         // of a worker. Bound the eight cached activations to 8 MiB total.
@@ -178,6 +182,20 @@ pub(crate) fn frame_homes(frame: &Frame, regs: *mut u64, f: &MirFunc) -> *mut u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_register_growth_bounds_spare_capacity_and_zeroes_new_words() {
+        let mut act = Activation::new(std::ptr::null_mut());
+        // A non-power-of-two starting capacity can double past MAX_WORDS
+        // while the requested frame still fits comfortably.
+        let old = 17 << 19;
+        act.regs = Vec::with_capacity(old);
+        act.regs.push(123);
+        act.resize_regs(old + 1);
+        assert!(act.regs.capacity() <= MAX_WORDS);
+        assert_eq!(act.regs[0], 123);
+        assert_eq!(act.regs[old], 0);
+    }
 
     #[test]
     fn finished_activation_reuses_small_buffers_without_pinning_deep_stacks() {

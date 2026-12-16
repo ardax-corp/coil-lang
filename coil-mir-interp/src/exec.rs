@@ -278,7 +278,7 @@ fn push(act: &mut Activation, body: &Body, homes: *mut u64) -> bool {
         return false;
     }
     // Zeroed: homes start disarmed, and a word no path defined reads `0`.
-    act.regs.resize(base + words, 0);
+    act.resize_regs(base + words);
     let exec = body.exec();
     act.frames.push(Frame { body, base, block: exec.entry, ip: AT_BLOCK_START, homes });
     true
