@@ -15093,6 +15093,52 @@ mod tests {
         vec![NativeBody { name: "f".into(), entry: Some(Label(0)), mir: f }, NativeBody { name: "g".into(), entry: Some(Label(1)), mir: g }]
     }
 
+    #[test]
+    fn wide_release_returns_each_owner_and_the_full_slot_charge() {
+        use machine::{ObjInstance, Object};
+        let pcs = StdHashMap::from([("f".to_string(), 0u32), ("g".to_string(), 1u32)]);
+        let p = jit(&counting_bodies(), &pcs).expect("jit");
+        let entry = p.entries.iter().find(|e| e.pc == 1).expect("decrement");
+        for n in 5..=9 {
+            let mut heap = machine::Heap::default();
+            heap.set_rc_counting(true);
+            heap.set_rc_frees(true);
+            heap.set_nursery(true);
+            let mut row = vec![common::WORD_SCALAR; n];
+            row[0] = common::WORD_POINTER;
+            row[n - 1] = common::WORD_POINTER;
+            let mut rows = vec![Box::<[u8]>::default(); 3];
+            rows[2] = row.into_boxed_slice();
+            heap.set_class_word_kinds(rows.into());
+            let (child, _) = heap.alloc(machine::ObjString::from("held"), Object::String);
+            child.rc_inc();
+            let live = heap.live_object_count();
+            // SAFETY: the heap owns its counters for the whole test.
+            let bytes = unsafe { (*heap.inline_alloc_ptrs().0).alloc_bytes };
+            for _ in 0..256 {
+                let mut slots = vec![common::Value::default(); n];
+                slots[0] = common::Value::from(child.addr());
+                slots[n - 1] = slots[0];
+                let (parent, _) = heap.alloc(ObjInstance::with_slots(1, slots), Object::Instance);
+                parent.rc_inc();
+                assert_eq!(child.rc_count(), 3);
+                let marker = 0u8;
+                let mut ctx = NativeCtx::new((std::ptr::addr_of!(marker) as u64).saturating_sub(NATIVE_STACK_BUDGET));
+                ctx.heap = &mut heap;
+                (ctx.alloc_counts, ctx.alloc_bumps) = heap.inline_alloc_ptrs();
+                let addr = parent.addr();
+                // SAFETY: g takes one live object word and releases it.
+                unsafe { (entry.entry)(&mut ctx, &addr) };
+                assert_eq!(ctx.bail, 0);
+                assert_eq!(child.rc_count(), 1);
+                assert_eq!(heap.live_object_count(), live);
+                // SAFETY: the same live heap's counters.
+                assert_eq!(unsafe { (*heap.inline_alloc_ptrs().0).alloc_bytes }, bytes);
+                assert!(heap.find_object_by_addr(addr).is_none());
+            }
+        }
+    }
+
     /// The reference count ops (plan step 3): an increment, a guarded
     /// decrement that applies only when its guard is true, and a decrement
     /// of the last owner that frees the object.
