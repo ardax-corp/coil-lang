@@ -5967,3 +5967,88 @@ fn generator_protocol_removes_step_wrappers_for_delegation_and_objects() {
         }
     }
 }
+
+#[test]
+fn nursery_hooks_own_both_sides_of_managed_list_churn() {
+    // All runs are synchronous and single-threaded. The two aligned words
+    // outlive every heap and hook that receives their address.
+    let mut events = [0u64; 2];
+    let src = format!(r#"
+use mem::Strategy;
+use mem::raw::{{load64, store64}};
+use prelude::num::wrapping_add;
+#[memory_strategy(bump)]
+class Bump {{ pub static events: int = 0, }}
+impl Strategy for Bump {{
+    #[no_alloc] pub static fn counts() -> bool {{ return true; }}
+    #[no_alloc] pub static fn counts_all() -> bool {{ return true; }}
+    #[no_alloc] pub static fn frees() -> bool {{ return true; }}
+    #[no_alloc] pub static fn collects() -> bool {{ return true; }}
+    #[no_alloc] pub static fn traces() -> bool {{ return false; }}
+}}
+impl Bump {{
+    #[no_alloc]
+    pub static fn take_young(int cursor, int slot) -> int {{
+        let at = load64(cursor);
+        let after = wrapping_add(at, slot);
+        if after > load64(wrapping_add(cursor, 8)) {{ return 0; }}
+        store64(cursor, after);
+        store64(Bump::events, wrapping_add(load64(Bump::events), 1));
+        return at;
+    }}
+    #[no_alloc]
+    pub static fn free_young(int head, int addr) -> int {{
+        let frees = wrapping_add(Bump::events, 8);
+        store64(frees, wrapping_add(load64(frees), 1));
+        store64(wrapping_add(addr, {}), load64(head));
+        store64(head, addr);
+        return 0;
+    }}
+}}
+class Node {{ pub value: int, pub next: Option<Node>, }}
+#[allocator(Bump, events = {})]
+fn main() {{
+    let head: Option<Node> = Option::None;
+    let i = 0;
+    while i < 128 {{
+        head = Option::Some(new Node(i, head));
+        i += 1;
+    }}
+    let total = 0;
+    while let Option::Some(node) = head {{
+        total += node.value;
+        head = node.next;
+    }}
+    if total != 8128 {{ panic("bad list"); }}
+}}
+"#, machine::native::BUMP_FREE_LINK, events.as_mut_ptr() as usize);
+    let mut pipeline = Pipeline::new();
+    let mut grants = compiler::HostGrants::deny_all();
+    grants.allow_memory.push(String::new());
+    pipeline.set_host_grants(grants);
+    let compiled = compile(&mut pipeline, &src).expect("bump program");
+    let pcs = body_ids(&pipeline);
+    let program = thread_program(&compiled.constants, &pipeline);
+    for engine in ["native", "mir", "interpreted hooks"] {
+        events.fill(0);
+        let code = if engine == "native" {
+            let p = coil_native::jit(&compiled.bodies, &pcs).unwrap();
+            assert!(p.refused.is_empty(), "{:?}", p.refused);
+            NativeCode::new(p.entries, p.sites).with_keep(p.keep)
+        } else {
+            let mut p = coil_mir_interp::prepare(compiled.bodies.clone(), &pcs);
+            assert!(p.refused.is_empty(), "{:?}", p.refused);
+            if engine == "mir" {
+                p.entries.extend(coil_native::strategy_entries(&compiled.bodies));
+            }
+            // SAFETY: the compiler validated the hooks above. The JIT
+            // entries, when present, live for the rest of the process.
+            unsafe { p.into_code(true) }
+        };
+        let start = coil_host::native_start(&pipeline, &pipeline.archived_struct_layouts(), None);
+        let run = run_with_code(program.clone(), Arc::new(code), start);
+        assert!(!run.panicked, "{engine}: {}", run.output);
+        // Refill supplies the first node. Runtime setup may allocate too.
+        assert!(events[0] >= 127 && events[1] >= 128, "{engine}: {events:?}");
+    }
+}
