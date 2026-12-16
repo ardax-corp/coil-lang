@@ -1,0 +1,60 @@
+name: Measure Linux shard 2 on 7e0ce1de
+on:
+  push:
+    branches: [codex/measure-shard2-7e0ce1de]
+permissions:
+  contents: read
+jobs:
+  disk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      CI: "true"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7e0ce1dea32f3537aa4e5123c086e49f79a1b59c
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ardax-corp/coil-stdlib
+          path: .deps/coil-stdlib
+          ref: 5fd11a3c43116a521287c09b53bff6d82c05d368
+          persist-credentials: false
+      - name: Record disk baseline
+        run: |
+          git rev-parse HEAD
+          git -C .deps/coil-stdlib rev-parse HEAD
+          cat >"$RUNNER_TEMP/usage" <<'SH'
+          #!/usr/bin/env bash
+          echo "METRIC $1 $(date -u +%T)"
+          df -BM --output=size,used,avail,target .
+          for p in target/debug target/debug/deps target/debug/build target/debug/incremental target/package-cli-embed ~/.cargo/registry ~/.cargo/git ~/.cargo/bin; do
+            if [[ -d "$p" ]]; then du -sm "$p" 2>/dev/null || true; else echo "0 $p"; fi
+          done
+          if [[ $1 != sample ]]; then
+            for p in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/node /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk /usr/local/share/powershell; do
+              if [[ -d "$p" ]]; then du -sm "$p" 2>/dev/null || true; else echo "absent $p"; fi
+            done
+          fi
+          SH
+          bash "$RUNNER_TEMP/usage" baseline
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev build-essential z3
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash "$RUNNER_TEMP/usage" cold
+      - run: cargo build
+      - if: always()
+        run: bash "$RUNNER_TEMP/usage" built
+      - name: Same shard 2 commands on a cold runner
+        run: |
+          (while sleep 30; do bash "$RUNNER_TEMP/usage" sample; done) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          scripts/ci_test.sh 2 --skip positive_corpus_builds_hir_without_problems --skip fmt_is_idempotent_and_keeps_the_ast_on_the_corpus
+          BIN=./target/debug/coil ./examples/projects/run-tests.sh
+      - if: always()
+        run: bash "$RUNNER_TEMP/usage" after-tests
