@@ -301,7 +301,8 @@ impl Launch {
 
     fn with_code(mut self, program: coil_mir_interp::InterpProgram, _code_len: usize) -> Self {
         let complete = program.refused.is_empty();
-        let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
+        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+        let code = unsafe { program.into_code(complete) };
         self.code = Some(Arc::new(code));
         self
     }

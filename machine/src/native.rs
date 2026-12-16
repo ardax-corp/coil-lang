@@ -782,6 +782,16 @@ pub fn is_strategy_pc(pc: u32) -> bool {
     STRATEGY_PCS.contains(&pc)
 }
 
+/// OS service for a restricted MIR stack hook, independent of any heap.
+///
+/// # Safety
+/// Protect and unmap must name live pages from this stack provider.
+#[cfg(not(target_family = "wasm"))]
+pub unsafe fn stack_page(id: u16, [a, b, c]: [u64; 3]) -> u64 {
+    // SAFETY: the caller supplies the same arguments as a compiled stack hook.
+    unsafe { crate::os_pages::stack_pages(id.into(), a, b, c) }
+}
+
 /// Interpreter entry for one built-in operation. The body belongs to
 /// the program kept by NativeCode. Running it must not enter the driver.
 pub type InterpretHook = unsafe fn(usize, *const u64, u64, u64) -> u64;
@@ -1010,8 +1020,9 @@ impl NativeCode {
         let (strategy, stack, free) = StrategyTable::extract(&mut entries);
         #[cfg(not(target_family = "wasm"))]
         let stack_hooks = stack.zip(free).map(|(stack, free)| unsafe {
-            use crate::stacks::StackFn;
-            (std::mem::transmute::<NativeEntryFn, StackFn>(stack), std::mem::transmute::<NativeEntryFn, StackFn>(free))
+            use crate::stacks::{StackFn, StackHook};
+            let hook = |f| StackHook::Native(std::mem::transmute::<NativeEntryFn, StackFn>(f));
+            (hook(stack), hook(free))
         });
         #[cfg(target_family = "wasm")]
         let _ = (stack, free);
@@ -1043,6 +1054,11 @@ impl NativeCode {
     /// The resolver must return only the named, compiler-owned hook bodies,
     /// each valid for calls to `run` for the lifetime of this program.
     pub unsafe fn with_interpreted_strategy(mut self, run: InterpretHook, body: impl Fn(&str) -> Option<usize>) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let hook = |name| body(name).map(|p| crate::stacks::StackHook::Interpreted(run, p));
+            self.stack_hooks = hook("mem_rc::stack").zip(hook("mem_rc::free_stack"));
+        }
         self.strategy = StrategyTable::interpreted(run, body);
         self
     }

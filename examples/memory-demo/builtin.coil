@@ -1,0 +1,35 @@
+use gc::heap_bytes;
+use io::sync::println;
+use string::format;
+
+class Node {
+    pub value: int,
+    pub next: Option<Node>,
+}
+
+fn churn(int n) -> int {
+    let head: Option<Node> = Option::None;
+    let i = 0;
+    while i < n {
+        head = Option::Some(new Node(i, head));
+        i += 1;
+    }
+    let total = 0;
+    while let Option::Some(node) = head {
+        total += node.value;
+        head = node.next;
+    }
+    return total;
+}
+
+fn main() {
+    let before = heap_bytes();
+    let total = churn(128);
+    let after = heap_bytes();
+    let _ = println(format("sum %i", total));
+    if after > before {
+        let _ = println("heap bytes still charged");
+    } else {
+        let _ = println("heap bytes reclaimed");
+    }
+}

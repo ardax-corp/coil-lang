@@ -87,4 +87,4 @@ pub(crate) const STACK_OVERFLOW: &str = "stack overflow: recursion exceeds the s
 #[path = "strategy_stack.rs"]
 mod strategy_stack;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use strategy_stack::{FiberStack, StackFn, StackHooks};
+pub(crate) use strategy_stack::{FiberStack, StackFn, StackHook, StackHooks};

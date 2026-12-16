@@ -31,7 +31,7 @@ pub fn available() -> bool {
 
 /// The program's compiled entries and panic sites, or `None` when the
 /// interpreter runs it all.
-pub fn compile(bodies: &[NativeBody], pcs: &HashMap<String, u32>) -> Option<(HashMap<u32, NativeEntryFn>, Vec<NativeSite>)> {
+pub fn compile(bodies: &[NativeBody], pcs: &HashMap<String, u32>, custom_strategy: bool) -> Option<(HashMap<u32, NativeEntryFn>, Vec<NativeSite>)> {
     if !available() {
         return None;
     }
@@ -59,7 +59,7 @@ pub fn compile(bodies: &[NativeBody], pcs: &HashMap<String, u32>) -> Option<(Has
         // Compiled code reads it for the rest of the process.
         let data: &'static mut [u64] = Box::leak(vec![0u64; words].into_boxed_slice());
         let at = data.as_ptr() as usize as u32;
-        let code = match crate::compile_standalone(bodies, pcs, &machine::native::WASM_ABI, &direct, at) {
+        let code = match crate::compile_standalone(bodies, pcs, &machine::native::WASM_ABI, &direct, at, custom_strategy) {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("warning: compiled code: {e}; running the interpreter");

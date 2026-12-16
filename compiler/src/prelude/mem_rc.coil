@@ -156,6 +156,13 @@ fn alloc(int class, int slot, int size, int type_id) -> int {
     return free;
 }
 
+// When a strategy supplies take_young, let the runtime call it and
+// account for the slot. An explicit alloc still gets first refusal.
+#[no_alloc]
+fn runtime_alloc(int class, int slot, int size, int type_id) -> int {
+    return 0;
+}
+
 // Shared by all built-in strategies. The caller supplies a page-rounded
 // usable size. Return the low address, including the guard in the mapping.
 #[no_alloc]
