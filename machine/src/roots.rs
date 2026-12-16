@@ -307,7 +307,8 @@ mod tests {
         ];
         let (n, out, stats) = run(&records, 6, true);
         assert_eq!(n, 5);
-        assert_eq!(out, [0 << 3 | 3, 1 << 3 | 2, 2 << 3 | 4, 3 << 3 | 3, 4 << 3 | 2]);
+        let root = |id: u64, kinds: u64| id << 3 | kinds;
+        assert_eq!(out, [root(0, 3), root(1, 2), root(2, 4), root(3, 3), root(4, 2)]);
         assert_eq!(stats, [7, 1, 1]);
     }
 

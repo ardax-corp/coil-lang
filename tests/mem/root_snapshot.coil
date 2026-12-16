@@ -129,12 +129,16 @@ fn lose_ring() -> int {
     return 3;
 }
 
-fn main() {
-    collect();
-    let _ = println(format("kept %i %i", kept.x, match maybe {
+fn maybe_x() -> int {
+    return match maybe {
         Option::Some(p) => p.x,
         Option::None => 0,
-    }));
+    };
+}
+
+fn main() {
+    collect();
+    let _ = println(format("kept %i %i", kept.x, maybe_x()));
     let g = outer();
     let a = (resume g).expect_yield();
     let b = (resume g).expect_yield();
@@ -142,14 +146,16 @@ fn main() {
     let _ = println(format("task %i", tasks()));
     let n = guards();
     collect();
-    let _ = println(format("guard %i %s", n, if closed == 2 { "dropped" } else { "kept" }));
+    let state = if closed == 2 {
+        "dropped"
+    } else {
+        "kept"
+    };
+    let _ = println(format("guard %i %s", n, state));
     let size = lose_ring();
     collect();
     collect();
-    let _ = println(format("ring %i", size + res_drops - res_drops));
+    let _ = println(format("ring %i", size));
     collect();
-    let _ = println(format("end %i %i", kept.x, match maybe {
-        Option::Some(p) => p.x,
-        Option::None => 0,
-    }));
+    let _ = println(format("end %i %i", kept.x, maybe_x()));
 }
