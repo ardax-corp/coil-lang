@@ -53,13 +53,13 @@ const TABLE_VERSION: u32 = 1;
 
 /// Compile the bodies of MIR section `section` and merge them into
 /// `runner`.
-pub fn compile(runner: &[u8], section: &[u8]) -> Result<Compiled, String> {
+pub fn compile(runner: &[u8], section: &[u8], custom_strategy: bool) -> Result<Compiled, String> {
     let (mut bodies, pcs) = compiler::native_mir::archive::decode(section)?;
     // Native code's counting hooks (memory strategies, step 3), which no
     // body calls: wasm counts with its own inline code for now.
     bodies.retain(|b| !compiler::macros::is_memory_hook(&b.name));
     let r = Runner::parse(runner)?;
-    let env = env_of(&r)?;
+    let env = env_of(&r, custom_strategy)?;
     let l = lower_all(&env, &bodies, &pcs);
     Ok(finish(&r, &env, &bodies, &l.callees, l.funcs, l.sites, &l.data, l.refused))
 }
@@ -205,7 +205,7 @@ pub fn code_table(entries: &[(u32, u32)], sites: &[NativeSite], data: &[u64]) ->
 }
 
 /// The runner's helpers, globals and context layout.
-fn env_of(r: &Runner) -> Result<emit::Env, String> {
+fn env_of(r: &Runner, custom_strategy: bool) -> Result<emit::Env, String> {
     let mut helpers = HashMap::new();
     for &(name, params, results) in emit::HELPERS {
         let (idx, ty) = r.func(name)?;
@@ -223,11 +223,12 @@ fn env_of(r: &Runner) -> Result<emit::Env, String> {
     }
     let direct = direct_natives(r, abi[37] as usize)?;
     let data_at = u32::try_from(r.memory_pages * 65536 + u64::from(TABLE_DATA)).map_err(|_| "the runner's memory is too large")?;
-    env_from_abi(&abi, helpers, direct, Globals { fold_mul: r.next_func(), depth: r.n_globals, sp: r.global("__stack_pointer")?, data_at })
+    env_from_abi(&abi, helpers, direct, Globals { custom_strategy, fold_mul: r.next_func(), depth: r.n_globals, sp: r.global("__stack_pointer")?, data_at })
 }
 
 /// Where a module's own functions and globals are.
 struct Globals {
+    custom_strategy: bool,
     fold_mul: u32,
     depth: u32,
     sp: u32,
@@ -242,6 +243,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         return Err(format!("the runner's compiled-code ABI is version {}, this coil's {}", word(0), machine::native::WASM_ABI_VERSION));
     }
     Ok(emit::Env {
+        custom_strategy: g.custom_strategy,
         hash_seed: word(32),
         string: std::array::from_fn(|i| word(33 + i)),
         direct,

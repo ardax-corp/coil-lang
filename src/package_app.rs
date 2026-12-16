@@ -1170,7 +1170,7 @@ fn package_wasm(
     // alone.
     let compile = !link.no_aot && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0");
     let (runner_bytes, code) = if compile {
-        match coil_wasm::compile(&runner_bytes, &program.native_mir) {
+        match coil_wasm::compile(&runner_bytes, &program.native_mir, pipeline.registered_strategy().is_some()) {
             Ok(c) => {
                 if std::env::var_os("COIL_WASM_REFUSALS").is_some() {
                     for (name, why) in &c.refused {

@@ -270,7 +270,11 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
       take precedence over built-in cursor and free-list shortcuts.
       Native MIR and the debugger use the JIT table. The WASI runner and
       test harness bind the same restricted MIR as interpreted packages.
-      Native stacks require compiled stack hooks. A compile-time isolate
+      An interpreter-only native host can also run guarded stack hooks
+      through the restricted OS page services. WASI parks frames and has
+      no native stack mappings. Compiled WASI bodies call the runtime
+      for custom strategies even for fixed-size nursery objects.
+      A compile-time isolate
       uses its own embedded strategy and sandbox permissions. A runtime
       grant does not authorize running the application allocator inside
       the compiler. Arbitrary extern calls remain outside the hook ABI.

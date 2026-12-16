@@ -113,8 +113,13 @@ prove pointer validity.
 | MarkSweep | Coil scans pinned native stacks, resolves exact and interior roots, traces local edges and selects unreachable slots. | The runtime captures registers, holds fibers still, validates addresses and releases resources. |
 
 Native execution compiles the hooks. Native MIR execution and debugging
-use JIT entries for the strategy. Compile-time evaluation and WASI can
-interpret the embedded slab MIR directly. The allocator cannot re-enter
+use JIT entries for the strategy. Interpreter-only native hosts run the
+same restricted methods, including stack hooks, from program-owned MIR.
+WASI runs those methods on the interpreter even in compiled packages.
+It parks frames without requesting native stacks. Compiled WASI bodies
+use the runtime allocation helper for custom strategies so even fixed-size
+objects reach the selected hooks. Compile-time evaluation interprets its
+own embedded strategy with independent grants. The allocator cannot re-enter
 the driver while a slot is being allocated.
 
 ## The contract

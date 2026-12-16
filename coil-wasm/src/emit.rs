@@ -91,6 +91,8 @@ const MAX_BODY_BYTES: usize = 6_000_000;
 
 /// What every body's code may refer to.
 pub struct Env {
+    /// Only built-in policies can use WASM's hard-coded nursery bump.
+    pub custom_strategy: bool,
     pub helpers: HashMap<&'static str, u32>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
@@ -2050,6 +2052,9 @@ impl<'a> Lower<'a> {
                 // A fixed-size nursery object: bumped from its class's
                 // cursor and filled from its image, as native code does.
                 let shape = match kind {
+                    // A user strategy owns the cursor. The runtime helper
+                    // invokes its program-bound alloc and take_young hooks.
+                    _ if self.env.custom_strategy => None,
                     _ if matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => None,
                     MirAllocKind::Enum { tag } if (1..=4).contains(&elems.len()) => Some((false, *tag, elems.len())),
                     MirAllocKind::Object { type_id, nfields } if elems.is_empty() && *type_id != 0 && (1..=4).contains(nfields) => Some((true, *type_id, *nfields as usize)),
