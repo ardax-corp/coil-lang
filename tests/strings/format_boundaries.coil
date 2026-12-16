@@ -1,0 +1,25 @@
+// The renderer reads the unescaped bytes. An unknown letter consumes
+// no argument, even when it starts a multibyte character.
+use tests::assert;
+use string::format;
+use target;
+
+test("literal percent, unknown letters and UTF-8 preserve argument order") {
+    assert!(
+        format("%s%%é\x25q\x25日%i%%💚%s%", "pré", 13, "語") == "pré%é%q%日13%💚語%",
+    );
+    assert!(format("%%\x25q\x25é%%") == "%%q%é%");
+}
+
+test("pointer formatting uses the target address width and at least eight digits") {
+    assert!(format("%p %p", 0, 4294967295) == "00000000 ffffffff");
+    comptime if target::pointer_width() == 32 {
+        assert!(format("%p %p", 4294967296, -1) == "00000000 ffffffff");
+    } else {
+        assert!(format("%p %p", 4294967296, -1) == "100000000 ffffffffffffffff");
+    }
+}
+
+test("float formatting uses the widened word even for float32") {
+    assert!(format("%f|%f", -0.0, 0.1 as float32) == "-0.0|0.10000000149011612");
+}
