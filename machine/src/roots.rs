@@ -1,0 +1,331 @@
+//! Root snapshots (docs/internals/memory.md, "Root snapshots"): the
+//! trusted side captures every precise root source into a bounded table
+//! and validates each word to an opaque object id; Coil
+//! (`mem_slab::root_set`) classifies, merges and deduplicates the records.
+//! No address crosses that boundary, and an incomplete snapshot keeps
+//! every object.
+//!
+//! The collectors still take their roots from [`crate::collect::for_each_root`].
+//! [`shadow`] builds the snapshot at the same point of the same collection,
+//! enumerates it in Coil and compares the two root sets (debug builds,
+//! `COIL_ROOT_PARITY=1`, or `=report` for a line on stderr per check). A
+//! difference panics.
+
+use std::sync::OnceLock;
+
+use crate::collect::{GcHost, HostRoot};
+use crate::memory::{AddrHashBuilder, Heap, Object, RootKind};
+
+type HashMap<K, V> = std::collections::HashMap<K, V, AddrHashBuilder>;
+
+/// A root source: the low byte of a record's tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Source {
+    /// What the engine holds itself (running generators, waiting tasks'
+    /// arguments); the detail byte is its [`RootKind`].
+    Host = 1,
+    /// A static slot; the detail byte is its compile-time word kind.
+    Static = 2,
+    /// A scheduled task's coroutine, or one it waits inside.
+    Task = 3,
+    /// A library `dload` keeps, keyed by address.
+    Library = 4,
+    /// An in-flight FFI argument, or an object a cleanup batch holds while
+    /// its callback runs.
+    FfiArg = 5,
+    /// Released at count zero, its `drop` still to run.
+    Due = 6,
+}
+
+const SOURCES: [Source; 6] = [Source::Host, Source::Static, Source::Task, Source::Library, Source::FfiArg, Source::Due];
+
+/// The id of a word that names no object of this heap.
+const MISS: u64 = u64::MAX;
+
+/// Kind bits in `mem_slab::root_set`'s output.
+const PRECISE: u8 = 1;
+const AMBIGUOUS: u8 = 2;
+const PINNED: u8 = 4;
+
+fn kind_bit(kind: RootKind) -> u8 {
+    match kind {
+        RootKind::Precise => PRECISE,
+        RootKind::Ambiguous => AMBIGUOUS,
+        RootKind::Pinned => PINNED,
+    }
+}
+
+/// Records a snapshot holds by default before it is cut short
+/// (`COIL_ROOT_SNAPSHOT_MAX` for tests).
+const DEFAULT_LIMIT: usize = 1 << 20;
+
+/// The host's half: every root word of one stopped safepoint, each
+/// resolved to an opaque id (an index into `objects`) or [`MISS`].
+pub(crate) struct RootSnapshot {
+    records: Vec<[u64; 2]>,
+    objects: Vec<Object>,
+    index: HashMap<u64, u64>,
+    limit: usize,
+    complete: bool,
+    per_source: [usize; SOURCES.len()],
+}
+
+impl RootSnapshot {
+    fn new(limit: usize) -> Self {
+        Self { records: Vec::new(), objects: Vec::new(), index: HashMap::default(), limit, complete: true, per_source: [0; SOURCES.len()] }
+    }
+
+    /// Validate `word` against `heap` and record it. A null word names
+    /// nothing and is not recorded. Past the limit the snapshot is
+    /// incomplete and records nothing more.
+    fn push(&mut self, heap: &Heap, source: Source, detail: u8, word: u64) {
+        if word & !1 == 0 {
+            return;
+        }
+        if self.records.len() == self.limit {
+            self.complete = false;
+            return;
+        }
+        let id = match heap.find_object_by_addr(word) {
+            Some(o) => *self.index.entry(o.addr()).or_insert_with(|| {
+                self.objects.push(o);
+                self.objects.len() as u64 - 1
+            }),
+            None => MISS,
+        };
+        self.per_source[source as usize - 1] += 1;
+        self.records.push([source as u64 | u64::from(detail) << 8, id]);
+    }
+
+    /// Capture every root source of `h` (the same ones
+    /// [`crate::collect::for_each_root`] walks), at most `limit` records.
+    pub(crate) fn capture<H: GcHost + ?Sized>(h: &H, limit: usize) -> Self {
+        let rt = h.rt();
+        let heap = &rt.heap;
+        let mut s = Self::new(limit);
+        h.host_roots(&mut |HostRoot(addr, kind)| s.push(heap, Source::Host, kind as u8, addr));
+        let kinds = crate::collect::STATIC_KINDS.with_borrow(std::sync::Arc::clone);
+        for (i, v) in rt.statics.iter().enumerate() {
+            let kind = kinds.get(i).copied().unwrap_or(common::WORD_UNKNOWN);
+            s.push(heap, Source::Static, kind, v.heap_addr());
+        }
+        if let Some(sched) = &rt.sched {
+            for rec in sched.tasks.values() {
+                let inner = rec.inner.iter().map(|(c, _, _)| *c);
+                for coro in rec.coro.into_iter().chain(inner) {
+                    s.push(heap, Source::Task, 0, coro.as_ptr() as u64);
+                }
+            }
+        }
+        for &addr in rt.ffi.userland_libraries.keys() {
+            s.push(heap, Source::Library, 0, addr);
+        }
+        for v in &rt.ffi_arg_roots {
+            s.push(heap, Source::FfiArg, 0, v.heap_addr());
+        }
+        for &addr in &heap.counting.due {
+            s.push(heap, Source::Due, 0, addr);
+        }
+        s
+    }
+
+    /// The object behind an id [`enumerate`] returned.
+    pub(crate) fn object(&self, id: u64) -> Object {
+        self.objects[id as usize]
+    }
+}
+
+/// Why a snapshot's enumeration keeps every object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainAll {
+    /// The snapshot passed its limit.
+    Incomplete,
+    /// The Coil entry rejected a record, or returned what the host could
+    /// not validate.
+    Protocol,
+}
+
+/// What `mem_slab::root_set` made of a snapshot.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RootSet {
+    /// Each root once, first-seen order: its id and kind bits.
+    pub(crate) roots: Vec<(u64, u8)>,
+    pub(crate) accepted: u64,
+    pub(crate) unresolved: u64,
+    pub(crate) scalars: u64,
+}
+
+/// Enumerate `snap` with the program's (or the build-time) Coil entry, and
+/// validate its answer: every id in range, once, with known kind bits.
+pub(crate) fn enumerate(heap: &Heap, snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
+    let select = heap.slab_code().and_then(|code| code.strategy().root_set)
+        .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::root_set));
+    let v = snap.objects.len();
+    let mut masks = vec![0u64; v];
+    let mut out = vec![0u64; v];
+    let mut span = [
+        snap.records.as_ptr() as u64, v as u64, masks.as_mut_ptr() as u64, out.as_mut_ptr() as u64,
+        u64::from(snap.complete), 0, 0, 0,
+    ];
+    // SAFETY: the records are two words each, `count` of them; the mask
+    // and output buffers hold one word per object id, and every distinct
+    // id is written to the output once. The span is private to this call.
+    let n = unsafe { select.call(std::ptr::null(), span.as_mut_ptr() as u64, snap.records.len() as u64) };
+    match n as i64 {
+        -2 if !snap.complete => return Err(RetainAll::Incomplete),
+        _ if !snap.complete => return Err(RetainAll::Protocol),
+        n if n < 0 || n as usize > v => return Err(RetainAll::Protocol),
+        _ => {}
+    }
+    let mut seen = vec![false; v];
+    let mut roots = Vec::with_capacity(n as usize);
+    for &w in &out[..n as usize] {
+        let (id, mask) = (w >> 3, (w & 7) as u8);
+        if id as usize >= v || mask == 0 || std::mem::replace(&mut seen[id as usize], true) {
+            return Err(RetainAll::Protocol);
+        }
+        roots.push((id, mask));
+    }
+    Ok(RootSet { roots, accepted: span[5], unresolved: span[6], scalars: span[7] })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Check,
+    Report,
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("COIL_ROOT_PARITY").as_deref() {
+        Ok("report") => Mode::Report,
+        Ok("0") => Mode::Off,
+        Ok(_) => Mode::Check,
+        Err(_) if cfg!(debug_assertions) => Mode::Check,
+        Err(_) => Mode::Off,
+    })
+}
+
+fn limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("COIL_ROOT_SNAPSHOT_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_LIMIT)
+    })
+}
+
+/// Compare the collector's roots with the snapshot's at this point of a
+/// collection, when parity checking is on. Called where the collector has
+/// just read [`crate::collect::for_each_root`], before the heap changes.
+pub(crate) fn shadow<H: GcHost + ?Sized>(h: &H) {
+    let mode = mode();
+    if mode == Mode::Off {
+        return;
+    }
+    let snap = RootSnapshot::capture(h, limit());
+    let new = enumerate(&h.rt().heap, &snap);
+    let line = match &new {
+        Ok(set) => {
+            check(h, &snap, set);
+            format!("roots={} accepted={} unresolved={} scalars={} parity=ok", set.roots.len(), set.accepted, set.unresolved, set.scalars)
+        }
+        // The collector keeps everything for this pass. A complete snapshot
+        // the entry refused is a bug.
+        Err(RetainAll::Incomplete) => "retain-all".to_string(),
+        Err(RetainAll::Protocol) => panic!("coil roots: the root set entry broke its protocol on a {} snapshot", if snap.complete { "complete" } else { "incomplete" }),
+    };
+    if mode == Mode::Report {
+        let counts: Vec<String> = SOURCES.iter().zip(snap.per_source).map(|(s, n)| format!("{}={n}", format!("{s:?}").to_lowercase())).collect();
+        eprintln!(
+            "coil roots: {} {} {} {line}",
+            h.rt().heap.memory().name(),
+            if snap.complete { "complete" } else { "incomplete" },
+            counts.join(" "),
+        );
+    }
+}
+
+/// The old root set, as ids of `snap` with the kinds each was reported
+/// under, must equal the new one.
+fn check<H: GcHost + ?Sized>(h: &H, snap: &RootSnapshot, set: &RootSet) {
+    let heap = &h.rt().heap;
+    let mut old: HashMap<u64, u8> = HashMap::default();
+    let mut outside = Vec::new();
+    crate::collect::for_each_root(h, &mut |addr, kind| {
+        // The consumers resolve each root the same way and skip what names
+        // no object.
+        let Some(o) = heap.find_object_by_addr(addr) else { return };
+        match snap.index.get(&o.addr()) {
+            Some(&id) => *old.entry(id).or_default() |= kind_bit(kind),
+            None => outside.push(o.addr()),
+        }
+    });
+    let new: HashMap<u64, u8> = set.roots.iter().copied().collect();
+    if outside.is_empty() && old == new {
+        return;
+    }
+    let mut missing: Vec<_> = old.iter().filter(|(id, m)| new.get(id) != Some(m)).map(|(&id, &m)| (snap.object(id).addr(), m, new.get(&id).copied())).collect();
+    let mut extra: Vec<_> = new.iter().filter(|(id, _)| !old.contains_key(id)).map(|(&id, &m)| (snap.object(id).addr(), m)).collect();
+    missing.sort_unstable();
+    extra.sort_unstable();
+    panic!(
+        "coil roots: parity broken: old roots outside the snapshot {outside:#x?}; old (addr, kinds, new kinds) {missing:#x?}; new only (addr, kinds) {extra:#x?}"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(records: &[[u64; 2]], objects: usize, complete: bool) -> (i64, Vec<u64>, [u64; 3]) {
+        let mut masks = vec![0u64; objects];
+        let mut out = vec![0u64; objects];
+        let mut span = [records.as_ptr() as u64, objects as u64, masks.as_mut_ptr() as u64, out.as_mut_ptr() as u64, u64::from(complete), 0, 0, 0];
+        // SAFETY: as in `enumerate`.
+        let n = unsafe { crate::native::bootstrap::root_set(std::ptr::null(), span.as_mut_ptr() as u64, records.len() as u64) } as i64;
+        out.truncate(n.max(0) as usize);
+        (n, out, [span[5], span[6], span[7]])
+    }
+
+    fn tag(source: Source, detail: u8) -> u64 {
+        source as u64 | u64::from(detail) << 8
+    }
+
+    #[test]
+    fn root_set_merges_kinds_and_skips_what_names_nothing() {
+        let records = [
+            [tag(Source::Static, common::WORD_POINTER), 0],
+            [tag(Source::Static, common::WORD_SCALAR), 1],
+            [tag(Source::Static, common::WORD_UNKNOWN), 1],
+            [tag(Source::Host, RootKind::Ambiguous as u8), 0],
+            [tag(Source::FfiArg, 0), MISS],
+            [tag(Source::Library, 0), 2],
+            [tag(Source::Task, 0), 3],
+            [tag(Source::Due, 0), 3],
+            [tag(Source::Static, common::WORD_F32), 4],
+        ];
+        let (n, out, stats) = run(&records, 6, true);
+        assert_eq!(n, 5);
+        assert_eq!(out, [0 << 3 | 3, 1 << 3 | 2, 2 << 3 | 4, 3 << 3 | 3, 4 << 3 | 2]);
+        assert_eq!(stats, [7, 1, 1]);
+    }
+
+    #[test]
+    fn root_set_keeps_everything_for_an_incomplete_snapshot() {
+        let (n, out, _) = run(&[[tag(Source::Task, 0), 0]], 1, false);
+        assert_eq!((n, out.len()), (-2, 0));
+    }
+
+    #[test]
+    fn root_set_rejects_unknown_sources_and_kinds() {
+        for bad in [0, 7, tag(Source::Host, 3), 1 << 16 | 1] {
+            assert_eq!(run(&[[bad, 0]], 1, true).0, -1, "{bad:#x}");
+        }
+    }
+
+    #[test]
+    fn an_empty_snapshot_has_no_roots() {
+        assert_eq!(run(&[], 0, true).0, 0);
+    }
+}

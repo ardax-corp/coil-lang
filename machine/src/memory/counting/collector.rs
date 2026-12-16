@@ -20,6 +20,7 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
     for pass in 0..2 {
         let mut roots = Vec::new();
         for_each_root(h, &mut |addr, _| roots.push(addr));
+        crate::roots::shadow(h);
         let garbage = h.rt().heap.cycle_garbage(&roots);
         if garbage.is_empty() {
             return;
