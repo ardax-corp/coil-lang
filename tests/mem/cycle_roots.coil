@@ -1,0 +1,111 @@
+// @output held 15\ndrops 7\n
+// @needs fibers
+// @skip memory-gc the cycle collector frees the lost rings at the collect
+// @skip memory-arena the cycle collector frees the lost rings at the collect
+// The counting cycle collector takes each pass's roots from a root snapshot
+// (docs/internals/memory.md, "Root snapshots"). A ring that only a task's
+// suspended generator names survives the collects another task runs while
+// that task waits; once no one names it, and a second ring, a collect runs
+// their drops. With the snapshot cut short (`COIL_ROOT_SNAPSHOT_MAX=0`,
+// tests/root_snapshot_cli.rs) every pass keeps every object: the output
+// reads `drops 0`.
+use gc::collect;
+use io::sync::println;
+use string::format;
+use task::{scope, Scope, Channel};
+
+static let drops: int = 0;
+
+class Link {
+    pub next: Option<Link>,
+    pub n: int,
+}
+
+impl Link {
+    fn drop() {
+        drops = drops + 1;
+    }
+}
+
+static let anchor: Link = new Link(Option::None, 0);
+
+// A ring of `n` links numbered 1 to n.
+#[inline(never)]
+fn ring(int n) -> Link {
+    let first = new Link(Option::None, 1);
+    let last = first;
+    let i = 2;
+    while i <= n {
+        last = new Link(Option::Some(last), i);
+        i += 1;
+    }
+    first.next = Option::Some(last);
+    return first;
+}
+
+fn sum(Link start, int n) -> int {
+    let total = 0;
+    let at = start;
+    let i = 0;
+    while i < n {
+        total = total + at.n;
+        at = match at.next {
+            Option::Some(l) => l,
+            Option::None => anchor,
+        };
+        i += 1;
+    }
+    return total;
+}
+
+fn take(Channel<int> ch) -> int {
+    return match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+gen fn holds(Channel<int> ch) -> coroutine<int, unit, int> {
+    let r = ring(4);
+    yield take(ch);
+    // Nothing was dropped while the ring waited here.
+    return take(ch) + sum(r, 4) + drops * 100;
+}
+
+fn held() -> int {
+    let ch: Channel<int> = task::channel(1);
+    let total = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) {
+            let g = holds(ch);
+            let a = (resume g).expect_yield();
+            let b = (resume g).expect_return();
+            a + b
+        });
+        task::yield_now();
+        collect();
+        let _ = ch.send(2);
+        task::yield_now();
+        collect();
+        let _ = ch.send(3);
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    return match total {
+        Result::Ok(n) => n,
+        Result::Err(_) => -1,
+    };
+}
+
+#[inline(never)]
+fn lose_ring() -> int {
+    return sum(ring(3), 3);
+}
+
+fn main() {
+    let _ = println(format("held %i", held() + anchor.n));
+    let _ = lose_ring();
+    collect();
+    let _ = println(format("drops %i", drops));
+}

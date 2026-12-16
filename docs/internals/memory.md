@@ -512,7 +512,7 @@ address reaches Coil. The snapshot holds at most 2^20 records
 a pointer static and a task coroutine are precise; a library and an FFI
 argument are pinned; the rest ambiguous), skips unresolved ids and
 returns each root once in first-seen order with its merged kind bits. An
-incomplete snapshot returns -2 and the caller must keep every object; an
+incomplete snapshot returns -2 and Counting keeps every object; an
 unknown source or kind returns -1, which the host treats the same way.
 The host requires every assigned id exactly once in dense first-seen
 order, with a nonzero kind mask matching the mask table. The trusted
@@ -521,16 +521,32 @@ build time only (`common::BOOTSTRAP_HOOKS`, Cranelift or wasm32 object),
 so no strategy overrides it, no program carries or compiles it and the
 archive format is unchanged.
 
-The collectors still take their roots from `for_each_root`. Right after
-reading them, `roots::shadow` captures a snapshot at the same point of the
-same collection, enumerates it in Coil and compares the two sets as ids
-with kind bits. A difference panics. Debug builds always compare;
-`COIL_ROOT_PARITY=1` compares in a release build, `=report` also prints a
-line per collection with the records per source, and `=0` turns it off.
-`tests/root_snapshot_cli.rs` runs `tests/mem/root_snapshot.coil` on native
-code, the MIR interpreter, a code image and under `MarkSweep`, and with a
-one-record limit. Frames stay out of the snapshot: under Counting they own
-counts, and MarkSweep's conservative words go through `stack_words` and
+The snapshot drives Counting's cycle collector. Each of its passes
+captures a snapshot (`roots::cycle_roots`), enumerates it and hands the
+objects behind the returned ids to `Heap::cycle_garbage` as its roots.
+An incomplete snapshot keeps every object: the pass finds no garbage and
+the collection ends, so no cycle is ever freed on a partial root set (the
+next collection tries again). A protocol error is a runtime bug: it panics
+in a debug build and whenever parity is checked; a release build without
+the check keeps every object the same way. MarkSweep still takes its
+roots from `for_each_root`, and `roots::shadow` captures a snapshot at the
+same point of the same collection. An incomplete shadow snapshot skips
+only that comparison (`parity=skipped`). MarkSweep still traces and sweeps.
+
+`for_each_root` is the oracle. With parity checking on, the collector's
+snapshot set and the oracle's set are compared as ids with kind bits at
+the same safepoint, and a difference panics; the oracle is walked only
+then. Debug builds compare by default; `COIL_ROOT_PARITY=1` compares in a
+release build, `=report` also prints a line per collection with the
+records per source and where the collector took its roots from
+(`source=snapshot` for Counting, `source=walk` for MarkSweep), and `=0`
+turns it off. `tests/root_snapshot_cli.rs` runs
+`tests/mem/root_snapshot.coil` on native code, the MIR interpreter, a code
+image and under `MarkSweep`, and with a one-record limit, and
+`tests/mem/cycle_roots.coil` (a ring a waiting task's generator holds
+survives; lost rings go) with no record allowed, where no ring's drops
+run. Frames stay out of the snapshot: under Counting they own counts, and
+MarkSweep's conservative words go through `stack_words` and
 `discover_roots` as before.
 
 MarkSweep additionally scans registers and stacks. Rust spills registers,

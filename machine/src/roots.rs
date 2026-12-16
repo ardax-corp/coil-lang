@@ -5,11 +5,15 @@
 //! No address crosses that boundary, and an incomplete snapshot keeps
 //! every object.
 //!
-//! The collectors still take their roots from [`crate::collect::for_each_root`].
-//! [`shadow`] builds the snapshot at the same point of the same collection,
-//! enumerates it in Coil and compares the two root sets (debug builds,
-//! `COIL_ROOT_PARITY=1`, or `=report` for a line on stderr per check). A
-//! difference panics.
+//! The counting cycle collector takes its roots from the snapshot
+//! ([`cycle_roots`]); an incomplete snapshot or a broken protocol skips the
+//! pass. MarkSweep still takes its roots from
+//! [`crate::collect::for_each_root`] and [`shadow`] builds the snapshot at
+//! the same point of the same collection. Either way
+//! [`crate::collect::for_each_root`] is the oracle: when parity checking is
+//! on (debug builds, `COIL_ROOT_PARITY=1`, or `=report` for a line on
+//! stderr per check) the two root sets are compared and a difference
+//! panics.
 
 use std::sync::OnceLock;
 
@@ -237,21 +241,50 @@ pub(crate) fn shadow<H: GcHost + ?Sized>(h: &H) {
         return;
     }
     let snap = RootSnapshot::capture(h, limit());
-    let new = enumerate(&snap);
-    let line = match &new {
+    let set = enumerate(&snap);
+    verify(h, mode, "walk", &snap, &set);
+}
+
+/// The roots of one pass of the counting cycle collector, from a snapshot
+/// of this safepoint: each root object once. `None` keeps every object for
+/// the pass: the snapshot passed its limit, or (in a release build without
+/// parity checking; otherwise a panic) the entry broke its protocol.
+pub(crate) fn cycle_roots<H: GcHost + ?Sized>(h: &H) -> Option<Vec<Object>> {
+    let snap = RootSnapshot::capture(h, limit());
+    let set = enumerate(&snap);
+    let mode = mode();
+    if mode != Mode::Off {
+        verify(h, mode, "snapshot", &snap, &set);
+    } else if matches!(set, Err(RetainAll::Protocol)) && cfg!(debug_assertions) {
+        protocol_broken(&snap);
+    }
+    let set = set.ok()?;
+    Some(set.roots.iter().map(|&(id, _)| snap.object(id)).collect())
+}
+
+/// The trusted entry refused or garbled a snapshot: a runtime bug.
+fn protocol_broken(snap: &RootSnapshot) -> ! {
+    panic!("coil roots: the root set entry broke its protocol on a {} snapshot", if snap.complete { "complete" } else { "incomplete" })
+}
+
+/// Check `set` against the oracle ([`crate::collect::for_each_root`]) and
+/// print the report line. `source` names where the collector took its
+/// roots from.
+fn verify<H: GcHost + ?Sized>(h: &H, mode: Mode, source: &str, snap: &RootSnapshot, set: &Result<RootSet, RetainAll>) {
+    let line = match set {
         Ok(set) => {
-            check(h, &snap, set);
+            check(h, snap, set);
             format!("roots={} accepted={} unresolved={} scalars={} parity=ok", set.roots.len(), set.accepted, set.unresolved, set.scalars)
         }
-        // The collector keeps everything for this pass. A complete snapshot
-        // the entry refused is a bug.
+        // MarkSweep has already walked the roots. Only its check is skipped.
+        Err(RetainAll::Incomplete) if source == "walk" => "parity=skipped".to_string(),
         Err(RetainAll::Incomplete) => "retain-all".to_string(),
-        Err(RetainAll::Protocol) => panic!("coil roots: the root set entry broke its protocol on a {} snapshot", if snap.complete { "complete" } else { "incomplete" }),
+        Err(RetainAll::Protocol) => protocol_broken(snap),
     };
     if mode == Mode::Report {
         let counts: Vec<String> = SOURCES.iter().zip(snap.per_source).map(|(s, n)| format!("{}={n}", format!("{s:?}").to_lowercase())).collect();
         eprintln!(
-            "coil roots: {} {} {} {line}",
+            "coil roots: {} {} source={source} {} {line}",
             h.rt().heap.memory().name(),
             if snap.complete { "complete" } else { "incomplete" },
             counts.join(" "),
@@ -259,8 +292,8 @@ pub(crate) fn shadow<H: GcHost + ?Sized>(h: &H) {
     }
 }
 
-/// The old root set, as ids of `snap` with the kinds each was reported
-/// under, must equal the new one.
+/// The oracle's root set, as ids of `snap` with the kinds each was
+/// reported under, must equal the snapshot's.
 fn check<H: GcHost + ?Sized>(h: &H, snap: &RootSnapshot, set: &RootSet) {
     let heap = &h.rt().heap;
     let mut old: HashMap<u64, u8> = HashMap::default();
@@ -283,7 +316,7 @@ fn check<H: GcHost + ?Sized>(h: &H, snap: &RootSnapshot, set: &RootSet) {
     missing.sort_unstable();
     extra.sort_unstable();
     panic!(
-        "coil roots: parity broken: old roots outside the snapshot {outside:#x?}; old (addr, kinds, new kinds) {missing:#x?}; new only (addr, kinds) {extra:#x?}"
+        "coil roots: parity broken: oracle roots outside the snapshot {outside:#x?}; oracle (addr, kinds, snapshot kinds) {missing:#x?}; snapshot only (addr, kinds) {extra:#x?}"
     );
 }
 
