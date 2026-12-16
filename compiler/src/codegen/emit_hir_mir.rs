@@ -524,6 +524,7 @@ impl Compiler {
             HirKind::Bin { op: BinOp::StrConcat, .. } => {
                 let idx = self.intern_string("%s".repeat(hir.concat_leaves(id).len()));
                 t.format = Some(idx);
+                t.format_appends = true;
             }
             // The operand's type name; the operand is not evaluated.
             HirKind::Builtin { op: Builtin::TypeOf, args } => {
@@ -2398,12 +2399,64 @@ impl Compiler {
             }
         }
         if shows_ok {
-            let idx = self.intern_string(unescape_coil_string(&fmt));
+            let text = unescape_coil_string(&fmt);
+            t.format_coil = self.hir_mir_format_coil(&text);
+            t.format_appends = Self::format_only_appends(&text);
+            let idx = self.intern_string(text);
             t.format = Some(idx);
             if specs.contains(&'v') {
                 t.format_shows = Some(shows);
             }
         }
+    }
+
+    /// Whether format string `fmt` is only `%s`, one or more: string `+`
+    /// and `join`, whose strings the runtime's `FORMAT` appends.
+    fn format_only_appends(fmt: &str) -> bool {
+        let bytes = fmt.as_bytes();
+        !bytes.is_empty() && bytes.len().is_multiple_of(2) && bytes.chunks(2).all(|c| c == b"%s")
+    }
+
+    /// How a `format` of text `fmt` renders through the embedded Coil
+    /// renderer ([`crate::mir::HirFormatCoil`]): `None` for a format of only
+    /// `%s` (string `+` and `join`, which the runtime appends), or when the
+    /// renderer is not in the program (direct MIR then refuses the body).
+    fn hir_mir_format_coil(&mut self, fmt: &str) -> Option<crate::mir::HirFormatCoil> {
+        if Self::format_only_appends(fmt) {
+            return None;
+        }
+        let (rest, head) = match fmt.strip_prefix("%s") {
+            Some(rest) => {
+                let rest_idx = self.intern_string(rest);
+                (rest, Some((rest_idx, self.intern_string("%s%s"))))
+            }
+            None => (fmt, None),
+        };
+        // The specifiers the runtime's renderer reads, which take an
+        // argument each.
+        let mut letters = Vec::new();
+        let rest = rest.as_bytes();
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == b'%' && let Some(&c) = rest.get(i + 1) {
+                if c == b'%' {
+                    i += 2;
+                    continue;
+                }
+                if b"iuxbzpfs".contains(&c) {
+                    letters.push(c);
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let module = crate::macros::FMT_RENDER_MODULE;
+        let mut entries = Vec::with_capacity(7);
+        for name in ["begin", "int_arg", "bool_arg", "float_arg", "str_arg", "finish", "literal"] {
+            entries.push(self.named_entry_target(&format!("{module}::{name}"), true)?);
+        }
+        Some(crate::mir::HirFormatCoil { entries: entries.try_into().ok()?, head, letters })
     }
 
     /// How a `format` shows `arg`: a bound dictionary's method
@@ -2432,16 +2485,20 @@ impl Compiler {
         match ty {
             Ty::Tuple(items) if !open => {
                 let parts = items.iter().map(|t| Some((t.clone(), self.hir_show_ty(t)?))).collect::<Option<Vec<_>>>()?;
-                let fmt = self.intern_string(unescape_coil_string(&Self::tuple_show_format(parts.len())));
-                return Some(crate::mir::HirShow::Product { fmt, parts, tuple: true });
+                let text = unescape_coil_string(&Self::tuple_show_format(parts.len()));
+                let coil = self.hir_mir_format_coil(&text)?;
+                let fmt = self.intern_string(text);
+                return Some(crate::mir::HirShow::Product { fmt, parts, tuple: true, coil });
             }
             Ty::Record { fields } if !open => {
                 // In slot order: the fields sorted by name.
                 let mut fields = fields.clone();
                 fields.sort_by(|a, b| a.0.cmp(&b.0));
                 let parts = fields.iter().map(|(_, t)| Some((t.clone(), self.hir_show_ty(t)?))).collect::<Option<Vec<_>>>()?;
-                let fmt = self.intern_string(unescape_coil_string(&Self::record_show_format(&fields)));
-                return Some(crate::mir::HirShow::Product { fmt, parts, tuple: false });
+                let text = unescape_coil_string(&Self::record_show_format(&fields));
+                let coil = self.hir_mir_format_coil(&text)?;
+                let fmt = self.intern_string(text);
+                return Some(crate::mir::HirShow::Product { fmt, parts, tuple: false, coil });
             }
             // An arity-wide tuple thunk's item: its own dictionary (#1479).
             Ty::Var(v) if let Some(&n) = self.synth_show_dicts.get(v) => {

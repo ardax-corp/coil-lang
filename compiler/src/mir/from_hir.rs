@@ -72,10 +72,10 @@ pub enum HirShow {
     /// method slot, `CallIndirect` on the value's word and the dictionary.
     Bound { dict: u32, method: u32 },
     /// A boxed tuple or a record: each part read from its slot and shown,
-    /// then `FORMAT` of the format string (by string table index) on the
-    /// texts. A record's slots are its fields sorted by name; a tuple's
-    /// (`tuple`) never change.
-    Product { fmt: u32, parts: Vec<(Ty, HirShow)>, tuple: bool },
+    /// then the format string (by string table index) rendered on the
+    /// texts in Coil (`coil`). A record's slots are its fields sorted by
+    /// name; a tuple's (`tuple`) never change.
+    Product { fmt: u32, parts: Vec<(Ty, HirShow)>, tuple: bool, coil: HirFormatCoil },
 }
 
 /// A call site HIR emission lowered to a plain `CALL`.
@@ -1100,6 +1100,23 @@ enum PairEqWords {
     Product(MirTy, MirTy),
 }
 
+/// A `format` that renders through the embedded `fmt_render` module, in
+/// Coil, rather than the runtime's `FORMAT`: the entries it calls and how
+/// its format string splits.
+#[derive(Clone, Debug)]
+pub struct HirFormatCoil {
+    /// `begin`, `int_arg`, `bool_arg`, `float_arg`, `str_arg`, `finish`
+    /// and `literal`.
+    pub entries: [Label; 7],
+    /// A format string that starts with `%s`: the rest's string index and
+    /// `"%s%s"`'s. The first argument is the head the rendered rest
+    /// appends to, as the runtime's `FORMAT` appends it (string `+`).
+    pub head: Option<(u32, u32)>,
+    /// The letter of each specifier that takes an argument (after the
+    /// head's), in order, as the runtime reads them.
+    pub letters: Vec<u8>,
+}
+
 /// What the compiler planned for one node ([`LowerCx::site`]): the entry
 /// its code calls, the string it loads, the function value it makes.
 /// Lowering asks once, as it reaches the node.
@@ -1114,6 +1131,12 @@ pub struct HirSite {
     /// Per argument of such a `format` call: how a `%v` argument is first
     /// shown (its string then formats as `%s`).
     pub format_shows: Option<Vec<Option<HirShow>>>,
+    /// Such a `format` the embedded Coil renderer renders
+    /// ([`HirFormatCoil`]), unless it is only string `+`.
+    pub format_coil: Option<HirFormatCoil>,
+    /// Such a `format` of only `%s` (string `+` and `join`): `FORMAT`,
+    /// which appends the strings.
+    pub format_appends: bool,
     /// A `matrix(data)` call: the data itself.
     pub matrix_wrap: bool,
     /// A matrix / vector operator or `dot` / `matmul` call on a packed
@@ -8540,14 +8563,80 @@ impl Lower<'_> {
             };
             words.push(v);
         }
+        if let Some(coil) = self.site(id).format_coil.clone() {
+            return Ok(Val::V(self.format_coil(id, fmt, &words, &coil)?));
+        }
+        // Only string `+` and `join` (a format of only `%s`) append in the
+        // runtime; everything else renders in Coil.
+        if !self.site(id).format_appends {
+            return Err("format renderer".into());
+        }
         let out = self.b.ins_format(fmt, words).map_err(mir)?;
         Ok(Val::V(self.b.ins_gc_barrier(MirGcKind::Safepoint, out).map_err(mir)?))
+    }
+
+    /// A `format` of format string `fmt` and argument `words`, rendered by
+    /// the embedded Coil renderer ([`HirFormatCoil`]): `begin`, an
+    /// `*_arg` call per argument by its word's type, then `finish` (no
+    /// argument: `literal`). A leading `%s`'s head takes the rendered rest
+    /// as the runtime's `FORMAT` appends it. Refused when an argument's
+    /// word is not what its specifier renders.
+    fn format_coil(&mut self, id: HirId, fmt: ValueId, words: &[ValueId], coil: &HirFormatCoil) -> Result<ValueId, Refusal> {
+        let [begin, int_arg, bool_arg, float_arg, str_arg, finish, literal] = coil.entries;
+        let (head, rest) = match coil.head {
+            Some(_) if words.is_empty() => (None, words),
+            Some(_) if self.b.value_ty(words[0]) == MirTy::HeapRef => (Some(words[0]), &words[1..]),
+            Some(_) => return Err("format head".into()),
+            None => (None, words),
+        };
+        // Each argument's entry, by its word and the letter it meets.
+        let mut calls = Vec::with_capacity(rest.len());
+        for (i, &w) in rest.iter().enumerate() {
+            let ty = self.b.value_ty(w);
+            let letter = coil.letters.get(i).copied();
+            let entry = match ty {
+                MirTy::I64 if letter.is_none_or(|c| b"iuxbzp".contains(&c)) => int_arg,
+                MirTy::Bool if letter.is_none_or(|c| b"iuxbzp".contains(&c)) => bool_arg,
+                MirTy::F64 if letter.is_none_or(|c| c == b'f') => float_arg,
+                MirTy::HeapRef if letter.is_none_or(|c| c == b's') => str_arg,
+                _ => return Err(format!("format argument {ty:?} for `%{}`", letter.map_or('?', char::from))),
+            };
+            calls.push((entry, w, ty));
+        }
+        let fmt = match coil.head {
+            Some((rest_idx, _)) if head.is_some() => self.b.ins_string(rest_idx).map_err(mir)?,
+            _ => fmt,
+        };
+        let call = |l: &mut Self, target: Label, args: Vec<ValueId>, ret: MirTy| -> Result<ValueId, Refusal> {
+            let abi = crate::layout::CallAbi { params: args.iter().map(|&a| l.b.value_ty(a)).collect(), ret, ret_hi: None };
+            Ok(l.at_expr(id, |l| l.b.ins_call(target, args, &abi).map_err(mir))?.0)
+        };
+        let text = if words.is_empty() {
+            call(self, literal, vec![fmt], MirTy::HeapRef)?
+        } else {
+            let out = call(self, begin, vec![fmt], MirTy::HeapRef)?;
+            let mut at = self.b.ins_const(MirConst::I64(0)).map_err(mir)?;
+            for (entry, w, _) in calls {
+                at = call(self, entry, vec![fmt, at, out, w], MirTy::I64)?;
+            }
+            call(self, finish, vec![fmt, at, out], MirTy::HeapRef)?
+        };
+        let text = match (head, coil.head) {
+            // The head appends the text as string `+` does.
+            (Some(head), Some((_, concat))) => {
+                let concat = self.b.ins_string(concat).map_err(mir)?;
+                let out = self.b.ins_format(concat, vec![head, text]).map_err(mir)?;
+                self.b.ins_gc_barrier(MirGcKind::Safepoint, out).map_err(mir)?
+            }
+            _ => text,
+        };
+        Ok(text)
     }
 
     /// The text of `v` for a `%v` argument of `format` call `id`: a raw `show` call, `STRINGIFY`, or a
     /// tuple's or record's items shown and formatted.
     fn show(&mut self, id: HirId, v: ValueId, show: &HirShow) -> Result<ValueId, Refusal> {
-        let (fmt, parts, tuple) = match show {
+        let (fmt, parts, tuple, coil) = match show {
             HirShow::Call { target, word, dicts } => {
                 // Only a heap carrier goes as a word here, as an operator's
                 // operand.
@@ -8574,7 +8663,7 @@ impl Lower<'_> {
                 let callee = self.b.ins_tuple_item(dict, method, MirTy::I64).map_err(mir)?;
                 return self.at_expr(id, |l| l.b.ins_call_indirect(callee, vec![v, dict], MirTy::HeapRef).map_err(mir));
             }
-            HirShow::Product { fmt, parts, tuple } => (fmt, parts, *tuple),
+            HirShow::Product { fmt, parts, tuple, coil } => (fmt, parts, *tuple, coil),
         };
         if self.b.value_ty(v) != MirTy::HeapRef {
             return Err("show aggregate".into());
@@ -8594,8 +8683,7 @@ impl Lower<'_> {
             words.push(self.show(id, w, part)?);
         }
         let fmt = self.b.ins_string(*fmt).map_err(mir)?;
-        let out = self.b.ins_format(fmt, words).map_err(mir)?;
-        self.b.ins_gc_barrier(MirGcKind::Safepoint, out).map_err(mir)
+        self.format_coil(id, fmt, &words, coil)
     }
 
     /// A matrix / vector operator or `dot` / `matmul` on its packed
