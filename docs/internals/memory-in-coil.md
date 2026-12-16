@@ -229,10 +229,29 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      directory, heap ids, remote frees and orphans' lists, and the walks
      the runtime needs (`next_slot`, `young_spans`, `region_spans`) as
      Coil entries over the table.
-   - 9f. Engines without native code: compile-time code and wasm32 run
-     the strategy's entries from its MIR on the interpreter (the decision
-     of 2026-12-15; `--engine mir` and `coil debug` JIT them since 7c),
-     the Rust twins go, and `slab.rs` is deleted.
+   - 9f. The bootstrap fallback now runs Coil (#3392, #3393). The
+     build compiles the embedded slab bodies into target objects with
+     the same entry ABI on native and wasm32. A bare heap needs neither
+     a program archive nor a runtime JIT. When a compatible older program
+     lacks an individual hook, dispatch uses the linked Coil entry, not a
+     second Rust implementation. Interpreter paths can also use the
+     program's interpreted entries when supplied.
+   - Follow-up (#3382): distinguish removing algorithm duplication from
+     removing the host slab module. The old `slab.rs` is now
+     `machine/src/memory/slab/mod.rs` with sibling modules. Rust still
+     owns the page provider, stable host records and heap coordination.
+     Empty-chunk selection already uses the Coil `scan` entry; Rust
+     still builds the occupancy snapshot, unlinks retired slots and
+     applies the result before pages go back. These are shared host
+     algorithms, not alternatives selected when a program hook is
+     missing. If moving the list rewrite, first preserve the order of
+     surviving free slots and prove no link into a returned page
+     remains. Retain the existing bootstrap and compatible-archive
+     defaults. Check with bare-heap slab tests, older supported
+     archive replay, the embedding page provider, heap transfer and
+     remote frees, and native JIT/AOT, MIR, debugger, compile-time
+     and both WASI execution paths.
+
 10. **Buffers.** `alloc_bytes` / `realloc_bytes` / `free_bytes`; `RawBuf`
     replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
     in heap objects.
