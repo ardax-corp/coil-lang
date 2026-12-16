@@ -1,4 +1,8 @@
 //! `FORMAT` specifier strings, rendered for the interpreter and native code alike.
+//!
+//! New code renders `format` in Coil (`compiler/src/prelude/fmt_render.coil`,
+//! `docs/internals/format-renderer.md`) and reaches `FORMAT` only to append
+//! strings; this renderer runs the `FORMAT` ops of archives compiled before.
 
 use std::fmt::Write as _;
 
