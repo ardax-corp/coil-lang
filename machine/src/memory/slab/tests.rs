@@ -245,3 +245,21 @@ fn slot_filter_preserves_order_at_every_batch_boundary() {
         }
     }
 }
+
+#[test]
+fn promotion_keeps_existing_spares_and_detaches_all_used_chunks() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let cursor = slab.young_class(layout);
+    let promoted = slab.alloc_young(layout);
+    slab.add_spare_chunk(cursor);
+    let spare = slab.bumps[cursor].spare;
+    assert_ne!(spare, 0);
+    slab.finish_young(vec![promoted]);
+    assert!(!slab.has_young_chunks());
+    assert!(slab.bumps_clear());
+    assert_eq!(slab.bumps[cursor].spare, spare);
+    assert_eq!(slab.alloc(layout), promoted);
+    assert_ne!(slab.alloc_young(layout), promoted);
+    assert_eq!(slab.bumps[cursor].used, spare);
+}

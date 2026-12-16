@@ -1132,25 +1132,11 @@ impl Slab {
         c.ptr as u64 + u64::from(c.meta.slots_end)
     }
 
-    /// End a promotion: `promoted` chunks join the old space with `free`
-    /// (their dead and never-used slots) on the free lists, and every other
-    /// chunk in use is reset for reuse (its slots must already be
-    /// poisoned). The current chunks restart empty.
-    pub fn finish_young(&mut self, promoted: &[usize], free: Vec<NonNull<u8>>) {
+    /// The caller promoted every used chunk. Only the pre-existing
+    /// spares stay in the nursery. Dead and unused slots join old space.
+    pub fn finish_young(&mut self, free: Vec<NonNull<u8>>) {
         for class in &self.young {
             let b = &mut self.bumps[class.cursor];
-            // Oldest first, as the spare list took them before.
-            let mut used = list_indices(b.used);
-            used.reverse();
-            b.used = 0;
-            for i in used {
-                if !promoted.contains(&i) {
-                    let at = std::ptr::from_ref(self.chunks.get(i).expect("young chunk")) as u64;
-                    // SAFETY: a record of this slab's table.
-                    unsafe { record(at) }.link.store(b.spare, Ordering::Relaxed);
-                    b.spare = at;
-                }
-            }
             *b = Bump { spare: b.spare, ..Bump::default() };
         }
         for p in free {
