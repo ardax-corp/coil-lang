@@ -73,25 +73,25 @@ impl Candidates {
     /// The installed policy sees only its previous command and a scalar
     /// reply. All cursor movement and scratch indexing belong to the
     /// trusted Coil entry. A failed walk conservatively keeps this batch.
-    fn walk(&mut self, heap: &Heap, labels: &mut Vec<u64>) -> bool {
-        let Some(code) = heap.slab_code() else { return true };
-        let strategy = code.strategy();
-        let Some(policy) = strategy.cycle_walk else { return true };
-        // SAFETY: the compiler validates a bounded, scalar-only method.
-        let mut command = unsafe { policy.call(std::ptr::null(), 0, 0) };
-        if command == 0 {
-            return true;
-        }
-        let cursor = strategy.cycle_cursor
-            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_cursor));
+    fn walk(
+        &mut self,
+        policy: crate::native::SlabFn,
+        cursor: crate::native::SlabFn,
+        mut command: u64,
+        scratch: &mut Vec<u64>,
+    ) -> bool {
         let n = self.rows.len();
-        // Reuse the incoming counts / mark queue for DFS depth labels.
-        labels.clear();
-        labels.resize(n, 0);
-        let mut stack = vec![[0u64; 2]; n];
+        // The queue prefix changes from incoming counts to depth labels.
+        // The trusted cursor writes both words of a frame before publishing
+        // its depth. Never expose the uninitialized tail as live Rust data.
+        scratch.clear();
+        scratch.resize(n, 0);
+        assert!(scratch.capacity() >= 3 * n);
+        let labels = scratch.as_mut_ptr();
+        let stack = labels.wrapping_add(n);
         let mut frame = [
             self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64,
-            stack.as_mut_ptr() as u64, labels.as_mut_ptr() as u64,
+            stack as u64, labels as u64,
             n as u64, 0, 0, n as u64,
         ];
         // A complete walk needs at most one advance and one action per
@@ -115,13 +115,22 @@ impl Candidates {
         false
     }
 
-    fn classify(&mut self, heap: &Heap) {
-        let pass = heap.slab_code().and_then(|code| code.strategy().cycle_pass)
+    fn classify(&mut self, heap: &Heap, work: Vec<[u64; 2]>) {
+        let strategy = heap.slab_code().map(|code| code.strategy()).unwrap_or_default();
+        let pass = strategy.cycle_pass
             .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_pass));
-        // Both Coil walks initialize each queue slot before reading it.
-        let mut queue = Vec::<u64>::with_capacity(self.rows.len());
-        if let Some(strategy) = heap.slab_code().map(|code| code.strategy())
-            && let (Some(keep), Some(incoming)) = (strategy.cycle_keep, strategy.cycle_incoming)
+        let walk = strategy.cycle_walk.and_then(|policy| {
+            // SAFETY: the installed entry is bounded and scalar-only.
+            // Its first command depends on no graph or prior decisions.
+            let first = unsafe { policy.call(std::ptr::null(), 0, 0) };
+            (first != 0).then_some((policy, first))
+        });
+        // Discovery is finished. Reserve once before lending any pointer.
+        // One word per vertex for the queue, plus two only for an active walk.
+        debug_assert!(work.is_empty());
+        let mut queue = work.into_flattened();
+        queue.reserve_exact(if walk.is_some() { 3 * self.rows.len() } else { self.rows.len() });
+        if let (Some(keep), Some(incoming)) = (strategy.cycle_keep, strategy.cycle_incoming)
             // SAFETY: cycle_keep is a pure scalar predicate. Only the
             // stock entry can return the reserved word -1.
             && unsafe { keep.call(std::ptr::null(), 0, 0) } != u64::MAX
@@ -142,11 +151,15 @@ impl Candidates {
                 }
             }
         }
-        if !self.walk(heap, &mut queue) {
-            for row in &mut self.rows {
-                row.live = 1;
+        if let Some((policy, first)) = walk {
+            let cursor = strategy.cycle_cursor
+                .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_cursor));
+            if !self.walk(policy, cursor, first, &mut queue) {
+                for row in &mut self.rows {
+                    row.live = 1;
+                }
+                return;
             }
-            return;
         }
         #[cfg(debug_assertions)]
         let mut reference = self.rows.clone();
@@ -312,8 +325,9 @@ impl Heap {
             if c == 0 || c == COUNT_IMMORTAL || graph.index.contains_key(&h.addr()) {
                 continue;
             }
-            work.push((graph.insert(h, i64::from(c)), 0u64));
-            while let Some((i, depth)) = work.pop() {
+            work.push([graph.insert(h, i64::from(c)) as u64, 0]);
+            while let Some([index, depth]) = work.pop() {
+                let i = index as usize;
                 let o = graph.objects[i];
                 let frontier = self.options.max_depth != 0 && depth >= self.options.max_depth;
                 graph.rows[i].live = u64::from(frontier || !Self::cycle_freeable(o));
@@ -335,7 +349,7 @@ impl Heap {
                         Some(&idx) => idx,
                         None => {
                             let idx = graph.insert(k, i64::from(c));
-                            work.push((idx, depth + 1));
+                            work.push([idx as u64, depth + 1]);
                             idx
                         }
                     };
@@ -365,7 +379,11 @@ impl Heap {
                 }
             }
         }
-        graph.classify(self);
+        // Classification needs only dense indices. Release discovery-only
+        // storage before growing the scratch buffer or cloning debug rows.
+        drop(kids);
+        graph.index = HashMap::new();
+        graph.classify(self, work);
         let mut garbage: Vec<Object> = graph.objects.into_iter().zip(graph.rows)
             .filter_map(|(o, row)| (row.live == 0).then_some(o)).collect();
         garbage.sort_unstable_by_key(|o| o.addr());
