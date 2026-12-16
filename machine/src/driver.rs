@@ -811,11 +811,52 @@ impl<'a> Driver<'a> {
         if self.rt.finalizer_by_type.is_empty() && !self.rt.closeables {
             return;
         }
-        let queue: Vec<_> =
-            self.rt.heap.objects().filter_map(|obj| Some((Value::from(obj.addr()), self.rt.pending_cleanup(obj)?))).collect();
-        for (val, pc) in queue {
+        // Plan the entire shutdown batch before invoking anything: a
+        // callback can mutate the heap or run another pending callback.
+        for (val, pc) in self.shutdown_cleanup_plan() {
             GcHost::run_pending(self, val, pc);
         }
+    }
+
+    fn shutdown_cleanup_plan(&self) -> Vec<(Value, Option<u32>)> {
+        const BATCH: usize = 64;
+        let mut queue = Vec::new();
+        let mut addresses = [0; BATCH];
+        let mut actions = [[0; 2]; BATCH];
+        let mut used = 0;
+        let mut append = |addresses: &[u64], actions: &mut [[u64; 2]]| {
+            if actions.is_empty() {
+                return;
+            }
+            // Reuse the trusted Coil FIFO compactor in its first-pass
+            // mode: zero skips, one closes a generator, pc + 2 drops.
+            // It sees only batch-local indices, never object addresses.
+            let frame = [0, actions.as_mut_ptr() as u64];
+            // SAFETY: the bootstrap reads two frame words and compacts
+            // at most actions.len() rows within this exclusive slice.
+            let len = unsafe {
+                crate::native::bootstrap::cycle_drops(std::ptr::null(), frame.as_ptr() as u64, actions.len() as u64)
+            } as usize;
+            for &[index, action] in &actions[..len] {
+                queue.push((Value::from(addresses[index as usize]), action.checked_sub(2).map(|pc| pc as u32)));
+            }
+        };
+        for obj in self.rt.heap.objects() {
+            use crate::memory::Object;
+            if !matches!(obj, Object::Instance(_) | Object::Enum(_) | Object::Coroutine(_)) {
+                continue;
+            }
+            addresses[used] = obj.addr();
+            let action = self.rt.pending_cleanup(obj).map_or(0, |pc| pc.map_or(1, |pc| u64::from(pc) + 2));
+            actions[used] = [used as u64, action];
+            used += 1;
+            if used == BATCH {
+                append(&addresses, &mut actions);
+                used = 0;
+            }
+        }
+        append(&addresses[..used], &mut actions[..used]);
+        queue
     }
 
     /// A `drop` the collector or the program's end ran panicked: the
