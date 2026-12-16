@@ -511,9 +511,26 @@ through such a generator is not freed directly: the generator is closed, as a `d
 which releases its frame's words, and the counts free the rest. A frame with a counted home past
 the 64th names nothing, and its generator stays live with what it reaches.
 
-It runs from a safepoint when the live bytes pass a threshold (`Heap::cycles_due`; the threshold
-after a run is the live bytes times the growth factor, at least 1 MiB, at most the heap cap), and
-on `gc::collect`. A program with no cyclic class pays nothing.
+It runs from a safepoint when the live bytes pass a threshold (`Heap::cycles_due`, "Collection
+threshold" below), and on `gc::collect`. A program with no cyclic class pays nothing.
+
+### Collection threshold
+
+After either collector runs (the cycle pass here, the tracing collector's mark and sweep), the
+next one waits until the live bytes pass a threshold: the live bytes times the growth factor (the
+`growth_factor` option, at least two; 2 by default), saturating at the largest word, at least the
+floor (the `gc_threshold` option; 1 MiB by default), at most the heap's byte cap, so a cap below
+the floor wins. `mem_slab::next_threshold` computes it in Coil from five scalar words and the live
+bytes (`Heap::next_threshold`, called by `Heap::cycles_ran`). It is a build-time-only entry
+(`common::BOOTSTRAP_HOOKS`): the runtime runs it from the object `machine/build.rs` compiles, never
+from a program's strategy table, so no program or archive carries it and a user strategy cannot
+override it. The words are unsigned host `usize`s; Coil's comparisons are signed, so the hook
+compares words of different signs the other way round and multiplies by 32-bit halves to detect
+the overflow. Rust keeps the starting threshold (`set_memory_options`, `set_byte_cap`), the one
+compare each safepoint makes against it (`Heap::cycles_due`), safepoint scheduling, the hard cap
+(`over_cap`), and the `rc-check` build's fixed retrace step. The parity tests hold the hook to the
+Rust formula it replaced (`machine/src/memory/heap.rs`, `the_coil_threshold_*`; both collectors
+through `machine/src/collect.rs`).
 
 ## The allocator
 
