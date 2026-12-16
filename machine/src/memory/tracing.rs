@@ -13,7 +13,7 @@
 //! frees it, and what it holds stays with it. A resource and the garbage
 //! that holds it in a cycle stay too, as a cycle of counts would.
 
-use super::{Heap, Object};
+use super::{Heap, Object, counting::cycles::ReclaimMode};
 
 impl Heap {
     /// Mark what is live: each root word that names an object of this heap
@@ -136,7 +136,7 @@ impl Heap {
     /// counted objects, and go. Returns how many went.
     pub(crate) fn trace_and_sweep(&mut self, roots: &[u64], words: &[u64]) -> usize {
         let (garbage, counted) = self.trace_garbage(roots, words);
-        self.reclaim_batch(&garbage, true, counted)
+        self.reclaim_batch(&garbage, ReclaimMode::Tracing { has_counted_objects: counted })
     }
 }
 
