@@ -75,6 +75,12 @@ macro_rules! bootstrap_entries {
 }
 common::slab_entries!(bootstrap_entries);
 
+// The build-time-only entries (`common::BOOTSTRAP_HOOKS`).
+unsafe extern "C" {
+    #[link_name = "coil_bootstrap_root_set"]
+    pub(crate) fn root_set(ctx: *const u64, a: u64, b: u64) -> u64;
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn coil_bootstrap_primitive(
     ctx: *const u64,

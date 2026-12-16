@@ -362,6 +362,12 @@ macro_rules! slab_entries {
     };
 }
 
+/// Coil entries the runtime only ever runs from its build-time object
+/// (`machine/build.rs`): trusted host-side normalizers no strategy
+/// overrides and no program or archive carries, so they cost a program
+/// nothing and are not part of the archive format.
+pub const BOOTSTRAP_HOOKS: [&str; 1] = ["mem_slab::root_set"];
+
 macro_rules! slab_names {
     ($($name:ident),*) => {
         pub const SLAB_HOOKS: [&str; 1 + [$(stringify!($name)),*].len()] =

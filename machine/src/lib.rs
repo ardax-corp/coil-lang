@@ -2,6 +2,7 @@
 
 mod apply;
 mod collect;
+mod roots;
 pub mod conservative;
 mod driver;
 pub mod embed;

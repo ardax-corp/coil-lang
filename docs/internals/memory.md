@@ -493,6 +493,46 @@ Counting uses explicit roots and frame ownership information.
 skipping scalars and nulls. The runtime validates heap membership and
 supplies scheduler, library and engine roots from its own data structures.
 
+### Root snapshots
+
+A root snapshot (`machine/src/roots.rs`) separates capturing the roots
+from enumerating them. The host reads every source `for_each_root` reads
+(the engine's running generators and waiting tasks' arguments, statics,
+scheduled task coroutines, loaded libraries, in-flight FFI arguments and
+objects a cleanup batch holds across its callbacks, objects waiting for
+their `drop`) at one stopped safepoint. It resolves each non-null candidate to
+an opaque id, a dense index into its own table of live objects, or -1
+for a word that names no object of this heap. Scalar statics always get
+-1, even when their bits match a live address. A record holds the source,
+a detail byte (a static's word kind, a host root's kind) and the id. No
+address reaches Coil. The snapshot holds at most 2^20 records
+(`COIL_ROOT_SNAPSHOT_MAX` for tests); past that it is incomplete.
+
+`mem_slab::root_set` classifies each record (a scalar static is no root;
+a pointer static and a task coroutine are precise; a library and an FFI
+argument are pinned; the rest ambiguous), skips unresolved ids and
+returns each root once in first-seen order with its merged kind bits. An
+incomplete snapshot returns -2 and the caller must keep every object; an
+unknown source or kind returns -1, which the host treats the same way.
+The host requires every assigned id exactly once in dense first-seen
+order, with a nonzero kind mask matching the mask table. The trusted
+entry is compiled into the runtime at
+build time only (`common::BOOTSTRAP_HOOKS`, Cranelift or wasm32 object),
+so no strategy overrides it, no program carries or compiles it and the
+archive format is unchanged.
+
+The collectors still take their roots from `for_each_root`. Right after
+reading them, `roots::shadow` captures a snapshot at the same point of the
+same collection, enumerates it in Coil and compares the two sets as ids
+with kind bits. A difference panics. Debug builds always compare;
+`COIL_ROOT_PARITY=1` compares in a release build, `=report` also prints a
+line per collection with the records per source, and `=0` turns it off.
+`tests/root_snapshot_cli.rs` runs `tests/mem/root_snapshot.coil` on native
+code, the MIR interpreter, a code image and under `MarkSweep`, and with a
+one-record limit. Frames stay out of the snapshot: under Counting they own
+counts, and MarkSweep's conservative words go through `stack_words` and
+`discover_roots` as before.
+
 MarkSweep additionally scans registers and stacks. Rust spills registers,
 locates stack bounds and holds suspended fibers still while the native
 `mem_slab::stack_words` hook copies complete aligned words outside the

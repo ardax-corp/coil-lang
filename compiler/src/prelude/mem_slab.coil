@@ -1175,3 +1175,93 @@ fn cycle_cursor(int frame, int op) -> int {
     }
     return -3;
 }
+
+// Normalize a validated root snapshot (docs/internals/memory.md, "Root
+// snapshots"). The host captured every root source and replaced each word
+// with an opaque object id: a dense index into its own table of live
+// objects, or -1 when the word named no object of this heap. No address
+// crosses this boundary. A record is two words: the source (low byte) and
+// its detail (next byte), then the id. Sources: 1 a host root whose detail
+// is its kind, 2 a static whose detail is its word kind, 3 a task's
+// coroutine, 4 a loaded library, 5 an in-flight FFI argument or an object
+// held across a callback, 6 an object waiting for its drop. Kind bits are
+// 1 precise, 2 ambiguous, 4 pinned. Each id appears once in the output,
+// first-seen order, as `id << 3 | kinds`. An incomplete snapshot returns -2:
+// the caller keeps every object. A malformed record returns -1.
+#[no_alloc]
+fn root_set(int span, int count) -> int {
+    let records = load64(span);
+    let objects = load64(wrapping_add(span, 8));
+    let masks = load64(wrapping_add(span, 16));
+    let out = load64(wrapping_add(span, 24));
+    if load64(wrapping_add(span, 32)) != 1 {
+        return -2;
+    }
+    let i = 0;
+    while i < objects {
+        store64(wrapping_add(masks, i << 3), 0);
+        i = wrapping_add(i, 1);
+    }
+    let n = 0;
+    let accepted = 0;
+    let unresolved = 0;
+    let scalars = 0;
+    i = 0;
+    while i < count {
+        let record = wrapping_add(records, i << 4);
+        let tag = load64(record);
+        let id = load64(wrapping_add(record, 8));
+        let source = tag & 255;
+        let detail = (tag >> 8) & 255;
+        if (tag >> 16) != 0 || source == 0 || source > 6 {
+            return -1;
+        }
+        let bit = 0;
+        if source == 1 {
+            if detail > 2 {
+                return -1;
+            }
+            bit = 1 << detail;
+        } else if source == 2 {
+            if detail == 1 {
+                scalars = wrapping_add(scalars, 1);
+            } else if detail == 2 {
+                bit = 1;
+            } else {
+                bit = 2;
+            }
+        } else if source == 3 {
+            bit = 1;
+        } else if source == 6 {
+            bit = 2;
+        } else {
+            bit = 4;
+        }
+        if bit != 0 {
+            if id < 0 || id >= objects {
+                unresolved = wrapping_add(unresolved, 1);
+            } else {
+                let mask = wrapping_add(masks, id << 3);
+                let had = load64(mask);
+                if had == 0 {
+                    store64(wrapping_add(out, n << 3), id);
+                    n = wrapping_add(n, 1);
+                }
+                store64(mask, had | bit);
+                accepted = wrapping_add(accepted, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while i < n {
+        let slot = wrapping_add(out, i << 3);
+        let id = load64(slot);
+        store64(slot, (id << 3) | load64(wrapping_add(masks, id << 3)));
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(span, 40), accepted);
+    store64(wrapping_add(span, 48), unresolved);
+    store64(wrapping_add(span, 56), scalars);
+    return n;
+}
