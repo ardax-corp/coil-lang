@@ -8,8 +8,7 @@ git clone https://github.com/ardax-corp/coil-stdlib.git
 git -C coil-stdlib checkout --detach 5fd11a3c43116a521287c09b53bff6d82c05d368
 git clone --branch codex/3383-memory-hooks https://github.com/ardax-corp/coil-lang.git
 cd coil-lang
-git checkout --detach 78fc6b5be2ec795e926684352b36fca02fac8733
-git restore --source origin/codex/3383-memory-hooks -- examples/memory-demo
+git checkout --detach c3cafbffe886edfdc842f113fcf0f0ac5497ccba
 cargo build --locked --release -p coil
 bash examples/memory-demo/check.sh
 ```

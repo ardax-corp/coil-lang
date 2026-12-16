@@ -41,7 +41,13 @@ for mode in interp compiled; do
     printf 'sum 16129\nreleased slots available\nsecond list %s\n' "$action" > "$out.want"
     COIL_WASM_CODEGEN=$codegen "$coil" package --allow-memory --memory "$strategy" \
       --fold-calls off --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
-      -o "$out.wasm" "$root/examples/memory-demo/custom.coil"
+      -o "$out.wasm" "$root/examples/memory-demo/custom.coil" 2> "$out.package.log" || {
+        cat "$out.package.log"; exit 1
+      }
+    if [[ $mode == compiled ]] && ! grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"; then
+      echo "FAIL $strategy: expected all application bodies to compile"
+      cat "$out.package.log"; exit 1
+    fi
     node_run "$out.wasm" > "$out.got"
     diff -u "$out.want" "$out.got"
     echo "ok   $strategy ($mode)"
