@@ -10342,41 +10342,25 @@ impl<'a> Lower<'a> {
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.set(f, *dest, zero);
             }
-            // A word that is an object or null by its type: the count is
-            // read and written inline (reference-count plan step 6).
-            // The count a new object was made with ([`Self::born`]).
-            MirInst::RcInc { dest, .. } | MirInst::RcDec { dest, .. } if self.born_incs.contains(dest) || self.cow_counts.contains(dest) => {
-                let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
-            }
-            MirInst::RcInc { dest, src, guard: None } | MirInst::RcDec { dest, src, guard: None } if counted_inline(ty_of(f, *src)) => {
-                let s = self.get(f, *src);
-                let s = self.coerce(s, types::I64);
-                let dec = matches!(inst, MirInst::RcDec { .. });
-                self.emit_hook(if dec { RELEASE } else { RETAIN }, s);
-                let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
-            }
-            // A runtime call for now: the count is kept only in a check run
-            // until frames own their words (plan steps 4 and 6).
-            MirInst::RcInc { dest, src, guard } | MirInst::RcDec { dest, src, guard } => {
-                let s = self.get(f, *src);
-                let s = self.coerce(s, types::I64);
-                let dec = self.b.ins().iconst(types::I64, i64::from(matches!(inst, MirInst::RcDec { .. })));
-                match guard {
-                    Some(g) => {
-                        let g = self.get(f, *g);
-                        let g = self.coerce(g, types::I64);
-                        let (call, join) = (self.b.create_block(), self.b.create_block());
-                        self.b.ins().brif(g, call, &[], join, &[]);
-                        self.b.switch_to_block(call);
-                        let cx = self.cx();
-                        self.b.ins().call(self.rc, &[cx, s, dec]);
-                        self.b.ins().jump(join, &[]);
-                        self.b.switch_to_block(join);
-                    }
-                    None => {
-                        let (call, join) = self.maybe_object(s);
+            MirInst::RcInc { .. } | MirInst::RcDec { .. } => {
+                let event = f.frame_transition(inst)?;
+                // A fused allocation or COW transfer already supplied this owner.
+                if !self.born_incs.contains(&event.token) && !self.cow_counts.contains(&event.token) {
+                    let s = self.get(f, event.source);
+                    let s = self.coerce(s, types::I64);
+                    if event.inline_eligible() {
+                        self.emit_hook(if event.releases() { RELEASE } else { RETAIN }, s);
+                    } else {
+                        let dec = self.b.ins().iconst(types::I64, i64::from(event.releases()));
+                        let (call, join) = if let Some(g) = event.guard {
+                            let g = self.get(f, g);
+                            let g = self.coerce(g, types::I64);
+                            let (call, join) = (self.b.create_block(), self.b.create_block());
+                            self.b.ins().brif(g, call, &[], join, &[]);
+                            (call, join)
+                        } else {
+                            self.maybe_object(s)
+                        };
                         self.b.switch_to_block(call);
                         let cx = self.cx();
                         self.b.ins().call(self.rc, &[cx, s, dec]);
@@ -10385,7 +10369,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
+                self.set(f, event.token, zero);
             }
             // A write's copy test: only a class instance or an array marked
             // shared may need a copy (`Heap::cow_unique` copies it when its
