@@ -96,3 +96,28 @@ This slice is deliberately not implemented by changing a width or bit
 mask: the existing table uses packed kinds and an inline-store precondition,
 and `Gc::recycle` owns the backing payload's destructor. Resource kinds and
 independent ownership strategies are separate follow-ups.
+
+## Implemented boundary on the staging branch
+
+Counting's native last-owner hook now accepts a second instance layout.
+Five through eight fields fit in a nursery slot with its own tail.
+The nonzero plan stores the exact width in the high half and two bits
+per field in the low half. It comes from the registered class or record
+row, with no unknown or tagged lanes. Finalizer and identity registration
+invalidate plans. The old inline table retains zero for wide rows.
+
+The root is a synthetic edge through the same checks as a child. Besides
+the young, unshared-across-heaps and no-weak header checks, a wide object
+must have no shared, pinned or finalized flag, a spill of the expected
+length, zero capacity and a pointer equal to its own tail. This is the
+representation for which EnumPayload::drop has no external allocation
+to release. The pointer is checked, never followed. Each pointer lane
+hands back one owner, including duplicates. A child losing its last
+owner transfers to the intrusive worklist or the runtime. Only after
+those transfers does the current slot enter its wide free list. The
+charge includes the entire tail even for five initialized fields.
+
+Larger spills, unknown kinds, resources and unsupported representations
+still use Rust. The interpreter retains its runtime release path.
+This adds no strategy capability. See [ownership transitions](ownership-transitions.md)
+for the separate explicit frame boundary and the remaining barriers.

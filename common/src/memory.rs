@@ -276,8 +276,23 @@ pub mod layout {
     pub const CHUNK_BYTES: i64 = 59;
     pub const CHUNK_INDEX: i64 = 60;
     pub const CHUNK_SLOT_SIZE: i64 = 61;
+    /// Parallel to HEAP_CLASS_PLAIN with the same length. Each u32 has
+    /// the trailing field count above 16 packed kind bits, or zero to defer.
+    pub const HEAP_CLASS_WIDE: i64 = 62;
+    /// Spill discriminant and object-relative offsets of the two-word
+    /// storage descriptor, capacity and packed kinds on native hosts.
+    pub const STORE_SPILL_TAG: i64 = 63;
+    pub const STORE_SPILL_PTR_AT: i64 = 64;
+    pub const STORE_SPILL_LEN_AT: i64 = 65;
+    pub const STORE_SPILL_CAP_AT: i64 = 66;
+    pub const STORE_SPILL_KINDS_AT: i64 = 67;
+    pub const WIDE_TAIL_AT: i64 = 68;
+    pub const WIDE_CLASS: i64 = 69;
+    pub const WIDE_SIZE: i64 = 70;
+    /// Extra header flags that rule out a trailing release.
+    pub const WIDE_EXCLUDED_FLAGS: i64 = 71;
     /// The number of entries.
-    pub const ENTRIES: i64 = 62;
+    pub const ENTRIES: i64 = 72;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -343,6 +358,16 @@ pub mod layout {
         "CHUNK_BYTES",
         "CHUNK_INDEX",
         "CHUNK_SLOT_SIZE",
+        "HEAP_CLASS_WIDE",
+        "STORE_SPILL_TAG",
+        "STORE_SPILL_PTR_AT",
+        "STORE_SPILL_LEN_AT",
+        "STORE_SPILL_CAP_AT",
+        "STORE_SPILL_KINDS_AT",
+        "WIDE_TAIL_AT",
+        "WIDE_CLASS",
+        "WIDE_SIZE",
+        "WIDE_EXCLUDED_FLAGS",
     ];
 }
 
