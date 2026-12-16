@@ -5986,11 +5986,12 @@ fn nursery_hooks_own_both_sides_of_managed_list_churn() {
 }
 
 fn run_list_strategy(class: &str, take_free: &str) {
-    // All runs are synchronous and single-threaded. The five aligned words
+    // All runs are synchronous and single-threaded. The eight aligned words
     // outlive every heap and hook that receives their address.
-    let mut events = [0u64; 5];
+    let mut events = [0u64; 8];
     let src = format!(r#"
 use mem::Strategy;
+use mem::host::{{alloc, resize, free}};
 use mem::os::{{page_size, map, unmap, protect}};
 use mem::raw::{{load64, store64}};
 use prelude::num::wrapping_add;
@@ -6004,6 +6005,28 @@ impl Strategy for {class} {{
     #[no_alloc] pub static fn traces() -> bool {{ return false; }}
 }}
 impl {class} {{
+    #[no_alloc]
+    pub static fn alloc_bytes(int size, int align) -> int {{
+        let p = alloc(size);
+        if p != 0 {{
+            let calls = wrapping_add({class}::events, 40);
+            store64(calls, wrapping_add(load64(calls), 1));
+        }}
+        return p;
+    }}
+    #[no_alloc]
+    pub static fn realloc_bytes(int addr, int sizes) -> int {{
+        let calls = wrapping_add({class}::events, 48);
+        store64(calls, wrapping_add(load64(calls), 1));
+        return resize(addr, load64(sizes), load64(wrapping_add(sizes, 8)));
+    }}
+    #[no_alloc]
+    pub static fn free_bytes(int addr, int size) -> int {{
+        free(addr, size);
+        let calls = wrapping_add({class}::events, 56);
+        store64(calls, wrapping_add(load64(calls), 1));
+        return 0;
+    }}
     #[no_alloc]
     pub static fn stack(int size) -> int {{
         let page = page_size();
@@ -6060,6 +6083,13 @@ fn churn(int n) -> int {{
 }}
 #[allocator({class}, events = {})]
 fn main() {{
+    let values = Vec::from([42]);
+    let i = 0;
+    while i < 128 {{
+        values.push(i);
+        i += 1;
+    }}
+    if values[0] != 42 || values[128] != 127 {{ panic("bad vector"); }}
     if churn(128) + churn(129) != 16384 {{ panic("bad list"); }}
 }}
 "#, machine::native::BUMP_FREE_LINK, events.as_mut_ptr() as usize);
@@ -6090,7 +6120,8 @@ fn main() {{
         let run = run_with_code(program.clone(), Arc::new(code), start);
         assert!(!run.panicked, "{engine}: {}", run.output);
         // Refill supplies the first node. Runtime setup may allocate too.
-        let [bumped, freed, reused, stacks, unmapped] = events;
+        let [bumped, freed, reused, stacks, unmapped, buffers, resized, released] = events;
+        assert!(buffers > 0 && resized > 0 && buffers == released, "{class} {engine}: {events:?}");
         assert!(stacks > 0 && stacks == unmapped, "{class} {engine}: {events:?}");
         assert!(bumped + reused >= 256 && freed >= 257, "{class} {engine}: {events:?}");
         assert_eq!(reused != 0, !take_free.is_empty(), "{class} {engine}: {events:?}");
