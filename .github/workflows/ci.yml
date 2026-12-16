@@ -184,6 +184,13 @@ jobs:
       - name: Build all CLI binaries
         run: cargo build
 
+      - name: Disk use after build
+        run: &workspace-disk |
+          df -BM .
+          for dir in target/debug ~/.cargo/registry; do
+            if [ -d "$dir" ]; then du -sm "$dir"; fi
+          done
+
       - name: Workspace tests (${{ matrix.shard }}/3)
         # shellcheck disable=SC2086 # CORPUS_TESTS_SKIP is a word list
         run: scripts/ci_test.sh ${{ matrix.shard }} $CORPUS_TESTS_SKIP
@@ -191,6 +198,10 @@ jobs:
       - name: Showcase project tests
         if: matrix.shard == 2
         run: BIN=./target/debug/coil ./examples/projects/run-tests.sh
+
+      - name: Disk use after workspace tests
+        if: always()
+        run: *workspace-disk
 
 
   # The two corpus-wide tests `test` skips: HIR for every positive `.coil`
