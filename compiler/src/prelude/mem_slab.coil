@@ -1265,3 +1265,71 @@ fn root_set(int span, int count) -> int {
     store64(wrapping_add(span, 56), scalars);
     return n;
 }
+
+// The collection threshold after a run of either collector
+// (docs/internals/memory.md, "Collection threshold"): the live bytes times
+// the growth factor, saturating, at least the floor, at most the heap's
+// cap. The host runs it from its build-time object only, after
+// `Heap::cycles_ran` counted the run; the comparison each safepoint makes
+// against it stays in Rust. `limits` names five scalar words: the
+// program's growth factor and threshold options (0 picks the default),
+// the byte cap, then the default growth factor and threshold. Every word
+// is unsigned (a host `usize`): where two words differ in sign
+// (`(a ^ b) < 0`) the negative one is the larger, and the product
+// saturates at the largest word.
+#[no_alloc]
+fn next_threshold(int bytes, int limits) -> int {
+    let growth = load64(limits);
+    if growth == 0 {
+        growth = load64(wrapping_add(limits, 24));
+    }
+    if growth == 0 || growth == 1 {
+        growth = 2;
+    }
+    let floor = load64(wrapping_add(limits, 8));
+    if floor == 0 {
+        floor = load64(wrapping_add(limits, 32));
+    }
+    let cap = load64(wrapping_add(limits, 16));
+    // The product from 32-bit halves: it fits a word only when one factor
+    // has no high half, the cross term has none either and the low sum
+    // does not carry (end below `low`).
+    let half = 4294967295;
+    let bytes_hi = (bytes >> 32) & half;
+    let bytes_lo = bytes & half;
+    let growth_hi = (growth >> 32) & half;
+    let growth_lo = growth & half;
+    let next = -1;
+    if bytes_hi == 0 || growth_hi == 0 {
+        let cross = wrapping_add(
+            wrapping_mul(bytes_hi, growth_lo),
+            wrapping_mul(bytes_lo, growth_hi),
+        );
+        if (cross >> 32) == 0 {
+            let low = wrapping_mul(bytes_lo, growth_lo);
+            let sum = wrapping_add(wrapping_mul(cross, 4294967296), low);
+            if (sum ^ low) < 0 {
+                if sum < 0 {
+                    next = sum;
+                }
+            } else if sum >= low {
+                next = sum;
+            }
+        }
+    }
+    if (next ^ floor) < 0 {
+        if floor < 0 {
+            next = floor;
+        }
+    } else if next < floor {
+        next = floor;
+    }
+    if (cap ^ next) < 0 {
+        if next < 0 {
+            next = cap;
+        }
+    } else if cap < next {
+        next = cap;
+    }
+    return next;
+}

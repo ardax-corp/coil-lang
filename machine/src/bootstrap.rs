@@ -79,6 +79,8 @@ common::slab_entries!(bootstrap_entries);
 unsafe extern "C" {
     #[link_name = "coil_bootstrap_root_set"]
     pub(crate) fn root_set(ctx: *const u64, a: u64, b: u64) -> u64;
+    #[link_name = "coil_bootstrap_next_threshold"]
+    pub(crate) fn next_threshold(ctx: *const u64, a: u64, b: u64) -> u64;
 }
 
 #[unsafe(no_mangle)]

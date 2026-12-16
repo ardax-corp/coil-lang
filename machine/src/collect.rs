@@ -340,3 +340,67 @@ fn over_cap<H: GcHost + ?Sized>(h: &mut H) {
     }
     h.rt_mut().fuel = 1;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host with no roots of its own and nothing to run: the runtime's
+    /// collectors alone.
+    struct Bare(Box<Runtime>);
+
+    impl GcHost for Bare {
+        fn rt(&self) -> &Runtime {
+            &self.0
+        }
+
+        fn rt_mut(&mut self) -> &mut Runtime {
+            &mut self.0
+        }
+
+        fn host_roots(&self, _: &mut dyn FnMut(HostRoot)) {}
+
+        fn run_pending(&mut self, _: Value, _: Option<u32>) {}
+    }
+
+    /// Each collecting strategy's collection leaves the threshold Coil
+    /// computes (`mem_slab::next_threshold`), equal to the one Rust did,
+    /// near overflow and with a cap below the floor too.
+    // The `rc-check` build traces again after a fixed step instead.
+    #[cfg(not(feature = "rc-check"))]
+    #[test]
+    fn both_collectors_leave_the_rust_threshold() {
+        let options = |growth_factor, gc_threshold| common::MemoryOptions { growth_factor, gc_threshold, ..Default::default() };
+        let cases = [
+            (0, options(0, 0), usize::MAX),
+            (usize::MAX / 3, options(3, 0), usize::MAX),
+            (usize::MAX / 3 + 1, options(3, 0), usize::MAX),
+            (usize::MAX / 2 + 1, options(0, 0), 1 << 50),
+            (1 << 21, options(1, 4096), usize::MAX),
+            (100, options(0, 1 << 30), 4096),
+            (0, options(0, 0), 0),
+        ];
+        let strategies = [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep];
+        for strategy in strategies {
+            for (bytes, options, cap) in cases {
+                let mut host = Bare(Box::new(Runtime::new()));
+                host.0.heap.set_memory(strategy);
+                let runs = host.0.heap.cycle_runs();
+                // Live bytes the heap does not hold: a collection frees
+                // none of them, so the threshold follows from what is left.
+                let held = host.0.heap.size();
+                host.0.heap.set_threshold_inputs_for_test(held.saturating_add(bytes), options, cap);
+                strategy_collect(&mut host);
+                assert_eq!(host.0.heap.cycle_runs(), runs + 1, "{strategy:?} ran");
+                let left = host.0.heap.size();
+                assert_eq!(
+                    host.0.heap.gc_threshold_for_test(),
+                    crate::memory::Heap::rust_threshold_for_test(left, options, cap),
+                    "{strategy:?}: {left} bytes, {options:?}, cap {cap}",
+                );
+                // The heap's own count again, which its drop checks.
+                host.0.heap.set_threshold_inputs_for_test(left - bytes, options, usize::MAX);
+            }
+        }
+    }
+}
