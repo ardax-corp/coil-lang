@@ -1,0 +1,155 @@
+// @output kept 3 7\ngen 15 1\ntask 6090\nguard 2 dropped\nring 3\nend 3 7\n
+// @needs fibers
+// Every root source the collector sees, at a collect: statics (pointer and
+// optional), generators whose fibers run now (nested, through `yield from`),
+// a task waiting on a channel and its generator while another collects,
+// objects a `drop` batch holds while its callback collects, and a garbage
+// cycle whose nodes have drops (two collector passes). Debug builds (and
+// `COIL_ROOT_PARITY=1`) compare the root snapshot Coil enumerates with the
+// collector's roots at each of these collections (docs/internals/memory.md,
+// "Root snapshots"); the output must not change under any strategy.
+use gc::collect;
+use io::sync::println;
+use string::format;
+use task::{scope, Scope, Channel};
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+static let kept: Point = new Point(3, 4);
+
+static let maybe: Option<Point> = Option::Some(new Point(7, 8));
+
+static let closed: int = 0;
+
+static let res_drops: int = 0;
+
+gen fn inner() -> coroutine<int> {
+    let p = new Point(7, 8);
+    collect();
+    yield p.x + p.y;
+}
+
+gen fn outer() -> coroutine<int> {
+    yield from inner();
+    collect();
+    yield 1;
+}
+
+fn take(Channel<int> ch) -> int {
+    return match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+gen fn waits(Channel<int> ch) -> coroutine<int, unit, int> {
+    let p = new Point(4, 5);
+    yield take(ch) + p.x;
+    return take(ch) + p.y;
+}
+
+fn tasks() -> int {
+    let ch: Channel<int> = task::channel(1);
+    let total = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) {
+            let q = new Point(30, 40);
+            let g = waits(ch);
+            let a = (resume g).expect_yield();
+            let b = (resume g).expect_return();
+            a * 1000 + b * 10 + q.y - q.x
+        });
+        task::yield_now();
+        collect();
+        let _ = ch.send(2);
+        task::yield_now();
+        collect();
+        let _ = ch.send(3);
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    return match total {
+        Result::Ok(n) => n,
+        Result::Err(_) => -1,
+    };
+}
+
+class Guard {
+    pub tag: int,
+    pub held: Point,
+}
+
+impl Guard {
+    fn drop() {
+        // The batch holds this guard while its drop runs: collect here.
+        collect();
+        closed = closed + self.held.x - self.held.y + 1;
+    }
+}
+
+#[inline(never)]
+fn guards() -> int {
+    let a = new Guard(1, new Point(5, 5));
+    let b = new Guard(2, new Point(6, 6));
+    return a.tag + b.tag - 1;
+}
+
+class Res {
+    pub id: int,
+}
+
+impl Res {
+    fn drop() {
+        res_drops = res_drops + 1;
+    }
+}
+
+class Node {
+    pub next: Option<Node>,
+    pub res: Res,
+}
+
+impl Node {
+    fn drop() {}
+}
+
+// A ring of three nodes no one names once this returns. Its nodes have
+// drops, so the cycle collector runs them first and reads the roots again
+// on a second pass. Only `Counting` frees it at the collect.
+#[inline(never)]
+fn lose_ring() -> int {
+    let first = new Node(Option::None, new Res(1));
+    let second = new Node(Option::Some(first), new Res(2));
+    let third = new Node(Option::Some(second), new Res(3));
+    first.next = Option::Some(third);
+    return 3;
+}
+
+fn main() {
+    collect();
+    let _ = println(format("kept %i %i", kept.x, match maybe {
+        Option::Some(p) => p.x,
+        Option::None => 0,
+    }));
+    let g = outer();
+    let a = (resume g).expect_yield();
+    let b = (resume g).expect_yield();
+    let _ = println(format("gen %i %i", a, b));
+    let _ = println(format("task %i", tasks()));
+    let n = guards();
+    collect();
+    let _ = println(format("guard %i %s", n, if closed == 2 { "dropped" } else { "kept" }));
+    let size = lose_ring();
+    collect();
+    collect();
+    let _ = println(format("ring %i", size + res_drops - res_drops));
+    collect();
+    let _ = println(format("end %i %i", kept.x, match maybe {
+        Option::Some(p) => p.x,
+        Option::None => 0,
+    }));
+}
