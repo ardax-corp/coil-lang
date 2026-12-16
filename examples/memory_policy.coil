@@ -1,5 +1,6 @@
 // Run with --allow-memory --memory batch. Keep resource counts, and reclaim ordinary
 // allocations together when the heap ends.
+// @output (not checked: needs `--allow-memory`, see memory_examples_require_a_grant_and_print_their_output in memory_strategy_cli)
 use mem::Strategy;
 use io::sync::println;
 

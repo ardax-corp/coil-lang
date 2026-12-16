@@ -351,6 +351,20 @@ fn native_code_bumps_a_regions_objects_into_its_chunks() {
     assert_eq!(ok(run, "run").trim(), "4950 true 0");
 }
 
+// The generic example runner deliberately lacks the memory grant.
+#[test]
+fn memory_examples_require_a_grant_and_print_their_output() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for (name, expected) in [("host_allocator.coil", "42\n"), ("memory_policy.coil", "two\n")] {
+        let file = examples.join(name);
+        let denied = coil(&[file.as_os_str()]);
+        assert!(!denied.status.success(), "{name}");
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("E0414"), "{name}");
+        let out = coil(&["--allow-memory".as_ref(), file.as_os_str()]);
+        assert_eq!(ok(out, name), expected, "{name}");
+    }
+}
+
 #[test]
 fn user_policy_is_folded_and_travels_with_the_archive() {
     let file = program("user-policy");
