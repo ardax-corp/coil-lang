@@ -614,3 +614,43 @@ fn cycle_walk_incomplete_protocol_keeps_the_batch() {
         assert_eq!(ok(out, command), "0\n0\n0\n");
     }
 }
+
+#[test]
+fn cycle_walk_external_classifier_closes_over_owned_paths() {
+    let file = program("closed-walk");
+    let dir = file.parent().unwrap();
+    let policy = dir.join("policy.coil");
+    let definition = include_str!("../examples/closed_collector/policy.coil");
+    let main = include_str!("../examples/closed_collector/main.coil");
+    let run = || coil(&[
+        "--root".as_ref(), dir.as_os_str(), "--allow-memory=policy".as_ref(),
+        "--memory".as_ref(), "root_dfs".as_ref(), file.as_os_str(),
+    ]);
+    std::fs::write(&file, main).unwrap();
+    std::fs::write(&policy, definition).unwrap();
+    assert_eq!(ok(run(), "root DFS"), "8\ngone\n8\n10\n");
+
+    // A user retention predicate adds a start. Its whole ring survives
+    // until the duplicate edge goes away. A frontier remains mandatory.
+    let combined = definition.replace("impl RootDfs {", r#"impl RootDfs {
+    #[no_alloc]
+    pub static fn cycle_keep(int owners, int incoming) -> bool {
+        return incoming >= 2;
+    }"#);
+    let fan = include_str!("../examples/collector/main.coil")
+        .replace("FanIn, minimum = 2", "RootDfs")
+        .replace("use policy::FanIn;", "use policy::RootDfs;");
+    std::fs::write(&policy, combined).unwrap();
+    std::fs::write(&file, &fan).unwrap();
+    assert_eq!(ok(run(), "seeded DFS"), "2\n4\n");
+    std::fs::write(&file, fan.replace("allocator(RootDfs)", "allocator(RootDfs, max_depth = 1)")).unwrap();
+    assert_eq!(ok(run(), "frontier"), "0\n0\n");
+
+    // Omitting the mandatory start cannot release either ring. The
+    // rooted control is disconnected only after the second observation.
+    let partial = definition.replace("return ENTER;", "return 0;");
+    std::fs::write(&policy, partial).unwrap();
+    let unchanged = main.replace("let _ = println(cut(handle));", "");
+    std::fs::write(&file, unchanged).unwrap();
+    assert_eq!(ok(run(), "omitted root"), "0\n0\n10\n");
+}

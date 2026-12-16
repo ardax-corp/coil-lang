@@ -413,8 +413,9 @@ The other bits are private strategy state.
 | 2 | Enter the selected unseen vertex. Reply with the new one-based depth. |
 | 3 | Leave the top vertex, pruning any remaining edges. Reply with the new depth. |
 | 4 | Add the selected vertex to the live seeds. Reply with the current depth. |
+| 5 | Roots at depth zero selects the next unseen seed. Reply 0 for a selection or -2 when exhausted. |
 
-Only a successful Next leaves a selection. Every Enter consumes one
+Only a successful Next or Roots leaves a selection. Every Enter consumes one
 unseen vertex, so the stack fits in two words per candidate (index and
 edge cursor). Once the last root has been resolved, the host releases the address index
 and child buffer. The drained discovery stack becomes one flat word buffer.
@@ -431,7 +432,36 @@ even for a policy that repeatedly asks for the end of a list. A protocol
 error (private reply -3) or budget exhaustion retains the whole batch.
 The stock first command is zero and older archives omit the entry, so
 neither path allocates a traversal stack. A new snapshot after callbacks
-starts a fresh walk. The optional predicates and traversal only add seeds.
+starts a fresh walk.
+
+### Closed live sets
+
+A first command of exactly 5 selects classification for this snapshot.
+Other walks continue to add retention seeds before the usual Counting
+pass. Only a classifier can issue Roots. See [RootDfs](../../examples/closed_collector/policy.coil)
+and its [driver](../../examples/closed_collector/main.coil). The driver
+keeps one ring reachable through a live owner and discards two others.
+
+Before classification the trusted incoming pass counts every internal
+edge, including repeats. The host adds every row whose strong count
+differs from that total to the required seeds. This includes outside
+owners. Explicit roots, depth frontiers, protected objects and predicate
+marks remain required. Roots shares the start cursor with Next and skips
+unseeded rows without visiting them. A skipped row may be reached later
+through an outgoing edge. The strategy follows Next from entered rows,
+finishes vertices with Leave and submits the set of finished vertices
+by returning zero.
+
+The host rejects a proposal with an open frame, an omitted seed or an
+edge from the proposed live set to its complement. Rejection retains the
+whole batch. The closure check proves by induction that every descendant
+of every required seed is live. A valid proposal may retain additional
+closed components. It replaces queue propagation for this snapshot only.
+The check takes linear time and borrows the depth labels. No host address
+or mutable metadata is passed to the strategy. Counting ownership,
+safepoints, callbacks and physical reclamation are unchanged.
+
+### Default propagation
 
 `mem_slab::cycle_pass` subtracts each internal edge. A remaining positive
 count means an outside owner. The hook traces from these owners and the
