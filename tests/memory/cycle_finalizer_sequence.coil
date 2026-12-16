@@ -1,0 +1,64 @@
+// @skip memory-arena the cycle collector runs only in a Counting program
+// @skip memory-gc the cycle collector runs only in a Counting program
+use gc::collect;
+use tests::assert;
+
+shared class Node {
+    pub id: int,
+    pub next: Option<Node>,
+}
+
+static let kept: Option<Node> = Option::None;
+
+static let left_drops: int = 0;
+
+static let right_drops: int = 0;
+
+static let nested_stable: bool = true;
+
+impl Node {
+    fn drop() {
+        if self.id == 1 {
+            left_drops += 1;
+            kept = Option::Some(self);
+        } else {
+            right_drops += 1;
+        }
+        let before = left_drops + right_drops;
+        collect();
+        nested_stable = nested_stable && before == left_drops + right_drops;
+    }
+}
+
+fn make_cycle() {
+    let left = new Node(1, Option::None);
+    let right = new Node(2, Option::Some(left));
+    left.next = Option::Some(right);
+}
+
+fn kept_neighbor_id() -> int {
+    return match kept {
+        Option::Some(left) => match left.next {
+            Option::Some(right) => right.id,
+            Option::None => 0,
+        },
+        Option::None => 0,
+    };
+}
+
+test("cycle callbacks do not reenter, and a resurrected cycle stays alive") {
+    make_cycle();
+    collect();
+    // Do not assume which object address sorts first. Both callbacks
+    // were scheduled from the same snapshot and must run exactly once.
+    assert!(nested_stable);
+    assert!(left_drops == 1);
+    assert!(right_drops == 1);
+    assert!(kept_neighbor_id() == 2);
+    collect();
+    assert!(kept_neighbor_id() == 2);
+    kept = Option::None;
+    collect();
+    assert!(left_drops == 1);
+    assert!(right_drops == 1);
+}
