@@ -116,6 +116,15 @@ impl Activation {
     }
 
     pub(crate) fn release(mut self) {
+        // An exceptional recursion depth must not set the idle footprint
+        // of a worker. Bound the eight cached activations to 8 MiB total.
+        const MAX_CACHED_BYTES: usize = 1 << 20;
+        let bytes = (self.frames.capacity() * size_of::<Frame>())
+            .saturating_add(self.regs.capacity() * size_of::<u64>())
+            .saturating_add(self.scratch.capacity() * size_of::<u64>());
+        if bytes > MAX_CACHED_BYTES {
+            return;
+        }
         self.frames.clear();
         self.regs.clear();
         self.scratch.clear();
@@ -163,5 +172,24 @@ pub(crate) fn frame_homes(frame: &Frame, regs: *mut u64, f: &MirFunc) -> *mut u6
         unsafe { regs.add(f.types.len()) }
     } else {
         frame.homes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_activation_reuses_small_buffers_without_pinning_deep_stacks() {
+        // Only exercise the storage pool. No context is linked or executed.
+        let mut act = Activation::new(std::ptr::null_mut());
+        act.regs.reserve(64);
+        act.release();
+        let mut reused = Activation::new(std::ptr::null_mut());
+        assert!(reused.regs.capacity() >= 64);
+        reused.regs.reserve(1 << 20);
+        reused.release();
+        let next = Activation::new(std::ptr::null_mut());
+        assert!(next.regs.capacity() < 1 << 20);
     }
 }
