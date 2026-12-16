@@ -1558,6 +1558,30 @@ impl Heap {
         self.gc_next_threshold = bytes;
     }
 
+    /// Set what the threshold after a collection depends on (test helper).
+    #[cfg(test)]
+    pub(crate) fn set_threshold_inputs_for_test(&mut self, alloc_bytes: usize, options: common::MemoryOptions, byte_cap: usize) {
+        self.counts.alloc_bytes = alloc_bytes;
+        self.options = options;
+        self.byte_cap = byte_cap;
+    }
+
+    /// The threshold the next [`Self::cycles_due`] check compares against
+    /// (test helper).
+    #[cfg(test)]
+    pub(crate) fn gc_threshold_for_test(&self) -> usize {
+        self.gc_next_threshold
+    }
+
+    /// What `cycles_ran` computed in Rust before `mem_slab::next_threshold`
+    /// took it over: the oracle the parity tests hold the Coil hook to.
+    #[cfg(test)]
+    pub(crate) fn rust_threshold_for_test(alloc_bytes: usize, options: common::MemoryOptions, byte_cap: usize) -> usize {
+        let growth = Self::option_or(options.growth_factor, GC_GROWTH_FACTOR).max(2);
+        let floor = Self::option_or(options.gc_threshold, GC_NEXT_THRESHOLD);
+        alloc_bytes.saturating_mul(growth).max(floor).min(byte_cap)
+    }
+
     /// Count an array's storage change (see [`ObjArray::take_resize`]).
     #[inline]
     pub fn account_array(&mut self, arr: &mut ObjArray) {
@@ -5949,6 +5973,94 @@ mod tests {
         empty.counts.alloc_bytes = 0;
         empty.set_byte_cap(10000);
         assert_eq!(empty.byte_cap(), 9000);
+    }
+
+    /// Words at the edges of what `mem_slab::next_threshold` computes with:
+    /// 32-bit halves, the sign bit Coil compares by, and saturation.
+    const THRESHOLD_EDGES: [u64; 16] = [
+        0, 1, 2, 3, 4096, 1 << 20, (1 << 31) + 7, (1 << 32) - 1, 1 << 32, (1 << 32) + 1,
+        1 << 62, (1 << 63) - 1, 1 << 63, u64::MAX / 3, u64::MAX / 3 + 1, u64::MAX,
+    ];
+
+    fn threshold_options(growth_factor: u64, gc_threshold: u64) -> common::MemoryOptions {
+        common::MemoryOptions { growth_factor, gc_threshold, ..Default::default() }
+    }
+
+    /// The threshold after a collection, as Coil computes it, is what Rust
+    /// computed under both collecting strategies, across every edge of
+    /// the live bytes, the growth factor, the floor and the cap.
+    #[test]
+    fn the_coil_threshold_matches_the_rust_one() {
+        for strategy in [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep] {
+            let mut heap = thread_heap();
+            heap.set_memory(strategy);
+            let held = heap.size();
+            for bytes in THRESHOLD_EDGES {
+                for growth in THRESHOLD_EDGES {
+                    for floor in THRESHOLD_EDGES {
+                        for cap in THRESHOLD_EDGES {
+                            let options = threshold_options(growth, floor);
+                            let (bytes, cap) = (bytes as usize, cap as usize);
+                            heap.set_threshold_inputs_for_test(bytes, options, cap);
+                            assert_eq!(
+                                heap.next_threshold(),
+                                Heap::rust_threshold_for_test(bytes, options, cap),
+                                "{strategy:?}: {bytes} bytes, growth {growth}, floor {floor}, cap {cap}",
+                            );
+                        }
+                    }
+                }
+            }
+            // The heap's own count again, which its drop checks.
+            heap.set_threshold_inputs_for_test(held, common::MemoryOptions::default(), usize::MAX);
+        }
+    }
+
+    /// The cases the formula's order decides: a product that only just
+    /// fits, one that only just does not, a cap below the floor, and a
+    /// growth factor below two.
+    #[test]
+    fn the_coil_threshold_saturates_and_clamps() {
+        const MAX: usize = usize::MAX;
+        let unlimited = MAX;
+        // Live bytes, growth factor, floor, cap, the threshold.
+        let cases: [(usize, u64, u64, usize, usize); _] = [
+            // Near overflow: MAX is a multiple of 3, so the first fits.
+            (MAX / 3, 3, 0, unlimited, MAX),
+            (MAX / 3 + 1, 3, 0, unlimited, MAX),
+            (MAX / 2, 2, 0, unlimited, MAX - 1),
+            (MAX / 2 + 1, 2, 0, unlimited, MAX),
+            ((1 << 32) + 1, 1 << 32, 0, unlimited, MAX),
+            // Past the sign bit but within a word; then a cross term of
+            // 2^32, and a low sum that carries.
+            ((1 << 32) + 3, 1 << 31, 0, unlimited, (1 << 63) + (3 << 31)),
+            ((1 << 33) + 1, 1 << 31, 0, unlimited, MAX),
+            ((1 << 33) - 1, (1 << 31) + 1, 0, unlimited, MAX),
+            (MAX, 2, 0, 1 << 40, 1 << 40),
+            // The cap wins over the floor.
+            (0, 0, 0, 4096, 4096),
+            (100, 0, 1 << 30, 4096, 4096),
+            (0, 0, 0, 0, 0),
+            // The default floor, and an explicit one.
+            (100, 0, 0, unlimited, 1 << 20),
+            (100, 0, 5000, unlimited, 5000),
+            // A growth factor of 0 (unset) or 1 grows by two.
+            (1 << 21, 0, 0, unlimited, 1 << 22),
+            (1 << 21, 1, 0, unlimited, 1 << 22),
+            (1 << 21, 3, 0, unlimited, 3 << 21),
+        ];
+        for (bytes, growth, floor, cap, expected) in cases {
+            let options = threshold_options(growth, floor);
+            assert_eq!(Heap::rust_threshold_for_test(bytes, options, cap), expected, "the oracle: {bytes} x {growth}");
+            for strategy in [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep] {
+                let mut heap = thread_heap();
+                heap.set_memory(strategy);
+                let held = heap.size();
+                heap.set_threshold_inputs_for_test(bytes, options, cap);
+                assert_eq!(heap.next_threshold(), expected, "{strategy:?}: {bytes} x {growth}, floor {floor}, cap {cap}");
+                heap.set_threshold_inputs_for_test(held, common::MemoryOptions::default(), usize::MAX);
+            }
+        }
     }
 
     #[test]
