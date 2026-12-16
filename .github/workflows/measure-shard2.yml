@@ -1,13 +1,13 @@
-name: Measure Linux shard 2 on 7e0ce1de
+name: Trace Windows harness on 7e0ce1de
 on:
   push:
     branches: [codex/measure-shard2-7e0ce1de]
 permissions:
   contents: read
 jobs:
-  disk:
-    runs-on: ubuntu-latest
-    timeout-minutes: 55
+  harness:
+    runs-on: windows-latest
+    timeout-minutes: 60
     env:
       CI: "true"
       CARGO_INCREMENTAL: "0"
@@ -23,38 +23,57 @@ jobs:
           path: .deps/coil-stdlib
           ref: 5fd11a3c43116a521287c09b53bff6d82c05d368
           persist-credentials: false
-      - name: Record disk baseline
+      - &msys2
+        name: Install system deps (Windows)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          cache: false
+          install: >-
+            base-devel
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-libffi
+            mingw-w64-ucrt-x86_64-pkgconf
+
+      - &msys2-pkgconfig
+        name: Configure pkg-config (Windows)
+        shell: msys2 {0}
         run: |
-          git rev-parse HEAD
-          git -C .deps/coil-stdlib rev-parse HEAD
-          cat >"$RUNNER_TEMP/usage" <<'SH'
-          #!/usr/bin/env bash
-          echo "METRIC $1 $(date -u +%T)"
-          df -BM --output=size,used,avail,target .
-          for p in target/debug target/debug/deps target/debug/build target/debug/incremental target/package-cli-embed ~/.cargo/registry ~/.cargo/git ~/.cargo/bin; do
-            if [[ -d "$p" ]]; then du -sm "$p" 2>/dev/null || true; else echo "0 $p"; fi
-          done
-          if [[ $1 != sample ]]; then
-            for p in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/node /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk /usr/local/share/powershell; do
-              if [[ -d "$p" ]]; then du -sm "$p" 2>/dev/null || true; else echo "absent $p"; fi
-            done
+          echo "PKG_CONFIG=$MINGW_PREFIX/bin/pkgconf.exe" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$MINGW_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$MINGW_PREFIX/bin" >> "$GITHUB_PATH"
+          pkgconf --exists libffi
+
+      - &rust-windows-gnu
+        name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - &verify-host-triple
+        name: Verify host triple
+        shell: bash
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          echo "rustc host=$host"
+          if [[ "$host" != "x86_64-pc-windows-gnu" ]]; then
+            echo "::error::runner host triple '$host' is not x86_64-pc-windows-gnu"
+            exit 1
           fi
-          SH
-          bash "$RUNNER_TEMP/usage" baseline
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential z3
-      - uses: dtolnay/rust-toolchain@stable
-      - run: bash "$RUNNER_TEMP/usage" cold
-      - run: cargo build
-      - if: always()
-        run: bash "$RUNNER_TEMP/usage" built
-      - name: Same shard 2 commands on a cold runner
+
+      - name: Build coil and coil-test
+        shell: msys2 {0}
         run: |
-          (while sleep 30; do bash "$RUNNER_TEMP/usage" sample; done) &
-          monitor=$!
-          trap 'kill "$monitor" 2>/dev/null || true' EXIT
-          scripts/ci_test.sh 2 --skip positive_corpus_builds_hir_without_problems --skip fmt_is_idempotent_and_keeps_the_ast_on_the_corpus
-          BIN=./target/debug/coil ./examples/projects/run-tests.sh
-      - if: always()
-        run: bash "$RUNNER_TEMP/usage" after-tests
+          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
+          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
+          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
+          cargo build --profile ci-debug --bin coil --bin coil-test
+
+      - name: Language harness (`coil test`)
+        shell: msys2 {0}
+        run: |
+          cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
+          export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
+          pwsh.exe -NoProfile -Command '& ./target/ci-debug/coil.exe test --verbose --seed 0x904b1820f08fbb15 --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src --root ../coil-stdlib/src; $rc = $LASTEXITCODE; Write-Host "Harness exit $rc"; exit $rc'
