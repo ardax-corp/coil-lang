@@ -29,6 +29,7 @@ pub const MIR_ENTER: &str = "coil_wasi_mir_enter_v1";
 pub const MIR_COLLECT: &str = "coil_wasi_mir_collect_v1";
 pub const MIR_CANCEL: &str = "coil_wasi_mir_cancel_v1";
 pub const CALL_MIR: &str = "coil_wasi_call_mir_v1";
+pub const APPLY: &str = "coil_wasi_apply_v1";
 pub const ROOTS_ENTER: &str = "coil_wasi_roots_enter_v1";
 pub const ROOTS_LEAVE: &str = "coil_wasi_roots_leave_v1";
 pub const ACTIVE_CHAIN: &str = "coil_wasi_collect_chain_v2";
@@ -36,6 +37,7 @@ pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
 
 #[derive(Clone, Copy)]
 pub struct Chain {
+    pub apply: Option<u32>,
     pub wide: Option<u32>,
     pub enter: u32,
     pub leave: u32,
@@ -1632,6 +1634,16 @@ impl<'a> Lower<'a> {
         Some(chain)
     }
 
+    fn leave_chain(&mut self, chain: Chain) {
+        // The result stays on the operand stack. Withdraw this
+        // exact generation before unlink, bail or park handling.
+        self.ctx();
+        self.c.local_get(self.t1).call(chain.leave);
+        if let Some(token) = self.park.as_ref().and_then(|p| p.token) {
+            self.c.i32_const(self.env.data_at as i32).local_get(token).i64_store(512 * 8);
+        }
+    }
+
     // Only direct typed arguments from main. The runner checks the
     // source of each integer before excluding it from the root copy. A receiver
     // without the optional helper keeps the ordinary call_pc path.
@@ -2795,7 +2807,19 @@ impl<'a> Lower<'a> {
                 let bytes = self.words(&ws, &[]);
                 self.c.i64_const(args.len() as i64).i64_const(i64::from(*dicts));
                 self.push_call(site);
-                self.call_helper("coil_native_call_apply");
+                // An unresolved link cannot name a real child. Only the
+                // runner's exact-arity resolver can bind this generation.
+                let helper = self.env.chain.and_then(|chain| chain.apply);
+                if pair.is_none() && *dicts == 0 && let Some(helper) = helper
+                    && self.callees.iter().all(|c| c.func.is_some())
+                    && let Some(chain) = self.chain_enter(u32::MAX)
+                {
+                    self.c.local_get(self.t1).call(helper);
+                    self.drop_views();
+                    self.leave_chain(chain);
+                } else {
+                    self.call_helper("coil_native_call_apply");
+                }
                 self.pop_call();
                 self.c.local_set(self.t0);
                 self.release(bytes);
@@ -3171,13 +3195,7 @@ impl<'a> Lower<'a> {
                 } else { None };
                 self.c.call(func);
                 if let Some(chain) = chain {
-                    // The result stays on the operand stack. Withdraw this
-                    // exact generation before unlink, bail or park handling.
-                    self.ctx();
-                    self.c.local_get(self.t1).call(chain.leave);
-                    if let Some(token) = self.park.as_ref().and_then(|p| p.token) {
-                        self.c.i32_const(self.env.data_at as i32).local_get(token).i64_store(512 * 8);
-                    }
+                    self.leave_chain(chain);
                 }
                 if record {
                     self.pop_call();

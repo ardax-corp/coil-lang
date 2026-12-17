@@ -3217,6 +3217,20 @@ pub unsafe extern "C" fn coil_native_call_pc(ctx: *mut NativeCtx, pc: u64, args:
 /// `ctx` is the call's live context and `args` holds `n` words.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_call_apply(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, dicts: u64) -> u64 {
+    // SAFETY: unchanged dispatch, without a caller publication.
+    unsafe { call_apply_observed(ctx, callee, args, n, dicts, |_, _| {}) }
+}
+
+/// Observe an exact, fully materialized call immediately before call_pc.
+/// Resolution, padding, dispatch and fallback remain identical.
+///
+/// # Safety
+/// As for coil_native_call_apply. The observer must not reenter the VM,
+/// retain the argument slice or change the context.
+pub unsafe fn call_apply_observed(
+    ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, dicts: u64,
+    observe: impl FnOnce(NativeEntry, &[u64]),
+) -> u64 {
     // SAFETY: as this function's.
     unsafe {
         match apply_value(ctx, callee, args, n, dicts) {
@@ -3226,6 +3240,9 @@ pub unsafe extern "C" fn coil_native_call_apply(ctx: *mut NativeCtx, callee: u64
                     && words.len() >= usize::from(e.reads)
                 {
                     let mut ws: Vec<u64> = words.iter().map(|v| v.bits()).collect();
+                    if ws.len() == usize::from(e.arity) {
+                        observe(e, &ws);
+                    }
                     ws.resize(ws.len().max(usize::from(e.arity)), 0);
                     return call_pc(ctx, pc as u64, &ws);
                 }

@@ -169,7 +169,16 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
-            env.chain = Some(emit::Chain { wide, enter, leave, collect, active_chain, poll, mixed, empty, reverse, arrays });
+            let apply = if active_chain && r.exports.contains_key(emit::APPLY)
+                && bodies.iter().any(|b| emit::explicit_collect(&b.mir))
+            {
+                let (helper, ty) = r.func(emit::APPLY)?;
+                if ty.params != [P, W, P, W, W, W] || ty.results != [W] {
+                    return Err("the runner has a different apply protocol".into());
+                }
+                Some(helper)
+            } else { None };
+            env.chain = Some(emit::Chain { apply, wide, enter, leave, collect, active_chain, poll, mixed, empty, reverse, arrays });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
@@ -227,9 +236,12 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
             // A lowering refusal can make this a mixed package. Pressure
             // polling still needs the package-wide proof, so do not open
             // generations for loop-only edges in that case.
-            let poll = chain.poll.is_some() && refused.iter().all(Option::is_none);
+            let compiled = refused.iter().all(Option::is_none);
+            let poll = chain.poll.is_some() && compiled;
             for (c, b) in callees.iter_mut().zip(bodies) {
-                c.collects = emit::explicit_collect(&b.mir) || (poll && emit::has_loop(&b.mir));
+                c.collects = emit::explicit_collect(&b.mir) || (poll && emit::has_loop(&b.mir))
+                    || (compiled && chain.apply.is_some() && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op|
+                        matches!(op, compiler::native_mir::MirInst::CallIndirect { dicts: 0, pair: None, .. })));
             }
             loop {
                 let mut changed = false;

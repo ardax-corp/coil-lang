@@ -14,6 +14,9 @@ struct Link {
     record: u64,
     site: u64,
     child: u32,
+    // Only for a resolved function value. The ordinary child remains
+    // invalid so a pressure poll or another edge cannot use this link.
+    applied: Option<(u32, u64)>,
     base: usize,
     generation: u64,
 }
@@ -40,12 +43,19 @@ impl Chain {
 
     // SAFETY: prev comes from the current live NativeCtx::calls chain.
     // Follow only that chain, never an address taken from the saved copy.
-    unsafe fn complete(&self, c: &NativeCtx, mut prev: u64, pc: u32) -> bool {
+    unsafe fn complete(&self, c: &NativeCtx, prev: u64, pc: u32) -> bool {
         if !self.follows(c, prev, pc) { return false }
+        // SAFETY: prev is the current live predecessor.
+        unsafe { self.records(c, prev, c.entry_data) }
+    }
+
+    // SAFETY: as for complete. Only the current compiled apply body
+    // may have temporarily replaced the original main entry.
+    unsafe fn records(&self, c: &NativeCtx, mut prev: u64, main: u64) -> bool {
         let mut generation = self.generation;
         for link in self.links.iter().rev() {
             if prev == 0 || prev != link.record || link.generation > generation
-                || link.ctx != std::ptr::from_ref(c) as usize || link.entry != c.entry_data
+                || link.ctx != std::ptr::from_ref(c) as usize || link.entry != main
             {
                 return false;
             }
@@ -86,7 +96,7 @@ struct Frame {
 
 // SAFETY contract of both publishing helpers: ctx and its linked site
 // are live. The package installed mixed entries with Body in entry.data.
-unsafe fn frame(ctx: *mut NativeCtx, pc: u32, record: *const u64, n: usize) -> Option<Frame> {
+unsafe fn frame(ctx: *mut NativeCtx, pc: u32, record: *const u64, n: usize, applied: bool) -> Option<Frame> {
     // SAFETY: the active native call owns this context and its entries.
     unsafe {
         let c = &*ctx;
@@ -102,9 +112,9 @@ unsafe fn frame(ctx: *mut NativeCtx, pc: u32, record: *const u64, n: usize) -> O
         (body.pc == pc && body.native.is_some() && !e.generator
             && body.mir.types.len() + body.mir.homes.len() == n
             && if *record == 0 {
-                e.data as u64 == c.entry_data && body.mir.params.is_empty()
+                !applied && e.data as u64 == c.entry_data && body.mir.params.is_empty()
             } else {
-                e.data as u64 != c.entry_data
+                (e.data as u64 == c.entry_data) == applied
             }).then(|| Frame { compiled_application: (&*body.program).compiled_application })
     }
 }
@@ -121,7 +131,7 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
     // SAFETY: scratch is read synchronously and never retained.
     unsafe {
         if !take_spill(ctx, u64::from(pc), spill, n) { return 0 }
-        if frame(ctx, pc, record, n).is_none() { return 0 }
+        if frame(ctx, pc, record, n, false).is_none() { return 0 }
         CALLERS.with_borrow_mut(|s| {
             let linked = if s.links.is_empty() { *record == 0 } else { s.follows(&*ctx, *record, pc) };
             if !linked {
@@ -146,9 +156,52 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
             }
             s.generation = generation;
             s.links.push(Link { ctx: ctx as usize, entry: (*ctx).entry_data, record: record as u64,
-                site: *record.add(1), child, base: s.words.len(), generation });
+                site: *record.add(1), child, applied: None, base: s.words.len(), generation });
             s.words.extend_from_slice(std::slice::from_raw_parts(spill, n));
             generation
+        })
+    }
+}
+
+/// # Safety
+/// As for coil_native_call_apply. The generated caller just spilled
+/// all its locals and homes and linked the unresolved apply site. Its
+/// leave runs before any return handling, including suspension or bail.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_apply_v1(
+    ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, dicts: u64, generation: u64,
+) -> u64 {
+    // SAFETY: the observer runs synchronously before call_pc. Copy
+    // argument words, including captures, before releasing the borrow.
+    unsafe {
+        rt::call_apply_observed(ctx, callee, args, n, dicts, |e, words| {
+            let c = &*ctx;
+            if generation == 0 || dicts != 0 || e.data == 0 || e.data as u64 == c.entry_data
+                || e.generator || e.ret_words != 1 || c.has_finalizers != 0
+            {
+                return;
+            }
+            let b = &*(e.data as *const Body);
+            // A body may own cleanup code. Its homes are spilled with
+            // the frame. Active pads and bail are rejected by frame().
+            if b.pc != e.pc || b.native.is_none() || b.is_drop || b.mir.home_base.is_some()
+                || !b.mir.ret_more_tys.is_empty() || words.len() != b.mir.params.len()
+                || !(&*b.program).compiled_application
+            {
+                return;
+            }
+            CALLERS.with_borrow_mut(|s| {
+                let Some(top) = s.links.last_mut() else { return };
+                if top.generation != generation || top.record != c.calls || top.entry != c.entry_data
+                    || top.ctx != ctx as usize || top.child != u32::MAX || top.applied.is_some()
+                    || s.words.len().checked_add(words.len()).is_none_or(|end| end >= active_limit())
+                    || s.words.try_reserve(words.len()).is_err()
+                {
+                    return;
+                }
+                s.words.extend_from_slice(words);
+                top.applied = Some((e.pc, e.data as u64));
+            });
         })
     }
 }
@@ -193,23 +246,34 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v2(
     unsafe {
         let invoke = || rt::coil_native_host(ctx, id as u64, layout, std::ptr::NonNull::<u64>::dangling().as_ptr(), 0);
         if !take_spill(ctx, u64::from(pc), spill, n) { return invoke() }
-        let Some(current) = frame(ctx, pc, record, n) else { return invoke() };
         let snapshot = CALLERS.with_borrow(|s| {
-            if !s.complete(&*ctx, *record, pc) { return None }
+            let top = s.links.last()?;
+            let applied = top.applied.is_some();
+            let current = frame(ctx, pc, record, n, applied)?;
+            if let Some((child, data)) = top.applied {
+                // call_pc installs the resolved entry only while it runs.
+                // Check that very child, not any nested or resumed suffix.
+                if child != pc || data != (*ctx).entry_data || *record != top.record
+                    || !s.records(&*ctx, *record, top.entry)
+                {
+                    return None;
+                }
+            } else if !s.complete(&*ctx, *record, pc) { return None }
             let frames = s.links.len().checked_add(1)?;
             let total = s.words.len().checked_add(n)?;
             let current_words = std::slice::from_raw_parts(spill, n);
             // Copy once into owned host storage. No CALLERS borrow or
             // package scratch reference crosses the host invocation.
             let guard = machine::conservative::wasi::publish_chain(
-                ctx, (*ctx).entry_data as usize, &s.words, current_words,
-                current.compiled_application.then_some(frames),
+                ctx, top.entry as usize, &s.words, current_words,
+                (current.compiled_application && !applied).then_some(frames),
             )?;
-            Some((guard, frames, total))
+            Some((guard, frames, total, applied))
         });
-        let Some((_guard, frames, total)) = snapshot else { return invoke() };
+        let Some((_guard, frames, total, applied)) = snapshot else { return invoke() };
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-            eprintln!("coil roots: wasi compiled chain frames={frames} words={total}");
+            let route = if applied { "apply" } else { "chain" };
+            eprintln!("coil roots: wasi compiled {route} frames={frames} words={total}");
         }
         invoke()
     }
@@ -895,7 +959,7 @@ pub unsafe extern "C" fn coil_wasi_mir_collect_v1(
         let c = &*ctx;
         if !loan.current(ctx, pc) || generation != loan.generation || spill.is_null()
             || record.is_null() || record as usize != loan.record || c.entry_data != 0
-            || c.gc_due != 0 || c.has_finalizers != 0 || n > WORDS || frame(ctx, pc, record, n).is_none()
+            || c.gc_due != 0 || c.has_finalizers != 0 || n > WORDS || frame(ctx, pc, record, n, false).is_none()
             || *record != loan.caller || *record.add(1) == rt::NO_SITE
             || !rt::entry_of(ctx, u64::from(pc)).is_some_and(|e| e.data == loan.child)
             || loan.words.len() + n > WORDS
