@@ -521,11 +521,6 @@ impl Compiler {
                     t.string = Some(idx);
                 }
             }
-            HirKind::Bin { op: BinOp::StrConcat, .. } => {
-                let idx = self.intern_string("%s".repeat(hir.concat_leaves(id).len()));
-                t.format = Some(idx);
-                t.format_appends = true;
-            }
             // The operand's type name; the operand is not evaluated.
             HirKind::Builtin { op: Builtin::TypeOf, args } => {
                 if let Some(name) = self.hir_typeof(hir, args[0]) {
@@ -2410,8 +2405,8 @@ impl Compiler {
         }
     }
 
-    /// Whether format string `fmt` is only `%s`, one or more: string `+`
-    /// and `join`, whose strings the runtime's `FORMAT` appends.
+    /// Whether format string `fmt` is only `%s`, one or more: its strings
+    /// concatenate (`string_concat`), as string `+` does.
     fn format_only_appends(fmt: &str) -> bool {
         let bytes = fmt.as_bytes();
         !bytes.is_empty() && bytes.len().is_multiple_of(2) && bytes.chunks(2).all(|c| c == b"%s")
@@ -2419,17 +2414,14 @@ impl Compiler {
 
     /// How a `format` of text `fmt` renders through the embedded Coil
     /// renderer ([`crate::mir::HirFormatCoil`]): `None` for a format of only
-    /// `%s` (string `+` and `join`, which the runtime appends), or when the
+    /// `%s` (its strings concatenate, as string `+`), or when the
     /// renderer is not in the program (direct MIR then refuses the body).
     fn hir_mir_format_coil(&mut self, fmt: &str) -> Option<crate::mir::HirFormatCoil> {
         if Self::format_only_appends(fmt) {
             return None;
         }
         let (rest, head) = match fmt.strip_prefix("%s") {
-            Some(rest) => {
-                let rest_idx = self.intern_string(rest);
-                (rest, Some((rest_idx, self.intern_string("%s%s"))))
-            }
+            Some(rest) => (rest, Some(self.intern_string(rest))),
             None => (fmt, None),
         };
         // The specifiers the runtime's renderer reads, which take an

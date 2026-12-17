@@ -1101,17 +1101,17 @@ enum PairEqWords {
 }
 
 /// A `format` that renders through the embedded `fmt_render` module, in
-/// Coil, rather than the runtime's `FORMAT`: the entries it calls and how
+/// Coil: the entries it calls and how
 /// its format string splits.
 #[derive(Clone, Debug)]
 pub struct HirFormatCoil {
     /// `begin`, `int_arg`, `bool_arg`, `float_arg`, `str_arg`, `finish`
     /// and `literal`.
     pub entries: [Label; 7],
-    /// A format string that starts with `%s`: the rest's string index and
-    /// `"%s%s"`'s. The first argument is the head the rendered rest
-    /// appends to, as the runtime's `FORMAT` appends it (string `+`).
-    pub head: Option<(u32, u32)>,
+    /// A format string that starts with `%s`: the rest's string index. The
+    /// first argument is the head the rendered rest is concatenated to, as
+    /// string `+` does.
+    pub head: Option<u32>,
     /// The letter of each specifier that takes an argument (after the
     /// head's), in order, as the runtime reads them.
     pub letters: Vec<u8>,
@@ -1134,8 +1134,8 @@ pub struct HirSite {
     /// Such a `format` the embedded Coil renderer renders
     /// ([`HirFormatCoil`]), unless it is only string `+`.
     pub format_coil: Option<HirFormatCoil>,
-    /// Such a `format` of only `%s` (string `+` and `join`): `FORMAT`,
-    /// which appends the strings.
+    /// Such a `format` of only `%s`: its strings concatenate
+    /// (`string_concat`), as string `+` does.
     pub format_appends: bool,
     /// A `matrix(data)` call: the data itself.
     pub matrix_wrap: bool,
@@ -3985,11 +3985,18 @@ impl Lower<'_> {
             }
             HirKind::Global { .. } | HirKind::Lambda { .. } if let Some(f) = self.site(id).fn_value.as_ref() => self.fn_value(id, &f.clone()),
             HirKind::Global { .. } => self.global(id),
-            // `a + b` on strings is `format("%s%s", a, b)`; a chain `a + b +
-            // c` is one `format("%s%s%s", a, b, c)`.
-            HirKind::Bin { op: BinOp::StrConcat, .. } if let Some(&idx) = self.site(id).format.as_ref() => {
+            // `a + b` on strings is `string`'s `Add`: `string_concat`; a
+            // chain `a + b + c` concatenates left to right.
+            HirKind::Bin { op: BinOp::StrConcat, .. } => {
                 let leaves = self.hir.concat_leaves(id);
-                self.format(id, idx, &leaves)
+                let mut words = Vec::with_capacity(leaves.len());
+                for &leaf in &leaves {
+                    let Some(v) = self.word_or_boxed(leaf)? else {
+                        return Ok(Val::Never);
+                    };
+                    words.push(v);
+                }
+                Ok(Val::V(self.concat_all(id, &words)?))
             }
             HirKind::Bin { lhs, rhs, .. } if let Some(&la) = self.site(id).linalg.as_ref() => self.linalg(id, la, &[*lhs, *rhs]),
             HirKind::Un { operand, .. } if let Some(&la) = self.site(id).linalg.as_ref() => self.linalg(id, la, &[*operand]),
@@ -8543,8 +8550,9 @@ impl Lower<'_> {
         Ok(Val::Unit)
     }
 
-    /// `format(fmt, args)` with word arguments: `FORMAT` of the format string
-    /// and each argument, a heap string the collector may see at once.
+    /// `format(fmt, args)` with word arguments: rendered by the embedded
+    /// Coil renderer, or, for a format of only `%s`, the strings
+    /// concatenated.
     fn format(&mut self, id: HirId, fmt: u32, args: &[HirId]) -> Result<Val, Refusal> {
         // The string first, as emission loads it, so the arguments land in
         // the registers after it.
@@ -8566,20 +8574,46 @@ impl Lower<'_> {
         if let Some(coil) = self.site(id).format_coil.clone() {
             return Ok(Val::V(self.format_coil(id, fmt, &words, &coil)?));
         }
-        // Only string `+` and `join` (a format of only `%s`) append in the
-        // runtime; everything else renders in Coil.
+        // A format of only `%s` concatenates its strings.
         if !self.site(id).format_appends {
             return Err("format renderer".into());
         }
-        let out = self.b.ins_format(fmt, words).map_err(mir)?;
-        Ok(Val::V(self.b.ins_gc_barrier(MirGcKind::Safepoint, out).map_err(mir)?))
+        Ok(Val::V(self.concat_all(id, &words)?))
+    }
+
+    /// The strings `words` concatenated left to right (`string`'s `Add`,
+    /// `string_concat`); one word is itself (`format("%s", s)` is `s`).
+    fn concat_all(&mut self, id: HirId, words: &[ValueId]) -> Result<ValueId, Refusal> {
+        let Some((&first, rest)) = words.split_first() else {
+            return Err("empty concat".into());
+        };
+        if self.b.value_ty(first) != MirTy::HeapRef {
+            return Err(format!("concat operand {:?}", self.b.value_ty(first)));
+        }
+        let mut out = first;
+        for &w in rest {
+            out = self.concat(id, out, w)?;
+        }
+        Ok(out)
+    }
+
+    /// `a + b` on strings: `string_concat`, which appends `b` in place when
+    /// `a` ends at its buffer's tail.
+    fn concat(&mut self, id: HirId, a: ValueId, b: ValueId) -> Result<ValueId, Refusal> {
+        for w in [a, b] {
+            if self.b.value_ty(w) != MirTy::HeapRef {
+                return Err(format!("concat operand {:?}", self.b.value_ty(w)));
+            }
+        }
+        let native = common::STRING_CONCAT_ID;
+        self.at_expr(id, |l| l.b.ins_host_invoke_as(native, vec![a, b], 0, Some(MirTy::HeapRef)).map_err(mir))
     }
 
     /// A `format` of format string `fmt` and argument `words`, rendered by
     /// the embedded Coil renderer ([`HirFormatCoil`]): `begin`, an
     /// `*_arg` call per argument by its word's type, then `finish` (no
     /// argument: `literal`). A leading `%s`'s head takes the rendered rest
-    /// as the runtime's `FORMAT` appends it. Refused when an argument's
+    /// as string `+` does. Refused when an argument's
     /// word is not what its specifier renders.
     fn format_coil(&mut self, id: HirId, fmt: ValueId, words: &[ValueId], coil: &HirFormatCoil) -> Result<ValueId, Refusal> {
         let [begin, int_arg, bool_arg, float_arg, str_arg, finish, literal] = coil.entries;
@@ -8604,7 +8638,7 @@ impl Lower<'_> {
             calls.push((entry, w, ty));
         }
         let fmt = match coil.head {
-            Some((rest_idx, _)) if head.is_some() => self.b.ins_string(rest_idx).map_err(mir)?,
+            Some(rest_idx) if head.is_some() => self.b.ins_string(rest_idx).map_err(mir)?,
             _ => fmt,
         };
         let call = |l: &mut Self, target: Label, args: Vec<ValueId>, ret: MirTy| -> Result<ValueId, Refusal> {
@@ -8621,16 +8655,11 @@ impl Lower<'_> {
             }
             call(self, finish, vec![fmt, at, out], MirTy::HeapRef)?
         };
-        let text = match (head, coil.head) {
-            // The head appends the text as string `+` does.
-            (Some(head), Some((_, concat))) => {
-                let concat = self.b.ins_string(concat).map_err(mir)?;
-                let out = self.b.ins_format(concat, vec![head, text]).map_err(mir)?;
-                self.b.ins_gc_barrier(MirGcKind::Safepoint, out).map_err(mir)?
-            }
-            _ => text,
-        };
-        Ok(text)
+        match head {
+            // The head takes the text as string `+` does.
+            Some(head) => self.concat(id, head, text),
+            None => Ok(text),
+        }
     }
 
     /// The text of `v` for a `%v` argument of `format` call `id`: a raw `show` call, `STRINGIFY`, or a
