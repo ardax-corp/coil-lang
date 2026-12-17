@@ -1771,7 +1771,10 @@ impl Heap {
         while i < doomed.len() {
             let obj = doomed[i];
             i += 1;
-            if self.pending_drop(obj) {
+            // Apply Coil's folded selector only to objects admitted by
+            // the ownership walk. Never prune children of a skipped parent.
+            let [registered, claimed] = *include_bytes!(concat!(env!("OUT_DIR"), "/scope_candidate.bin"));
+            if u8::from(self.finalizer_object(obj)) == registered && u8::from(obj.is_finalized()) == claimed {
                 drops.push(obj);
             }
             if !matches!(obj, Object::Array(_) | Object::Enum(_) | Object::Instance(_)) {
@@ -2113,6 +2116,31 @@ mod tests {
         heap.clear_finalizer_types();
         assert_eq!(heap.release_action(obj), 0);
         assert_eq!(CALLS.take(), 5);
+    }
+
+    #[test]
+    fn scope_candidates_respect_shared_owners_and_prior_claims() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        heap.register_finalizer_type(7);
+        let (child, _) = heap.alloc(ObjInstance::with_slots(7, vec![]), Object::Instance);
+        let child_word = Value::from(child.addr());
+        let (parent, _) = heap.alloc(ObjInstance::with_slots(7, vec![child_word]), Object::Instance);
+        let root = Value::from(parent.addr());
+        heap.rc_retain(root);
+        heap.rc_retain(root);
+        assert!(heap.rc_doomed_drops(root).is_empty());
+        heap.rc_drop(root);
+        heap.rc_retain(child_word);
+        let selected = |h: &Heap| h.rc_doomed_drops(root).iter().map(Object::addr).collect::<Vec<_>>();
+        assert_eq!(selected(&heap), [parent.addr()]);
+        heap.rc_drop(child_word);
+        assert_eq!(selected(&heap), [parent.addr(), child.addr()]);
+        assert!(parent.claim_finalizer());
+        assert_eq!(selected(&heap), [child.addr()]);
+        assert!(child.claim_finalizer());
+        assert!(selected(&heap).is_empty());
+        assert_eq!((parent.rc_count(), child.rc_count()), (1, 1));
     }
 
     #[test]

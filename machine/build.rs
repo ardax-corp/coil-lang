@@ -32,7 +32,29 @@ fn resource_birth() {
     std::fs::write(out.join("resource_birth.bin"), rows).unwrap();
 }
 
+// Fold a single matching pair so a scope walk needs no new calls,
+// temporary ownership or program entries. Reject an incompatible rule.
+fn scope_candidate() {
+    println!("cargo:rerun-if-changed=src/memory/counting/scope_candidate.coil");
+    let source = include_str!("src/memory/counting/scope_candidate.coil");
+    let mut key = None;
+    for registered in 0..=1 {
+        for claimed in 0..=1 {
+            let facts = [("REGISTERED", registered), ("CLAIMED", claimed)];
+            let schedule = compiler::bootstrap_int_constant(source, &facts, "SCHEDULE")
+                .expect("fold scope candidate");
+            assert_eq!(schedule, registered * (1 - claimed), "scope candidate contract");
+            if schedule == 1 {
+                assert!(key.replace([registered as u8, claimed as u8]).is_none());
+            }
+        }
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("scope_candidate.bin"), key.unwrap()).unwrap();
+}
+
 fn main() {
+    scope_candidate();
     println!("cargo:rerun-if-changed=src/memory/counting/container_limits.coil");
     let limits = include_str!("src/memory/counting/container_limits.coil");
     let load = compiler::bootstrap_int_constant(limits, &[], "MAP_LOAD_SHIFT")

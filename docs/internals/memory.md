@@ -522,7 +522,11 @@ before calling the original program hook or its bootstrap equivalent.
 No program entry or archive data is added.
 `mem_slab::cleanup_due` checks the pending queue before adding
 a deferred callback, preserving first-in order across temporary retains.
-At Counting scope exit, the same hook checks deferred entries against
+At Counting scope exit the host validates the root count and follows
+single-owner edges breadth first. The private Coil rule `scope_candidate.coil`
+selects registered, unclaimed callbacks from those visits. Skipping a parent
+leaves the walk intact. Each callback still needs a fresh claim at invocation.
+`mem_slab::cleanup_due` checks deferred entries against
 the parent-first scope batch. An object in both gets its turn in the
 scope batch only. Other deferred entries keep their relative order.
 This check finishes before any callback can collect. Storing a new
