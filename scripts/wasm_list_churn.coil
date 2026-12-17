@@ -1,0 +1,58 @@
+// Seven rounds of the list churn example. The wide reduction returns
+// to interpreted main before each explicit collection.
+use gc::{collect, set_auto_collect, weak, upgrade};
+use io::sync::print;
+use string::format;
+
+class Node {
+    pub v: int,
+    pub next: Option<Node>,
+}
+
+fn build_list(int n) -> Option<Node> {
+    let head: Option<Node> = Option::None;
+    let i = n - 1;
+    while i >= 0 {
+        let node = new Node(i, Option::None);
+        node.next = head;
+        head = Option::Some(node);
+        i = i - 1;
+    }
+    return head;
+}
+
+#[inline(never)]
+fn stats(int n) -> (int, int, int) {
+    let cur = build_list(n);
+    let count = 0;
+    let sum = 0;
+    let largest = 0;
+    let go = true;
+    while go {
+        match cur {
+            Some(node) => {
+                count += 1;
+                sum += node.v;
+                if node.v > largest { largest = node.v; }
+                cur = node.next;
+            },
+            None => { go = false; },
+        }
+    }
+    return (count, sum, largest);
+}
+
+#[allocator(MarkSweep)]
+fn main() {
+    let _ = set_auto_collect(false);
+    let live = new Node(71, None);
+    let w = weak(live);
+    let r = 0;
+    while r < 7 {
+        let (count, sum, largest) = stats(100 + r);
+        let freed = if collect() > 0 { 1 } else { 0 };
+        let read = match upgrade(w) { Some(node) => node.v, None => 0, };
+        let _ = print(format("%i %i %i %i %i %i\n", count, sum, largest, freed, read, live.v));
+        r += 1;
+    }
+}

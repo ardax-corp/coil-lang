@@ -124,7 +124,7 @@ for mode in interp compiled; do
     [[ ${limited%%$'\n'*} == '0 11 42 23' ]]
     echo "ok   census (interp)"
   else
-    # A mixed package also lacks complete interpreted publications.
+    # Mixed packages still cannot certify parked continuations.
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm;' "$out.package.log"
     [[ $actual == $'0 11 42 23\n0 11 42 23\n0 77 42 23\nclosed 77\n0 77 42 23\n111 142' ]]
     [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
@@ -454,6 +454,24 @@ for mode in interp compiled; do
   fi
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'second 0 29\n0 11 11 41\n167 71 71 23\nsecond 0 29\n0 11 11 42\n171 71 71 24'"$pair_retained" ]]
   echo "ok   mir_caller ($mode)"
+
+  # Compiled helpers have already returned when interpreted main collects.
+  out="list_churn.$mode"
+  COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_list_churn.coil" 2>"$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  expected=$(awk 'BEGIN{for(n=100;n<107;n++) print n,n*(n-1)/2,n-1,1,71,71}')
+  [[ $actual == "$expected" ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 7 ]]
+  if [[ $mode == compiled ]]; then
+    grep -q '^note: `main` runs on the interpreter:' "$out.package.log"
+    [[ $(grep -c '^coil roots: wasi active MIR frames=1 ' "$out.trace") == 7 ]]
+  fi
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "${expected// 1 71 71/ 0 71 71}" ]]
+  echo "ok   list_churn ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
