@@ -2028,6 +2028,105 @@ impl Driver<'_> {
         eprintln!("coil roots: parked inventory generations={outer}/{inner} task={task:?} generator={generator:?} words={total:?}");
     }
 
+    // Diagnostic only. The single condition waiter has exactly two
+    // suspended calls. No other owner or queue may share this census.
+    // The result carries counts, never root words or collection authority.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn inspect_wait_pair(&self) -> Result<(usize, usize), &'static str> {
+        use crate::memory::{CoroState, Object};
+        use crate::native::{PARK_BELOW, PARK_WAIT};
+        use crate::task::{Block, Cancel, ROOT, TaskState};
+
+        let rt = &self.rt;
+        let s = rt.sched.as_ref().ok_or("scheduler")?;
+        let root = s.tasks.get(&ROOT).ok_or("root")?;
+        if s.current != ROOT || s.tasks.len() != 2 || s.live != 1 || s.scopes.len() != 1
+            || self.parked_tasks.len() != 1 || self.task_base != 0 || self.pending_wake.is_some()
+            || !self.gen_running.is_empty() || self.gen_waiting || self.park_retry
+            || !s.released.is_empty() || s.stop_cancelled || !s.run_queue.is_empty()
+            || !s.timers.is_empty() || !s.io_waits.is_empty() || !s.thread_waits.is_empty()
+            || root.state != TaskState::Running || root.coro.is_some() || root.block.is_some()
+            || root.wake.is_some() || root.cancel != Cancel::None || root.shield != 0
+            || root.below.is_some() || root.timer_seq.is_some() || root.ending.is_some()
+            || rt.heap.memory() != common::MemoryStrategy::MarkSweep
+        {
+            return Err("scheduler");
+        }
+        let (&scope_id, scope) = s.scopes.iter().next().ok_or("scope")?;
+        let &[id] = scope.children.as_slice() else { return Err("children") };
+        let rec = s.tasks.get(&id).ok_or("child")?;
+        let parked = self.parked_tasks.get(&id).ok_or("park")?;
+        if id == ROOT || rec.scope != scope_id || scope.owner != ROOT || scope.closed
+            || scope.failed.is_some() || scope.unfinished != 1 || rec.timer_seq.is_some()
+            || rec.ending.is_some() || parked.retry || parked.wait.is_some()
+            || [root, rec].iter().any(|r| !r.joiners.is_empty() || !r.inner.is_empty()
+                || r.notified_wait.is_some() || r.wait_published || r.mir_wait.is_some() || r.panic.is_some())
+        {
+            return Err("overlap");
+        }
+        let edge = rec.below.as_ref().ok_or("withdrawn")?;
+        if s.cond_waits.len() != 1 || s.cond_waits.get(&edge.key).map(Vec::as_slice) != Some(&[id])
+            || rec.block != Some(Block::Cond(edge.key))
+        {
+            return Err("queue");
+        }
+
+        // Match independently enumerated slots once each, before using
+        // the edge. A done or unrelated coroutine is out of scope too.
+        let mut parent = None;
+        let mut child = None;
+        for o in rt.heap.objects() {
+            let Object::Coroutine(gc) = o else { continue };
+            if o.is_finalized() { return Err("claimed") }
+            let addr = gc.as_ptr() as u64;
+            let slot = if addr == edge.parent { &mut parent }
+                else if addr == edge.handle { &mut child }
+                else { return Err("foreign") };
+            if slot.replace(gc).is_some() { return Err("duplicate") }
+        }
+        let parent = parent.ok_or("missing-task")?;
+        let child = child.ok_or("missing-generator")?;
+        if rec.coro.map(|c| c.as_ptr()) != Some(parent.as_ptr()) { return Err("task") }
+        let p = parent.as_ref();
+        let c = child.as_ref();
+        let entry = self.program.native.lookup(p.resume_ip).ok_or("task-entry")?;
+        let body = self.program.native.lookup(c.resume_ip).ok_or("generator-entry")?;
+        let fiber = c.native.as_ref().ok_or("generator-state")?;
+        let call = fiber.call.as_ref().ok_or("generator-call")?;
+        // ALLOC_CORO records address hits among the first 64 arguments.
+        // Reconcile with actual live slots, never dereference a saved
+        // word or interpret a hit as evidence of precise liveness.
+        if p.saved_stack.len() != usize::from(entry.arity) || p.saved_stack.len() > u64::BITS as usize {
+            return Err("arguments");
+        }
+        let mut hits = 0u64;
+        for o in rt.heap.objects() {
+            for (i, word) in p.saved_stack.iter().enumerate() {
+                if word.heap_addr() == o.addr() { hits |= 1u64 << i }
+            }
+        }
+        if hits != p.saved_live_mask { return Err("saved-mask") }
+        if p.closeable || p.frame != (0, 0)
+            || c.saved_live_mask != 0 || c.state != CoroState::Suspended
+            || !rt.closeables || !c.closeable || !body.cleanup || !fiber.cleanup || !call.cleanup()
+            || !rt.finalizer_by_type.is_empty() || !rt.heap.sole_close_registration(edge.handle)
+        {
+            return Err("registration");
+        }
+        let (generation, state) = parked.call.park_id(&entry, PARK_BELOW).ok_or("parent")?;
+        if generation != edge.generation || edge.child.1 == state
+            || call.park_id(&body, PARK_WAIT) != Some(edge.child)
+            || self.below_owner(id) != Some((generation, edge.child.0))
+        {
+            return Err("stale");
+        }
+        let (nf, nw) = parked.call.inventory(edge.handle).ok_or("task-map")?;
+        let (mf, mw) = call.inventory(edge.key as u64).ok_or("generator-map")?;
+        let frames = nf.checked_add(mf).ok_or("depth")?;
+        let words = nw.checked_add(mw).filter(|&n| n <= crate::roots::limit()).ok_or("budget")?;
+        Ok((frames, words))
+    }
+
     // The scheduler owns the task handle. The ordinary root snapshot
     // enumerates it separately. Match every blocked record against its
     // queue, parked activation and a complete heap coroutine census.
@@ -2676,6 +2775,9 @@ impl GcHost for Driver<'_> {
         let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
         let entry = self.program.native.lookup(self.program.main? as usize)?;
         if !self.parked_tasks.is_empty() && crate::roots::reporting() {
+            if self.parked_tasks.values().any(|p| p.call.kind == crate::native::PARK_BELOW) {
+                eprintln!("coil roots: parked reconciliation {:?}", self.inspect_wait_pair());
+            }
             for (&id, parked) in &self.parked_tasks {
                 if parked.call.kind == crate::native::PARK_BELOW {
                     eprintln!("coil roots: below census task={id} owner={:?}", self.below_owner(id));

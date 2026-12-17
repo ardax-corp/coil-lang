@@ -918,6 +918,13 @@ impl Heap {
         self.cow_sites.take()
     }
 
+    // Compare addresses only. A stale side-list item must not be
+    // dereferenced or silently discarded by the WASI parked census.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn sole_close_registration(&self, handle: u64) -> bool {
+        self.finalizable.as_slice() == [handle]
+    }
+
     /// A generator suspended with a `defer` armed: it owes a close, which
     /// the collector (or teardown) runs once nothing reaches it.
     pub fn note_closeable(&mut self, object: Object) {
