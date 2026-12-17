@@ -621,6 +621,29 @@ thread_local! {
     static LOAN: std::cell::Cell<Option<Loan>> = const { std::cell::Cell::new(None) };
 }
 
+// Once a direct compiled call has returned, the package may still
+// contain compiled bodies, but none can own a live argument or result
+// outside this sole MIR entry. Never project this proof onto a scheduler,
+// pressure poll, stack fallback or a suspended activation.
+pub(crate) unsafe fn sole_mir_entry(a: &crate::frame::Activation, body: &Body, c: &NativeCtx) -> bool {
+    if a.frames.len() != 1 || a.regs.len() > WORDS || !a.scratch.is_empty() || a.mixed.is_some()
+        || body.native.is_some() || body.is_drop || body.mir.home_base.is_some()
+        || !crate::exec::native_ok() || c.has_finalizers != 0 || c.gc_due != 0
+        || !std::ptr::eq(a.ctx, c) || a.site_record[1] != rt::SITES_SCAN
+        || a.site_record[3] != std::ptr::from_ref(a) as u64
+    {
+        return false;
+    }
+    // SAFETY: the interpreter is at its zero-argument host invocation.
+    if !unsafe { a.active_frames(c, body) } { return false }
+    if !CALLERS.with_borrow(|s| s.links.is_empty() && s.words.is_empty()) { return false }
+    // A nested attempt must never borrow or discard a live loan.
+    let held = LOAN.take();
+    let idle = held.is_none();
+    LOAN.set(held);
+    idle
+}
+
 struct Revoke;
 impl Drop for Revoke {
     fn drop(&mut self) { LOAN.set(None); }

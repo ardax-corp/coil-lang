@@ -1389,6 +1389,13 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     // No arguments or external pads. Pair results have been
                     // stored in regs. The driver verifies the outer entry.
                     machine::conservative::wasi::publish_interpreted(ctx, (*ctx).entry_data as usize, &(*act).regs, (*act).frames.len(), invoke)
+                } else if collecting && crate::wasi_chain::sole_mir_entry(&*act, body, &*ctx) {
+                    if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                        eprintln!("coil roots: wasi active MIR frames=1 words={}", (*act).regs.len());
+                    }
+                    // No compiled caller or parked census. The driver
+                    // additionally verifies the original main identity.
+                    machine::conservative::wasi::publish_mixed(ctx, (*ctx).entry_data as usize, &(*act).regs, invoke)
                 } else {
                     invoke()
                 };

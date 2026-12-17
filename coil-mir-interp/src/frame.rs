@@ -102,6 +102,17 @@ impl Activation {
     /// # Safety
     /// The live interpreter activation owns the context and program.
     pub(crate) unsafe fn complete_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
+        // SAFETY: the active body belongs to this live program.
+        unsafe { self.active_frames(ctx, body) && (&*body.program).bodies.iter().all(|b| b.native.is_none()) }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    /// The current activation alone. No authority over parked owners or
+    /// other engines follows from validating its physical frames.
+    ///
+    /// # Safety
+    /// The live interpreter activation owns the context and program.
+    pub(crate) unsafe fn active_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
         let Some(first) = self.frames.first() else { return false };
         // This is the activation's own contiguous storage. Walk every
         // frame, independent of the compiled spill and park table sizes.
@@ -132,10 +143,7 @@ impl Activation {
             }
         }
         // SAFETY: the activation and its context are live for this check.
-        let standalone = unsafe {
-            ctx.pads.as_ref().is_some_and(Vec::is_empty)
-                && (&*body.program).bodies.iter().all(|b| b.native.is_none())
-        };
+        let standalone = unsafe { ctx.pads.as_ref().is_some_and(Vec::is_empty) };
         standalone && !crate::debug::active() && self.site_record[0] == 0 && ctx.calls == self.site_record.as_ptr() as u64
             && self.locals.is_empty() && !self.parked
             && !self.rerun && !self.rerun_op && self.send.is_none() && self.callee.is_none()
