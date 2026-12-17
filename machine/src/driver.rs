@@ -1164,6 +1164,10 @@ impl<'a> Driver<'a> {
     unsafe fn host_gc(raw: *mut c_void, ctx: *mut NativeCtx, panicked: &mut bool) -> u64 {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        if d.rt.heap.drops_due() || d.rt.task_coros_released() || d.rt.gc_in_progress {
+            crate::conservative::wasi::withdraw_chain();
+        }
         let before = d.rt.heap.size();
         let ((), fresh) = crate::conservative::from_here(|| d.fresh_panic(|d| d.rooted(ctx, crate::collect::collect)));
         *panicked = fresh;
@@ -2630,8 +2634,10 @@ impl GcHost for Driver<'_> {
             // for a complete census even after the last generator ran.
             return None;
         }
-        if pressure && (rt.closeables || set.len != 0) {
-            if set.len == 0 { return None }
+        // Like a pressure poll, a nested collection must never schedule
+        // a close while borrowing parked owners from its caller chain.
+        if pressure && rt.closeables && set.len == 0 { return None }
+        if set.len != 0 && (pressure || frames.is_some_and(|n| n > 1)) {
             self.wasi_no_close_edges()?;
         }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {

@@ -532,7 +532,8 @@ pub mod wasi {
 
     /// # Safety
     /// Publish every active register and home. Supply a frame count only
-    /// for a fully interpreted program or a fully compiled sole main.
+    /// for a fully interpreted program or a fully compiled chain verified
+    /// against every live call record through main.
     /// Invoke only the matching gc_collect here.
     pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], census_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = install(ctx, body, regs, &[], census_frames, None);
@@ -546,6 +547,16 @@ pub mod wasi {
         ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: usize, trigger: Pressure,
     ) -> Option<impl Drop + use<>> {
         install(ctx, body, regs, scratch, Some(frames), Some(trigger))
+    }
+
+    // Explicit collection can run task releases or drops before it
+    // traces. A suspended chain cannot lend its words across that work.
+    pub(crate) fn withdraw_chain() {
+        if let Some(snap) = ACTIVE.take()
+            && (snap.trigger.is_some() || snap.census_frames.is_none_or(|n| n <= 1))
+        {
+            ACTIVE.set(Some(snap));
+        }
     }
 
     // A scheduled poll cannot span cleanup. Withdraw the matching

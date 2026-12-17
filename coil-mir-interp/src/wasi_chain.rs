@@ -59,9 +59,13 @@ impl Chain {
     }
 }
 
+struct Frame {
+    compiled_application: bool,
+}
+
 // SAFETY contract of both publishing helpers: ctx and its linked site
 // are live. The package installed mixed entries with Body in entry.data.
-unsafe fn frame(ctx: *mut NativeCtx, pc: u32, record: *const u64, n: usize) -> bool {
+unsafe fn frame(ctx: *mut NativeCtx, pc: u32, record: *const u64, n: usize) -> Option<Frame> {
     // SAFETY: the active native call owns this context and its entries.
     unsafe {
         let c = &*ctx;
@@ -70,17 +74,17 @@ unsafe fn frame(ctx: *mut NativeCtx, pc: u32, record: *const u64, n: usize) -> b
             || c.bail != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)
             || !crate::exec::native_ok() || crate::debug::active()
         {
-            return false;
+            return None;
         }
-        let Some(e) = rt::entry_of(ctx, u64::from(pc)).filter(|e| e.data != 0) else { return false };
+        let e = rt::entry_of(ctx, u64::from(pc)).filter(|e| e.data != 0)?;
         let body = &*(e.data as *const Body);
-        body.pc == pc && body.native.is_some() && !e.generator
+        (body.pc == pc && body.native.is_some() && !e.generator
             && body.mir.types.len() + body.mir.homes.len() == n
             && if *record == 0 {
                 e.data as u64 == c.entry_data && body.mir.params.is_empty()
             } else {
                 e.data as u64 != c.entry_data
-            }
+            }).then(|| Frame { compiled_application: (&*body.program).compiled_application })
     }
 }
 
@@ -95,7 +99,7 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
 ) -> u64 {
     // SAFETY: scratch is read synchronously and never retained.
     unsafe {
-        if spill.is_null() || !frame(ctx, pc, record, n) { return 0 }
+        if spill.is_null() || frame(ctx, pc, record, n).is_none() { return 0 }
         CALLERS.with_borrow_mut(|s| {
             if s.links.len() >= FRAMES - 1 || s.words.len() + n >= WORDS
                 || (if s.links.is_empty() { *record != 0 } else { !s.follows(&*ctx, *record, pc) })
@@ -140,7 +144,8 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
     // SAFETY: the spill and linked record belong to this host invocation.
     unsafe {
         let invoke = || rt::coil_native_host(ctx, id as u64, layout, std::ptr::NonNull::<u64>::dangling().as_ptr(), 0);
-        if spill.is_null() || !frame(ctx, pc, record, n) { return invoke() }
+        if spill.is_null() { return invoke() }
+        let Some(current) = frame(ctx, pc, record, n) else { return invoke() };
         let snapshot = CALLERS.with_borrow(|s| {
             if !s.complete(&*ctx, *record, pc) || s.words.len() + n > WORDS { return None }
             let mut words = Vec::with_capacity(s.words.len() + n);
@@ -152,7 +157,11 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi compiled chain frames={frames} words={}", words.len());
         }
-        machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, None, invoke)
+        // complete walked the live call records to main. The current
+        // spill adds exactly one frame. Mixed programs keep the old
+        // active-only proof, which cannot authorize parked owners.
+        let census = current.compiled_application.then_some(frames);
+        machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, census, invoke)
     }
 }
 
