@@ -263,3 +263,53 @@ fn promotion_keeps_existing_spares_and_detaches_all_used_chunks() {
     assert_ne!(slab.alloc_young(layout), promoted);
     assert_eq!(slab.bumps[cursor].used, spare);
 }
+
+#[cfg(unix)]
+#[test]
+fn refills_reuse_the_latest_matching_released_chunk_across_spaces() {
+    let mut slab = Slab::new();
+    // One slot per chunk, with a second class differing only in alignment.
+    let layout = Layout::from_size_align(CHUNK, 8).unwrap();
+    let aligned = Layout::from_size_align(CHUNK, 16).unwrap();
+    let other = slab.alloc(aligned);
+    let first = slab.alloc(layout);
+    let last = slab.alloc(layout);
+    for p in [last, other, first] {
+        slab.free(p);
+    }
+    assert_eq!(slab.release_empty_chunks(), 3 * CHUNK);
+    assert_eq!(slab.alloc_young(layout), last);
+    assert_eq!(slab.alloc(layout), first);
+    // The matching list is exhausted. Never take the other alignment.
+    let fresh = slab.alloc(layout);
+    assert_ne!(fresh, other);
+    assert_eq!(slab.chunk_count(), 4);
+    assert_eq!(slab.alloc_young(aligned), other);
+    assert_eq!(slab.resident_bytes(), 4 * CHUNK);
+}
+
+#[cfg(unix)]
+#[test]
+fn region_refill_finds_a_transferred_release_after_many_classes() {
+    let mut source = Slab::new();
+    let mut slots = Vec::new();
+    for i in 0..35 {
+        let layout = Layout::from_size_align(CHUNK / 2 + 8 * (i + 1), 8).unwrap();
+        let slot = source.alloc(layout);
+        source.free(slot);
+        slots.push((layout, slot));
+    }
+    assert_eq!(source.release_empty_chunks(), slots.len() * CHUNK);
+    let mut slab = Slab::new();
+    let held = slab.alloc(Layout::from_size_align(32, 8).unwrap());
+    slab.absorb(source);
+    let (layout, expected) = *slots.last().unwrap();
+    let cursor = slab.young_class(layout);
+    slab.region_open();
+    assert_eq!(slab.region_refill(cursor), Some(expected));
+    assert_eq!(slab.chunk_count(), slots.len() + 1);
+    assert_eq!(slab.resident_bytes(), 2 * CHUNK);
+    slab.region_close();
+    assert_eq!(slab.alloc_young(layout), expected);
+    slab.free(held);
+}
