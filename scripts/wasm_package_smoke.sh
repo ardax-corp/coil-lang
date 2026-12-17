@@ -52,6 +52,19 @@ for mode in interp compiled; do
     diff -u "$out.want" "$out.got"
     echo "ok   $strategy ($mode)"
   done
+  # Exercise both the first claim and the skipped call in the same caller.
+  out="finalizer.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/tests/memory/gc_finalizer_once_explicit_drop.coil" 2> "$out.package.log" || {
+      cat "$out.package.log"; exit 1
+    }
+  if [[ $mode == compiled ]] && ! grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"; then
+    echo "FAIL $out: expected the explicit finalizer caller to compile"
+    cat "$out.package.log"; exit 1
+  fi
+  node_run "$out.wasm" > "$out.got"
+  printf '1' | diff -u - "$out.got"
+  echo "ok   $out"
   for name in "${examples[@]}"; do
     src="$root/examples/$name.coil"
     out="$name.$mode"

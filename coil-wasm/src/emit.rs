@@ -28,6 +28,7 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_int_op", &[P, W, W, W], &[W]),
         ("coil_native_fmod", &[F, F], &[F]),
         ("coil_native_powf", &[F, F], &[F]),
+        ("coil_native_claim", &[P, W, W], &[W]),
         ("coil_native_call_pc", &[P, W, P, W], &[W]),
         ("coil_native_collect", &[P], &[]),
         ("coil_native_rc", &[P, W, W], &[W]),
@@ -2567,7 +2568,30 @@ impl<'a> Lower<'a> {
         let &ci = self.by_label.get(&target).ok_or("a call of a body with no code")?;
         let callee = self.callees[ci].clone();
         if callee.is_drop {
-            return Err("a call of a `drop` (not compiled yet)".to_string());
+            // Resuming a parked call re-enters this op and would claim twice.
+            // Keep those callers on MIR, including any interpreted callee.
+            let (Some(pc), Some(func), [Word::Value(receiver)]) = (callee.pc, callee.func, args) else {
+                return Err("a drop without a compiled entry and receiver".to_string());
+            };
+            if pc == u32::MAX || callee.may_park || self.park_site.is_some() || callee.words != 1 || dest_hi.is_some() {
+                return Err("a drop that may park or requires a different call shape".to_string());
+            }
+            self.ctx();
+            self.c.i64_const(i64::from(pc));
+            self.get(*receiver);
+            self.call_helper("coil_native_claim");
+            self.c.i64_eqz().if_();
+            self.zero(dest);
+            self.c.else_();
+            // Keep the frame even in tail position for the normal bail exit.
+            self.ctx();
+            self.get(*receiver);
+            self.c.call(func);
+            self.drop_views();
+            self.set_word(dest);
+            self.check(site);
+            self.c.end();
+            return Ok(());
         }
         let push = |s: &mut Self, w: Option<&Word>| match w {
             Some(Word::Value(v)) => s.get(*v),

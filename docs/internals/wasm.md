@@ -237,8 +237,13 @@ the interpreter;
   the file, or `COIL_WASM_CODEGEN=0`, interprets. The website's
   `run-coil.mjs` is such a host; it compiles the module synchronously,
   which browsers allow in a Web Worker.
+- **Explicit finalizer calls** use the same `coil_native_claim` as MIR before
+  calling a compiled, non-suspending `drop` with one receiver and a single
+  result word. A zero claim skips the call and returns zero. The caller
+  retains its frame for panic cleanup, even in tail position. A call that
+  could park stays on MIR because resuming it would repeat the claim.
 - **Not compiled yet** (they run on the interpreter): generators that
   return two words, results and lane elements of more
-  than two words, bodies with no entry id and their callers, and calls of a
-  `drop`. Across `examples/` and `examples/perf/`, 97% of bodies compile;
+  than two words, bodies with no entry id and their callers, and other explicit
+  `drop` calls. Across `examples/` and `examples/perf/`, 97% of bodies compile;
   `COIL_WASM_REFUSALS=1` names the rest.
