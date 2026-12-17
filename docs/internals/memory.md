@@ -246,14 +246,17 @@ only a fresh copy made at the explicit host call. Caller links alone never
 enable collection. The existing `coil_wasi_collect_pair_v1` path remains for
 older runners supporting just a direct `return gc_collect()` leaf.
 
-An interpreted program may also have one generator parked at a direct
-yield. Its sole frame must own its homes. At park the interpreter copies
-its registers, homes and scratch into the call that owns the continuation.
-The handoff checks the invocation generation, context and body. The driver
-requires the generator address in the active words and checks the entry,
-parked state and published home view. Both owners together must fit the
-eight-frame and 512-word bounds. The snapshot expires before resume, close
-or abandonment. A finished generator must have no continuation or home view.
+An interpreted program can also have multiple generators parked at direct
+yields. Each must own its sole frame's homes. At park the interpreter copies
+registers, homes and scratch into the call that owns the continuation.
+The driver walks every coroutine in the heap. Each handle must appear in
+the active words before adding any parked words. Each suspended generator
+must match the entry, invocation generation, parked state and home view.
+Duplicate generations or state addresses reject the entire pass. Shared
+objects in distinct continuations are allowed. Active and parked frames
+together must fit eight frames and 512 words. Each snapshot expires before
+resume, close or abandonment. A finished generator must have no continuation
+or home view.
 The runtime flags past cleanup registrations even after the generator has
 been released. The interpreter may then use a verified empty coroutine census.
 

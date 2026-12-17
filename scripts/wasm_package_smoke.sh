@@ -99,6 +99,32 @@ for mode in interp compiled; do
     [[ $(node_run "$out.unopt.wasm") == "$actual" ]]
   fi
   echo "ok   yield ($mode)"
+  # Two frames may alias a managed object. Only continuation identities
+  # must be unique. Abandon one generator while another remains parked.
+  out="census.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_yield_census.coil" 2> "$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  if [[ $mode == interp ]]; then
+    [[ $actual == $'1 11 42 0\n1 0 42 0\n1 77 42 0\nclosed 77\n1 0 42 0\n111 142' ]]
+    [[ $(awk '/^coil roots: wasi census / {print $5}' "$out.trace") == $'parked=2\nparked=1\nparked=2\nparked=1' ]]
+    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
+    # The first view fits. Missing the second must reject the entire pass.
+    total=$(awk '/^coil roots: wasi census / {split($6,a,"="); print a[2]; exit}' "$out.trace")
+    limited=$(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm")
+    [[ ${limited%%$'\n'*} == '0 11 42 23' ]]
+    echo "ok   census (interp)"
+  else
+    # A mixed package also lacks complete interpreted publications.
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm;' "$out.package.log"
+    [[ $actual == $'0 11 42 23\n0 11 42 23\n0 77 42 23\nclosed 77\n0 77 42 23\n111 142' ]]
+    [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
+    echo "ok   census (codegen enabled, retain all)"
+  fi
+
 
 
   # Both classes use Counting. A hard-coded nursery bump produces the

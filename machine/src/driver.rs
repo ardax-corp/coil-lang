@@ -2443,33 +2443,38 @@ impl GcHost for Driver<'_> {
         }
         // Never run a close to obtain a snapshot or treat a counted
         // mask as a tracing map.
-        let mut coros = rt.heap.objects().filter_map(|o| match o {
-            crate::memory::Object::Coroutine(gc) => Some(gc),
-            _ => None,
-        });
-        if let Some(gc) = coros.next() {
+        // Enumerate the heap independently of offers. Only active
+        // words may witness a handle, never a previous park's copy.
+        let active_words = words.len();
+        let mut set = crate::conservative::yields::YieldSet::default();
+        for o in rt.heap.objects() {
+            let crate::memory::Object::Coroutine(gc) = o else { continue };
+            let active = frames?;
             let c = gc.as_ref();
-            if coros.next().is_some() || frames? >= crate::conservative::wasi::FRAMES || !c.started || !c.saved_stack.is_empty()
-                || !words.contains(&(gc.as_ptr() as u64))
+            if !c.started || !c.saved_stack.is_empty() || (c.closeable && !rt.closeables)
+                || !words[..active_words].contains(&(gc.as_ptr() as u64))
             {
                 return None;
             }
-            if c.closeable != rt.closeables { return None }
             match c.state {
                 crate::memory::CoroState::Suspended => {
                     let fiber = c.native.as_ref()?;
                     let entry = self.program.native.lookup(c.resume_ip)?;
                     if !entry.generator || fiber.cleanup != c.closeable { return None }
-                    fiber.call.as_ref()?.append_yield(&entry, c.frame, &mut words)?;
+                    fiber.call.as_ref()?.append_yield(&entry, c.frame, active, &mut set, &mut words)?;
                 }
                 crate::memory::CoroState::Done if c.native.is_none() && c.frame == (0, 0) => {}
                 _ => return None,
             }
-        } else if rt.closeables && frames.is_none() {
+        }
+        if rt.closeables && frames.is_none() {
             // The flag records past registrations, even after the last
             // coroutine was freed. Only a fully interpreted activation
             // can use this empty census after a generator has run.
             return None;
+        }
+        if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());
         }
         Some(words)
     }

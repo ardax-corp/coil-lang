@@ -1259,6 +1259,8 @@ pub(crate) const RESUME_MISSING: u64 = 5;
 /// the stack can be switched.
 pub(crate) struct ParkedCall {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    generation: u64,
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     roots: Option<Box<crate::conservative::wasi::YieldRoots>>,
     entry: NativeEntry,
     /// Why it parked (`PARK_*`).
@@ -1294,13 +1296,17 @@ impl ParkedCall {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    pub(crate) fn append_yield(&self, entry: &NativeEntry, view: (u64, u64), words: &mut Vec<u64>) -> Option<()> {
+    pub(crate) fn append_yield(
+        &self, entry: &NativeEntry, view: (u64, u64), active: usize,
+        set: &mut crate::conservative::yields::YieldSet, words: &mut Vec<u64>,
+    ) -> Option<()> {
         if self.kind != PARK_YIELD || !self.entry.generator || self.entry.pc != entry.pc
             || self.entry.data != entry.data || view.0 == 0
         {
             return None;
         }
-        self.roots.as_ref()?.append(entry.data, self.state as usize, view, words)
+        set.accept(active, (self.generation, self.state as usize), self.roots.as_ref().map(|r| r.identity()))?;
+        self.roots.as_ref()?.append(entry.data, view, words)
     }
 
     /// Only the outermost MIR condition wait can attest to a live set.
@@ -1423,13 +1429,13 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
     #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     let out = unsafe { (entry.entry)(&mut ctx, args.as_ptr()) };
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    let (out, roots) = {
+    let (out, generation, roots) = {
         let ptr = &raw mut ctx;
         let invoke = || unsafe { (entry.entry)(ptr, args.as_ptr()) };
         if entry.generator && crate::conservative::on() {
             crate::conservative::wasi::receive(ptr, entry.data, invoke)
         } else {
-            (invoke(), None)
+            (invoke(), 0, None)
         }
     };
     drop(cancel);
@@ -1445,6 +1451,8 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
             ctx.park_word = 0;
         }
         let call = ParkedCall {
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            generation,
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             roots,
             entry: *entry, kind: ctx.park_kind, state: ctx.parked, free, homes,

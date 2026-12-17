@@ -405,6 +405,9 @@ fn spill_registers() -> [u64; 12] {
     regs
 }
 
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+pub(crate) mod yields;
+
 /// One synchronous, argument-free WASI collection. Never expose
 /// borrowed storage across a host call or reuse it for a later safepoint.
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -412,8 +415,8 @@ pub mod wasi {
     use crate::native::NativeCtx;
     use std::cell::Cell;
 
-    /// Shared limits for active chains and for an active chain plus a yield.
-    pub const FRAMES: usize = 8;
+    /// Shared limits for active chains and all parked yields.
+    pub use super::yields::FRAMES;
     pub const WORDS: usize = 512;
 
     struct Snapshot {
@@ -439,8 +442,8 @@ pub mod wasi {
         static OFFER: Cell<Option<YieldRoots>> = const { Cell::new(None) };
     }
 
-    pub(crate) fn receive(ctx: *mut NativeCtx, body: usize, invoke: impl FnOnce() -> u64) -> (u64, Option<Box<YieldRoots>>) {
-        let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), None) };
+    pub(crate) fn receive(ctx: *mut NativeCtx, body: usize, invoke: impl FnOnce() -> u64) -> (u64, u64, Option<Box<YieldRoots>>) {
+        let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);
         let outer = OFFER.replace(Some(YieldRoots {
             generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), words: Vec::new(),
@@ -448,7 +451,7 @@ pub mod wasi {
         // Native entries cannot unwind through their extern C boundary.
         let out = invoke();
         let roots = OFFER.replace(outer).filter(|r| r.generation == generation && r.state != 0);
-        (out, roots.map(Box::new))
+        (out, generation, roots.map(Box::new))
     }
 
     /// # Safety
@@ -470,8 +473,12 @@ pub mod wasi {
     }
 
     impl YieldRoots {
-        pub(crate) fn append(&self, body: usize, state: usize, view: (u64, u64), words: &mut Vec<u64>) -> Option<()> {
-            if self.body != body || self.state != state || state == 0 || self.homes != view
+        pub(crate) fn identity(&self) -> (u64, usize) {
+            (self.generation, self.state)
+        }
+
+        pub(crate) fn append(&self, body: usize, view: (u64, u64), words: &mut Vec<u64>) -> Option<()> {
+            if self.body != body || self.homes != view
                 || words.len().checked_add(self.words.len())? > crate::roots::limit().min(WORDS)
             {
                 return None;
