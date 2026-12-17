@@ -506,6 +506,18 @@ impl Heap {
         }
     }
 
+    /// One newly published slot in a fresh object or appended suffix.
+    /// The source remains owned. Even repeated aliases have no displaced
+    /// edge to carry here. Resolve each occurrence before asking Coil,
+    /// keeping shared increments and immortal handling in the primitive.
+    #[inline]
+    fn rc_publish_fresh(&self, incoming: Option<Object>) {
+        let actions = TaggedTransfer::actions(None, incoming, false);
+        if actions & 1 != 0 && let Some(o) = incoming {
+            self.rc_inc_obj(o);
+        }
+    }
+
     /// The words appended to array `a` from element `from` on gain an
     /// owner each, as a [`Self::rc_before`] / [`Self::rc_after`] diff around
     /// the append would count them, without walking the elements that were
@@ -520,12 +532,12 @@ impl Heap {
         if k > 1 {
             for i in (from * k).min(words.len())..words.len() {
                 if ObjArray::lane_pointer(words, k, mask, i) {
-                    self.rc_inc_word(words[i], common::WORD_POINTER);
+                    self.rc_publish_fresh(self.rc_object_of_kind(words[i], common::WORD_POINTER));
                 }
             }
         } else {
             for &v in words.get(from..).unwrap_or(&[]) {
-                self.rc_inc_word(v, kind);
+                self.rc_publish_fresh(self.rc_object_of_kind(v, kind));
             }
         }
     }
@@ -990,12 +1002,12 @@ impl Heap {
         struct Inc<'a>(&'a Heap);
         impl SlotVisitor for Inc<'_> {
             fn word(&mut self, v: &Value, kind: u8) {
-                self.0.rc_inc_word(*v, kind);
+                self.0.rc_publish_fresh(self.0.rc_object_of_kind(*v, kind));
             }
 
             fn member(&mut self, m: &Member) {
                 if let Member::Object(o) = m {
-                    self.0.rc_inc_obj(*o);
+                    self.0.rc_publish_fresh(Some(*o));
                 }
             }
         }
