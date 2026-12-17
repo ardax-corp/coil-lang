@@ -2049,6 +2049,29 @@ pub unsafe extern "C" fn coil_native_lane_push_wide(ctx: *mut NativeCtx, addr: u
     addr
 }
 
+/// Statically folded Coil actions for an inline counted field store.
+/// The backend still owns validation and the actual frame handoff.
+pub struct FieldTransfer {
+    pub acquire: bool,
+    pub retire: bool,
+    pub discharge: bool,
+}
+
+pub fn field_transfer<T: PartialEq>(value: T, owned: Option<T>) -> FieldTransfer {
+    const TABLE: &[u8; 3] = include_bytes!(concat!(env!("OUT_DIR"), "/field_transfers.bin"));
+    let facts = match owned {
+        None => 0,
+        Some(frame) if frame == value => 2,
+        Some(_) => 1,
+    };
+    let plan = TABLE[facts];
+    FieldTransfer { acquire: plan & 1 != 0, retire: plan & 2 != 0, discharge: plan & 4 != 0 }
+}
+
+// Outside the u32 range used by normal coverage probes.
+pub const FIELD_ROUTE_CHECK: bool = cfg!(feature = "map-route-check");
+pub const FIELD_ROUTE_BASE: i64 = 1 << 32;
+
 /// `SetField` of slot `index` on an instance with slots; return `value`.
 /// Anything else: bail.
 ///
@@ -2702,6 +2725,11 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_probe(ctx: *mut NativeCtx, id: u64) -> u64 {
+    #[cfg(feature = "map-route-check")]
+    if id >= FIELD_ROUTE_BASE as u64 {
+        eprintln!("map-inline coil {}", id - FIELD_ROUTE_BASE as u64);
+        return 0;
+    }
     // SAFETY: when set, `probes` is the live runtime's.
     if let Some(n) = unsafe { (*ctx).probes.as_mut() }.and_then(|p| p.get_mut(id as usize)) {
         *n = n.wrapping_add(1);

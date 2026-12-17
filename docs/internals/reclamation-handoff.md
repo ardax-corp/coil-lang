@@ -208,3 +208,32 @@ buffer until normal typed destruction returns it to its allocator.
 Shared, traced or cross-heap edges, uncertain layouts and other
 representations retain the original element walk. No program strategy
 entry or archive field is added.
+
+## Map key retention during compaction
+
+The standard library's `HashMap.remove` decides when to compact. A
+tombstone changes the index only. Until there are more than eight dead
+slots and more dead than live slots, both backing vectors retain their
+entries. Coil copies live slots in insertion order, replaces both vectors,
+then asks the host to renumber the numeric index. Other owners can keep
+an old vector and its entries live after replacement.
+
+For a checked pointer field holding a live local vector, the helper
+validates both backings and the instance before asking the existing
+tagged transfer table for acquire, carry and retire actions. It reserves
+pending retirement space before acquiring. Unproven owners, initial
+stores and non-vector fields retain their existing handling.
+
+Inline counted field stores have a different proof. The compiler knows
+whether the frame supplies the very register being stored. The machine
+build folds `field_transfer.coil` for borrowed, directly owned and
+independently owned values. Native and Wasm emit the resulting operations
+while keeping their own pointer checks, count primitives and frame alias
+handling. The schedule is consumed at code generation and adds no archive
+fields.
+
+Run `scripts/check_map_retention.sh <standard-library-source-root>` for
+native, MIR and both WASI modes. Use `PROFILE=release` to exercise native
+inline emission. The opt-in probe counts the four held and four scalar
+tagged lanes plus both field replacements between the tenth removal and
+renumbering. These counts describe only that interval in the fixture.

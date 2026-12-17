@@ -37,6 +37,7 @@ fn main() {
     string_intern();
     string_release();
     tagged_transfers();
+    field_transfers();
     park_transfers();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
@@ -102,6 +103,24 @@ fn main() {
 
 // Compile each scalar row once on the build host, including cross builds.
 // A bad policy must fail the build before any executable can use it.
+fn field_transfers() {
+    println!("cargo:rerun-if-changed=src/memory/counting/field_transfer.coil");
+    let source = include_str!("src/memory/counting/field_transfer.coil");
+    let table: [u8; 3] = std::array::from_fn(|i| {
+        let frame = i64::from(i != 0);
+        let direct = i64::from(i == 2);
+        let plan = compiler::bootstrap_int_constant(source, &[("FRAME", frame), ("DIRECT", direct)], "PLAN")
+            .expect("fold inline field transfer");
+        assert!((0..8).contains(&plan));
+        assert_eq!(plan & 2, 2);
+        assert_eq!((plan & 1) + direct, 1);
+        assert_eq!((plan >> 2) + direct, frame);
+        plan as u8
+    });
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("field_transfers.bin"), table).unwrap();
+}
+
 fn tagged_transfers() {
     println!("cargo:rerun-if-changed=src/memory/counting/tagged_transfer.coil");
     let source = include_str!("src/memory/counting/tagged_transfer.coil");

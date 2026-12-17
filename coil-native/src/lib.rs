@@ -9385,9 +9385,22 @@ impl<'a> Lower<'a> {
                     if counted_inline(vt) {
                         let old = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
-                        // An owned store moves the frame's owner in.
-                        self.owned_moves_in(f, v, *value, *owned);
-                        self.emit_hook(RELEASE, old);
+                        let plan = machine::native::field_transfer(*value, *owned);
+                        if plan.discharge {
+                            // The distinct frame register can alias the stored
+                            // value at runtime. Preserve the fused handoff.
+                            self.owned_moves_in(f, v, *value, *owned);
+                        } else if plan.acquire {
+                            self.emit_hook(RETAIN, v);
+                        }
+                        if plan.retire {
+                            self.emit_hook(RELEASE, old);
+                        }
+                        if machine::native::FIELD_ROUTE_CHECK {
+                            let id = self.b.ins().iconst(types::I64, machine::native::FIELD_ROUTE_BASE + i64::from(*index));
+                            let cx = self.cx();
+                            self.b.ins().call(self.probe, &[cx, id]);
+                        }
                     } else {
                         self.b.ins().store(MemFlagsData::trusted(), v, at, 0);
                     }

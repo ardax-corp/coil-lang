@@ -408,6 +408,29 @@ impl Heap {
             Some(k) => k,
         };
         let old = inst.as_ref().storage.as_slice()[slot];
+        // Map compaction publishes replacement vectors through ordinary
+        // pointer fields. The instance and both words stay live through
+        // this store. Only replace existing live local backing vectors.
+        // Initialization and unproven words keep the original path.
+        #[cfg(feature = "map-route-check")]
+        let watch = inst.as_ref().slot_len() == 3 && slot > 0 && old.heap_addr() & !1 != 0;
+        if kind == common::WORD_POINTER && old.heap_addr() & !1 != 0 && self.rc_frees() && !self.counting.resources_only
+            && let Some(plan) = TaggedTransfer::prepare_field(self, *inst, old, value)
+        {
+            #[cfg(feature = "map-route-check")]
+            if watch {
+                eprintln!("map-field coil {slot} {} {}", plan.acquire.is_some(), plan.retire.is_some());
+            }
+            plan.publish(self, || {
+                inst.as_mut().set_slot(slot, value);
+                true
+            });
+            return;
+        }
+        #[cfg(feature = "map-route-check")]
+        if watch {
+            eprintln!("map-field host {slot}");
+        }
         inst.as_mut().set_slot(slot, value);
         self.rc_inc_word(value, kind);
         self.rc_dec_word(old, kind);
@@ -610,6 +633,8 @@ impl Heap {
         // of pending zero crossings even for shared and dynamic owners.
         let new = self.rc_lane_words(o, index);
         let actions = TaggedTransfer::steps(!old.is_empty(), !new.is_empty(), false);
+        #[cfg(feature = "map-route-check")]
+        eprintln!("map-lane coil {actions}");
         if actions & 2 != 0 {
             for a in old {
                 // SAFETY: the snapshot holds each edge until its retirement.
@@ -1799,6 +1824,16 @@ impl TaggedTransfer {
         !o.is_xheap() && !o.is_traced() && (1..COUNT_IMMORTAL - 1).contains(&o.rc_count())
     }
 
+    #[inline]
+    fn prepare_field(heap: &Heap, holder: RefInstance, old: Value, new: Value) -> Option<Self> {
+        if !Self::local(heap, Object::Instance(holder)) {
+            return None;
+        }
+        let outgoing @ Object::Array(_) = Self::word_owner(heap, old)? else { return None };
+        let incoming @ Object::Array(_) = (if old == new { outgoing } else { Self::word_owner(heap, new)? }) else { return None };
+        Some(Self::plan(heap, Some(outgoing), Some(incoming)))
+    }
+
     // Both words are live through publication: the slot owns the old
     // edge and the caller holds the incoming one. Preserve niche bits in
     // the store even when the two words name the same object.
@@ -2469,6 +2504,40 @@ mod tests {
         heap.rc_drop(dst);
         assert_eq!(s.rc_count(), 1);
         heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn map_field_handoff_carries_or_replaces_one_backing_with_no_early_retirement() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        heap.set_class_word_kinds(vec![Box::default(), Box::default(), vec![common::WORD_POINTER].into()].into());
+        let (a, _) = heap.alloc(ObjArray::new(vec![]), Object::Array);
+        let (b, _) = heap.alloc(ObjArray::new(vec![]), Object::Array);
+        b.rc_inc();
+        let old = Value::from(a.addr());
+        let next = Value::from(b.addr());
+        let (holder, mut field) = heap.alloc(ObjInstance::with_slots(1, vec![old]), Object::Instance);
+        holder.rc_inc();
+        let plan = TaggedTransfer::prepare_field(&heap, field, old, next).unwrap();
+        assert!(!plan.publish(&heap, || {
+            assert_eq!(field.as_ref().slots()[0], old);
+            assert_eq!((a.rc_count(), b.rc_count()), (1, 2));
+            false
+        }));
+        assert_eq!((a.rc_count(), b.rc_count()), (1, 1));
+        assert!(heap.counting.pending.borrow().is_empty());
+        let carry = TaggedTransfer::prepare_field(&heap, field, old, old).unwrap();
+        assert!(carry.acquire.is_none() && carry.retire.is_none());
+        assert!(TaggedTransfer::prepare_field(&heap, field, old, Value::default()).is_none());
+        heap.rc_set_instance_slot(&mut field, 0, old);
+        heap.rc_set_instance_slot(&mut field, 0, next);
+        assert_eq!(field.as_ref().slots()[0], next);
+        assert_eq!((a.rc_count(), b.rc_count()), (0, 2));
+        assert_eq!(*heap.counting.pending.borrow(), [a.addr()]);
+        assert_eq!(heap.rc_release_pending(), 1);
+        heap.rc_drop(next);
+        heap.rc_drop(Value::from(holder.addr()));
         assert_eq!(heap.live_object_count(), 0);
     }
 

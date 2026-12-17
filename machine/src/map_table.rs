@@ -411,6 +411,8 @@ pub fn host_map_remove(heap: &mut Heap, args: &[Value]) -> Value {
     let Some((ix, _)) = table_mut(&tg) else {
         return Value::from(false);
     };
+    #[cfg(feature = "map-route-check")]
+    eprintln!("map-index remove");
     ix[HEADER + c] = Value::from(TOMB_CELL as i64);
     ix[HEADER + cap + s as usize] = Value::from(TOMB);
     ix[2] = Value::from(ix[2].as_int() - 1);
@@ -427,6 +429,8 @@ pub fn host_map_compact(heap: &mut Heap, args: &[Value]) -> Value {
     let Some((ix, cap)) = table_mut(&tg) else {
         return Value::from(-1i64);
     };
+    #[cfg(feature = "map-route-check")]
+    eprintln!("map-index compact {}", ix[2].as_int());
     rebuild(ix, cap, cap, true);
     let n = ix[2].as_int();
     heap.account_array(tg.as_mut());
