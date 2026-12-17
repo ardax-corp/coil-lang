@@ -2809,7 +2809,8 @@ pub unsafe extern "C" fn coil_native_array_push(ctx: *mut NativeCtx, addr: u64, 
     if heap.rc_counting() {
         let kind = gc.as_ref().elem_kind();
         // The helper borrows its input. The caller still discharges the
-        // frame owner after success. Keep generic words on normal lookup.
+        // frame owner after success. A generic store can widen packed
+        // storage, so classify it only after the push.
         if kind == common::WORD_POINTER {
             let plan = push_transfer((), None);
             if plan.acquire {
@@ -2817,11 +2818,9 @@ pub unsafe extern "C" fn coil_native_array_push(ctx: *mut NativeCtx, addr: u64, 
             }
             #[cfg(feature = "push-route-check")]
             eprintln!("word-push coil helper {}", u8::from(plan.acquire));
+        } else if kind == common::WORD_UNKNOWN {
+            heap.rc_append_unknown(gc.as_ref(), common::Value::from(value));
         } else {
-            #[cfg(feature = "push-route-check")]
-            if kind == common::WORD_UNKNOWN {
-                eprintln!("word-push rust generic");
-            }
             heap.rc_inc_word(common::Value::from(value), kind);
         }
     }

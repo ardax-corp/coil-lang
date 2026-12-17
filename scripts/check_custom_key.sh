@@ -38,6 +38,14 @@ check() {
     output=$("$@" 2>"$tmp/log") || { cat "$tmp/log" >&2; return 1; }
     [[ $output = "15 1112 1 5 19" ]]
     check_trace "$engine" "$require_inline" "$tmp/log"
+    local inline=0
+    if [[ $engine = native ]]; then inline=1; fi
+    awk -v inline="$inline" -v expected="$output" -f scripts/check_format_push.awk "$tmp/log"
+    if [[ $engine = mir ]]; then
+        # Preserve the output and all key events, lose one byte decision.
+        awk '/^generic-push / && !seen++ { next } { print }' "$tmp/log" >"$tmp/missing"
+        if awk -v expected="$output" -f scripts/check_format_push.awk "$tmp/missing"; then exit 1; fi
+    fi
 }
 
 # A successful checksum alone must never be accepted as route evidence.

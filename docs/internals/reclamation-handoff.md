@@ -279,6 +279,14 @@ edge before the caller discharges its own owner. Generic lookups, packed
 storage, allocation, tag checks and shared counts retain their existing
 host contracts.
 
+For a generic append, the helper checks storage after the write. A
+packed byte has no child. A write can widen that storage to words, so
+the helper resolves an untyped word through the live slot lookup before
+using the folded tagged transfer with no outgoing edge. Each borrowed
+alias adds an edge. No frame owner moves. The route tests check the
+decimal digits and spaces emitted by formatting separately from map
+owners. Native code can write packed bytes inline when capacity permits.
+
 Run `PROFILE=release scripts/check_custom_key.sh <standard-library-source-root>`.
 The first fixture isolates the two key appends with scalar values. The
 second records the same keys followed by boxed value operations. The

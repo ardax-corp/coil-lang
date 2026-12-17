@@ -830,6 +830,26 @@ impl Heap {
         }
     }
 
+    /// A borrowed append has no outgoing edge and cannot move a frame
+    /// owner. Packed bytes cannot own children. For a widened array or
+    /// untyped words, resolve the actual live slot (including niche bits)
+    /// before consulting the same folded Coil table as boxed appends.
+    #[inline]
+    pub(crate) fn rc_append_unknown(&self, array: &ObjArray, word: Value) {
+        let packed = array.is_packed();
+        let incoming = if packed { None } else { self.rc_object(word) };
+        let actions = TaggedTransfer::actions(None, incoming, false);
+        if actions & 1 != 0 && let Some(o) = incoming {
+            self.rc_inc_obj(o);
+        }
+        #[cfg(feature = "push-route-check")]
+        if packed {
+            eprintln!("generic-push coil byte {actions} {}", word.bits());
+        } else {
+            eprintln!("generic-push coil word {actions}");
+        }
+    }
+
     /// Account for an already committed single-word container store.
     /// Generic words need the normal host lookup, including foreign and
     /// immortal cases. Only a live local edge may carry without touching
@@ -2557,6 +2577,40 @@ mod tests {
         assert_eq!(heap.rc_release_pending(), 1);
         heap.rc_drop(next);
         heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn generic_append_checks_storage_after_widening_and_counts_each_alias() {
+        use crate::native::{NativeCtx, coil_native_array_push};
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (child, _) = heap.alloc(ObjString::from("live"), Object::String);
+        child.rc_inc();
+        let (holder, array) = heap.alloc(ObjArray::from_bytes(vec![]), Object::Array);
+        holder.rc_inc();
+        let push = |heap: &mut Heap, value: u64| {
+            // SAFETY: the local array and the borrowed child stay live.
+            unsafe {
+                let mut ctx = NativeCtx::with_heap(0, heap);
+                assert_eq!(coil_native_array_push(&mut ctx, holder.addr(), value), holder.addr());
+                assert_eq!(ctx.bail, 0);
+            }
+        };
+        push(&mut heap, 255);
+        assert_eq!(array.as_ref().bytes(), Some(&[255][..]));
+        assert_eq!(child.rc_count(), 1);
+        push(&mut heap, child.addr() | 1);
+        assert_eq!(array.as_ref().words().unwrap()[1].bits(), child.addr() | 1);
+        assert_eq!(child.rc_count(), 2);
+        push(&mut heap, 0);
+        push(&mut heap, 257);
+        assert_eq!(child.rc_count(), 2);
+        push(&mut heap, child.addr());
+        assert_eq!(child.rc_count(), 3);
+        heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(child.rc_count(), 1);
+        heap.rc_drop(Value::from(child.addr()));
         assert_eq!(heap.live_object_count(), 0);
     }
 

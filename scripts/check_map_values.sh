@@ -40,6 +40,9 @@ check() {
             grep -Eq '^native: [1-9][0-9]* compiled, .* 0 refused$' "$tmp/log"
             if [[ $engine = cached ]]; then grep -qx 'native: code from the cache' "$tmp/log"; fi ;;
     esac
+    local inline=0
+    case $engine in native|cached) inline=1 ;; esac
+    awk -v inline="$inline" -v expected="$expected" -f scripts/check_format_push.awk "$tmp/log"
     printf '%s %s ' "$shape" "$engine"
     trace "$want" "$tmp/log" || { cat "$tmp/log" >&2; return 1; }
 }
