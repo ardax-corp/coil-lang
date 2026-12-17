@@ -202,6 +202,55 @@ for mode in interp compiled; do
   [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
   [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   echo "ok   pressure_chain ($mode)"
+  # Expand independent live owners in the caller and the polling child.
+  # Each individual spill must exceed the v1 generation slot.
+  if [[ $mode == compiled ]]; then
+    out=wide_spill
+    {
+      sed '/^fn group/,$d' "$root/scripts/wasm_active_census.coil"
+      for body in wide main; do
+        if [[ $body == main ]]; then echo '#[allocator(MarkSweep, gc_threshold = 8192)]'; fi
+        echo "fn $body() {"
+        for i in {1..40}; do
+          echo "let owner$i = new Item($i, 2, 3, 4, 5); let w$i = weak(owner$i);"
+        done
+        if [[ $body == main ]]; then
+          echo 'wide();'
+        else
+          echo 'let lost = expired(21); let i = 0;'
+          echo 'while i < 500 { saved = Some(new Item(i, 2, 3, 4, 5)); i += 1; }'
+          echo 'let _ = set_auto_collect(false); let _ = println(format("%i", read(lost)));'
+        fi
+        echo 'let dead = expired(23); collect(); let sum = 0;'
+        for i in {1..40}; do
+          echo "sum += owner$i.n + read(w$i);"
+        done
+        echo 'let _ = println(format("%i %i", read(dead), sum)); }'
+      done
+    } >"$out.coil"
+    for level in 0 2; do
+      COIL_WASM_CODEGEN=1 "$coil" package -O"$level" --fold-calls off \
+        --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+        -o "$out.wasm" "$out.coil" 2>"$out.package.log" || {
+          cat "$out.package.log" >&2; exit 1
+        }
+      grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+      actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+      [[ $actual == $'0\n0 1640\n0 1640' ]]
+      main=$(awk '/^coil roots: wasi compiled main / {split($6,a,"=");print a[2]}' "$out.trace")
+      total=$(awk '/^coil roots: wasi compiled chain frames=2 / {split($7,a,"=");print a[2]}' "$out.trace")
+      [[ $main -gt 555 && $((total-main)) -gt 555 ]]
+      grep -q "^coil roots: wasi compiled pressure frames=2 words=$total$" "$out.trace"
+      grep -q '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.trace"
+      [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") -ge 3 ]]
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=$total node_run "$out.wasm") == "$actual" ]]
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm") == $'21\n23 1640\n0 1640' ]]
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=512 COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.low") == $'21\n23 1640\n23 1640' ]]
+      [[ $(grep -c '^coil roots: gc complete' "$out.low") == 0 ]]
+      echo "ok   wide_spill (compiled, O$level)"
+    done
+  fi
+
 
   # Each caller owns a live object across a pressure poll and a later
   # explicit collection. The combined spill exceeds the v1 frame scratch.
