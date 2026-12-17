@@ -10,7 +10,6 @@ default = []
 rc-check = []
 
 [dependencies]
-smallvec = "1"
 stacker = "0.1.25"
 common = { path = "../common" }
 coil-simd = { path = "../coil-simd" }

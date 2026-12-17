@@ -238,11 +238,6 @@ pub struct ProductSlots {
 /// The [`ProductSlots`] of this build.
 #[must_use]
 pub fn product_slots() -> ProductSlots {
-    static PROBED: std::sync::OnceLock<ProductSlots> = std::sync::OnceLock::new();
-    *PROBED.get_or_init(probe_product_slots)
-}
-
-fn probe_product_slots() -> ProductSlots {
     let data = std::mem::offset_of!(GcData<ObjInstance>, data);
     let header = GcHeader::new();
     let inline = ObjInstance::with_type_id_and_fields(1, 2);

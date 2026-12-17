@@ -49,6 +49,18 @@ use machine::native::{
     NativeEntry, NativeEntryFn, NativeSite, NO_SITE, TRAP_DIV_ZERO, TRAP_HELPER, TRAP_OVERFLOW, TRAP_SHIFT, TRAP_STACK,
 };
 
+// Probing creates representative objects. All lowering workers use
+// the same layout for this build, so probe once per compiler process.
+fn array_slots() -> machine::native::ArraySlots {
+    static SLOTS: std::sync::OnceLock<machine::native::ArraySlots> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(machine::native::array_slots)
+}
+
+fn product_slots() -> machine::native::ProductSlots {
+    static SLOTS: std::sync::OnceLock<machine::native::ProductSlots> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(machine::native::product_slots)
+}
+
 /// `NativeCtx::gc_epoch` before a call in which code may run
 /// ([`Lower::epoch_mark`]).
 struct Epoch(cranelift_codegen::ir::Value);
@@ -4310,8 +4322,8 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
         (common::MAP_LIVE_ID, 2) => Some(MapOp::Live),
         (common::MAP_PROBE_ID, 3) => Some(MapOp::Probe),
         (common::MAP_FIND_ID, 5) => mode(4).map(|key| MapOp::Find { key }),
-        (common::MAP_UPSERT_ID, 5) if machine::native::array_slots().inline_push => mode(4).map(|key| MapOp::Upsert { key }),
-        (common::MAP_PUT_ID, 7) if machine::native::array_slots().inline_push => {
+        (common::MAP_UPSERT_ID, 5) if array_slots().inline_push => mode(4).map(|key| MapOp::Upsert { key }),
+        (common::MAP_PUT_ID, 7) if array_slots().inline_push => {
             let key = mode(4)?;
             let object = match const_i64(f, args[5])? {
                 common::WORD_MODE_NUMBER => false,
@@ -6380,7 +6392,7 @@ impl<'a> Lower<'a> {
     /// every lane `lo .. hi` stores in them, or branch to `fail`. Their
     /// bytes go into [`Self::lane_bytes`].
     fn bytes_store_guard(&mut self, f: &MirFunc, stores: &[(ValueId, ValueId, u8, compiler::native_mir::VecExpr)], lo: cranelift_codegen::ir::Value, hi: cranelift_codegen::ir::Value, fail: Block) {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         for (array, off, _, _) in stores {
             let a = self.get(f, *array);
@@ -6643,7 +6655,7 @@ impl<'a> Lower<'a> {
         if !words_ok && !bytes_ok {
             return Ok(false);
         }
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let lo = self.get(f, *from);
         let lo = self.coerce(lo, types::I64);
@@ -6737,7 +6749,7 @@ impl<'a> Lower<'a> {
         rt: Block,
         exit: Block,
     ) {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let float = !bytes && Self::lane_is_float(value);
         let vty = if float { types::F64X2 } else { types::I64X2 };
@@ -8076,7 +8088,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let in_place = machine::native::array_slots().inline_view;
+        let in_place = array_slots().inline_view;
         let preds = f.preds();
         let gc = self.body_index.is_some_and(|i| self.plan.may_gc.contains(&i));
         let LoopFacts { blocks, gc_headers: headers, indexed: in_loop, refills } = loop_facts(f, &preds, gc, !self.views.is_empty());
@@ -8162,7 +8174,7 @@ impl<'a> Lower<'a> {
         // Loops checked once on the way in ([`GuardLoop`]): an edge into
         // the header goes to a block that runs the check and picks the
         // loop or its copy with no per-access checks.
-        let guards = if machine::native::array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles) } else { Vec::new() };
+        let guards = if array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
         let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[g.header.index()]).collect();
         let cx_blocks = BlockCx { preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
@@ -8330,7 +8342,7 @@ impl<'a> Lower<'a> {
             _ => &[],
         };
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
-        let segments = if machine::native::array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
+        let segments = if array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
         let mut ii = 0;
         while ii < blk.insts.len() {
@@ -8920,7 +8932,7 @@ impl<'a> Lower<'a> {
                 self.set_word(f, *dest, w);
                 self.view_of(f, *dest);
             }
-            MirInst::Index { dest, array, index, .. } if self.singles.loads.contains_key(dest) && machine::native::array_slots().inline_view => {
+            MirInst::Index { dest, array, index, .. } if self.singles.loads.contains_key(dest) && array_slots().inline_view => {
                 self.single_index(f, *dest, *array, *index);
             }
             MirInst::Index { dest, array, index, .. } => {
@@ -8944,7 +8956,7 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(helper);
                 }
                 // A number element of an `f32` array, in its singles view.
-                if ty_of(f, *dest) == MirTy::F64 && machine::native::array_slots().inline_view {
+                if ty_of(f, *dest) == MirTy::F64 && array_slots().inline_view {
                     let (sfast, helper) = self.in_singles_view(*array, i);
                     self.b.switch_to_block(sfast);
                     let at = self.b.block_params(sfast)[0];
@@ -9043,7 +9055,7 @@ impl<'a> Lower<'a> {
             MirInst::StoreIndex { dest, array, index, value, .. }
                 if (self.singles.vars.contains(value) || self.singles.consts.contains_key(value))
                     && ty_of(f, *value) == MirTy::F64
-                    && machine::native::array_slots().inline_view =>
+                    && array_slots().inline_view =>
             {
                 self.single_store_index(f, *dest, *array, *index, *value);
             }
@@ -9108,7 +9120,7 @@ impl<'a> Lower<'a> {
                 // A byte into a byte array, in its byte view (a byte holds
                 // no object). Anything else takes the helper, which may
                 // move a byte array's storage to words.
-                let helper = if machine::native::array_slots().inline_view && vt == MirTy::F64 {
+                let helper = if array_slots().inline_view && vt == MirTy::F64 {
                     // A double that is exactly a single, into an `f32` array
                     // in its singles view.
                     let (sin, helper) = self.in_singles_view(*array, i);
@@ -9133,7 +9145,7 @@ impl<'a> Lower<'a> {
                     self.b.ins().store(MemFlagsData::trusted(), s, at, 0);
                     self.b.ins().jump(join, &[]);
                     helper
-                } else if machine::native::array_slots().inline_view && vt == MirTy::I64 {
+                } else if array_slots().inline_view && vt == MirTy::I64 {
                     let (bin, helper) = self.in_byte_view(*array, i);
                     self.b.switch_to_block(bin);
                     let bstore = self.b.create_block();
@@ -9185,7 +9197,7 @@ impl<'a> Lower<'a> {
                 // owner, the old one loses one (reference-count plan step 6).
                 // A number field's old and new words are numbers (`scalar`).
                 let inline = counted_inline(vt) || *scalar || matches!(vt, MirTy::F64 | MirTy::Bool);
-                if machine::native::product_slots().inline_stores && inline {
+                if product_slots().inline_stores && inline {
                     // In place when the object is an instance.
                     let (fast, slow) = self.field_slot(*object, o, *index, true);
                     self.b.switch_to_block(fast);
@@ -9399,7 +9411,7 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *array);
                 let v = self.get(f, *value);
                 let v = self.coerce(v, types::I64);
-                let l = machine::native::array_slots();
+                let l = array_slots();
                 // An owned push hands the array the frame's owner of the
                 // word: the helper counts it, so the frame's goes after it.
                 let moved = owned.filter(|_| counted_inline(ty_of(f, *value)));
@@ -11135,7 +11147,7 @@ impl<'a> Lower<'a> {
     /// in-place paths ([`Self::payload_views`]).
     fn enum_tag_word(&mut self, o: cranelift_codegen::ir::Value, view: Option<(Variable, Variable)>) -> cranelift_codegen::ir::Value {
         let o = self.coerce(o, types::I64);
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (kind, storage, inline, spill_test, spill, slow, done) = (
             self.b.create_block(),
@@ -11197,7 +11209,7 @@ impl<'a> Lower<'a> {
     /// bails when `o` is not an enum.
     fn enum_tag(&mut self, o: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
         let o = self.coerce(o, types::I64);
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (kind, read, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.append_block_param(done, types::I64);
@@ -11290,7 +11302,7 @@ impl<'a> Lower<'a> {
         let Some(&vars) = self.views.get(&v) else {
             return;
         };
-        if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && machine::native::array_slots().inline_view {
+        if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && array_slots().inline_view {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);
             let [st, p, words, bytes, singles] = self.inline_view(a);
@@ -11308,7 +11320,7 @@ impl<'a> Lower<'a> {
         // array, and the test's blocks before its loop cost the loop
         // registers (#3290, as #3115). The two ways meet in the state word
         // alone, the pointer and length read from the view slot after.
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let not_array = l.inline_view && ty_of(f, v) == MirTy::HeapRef && !(at_def && self.indexed.contains(&v));
         let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
         let r = if not_array {
@@ -11412,7 +11424,7 @@ impl<'a> Lower<'a> {
     /// or its singles ([`machine::VIEW_SINGLES`]), with the length in its
     /// kind's slot and `0` in the others; else state `0` and no length.
     fn inline_view(&mut self, a: cranelift_codegen::ir::Value) -> [cranelift_codegen::ir::Value; 5] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (kind_b, tag_b, words_b, bytes_test, bytes_b, join) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -11927,7 +11939,7 @@ impl<'a> Lower<'a> {
         let sw = self.coerce(sw, types::I64);
         // An array (a scan's byte array) is no string: known, no bytes,
         // without the call.
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let (kind_b, call_b) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(kind_b);
         self.b.set_cold_block(call_b);
@@ -12219,7 +12231,7 @@ impl<'a> Lower<'a> {
     /// lane kernel reads anything else).
     fn stream_bytes(&mut self, f: &MirFunc, s: ValueId) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
         let (p, n) = self.str_bytes(f, s);
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (arr, kind_b, tag_b, bytes_b, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         for _ in 0..3 {
@@ -12329,7 +12341,7 @@ impl<'a> Lower<'a> {
     /// current block, which is reached only when `a` is a non-null array
     /// holding words; anything else branches to `slow`.
     fn array_words(&mut self, a: cranelift_codegen::ir::Value, slow: Block) -> [cranelift_codegen::ir::Value; 3] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (kind_b, tag_b, words_b) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.ins().brif(a, kind_b, &[], slow, &[]);
@@ -12353,7 +12365,7 @@ impl<'a> Lower<'a> {
     /// field shares with another field is marked shared, which the caller
     /// tests next.
     fn vec_words(&mut self, a: cranelift_codegen::ir::Value, slow: Block) -> [cranelift_codegen::ir::Value; 3] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let words_b = self.b.create_block();
         let tag = self.b.ins().uload8(types::I64, t, a, l.data_at as i32);
@@ -12785,7 +12797,7 @@ impl<'a> Lower<'a> {
             }
             MapOp::Find { key } | MapOp::Upsert { key } | MapOp::Put { key, .. } => {
                 let upsert = !matches!(op, MapOp::Find { .. });
-                let l = machine::native::array_slots();
+                let l = array_slots();
                 // `map_put`: the map object's three fields, each a word
                 // array no other place shares (as `Cow`'s test reads the
                 // shared mark: a field holding another field's array is
@@ -13166,7 +13178,7 @@ impl<'a> Lower<'a> {
     /// jumps to the returned join block with its result.
     fn string_from_bytes_in_place(&mut self, f: &MirFunc, buf: ValueId, born: bool) -> Block {
         let t = MemFlagsData::trusted();
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let sa = machine::native::string_alloc();
         let b = self.get(f, buf);
         let b = self.coerce(b, types::I64);
@@ -13535,7 +13547,7 @@ impl<'a> Lower<'a> {
         index: u32,
         store: bool,
     ) -> (Block, Block, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)) {
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (fast, slow) = (self.b.create_block(), self.b.create_block());
         self.b.append_block_param(fast, types::I64);
@@ -13954,7 +13966,7 @@ impl<'a> Lower<'a> {
                         let check = self.b.create_block();
                         self.b.ins().brif(hit, check, &[], en, &[]);
                         self.b.switch_to_block(check);
-                        let l = machine::native::product_slots();
+                        let l = product_slots();
                         if l.inline_stores && payloads.len() <= machine::ENUM_INLINE_ARITY {
                             if let Some((vp, vn)) = view {
                                 let o = self.coerce(s, types::I64);
