@@ -265,6 +265,52 @@ mod tests {
     }
 
     #[test]
+    fn byte_owner_survives_the_last_pool_class_and_the_first_large_buffer() {
+        let code = Arc::new(unsafe {
+            NativeCode::new(vec![], vec![]).with_interpreted_strategy(hook, |name| match name {
+                "mem_slab::alloc_bytes" => Some(1),
+                "mem_slab::realloc_bytes" => Some(2),
+                "mem_slab::free_bytes" => Some(3),
+                _ => None,
+            })
+        });
+        let pool = Binding::new(&code).pool().unwrap();
+        let weak = Arc::downgrade(&pool);
+        let layout = |n| Layout::from_size_align(n, 8).unwrap();
+        let alloc = |n| ByteAllocator::allocate_in(layout(n), || Some(pool.clone())).unwrap().cast::<u8>();
+        // Two full buffers may coexist, but only one spare can wait.
+        let a = alloc(32768);
+        let b = alloc(32768);
+        assert_ne!(a, b);
+        assert_eq!(a.as_ptr().align_offset(8), 0);
+        // SAFETY: each resize uses the current layout and only the returned
+        // pointer remains live. Both sentinel bytes fit the smallest buffer.
+        unsafe {
+            a.as_ptr().write_bytes(0x55, 32768);
+            ByteAllocator.deallocate(a, layout(32768));
+            ByteAllocator.deallocate(b, layout(32768));
+            let first = alloc(32761);
+            assert_eq!(first, a);
+            first.as_ptr().write(3);
+            first.as_ptr().add(32759).write(7);
+            let grown = ByteAllocator.grow(first, layout(32761), layout(32769)).unwrap().cast::<u8>();
+            assert_eq!(grown.as_ptr().add(32759).read(), 7);
+            let back = ByteAllocator.shrink(grown, layout(32769), layout(32768)).unwrap().cast::<u8>();
+            assert_eq!(back, a);
+            let small = ByteAllocator.shrink(back, layout(32768), layout(32760)).unwrap().cast::<u8>();
+            assert_eq!(small.as_ptr().read(), 3);
+            assert_eq!(small.as_ptr().add(32759).read(), 7);
+            ByteAllocator.deallocate(small, layout(32760));
+        }
+        let wide = Layout::from_size_align(32768, 16).unwrap();
+        let p = ByteAllocator::allocate_in(wide, || panic!("over-aligned buffer must bypass pool")).unwrap();
+        // SAFETY: allocated above with exactly this layout.
+        unsafe { ByteAllocator.deallocate(p.cast(), wide) };
+        drop(pool);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn growing_fill_preserves_the_buffer_when_the_pool_declines_growth() {
         use crate::memory::{Heap, ObjArray, ObjString, Object};
         use common::Value;
