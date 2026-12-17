@@ -316,6 +316,46 @@ thread_local! {
     static NO_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Optional packaged-WASI helper. Use the ordinary host invocation even
+/// when the proof fails, so host dispatch, status and bail stay identical.
+///
+/// # Safety
+/// The package supplies its live mixed context, a null or complete spill
+/// of this sole frame in the package data, and its linked call record
+/// (null if the site has none). The caller has checked the Wasm budget
+/// and excluded mixed code before publishing a non-null spill.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_collect_main_v1(
+    ctx: *mut NativeCtx, pc: u64, layout: u64, words: *const u64, n: usize, record: *const u64,
+) -> u64 {
+    let id = common::host_native_id(common::GC_COLLECT_NATIVE).expect("gc_collect is a standard native");
+    // SAFETY: the same mixed-program entry contract as coil_native_defer_pc.
+    unsafe {
+        let invoke = || rt::coil_native_host(ctx, id as u64, layout, std::ptr::NonNull::<u64>::dangling().as_ptr(), 0);
+        let Some(e) = rt::entry_of(ctx, pc) else { return invoke() };
+        let c = &*ctx;
+        if words.is_null() || n == 0 || n > 512 || e.data == 0 || e.data as u64 != c.entry_data
+            || c.calls != record as u64 || (!record.is_null() && *record != 0)
+            || c.bail != 0 || c.park != 0 || !c.parked.is_null() || !c.resume.is_null()
+            || c.gen_homes != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)
+            || !native_ok() || crate::debug::active()
+        {
+            return invoke();
+        }
+        let body = &*(e.data as *const Body);
+        if body.native.is_none() || body.pc as u64 != pc || !body.mir.params.is_empty()
+            || n != body.mir.types.len() + body.mir.homes.len()
+        {
+            return invoke();
+        }
+        if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            eprintln!("coil roots: wasi compiled main words={n}");
+        }
+        machine::conservative::wasi::publish(ctx, e.data, std::slice::from_raw_parts(words, n), invoke)
+    }
+}
+
 /// Whether compiled code may run a call here: not past its stack budget
 /// ([`coil_native_interp_pc`]).
 #[inline(always)]

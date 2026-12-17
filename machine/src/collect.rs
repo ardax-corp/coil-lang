@@ -260,7 +260,7 @@ fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
 /// every word the program's code may hold ([`crate::conservative`]), sweep
 /// the traced objects left unmarked, then run the `drop`s of the counted
 /// (resource) objects they were the last owners of. Without a complete
-/// native scan or a certified WASI interpreter snapshot nothing is freed.
+/// native scan or a certified WASI frame snapshot nothing is freed.
 fn trace<H: GcHost + ?Sized>(h: &mut H) {
     // Native stack evidence and one-shot WASI evidence are disjoint.
     // A native coverage failure cannot borrow a WASI publication.

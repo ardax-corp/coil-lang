@@ -405,7 +405,7 @@ fn spill_registers() -> [u64; 12] {
     regs
 }
 
-/// One synchronous, argument-free interpreter collection. Never expose
+/// One synchronous, argument-free WASI collection. Never expose
 /// borrowed storage across a host call or reuse it for a later safepoint.
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 pub mod wasi {
@@ -428,7 +428,7 @@ pub mod wasi {
     }
 
     /// # Safety
-    /// The sole interpreter activation must publish all registers and
+    /// The sole activation must publish all registers and
     /// homes of its sole frame. Invoke only the matching gc_collect here.
     pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = Clear;

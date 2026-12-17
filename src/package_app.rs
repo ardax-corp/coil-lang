@@ -1184,7 +1184,8 @@ fn package_wasm(
     let compile = !link.no_aot && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0");
     add_native_mir(pipeline, &mut program, bodies, compile);
     let (runner_bytes, code) = if compile {
-        match coil_wasm::compile(&runner_bytes, &program.native_mir, pipeline.registered_strategy().is_some()) {
+        let trace_main = program.main.filter(|_| pipeline.memory() == common::MemoryStrategy::MarkSweep);
+        match coil_wasm::compile_for_main(&runner_bytes, &program.native_mir, pipeline.registered_strategy().is_some(), trace_main) {
             Ok(c) => {
                 if std::env::var_os("COIL_WASM_REFUSALS").is_some() {
                     for (name, why) in &c.refused {

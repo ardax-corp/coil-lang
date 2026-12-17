@@ -215,9 +215,22 @@ checks the context and entry against the running main, excluding other owners su
 coroutines, foreign callbacks and registered finalizers. This single-use copy supplies the
 conservative words to `discover_roots`. The explicit root snapshot must still succeed. The
 snapshot limit applies separately to both buffers. Missing or partial publication retains
-everything. Automatic safepoints, nested calls, mixed packages and compiled WASI still skip
-tracing. Compiled frames would have to publish live Wasm locals and operand temporaries
-across calls and transfer those roots to any parked continuation before unlinking.
+everything.
+
+A fully compiled WASI package can make the same publication in a parameterless
+`main` for built-in MarkSweep. The package compiler verifies the optional runner
+export `coil_wasi_collect_main_v1` and reserves up to 512 words per eligible site
+in package data. At this zero-argument instruction boundary no operand or phi
+temporary is live. The emitter checks the remaining Wasm stack budget and empty
+caller chain before copying every MIR local followed by the homes. The runner
+checks the linked site, entry identity, word count and unwind state before using
+the same driver gate. A compiled trace line counts words offered to that gate.
+Acceptance still requires the complete runtime snapshot and the driver checks.
+
+Older runners, mixed packages, nested calls, automatic safepoints and larger
+compiled frames retain everything at those sites. Supporting general calls
+requires publishing every caller's live words and transferring them to any
+parked continuation before unlinking.
 
 Stack coverage also requires a supported register spill and a known OS
 stack base. A failed base query retains everything for that thread's

@@ -2415,7 +2415,7 @@ impl GcHost for Driver<'_> {
     fn wasi_words(&self) -> Option<Vec<u64>> {
         // Only the main call of a fresh program has no embedding-owned
         // slots. Reject other contexts, parked owners and any possible
-        // callback work before trusting the interpreter's half of the proof.
+        // callback work before trusting the engine's half of the proof.
         let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
         let entry = self.program.native.lookup(self.program.main? as usize)?;
         let words = crate::conservative::wasi::take(*ctx, entry.data)?;

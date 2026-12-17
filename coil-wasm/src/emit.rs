@@ -20,6 +20,7 @@ use crate::module::FuncType;
 mod lanes;
 mod maps;
 
+pub const COLLECT_MAIN: &str = "coil_wasi_collect_main_v1";
 pub const WIDE_INDEX: &str = "coil_native_lane_index_wide";
 pub const WIDE_STORE: &str = "coil_native_lane_store_wide";
 pub const WIDE_PUSH: &str = "coil_native_lane_push_wide";
@@ -97,6 +98,8 @@ const MAX_BODY_BYTES: usize = 6_000_000;
 pub struct Env {
     /// Only built-in policies can use WASM's hard-coded nursery bump.
     pub custom_strategy: bool,
+    /// Packaged program's main entry and optional runner helper.
+    pub collect_main: Option<(u32, u32)>,
     pub helpers: HashMap<&'static str, u32>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
@@ -1440,6 +1443,53 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Spill the same complete word set as a parked frame. At the start
+    /// of a zero-argument instruction no operand survives between ops.
+    /// Scratch and phi temporaries die within an op or edge. Cached views
+    /// are invalidated just as at an ordinary host call.
+    fn collect_main(&mut self, layout: u8, site: u64) -> bool {
+        let Some((pc, helper)) = self.env.collect_main else { return false };
+        let n = self.park_words();
+        if self.pc != Some(pc) || !self.f.params.is_empty() || n == 0 || n > 512
+            || self.callees.iter().any(|c| c.func.is_none())
+        {
+            return false;
+        }
+        // Fixed, aligned scratch in this package's data, like an inline
+        // image. No shadow stack growth. Nested calls never write it.
+        let Some(end) = self.data.len().checked_add(n).and_then(|i| u32::try_from(i).ok())
+            .and_then(|i| i.checked_mul(8)).and_then(|bytes| self.env.data_at.checked_add(bytes))
+        else { return false };
+        let at = (end - n as u32 * 8) as i32;
+        self.data.resize(self.data.len() + n, 0);
+        self.c.i32_const(0).local_set(self.u0);
+        let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
+        self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
+        self.ctx();
+        self.c.i64_load(self.env.ctx_calls).i64_eqz().raw(enc::I32_AND).if_();
+        for (i, &local) in self.loc.iter().enumerate() {
+            self.c.i32_const(at).local_get(local).i64_store(i as u32 * 8);
+        }
+        if let Some((hp, _)) = self.homes {
+            self.c.i32_const(at).i32_const((self.loc.len() * 8) as i32).i32_add().local_get(hp);
+            self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
+        }
+        self.c.i32_const(at).local_set(self.u0).end();
+        self.push_call(site);
+        self.ctx();
+        self.c.i64_const(i64::from(pc)).i64_const(i64::from(layout)).local_get(self.u0).i32_const(n as i32);
+        if let (Some(p), Some(_)) = (&self.park, self.park_site) {
+            self.c.local_get(p.calls);
+        } else {
+            self.c.i32_const(0);
+        }
+        self.c.call(helper).local_set(self.t0);
+        self.drop_views();
+        self.pop_call();
+        self.check(site);
+        true
+    }
+
     fn inst(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
         let j = if k == 0 { self.park.as_ref().and_then(|p| p.site_of.get(&block).copied()) } else { None };
         let Some(j) = j else { return self.inst_op(block, k, inst) };
@@ -1755,7 +1805,12 @@ impl<'a> Lower<'a> {
                     self.map_op(op, *dest, *native_id, *layout, args, site);
                     return Ok(());
                 }
-                self.host_call(*native_id, *layout, args, site);
+                if !(args.is_empty() && dest_hi.is_none()
+                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
+                    && self.collect_main(*layout, site))
+                {
+                    self.host_call(*native_id, *layout, args, site);
+                }
                 self.c.local_get(self.t0);
                 self.set(*dest);
                 if let Some(h) = dest_hi {
