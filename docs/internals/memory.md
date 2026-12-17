@@ -501,6 +501,12 @@ every outgoing count to return before any dead slot is destroyed.
 `mem_slab::release_action` selects keep, release or defer for zero-count
 work. `mem_slab::cleanup_due` checks the pending queue before adding
 a deferred callback, preserving first-in order across temporary retains.
+At Counting scope exit, the same hook checks deferred entries against
+the parent-first scope batch. An object in both gets its turn in the
+scope batch only. Other deferred entries keep their relative order.
+This check finishes before any callback can collect. Storing a new
+owner during a callback keeps the object alive, and releasing that
+owner later cannot run an already claimed finalizer again.
 The runtime applies atomic decrements, clears weak handles and
 destroys typed payloads. Coil links the recycled
 slots into nursery (`free_young`) or old-space (`free`) lists. Heaps

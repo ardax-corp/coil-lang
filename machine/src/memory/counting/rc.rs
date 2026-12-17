@@ -798,12 +798,7 @@ impl Heap {
             match self.release_action(obj) {
                 0 => continue,
                 2 => {
-                    let due = self.slab_code().and_then(|code| code.strategy().cleanup_due)
-                        .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cleanup_due));
-                    let span = [self.counting.due.as_ptr() as u64, self.counting.due.len() as u64];
-                    // SAFETY: the trusted hook compares opaque words in the
-                    // borrowed queue. No object is dereferenced.
-                    if unsafe { due.call(std::ptr::null(), span.as_ptr() as u64, obj.addr()) } != 0 {
+                    if self.cleanup_due(&self.counting.due, obj.addr()) {
                         self.counting.due.push(obj.addr());
                     }
                     continue;
@@ -1299,6 +1294,30 @@ impl Heap {
         unsafe { self.rc_free(obj) };
     }
 
+    /// Ask Coil whether this callback still needs a turn outside `scheduled`.
+    fn cleanup_due(&self, scheduled: &[u64], candidate: u64) -> bool {
+        let due = self.slab_code().and_then(|code| code.strategy().cleanup_due)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cleanup_due));
+        let span = [scheduled.as_ptr() as u64, scheduled.len() as u64];
+        // SAFETY: the trusted hook compares opaque identities in a borrowed
+        // slice. It neither dereferences objects nor invokes callbacks.
+        unsafe { due.call(std::ptr::null(), span.as_ptr() as u64, candidate) != 0 }
+    }
+
+    /// Scope callbacks get their turn in parent-first order. Before one can
+    /// collect, exclude those turns from the deferred queue, preserving the
+    /// relative order of all other callbacks.
+    pub(crate) fn rc_scope_drops(&mut self, v: Value) -> Vec<Object> {
+        let drops = self.rc_doomed_drops(v);
+        if !drops.is_empty() && !self.counting.due.is_empty() {
+            let scheduled: Vec<_> = drops.iter().map(Object::addr).collect();
+            let mut due = self.take_rc_due();
+            due.retain(|&addr| self.cleanup_due(&scheduled, addr));
+            self.counting.due = due;
+        }
+        drops
+    }
+
     /// The objects whose `drop` is owed once `v` loses the owner a scope's
     /// end takes from it (a `FreeEarly` in a counting run, reference-count
     /// plan step 7): `v` when that is its last, and, breadth first (a parent's
@@ -1415,6 +1434,25 @@ impl<'a> WordKinds<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_finalizers_leave_other_deferred_turns_in_order() {
+        let mut heap = Heap::default();
+        heap.set_rc_counting(true);
+        heap.set_rc_frees(true);
+        heap.register_finalizer_type(7);
+        let [first, middle, last] = std::array::from_fn(|_| {
+            let (obj, _) = heap.alloc(ObjInstance::with_type_id_and_fields(7, 1), Object::Instance);
+            let value = Value::from(obj.addr());
+            heap.rc_retain(value);
+            heap.rc_drop(value);
+            obj.addr()
+        });
+        assert_eq!(heap.counting.due, [first, middle, last]);
+        let batch = heap.rc_scope_drops(Value::from(middle));
+        assert_eq!(batch.iter().map(Object::addr).collect::<Vec<_>>(), [middle]);
+        assert_eq!(heap.take_rc_due(), [first, last]);
+    }
 
     #[test]
     fn a_mutation_moves_the_owners_its_words_gained_and_lost() {
