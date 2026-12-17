@@ -52,6 +52,21 @@ for mode in interp compiled; do
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "$retained" ]]
   echo "ok   roots ($mode)"
 
+  out="caller.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_caller.coil" 2> "$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  if [[ $mode == compiled ]]; then
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+  fi
+  [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '1 1 11 0 11' ]]
+  [[ $(grep -c "^coil roots: wasi $mode caller words=" "$out.trace") == 1 ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 1 ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '1 0 11 23 11' ]]
+  echo "ok   caller ($mode)"
+
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
   for strategy in bump recycle; do
