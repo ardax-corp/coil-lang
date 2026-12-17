@@ -312,8 +312,10 @@ each other's objects instead of copying them. In place so far:
   worker statics still use the isolate copy path.
   For a tuple the published object must be shared and unpinned, have
   the product tag and a zero finalizer key, and store three to sixteen
-  words. Each word needs an explicit `WORD_SCALAR` kind. The first
-  four fit inline. Wider tuples own their entire spill buffer. The
+  words. Each word must have an explicit scalar stamp or a pointer
+  stamp resolving to a string under the same checks as a read-only
+  vector. The tuple keeps every string occurrence, including aliases.
+  The first four words fit inline. Wider tuples own their spill buffer. The
   transport count keeps the tuple and that buffer alive together.
   Only the source heap retires the buffer after the last owner goes.
   Rebinding a static replaces its slot and leaves the counted tuple

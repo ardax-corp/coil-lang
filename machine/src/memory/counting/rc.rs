@@ -2010,9 +2010,23 @@ impl Heap {
                 let len = payload.len();
                 if !tuple.is_tuple() || tuple.type_id != 0 || !(3..=common::PACKED_KIND_WORDS).contains(&len)
                     || (!payload.is_inline() && payload.spill_capacity() < len)
-                    || !(0..len).all(|i| common::packed_word_kind(payload.kinds(), i) == common::WORD_SCALAR)
                 {
                     return false;
+                }
+                // A tuple owns each stamped string occurrence just as a
+                // read-only vector does. Do not inspect scalar bits as edges.
+                let mut home = None;
+                for (i, &value) in payload.as_slice().iter().enumerate() {
+                    match common::packed_word_kind(payload.kinds(), i) {
+                        common::WORD_SCALAR => continue,
+                        common::WORD_POINTER => {
+                            let owner = home.get_or_insert_with(|| crate::memory::published_owner(o.addr()));
+                            if !owner.is_some_and(|id| self.fork_string_edge(id, value)) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
                 }
             }
             // The transport count pins a read-only array and its buffer.
@@ -2048,20 +2062,22 @@ impl Heap {
             return false;
         }
         let Some(home) = crate::memory::published_owner(root) else { return false };
-        words.iter().all(|&word| {
-            if crate::memory::published_owner(word.bits()) != Some(home) {
-                // A literal interned after publication lives in the process
-                // arena. Confirm provenance before reading its header. An
-                // immortal object on a worker heap lacks that lifetime.
-                return crate::frozen::contains(word.bits())
-                    && matches!(self.rc_object(word), Some(child @ Object::String(_))
-                        if child.addr() == word.bits() && child.rc_count() == COUNT_IMMORTAL
-                            && child.is_shared() && !child.is_pinned() && !child.is_traced());
-            }
-            matches!(self.rc_object(word), Some(child @ Object::String(_))
-                if child.addr() == word.bits() && child.is_xheap() && child.is_shared()
-                    && !child.is_pinned() && (1..COUNT_IMMORTAL - 1).contains(&child.rc_count()))
-        })
+        words.iter().all(|&word| self.fork_string_edge(home, word))
+    }
+
+    fn fork_string_edge(&self, home: crate::memory::HeapId, word: Value) -> bool {
+        if crate::memory::published_owner(word.bits()) != Some(home) {
+            // A literal interned after publication lives in the process
+            // arena. Confirm provenance before reading its header. An
+            // immortal object on a worker heap lacks that lifetime.
+            return crate::frozen::contains(word.bits())
+                && matches!(self.rc_object(word), Some(child @ Object::String(_))
+                    if child.addr() == word.bits() && child.rc_count() == COUNT_IMMORTAL
+                        && child.is_shared() && !child.is_pinned() && !child.is_traced());
+        }
+        matches!(self.rc_object(word), Some(child @ Object::String(_))
+            if child.addr() == word.bits() && child.is_xheap() && child.is_shared()
+                && !child.is_pinned() && (1..COUNT_IMMORTAL - 1).contains(&child.rc_count()))
     }
 }
 

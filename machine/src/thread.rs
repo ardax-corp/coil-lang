@@ -3594,6 +3594,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_static_products_keep_repeated_string_edges_until_source_retirement() {
+        for width in [3, 5, common::PACKED_KIND_WORDS] {
+            let mut source = Heap::default();
+            source.set_memory(common::MemoryStrategy::Counting);
+            source.publish_for_threads();
+            let live = source.live_object_count();
+            let (child, _) = source.alloc(crate::memory::ObjString::from("alias"), Object::String);
+            let string = Value::from(child.addr());
+            let (nested, _) = source.alloc(ObjArray::from_bytes(vec![1]), Object::Array);
+            let mut values = vec![Value::from(7i64); width];
+            let mut kinds = vec![common::WORD_SCALAR; width];
+            values[0] = string;
+            values[width - 1] = string;
+            kinds[0] = common::WORD_POINTER;
+            kinds[width - 1] = common::WORD_POINTER;
+            let stamp = common::pack_word_kinds(kinds);
+            let (pair, _) = source.alloc(ObjEnum::tuple(&values, stamp), Object::Enum);
+            // Same stamp, but the final edge is not a string.
+            values[width - 1] = Value::from(nested.addr());
+            let (other, _) = source.alloc(ObjEnum::tuple(&values, stamp), Object::Enum);
+            let v = Value::from(pair.addr());
+            let w = Value::from(other.addr());
+            source.rc_retain(v);
+            source.rc_retain(w);
+            let words = [v.bits(), v.bits(), w.bits(), v.bits()];
+            let kinds = [common::WORD_POINTER; 4];
+            let copies = copy_statics_out(&source, &words, &kinds, false);
+            assert!(copies.iter().all(|c| matches!(c, Some(SpawnArg::Value(_)))));
+            drop(copies);
+            let mut args = copy_statics_out(&source, &words, &kinds, true);
+            drop(args.pop());
+            source.rc_drop(v);
+            source.rc_drop(w);
+            let expected = [v.bits(), w.bits(), string.bits()];
+            let result = std::thread::spawn(move || {
+                let [v, w, string] = expected.map(Value::from);
+                let mut rt = crate::runtime::Runtime::new();
+                rt.statics = vec![Value::default(); 3];
+                let heap = rt.heap.owned_mut();
+                heap.set_memory(common::MemoryStrategy::Counting);
+                heap.publish_for_threads();
+                for (slot, arg) in rt.statics.iter_mut().zip(args) {
+                    install_worker_static(heap, slot, arg.unwrap());
+                }
+                let counts = |h: &Heap| [v, w, string].map(|x| h.rc_object(x).unwrap().rc_count());
+                assert_eq!(rt.statics, [v, v, w]);
+                assert!(!heap.carry_read_owner(v.bits(), true));
+                assert_eq!(counts(heap), [2, 2, 3]);
+                heap.rc_release_pending();
+                assert_eq!(counts(heap), [2, 1, 3]);
+                let returned = value_to_portable(heap, string).unwrap();
+                rt.reset_isolate();
+                returned
+            }).join().unwrap();
+            assert_eq!(source.drain_remote_frees(), 3);
+            assert_eq!(child.rc_count(), 1);
+            drop(result);
+            source.drain_remote_frees();
+            assert_eq!(source.live_object_count(), live);
+        }
+    }
+
     fn check_static_product(width: usize) {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
