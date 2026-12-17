@@ -496,19 +496,21 @@ for mode in interp compiled; do
 
   # The internal three-word return has completed before collection.
   # The outer zero-argument call has no outstanding result words.
-  out="tuple_call.$mode"
-  COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
-    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
-    -o "$out.wasm" "$root/scripts/wasm_tuple_call.coil" 2>"$out.package.log" || {
-      cat "$out.package.log" >&2; exit 1
-    }
-  [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '0 71' ]]
-  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 1 ]]
-  if [[ $mode == compiled ]]; then
-    grep -q '^note: `exercise_tuple` runs on the interpreter:' "$out.package.log"
-    grep -q '^coil roots: wasi mixed .* args=0 ' "$out.trace"
-  fi
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 71' ]]
+  for level in 0 2; do
+    out="tuple_call.$mode.$level"
+    COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=$codegen "$coil" package -O"$level" --fold-calls off \
+      --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+      -o "$out.wasm" "$root/scripts/wasm_tuple_call.coil" 2>"$out.package.log" || {
+        cat "$out.package.log" >&2; exit 1
+      }
+    [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '0 71' ]]
+    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 1 ]]
+    if [[ $mode == compiled ]]; then
+      grep -q '^note: `exercise_tuple` runs on the interpreter:' "$out.package.log"
+      grep -q '^coil roots: wasi mixed .* args=0 ' "$out.trace"
+    fi
+    [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 71' ]]
+  done
   echo "ok   tuple_call ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the
