@@ -654,7 +654,9 @@ fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
         let insts = &f.blocks[0].insts;
         let at = insts.iter().position(|i| matches!(i, MirInst::HostInvoke {
             native_id: common::TASK_COND_WAIT_ID, dest, ..
-        } if *dest == proof.site)).unwrap();
+        } | MirInst::Call { dest, .. } if *dest == proof.site)).unwrap();
+        assert_eq!(proof.task_entry, f.name != "wait_inside");
+        assert_eq!(matches!(insts[at], MirInst::Call { .. }), f.name == "wait_outside");
         assert_eq!(proof.slots.len(), n);
         let mut mask = 0u64;
         for &(owner, home) in &proof.slots {
@@ -668,6 +670,8 @@ fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
     };
     check(compiled.body("direct_wait"), 1);
     check(compiled.body("grouped_wait"), 3);
+    check(compiled.body("wait_outside"), 1);
+    check(compiled.body("wait_inside"), 1);
     let bytes = compiler::native_mir::archive::encode(&compiled.bodies, &body_ids(&pipeline), &[]);
     let (decoded, _) = compiler::native_mir::archive::decode(&bytes).unwrap();
     assert!(decoded.iter().all(|b| b.mir.wait_owners.is_none()));
@@ -679,12 +683,25 @@ fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
     compiler::native_mir::start_raw_capture();
     raw.compile_src(src).expect("direct wait in raw MIR");
     let bodies = compiler::native_mir::take_native_capture();
-    for (name, n) in [("direct_wait", 1), ("grouped_wait", 3)] {
+    for (name, n) in [("direct_wait", 1), ("grouped_wait", 3), ("wait_outside", 1), ("wait_inside", 1)] {
         check(&bodies.iter().find(|b| b.name == name).unwrap().mir, n);
     }
 
     let (_, nested) = compile_src_with_tests(include_str!("../../tests/memory/rc_wait_owners.coil"));
     assert!(nested.bodies.iter().all(|b| b.mir.wait_owners.is_none()));
+
+    // The frame proofs are independent. An earlier call disqualifies
+    // that frame even when its partner still has a valid local proof.
+    for (local, refused, eligible) in [
+        ("outer", "wait_outside", "wait_inside"),
+        ("inner", "wait_inside", "wait_outside"),
+    ] {
+        let decl = format!("let {local} = new Token");
+        let partial = src.replace(&decl, &format!("collect(); {decl}"));
+        let (_, compiled) = compile_src_with_tests(&partial);
+        assert!(compiled.body(refused).wait_owners.is_none());
+        check(compiled.body(eligible), 1);
+    }
 
     // Every local stays live across this wait. No partial certificate
     // when the full set no longer fits the counted-home mask.

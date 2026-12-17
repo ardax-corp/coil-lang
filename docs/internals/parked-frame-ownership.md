@@ -115,10 +115,13 @@ stack order and finalize exactly once.
 
 ### Direct condition waits
 
-Fresh MIR may prove one direct condition wait in a single straight-line
-task body. Its only parameter is the scalar condition key. The host
-returns a scalar status into a separate register. There is no caller
-frame in the activation.
+Fresh MIR may prove one direct condition wait in a task body or in a
+helper it calls directly. Each frame is straight-line and has only the
+scalar condition key as a parameter. The helper takes that key unchanged.
+Its caller awaits one scalar word, held separately from every live
+owner. The host also returns a scalar status into a separate register.
+The count pass distinguishes a task entry from a helper. A helper's
+evidence alone cannot authorize the task.
 
 The count pass lists the locally allocated objects in definition order.
 Only initialization with scalar fields is allowed before the wait.
@@ -128,13 +131,26 @@ existing 64-bit mask, a normal decrement after the wait and a decrement
 in the cancellation pad. The pad may cover later acquisitions too. If
 its own mask cannot be represented, the entire wait stays opaque.
 
-At interpreter exit the call must have one frame, no caller or compiled
-callee, and the exact entry and wait operation. The interpreter validates
-every index, cleanup bit and nonzero home against its object register
-before publishing anything. The borrowed mask covers only the wait's
-owners. For example, three locals in homes 0 through 2 produce mask 7
+At interpreter exit the activation must start at the task entry. With
+two frames the first must be stopped at the certified call, its label
+must resolve to the actual second body and the second must be stopped
+at its certified wait. Both frames must have contiguous, disjoint ranges
+in the same register buffer. No retries, external homes or compiled
+callees are allowed. The interpreter validates every index, cleanup bit
+and nonzero home against its own frame before publishing anything.
+The borrowed mask covers only the wait's owners. For example, three locals in homes 0 through 2 produce mask 7
 even if the returned value will later occupy home 3. The register
 buffer stays fixed until the parked call is consumed.
+
+Bit zero refers to the first frame's home base. For a helper, add the
+caller's home count and the helper's register count to each local home
+index. This skips intervening SSA words. Check each resulting index
+before shifting. If even one index exceeds 63, discard the entire view.
+The same rule applies when one frame lacks evidence, including a frame
+with no positively identified owners. The two-frame case in
+`tests/memory/rc_direct_wait.coil` keeps a caller object live for the
+addition after return and reads the helper object on wake. Cancellation
+must release both without executing the addition.
 
 The interpreter uses the otherwise empty yielded word of a wait to
 identify the exact boxed activation attesting to the set. The machine
@@ -176,3 +192,52 @@ during scope teardown.
   a proven empty frame from a missing map. Publish and withdraw the
   chain together. An uncovered caller, mixed-engine callee or foreign
   transition keeps the whole chain opaque.
+
+### Proposed archive extension for single-frame waits
+
+This is a design only. The current `CNMIR` reader accepts exactly format
+32 and rejects extra bytes after the bodies. The outer archive has a
+fixed layout. Appending an optional table to format 32 would break its
+readers. The integrated #3412 series already uses archive 8.84.
+Allocate an unused archive minor and a new MIR format together at
+integration. The new reader must accept format 32 unchanged with no
+wait evidence. Require the allocated outer minor or later for the new
+format and reject a newer minor on older readers. Check this pairing
+in the loader, cache and package paths before using the section.
+
+For the new format retain the existing body encoding. Append a
+little-endian `u32` extension byte count. Zero means no evidence.
+Otherwise require exactly that many bytes, with this layout.
+
+| Field | Encoding | Rule |
+| --- | --- | --- |
+| Tag and schema | four bytes `WAIT`, `u16` 1, `u16` flags 0 | Unknown schema or flags leave waits opaque |
+| Record count | `u32` | At most the body count |
+| Body and position | four `u32` values per record | Body ordinal, block ordinal, op ordinal, destination SSA id |
+| Live homes | `u64` per record | Nonzero, distinct from the cleanup mask in meaning |
+| Owners | One `u32` SSA id per set bit | Increasing home index, exactly the population count |
+
+Require strictly increasing body ordinals and one wait per listed body.
+Check sizes against remaining bytes before allocation, consume the
+entire section and reject structural errors. Never install a prefix.
+Bind records to the actual decoded bodies before any relabeling or
+pad extraction. Do not persist pointers, register offsets or task ids.
+
+For schema 1 run SSA and dominance checks unconditionally. Independently
+derive the supported single-frame shape from the decoded body and entry
+metadata. Require a scalar key and status, direct task entry, one block,
+the exact condition host operation and no transfers, hidden owners or
+external homes. Replay the allowed allocation, scalar initialization,
+barrier alias and home-store prefix. Reconstruct the full set of live
+owned definitions across the wait and compare the exact owner-to-home
+mapping. Check a unique release on normal continuation and the matching
+armed home load and decrement on unwind. A cleanup mask alone does
+not establish either edge. Where erased source facts prevent proof,
+discard the evidence. Keep all runtime identity and slot checks.
+
+Before enabling writes, test a legacy section, a new empty section,
+one and several owners, missing and duplicate records, out-of-range
+homes, mismatched sites, omitted owners and missing exit coverage.
+Exercise the reader version matrix, round trips, cache and package
+execution, and wake and cancellation with real collector observations.
+Caller chains require a later schema that binds every pending call.
