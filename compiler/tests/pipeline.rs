@@ -659,6 +659,7 @@ fn wait_archive(pipeline: &Pipeline, compiled: &Compiled) -> common::ArchivedPro
 fn direct_wait_manifest_checks_the_decoded_body_before_restoring_owners() {
     use compiler::native_mir::archive::wait::{Capture, Manifest};
     let src = include_str!("../../tests/memory/rc_direct_wait.coil");
+    let mut previous = None;
     for raw in [false, true] {
         let mut pipeline = test_pipeline();
         pipeline.set_include_tests(true);
@@ -677,24 +678,40 @@ fn direct_wait_manifest_checks_the_decoded_body_before_restoring_owners() {
         drop(compiled);
         let Manifest::Direct { section_digest, records } = &manifest else { panic!("unknown schema") };
         let [record] = records.as_slice() else { panic!("unexpected records {records:?}") };
-        let restored = capture.admit(Some(&manifest));
+        let bytes = manifest.encode().unwrap();
+        assert_eq!(manifest.encode().unwrap(), bytes);
+        let restored = capture.admit(Some(&bytes));
         assert_eq!(restored[record.ordinal].name, "direct_wait");
         let proof = restored[record.ordinal].mir.wait_owners.as_ref().unwrap();
         assert!(proof.task_entry);
         assert_eq!(proof.site, record.site);
         assert_eq!(proof.slots, [(record.owner, record.home)]);
         assert_eq!(restored.iter().filter(|b| b.mir.wait_owners.is_some()).count(), 1);
-        let opaque = |candidate: Option<&Manifest>| {
-            assert!(capture.admit(candidate).iter().all(|b| b.mir.wait_owners.is_none()));
+        let opaque_bytes = |payload: Option<&[u8]>| {
+            assert!(capture.admit(payload).iter().all(|b| b.mir.wait_owners.is_none()));
         };
-        opaque(None);
-        opaque(Some(&Manifest::Unsupported));
+        opaque_bytes(None);
+        if let Some(other) = previous.replace(bytes.clone()) {
+            opaque_bytes(Some(&other));
+        }
+        opaque_bytes(Some(&[]));
+        opaque_bytes(Some(&bytes[..bytes.len() - 1]));
+        let mut extended = bytes.clone();
+        extended.push(0);
+        opaque_bytes(Some(&extended));
+        let mut damaged = bytes.clone();
+        damaged[0] ^= 1;
+        opaque_bytes(Some(&damaged));
+        assert!(Manifest::Unsupported.encode().is_none());
+        // Recompute a valid checksum even for an incorrect site. Only
+        // comparison with the reconstructed facts can reject that claim.
+        let opaque = |candidate: &Manifest| opaque_bytes(Some(&candidate.encode().unwrap()));
         let directory = |records| Manifest::Direct { section_digest: *section_digest, records };
         let mut stale = *section_digest;
         stale[0] ^= 1;
-        opaque(Some(&Manifest::Direct { section_digest: stale, records: records.clone() }));
-        opaque(Some(&directory(Vec::new())));
-        opaque(Some(&directory(vec![record.clone(), record.clone()])));
+        opaque(&Manifest::Direct { section_digest: stale, records: records.clone() });
+        assert!(directory(Vec::new()).encode().is_none());
+        opaque(&directory(vec![record.clone(), record.clone()]));
         for field in 0..7 {
             let mut changed = record.clone();
             match field {
@@ -706,15 +723,18 @@ fn direct_wait_manifest_checks_the_decoded_body_before_restoring_owners() {
                 5 => changed.owner = record.site,
                 _ => changed.home = 1,
             }
-            opaque(Some(&directory(vec![changed])));
+            opaque(&directory(vec![changed]));
         }
         // Re-encoding a decoded legacy section cannot mint fresh evidence.
-        let legacy = capture.admit(None);
-        assert!(Capture::issue(&legacy, &ids, &wait_bytes(&loaded)).is_none());
+        let archive = wait_bytes(&loaded);
+        let ordinary = common::decode_archived_program(&archive).unwrap();
+        let (legacy, _) = compiler::native_mir::archive::decode(&ordinary.native_mir).unwrap();
+        assert!(legacy.iter().all(|b| b.mir.wait_owners.is_none()));
+        assert!(Capture::issue(&legacy, &ids, &archive).is_none());
 
         let cases = pipeline.test_cases();
         let direct: Vec<_> = cases.iter().filter(|(name, _)| name.starts_with("direct wait ")).cloned().collect();
-        assert_eq!(direct.len(), 2);
+        assert_eq!(direct.len(), 3);
         for bodies in [restored, legacy] {
             let compiled = Compiled { constants: loaded.constants.clone(), bodies };
             for (name, passed) in run_each_case(compiled, &pipeline, &direct) {
@@ -812,13 +832,13 @@ fn direct_wait_manifest_is_atomic_and_needs_fresh_exit_evidence() {
     let ids = body_ids(&pipeline);
     let loaded = wait_archive(&pipeline, &compiled);
     let (capture, manifest) = Capture::issue(&compiled.bodies, &ids, &wait_bytes(&loaded)).unwrap();
-    let restored = capture.admit(Some(&manifest));
+    let restored = capture.admit(Some(&manifest.encode().unwrap()));
     assert_eq!(restored.iter().filter(|b| b.mir.wait_owners.is_some()).count(), 2);
     let Manifest::Direct { section_digest, mut records } = manifest else { panic!("no directory") };
     let ordinal = records[1].ordinal;
     let opaque = |records| {
         let changed = Manifest::Direct { section_digest, records };
-        assert!(capture.admit(Some(&changed)).iter().all(|b| b.mir.wait_owners.is_none()));
+        assert!(capture.admit(Some(&changed.encode().unwrap())).iter().all(|b| b.mir.wait_owners.is_none()));
     };
     opaque(records[..1].to_vec());
     opaque(records.iter().rev().cloned().collect());

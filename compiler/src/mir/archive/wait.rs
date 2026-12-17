@@ -21,6 +21,69 @@ pub enum Manifest {
     Unsupported,
 }
 
+// The harness selects the direct schema out of band. No archive magic,
+// format number, padding or machine-sized fields are part of this payload.
+const CHECKSUM: usize = 32;
+const ROW: usize = 6 * size_of::<u32>() + size_of::<u16>();
+
+fn checksum(section_digest: &[u8; 32], rows: &[u8]) -> [u8; CHECKSUM] {
+    Sha256::new().chain_update(section_digest).chain_update(rows).finalize().into()
+}
+
+impl Manifest {
+    /// Encode a separate optional payload, never appended to legacy MIR.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let Self::Direct { section_digest, records } = self else { return None };
+        if records.is_empty() {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(records.len().checked_mul(ROW)?.checked_add(CHECKSUM)?);
+        bytes.resize(CHECKSUM, 0);
+        for r in records {
+            for word in [u32::try_from(r.ordinal).ok()?, r.entry.0, r.pc, u32::try_from(r.op).ok()?, r.site.0, r.owner.0] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(&r.home.to_le_bytes());
+        }
+        let (digest, rows) = bytes.split_at_mut(CHECKSUM);
+        digest.copy_from_slice(&checksum(section_digest, rows));
+        Some(bytes)
+    }
+
+    /// Only called on the direct channel of a verified capture. Bound the
+    /// decoded count by the exact section before hashing or allocating.
+    fn decode_direct(bytes: &[u8], program: &VerifiedProgram) -> Option<Vec<Direct>> {
+        let (stored, payload) = bytes.split_first_chunk::<CHECKSUM>()?;
+        let (rows, extra) = payload.as_chunks::<ROW>();
+        if rows.is_empty() || rows.len() > program.bodies.len() || !extra.is_empty() {
+            return None;
+        }
+        let section = Sha256::digest(&program.program.native_mir);
+        if *stored != checksum(&section.into(), payload) {
+            return None;
+        }
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (words, home) = row.split_at(ROW - size_of::<u16>());
+            let [ordinal, entry, pc, op, site, owner] = words.as_chunks::<4>().0 else { return None };
+            let ordinal = usize::try_from(u32::from_le_bytes(*ordinal)).ok()?;
+            if ordinal >= program.bodies.len() || records.last().is_some_and(|prev: &Direct| prev.ordinal >= ordinal) {
+                return None;
+            }
+            records.push(Direct {
+                ordinal,
+                entry: Label(u32::from_le_bytes(*entry)),
+                pc: u32::from_le_bytes(*pc),
+                op: usize::try_from(u32::from_le_bytes(*op)).ok()?,
+                site: ValueId(u32::from_le_bytes(*site)),
+                owner: ValueId(u32::from_le_bytes(*owner)),
+                home: u16::from_le_bytes(home.try_into().ok()?),
+            });
+        }
+        Some(records)
+    }
+}
+
 /// One task entry with one owner. Block zero is the only supported block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Direct {
@@ -128,16 +191,13 @@ impl Capture {
 
     /// Never mutate the verified input. A second admission without evidence
     /// must remain opaque even after a successful first admission.
-    pub fn admit(&self, manifest: Option<&Manifest>) -> Vec<NativeBody> {
+    pub fn admit(&self, payload: Option<&[u8]>) -> Vec<NativeBody> {
         let mut bodies = self.verified.bodies.clone();
-        let Some(Manifest::Direct { section_digest, records }) = manifest else { return bodies };
-        if records.is_empty() || records.len() > bodies.len()
-            || Sha256::digest(&self.verified.program.native_mir)[..] != section_digest[..]
-        {
+        let Some(claims) = payload.and_then(|bytes| Manifest::decode_direct(bytes, &self.verified)) else {
             return bodies;
-        }
+        };
         let verified = self.verified.records();
-        if verified == *records {
+        if verified == claims {
             for record in verified {
                 bodies[record.ordinal].mir.wait_owners = Some(Box::new(record.proof()));
             }
