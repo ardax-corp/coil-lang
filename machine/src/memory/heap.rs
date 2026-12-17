@@ -165,6 +165,13 @@ pub(crate) const RELEASE_CHECK_FREES: usize = 4096;
 /// ([`Heap::immortal_unit_enum`]).
 pub const UNIT_ENUM_FAST: usize = 64;
 
+// Host-only metadata. Neither of the native inline / tail tables
+// may authorize recycling an independently allocated field buffer.
+struct ClassLayout {
+    scalar_prefix: u32,
+    spill_plan: u32,
+}
+
 /// Managed heap. Objects are linked in an intrusive list for traversal.
 /// `Gc<T>` handles are copyable; the runtime controls when objects become unreachable.
 pub struct Heap {
@@ -209,10 +216,9 @@ pub struct Heap {
     /// Per class `type_id`: field word kinds from static types
     /// (`common::WORD_*`). Missing rows / fields are unknown.
     class_kinds: std::sync::Arc<Vec<Box<[u8]>>>,
-    /// Per row of [`Self::class_kinds`]: how many leading slots are numbers
-    /// (`WORD_SCALAR` / `WORD_BYTE`). An instance with no more slots than
-    /// that names no object ([`Self::rc_leaf`]).
-    class_leaf: Vec<u32>,
+    /// Per row of [`Self::class_kinds`]: leading scalar count and the
+    /// validated owner schedule for a plain out-of-line instance.
+    class_layout: Vec<ClassLayout>,
     /// Per row of [`Self::class_kinds`]: its packed word kinds when every
     /// field's kind is known, it fits an inline store and the class has no
     /// `drop`, else `0`. A strategy's Coil release reads it through
@@ -322,7 +328,7 @@ impl Default for Heap {
             strings: Table::default(),
             slab: Slab::new(),
             class_kinds: std::sync::Arc::default(),
-            class_leaf: Vec::new(),
+            class_layout: Vec::new(),
             class_plain: Vec::new(),
             class_plain_at: 0,
             class_plain_len: 0,
@@ -1795,9 +1801,13 @@ impl Heap {
 
     /// Install the program's per-class field word kinds.
     pub fn set_class_word_kinds(&mut self, table: std::sync::Arc<Vec<Box<[u8]>>>) {
-        self.class_leaf = table
+        self.class_layout = table
             .iter()
-            .map(|row| row.iter().take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE)).count() as u32)
+            .enumerate()
+            .map(|(index, row)| ClassLayout {
+                scalar_prefix: row.iter().take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE)).count() as u32,
+                spill_plan: Self::instance_spill_plan(index, row),
+            })
             .collect();
         self.class_kinds = table;
         self.sync_class_plain();
@@ -1842,7 +1852,7 @@ impl Heap {
     /// True when an instance of `type_id` with `n` slots holds numbers only.
     #[inline]
     pub fn class_leaf(&self, type_id: u32, n: usize) -> bool {
-        self.class_leaf.get(common::type_kinds_index(type_id)).is_some_and(|&p| n <= p as usize)
+        self.class_layout.get(common::type_kinds_index(type_id)).is_some_and(|layout| n <= layout.scalar_prefix as usize)
     }
 
     /// True when `type_id`'s row has a tagged slot ([`common::WORD_TAGGED`]).

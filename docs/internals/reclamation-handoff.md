@@ -148,6 +148,28 @@ a pointer-sized integer. The host reads the target's typed payload and
 applies the same validation and fallback as on native targets. The
 planner has no entry in the program strategy table.
 
+## Independently allocated nominal instance buffers
+
+Counting uses the same Coil schedule for a complete class row of 9–13
+words with one to six pointer fields and otherwise only scalar or byte
+fields. The host checks the entire plan when installing class kinds and
+caches it alongside the scalar prefix, adding four bytes per row. Each
+pointer uses a one-based field number through D. Six such operations
+and F and E fit in 32 bits. Denser or wider layouts need a larger
+validated schedule. Tagged or incomplete rows need a concrete active
+layout before a static plan can identify every owned edge.
+
+After the ordinary last-owner decision the host rechecks the current
+identity and destructor registrations, the exact width, positive owned
+capacity and local slot state. Inline and trailing storage stay on their
+existing paths. Before decrementing anything it verifies live local
+children, including multiplicity for repeated addresses, and reserves
+worklist space. It decrements in field order and leaves zero-count
+children on the same stack for normal cleanup. The typed buffer returns
+its full capacity to its original allocator before slot recycling.
+Records, finalizable parents and unsupported edges keep the dynamic walk.
+The cache is rebuilt from program metadata when loading older archives.
+
 ## Repeated owners in a vector being destroyed
 
 After Counting accepts the parent through `release_action`, a local
