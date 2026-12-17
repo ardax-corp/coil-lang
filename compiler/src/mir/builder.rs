@@ -127,7 +127,12 @@ impl MirBuilder {
 
     /// `v` is a word of a ground number type ([`MirFunc::scalar_words`]).
     pub fn mark_scalar_word(&mut self, v: ValueId) {
-        self.func.scalar_words.insert(v);
+        // A numeric match arm can read the very same SSA word that
+        // carries a heap payload on another arm (e.g. a failed join).
+        // value_ty erases MaybeObj for arithmetic, not for ownership.
+        if self.func.ty(self.resolve(v)) != MirTy::MaybeObj {
+            self.func.scalar_words.insert(v);
+        }
     }
 
     /// `v` is a word of type `string` ([`MirFunc::string_words`]).
