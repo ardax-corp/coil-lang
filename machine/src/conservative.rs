@@ -359,7 +359,7 @@ unsafe fn scan(from: usize, to: usize, skip: &std::ops::Range<usize>, hook: Opti
     let span = [from as u64, to as u64, skip.start as u64, skip.end as u64];
     let start = out.len();
     out.resize(start + capacity, 0);
-    // SAFETY: complete() admits only targets with native bootstrap.
+    // SAFETY: coverage() admits only targets with native bootstrap.
     // The pinned range covers at most capacity complete aligned words.
     let n = unsafe { scan.call(std::ptr::null(), span.as_ptr() as u64, out[start..].as_mut_ptr() as u64) };
     assert!(n <= capacity as u64);
@@ -405,6 +405,72 @@ fn spill_registers() -> [u64; 12] {
     regs
 }
 
+/// A parked activation has no stack to scan. Its immutable copy is
+/// keyed by the box identity, never by a dereferenceable borrowed view.
+/// No other thread can revoke or reuse that key while the host owns it.
+static PARKED: Mutex<Vec<(usize, Vec<u64>)>> = Mutex::new(Vec::new());
+
+pub struct ParkedWords(usize);
+
+impl ParkedWords {
+    /// Publish all registers (including homes), scratch and any pending
+    /// send. A failed reservation leaves no partial publication.
+    ///
+    /// # Safety
+    /// The caller owns the unique stable box at `key`, supplies its entire
+    /// immutable word set, and revokes the token before moving or freeing it.
+    pub unsafe fn publish(key: usize, regs: &[u64], scratch: &[u64], send: Option<u64>) -> Option<Self> {
+        let n = regs.len().checked_add(scratch.len())?.checked_add(usize::from(send.is_some()))?;
+        if key == 0 || regs.is_empty() {
+            return None;
+        }
+        let mut words = Vec::new();
+        words.try_reserve_exact(n).ok()?;
+        words.extend_from_slice(regs);
+        words.extend_from_slice(scratch);
+        words.extend(send);
+        let mut all = PARKED.lock();
+        all.try_reserve(1).ok()?;
+        assert!(!all.iter().any(|(id, _)| *id == key));
+        all.push((key, words));
+        Some(Self(key))
+    }
+}
+
+impl Drop for ParkedWords {
+    fn drop(&mut self) {
+        let mut all = PARKED.lock();
+        let i = all.iter().position(|(id, _)| *id == self.0).expect("published activation");
+        all.swap_remove(i);
+    }
+}
+
+pub(crate) fn append_parked(key: usize, out: &mut Vec<u64>) -> bool {
+    let all = PARKED.lock();
+    let Some((_, words)) = all.iter().find(|(id, _)| *id == key) else { return false };
+    if out.try_reserve(words.len()).is_err() {
+        return false;
+    }
+    out.extend_from_slice(words);
+    true
+}
+
+pub(crate) fn active_mir_buffers() -> bool {
+    // The driver can switch onto its deep stack even when task fibers
+    // are disabled. Match the exact chain used by add_words/collect_words.
+    let thread = thread_stack_base();
+    let top = CHAIN.with_borrow(|chain| match chain.as_slice() {
+        [] => thread,
+        [(base, 0)] if *base == thread => thread,
+        [(base, left), (deep, 0)] if *base == thread && *left != 0 => *deep,
+        _ => 0,
+    });
+    let words = WORDS.lock();
+    on() && thread != 0 && top != 0 && TASK.get() == 0
+        && words.iter().filter(|(base, _)| *base == top).count() == 2
+        && (top == thread || !words.iter().any(|(base, _)| *base == thread))
+}
+
 /// A complete dense snapshot still needs every live execution stack.
 /// No partial register mask can substitute for an opaque activation.
 pub(crate) fn coverage() -> Result<(), &'static str> {
@@ -413,9 +479,6 @@ pub(crate) fn coverage() -> Result<(), &'static str> {
     }
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return Err("registers");
-    }
-    if crate::native::parks() {
-        return Err("parked-frames");
     }
     if thread_stack_base() == 0 {
         return Err("stack-base");
@@ -484,6 +547,27 @@ mod tests {
             assert!(coverage().is_err());
             assert_eq!(thread_stack_base(), 0);
         }).join().unwrap();
+    }
+
+    #[test]
+    fn parked_words_are_all_or_nothing_and_end_before_box_reuse() {
+        let first = Box::new([11u64, 12, 13]);
+        let other = Box::new([21u64]);
+        let a = first.as_ptr() as usize;
+        let b = other.as_ptr() as usize;
+        let mut words = vec![];
+        assert!(!append_parked(a, &mut words));
+        // SAFETY: both boxes stay here unchanged until their guards drop.
+        let token = unsafe { ParkedWords::publish(a, &first[..2], &first[2..], Some(14)) }.unwrap();
+        let second = unsafe { ParkedWords::publish(b, &other[..], &[], None) }.unwrap();
+        assert!(append_parked(a, &mut words));
+        assert!(append_parked(b, &mut words));
+        assert_eq!(words, [11, 12, 13, 14, 21]);
+        drop(token);
+        assert!(!append_parked(a, &mut words));
+        assert!(append_parked(b, &mut words));
+        drop(second);
+        assert!(!append_parked(b, &mut words));
     }
 
     #[test]

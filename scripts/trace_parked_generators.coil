@@ -1,0 +1,43 @@
+use gc::{collect, weak, upgrade};
+use io::sync::println;
+use string::format;
+
+gen fn hold(int seed) {
+    let value = [seed, seed + 1];
+    yield weak(value);
+    return value[1];
+}
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+// Rings of two nodes, each pointing at the other, dropped on return.
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+        let b = new Ring(Vec::from([i]), Option::Some(a));
+        a.next = Option::Some(b);
+        i += 1;
+    }
+}
+
+fn main() {
+    let a = hold(40);
+    let b = hold(60);
+    let wa = (resume a).expect_yield();
+    let wb = (resume b).expect_yield();
+    garbage();
+    let first = collect();
+    if upgrade(wa).is_none() || upgrade(wb).is_none() { panic "weak"; }
+    if (resume a).expect_return() != 41 { panic "first"; }
+    garbage();
+    let second = collect();
+    if upgrade(wb).is_none() { panic "second lost"; }
+    if (resume b).expect_return() != 61 { panic "second"; }
+    garbage();
+    let last = collect();
+    let _ = println(format("kept %i %i %i", first, second, last));
+}

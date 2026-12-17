@@ -222,6 +222,12 @@ fn mode() -> Mode {
     })
 }
 
+pub(crate) fn report_parked(frames: usize, words: usize) {
+    if mode() == Mode::Report {
+        eprintln!("coil roots: gc parked-mir frames={frames} words={words}");
+    }
+}
+
 /// A trace stopped before the dense snapshot, so parity was not checked.
 pub(crate) fn report_unavailable(source: &str) {
     if mode() == Mode::Report {

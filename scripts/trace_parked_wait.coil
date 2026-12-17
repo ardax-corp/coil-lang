@@ -1,0 +1,28 @@
+// The scheduler can hold activations outside the generator census.
+use gc::collect;
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use io::sync::println;
+use string::format;
+
+static let seen: int = 0;
+
+gen fn reader(int key) -> coroutine<unit, unit, int> {
+    let held = [91, 92, 93];
+    let _ = task_cond_wait(key);
+    seen = held[2];
+    return 0;
+}
+
+fn main() {
+    let scope = task_scope_open();
+    let key = task_cond_new();
+    let id = task_spawn(scope, reader(key));
+    task_yield();
+    let blocked = collect();
+    if seen != 0 { panic "premature wake"; }
+    task_cond_notify(key);
+    let ready = collect();
+    if task_join(id) != 0 || seen != 93 { panic "task root"; }
+    let _ = task_scope_close(scope);
+    let _ = println(format("kept %i %i", blocked, ready));
+}

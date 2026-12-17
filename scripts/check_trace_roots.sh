@@ -20,7 +20,7 @@ retained() {
     echo "retain-all ($source)"
 }
 
-retained parked-frames env COIL_NO_FIBERS=1 "$coil" --mir "${args[@]}"
+bash scripts/check_parked_trace.sh "${1:-.deps/coil-stdlib/src}"
 retained snapshot env COIL_ROOT_SNAPSHOT_MAX=0 "$coil" --mir "${args[@]}"
 for mode in 0 1; do
     COIL_WASM_CODEGEN=$mode "$coil" package "${args[@]}" --target wasm32-wasip1 \

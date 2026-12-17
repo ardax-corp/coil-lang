@@ -37,6 +37,10 @@ pub(crate) struct HostRoot(pub(crate) u64, pub(crate) RootKind);
 pub(crate) trait GcHost {
     fn rt(&self) -> &Runtime;
     fn rt_mut(&mut self) -> &mut Runtime;
+    /// Opaque hosts cannot certify suspended execution.
+    fn parked_words(&self, _: &mut Vec<u64>) -> Result<usize, &'static str> {
+        Err("parked-frames")
+    }
     /// Every root the host holds besides the Runtime's.
     fn host_roots(&self, visit: &mut dyn FnMut(HostRoot));
     /// Run what an unreachable object owes: its `drop` at `pc`, or the
@@ -260,13 +264,22 @@ fn trace<H: GcHost + ?Sized>(h: &mut H) {
         crate::roots::report_unavailable(source);
         return;
     }
+    let mut words = Vec::new();
+    if crate::native::parks() {
+        match h.parked_words(&mut words) {
+            Ok(count) => crate::roots::report_parked(count, words.len()),
+            Err(source) => {
+                crate::roots::report_unavailable(source);
+                return;
+            }
+        }
+    }
     let Some(roots) = crate::roots::trace_roots(h) else {
         // Retain everything and rearm the threshold as for an incomplete
         // Counting pass. Do not retry at every allocation safepoint.
         h.rt_mut().heap.cycles_ran();
         return;
     };
-    let mut words = Vec::new();
     // The runtime itself (on the stack of an embedding or the driver) holds
     // its roots precisely, and stale words of its own (a chunk's bounds).
     let rt = std::ptr::from_ref(h.rt()) as usize;

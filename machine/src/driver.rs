@@ -2280,6 +2280,36 @@ impl Drop for Driver<'_> {
 }
 
 impl GcHost for Driver<'_> {
+    fn parked_words(&self, words: &mut Vec<u64>) -> Result<usize, &'static str> {
+        use crate::memory::{CoroState, Object};
+        // One active MIR entry on a known native stack. Scheduler
+        // transitions, nested activations and foreign pads stay opaque.
+        if !self.program.native.mir_parks || !self.parked_tasks.is_empty()
+            || self.rt.sched.is_some() || !self.gen_running.is_empty()
+            || self.pending_wake.is_some() || self.pads_running != 0
+            || self.rt.native_roots.len() != 1 || !crate::conservative::active_mir_buffers()
+        {
+            return Err("parked-frames");
+        }
+        let mut count = 0;
+        for obj in self.rt.heap.objects() {
+            let Object::Coroutine(gc) = obj else { continue };
+            let c = gc.as_ref();
+            if !c.started || c.state == CoroState::Done {
+                if c.native.is_some() {
+                    return Err("parked-generator");
+                }
+                continue;
+            }
+            let call = c.native.as_ref().and_then(|f| f.call.as_ref()).ok_or("parked-generator")?;
+            if !call.trace_words(words) {
+                return Err("parked-generator");
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
     fn rt(&self) -> &Runtime {
         self.rt
     }

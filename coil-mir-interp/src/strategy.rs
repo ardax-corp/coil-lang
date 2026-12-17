@@ -31,6 +31,13 @@ impl crate::InterpProgram {
         let native = self.entries.iter().any(|e| e.pc == machine::native::STRATEGY_ALLOC_PC);
         let code =
             machine::native::NativeCode::new(self.entries, self.sites).with_complete(complete);
+        // SAFETY: the dispatcher owns every body and has no compiled
+        // alternative. A missing publication blocks the whole collection.
+        let code = if self.keep.bodies.iter().all(|b| b.native.is_none() && b.ops.is_none()) {
+            unsafe { code.with_mir_parks(exec::entry) }
+        } else {
+            code
+        };
         if native {
             return code.with_keep(self.keep);
         }

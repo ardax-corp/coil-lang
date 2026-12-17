@@ -169,7 +169,17 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
         act.unlink();
         if act.parked {
             act.parked = false;
-            let parked = Box::into_raw(Box::new(Parked { tag: 0, act }));
+            let mut state = Box::new(Parked { tag: 0, act, roots: None });
+            if !cfg!(target_family = "wasm") && (*ctx).park_kind == rt::PARK_YIELD
+                && (*ctx).heap.as_ref().is_some_and(|h| h.memory() == common::MemoryStrategy::MarkSweep)
+                && state.act.callee.is_none() && !state.act.frames.is_empty()
+                && state.act.frames.iter().all(|frame| frame.homes.is_null())
+            {
+                let key = std::ptr::from_ref(&*state) as usize;
+                let a = &state.act;
+                state.roots = machine::conservative::ParkedWords::publish(key, &a.regs, &a.scratch, a.send);
+            }
+            let parked = Box::into_raw(state);
             (*ctx).parked = parked.cast();
             if (*ctx).park_kind == rt::PARK_WAIT {
                 // A wait yields no word. Bind the view to this exact state
@@ -196,6 +206,7 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
 struct Parked {
     tag: u64,
     act: Activation,
+    roots: Option<machine::conservative::ParkedWords>,
 }
 
 /// Drop a parked activation that will not run again.
@@ -208,7 +219,9 @@ unsafe fn free_parked(state: *mut std::ffi::c_void) {
 unsafe fn resume(ctx: *mut NativeCtx) -> u64 {
     // SAFETY: what [`finish`] boxed, and the op it parked at.
     unsafe {
-        let mut act = Box::from_raw((*ctx).resume.cast::<Parked>()).act;
+        let mut state = Box::from_raw((*ctx).resume.cast::<Parked>());
+        drop(state.roots.take());
+        let mut act = state.act;
         (*ctx).resume = std::ptr::null_mut();
         act.ctx = ctx;
         act.link();

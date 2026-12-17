@@ -204,7 +204,7 @@ spilled where the host call that collects was entered (`from_here`), every word 
 thread's stacks from there up (its own, then each fiber it switched into), the stack of each
 suspended fiber (a generator at a `yield`; a task that waits, with every generator fiber it waits
 inside), and the interpreter's register buffers of those stacks. A word that lies in or inside a
-live slot keeps that object. Where the stacks cannot all be read (wasm, `COIL_NO_FIBERS`) nothing
+live slot keeps that object. Where the execution roots cannot all be read, nothing
 is collected. A dead local of a frame that still runs keeps what it named until the frame returns.
 
 Stack coverage also requires a supported register spill and a known OS
@@ -214,18 +214,27 @@ stable across fiber switches. With `COIL_ROOT_PARITY=report`, an incomplete
 execution stack reports `source=stack-base`, `registers`, `parked-frames`
 or `wasm` and `retain-all` before taking a dense snapshot.
 
-An active MIR activation registers its register and scratch buffers.
-Parking unlinks them before boxing the activation. A certified wait
-publishes selected homes while blocked. That publication cannot cover
-all suspended generators, nested calls, temporaries or opaque frames.
-Enabling tracing there requires a stable, complete root view for every
-live activation until resume, transfer or abandonment. Compiled Wasm
-also needs to expose live locals and operand-stack references across
-calls to the runtime. Scanning linear memory alone cannot do that.
+With `COIL_NO_FIBERS=1`, native MIR can trace a single active interpreter
+entry and suspended generators. The active register and scratch buffers
+must both belong to the current stack, which can be the driver's deep
+stack. At yield, MIR unlinks those buffers and publishes an immutable
+copy of the generator's registers, inline homes, scratch and pending send.
+The parked box owns the publication until resume or abandonment. The
+host visits all suspended generators, including those whose reachability
+has yet to be decided. Their words go through the existing conservative
+interior lookup and Coil trace. Stale words can keep objects alive longer.
 
-Run `scripts/check_trace_roots.sh <stdlib-root>` with release products
-for the interpreter and both WASI modes. It checks retention and the
-reason for declining a sweep. No reclamation credit applies there.
+Mixed execution, debugger frames, external homes, a missing publication,
+an active generator or a live scheduler inhibit this collection. The
+counted wait mask cannot stand in for all of a task's live temporaries
+during blocking and notification. WASI still lacks complete execution
+roots. Compiled Wasm needs to expose live locals and operand-stack
+references across calls to the runtime.
+
+Run `scripts/check_parked_trace.sh <stdlib-root>` for native MIR and
+`scripts/check_trace_roots.sh <stdlib-root>` to include the two WASI
+retention controls. The report counts suspended activations. Only a
+complete census and a complete dense root snapshot permit a sweep.
 
 # The counting strategy
 

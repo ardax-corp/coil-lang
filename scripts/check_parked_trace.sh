@@ -21,3 +21,17 @@ check "$coil" run --mir --no-build-cache "$tmp/park.ccoil"
 COIL_ROOT_SNAPSHOT_MAX=0 "$coil" --mir "${args[@]}" >"$tmp/out" 2>"$tmp/err"
 grep -qx 'kept 0' "$tmp/out"
 grep -Eq '^coil roots: gc incomplete source=snapshot .*retain-all$' "$tmp/err"
+# Two parked calls, then one, then neither. An extra collection between
+# resumes must still keep the second generator's local alive.
+args[0]=scripts/trace_parked_generators.coil
+"$coil" --mir "${args[@]}" >"$tmp/out" 2>"$tmp/err"
+grep -Eq '^kept [1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$' "$tmp/out"
+sed -n 's/^coil roots: gc parked-mir frames=\([0-9]*\) words=.*/\1/p' "$tmp/err" >"$tmp/got"
+printf '2\n1\n0\n' | diff -u - "$tmp/got"
+echo "native parked MIR retains suspended words and sweeps garbage"
+args[0]=scripts/trace_parked_wait.coil
+"$coil" --mir "${args[@]}" >"$tmp/out" 2>"$tmp/err"
+grep -qx 'kept 0 0' "$tmp/out"
+test "$(grep -cx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err")" = 2
+if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
+echo "blocked and ready tasks retain all"

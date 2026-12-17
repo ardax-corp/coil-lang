@@ -1017,6 +1017,8 @@ pub struct NativeCode {
     sites: Vec<NativeSite>,
     /// Every body of the program compiled: the driver can run all of it.
     complete: bool,
+    /// Only an all-MIR dispatcher can publish every parked generator.
+    pub(crate) mir_parks: bool,
     /// What [`NativeEntry::data`] points into, kept for as long as the code.
     keep: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// The program's strategy's entries (the [`STRATEGY_ALLOC_PC`] and
@@ -1027,6 +1029,18 @@ pub struct NativeCode {
 }
 
 impl NativeCode {
+    /// The interpreter installs this only when no body has an alternate
+    /// compiled implementation. Reserved strategy entries were extracted.
+    ///
+    /// # Safety
+    /// Each entry must register its active buffers and publish the whole
+    /// activation or leave the parked state unregistered to inhibit tracing.
+    pub unsafe fn with_mir_parks(mut self, entry: NativeEntryFn) -> Self {
+        self.mir_parks = self.complete && !self.entries.is_empty()
+            && self.entries.iter().all(|e| e.data != 0 && std::ptr::fn_addr_eq(e.entry, entry));
+        self
+    }
+
     /// `sites` are the panic sites the code names.
     pub fn new(mut entries: Vec<NativeEntry>, sites: Vec<NativeSite>) -> Self {
         let (strategy, stack, free) = StrategyTable::extract(&mut entries);
@@ -1054,7 +1068,7 @@ impl NativeCode {
                 fast[e.pc as usize] = word | (u64::from(e.arity) << FAST_ARITY_SHIFT);
             }
         }
-        Self { by_pc, fast, entries: kept, sites, complete: true, keep: None, strategy,
+        Self { by_pc, fast, entries: kept, sites, complete: true, mir_parks: false, keep: None, strategy,
             #[cfg(not(target_family = "wasm"))]
             stack_hooks,
         }
@@ -1269,6 +1283,10 @@ impl GenFiber {
 }
 
 impl ParkedCall {
+    pub(crate) fn trace_words(&self, out: &mut Vec<u64>) -> bool {
+        self.kind == PARK_YIELD && crate::conservative::append_parked(self.state as usize, out)
+    }
+
     /// Only the outermost MIR condition wait can attest to a live set.
     pub(crate) fn certifies_wait(&self) -> bool {
         self.kind == PARK_WAIT && self.homes.base > GEN_FRAME_EMPTY && self.homes.mask != 0
