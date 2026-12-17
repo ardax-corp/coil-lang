@@ -2863,11 +2863,11 @@ impl GcHost for Driver<'_> {
         }
         if rt.sched.is_some() || !self.parked_tasks.is_empty() {
             if let Some(depth) = snapshot.apply_depth {
-                // Only the all-interpreted applied back edge can compose
-                // with this wait. Each poll has a new active copy and must
-                // reconcile both parked generations again, without a lease.
-                if pressure && (snapshot.trigger != Some(crate::conservative::wasi::Pressure::Applied)
-                    || snapshot.attempt.is_some())
+                // A resolved mixed poll also needs the one-shot receipt.
+                // Neither path may reuse parked words from a previous pass.
+                use crate::conservative::wasi::Pressure;
+                if pressure && !matches!((snapshot.trigger, snapshot.attempt.is_some(), snapshot.compiled_chain),
+                    (Some(Pressure::Applied), false, false) | (Some(Pressure::Resolved), true, true))
                 {
                     return None;
                 }
@@ -2897,6 +2897,8 @@ impl GcHost for Driver<'_> {
             }
             return Some(words);
         }
+        // Resolved pressure is certified only by the scheduler census.
+        if snapshot.trigger == Some(crate::conservative::wasi::Pressure::Resolved) { return None }
         // Never run a close to obtain a snapshot or treat a counted
         // mask as a tracing map.
         // Enumerate the heap independently of offers. Only active

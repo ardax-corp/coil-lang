@@ -49,8 +49,8 @@ pub fn compile_standalone(bodies: &[NativeBody], pcs: &HashMap<String, u32>, abi
     let n_imports = n_helpers + direct.len() as u32;
     // Globals: the stack pointer (0) and the table base (1) are imported,
     // the stack budget (2) is the module's.
-    let env = env_from_abi(abi, helpers, direct_funcs, Globals { custom_strategy, fold_mul: n_imports, depth: 2, sp: 0, data_at })?;
-    let l = lower_all(&env, bodies, pcs);
+    let mut env = env_from_abi(abi, helpers, direct_funcs, Globals { custom_strategy, fold_mul: n_imports, depth: 2, sp: 0, data_at })?;
+    let l = lower_all(&mut env, bodies, pcs);
 
     let mut types: Vec<FuncType> = Vec::new();
     let mut type_of = |t: FuncType| -> u32 {

@@ -170,10 +170,10 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
                 None
             };
             // A loop in an indirect target needs the same resolved link as
-            // an explicit collection. A mixed package still needs the latter.
-            let explicit_apply = bodies.iter().any(|b| emit::explicit_collect(&b.mir));
+            // an explicit collection.
+            let mixed_apply = bodies.iter().any(|b| emit::explicit_collect(&b.mir));
             let apply = if active_chain && r.exports.contains_key(emit::APPLY)
-                && (explicit_apply || poll.is_some())
+                && (mixed_apply || poll.is_some())
             {
                 let (helper, ty) = r.func(emit::APPLY)?;
                 if ty.params != [P, W, P, W, W, W] || ty.results != [W] {
@@ -181,7 +181,7 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
                 }
                 Some(helper)
             } else { None };
-            env.chain = Some(emit::Chain { apply, explicit_apply, wide, enter, leave, collect, active_chain, poll, mixed, empty, reverse, arrays });
+            env.chain = Some(emit::Chain { apply, mixed_apply, wide, enter, leave, collect, active_chain, poll, mixed, empty, reverse, arrays });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
@@ -197,7 +197,7 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             }
         }
     }
-    let l = lower_all(&env, &bodies, &pcs);
+    let l = lower_all(&mut env, &bodies, &pcs);
     Ok(finish(&r, &env, &bodies, &l.callees, l.funcs, l.sites, &l.data, l.refused))
 }
 
@@ -211,7 +211,7 @@ struct Lowered {
     refused: Vec<Option<String>>,
 }
 
-fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: &HashMap<String, u32>) -> Lowered {
+fn lower_all(env: &mut emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: &HashMap<String, u32>) -> Lowered {
     let callees: Vec<emit::Callee> = bodies
         .iter()
         .map(|b| emit::Callee {
@@ -235,6 +235,12 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
     loop {
         let mut callees = callees.clone();
         // Spill only across direct edges that can reach a collection or loop.
+        if let Some(chain) = env.chain.as_mut() {
+            // A refused loop may be the resolved closure. Spill its
+            // callers without enabling compiled pressure polls.
+            chain.mixed_apply |= chain.poll.is_some() && bodies.iter().zip(&refused)
+                .any(|(b, reason)| reason.is_some() && !b.mir.opaque_words && emit::has_loop(&b.mir));
+        }
         if let Some(chain) = env.chain {
             // A lowering refusal can make this a mixed package. Pressure
             // polling still needs the package-wide proof, so do not open
@@ -245,7 +251,7 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
                 // An indirect target can resolve to MIR. Spill the
                 // direct prefix too, leaving validation to the resolver.
                 let apply = chain.apply.is_some() && (compiled
-                    || (chain.explicit_apply && chain.active_chain && !b.mir.opaque_words && b.mir.home_base.is_none()));
+                    || (chain.mixed_apply && chain.active_chain && !b.mir.opaque_words && b.mir.home_base.is_none()));
                 c.collects = emit::explicit_collect(&b.mir) || (poll && emit::has_loop(&b.mir))
                     || (apply && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op|
                         matches!(op, compiler::native_mir::MirInst::CallIndirect { dicts: 0, pair: None, .. })));

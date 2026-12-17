@@ -905,7 +905,7 @@ impl Handoff {
     }
 
     // SAFETY: a live activation in the synchronous call below.
-    pub(crate) unsafe fn snapshot(&mut self, a: &crate::frame::Activation, body: &Body, c: &NativeCtx) -> Option<(usize, Vec<u64>, Option<usize>)> {
+    pub(crate) unsafe fn snapshot(&mut self, a: &crate::frame::Activation, body: &Body, c: &NativeCtx, pressure: bool) -> Option<(usize, Vec<u64>, Option<usize>)> {
         let [f] = a.frames.as_slice() else { return None };
         if c.calls != a.site_record.as_ptr() as u64 || a.site_record[0] != self.link.record
             || self.link.ctx != std::ptr::from_ref(c) as usize || self.child != c.entry_data as usize
@@ -913,6 +913,13 @@ impl Handoff {
             return None;
         }
         let applied = self.link.applied.is_some();
+        // Only the uninterrupted two-link compiled prefix can lend
+        // its words to a committed MIR header edge.
+        if pressure && (!applied || self.link.entry == 0 || !rt::parks()
+            || body.refused || body.is_drop || body.mir.opaque_words || body.mir.home_base.is_some())
+        {
+            return None;
+        }
         let mut main = self.link.entry as usize;
         let mut depth = None;
         let current = CALLERS.with_borrow(|s| {
@@ -929,11 +936,11 @@ impl Handoff {
                 && s.links.last().is_some_and(|l| l.generation == self.link.generation && l.applied.is_none() && l.child == u32::MAX)
                 && unsafe { s.records_at(c, a.site_record[0], self.link.entry, self.link.generation) }
         });
-        if !current || (applied && (c.has_finalizers != 0 || c.gc_due != 0))
+        if !current || (applied && (c.has_finalizers != 0 || (c.gc_due != 0) != pressure))
             || (!applied && self.link.child != body.pc) || !std::ptr::eq(f.body, body) || f.body as usize != self.child
             || f.base != 0 || !f.homes.is_null() || (!applied && (f.block != self.block || f.ip as usize != self.ip))
             || (self.args.values.is_empty() && (c.gc_due != 0 || c.has_finalizers != 0))
-            || a.regs.len() != body.mir.types.len() + body.mir.homes.len() || !a.scratch.is_empty() || !a.locals.is_empty()
+            || a.regs.len() != body.mir.types.len() + body.mir.homes.len() || (!pressure && !a.scratch.is_empty()) || !a.locals.is_empty()
             || a.parked || a.rerun || a.rerun_op || a.send.is_some() || a.callee.is_some()
             || c.park != 0 || c.bail != 0 || !c.parked.is_null() || !c.resume.is_null() || c.gen_homes != 0
             || !crate::exec::native_ok() || crate::debug::active()
@@ -954,7 +961,7 @@ impl Handoff {
         // SAFETY: the synchronous activation still owns this context.
         unsafe { self.args.append(c, &mut words, body, &a.regs)? };
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-            self.args.report(if applied { "resolved-mir" } else { "mixed" }, self.publication, body, words.len());
+            self.args.report(if pressure { "resolved-mir-pressure" } else if applied { "resolved-mir" } else { "mixed" }, self.publication, body, words.len());
         }
         Some((main, words, depth))
     }

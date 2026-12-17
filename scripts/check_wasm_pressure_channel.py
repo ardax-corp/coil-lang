@@ -65,6 +65,8 @@ def check(coil, runner, std, directory, level, mode):
         if "gc incomplete" in line and owner == "None":
             refused = True
         if "wasi applied wait pressure active=" in line:
+            if mode:
+                assert "active=3 " in line
             widths.append(int(line.split("words=")[1]))
         if "wasi pressure header" in line:
             assert owner in parked and int(line.split("reclaimed=")[1]) > 0
@@ -80,9 +82,11 @@ def check(coil, runner, std, directory, level, mode):
         assert len(offers) > len(swept) and offers == sorted(set(offers))
     else:
         assert widths[-1] == widths[0] + 1
-    if widths[-1] > widths[0]:
-        short = run((0, 25), limit=widths[0])
-        assert short.count("gc complete") == swept.count(parked[0])
+    # A short first repark offer also withdraws the mixed lease.
+    # Later narrower offers cannot resurrect it.
+    assert max(widths) == widths[0] + 1
+    short = run((0, 25), limit=widths[0])
+    assert short.count("gc complete") == swept.count(parked[0])
     run(swept_both, limit=max(widths))
     package(source.replace("gc_threshold = 8192", "gc_threshold = 8388608"))
     assert "gc incomplete" not in run(retained)

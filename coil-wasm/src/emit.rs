@@ -38,7 +38,7 @@ pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
 #[derive(Clone, Copy)]
 pub struct Chain {
     pub apply: Option<u32>,
-    pub explicit_apply: bool,
+    pub mixed_apply: bool,
     pub wide: Option<u32>,
     pub enter: u32,
     pub leave: u32,
@@ -2842,7 +2842,7 @@ impl<'a> Lower<'a> {
                 let helper = self.env.chain.and_then(|chain| chain.apply);
                 if pair.is_none() && *dicts == 0 && let Some(helper) = helper
                     && (self.callees.iter().all(|c| c.func.is_some())
-                        || (self.env.chain.is_some_and(|c| c.explicit_apply)
+                        || (self.env.chain.is_some_and(|c| c.mixed_apply)
                             && !self.f.opaque_words && self.f.home_base.is_none()
                             && self.env.collect_main.is_some_and(|(main, _)| self.pc != Some(main))))
                     && let Some(chain) = self.chain_enter(u32::MAX)

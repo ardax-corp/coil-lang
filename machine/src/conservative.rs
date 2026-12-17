@@ -504,6 +504,7 @@ pub mod wasi {
     pub enum Pressure {
         Interpreter,
         Applied,
+        Resolved,
         CompiledApply,
         Compiled,
     }
@@ -821,7 +822,7 @@ pub mod wasi {
         if ACTIVE.take().is_some() || census_frames == Some(0) { return None }
         let limit = match (source, census_frames, trigger) {
             (Source::Interpreter, None, _) => return None,
-            (Source::Interpreter, Some(_), _) | (Source::Applied, Some(_), None | Some(Pressure::Applied | Pressure::CompiledApply))
+            (Source::Interpreter, Some(_), _) | (Source::Applied, Some(_), None | Some(Pressure::Applied | Pressure::CompiledApply | Pressure::Resolved))
             | (Source::ExplicitCompiledChain, _, None)
             | (Source::Compiled, Some(1), None)
             | (Source::Compiled, Some(_), Some(Pressure::Compiled)) => active_limit(),
@@ -872,10 +873,13 @@ pub mod wasi {
     /// A synchronous, revalidated compiled prefix and its single MIR
     /// closure, including all materialized arguments. Never authorize
     /// another call from this copy, even if park addresses are reused.
-    pub unsafe fn publish_resolved(
-        ctx: *mut NativeCtx, main: usize, words: &[u64], depth: usize, prior: Option<WaitLease>, invoke: impl FnOnce() -> u64,
-    ) -> (u64, Option<WaitLease>) {
-        let Some(_guard) = install(ctx, main, words, &[], Some(depth), None, Source::Applied)
+    /// Only a committed header edge supplies scratch, including when empty.
+    pub unsafe fn publish_resolved<R>(
+        ctx: *mut NativeCtx, main: usize, words: &[u64], depth: usize, prior: Option<WaitLease>,
+        scratch: Option<&[u64]>, invoke: impl FnOnce() -> R,
+    ) -> (R, Option<WaitLease>) {
+        let poll = scratch.map(|_| Pressure::Resolved);
+        let Some(_guard) = install(ctx, main, words, scratch.unwrap_or_default(), Some(depth), poll, Source::Applied)
             else { return (invoke(), None) };
         let mut snap = ACTIVE.take().expect("freshly installed active snapshot");
         let receipt = std::rc::Rc::new(Cell::new(None));
@@ -919,6 +923,7 @@ pub mod wasi {
         ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: usize, trigger: Pressure,
     ) -> Option<impl Drop + use<>> {
         let source = match trigger {
+            Pressure::Resolved => return None, // requires a caller receipt
             Pressure::Interpreter => Source::Interpreter,
             Pressure::Compiled => Source::Compiled,
             Pressure::Applied | Pressure::CompiledApply => {

@@ -1024,12 +1024,28 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                 let to = &exec.blocks[block];
                 ip = to.first as usize;
                 if to.header && (*ctx).gc_due != 0 {
-                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-                    { (*act).mixed = None; }
                     (*frame).ip = AT_BLOCK_START;
                     // Every edge move has committed. All call results
                     // are in registers, and no host argv is outstanding.
                     // Copy even the parallel-move scratch before polling.
+                    // Both the first incoming edge and later back edges
+                    // poll here, after the identical move commit. Each
+                    // consumes its own generation even on a runnable wait.
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    if let Some(mut ticket) = (*act).mixed.take()
+                        && !DEBUG && machine::conservative::on()
+                        && let Some((main, words, Some(depth))) = ticket.snapshot(&*act, body, &*ctx, true)
+                    {
+                        let ((), lease) = machine::conservative::wasi::publish_resolved(
+                            ctx, main, &words, depth, ticket.wait_lease, Some(&(*act).scratch),
+                            || rt::coil_native_collect(ctx),
+                        );
+                        if let Some(lease) = lease && (*ctx).bail == 0 && (*ctx).park == 0 && ticket.renew(lease) {
+                            (*act).mixed = Some(ticket);
+                        }
+                        regs = (*act).regs.as_mut_ptr().add((*frame).base);
+                        continue;
+                    }
                     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                     let _header = if e.back && !DEBUG && machine::conservative::on()
                         && (*ctx).has_finalizers == 0
@@ -1555,10 +1571,10 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id));
                 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                 let w = if collecting && let Some(mut ticket) = (*act).mixed.take() {
-                    if let Some((main, words, depth)) = ticket.snapshot(&*act, body, &*ctx) {
+                    if let Some((main, words, depth)) = ticket.snapshot(&*act, body, &*ctx, false) {
                         if let Some(depth) = depth {
                             let (w, lease) = machine::conservative::wasi::publish_resolved(
-                                ctx, main, &words, depth, ticket.wait_lease, invoke,
+                                ctx, main, &words, depth, ticket.wait_lease, None, invoke,
                             );
                             if let Some(lease) = lease && (*ctx).bail == 0 && (*ctx).park == 0 && ticket.renew(lease) {
                                 (*act).mixed = Some(ticket);
