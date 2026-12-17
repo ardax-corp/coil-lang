@@ -1296,6 +1296,13 @@ impl ParkedCall {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn park_id(&self, entry: &NativeEntry, kind: u64) -> Option<(u64, usize)> {
+        (self.kind == kind && self.generation != 0 && !self.state.is_null()
+            && self.entry.pc == entry.pc && self.entry.data == entry.data)
+            .then_some((self.generation, self.state as usize))
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn wait_arg(&self) -> Option<i64> {
         if self.kind != PARK_WAIT { return None }
         self.roots.as_ref()?.wait_arg
@@ -1350,7 +1357,7 @@ impl ParkedCall {
         let state = std::mem::replace(&mut self.state, std::ptr::null_mut());
         run_call(&entry, &[], Some((state, word, how)), env,
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-            (self.kind == PARK_WAIT),
+            matches!(self.kind, PARK_WAIT | PARK_BELOW),
         )
     }
 }

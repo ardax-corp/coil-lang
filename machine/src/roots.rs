@@ -211,6 +211,11 @@ enum Mode {
     Report,
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+pub(crate) fn reporting() -> bool {
+    mode() == Mode::Report
+}
+
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("COIL_ROOT_PARITY").as_deref() {

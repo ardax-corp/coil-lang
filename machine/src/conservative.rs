@@ -532,6 +532,15 @@ pub mod wasi {
         static OFFER: Cell<Option<YieldRoots>> = const { Cell::new(None) };
     }
 
+    // The caller is suspended inside host_resume. A recursive engine
+    // invocation, even one with identical code, has a different generation.
+    pub(crate) fn caller_generation(ctx: *mut NativeCtx) -> Option<u64> {
+        let r = OFFER.take()?;
+        let generation = (r.ctx == ctx as usize && r.state == 0).then_some(r.generation);
+        OFFER.set(Some(r));
+        generation
+    }
+
     pub(crate) fn receive(ctx: *mut NativeCtx, body: usize, invoke: impl FnOnce() -> u64) -> (u64, u64, Option<Box<YieldRoots>>) {
         let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);

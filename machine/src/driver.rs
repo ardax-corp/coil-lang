@@ -64,6 +64,19 @@ pub(crate) fn link_restore() {
     let _ = RESTORE.set(|d, at| d.restore_snapshot(at));
 }
 
+/// Non-owning evidence from the actual resume operand. No frame words
+/// or permission to trace. The child identity expires when withdraw()
+/// takes the continuation, before close or resume can execute any code.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+pub(crate) struct Below {
+    task: crate::task::TaskId,
+    parent: u64,
+    generation: u64,
+    handle: u64,
+    child: (u64, usize),
+    key: i64,
+}
+
 /// A child task parked at a wait ([`crate::native::parks`]).
 struct ParkedTask {
     // Bind the immutable activation to the actual scheduler operation,
@@ -1117,6 +1130,22 @@ impl<'a> Driver<'a> {
         if std::mem::take(&mut d.gen_waiting) {
             // SAFETY: the running call's context.
             unsafe { (*ctx).park = crate::native::PARK_BELOW };
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            if d.rt.heap.memory() == common::MemoryStrategy::MarkSweep && d.gen_running.is_empty()
+                && crate::roots::reporting()
+                && let Some(s) = d.rt.sched.as_ref()
+                && s.current != crate::task::ROOT
+                && let Some(rec) = s.tasks.get(&s.current)
+                && let Some(parent) = rec.coro
+                && let Some(crate::task::Block::Cond(key)) = rec.block
+                && let Some(generation) = crate::conservative::wasi::caller_generation(ctx)
+                && let Some(child) = d.waiting_child(handle)
+            {
+                let edge = Below { task: s.current, parent: parent.as_ptr() as u64, generation, handle, child, key };
+                if let Some(rec) = d.rt.sched.as_mut().and_then(|s| s.tasks.get_mut(&edge.task)) {
+                    rec.below = Some(Box::new(edge));
+                }
+            }
         }
         *panicked = out.is_none();
         out.unwrap_or_default().bits()
@@ -1944,6 +1973,46 @@ impl Driver<'_> {
         Some(())
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn waiting_child(&self, handle: u64) -> Option<(u64, usize)> {
+        let crate::memory::Object::Coroutine(gc) = self.rt.heap.find_object_by_addr(handle)? else { return None };
+        let c = gc.as_ref();
+        let entry = self.program.native.lookup(c.resume_ip)?;
+        if !entry.generator || !c.started || c.state != crate::memory::CoroState::Suspended
+            || !c.saved_stack.is_empty() || c.frame != (0, 0)
+        {
+            return None;
+        }
+        c.native.as_ref()?.call.as_ref()?.park_id(&entry, crate::native::PARK_WAIT)
+    }
+
+    // Check both ends afresh. This proves only which suspended task
+    // resumed which waiting generator, not the contents of either stack.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn below_owner(&self, id: crate::task::TaskId) -> Option<(u64, u64)> {
+        use crate::task::{Block, Cancel, TaskState};
+        let s = self.rt.sched.as_ref()?;
+        let rec = s.tasks.get(&id)?;
+        let edge = rec.below.as_ref()?;
+        let parent = rec.coro?;
+        let p = parent.as_ref();
+        let parked = self.parked_tasks.get(&id)?;
+        let entry = self.program.native.lookup(p.resume_ip)?;
+        let (generation, state) = parked.call.park_id(&entry, crate::native::PARK_BELOW)?;
+        if id != edge.task || edge.parent != parent.as_ptr() as u64 || edge.parent == edge.handle
+            || generation != edge.generation || generation >= edge.child.0 || state == edge.child.1
+            || parked.retry || !p.started || p.state != crate::memory::CoroState::Suspended
+            || p.native.is_some() || !rec.started || rec.state != TaskState::Blocked
+            || rec.cancel != Cancel::None || rec.shield != 0 || rec.wake.is_some()
+            || rec.block != Some(Block::Cond(edge.key))
+            || s.cond_waits.get(&edge.key)?.iter().filter(|&&t| t == id).count() != 1
+            || self.waiting_child(edge.handle)? != edge.child
+        {
+            return None;
+        }
+        Some((generation, edge.child.0))
+    }
+
     // The scheduler owns the task handle. The ordinary root snapshot
     // enumerates it separately. Match every blocked record against its
     // queue, parked activation and a complete heap coroutine census.
@@ -2034,6 +2103,12 @@ impl Driver<'_> {
     /// [`Self::run_task`] where tasks park.
     fn run_parked_task(&mut self, id: crate::task::TaskId, coro: crate::memory::RefCoroutine, input: TaskResume) -> Option<bool> {
         use crate::native::{RESUME_CANCEL, RESUME_RETRY, RESUME_VALUE};
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        if crate::roots::reporting() && self.parked_tasks.get(&id).is_some_and(|p| p.call.kind == crate::native::PARK_BELOW) {
+            let cancel = matches!(input, TaskResume::Cancel);
+            let held = self.rt.sched.as_ref().and_then(|s| s.tasks.get(&id)).is_some_and(|r| r.below.is_some());
+            eprintln!("coil roots: below resume task={id} cancel={cancel} held={held}");
+        }
         let parked = self.parked_tasks.remove(&id);
         let start = if parked.is_some() {
             None
@@ -2096,11 +2171,22 @@ impl Driver<'_> {
             } else {
                 None
             };
+            // A waiting generator alone cannot establish the relation.
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            let observe = call.kind == crate::native::PARK_BELOW && crate::roots::reporting();
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            if observe {
+                eprintln!("coil roots: below before task={id} owner={:?}", self.below_owner(id));
+            }
             self.parked_tasks.insert(id, ParkedTask {
                 call, retry: self.park_retry,
                 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                 wait,
             });
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            if observe {
+                eprintln!("coil roots: below parked task={id} owner={:?}", self.below_owner(id));
+            }
             if certified {
                 let scheduler = self.rt.sched.as_mut().expect("scheduler");
                 scheduler.tasks.get_mut(&id).expect("parked task").publish_wait(true);
@@ -2574,6 +2660,13 @@ impl GcHost for Driver<'_> {
         // callback work before trusting the engine's half of the proof.
         let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
         let entry = self.program.native.lookup(self.program.main? as usize)?;
+        if !self.parked_tasks.is_empty() && crate::roots::reporting() {
+            for (&id, parked) in &self.parked_tasks {
+                if parked.call.kind == crate::native::PARK_BELOW {
+                    eprintln!("coil roots: below census task={id} owner={:?}", self.below_owner(id));
+                }
+            }
+        }
         let snapshot = crate::conservative::wasi::take(*ctx, entry.data, pressure)?;
         let mut words = snapshot.words;
         let frames = snapshot.census_frames;

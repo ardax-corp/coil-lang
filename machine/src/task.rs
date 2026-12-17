@@ -122,6 +122,9 @@ pub(crate) struct MirWait {
 }
 
 pub(crate) struct TaskRec {
+    // Only an observation. Never authorizes wait_published or a root scan.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub below: Option<Box<crate::driver::Below>>,
     pub mir_wait: Option<MirWait>,
     /// `None` for [`ROOT`].
     pub coro: Option<RefCoroutine>,
@@ -184,11 +187,15 @@ impl TaskRec {
         self.notified_wait = None;
         self.mir_wait = None;
         self.wait_published = false;
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        { self.below = None; }
         self.state = TaskState::Ready;
     }
 
     pub(crate) fn new(coro: Option<RefCoroutine>, scope: ScopeId) -> Self {
         Self {
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            below: None,
             coro,
             scope,
             state: TaskState::Ready,
@@ -1136,6 +1143,8 @@ impl crate::runtime::Runtime {
         rec.notified_wait = None;
         rec.mir_wait = None;
         rec.wait_published = false;
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        { rec.below = None; }
         rec.cancel = Cancel::Requested;
         if rec.shield > 0 || id == current || rec.state != TaskState::Blocked {
             return;
