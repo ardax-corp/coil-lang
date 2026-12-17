@@ -138,17 +138,6 @@ impl Runtime {
         self.finalizer_by_type.get(&type_id).copied()
     }
 
-    /// What `obj` still owes: its `drop` pc, or a close for a generator.
-    pub(crate) fn pending_cleanup(&self, obj: crate::memory::Object) -> Option<Option<u32>> {
-        match obj {
-            crate::memory::Object::Coroutine(gc) => {
-                let c = gc.as_ref();
-                (c.closeable && c.state == crate::memory::CoroState::Suspended).then_some(None)
-            }
-            _ => self.pending_finalizer(obj).map(Some),
-        }
-    }
-
     /// Mark the finalizer of `v` as run; `false` when it ran already.
     pub(crate) fn claim_finalizer(&self, v: Value) -> bool {
         use crate::memory::Object;

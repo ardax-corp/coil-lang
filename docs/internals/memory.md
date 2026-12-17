@@ -324,6 +324,14 @@ shared *and* its count is above one (`Heap::cow_is_shared`). The count alone is 
   (`claim_finalizer`).
 - `gc::collect()` runs the due drops and then the cycle collector.
 
+At shutdown the driver walks live slots in slab order for every strategy.
+It lends the trusted Coil `mem_slab::cycle_drops` shutdown pass up to 64
+rows of copied header and registry facts at a time. Coil selects pending
+drops and suspended generator closes by row index. The driver builds the
+whole queue before invoking user code, then checks claims and runs callbacks.
+Slab order is an implementation detail. Independent callbacks have no
+language-level ordering guarantee.
+
 ## Coroutines and tasks
 
 An unstarted coroutine owns its arguments. Once started, its saved words belong to its frame, so

@@ -880,7 +880,7 @@ fn cycle_drops(int actions, int count) -> int {
         let row = wrapping_add(rows, i << 4);
         let index = load64(row);
         let action = load64(wrapping_add(row, 8));
-        // NoFree shutdown borrows raw facts instead of actions. Low 32
+        // Shutdown borrows raw facts instead of actions. Low 32
         // bits hold the type, bit 32 the previous claim. A generator
         // has only the closeable and suspended bits (33 and 34).
         // The second word is the registered PC or -1 when absent.

@@ -922,10 +922,10 @@ impl<'a> Driver<'a> {
         }
     }
 
-    // NoFree never reclaims these objects during the walk. Lend only
-    // header and registry facts to the trusted shutdown pass of cycle_drops.
+    // The heap walk finishes before callbacks, collection or reclamation.
+    // Copy only header and registry facts for the trusted shutdown pass.
     // Its output uses batch indices, never borrowed object pointers.
-    fn nofree_shutdown_facts(&self, obj: crate::memory::Object) -> [u64; 2] {
+    fn shutdown_facts(&self, obj: crate::memory::Object) -> [u64; 2] {
         use crate::memory::{CoroState, Object};
         let ty = match obj {
             Object::Instance(gc) => gc.as_ref().type_id,
@@ -943,7 +943,6 @@ impl<'a> Driver<'a> {
 
     fn shutdown_cleanup_plan(&self) -> Vec<(Value, Option<u32>)> {
         const BATCH: usize = 64;
-        let nofree = self.rt.heap.memory() == common::MemoryStrategy::NoFree;
         let mut queue = Vec::new();
         let mut addresses = [0; BATCH];
         let mut actions = [[0; 2]; BATCH];
@@ -952,9 +951,8 @@ impl<'a> Driver<'a> {
             if actions.is_empty() {
                 return;
             }
-            // Pass -1 selects from NoFree facts. Pass zero compacts
-            // already classified actions for the other policies.
-            let frame = [if nofree { u64::MAX } else { 0 }, actions.as_mut_ptr() as u64];
+            // Pass -1 selects pending shutdown actions for every strategy.
+            let frame = [u64::MAX, actions.as_mut_ptr() as u64];
             // SAFETY: the bootstrap reads two frame words and compacts
             // at most actions.len() rows within this exclusive slice.
             let len = unsafe {
@@ -970,12 +968,7 @@ impl<'a> Driver<'a> {
                 continue;
             }
             addresses[used] = obj.addr();
-            actions[used] = if nofree {
-                self.nofree_shutdown_facts(obj)
-            } else {
-                let action = self.rt.pending_cleanup(obj).map_or(0, |pc| pc.map_or(1, |pc| u64::from(pc) + 2));
-                [used as u64, action]
-            };
+            actions[used] = self.shutdown_facts(obj);
             used += 1;
             if used == BATCH {
                 append(&addresses, &mut actions);
@@ -2241,7 +2234,7 @@ impl HostEnv for Driver<'_> {
 }
 
 #[test]
-fn nofree_shutdown_selects_pending_actions_in_coil() {
+fn shutdown_selects_pending_actions_in_coil() {
     // (Type + header flags, registered PC or absent). Include PC zero,
     // an untagged value, an explicit drop and both generator conditions.
     let mut rows: [[u64; 2]; 9] = [
@@ -2272,4 +2265,43 @@ fn nofree_shutdown_selects_pending_actions_in_coil() {
         assert_eq!(n, expected);
     }
     assert_eq!(rows[0], [55, 7]);
+}
+
+#[test]
+fn shutdown_snapshot_preserves_slab_order_and_claims_for_every_strategy() {
+    use common::MemoryStrategy::{Arena, Counting, MarkSweep, NoFree};
+    use crate::memory::{ObjInstance, Object};
+
+    for memory in [Counting, Arena, MarkSweep, NoFree] {
+        let mut rt = Runtime::new();
+        rt.heap.set_memory(memory);
+        rt.register_finalizer(7, 42);
+        let mut pending = Vec::new();
+        // Cross two full batches with unregistered and already claimed peers.
+        for i in 0..141 {
+            let ty = if i % 3 == 0 { 8 } else { 7 };
+            let (obj, _) = rt.heap.alloc(ObjInstance::with_type_id_and_fields(ty, 1), Object::Instance);
+            let v = Value::from(obj.addr());
+            rt.heap.rc_retain(v);
+            if i % 3 == 1 {
+                assert!(rt.claim_finalizer(v));
+            } else if i % 3 == 2 {
+                pending.push(obj.addr());
+            }
+        }
+        let expected: Vec<_> = rt.heap.objects().map(|obj| obj.addr()).filter(|a| pending.contains(a)).collect();
+        assert_eq!(expected.len(), 47);
+        let program = DriverProgram {
+            startup: Arc::default(), main: None, constants: Arc::default(),
+            native: Arc::new(NativeCode::new(vec![], vec![])), debug: Arc::default(),
+            thread_program: None, shared_print: None,
+        };
+        let driver = Driver::new(&mut rt, program);
+        for _ in 0..2 {
+            // Planning alone must not claim any callback.
+            let plan = driver.shutdown_cleanup_plan();
+            assert!(plan.iter().all(|(_, pc)| *pc == Some(42)));
+            assert_eq!(plan.iter().map(|(v, _)| v.bits()).collect::<Vec<_>>(), expected, "{memory:?}");
+        }
+    }
 }
