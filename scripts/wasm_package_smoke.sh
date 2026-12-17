@@ -51,7 +51,7 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     for level in 0 2; do
       out="mixed_closure.$level"
-      COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=1 "$coil" package --memory gc -O"$level" --include-tests \
+      COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=1 "$coil" package --no-build-cache --memory gc -O"$level" --include-tests \
         --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
         -o "$out.wasm" "$root/scripts/wasm_mixed_closure.coil" 2>"$out.package.log"
       grep -q '^note: `main` runs on the interpreter:' "$out.package.log"

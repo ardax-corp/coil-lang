@@ -2811,7 +2811,9 @@ impl<'a> Lower<'a> {
                 // runner's exact-arity resolver can bind this generation.
                 let helper = self.env.chain.and_then(|chain| chain.apply);
                 if pair.is_none() && *dicts == 0 && let Some(helper) = helper
-                    && self.callees.iter().all(|c| c.func.is_some())
+                    && (self.callees.iter().all(|c| c.func.is_some())
+                        || (!self.f.opaque_words && self.f.home_base.is_none()
+                            && self.env.collect_main.is_some_and(|(main, _)| self.pc != Some(main))))
                     && let Some(chain) = self.chain_enter(u32::MAX)
                 {
                     self.c.local_get(self.t1).call(helper);

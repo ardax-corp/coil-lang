@@ -23,6 +23,7 @@ struct Link {
 
 #[derive(Default)]
 struct Chain {
+    ancestor: Option<Ancestor>,
     generation: u64,
     links: Vec<Link>,
     words: Vec<u64>,
@@ -65,8 +66,97 @@ impl Chain {
             generation = link.generation - 1;
             prev = next;
         }
-        prev == 0
+        match &self.ancestor {
+            None => prev == 0,
+            Some(a) => main == 0 && self.links.len() == 1 && a.ctx == std::ptr::from_ref(c) as usize
+                && prev == a.record && self.links[0].generation == self.generation
+                // SAFETY: the linked predecessor is the synchronous
+                // activation record held live by the ancestor guard.
+                && unsafe { *(prev as *const [u64; 4]) == a.site },
+        }
     }
+}
+
+// An immutable copy of the synchronous MIR prefix. The interpreter
+// cannot advance, park or run its pads until entry returns. No pointer
+// into its registers is retained. Each apply needs a fresh linked site,
+// a fresh generation and a fresh comparison of materialized arguments.
+struct Ancestor {
+    ctx: usize,
+    main: usize,
+    record: u64,
+    site: [u64; 4],
+    frames: usize,
+    child: usize,
+    pc: u32,
+    args: Arguments,
+    words: Vec<u64>,
+}
+
+struct EndAncestor;
+impl Drop for EndAncestor {
+    fn drop(&mut self) {
+        CALLERS.with_borrow_mut(|s| {
+            s.ancestor = None;
+            s.links.clear();
+            s.words.clear();
+        });
+    }
+}
+
+// SAFETY: the direct compiled entry is synchronous. Drop the guard
+// before any bail, suspension, result write or resumption of MIR.
+pub(crate) unsafe fn lend_ancestor(
+    a: &crate::frame::Activation, parent: &Body, child: &Body, args: &[u64],
+) -> Option<impl Drop + use<>> {
+    use compiler::native_mir::{MirInst, MirTy};
+    let g = &child.mir;
+    if g.ret_ty != Some(MirTy::HeapRef) || g.ret_hi_ty.is_some() || !g.ret_more_tys.is_empty()
+        || g.opaque_words || g.home_base.is_some() || child.is_drop || child.refused || child.native.is_none()
+        || child.program != parent.program || a.mixed.is_some() || !crate::exec::native_ok()
+        || !g.blocks.iter().flat_map(|b| &b.insts).any(|op|
+            matches!(op, MirInst::CallIndirect { dicts: 0, pair: None, .. }))
+    {
+        return None;
+    }
+    // SAFETY: the running interpreter owns these frames and program.
+    let c = unsafe { &*a.ctx };
+    if c.has_finalizers != 0 || c.gc_due != 0 || a.site_record[1] != rt::SITES_SCAN
+        || a.site_record[3] != std::ptr::from_ref(a) as u64
+        || !unsafe { a.active_frames(c, parent) }
+        || a.frames.iter().any(|fr| {
+            let b = unsafe { &*fr.body };
+            b.native.is_some() || b.is_drop || b.mir.home_base.is_some() || b.mir.opaque_words
+        })
+    {
+        return None;
+    }
+    let fr = a.frames.last()?;
+    let op = parent.mir.blocks.get(fr.block as usize)?.insts.get(fr.ip as usize)?;
+    let MirInst::Call { target, args: sources, dest_hi: None, dest_more, .. } = op else { return None };
+    let e = unsafe { rt::entry_of(a.ctx, u64::from(child.pc))? };
+    if !dest_more.is_empty() || !std::ptr::eq(crate::exec::program(parent).body_at(*target)?, child)
+        || e.data != std::ptr::from_ref(child) as usize || e.generator || e.ret_words != 1
+        || e.arity as usize != args.len()
+    {
+        return None;
+    }
+    let mut checked = Arguments::check(parent, a.regs.get(fr.base..)?, sources.iter().copied().map(crate::reg), child, args)?;
+    for (_, slot) in &mut checked.scalars { *slot += fr.base; }
+    let size = a.regs.len().checked_add(a.scratch.len())?;
+    if size >= active_limit().min(WORDS) { return None }
+    let mut words = Vec::new();
+    words.try_reserve_exact(size).ok()?;
+    words.extend_from_slice(&a.regs);
+    words.extend_from_slice(&a.scratch);
+    CALLERS.with_borrow_mut(|s| {
+        if s.ancestor.is_some() || !s.links.is_empty() || !s.words.is_empty() { return None }
+        s.ancestor = Some(Ancestor {
+            ctx: a.ctx as usize, main: c.entry_data as usize, record: c.calls, site: a.site_record,
+            frames: a.frames.len(), child: e.data, pc: child.pc, args: checked, words,
+        });
+        Some(EndAncestor)
+    })
 }
 
 /// # Safety
@@ -131,8 +221,33 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
     // SAFETY: scratch is read synchronously and never retained.
     unsafe {
         if !take_spill(ctx, u64::from(pc), spill, n) { return 0 }
-        if frame(ctx, pc, record, n, false).is_none() { return 0 }
+        let Some(current) = frame(ctx, pc, record, n, false) else { return 0 };
         CALLERS.with_borrow_mut(|s| {
+            if let Some(a) = &s.ancestor {
+                if child != u32::MAX || pc != a.pc || ctx as usize != a.ctx || (*ctx).entry_data != 0
+                    || !s.links.is_empty() || !s.words.is_empty() || *record != a.record || *record.add(1) == rt::NO_SITE
+                    || !rt::entry_of(ctx, pc.into()).is_some_and(|e| e.data == a.child)
+                {
+                    return 0;
+                }
+                let Some(generation) = s.generation.checked_add(1) else { return 0 };
+                let Some(size) = a.words.len().checked_add(n) else { return 0 };
+                if size >= active_limit().min(WORDS) || s.links.try_reserve(1).is_err()
+                    || s.words.try_reserve(size).is_err() { return 0 }
+                s.words.extend_from_slice(&a.words);
+                let regs = std::slice::from_raw_parts(spill, n);
+                if a.args.append(&*ctx, &mut s.words, &*(a.child as *const Body), regs).is_none() {
+                    s.words.clear();
+                    return 0;
+                }
+                s.generation = generation;
+                s.links.push(Link { ctx: a.ctx, entry: 0, record: record as u64,
+                    site: *record.add(1), child, applied: None, base: 0, generation });
+                return generation;
+            }
+            // A package with interpreted bodies needs the checked
+            // prefix for apply. Do not disturb direct generations.
+            if child == u32::MAX && !current.compiled_application { return 0 }
             let linked = if s.links.is_empty() { *record == 0 } else { s.follows(&*ctx, *record, pc) };
             if !linked {
                 return 0;
@@ -186,11 +301,11 @@ pub unsafe extern "C" fn coil_wasi_apply_v1(
             // the frame. Active pads and bail are rejected by frame().
             if b.pc != e.pc || b.native.is_none() || b.is_drop || b.mir.home_base.is_some()
                 || !b.mir.ret_more_tys.is_empty() || words.len() != b.mir.params.len()
-                || !(&*b.program).compiled_application
             {
                 return;
             }
             CALLERS.with_borrow_mut(|s| {
+                if !(&*b.program).compiled_application && (s.ancestor.is_none() || b.mir.opaque_words) { return }
                 let Some(top) = s.links.last_mut() else { return };
                 if top.generation != generation || top.record != c.calls || top.entry != c.entry_data
                     || top.ctx != ctx as usize || top.child != u32::MAX || top.applied.is_some()
@@ -259,21 +374,32 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v2(
                     return None;
                 }
             } else if !s.complete(&*ctx, *record, pc) { return None }
-            let frames = s.links.len().checked_add(1)?;
+            let mut frames = s.links.len().checked_add(1)?;
+            let mut main = top.entry as usize;
+            if let Some(a) = &s.ancestor {
+                if !applied || (*ctx).gc_due != 0 || (*ctx).has_finalizers != 0 { return None }
+                frames = frames.checked_add(a.frames)?;
+                main = a.main;
+            }
             let total = s.words.len().checked_add(n)?;
+            if s.ancestor.is_some() && total > WORDS { return None }
             let current_words = std::slice::from_raw_parts(spill, n);
             // Copy once into owned host storage. No CALLERS borrow or
             // package scratch reference crosses the host invocation.
             let guard = machine::conservative::wasi::publish_chain(
-                ctx, top.entry as usize, &s.words, current_words,
+                ctx, main, &s.words, current_words,
                 (current.compiled_application && !applied).then_some(frames),
             )?;
-            Some((guard, frames, total, applied))
+            Some((guard, frames, total, applied, s.ancestor.is_some(), top.generation))
         });
-        let Some((_guard, frames, total, applied)) = snapshot else { return invoke() };
+        let Some((_guard, frames, total, applied, mixed, generation)) = snapshot else { return invoke() };
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-            let route = if applied { "apply" } else { "chain" };
-            eprintln!("coil roots: wasi compiled {route} frames={frames} words={total}");
+            if mixed {
+                eprintln!("coil roots: wasi mixed-apply frames={frames} words={total} generation={generation}");
+            } else {
+                let route = if applied { "apply" } else { "chain" };
+                eprintln!("coil roots: wasi compiled {route} frames={frames} words={total}");
+            }
         }
         invoke()
     }
