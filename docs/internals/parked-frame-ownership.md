@@ -483,3 +483,60 @@ is normal execution with no WAIT grant. Run the ignored
 warm ordinary archive reads with a refused full-envelope probe followed
 by a separate ordinary read. The optional probe models diagnostics only.
 The production loader incurs no probe or format change.
+
+### Closed-world evidence for one signal and join
+
+A direct-label graph misses two kinds of execution. In the small
+`wait_closed.coil` fixture, startup passes a code pointer to
+`gc_register_finalizer`. The finalizer can run when an owner retires.
+Also, allocation, stack growth, counting and collection enter reserved
+Coil bodies by role. The interpreter's `InterpProgram::into_code`
+requires those bodies to be compiler-owned, including any validated
+overrides. The current executable archive supplies their names and
+instructions but does not prove the contracts for raw context accesses.
+A name match alone cannot discharge that precondition.
+
+Use a test-only analysis over ordinary decoded MIR. Resolve the entry
+and startup IDs through the link table, then reconstruct the task and
+its homes, bind the scalar object to the registered drop body, and
+follow the scope, condition and handle through the caller. Account for
+the reserved hook surface separately. Keep the result non-authorizing
+even when all the local checks pass.
+
+The verifier input below is a proposed typed manifest in memory. It
+allocates no wire identifiers. Treat every row as an index into proof
+work. Reconstruct the fact at that index from immutable decoded bodies
+and a runtime-owned ABI contract. Check row sets for exact equality,
+including missing rows, duplicates and unexpected edges.
+
+| Row | Key and checked facts |
+| --- | --- |
+| Program | Whole archive digest for pairing, archive and section versions, target word size, strategy type and options, host ABI revision and entry policy |
+| Entry | Body ordinal, link label, optional pc, parameter and result layout, execution role from startup, main, callback or reserved dispatch, and permitted inbound edges |
+| Edge | Body, normal or cleanup frame, block, instruction or terminator, edge kind and exact target set, arguments and result binding, normal and exceptional continuations |
+| Owner | Allocation site and heap identity, object kind, scalar or pointer field map, alias set, home index, initialized states, retain and release sites and transfer destination |
+| Stop | Exact host site, typed condition, scope and task origins, active frame chain, live owner set and home bijection, resume, cancellation and unwind successors |
+| Drop | Allocation type, registration flags, code-pointer origin, receiver ownership, accessed fields and globals, capture, reentry and unwind effects |
+| Hook | Reserved role, exact body identity, argument and result contracts, context region capabilities, and all transitively reachable primitive sites |
+| Access | Hook and site, base provenance, byte offset expression, width, alignment, access mode, synchronization and object lifetime preconditions |
+
+For the first implementable extension, the runtime can supply canonical
+built-in hook bodies from its own build. Require exact equality of the
+linked executable instructions and metadata after a verified label
+bijection, including cleanup paths, types and all branch targets. Bind
+the name used by the interpreter as well as the link name. Decline
+overrides unless verified separately. Alternatively check every raw
+access against a typed context and prove its address and lifetime
+preconditions along all paths. The current raw host operation IDs and
+integer operands provide widths but no such capabilities. Never run
+an input hook to discover its effects.
+
+After resolving those obligations, traverse all entry roots and
+implicit edges to a fixed point. Check scalar and pointer provenance
+at every use, ownership balance across every branch and unwind pad,
+and all host transitions against the runtime contracts. Include the
+post-join assertion and panic path, scheduler retention of the task and
+result, collector reentry, and teardown. Reject unmodeled indirect calls,
+foreign or cross-heap edges, pending frame lifetimes and new entry
+points. Keep ordinary interpretation opaque until the complete program
+passes and the scheduler independently confirms a stable blocked stop.

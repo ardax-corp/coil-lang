@@ -1,0 +1,38 @@
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use gc::collect;
+
+static let value: int = 0;
+
+static let drops: int = 0;
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        drops += 1;
+    }
+}
+
+gen fn direct_wait(int key) -> coroutine<unit, unit, int> {
+    let token = new Token(11);
+    let _ = task_cond_wait(key);
+    value = token.id;
+    return 0;
+}
+
+fn main() {
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let id = task_spawn(s, direct_wait(key));
+    task_yield();
+    collect();
+    task_cond_notify(key);
+    let _ = task_join(id);
+    let _ = task_scope_close(s);
+    collect();
+    if value != 11 || drops != 1 {
+        panic "wait lifecycle";
+    }
+}

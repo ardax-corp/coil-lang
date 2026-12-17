@@ -3,6 +3,8 @@
 //! verification has access only to a decoded program and a proposed manifest.
 
 pub mod experimental;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod closed;
 
 use std::collections::HashSet;
 
@@ -383,6 +385,11 @@ fn exits(program: &ArchivedProgram, f: &MirFunc, after: &[MirInst], owner: Value
     {
         return false;
     }
+    cleanup_pair(f, home)
+}
+
+fn cleanup_pair(f: &MirFunc, home: u16) -> bool {
+    use MirInst::*;
     let Some(pad) = f.cleanup.as_deref() else { return false };
     let [block] = pad.blocks.as_slice() else { return false };
     !pad.opaque_words && pad.ret_ty == Some(MirTy::I64) && pad.ret_hi_ty.is_none()
