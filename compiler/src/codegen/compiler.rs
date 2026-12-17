@@ -8910,9 +8910,8 @@ impl Compiler {
             .iter()
             .filter_map(|f| Some((f, f.mir.as_deref()?)))
             .flat_map(|(f, mir)| {
-                mir.code_targets()
+                mir.unbound_code_targets(&bound)
                     .into_iter()
-                    .filter(|t| !bound.contains(&t.0))
                     .map(|t| format!("`{}` -> `{}`", f.name, names.get(&t.0).map_or("?", String::as_str)))
                     .collect::<Vec<_>>()
             })

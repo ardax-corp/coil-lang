@@ -239,6 +239,14 @@ impl MirFunc {
         Some(mask)
     }
 
+    /// The linker's unresolved references, including cleanup and twins.
+    /// A captured program must pass the same closure check before use.
+    pub(crate) fn unbound_code_targets(&self, bound: &HashSet<u32>) -> Vec<crate::bodies::Label> {
+        let mut targets = self.code_targets();
+        targets.retain(|t| !bound.contains(&t.0));
+        targets
+    }
+
     /// The function entries this body's code names: the callees of its
     /// calls, its code pointers and function values, its cleanup pad's
     /// included.

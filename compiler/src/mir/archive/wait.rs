@@ -2,7 +2,9 @@
 //! accepts this evidence. Issuance requires fresh compiler evidence, but
 //! verification has access only to a decoded program and a proposed manifest.
 
-use common::{ArchivedProgram, WORD_SCALAR};
+use std::collections::HashSet;
+
+use common::{ArchivedProgram, StartupOp, WORD_SCALAR};
 use sha2::{Digest, Sha256};
 
 use super::{HashMap, Label, MirAllocKind, MirCastKind, MirConst, MirFunc, MirGcKind, MirInst, MirLayout, MirTy, NativeBody, Terminator, ValueId};
@@ -31,46 +33,116 @@ pub struct Direct {
     pub home: u16,
 }
 
-/// An in-memory channel for a freshly issued directory. The lifetime is
-/// that of the ordinary decoded archive, independent of the compiler.
-/// There is no loader entry point for attaching metadata to old blobs.
-pub struct Capture<'a> {
-    program: &'a ArchivedProgram,
+/// An in-memory channel for a freshly issued directory. No public
+/// constructor from archive bytes alone. No reference to the compiler.
+pub struct Capture {
+    verified: VerifiedProgram,
 }
 
-impl<'a> Capture<'a> {
-    /// Check the producer against the exact section and ownership pass.
-    /// No source body, certificate or accepted ordinal list is retained.
-    pub fn issue(bodies: &[NativeBody], ids: &HashMap<String, u32>, program: &'a ArchivedProgram) -> Option<(Self, Manifest)> {
+/// Only for the compiler round trip. The input must match a fresh capture
+/// before we use the ordinary MIR reader and compiler verification passes.
+/// This does not establish a loader for untrusted external MIR.
+struct VerifiedProgram {
+    program: ArchivedProgram,
+    bodies: Vec<NativeBody>,
+    ids: HashMap<String, u32>,
+}
+
+impl VerifiedProgram {
+    fn from_capture(source: &[NativeBody], source_ids: &HashMap<String, u32>, bytes: &[u8]) -> Option<Self> {
+        let program = common::decode_archived_program(bytes).ok()?;
         let section = &program.native_mir;
-        if super::encode(bodies, ids, &common::section_inline_scopes(section)) != *section {
+        if program.version != common::ARCHIVE_VERSION || program.memory != common::MemoryStrategy::Counting.code()
+            || !program.exports.is_empty() || program.static_word_kinds.len() != program.static_slot_count as usize
+            || super::encode(source, source_ids, &common::section_inline_scopes(section)) != *section
+        {
             return None;
         }
-        let records = derive_all(bodies, ids, program);
+        let (bodies, ids) = super::decode(section).ok()?;
+        let mut labels = HashSet::new();
+        let mut names = HashSet::new();
+        // Link names are unique. Initializers and test wrappers have
+        // independent MIR display names, which do not identify entries.
+        for body in &bodies {
+            if !names.insert(&body.name) || !labels.insert(body.entry?.0) {
+                return None;
+            }
+        }
+        // Helpers may have labels without public entry ids. The visible
+        // entry map must nevertheless close over all startup and main calls.
+        let mut pcs = HashSet::new();
+        if ids != *source_ids || program.fn_symbols.len() != ids.len() || !program.fn_symbols.iter().all(|s| {
+            ids.get(&s.name) == Some(&s.body_id) && pcs.insert(s.body_id)
+        }) || program.main.is_some_and(|pc| !pcs.contains(&pc)) {
+            return None;
+        }
+        for op in &program.startup {
+            let ok = match *op {
+                StartupOp::Call { entry } => pcs.contains(&entry),
+                StartupOp::Init { entry, slot } => pcs.contains(&entry) && slot < program.static_slot_count,
+                StartupOp::Restore { at } => {
+                    let snapshot = common::HeapSnapshot::decode(program.constants.get(at as usize..)?).ok()?;
+                    snapshot.statics.iter().all(|(slot, _)| *slot < program.static_slot_count)
+                }
+            };
+            if !ok {
+                return None;
+            }
+        }
+        for body in &bodies {
+            if !body.mir.unbound_code_targets(&labels).is_empty() {
+                return None;
+            }
+            let mut frame = Some(&body.mir);
+            while let Some(f) = frame {
+                if f.emit_refusal.is_some() || f.wait_owners.is_some() {
+                    return None;
+                }
+                f.verify().ok()?;
+                f.verify_dominance().ok()?;
+                frame = f.cleanup.as_deref();
+            }
+        }
+        Some(Self { program, bodies, ids })
+    }
+
+    fn records(&self) -> Vec<Direct> {
+        (0..self.bodies.len()).filter_map(|i| derive(&self.bodies, &self.ids, &self.program, i)).collect()
+    }
+}
+
+impl Capture {
+    /// Verify the complete round trip before deriving any WAIT facts.
+    /// Fresh ownership insertion must independently agree at issuance.
+    pub fn issue(source: &[NativeBody], ids: &HashMap<String, u32>, bytes: &[u8]) -> Option<(Self, Manifest)> {
+        let verified = VerifiedProgram::from_capture(source, ids, bytes)?;
+        let records = verified.records();
         if records.is_empty() || records.iter().any(|r| {
-            bodies[r.ordinal].mir.wait_owners.as_deref() != Some(&r.proof())
+            source[r.ordinal].mir.wait_owners.as_deref() != Some(&r.proof())
         }) {
             return None;
         }
-        Some((Self { program }, Manifest::Direct { section_digest: Sha256::digest(section).into(), records }))
+        let section_digest = Sha256::digest(&verified.program.native_mir).into();
+        Some((Self { verified }, Manifest::Direct { section_digest, records }))
     }
 
-    /// Enumerate the decoded candidates without consulting the directory.
-    /// Missing, additional or reordered rows leave every wait opaque.
-    pub fn decode(&self, manifest: Option<&Manifest>) -> Result<Vec<NativeBody>, String> {
-        let section = &self.program.native_mir;
-        let (mut bodies, ids) = super::decode(section)?;
-        let Some(Manifest::Direct { section_digest, records }) = manifest else { return Ok(bodies) };
-        if records.is_empty() || records.len() > bodies.len() || Sha256::digest(section)[..] != section_digest[..] {
-            return Ok(bodies);
+    /// Never mutate the verified input. A second admission without evidence
+    /// must remain opaque even after a successful first admission.
+    pub fn admit(&self, manifest: Option<&Manifest>) -> Vec<NativeBody> {
+        let mut bodies = self.verified.bodies.clone();
+        let Some(Manifest::Direct { section_digest, records }) = manifest else { return bodies };
+        if records.is_empty() || records.len() > bodies.len()
+            || Sha256::digest(&self.verified.program.native_mir)[..] != section_digest[..]
+        {
+            return bodies;
         }
-        let verified = derive_all(&bodies, &ids, self.program);
+        let verified = self.verified.records();
         if verified == *records {
             for record in verified {
                 bodies[record.ordinal].mir.wait_owners = Some(Box::new(record.proof()));
             }
         }
-        Ok(bodies)
+        bodies
     }
 }
 
@@ -78,15 +150,6 @@ impl Direct {
     fn proof(&self) -> WaitOwners {
         WaitOwners { task_entry: true, site: self.site, slots: vec![(self.owner, self.home)] }
     }
-}
-
-fn derive_all(bodies: &[NativeBody], ids: &HashMap<String, u32>, program: &ArchivedProgram) -> Vec<Direct> {
-    if program.version != common::ARCHIVE_VERSION || program.memory != common::MemoryStrategy::Counting.code()
-        || !program.exports.is_empty()
-    {
-        return Vec::new();
-    }
-    (0..bodies.len()).filter_map(|i| derive(bodies, ids, program, i)).collect()
 }
 
 fn derive(bodies: &[NativeBody], ids: &HashMap<String, u32>, program: &ArchivedProgram, ordinal: usize) -> Option<Direct> {
@@ -109,7 +172,6 @@ fn derive(bodies: &[NativeBody], ids: &HashMap<String, u32>, program: &ArchivedP
     let MirInst::HostInvoke { dest: site, dest_hi: None, layout: 0, args, .. } = wait else { return None };
     let site = *site;
     if args.as_slice() != [key] || f.types.get(site.index()) != Some(&MirTy::I64)
-        || f.verify().is_err() || f.verify_dominance().is_err()
     {
         return None;
     }
@@ -118,7 +180,6 @@ fn derive(bodies: &[NativeBody], ids: &HashMap<String, u32>, program: &ArchivedP
         || !exits(program, f, after, owner, alias, home)
         || program.main == Some(pc) || program.startup.iter().any(|op| matches!(op,
             common::StartupOp::Call { entry } | common::StartupOp::Init { entry, .. } if *entry == pc))
-        || bodies.iter().enumerate().any(|(i, b)| i != ordinal && (b.entry == Some(entry) || ids.get(&b.name) == Some(&pc)))
         || !condition_entry(bodies, entry)
     {
         return None;
@@ -153,7 +214,7 @@ fn condition_entry(bodies: &[NativeBody], entry: Label) -> bool {
                     && *target == entry
                 {
                     let [key] = elems.as_slice() else { return false };
-                    if caller.opaque_words || caller.verify().is_err() || caller.verify_dominance().is_err()
+                    if caller.opaque_words
                         || caller.types.get(dest.index()) != Some(&MirTy::HeapRef)
                         || caller.types.get(key.index()) != Some(&MirTy::I64)
                         || !block.insts[..i].iter().any(|inst| matches!(inst,
@@ -248,7 +309,6 @@ fn exits(program: &ArchivedProgram, f: &MirFunc, after: &[MirInst], owner: Value
     !pad.opaque_words && pad.ret_ty == Some(MirTy::I64) && pad.ret_hi_ty.is_none()
         && pad.ret_more_tys.is_empty() && pad.ret_layout == MirLayout::Word
         && pad.cleanup.is_none() && pad.homes == f.homes && pad.params.is_empty() && pad.home_base.is_none()
-        && pad.verify().is_ok() && pad.verify_dominance().is_ok()
         && matches!(block.insts.as_slice(), [
             HomeLoad { home: h, dest: a }, RcDec { src: x, guard: None, .. },
             HomeLoad { home: 1, dest: b }, RcDec { src: y, guard: None, .. },
