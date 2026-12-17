@@ -1,6 +1,6 @@
 // Seven rounds of the list churn example. The wide reduction returns
 // to interpreted main before each explicit collection.
-use gc::{collect, set_auto_collect, weak, upgrade};
+use gc::{collect, set_auto_collect, weak, upgrade, get, root, unroot};
 use io::sync::print;
 use string::format;
 
@@ -42,6 +42,17 @@ fn stats(int n) -> (int, int, int) {
     return (count, sum, largest);
 }
 
+fn ephemeral_weak() {
+    let r = root([1, 2, 3]);
+    let inner = match get(r) {
+        Option::Some(v) => v,
+        Option::None => [1, 2, 3],
+    };
+    let w = weak(inner);
+    unroot(r);
+    return w;
+}
+
 #[allocator(MarkSweep)]
 fn main() {
     let _ = set_auto_collect(false);
@@ -50,9 +61,11 @@ fn main() {
     let r = 0;
     while r < 7 {
         let (count, sum, largest) = stats(100 + r);
+        let dead = ephemeral_weak();
         let freed = if collect() > 0 { 1 } else { 0 };
+        let expired = match upgrade(dead) { Some(_) => 0, None => 1, };
         let read = match upgrade(w) { Some(node) => node.v, None => 0, };
-        let _ = print(format("%i %i %i %i %i %i\n", count, sum, largest, freed, read, live.v));
+        let _ = print(format("%i %i %i %i %i %i %i\n", count, sum, largest, freed, expired, read, live.v));
         r += 1;
     }
 }

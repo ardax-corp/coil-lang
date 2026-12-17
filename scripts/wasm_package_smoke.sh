@@ -463,14 +463,14 @@ for mode in interp compiled; do
       cat "$out.package.log" >&2; exit 1
     }
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
-  expected=$(awk 'BEGIN{for(n=100;n<107;n++) print n,n*(n-1)/2,n-1,1,71,71}')
+  expected=$(awk 'BEGIN{for(n=100;n<107;n++) print n,n*(n-1)/2,n-1,1,1,71,71}')
   [[ $actual == "$expected" ]]
   [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 7 ]]
   if [[ $mode == compiled ]]; then
     grep -q '^note: `main` runs on the interpreter:' "$out.package.log"
     [[ $(grep -c '^coil roots: wasi active MIR frames=1 ' "$out.trace") == 7 ]]
   fi
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "${expected// 1 71 71/ 0 71 71}" ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "${expected// 1 1 71 71/ 0 0 71 71}" ]]
   echo "ok   list_churn ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the
