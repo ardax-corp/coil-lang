@@ -1,0 +1,118 @@
+// @skip memory-arena Regions can defer finalizers.
+// @skip memory-gc Conservative roots can defer finalizers.
+use collections::map::HashMap;
+use gc::collect;
+use tests::assert;
+
+static let calls: int = 0;
+
+class Key {
+    pub code: int,
+    pub serial: int,
+}
+
+impl Eq for Key {
+    pub fn eq(Key a, Key b) -> bool {
+        calls = calls * 10 + a.serial;
+        return a.code == b.code;
+    }
+
+    pub fn ne(Key a, Key b) -> bool {
+        return !a.eq(b);
+    }
+}
+
+impl Hash for Key {
+    pub fn hash(Key k) -> int {
+        return 1;
+    }
+}
+
+class Item {
+    pub id: int,
+}
+
+enum Entry {
+    Plain(int),
+    Held(Item),
+    Both(Item, Item),
+}
+
+static let drops: int = 0;
+
+impl Item {
+    fn drop() {
+        drops = drops * 10 + self.id;
+    }
+}
+
+// Both carries two edges to the same child. It is a live box in the
+// generic vector. Single is split into payload and tag at the map call.
+enum Single {
+    Plain(int),
+    Held(Item),
+}
+
+#[inline(never)]
+fn move_box() -> HashMap<Key, Entry> {
+    let m: HashMap<Key, Entry> = HashMap::with_capacity(16);
+    let a = new Item(2);
+    m.insert(new Key(42, 1), Entry::Both(a, a));
+    m.insert(new Key(73, 2), Entry::Held(new Item(1)));
+    m.insert(new Key(42, 3), m.vals[0]);
+    let saved = m.vals[0];
+    m.insert(new Key(42, 4), Entry::Plain(5));
+    m.insert(new Key(73, 5), saved);
+    return m;
+}
+
+#[inline(never)]
+fn move_lanes() -> HashMap<Key, Single> {
+    let m: HashMap<Key, Single> = HashMap::with_capacity(16);
+    m.insert(new Key(42, 1), Single::Held(new Item(2)));
+    m.insert(new Key(73, 2), Single::Held(new Item(1)));
+    m.insert(new Key(42, 3), m.vals[0]);
+    let saved = m.vals[0];
+    m.insert(new Key(42, 4), Single::Plain(5));
+    m.insert(new Key(73, 5), saved);
+    return m;
+}
+
+#[inline(never)]
+fn check_box() {
+    let m = move_box();
+    collect();
+    assert!(drops == 1 && calls == 11112);
+    assert!(m.len() == 2 && m.keys[0].serial == 1 && m.keys[1].serial == 2);
+    let sum = match m.vals[1] {
+        Entry::Both(x, y) => x.id + y.id,
+        default => 0,
+    };
+    assert!(sum == 4);
+}
+
+#[inline(never)]
+fn check_lanes() {
+    let m = move_lanes();
+    collect();
+    assert!(drops == 1 && calls == 11112);
+    assert!(m.len() == 2 && m.keys[0].serial == 1 && m.keys[1].serial == 2);
+    let id = match m.vals[1] {
+        Single::Held(x) => x.id,
+        default => 0,
+    };
+    assert!(id == 2);
+}
+
+test("alias replacement keeps the shared child alive through the second slot") {
+    drops = 0;
+    calls = 0;
+    check_box()?;
+    collect();
+    assert!(drops == 12);
+    drops = 0;
+    calls = 0;
+    check_lanes()?;
+    collect();
+    assert!(drops == 12);
+}

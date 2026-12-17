@@ -287,3 +287,47 @@ replacement. The two-word MIR value in this fixture uses one-word
 backing. Its boxing operations are observed separately and are outside
 the key policy count. An element wider than two words still needs Wasm
 lowering before a compiled wide-lane claim is possible.
+
+## Value ownership after custom equality
+
+Run `scripts/check_map_values.sh <standard-library-source-root>`. Each
+map has two colliding keys. After inserting both, an equal key replaces
+the first value with itself, then with a scalar variant. A saved alias
+replaces the second value. The first key retains its identity. The
+comparison trace is 11112. The lifecycle test checks the displaced child
+drops first and the aliased child drops once after the map dies.
+
+* `map_alias` passes a payload and tag via LanePush and LaneStore. The
+  generic backing stores one word per slot. Even a self-assignment can
+  produce a different outer box. Heap allocation accounts for nested
+  edges. The folded tagged transfer sees no old word on append, and
+  considers only outer identity on replacement. A shared payload cannot
+  justify carrying the outer edge.
+* `map_both` stores an existing one-word box containing two references
+  to the same child. The indexed inline store uses the occupied frame
+  schedule. A frame transfer still retires the slot's previous edge.
+  The borrowing helper can carry the old edge when local identity is
+  proven. With two different boxes it acquires before retiring.
+* The trace records each push (P), box construction path (B or S) and
+  value accounting (V). Inline (i) and helper (h) pushes show whether
+  they acquire. For inline stores the bits are acquire, retire and
+  discharge. For local (l) and committed (c) stores the low two bits
+  show acquire and retire. Local zero in the alias case means carry.
+  These counts cover the specified slot operations only.
+
+The compiled WASI check requires zero interpreted bodies. The owning
+insert twin of `map_both` currently lacks a runtime entry ID. Its
+caller also falls back. The script reports a skip for this combination.
+`map_direct` checks the same boxed vector actions independently. Compiling
+the whole map needs a callable entry for the generated owning twin with
+its parameter ownership and resume metadata intact.
+
+Separately, Wasm rejects lane operations with more than two words. To
+reuse the existing wide helpers, bound the element width by
+`PACKED_KIND_WORDS`, reserve aligned per-call linear memory for the
+element plus three shape words and check the wasm32 extent. Follow
+`wide_lane_k` for the width and WIDE_SHAPED bit. On push and store write
+the words in order, then the optional mask and two nesting words. For
+index, put the optional shape at the start of the output area. Bind the
+wide helpers in the runner and propagate traps before reading results.
+Keep the backing, nesting, pointer and allocation checks in the host.

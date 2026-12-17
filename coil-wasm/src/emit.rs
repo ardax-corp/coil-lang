@@ -1847,12 +1847,23 @@ impl<'a> Lower<'a> {
                         self.c.local_get(self.spt);
                         self.get(*value);
                         self.c.i64_store(0);
-                        if *owned != Some(*value) {
+                        let plan = machine::native::field_transfer(*value, *owned);
+                        if plan.acquire {
                             let l = self.l(*value);
                             self.rc_inline(l, false);
+                        }
+                        if plan.discharge {
                             self.release_owned(*owned);
                         }
-                        self.rc_inline(self.t1, true);
+                        if plan.retire {
+                            self.rc_inline(self.t1, true);
+                        }
+                        if machine::native::PUSH_ROUTE_CHECK {
+                            self.ctx();
+                            self.c.i64_const(machine::native::INDEX_ROUTE_BASE + plan.route());
+                            self.call_helper("coil_native_probe");
+                            self.c.drop_();
+                        }
                     }
                     self.c.else_();
                 }

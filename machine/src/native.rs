@@ -1758,7 +1758,7 @@ pub unsafe extern "C" fn coil_native_lane_push(ctx: *mut NativeCtx, addr: u64, l
         let boxed = lane_box(heap, lo, hi, [tag_mask, payload_mask, unit_mask]);
         gc.as_mut().push(common::Value::from(boxed));
         if heap.rc_counting() {
-            heap.rc_inc_word(common::Value::from(boxed), gc.as_ref().elem_kind());
+            heap.rc_commit_element(None, common::Value::from(boxed), gc.as_ref().elem_kind());
         }
     }
     heap.account_array(gc.as_mut());
@@ -2043,7 +2043,7 @@ pub unsafe extern "C" fn coil_native_lane_push_wide(ctx: *mut NativeCtx, addr: u
         let boxed = lane_box_wide(heap, w, mask, &nest);
         gc.as_mut().push(common::Value::from(boxed));
         if heap.rc_counting() {
-            heap.rc_inc_word(common::Value::from(boxed), gc.as_ref().elem_kind());
+            heap.rc_commit_element(None, common::Value::from(boxed), gc.as_ref().elem_kind());
         }
     } else {
         return unsafe { bail(ctx) };
@@ -2059,6 +2059,12 @@ pub struct FieldTransfer {
     pub acquire: bool,
     pub retire: bool,
     pub discharge: bool,
+}
+
+impl FieldTransfer {
+    pub fn route(&self) -> i64 {
+        i64::from(self.acquire) + 2 * i64::from(self.retire) + 4 * i64::from(self.discharge)
+    }
 }
 
 pub fn field_transfer<T: PartialEq>(value: T, owned: Option<T>) -> FieldTransfer {
@@ -2095,6 +2101,7 @@ pub const FIELD_ROUTE_CHECK: bool = cfg!(feature = "map-route-check");
 pub const FIELD_ROUTE_BASE: i64 = 1 << 32;
 pub const PUSH_ROUTE_CHECK: bool = cfg!(feature = "push-route-check");
 pub const PUSH_ROUTE_BASE: i64 = 1 << 35;
+pub const INDEX_ROUTE_BASE: i64 = 1 << 36;
 
 /// `SetField` of slot `index` on an instance with slots; return `value`.
 /// Anything else: bail.
@@ -2749,6 +2756,11 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_probe(ctx: *mut NativeCtx, id: u64) -> u64 {
+    #[cfg(feature = "push-route-check")]
+    if id >= INDEX_ROUTE_BASE as u64 {
+        eprintln!("index-owner coil inline {}", id - INDEX_ROUTE_BASE as u64);
+        return 0;
+    }
     #[cfg(feature = "push-route-check")]
     if id >= PUSH_ROUTE_BASE as u64 {
         eprintln!("word-push coil inline {}", id - PUSH_ROUTE_BASE as u64);

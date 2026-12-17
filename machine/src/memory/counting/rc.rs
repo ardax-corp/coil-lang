@@ -614,7 +614,14 @@ impl Heap {
     #[inline]
     pub(crate) fn rc_store_word_element(&self, mut array: Gc<ObjArray>, index: i64, next: Value) -> Option<bool> {
         let plan = TaggedTransfer::prepare_word(self, array, index, next)?;
-        Some(plan.publish(self, || array.as_mut().store_indexed(index, next, false)))
+        #[cfg(feature = "push-route-check")]
+        let actions = u8::from(plan.acquire.is_some()) + 2 * u8::from(plan.retire.is_some());
+        let stored = plan.publish(self, || array.as_mut().store_indexed(index, next, false));
+        #[cfg(feature = "push-route-check")]
+        if stored {
+            eprintln!("index-owner coil local {actions}");
+        }
+        Some(stored)
     }
 
     /// [`Self::rc_before`] of element `index` of a lane array only (a
@@ -829,11 +836,21 @@ impl Heap {
     /// either count. All other replacements retain before retiring.
     #[inline]
     pub(crate) fn rc_replace_element(&self, old: Value, new: Value, kind: u8) {
+        self.rc_commit_element(Some(old), new, kind);
+    }
+
+    /// An appended box has no previous edge and no transferable frame
+    /// owner. Count only the outer word here. Heap::alloc already counted
+    /// its payload, which can alias the payload of another box.
+    #[inline]
+    pub(crate) fn rc_commit_element(&self, old: Option<Value>, new: Value, kind: u8) {
         let incoming = self.rc_object_of_kind(new, kind);
-        let outgoing = self.rc_object_of_kind(old, kind);
+        let outgoing = old.and_then(|v| self.rc_object_of_kind(v, kind));
         let carry = matches!((outgoing, incoming), (Some(a), Some(b))
             if a.addr() == b.addr() && TaggedTransfer::local(self, a));
         let actions = TaggedTransfer::actions(outgoing, incoming, carry);
+        #[cfg(feature = "push-route-check")]
+        eprintln!("index-owner coil committed {actions}");
         if actions & 1 != 0 && let Some(o) = incoming {
             self.rc_inc_obj(o);
         }
