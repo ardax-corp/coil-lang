@@ -2001,14 +2001,16 @@ impl Heap {
         }
         match o {
             Object::String(_) => {}
-            // Compiler forks also snapshot boxed static tuples. Their
-            // inline payload stays fixed while the incoming count is live.
+            // A compiler fork reads an immutable tuple. The transport
+            // count pins the tuple and its owned spill together. Never
+            // borrow trailing storage or infer kinds past the stamp.
             Object::Enum(e) if !fork_argument && o.is_shared() && !o.is_pinned() => {
                 let tuple = e.as_ref();
                 let payload = &tuple.payload;
-                if !tuple.is_tuple() || tuple.type_id != 0 || !payload.is_inline()
-                    || !matches!(payload.len(), 3 | 4)
-                    || !(0..payload.len()).all(|i| common::packed_word_kind(payload.kinds(), i) == common::WORD_SCALAR)
+                let len = payload.len();
+                if !tuple.is_tuple() || tuple.type_id != 0 || !(3..=common::PACKED_KIND_WORDS).contains(&len)
+                    || (!payload.is_inline() && payload.spill_capacity() < len)
+                    || !(0..len).all(|i| common::packed_word_kind(payload.kinds(), i) == common::WORD_SCALAR)
                 {
                     return false;
                 }

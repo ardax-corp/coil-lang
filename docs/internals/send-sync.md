@@ -301,12 +301,14 @@ each other's objects instead of copying them. In place so far:
   resolves the word on its published heap and checks for a counted
   cross-heap string or an immutable boxed scalar tuple owned elsewhere.
   For a tuple the published object must be shared and unpinned, have
-  the product tag and a zero finalizer key, and store three or four
-  words inline. Each word must carry an explicit `WORD_SCALAR` kind,
-  the same fact the slot visitor uses. No child owners or backing
-  buffers travel. Rebinding a static replaces its slot and leaves the
-  counted tuple intact. The ordinary two-int static uses two scalar
-  slots. A five-int tuple spills and keeps the decode and retain path.
+  the product tag and a zero finalizer key, and store three to sixteen
+  words. Each word needs an explicit `WORD_SCALAR` kind. The first
+  four fit inline. Wider tuples own their entire spill buffer. The
+  transport count keeps the tuple and that buffer alive together.
+  Only the source heap retires the buffer after the last owner goes.
+  Rebinding a static replaces its slot and leaves the counted tuple
+  intact. Two-int statics use two scalar slots. A missing stamp or a
+  word beyond the sixteen packed kinds keeps the decode and retain path.
   A pure fork snapshots these statics even when its body never reads
   them. This proof covers static installation only.
   The build-folded Coil plan in

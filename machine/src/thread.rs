@@ -3586,14 +3586,21 @@ mod tests {
 
     #[test]
     fn fork_static_scalar_products_transfer_once_per_slot() {
+        for width in 3..=common::PACKED_KIND_WORDS + 1 {
+            check_static_product(width);
+        }
+    }
+
+    fn check_static_product(width: usize) {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
         let live = source.live_object_count();
-        let values = [Value::from(7i64), Value::from(8i64), Value::from(9i64)];
-        let kinds = common::pack_word_kinds([common::WORD_SCALAR; 3]);
+        let values: Vec<_> = (7..7 + width as i64).map(Value::from).collect();
+        let kinds = common::pack_word_kinds(vec![common::WORD_SCALAR; width]);
+        let partial = common::pack_word_kinds(vec![common::WORD_SCALAR; width - 1]);
         let (product, _) = source.alloc(ObjEnum::tuple(&values, kinds), Object::Enum);
-        let (unknown, _) = source.alloc(ObjEnum::tuple(&values, 0), Object::Enum);
+        let (unknown, _) = source.alloc(ObjEnum::tuple(&values, partial), Object::Enum);
         let (variant, _) = source.alloc(ObjEnum::new(1, EnumPayload::from_slice(&values).with_kinds(kinds)), Object::Enum);
         for o in [product, unknown, variant] {
             source.rc_retain(Value::from(o.addr()));
@@ -3618,12 +3625,18 @@ mod tests {
                 assert_eq!(rt.statics[i].bits(), words[i]);
                 heap.rc_object(rt.statics[i]).unwrap()
             });
-            // Only the unknown tuple and ordinary variant defer a token.
-            assert_eq!(objects.map(|o| o.rc_count()), [2, 2, 2, 2]);
+            // The two aliases transfer their transport counts only when
+            // all slots have evidence. A missing final kind, an untracked
+            // suffix or a variant must keep its deferred transport drop.
+            let expected = if width <= common::PACKED_KIND_WORDS { 2 } else { 4 };
+            assert_eq!(objects.map(|o| o.rc_count()), [expected, expected, 2, 2], "width {width}");
             heap.rc_release_pending();
             assert_eq!(objects.map(|o| o.rc_count()), [2, 2, 1, 1]);
             let Object::Enum(gc) = objects[0] else { unreachable!() };
-            assert_eq!(gc.as_ref().elements(), &[Value::from(7i64), Value::from(8i64), Value::from(9i64)]);
+            assert_eq!(gc.as_ref().elements().len(), width);
+            for (i, value) in gc.as_ref().elements().iter().enumerate() {
+                assert_eq!(*value, Value::from(7 + i as i64));
+            }
             rt.reset_isolate();
         }).join().unwrap();
         assert_eq!(source.drain_remote_frees(), 3);
