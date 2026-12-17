@@ -3543,7 +3543,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_words_decline_lanes_unknown_nested_and_mixed_arrays() {
+    fn fork_arguments_decline_nested_arrays_and_statics_require_typed_homogeneous_edges() {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
@@ -3575,8 +3575,10 @@ mod tests {
             heap.publish_for_threads();
             let batch = WorkerArgs::decode(&mut heap, args.into(), true).unwrap();
             assert!(batch.carried.iter().all(Option::is_none));
-            for &value in batch.values() {
-                assert!(!heap.carry_read_owner(value.bits(), false));
+            for (i, &value) in batch.values().iter().enumerate() {
+                // Only the fourth case is a fully typed string array tree.
+                assert!(!heap.carry_read_owner(value.bits(), true));
+                assert_eq!(heap.carry_read_owner(value.bits(), false), i == 3);
                 assert_eq!(heap.rc_object(value).unwrap().rc_count(), 2);
             }
             batch.release(&mut heap);
@@ -3596,7 +3598,7 @@ mod tests {
 
     #[test]
     fn read_product_walks_shared_array_levels_without_moving_child_counts() {
-        for depth in [2, 65] {
+        for (depth, wrapped) in [(2, true), (65, true), (2, false), (65, false)] {
             let mut source = Heap::default();
             source.set_memory(common::MemoryStrategy::Counting);
             source.publish_for_threads();
@@ -3612,21 +3614,28 @@ mod tests {
                 addresses.push(node.addr());
                 edge = Value::from(node.addr());
             }
-            let stamp = common::pack_word_kinds([common::WORD_POINTER, common::WORD_SCALAR, common::WORD_POINTER]);
-            let tuple = ObjEnum::tuple(&[edge, Value::from(7i64), edge], stamp);
-            let (root, _) = source.alloc(tuple, Object::Enum);
-            let v = Value::from(root.addr());
+            let v = if wrapped {
+                let stamp = common::pack_word_kinds([common::WORD_POINTER, common::WORD_SCALAR, common::WORD_POINTER]);
+                let tuple = ObjEnum::tuple(&[edge, Value::from(7i64), edge], stamp);
+                let (root, _) = source.alloc(tuple, Object::Enum);
+                addresses.push(root.addr());
+                Value::from(root.addr())
+            } else {
+                edge
+            };
             source.rc_retain(v);
             let mut args = copy_statics_out(&source, &[v.bits(); 3], &[common::WORD_POINTER; 3], true);
             drop(args.pop());
             source.rc_drop(v);
-            addresses.push(root.addr());
+            let addr = v.bits();
             let result = std::thread::spawn(move || {
                 let mut rt = crate::runtime::Runtime::new();
                 rt.statics = vec![Value::default(); 2];
                 let heap = rt.heap.owned_mut();
                 heap.set_memory(common::MemoryStrategy::Counting);
                 heap.publish_for_threads();
+                assert!(heap.carry_read_owner(addr, false));
+                assert!(!heap.carry_read_owner(addr, true));
                 let check = |h: &Heap| {
                     for &addr in &addresses {
                         assert_eq!(h.rc_object(Value::from(addr)).unwrap().rc_count(), 2);
@@ -3642,7 +3651,7 @@ mod tests {
                 rt.reset_isolate();
                 result
             }).join().unwrap();
-            assert_eq!(source.drain_remote_frees(), depth + 1); // tuple and every array
+            assert_eq!(source.drain_remote_frees(), depth + usize::from(wrapped));
             assert_eq!(source.live_object_count(), live + 1);
             assert_eq!(leaf.rc_count(), 1);
             drop(result);
@@ -3668,14 +3677,18 @@ mod tests {
         let v = Value::from(root.addr());
         source.rc_retain(v);
         let check = |source: &Heap, want| {
-            let args = copy_statics_out(source, &[v.bits()], &[common::WORD_POINTER], true);
+            let direct = outer.addr();
+            let args = copy_statics_out(source, &[v.bits(), direct], &[common::WORD_POINTER; 2], true);
             let addr = v.bits();
             std::thread::spawn(move || {
                 let mut worker = Heap::default();
                 worker.set_memory(common::MemoryStrategy::Counting);
                 worker.publish_for_threads();
                 assert!(matches!(args[0], Some(SpawnArg::Read(_))));
+                assert!(matches!(args[1], Some(SpawnArg::Read(_))));
                 assert_eq!(worker.carry_read_owner(addr, false), want);
+                assert_eq!(worker.carry_read_owner(direct, false), want);
+                assert!(!worker.carry_read_owner(direct, true));
                 drop(args);
             }).join().unwrap();
         };

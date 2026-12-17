@@ -2021,7 +2021,7 @@ impl Heap {
                         common::WORD_SCALAR => continue,
                         common::WORD_POINTER => {
                             let owner = home.get_or_insert_with(|| crate::memory::published_owner(o.addr()));
-                            if !owner.is_some_and(|id| self.fork_product_edge(id, value)) {
+                            if !owner.is_some_and(|id| self.fork_static_edge(id, value)) {
                                 return false;
                             }
                         }
@@ -2031,12 +2031,19 @@ impl Heap {
             }
             // The transport count pins a read-only array and its buffer.
             // Both arguments and static slots carry only the root.
-            // The array still owns every string edge, including aliases.
+            // Only static snapshots admit nested arrays. Arguments keep
+            // their flat string proof and their own release protocol.
             Object::Array(a) if o.is_shared() && !o.is_pinned() => {
                 let array = a.as_ref();
                 let leaf = array.is_packed() || array.is_singles() || array.is_scalar_words();
-                if !leaf && !self.fork_string_edges(o.addr(), array) {
-                    return false;
+                if !leaf {
+                    let valid = if fork_argument {
+                        self.fork_string_edges(o.addr(), array)
+                    } else {
+                        crate::memory::published_owner(word)
+                            .is_some_and(|home| self.fork_static_edge(home, Value::from(word)))
+                    };
+                    if !valid { return false }
                 }
             }
             _ => return false,
@@ -2044,10 +2051,10 @@ impl Heap {
         TaggedTransfer::steps(true, true, o.addr() == word) & 4 != 0
     }
 
-    // Only the tuple count moves. The synchronous read-only fork keeps
-    // the tuple, each owned array and every buffer live until join. No
+    // Only the static root count moves. The synchronous read-only fork
+    // keeps each owned array and every buffer live until join. No
     // activation, callback or heap mutation may intervene in this walk.
-    fn fork_product_edge(&self, home: crate::memory::HeapId, word: Value) -> bool {
+    fn fork_static_edge(&self, home: crate::memory::HeapId, word: Value) -> bool {
         if self.fork_string_edge(home, word) {
             return true;
         }

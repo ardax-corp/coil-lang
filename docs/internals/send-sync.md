@@ -308,6 +308,9 @@ each other's objects instead of copying them. In place so far:
   fork arguments below. Each slot takes one transport count. The
   array owns its buffer and every string occurrence until the source
   heap retires it. A repeated alias adds no extra child count.
+  Direct read-only static arrays can use the same checked walk as
+  tuple fields below. Only the root count moves. Each inner array
+  keeps its own buffer and one owner per child occurrence.
   Other reference arrays keep decode and retain. Ordinary writable
   worker statics still use the isolate copy path.
   For a tuple the published object must be shared and unpinned, have
