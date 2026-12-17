@@ -1,0 +1,40 @@
+// The native allocation helper borrows up to eight words from its stack
+// buffer. A larger allocation can take the spill buffer directly.
+use tests::assert;
+use gc::collect;
+
+gen fn saved(int a, int b, int c, int d, int e, int f, int g, int h, Vec<int> last) {
+    yield a + b + c + d + e + f + g + h;
+    return last;
+}
+
+test("arrays on either side of the spill threshold keep their own elements") {
+    let a: Vec<int> = [0, 1, 2, 3, 4, 5, 6, 7];
+    let b: Vec<int> = [8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let _ = collect();
+    for i in 0..8 {
+        assert!(a[i] == i && b[i] == i + 8);
+    }
+    assert!(b[8] == 16);
+}
+
+test("a suspended generator retains all nine argument words") {
+    let gen_handle = saved(1, 2, 3, 4, 5, 6, 7, 8, [99, 100]);
+    let _ = collect();
+    match resume gen_handle {
+        GeneratorStep::Yielded(x) => {
+            assert!(x == 36);
+        },
+        GeneratorStep::Returned(_) => {
+            assert!(false);
+        },
+    }
+    match resume gen_handle {
+        GeneratorStep::Yielded(_) => {
+            assert!(false);
+        },
+        GeneratorStep::Returned(s) => {
+            assert!(s[0] == 99 && s[1] == 100);
+        },
+    }
+}

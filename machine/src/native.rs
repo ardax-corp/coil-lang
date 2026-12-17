@@ -2333,6 +2333,7 @@ pub use common::native_alloc::{
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words: *const u64, n: u64, extra: u64) -> u64 {
     use crate::memory::{EnumPayload, ObjArray, ObjEnum, ObjInstance, Object};
+    use std::borrow::Cow;
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return unsafe { bail(ctx) };
     };
@@ -2340,9 +2341,9 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
     // The words, on the stack when few: an enum or a closure copies them
     // into its own storage, so most allocations need no buffer on the heap.
     let mut buf = [common::Value::default(); 8];
-    let spill: Vec<common::Value>;
-    let values: &[common::Value] = if kind == ALLOC_OBJECT || n == 0 {
-        &[]
+    // Arrays and coroutines can take the spill buffer as their own storage.
+    let values: Cow<'_, [common::Value]> = if kind == ALLOC_OBJECT || n == 0 {
+        Cow::Borrowed(&[])
     } else {
         // SAFETY: the caller passes `n` words.
         let words = unsafe { std::slice::from_raw_parts(words, n) };
@@ -2350,15 +2351,14 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
             for (b, &w) in buf.iter_mut().zip(words) {
                 *b = common::Value::from(w);
             }
-            &buf[..n]
+            Cow::Borrowed(&buf[..n])
         } else {
-            spill = words.iter().map(|&w| common::Value::from(w)).collect();
-            &spill
+            Cow::Owned(words.iter().map(|&w| common::Value::from(w)).collect())
         }
     };
     let addr = match kind {
         ALLOC_ARRAY => {
-            let mut arr = ObjArray::from_values(values.to_vec(), heap);
+            let mut arr = ObjArray::from_values(values.into_owned(), heap);
             if extra != 0 {
                 arr.set_elem_kind(extra as u8 & 0x7);
                 // Not allocated yet: the allocation counts the packed size.
@@ -2370,7 +2370,7 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
             if !n.is_multiple_of(2) {
                 return unsafe { bail(ctx) };
             }
-            heap.alloc(ObjArray::from_lanes(values.to_vec(), 2, extra), Object::Array).0.addr()
+            heap.alloc(ObjArray::from_lanes(values.into_owned(), 2, extra), Object::Array).0.addr()
         }
         // A lane array of wide elements: `extra & 0xff` words each, the
         // lanes whose bits `extra >> 8` sets heap words.
@@ -2379,7 +2379,7 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
             if !(3..=common::PACKED_KIND_WORDS).contains(&k) || !n.is_multiple_of(k) {
                 return unsafe { bail(ctx) };
             }
-            heap.alloc(ObjArray::from_lanes(values.to_vec(), k, mask), Object::Array).0.addr()
+            heap.alloc(ObjArray::from_lanes(values.into_owned(), k, mask), Object::Array).0.addr()
         }
         ALLOC_DROP_ENUM => {
             let Some((&type_id, payload)) = values.split_last() else {
@@ -2407,7 +2407,7 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
                 // A payload-less variant is shared, as `MakeEnum`.
                 return heap.immortal_unit_enum(tag).addr();
             }
-            let payload = match values {
+            let payload = match values.as_ref() {
                 [a] => EnumPayload::one(*a),
                 [a, b] => EnumPayload::two(*a, *b),
                 v => EnumPayload::from_slice(v),
@@ -2432,7 +2432,7 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
             let coro = crate::memory::ObjCoroutine {
                 state: crate::CoroState::Suspended,
                 resume_ip: target,
-                saved_stack: values.to_vec(),
+                saved_stack: values.into_owned(),
                 saved_live_mask: live_mask,
                 started: false,
                 closeable: false,
