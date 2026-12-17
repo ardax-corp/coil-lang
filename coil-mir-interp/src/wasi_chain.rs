@@ -203,3 +203,48 @@ pub unsafe extern "C" fn coil_wasi_poll_main_v1(ctx: *mut NativeCtx, pc: u64, wo
     unsafe { rt::coil_native_collect(ctx) };
     drop(guard);
 }
+
+/// # Safety
+/// The package just filled this coil_native_park_frame record, including
+/// all value words and homes. The emitter certifies the exact direct site
+/// and, for a condition wait, its sole integer parameter as the argument.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_offer_park_v1(
+    ctx: *mut NativeCtx, rec: *const u64, pc: u32, site: u32, kind: u32,
+) {
+    // SAFETY: this is the current compiled frame's record. The caller
+    // relinquishes it to run_call only after this synchronous copy.
+    unsafe {
+        let c = &*ctx;
+        if rec.is_null() || c.parked.cast_const().cast::<u64>() != rec || c.park_kind != u64::from(kind)
+            || c.bail != rt::BAIL_PARKED || c.calls != 0 || c.park != 0 || !c.resume.is_null()
+            || !c.pads.as_ref().is_some_and(Vec::is_empty)
+            || !crate::exec::native_ok() || crate::debug::active() || !machine::conservative::on()
+        {
+            return;
+        }
+        let Some(e) = rt::entry_of(ctx, u64::from(pc)) else { return };
+        if e.data == 0 || e.data as u64 != c.entry_data { return }
+        let body = &*(e.data as *const Body);
+        let f = &body.mir;
+        let n = f.types.len() + f.homes.len();
+        if body.pc != pc || body.native.is_none() || n == 0 || n > WORDS || site == 0
+            || *rec.cast::<[u64; rt::PARK_HEAD]>() != [rt::PARK_MAGIC, n as u64, u64::from(site), u64::from(pc), 0, 0]
+        {
+            return;
+        }
+        let words = std::slice::from_raw_parts(rec.add(rt::PARK_HEAD), n);
+        let (route, key) = match c.park_kind {
+            rt::PARK_YIELD if e.generator => ("yield", None),
+            rt::PARK_WAIT if f.params.len() == 1 && !f.opaque_words && c.gen_homes == 0 && c.gen_mask == 0 => {
+                let Some(&key) = words.get(crate::reg(f.params[0])) else { return };
+                ("wait", Some(key as i64))
+            }
+            _ => return,
+        };
+        if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            eprintln!("coil roots: wasi compiled park {route} pc={pc} site={site} words={n}");
+        }
+        machine::conservative::wasi::offer(c, words, &[], key);
+    }
+}

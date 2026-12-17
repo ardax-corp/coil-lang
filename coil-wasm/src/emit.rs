@@ -39,6 +39,7 @@ pub fn explicit_collect(f: &MirFunc) -> bool {
 }
 
 pub const COLLECT_PAIR: &str = "coil_wasi_collect_pair_v1";
+pub const OFFER_PARK: &str = "coil_wasi_offer_park_v1";
 pub const POLL_MAIN: &str = "coil_wasi_poll_main_v1";
 pub const COLLECT_MAIN: &str = "coil_wasi_collect_main_v1";
 pub const WIDE_INDEX: &str = "coil_native_lane_index_wide";
@@ -120,6 +121,7 @@ pub struct Env {
     pub custom_strategy: bool,
     /// Packaged program's main entry and optional runner helper.
     pub collect_main: Option<(u32, u32)>,
+    pub offer_park: Option<u32>,
     pub poll_main: Option<u32>,
     /// Total word count and optional runner helper for one direct caller.
     pub collect_pair: Option<(usize, u32)>,
@@ -1142,6 +1144,25 @@ impl<'a> Lower<'a> {
         if let Some((hp, _)) = self.homes {
             self.c.local_get(rec).i32_const(Self::park_off(self.f.types.len()) as i32).i32_add().local_get(hp);
             self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
+        }
+        // Only after every local and home has reached the record.
+        // A wrapping call, yield-from or indirect wait has no certificate.
+        if let (Some(offer), Some(p)) = (self.env.offer_park, &self.park)
+            && words <= 512 && self.callees.iter().all(|c| c.func.is_some())
+        {
+            for (i, b) in self.f.blocks.iter().enumerate() {
+                let Some(&site) = p.site_of.get(&i) else { continue };
+                let kind = match b.insts.first() {
+                    Some(MirInst::Yield { from: false, .. }) => machine::native::PARK_YIELD,
+                    Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, .. })
+                        if self.f.params.len() == 1 && args.as_slice() == self.f.params.as_slice()
+                            && ty_of(self.f, self.f.params[0]) == MirTy::I64 && !self.f.opaque_words => machine::native::PARK_WAIT,
+                    _ => continue,
+                };
+                self.c.local_get(ps).i32_const(site as i32).raw(enc::I32_EQ).if_();
+                self.c.local_get(0).local_get(rec).i32_const(pc as i32).i32_const(site as i32);
+                self.c.i32_const(kind as i32).call(offer).end();
+            }
         }
         self.leave();
         for _ in 0..self.words {

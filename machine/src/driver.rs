@@ -2536,8 +2536,8 @@ impl GcHost for Driver<'_> {
         }
         if rt.closeables && frames.is_none() {
             // The flag records past registrations, even after the last
-            // coroutine was freed. Only a fully interpreted activation
-            // can use this empty census after a generator has run.
+            // coroutine was freed. Require an activation certified
+            // for a complete census even after the last generator ran.
             return None;
         }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {

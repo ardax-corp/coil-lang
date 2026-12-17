@@ -72,6 +72,13 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             return Err("the runner has a different compiled main root protocol".into());
         }
         env.collect_main = Some((pc, idx));
+        if r.exports.contains_key(emit::OFFER_PARK) {
+            let (offer, ty) = r.func(emit::OFFER_PARK)?;
+            if ty.params != [enc::I32; 5] || !ty.results.is_empty() {
+                return Err("the runner has a different compiled park protocol".into());
+            }
+            env.offer_park = Some(offer);
+        }
         if r.exports.contains_key(emit::POLL_MAIN) {
             let (poll, ty) = r.func(emit::POLL_MAIN)?;
             if ty.params != [enc::I32, enc::I64, enc::I32, enc::I32] || !ty.results.is_empty() {
@@ -342,6 +349,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         custom_strategy: g.custom_strategy,
         collect_main: None,
         poll_main: None,
+        offer_park: None,
         collect_pair: None,
         chain: None,
         hash_seed: word(32),

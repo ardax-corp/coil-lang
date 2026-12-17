@@ -419,7 +419,9 @@ unsafe fn collect_wasi(
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi compiled {route} words={n}");
         }
-        machine::conservative::wasi::publish(ctx, e.data, std::slice::from_raw_parts(words, n), None, invoke)
+        // Only the sole compiled main can admit parked snapshots.
+        let frames = (leaf.is_none() && (&*body.program).compiled_application).then_some(1);
+        machine::conservative::wasi::publish(ctx, e.data, std::slice::from_raw_parts(words, n), frames, invoke)
     }
 }
 

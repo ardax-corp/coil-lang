@@ -57,6 +57,10 @@ pub struct InterpProgram {
 
 /// The bodies of a program.
 pub struct Program {
+    // Match the package emitter's body set. Reserved strategy hooks
+    // stay in the runtime and never form a compiled application frame.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    compiled_application: bool,
     bodies: Vec<Body>,
     /// By [`Label`], `u32::MAX` for a label with no body.
     by_label: Vec<u32>,
@@ -365,7 +369,12 @@ fn prepare_from(
     let mut refused = Vec::new();
     let labels = bodies.iter().filter_map(|b| b.entry).map(|l| l.0 as usize + 1).max().unwrap_or(0);
     let mut by_label = vec![u32::MAX; labels];
-    let mut program = Arc::new(Program { bodies: Vec::new(), by_label: Vec::new(), by_pc: HashMap::new() });
+    let mut program = Arc::new(Program {
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        compiled_application: bodies.iter().all(|b| compiler::macros::is_memory_hook(&b.name)
+            || body_ids.get(&b.name).is_some_and(|pc| native.contains_key(pc))),
+        bodies: Vec::new(), by_label: Vec::new(), by_pc: HashMap::new(),
+    });
     let at = Arc::as_ptr(&program);
     let mut built = Vec::with_capacity(bodies.len());
     for (i, b) in bodies.into_iter().enumerate() {

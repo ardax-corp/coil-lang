@@ -423,11 +423,11 @@ pub mod wasi {
         ctx: *mut NativeCtx,
         body: usize,
         words: Vec<u64>,
-        interpreted_frames: Option<usize>,
+        census_frames: Option<usize>,
         pressure: bool,
     }
 
-    // A scoped handoff from the interpreter to run_call. The generation
+    // A scoped handoff from the running engine to run_call. The generation
     // belongs to exactly one invocation, even when resume reuses addresses.
     pub(crate) struct YieldRoots {
         generation: u64,
@@ -457,7 +457,7 @@ pub mod wasi {
     }
 
     /// # Safety
-    /// Only a direct interpreted yield or condition wait may offer its complete
+    /// Only a direct yield or condition wait may offer its complete
     /// immutable state here, immediately before returning to run_call.
     pub unsafe fn offer(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], condition: Option<i64>) {
         let Some(mut r) = OFFER.take() else { return };
@@ -505,13 +505,13 @@ pub mod wasi {
     }
 
     /// # Safety
-    /// Publish every active register and home. Only the interpreter may
-    /// supply a frame count, after proving the entire program interpreted.
+    /// Publish every active register and home. Supply a frame count only
+    /// for a fully interpreted program or a fully compiled sole main.
     /// Invoke only the matching gc_collect here.
-    pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], interpreted_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
+    pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], census_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = Clear;
         if ACTIVE.take().is_none() && regs.len() <= crate::roots::limit() {
-            ACTIVE.set(Some(Snapshot { ctx, body, interpreted_frames, pressure: false, words: regs.to_vec() }));
+            ACTIVE.set(Some(Snapshot { ctx, body, census_frames, pressure: false, words: regs.to_vec() }));
         }
         invoke()
     }
@@ -526,14 +526,14 @@ pub mod wasi {
             let mut words = Vec::with_capacity(n);
             words.extend_from_slice(regs);
             words.extend_from_slice(scratch);
-            ACTIVE.set(Some(Snapshot { ctx, body, interpreted_frames: interpreted.then_some(1), pressure: true, words }));
+            ACTIVE.set(Some(Snapshot { ctx, body, census_frames: interpreted.then_some(1), pressure: true, words }));
         }
         Clear
     }
 
     pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<(Vec<u64>, Option<usize>)> {
         let snap = ACTIVE.take()?;
-        (snap.ctx == ctx && snap.body == body && snap.pressure == pressure).then_some((snap.words, snap.interpreted_frames))
+        (snap.ctx == ctx && snap.body == body && snap.pressure == pressure).then_some((snap.words, snap.census_frames))
     }
 }
 
