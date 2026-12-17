@@ -204,7 +204,7 @@ fn last(int s) {
     if (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_STRING_HEADER_WANT {
         let tag = load8(wrapping_add(o, LAYOUT_STRING_TAG_AT));
         let held = 0;
-        if tag != LAYOUT_STRING_INLINE_TAG {
+        if tag != DIRECT_INLINE_TAG {
             if tag != LAYOUT_STRING_SHARED_TAG {
                 release_word(s, 1);
                 return;

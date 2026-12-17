@@ -169,10 +169,28 @@ fn with_layout(src: &str) -> String {
     src
 }
 
+/// Shared with the machine build's nursery and counted release tables.
+#[doc(hidden)]
+pub const STRING_RELEASE_SOURCE: &str = include_str!("../mir/string_release.coil");
+
+/// Compile the no-links, last-owner inline row once when preparing the
+/// embedded hook. The selected operand is a layout query, so cached MIR
+/// still gets its actual tag from the executing machine. A deferred row
+/// uses an impossible byte tag, leaving the shared-view path intact.
+fn counting_source(policy: &str) -> String {
+    let facts = [("LIVE", 0), ("WEAK", 0), ("INTERNED", 0), ("INLINE", 1)];
+    let tag = match crate::bootstrap_int_constant(policy, &facts, "DIRECT") {
+        Some(3) => "LAYOUT_STRING_INLINE_TAG",
+        Some(0) => "256",
+        _ => panic!("invalid direct string release"),
+    };
+    with_layout(&include_str!("../prelude/mem_rc.coil").replace("DIRECT_INLINE_TAG", tag))
+}
+
 /// Source of the embedded [`MEM_RC_MODULE`]: Coil over `mem::raw`
 /// ([`with_layout`]).
 pub fn mem_rc_source() -> &'static str {
-    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem_rc.coil")));
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| counting_source(STRING_RELEASE_SOURCE));
     SOURCE.as_str()
 }
 
