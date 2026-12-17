@@ -289,8 +289,7 @@ scratch (at most 512 words). No host argument buffer is in use. The copy
 has no borrow into the activation and expires when the poll returns.
 Only the threshold branch of `safepoint` may consume it. Explicit collection
 and cap enforcement cannot use it. The pressure trace reports the count
-returned by the sweep. Scheduled tasks, coroutines and
-the entry and return polls have no automatic publication.
+returned by the sweep. Entry and return polls have no automatic publication.
 
 A fully compiled WASI package can also poll on a back edge of the
 parameterless MarkSweep main. The compiler checks the optional export
@@ -299,7 +298,7 @@ parameterless MarkSweep main. The compiler checks the optional export
 restored park record. All main sites share one bounded spill area.
 The runner requires an empty direct-call chain and validates the entry,
 word count and pressure before calling `coil_native_collect`. It skips
-pending drops, coroutines and heaps over their cap. A compiled poll
+pending drops and heaps over their cap. A compiled poll
 trace records an attempt. Only a pressure trace after sweep reports
 reclamation. This path relies on allocations that set `gc_due`. An
 inline bump alone does not request a poll. Older runners or emitters
@@ -309,8 +308,13 @@ For a direct compiled call chain, the optional `coil_wasi_poll_chain_v1`
 helper checks the generation captured at callee entry against the active
 caller links. It combines the caller copies and the current back-edge spill
 only after validating the chain and the combined word limit. A missing
-generation cannot authorize a sole-main poll. Parked continuations still
-prevent automatic tracing.
+generation cannot authorize a sole-main poll. The driver can include a
+complete set of suspended generator records or a single directly blocked
+condition waiter. It checks the same generations and word bounds as for
+explicit collection. A notified waiter, a missing owner or a heap edge
+that could schedule a coroutine close prevents this pressure sweep.
+Pending task releases and other cleanup that could reenter the driver
+invalidate the snapshot before cleanup runs.
 
 Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
 depth or word count, and missing publications retain everything.
