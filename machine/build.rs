@@ -5,6 +5,7 @@ mod bootstrap_wasm;
 use compiler::native_mir::{self, MirConst, MirFunc, MirInst, MirUnaryOp, Terminator};
 
 fn main() {
+    tagged_transfers();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
@@ -41,4 +42,26 @@ fn main() {
         }
         bootstrap_native::finish(m, &out);
     }
+}
+
+// Compile each scalar row once on the build host, including cross builds.
+// A bad policy must fail the build before any executable can use it.
+fn tagged_transfers() {
+    println!("cargo:rerun-if-changed=src/memory/counting/tagged_transfer.coil");
+    let source = include_str!("src/memory/counting/tagged_transfer.coil");
+    let table: [u8; 8] = std::array::from_fn(|i| {
+        let old = i as i64 & 1;
+        let new = (i >> 1) as i64 & 1;
+        let same = (i >> 2) as i64;
+        let facts = [("OLD", old), ("NEW", new), ("SAME", same)];
+        let plan = compiler::bootstrap_int_constant(source, &facts, "PLAN")
+            .expect("fold tagged owner transition");
+        let carry = (plan >> 2) & 1;
+        assert!((0..8).contains(&plan) && carry <= same);
+        assert_eq!((plan & 1) + carry, new);
+        assert_eq!(((plan >> 1) & 1) + carry, old);
+        plan as u8
+    });
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("tagged_transfers.bin"), table).unwrap();
 }

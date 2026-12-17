@@ -7,6 +7,8 @@ pub(crate) mod escape;
 pub mod comptime_cache;
 mod comptime_expr;
 mod const_fold;
+#[doc(hidden)]
+pub use const_fold::bootstrap_int_constant;
 pub mod debug_vars;
 #[cfg(any(test, feature = "dissect"))]
 mod dissect;
