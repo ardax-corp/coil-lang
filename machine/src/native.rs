@@ -1945,7 +1945,7 @@ pub unsafe extern "C" fn coil_native_lane_store_wide(ctx: *mut NativeCtx, addr: 
     };
     let stored = if gc.as_ref().lanes() == k {
         // One element's heap words counted: no diff of the whole array.
-        usize::try_from(index).is_ok_and(|i| heap.rc_set_wide_lanes(gc.as_mut(), i, w))
+        usize::try_from(index).is_ok_and(|i| heap.rc_store_wide_element(gc, i, w, mask))
     } else if let Some(old) = gc.as_ref().read_indexed(index, false).filter(|_| gc.as_ref().lanes() == 1) {
         let Some(nest) = common::lane_nest_unpack(nest_lo, nest_hi, k) else {
             return unsafe { bail(ctx) };
