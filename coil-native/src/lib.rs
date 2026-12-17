@@ -1614,8 +1614,6 @@ fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
 enum GuardStep {
     /// An element access a guard can check: array, index and view kind.
     Access(ValueId, ValueId, GuardView),
-    /// A byte load of this array: it has no word view.
-    Bytes(ValueId),
     /// An op that leaves every array where it is.
     Plain,
     /// Anything else: it may move or resize an array.
@@ -1626,7 +1624,7 @@ fn guard_step(f: &MirFunc, singles: &SingleValues, inst: &MirInst) -> GuardStep 
     match inst {
         MirInst::Index { dest, array, index, .. } => {
             if f.byte_loads.contains(dest) {
-                GuardStep::Bytes(*array)
+                GuardStep::Access(*array, *index, GuardView::Bytes)
             } else if singles.loads.contains_key(dest) && ty_of(f, *dest) == MirTy::F64 {
                 GuardStep::Access(*array, *index, GuardView::Singles)
             } else {
@@ -1726,7 +1724,6 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
                     break;
                 }
                 GuardStep::Access(..) | GuardStep::Plain => {}
-                GuardStep::Bytes(a) if a != array => {}
                 _ => break,
             }
         }
@@ -2410,9 +2407,10 @@ struct BlockCx<'a> {
 }
 
 /// How a guarded access reaches its array ([`GuardLoop`]): through the
-/// word view (a store: a plain one) or the singles view.
+/// word view (a store: a plain one), byte view or singles view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GuardView {
+    Bytes,
     Words { store: bool },
     Singles,
 }
@@ -2647,14 +2645,12 @@ fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, s
         let mut arrays: HashMap<ValueId, Seen> = HashMap::default();
         let mut bad: HashSet<ValueId> = HashSet::default();
         let mut fine = true;
+        let mut stores = false;
         for b in body.iter().map(|b| by_id[b]) {
             for inst in &b.insts {
+                stores |= matches!(inst, MirInst::StoreIndex { .. });
                 let access = match guard_step(f, singles, inst) {
                     GuardStep::Access(array, index, view) => Some((array, index, view)),
-                    GuardStep::Bytes(array) => {
-                        bad.insert(array);
-                        None
-                    }
                     GuardStep::Plain => None,
                     GuardStep::Other => {
                         fine = false;
@@ -2674,7 +2670,7 @@ fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, s
                 e.0 = match (e.0, view) {
                     (None, v) => Some(v),
                     (Some(GuardView::Words { store: a }), GuardView::Words { store: b }) => Some(GuardView::Words { store: a || b }),
-                    (Some(GuardView::Singles), GuardView::Singles) => Some(GuardView::Singles),
+                    (Some(a), b) if a == b => Some(a),
                     _ => {
                         bad.insert(array);
                         e.0
@@ -2695,6 +2691,11 @@ fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, s
         let mut terms: Vec<ValueId> = Vec::new();
         for (array, (view, cks, indexes, ops, read)) in arrays {
             let Some(view) = view.filter(|_| !bad.contains(&array)) else { continue };
+            // A store through any alias can widen packed bytes to words.
+            // Only reuse a byte pointer across a read-only loop.
+            if view == GuardView::Bytes && stores {
+                continue;
+            }
             covered.extend(indexes.into_iter().map(|i| (array, i)));
             no_overflow.extend(ops);
             terms.extend(read);
@@ -8278,6 +8279,7 @@ impl<'a> Lower<'a> {
             }
             let vars = self.views[array];
             let len = match view {
+                GuardView::Bytes => self.b.use_var(vars.bytes),
                 GuardView::Singles => self.b.use_var(vars.singles),
                 GuardView::Words { .. } => self.b.use_var(vars.words),
             };
@@ -8345,6 +8347,7 @@ impl<'a> Lower<'a> {
                 let i = self.get(f, *index);
                 let i = self.coerce(i, types::I64);
                 let c = match view {
+                    GuardView::Bytes => unreachable!("byte loads never start an update segment"),
                     GuardView::Singles => self.singles_has(array, i),
                     GuardView::Words { .. } => self.view_has(array, i, true),
                 };
@@ -8906,6 +8909,16 @@ impl<'a> Lower<'a> {
                 let call = self.b.ins().call(self.coro_done, &[cx, h]);
                 let w = self.b.inst_results(call)[0];
                 self.set_word(f, *dest, w);
+            }
+            // The loop guard checked both the representation and the
+            // complete index range. Emit just the load in the fast copy.
+            MirInst::Index { dest, array, index, .. } if self.guarded_now == Some(*array) && f.byte_loads.contains(dest) => {
+                let i = self.get(f, *index);
+                let p = self.b.use_var(self.views[array].ptr);
+                let at = self.b.ins().iadd(p, i);
+                let w = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), at, 0);
+                self.set_word(f, *dest, w);
+                self.view_of(f, *dest);
             }
             MirInst::Index { dest, array, index, .. } if self.singles.loads.contains_key(dest) && machine::native::array_slots().inline_view => {
                 self.single_index(f, *dest, *array, *index);
@@ -14523,6 +14536,38 @@ mod tests {
         b3.term = Some(Terminator::Return { lo: Some(v(5)), hi: None, more: Vec::new() });
         f.blocks = vec![b0, b1, b2, b3];
         assert_eq!(loop_facts(&f, &f.preds(), false, true).indexed, HashSet::from_iter([v(0)]));
+    }
+
+    #[test]
+    fn a_byte_guard_requires_a_loop_without_element_stores() {
+        let mut f = MirFunc::new("bytes");
+        let (v, b) = (ValueId, BlockId);
+        f.params = vec![v(0), v(1), v(2)];
+        f.types = vec![MirTy::I64; 10];
+        f.types[0] = MirTy::HeapRef;
+        f.types[1] = MirTy::HeapRef;
+        f.types[6] = MirTy::Bool;
+        f.blocks = (0..4).map(|id| MirBlock::new(b(id))).collect();
+        for n in 0..2 {
+            f.blocks[0].insts.push(MirInst::Const { dest: v(3 + n), c: compiler::native_mir::MirConst::I64(i64::from(n)) });
+        }
+        f.blocks[0].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[1].insts.push(MirInst::Phi { dest: v(5), ty: MirTy::I64, args: vec![(b(0), v(3)), (b(2), v(8))] });
+        f.blocks[1].insts.push(MirInst::Cmp { dest: v(6), op: MirCmpOp::Lt, ty: MirTy::I64, lhs: v(5), rhs: v(2) });
+        f.blocks[1].term = Some(Terminator::Br { cond: v(6), taken: b(2), not_taken: b(3) });
+        f.blocks[2].insts.push(MirInst::Index { dest: v(7), array: v(0), index: v(5), unchecked: false });
+        f.byte_loads.insert(v(7));
+        f.blocks[2].insts.push(MirInst::Bin { dest: v(8), op: MirBinOp::Add, ty: MirTy::I64, lhs: v(5), rhs: v(4) });
+        f.blocks[2].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[3].term = Some(Terminator::Return { lo: None, hi: None, more: vec![] });
+        let viewed = HashSet::from_iter([v(0), v(1)]);
+        let guarded = |f: &MirFunc| guard_loops(f, &f.preds(), &viewed, &single_values(f)).iter().any(|g| g.covered.contains(&(v(0), v(5))));
+        assert!(guarded(&f));
+        // A different parameter could alias the array being read.
+        f.blocks[2].insts.push(MirInst::StoreIndex {
+            dest: v(9), array: v(1), index: v(5), value: v(2), unchecked: false, scalar: true, owned: None,
+        });
+        assert!(!guarded(&f));
     }
 
     #[test]
