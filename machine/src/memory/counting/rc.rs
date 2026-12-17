@@ -494,16 +494,16 @@ impl Heap {
         }
     }
 
-    /// Append copies of one live pointer into already reserved word slots.
+    /// Append copies of one live pointer into existing word storage.
     /// None leaves the counts, storage and length untouched for host_vec_fill.
-    pub(crate) fn rc_fill_reserved_words(&self, mut array: Gc<ObjArray>, value: Value, n: usize) -> Option<()> {
+    pub(crate) fn rc_fill_words(&self, mut array: Gc<ObjArray>, value: Value, n: usize) -> Option<()> {
         let arr = array.as_ref();
         if n == 0 || arr.elem_kind() != common::WORD_POINTER || !self.rc_frees() || self.counting.resources_only {
             return None;
         }
         let end = arr.words()?.len().checked_add(n)?;
         let holder = Object::Array(array);
-        if end > arr.capacity() || !TaggedTransfer::local(self, holder) {
+        if !TaggedTransfer::local(self, holder) {
             return None;
         }
         let owner = TaggedTransfer::word_owner(self, value)?;
@@ -518,9 +518,17 @@ impl Heap {
             return None;
         }
 
-        // No poll or shared owner. Capacity and representation are fixed,
-        // Value is Copy, and resize publishes the length after filling.
-        let words = array.as_mut().words_mut();
+        // The last fallible step uses the buffer's own allocator. Its byte
+        // hooks cannot poll or change managed owners. Leave even the array's
+        // reference flag alone until growth succeeds.
+        let arr = array.as_mut();
+        let ArrayData::Words(words) = &mut arr.data else { return None };
+        if end > words.capacity() {
+            words.try_reserve(n).ok()?;
+        }
+        // The local count and initialized suffix commit without allocation
+        // or a callback. Value is Copy and resize publishes the final length.
+        arr.may_hold_refs = true;
         incoming.rc_set_count(count);
         words.resize(end, value);
         Some(())
@@ -1954,7 +1962,7 @@ mod tests {
         let dst = Value::from(holder.addr());
         let ptr = array.as_ref().words().unwrap().as_ptr();
         assert_eq!(s.rc_count(), 2);
-        assert_eq!(heap.rc_fill_reserved_words(array, tagged, 32), Some(()));
+        assert_eq!(heap.rc_fill_words(array, tagged, 32), Some(()));
         assert_eq!(s.rc_count(), 34);
         crate::vec_ops::host_vec_fill(&mut heap, &[dst, tagged, Value::from(32i64)]);
         let words = array.as_ref().words().unwrap();
@@ -1970,7 +1978,37 @@ mod tests {
     }
 
     #[test]
-    fn reserved_fill_declines_without_touching_storage_or_owners() {
+    fn growing_fill_acquires_only_the_new_suffix_and_accounts_for_capacity() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("row"), Object::String);
+        s.rc_inc();
+        let word = Value::from(s.addr());
+        let tagged = Value::from(s.addr() | 1);
+        let rows = ObjArray::with_capacity(0).of_kind(common::WORD_POINTER);
+        let (holder, mut array) = heap.alloc(rows, Object::Array);
+        holder.rc_inc();
+        let dst = Value::from(holder.addr());
+        assert_eq!(heap.rc_fill_words(array, word, 17), Some(()));
+        heap.account_array(array.as_mut());
+        assert_eq!(s.rc_count(), 18);
+        let capacity = array.as_ref().capacity();
+        crate::vec_ops::host_vec_fill(&mut heap, &[dst, tagged, Value::from(capacity as i64)]);
+        assert!(array.as_ref().capacity() > capacity);
+        assert_eq!(array.as_mut().take_resize(), None);
+        let words = array.as_ref().words().unwrap();
+        assert_eq!(words[..17], [word; 17]);
+        assert_eq!(words.len(), 17 + capacity);
+        assert!(words[17..].iter().all(|&w| w == tagged));
+        assert_eq!(s.rc_count(), 18 + capacity as u32);
+        heap.rc_drop(dst);
+        assert_eq!(s.rc_count(), 1);
+        heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn growing_fill_declines_without_touching_storage_or_owners() {
         let mut heap = Heap::default();
         heap.set_memory(common::MemoryStrategy::Counting);
         let (s, _) = heap.alloc(ObjString::from("row"), Object::String);
@@ -1983,21 +2021,21 @@ mod tests {
         let dst = Value::from(holder.addr());
         let capacity = array.as_ref().capacity();
         let ptr = array.as_ref().words().unwrap().as_ptr();
-        for n in [0, capacity, usize::MAX] {
-            assert_eq!(heap.rc_fill_reserved_words(array, word, n), None);
+        for n in [0, usize::MAX] {
+            assert_eq!(heap.rc_fill_words(array, word, n), None);
         }
         assert_eq!(s.rc_count(), 2);
         s.rc_set_count(COUNT_IMMORTAL - 3);
-        assert_eq!(heap.rc_fill_reserved_words(array, word, 3), None);
+        assert_eq!(heap.rc_fill_words(array, word, capacity), None);
         assert_eq!(s.rc_count(), COUNT_IMMORTAL - 3);
         s.rc_set_count(2);
         heap.set_rc_frees(false);
-        assert_eq!(heap.rc_fill_reserved_words(array, word, 2), None);
+        assert_eq!(heap.rc_fill_words(array, word, 2), None);
         heap.set_rc_frees(true);
         heap.publish_for_threads();
         s.set_xheap();
         heap.xlive_add(1);
-        assert_eq!(heap.rc_fill_reserved_words(array, word, 2), None);
+        assert_eq!(heap.rc_fill_words(array, word, 2), None);
         assert_eq!(array.as_ref().words().unwrap(), &[word]);
         assert_eq!(array.as_ref().capacity(), capacity);
         assert_eq!(array.as_ref().words().unwrap().as_ptr(), ptr);

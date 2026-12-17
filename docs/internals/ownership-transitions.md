@@ -105,26 +105,33 @@ release before acquiring. The checked word write cannot grow or convert
 the array. A declined write reverses the acquisition. A successful write
 retires only the displaced edge, leaving other aliases counted.
 
-## Repeated fills in reserved storage
+## Repeated fills in word storage
 
 A counted loop that pushes one invariant word can become a single
 `vec_fill` call. Native, MIR and Wasm use the same host operation. For
 a nonempty fill, check for ordinary Counting, a local live word-backed
 pointer vector, and a distinct local live incoming object. Check the
-length sum against the existing capacity and the entire increment
-against the saturation boundary before changing either object.
+length sum for overflow and the entire increment against the saturation
+boundary before changing either object.
 
 Each new slot starts empty. The Coil transfer table selects acquisition
 once for this run, even when the prefix already ends in the same object.
-Add the multiplicity in one local count update. The reserved word buffer
-can then resize without allocation, conversion or a callback. Its copied
-values keep the original niche bits. The length publishes the initialized
-suffix and no existing edge is displaced. Skip the usual appended-edge
-scan on this path.
+If the suffix does not fit, reserve its space in the existing word
+buffer before acquiring the owners. This is the last fallible step.
+The byte allocator may relocate the buffer, preserving the initialized
+prefix and its owners. Its byte hooks have no managed heap callbacks or
+safepoints. A refused reservation leaves the old allocation, capacity,
+length, reference flag and counts intact.
 
-A refused preparation leaves the original fill and accounting intact.
-Growth or conversion would require reserving the final representation
-before acquisition or rolling back on failure. Copying a range would also
-need validated source lifetimes and headroom for each distinct owner.
-A newly boxed child still needs proof of fresh versus immortal provenance
-and a way to release nested edges exactly once if publication fails.
+After reservation, add the multiplicity in one local count update and
+resize without allocation, conversion or a callback. The copied values
+keep the original niche bits. The final length publishes the initialized
+suffix and no existing edge is displaced. Skip the usual appended-edge
+scan and keep the host's capacity accounting after publication.
+
+A refused preparation returns to the original fill, including its normal
+allocation and failure handling. Representation changes need a separate
+conversion contract. Copying a range would also need validated source
+lifetimes and headroom for each distinct owner. A newly boxed child
+still needs proof of fresh versus immortal provenance and a way to release
+nested edges exactly once if publication fails.
