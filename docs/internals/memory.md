@@ -706,7 +706,11 @@ The built-in strategies share `mem_slab::alloc_bytes`, `realloc_bytes` and
 `free_bytes`. An embedding can provide
 [host allocation, resize and free callbacks](embedding.md#supplying-byte-storage-from-c)
 for these hooks. Otherwise the driver supplies a private, locked slab for requests up to
-32 KiB including the owner word. Larger buffers have dedicated OS mappings.
+32 KiB including the owner word. If only the owner word takes a request
+past that limit, the pool can keep one 32,776-byte mapping for
+reuse. The next borrower receives zeroed storage. Larger payloads and
+embeddings with a custom chunk allocator still get dedicated mappings
+for requests above the slab limit.
 A resize within one small size class keeps the address. Other resizes copy
 the common prefix and release the old storage only after allocation succeeds.
 The runtime uses the system allocator for buffers created without an active

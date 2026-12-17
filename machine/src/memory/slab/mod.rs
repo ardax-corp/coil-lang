@@ -1721,6 +1721,7 @@ impl Drop for Slab {
 /// unmap stops every thread to flush its TLB as well. A bounded stock: what
 /// does not fit is unmapped.
 mod reuse;
+pub(super) use reuse::SpareMapping;
 
 /// The [`OldSpace::small`] entry of class `key`, if it is a small 8-aligned one.
 #[inline]
