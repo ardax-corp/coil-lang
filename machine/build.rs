@@ -11,6 +11,8 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
         "mem_slab::filter_free_slots",
         "mem_slab::prune_nursery_chunks",
         "mem_slab::refill_candidate",
+        "mem_slab::stock_limits",
+        "mem_slab::stock_budget",
     ])
 }
 

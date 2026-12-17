@@ -76,6 +76,10 @@ macro_rules! bootstrap_entries {
 common::slab_entries!(bootstrap_entries);
 
 unsafe extern "C" {
+    #[link_name = "coil_bootstrap_stock_limits"]
+    pub(crate) fn stock_limits(ctx: *const u64, caps: u64, unused: u64) -> u64;
+    #[link_name = "coil_bootstrap_stock_budget"]
+    pub(crate) fn stock_budget(ctx: *const u64, snapshot: u64, requested: u64) -> u64;
     #[link_name = "coil_bootstrap_refill_candidate"]
     pub(crate) fn refill_candidate(ctx: *const u64, rows: u64, request: u64) -> u64;
     #[link_name = "coil_bootstrap_count_free_slots"]

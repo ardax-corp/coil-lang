@@ -157,10 +157,6 @@ pub const RELEASE_SLACK: usize = 32 << 20;
 /// 1/`ADOPT_DENSITY` of its resident chunks ([`Heap::adoptable`]).
 const ADOPT_DENSITY: usize = 4;
 
-/// Chunks a heap takes over from job heaps ([`Heap::absorb`]) before it
-/// hands as many empty ones back to the process-wide stock.
-const ADOPTED_GIVE_BACK: usize = 64;
-
 /// Objects one release frees before it checks whether empty chunks are
 /// due back to the OS ([`Heap::release_chunks_if_due`]).
 pub(crate) const RELEASE_CHECK_FREES: usize = 4096;
@@ -1333,7 +1329,7 @@ impl Heap {
         // What the job heaps it took over mapped goes back for new job
         // heaps once it is empty, instead of staying here while they map
         // fresh chunks.
-        if self.adopted_chunks >= ADOPTED_GIVE_BACK {
+        if self.adopted_chunks >= Slab::return_interval() {
             self.slab.give_back_empty_chunks(self.adopted_chunks);
             self.adopted_chunks = 0;
         }

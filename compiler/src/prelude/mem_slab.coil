@@ -247,6 +247,33 @@ fn carve(int class, int bounds) -> int {
     return first;
 }
 
+// Initialize the shared stock once, even for heaps with no program.
+// Keep up to 16 MiB of chunks and 32 directory levels. Check for empty
+// chunks after taking over at least 64 chunks from completed jobs.
+#[no_alloc]
+fn stock_limits(int caps, int unused) -> int {
+    store64(caps, 256);
+    store64(wrapping_add(caps, 8), 32);
+    return 64;
+}
+
+// The owner samples [capacity, count] under the stock lock. This is a
+// scan budget only. Each later push checks capacity again under the lock.
+#[no_alloc]
+fn stock_budget(int snapshot, int requested) -> int {
+    let cap = load64(snapshot);
+    let count = load64(wrapping_add(snapshot, 8));
+    if count < 0 || count >= cap {
+        return 0;
+    }
+    let room = wrapping_sub(cap, count);
+    // requested is an unsigned host word, possibly larger than int::MAX.
+    if requested >= 0 && requested < room {
+        return requested;
+    }
+    return room;
+}
+
 // A bounded, process-wide list per block size. Hold the lock only while
 // changing links and counts. Mapping, zeroing and unmapping happen outside.
 // A null address takes a block. Giving returns zero when the stock is full.
