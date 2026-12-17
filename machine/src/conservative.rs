@@ -929,8 +929,8 @@ pub mod wasi {
                 if heap.drops_due() || heap.slab_remote_frees_due() || crate::memory::orphans_due() {
                     return None;
                 }
-                // install keeps only apply_depth. No census_frames means
-                // even a single coroutine in the heap prevents this sweep.
+                // Only apply_depth is set. A coroutine requires an
+                // independent driver proof for this exact trigger.
                 Source::Applied
             }
         };

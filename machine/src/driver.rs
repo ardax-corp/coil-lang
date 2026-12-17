@@ -2863,7 +2863,15 @@ impl GcHost for Driver<'_> {
         }
         if rt.sched.is_some() || !self.parked_tasks.is_empty() {
             if let Some(depth) = snapshot.apply_depth {
-                if pressure || rt.gc_in_progress || rt.heap.drops_due() || rt.task_coros_released()
+                // Only the all-interpreted applied back edge can compose
+                // with this wait. Each poll has a new active copy and must
+                // reconcile both parked generations again, without a lease.
+                if pressure && (snapshot.trigger != Some(crate::conservative::wasi::Pressure::Applied)
+                    || snapshot.attempt.is_some())
+                {
+                    return None;
+                }
+                if rt.gc_in_progress || rt.heap.drops_due() || rt.task_coros_released()
                     || rt.heap.get().slab_remote_frees_due() || crate::memory::orphans_due()
                 {
                     return None;
@@ -2874,7 +2882,8 @@ impl GcHost for Driver<'_> {
                 }
                 let (parked, _) = pair.ok()?;
                 if crate::roots::reporting() {
-                    eprintln!("coil roots: wasi applied wait active={depth} parked={parked} words={}", words.len());
+                    let kind = if pressure { " pressure" } else { "" };
+                    eprintln!("coil roots: wasi applied wait{kind} active={depth} parked={parked} words={}", words.len());
                 }
                 return Some(words);
             }

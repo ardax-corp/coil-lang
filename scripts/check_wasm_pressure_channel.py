@@ -20,7 +20,7 @@ def check(coil, runner, std, directory, level):
             env=dict(os.environ, COIL_WASM_CODEGEN="0"), check=True,
         )
 
-    def run(sweep, report=True, limit=None):
+    def run(expected, report=True, limit=None):
         env = os.environ.copy()
         env.pop("COIL_ROOT_PARITY", None)
         env.pop("COIL_ROOT_SNAPSHOT_MAX", None)
@@ -32,17 +32,19 @@ def check(coil, runner, std, directory, level):
             ["node", "--no-warnings", "--no-turbo-fast-api-calls", "scripts/wasi_coil.mjs", wasm],
             env=env, capture_output=True, text=True, check=True,
         )
-        first, last = (0, 0) if sweep else (23, 25)
+        first, last = expected
         assert result.stdout.splitlines() == [
             f"{first} 22 14 159", "24 22 16 159", f"{last} 22 18 159", "429560",
         ], result.stdout
-        if not sweep:
+        if expected == retained:
             assert "gc complete" not in result.stderr and "pressure header" not in result.stderr
         return result.stderr
 
+    retained = (23, 25)
+    swept_both = (0, 0)
     package(source)
-    log = run(True)
-    run(True, report=False)
+    log = run(swept_both)
+    run(swept_both, report=False)
     parked = re.findall(r"below parked task=\d+ owner=(.*)", log)
     ids = [int(i) for pair in parked for i in re.findall(r"\d+", pair)]
     assert len(parked) == 2 and len(ids) == 4 and ids == sorted(set(ids)) and ids[0] > 0
@@ -65,10 +67,15 @@ def check(coil, runner, std, directory, level):
     assert refused and set(swept) == set(parked)
     assert swept == sorted(swept, key=parked.index)
     assert len(swept) == len(widths) == log.count("gc complete")
-    assert "gc incomplete" in run(False, limit=min(widths) - 1)
-    run(True, limit=max(widths))
+    assert "gc incomplete" in run(retained, limit=min(widths) - 1)
+    # The resumed task has one more scratch word. A fit before wake
+    # must never authorize a truncated copy after repark.
+    assert widths[-1] == widths[0] + 1
+    short = run((0, 25), limit=widths[0])
+    assert short.count("gc complete") == swept.count(parked[0])
+    run(swept_both, limit=max(widths))
     package(source.replace("gc_threshold = 8192", "gc_threshold = 8388608"))
-    assert "gc incomplete" not in run(False)
+    assert "gc incomplete" not in run(retained)
     # A third coroutine cannot be hidden by the known task/generator pair.
     package(source.replace("#[allocator", """gen fn spare() -> coroutine<int, unit, int> {
     let item = new Item(43, 2, 3, 4, 5);
@@ -81,7 +88,7 @@ def check(coil, runner, std, directory, level):
         let t = s.spawn""").replace("        match t.join()", """        let end = (resume extra).expect_return();
         if start != 43 || end != 43 { panic "extra"; }
         match t.join()"""))
-    assert 'Err("foreign")' in run(False)
+    assert 'Err("foreign")' in run(retained)
     print(f"O{level} passed with {len(swept)} sweeps, words {min(widths)}..{max(widths)}")
 
 
