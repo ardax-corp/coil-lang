@@ -263,10 +263,12 @@ pub fn host_vec_fill(heap: &mut Heap, args: &[Value]) -> Value {
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::from(0i64));
     let n = usize::try_from(arg(2).as_int()).unwrap_or(0);
     if let Some(mut out) = heap.array_at(arg(0).bits()) {
-        let had = out.as_ref().len();
-        out.as_mut().fill_push(arg(1), n);
-        // A leaf: counts the copies it appended itself.
-        heap.rc_count_appended(out.as_ref(), had);
+        let value = arg(1);
+        if heap.rc_fill_reserved_words(out, value, n).is_none() {
+            let had = out.as_ref().len();
+            out.as_mut().fill_push(value, n);
+            heap.rc_count_appended(out.as_ref(), had);
+        }
         heap.account_array(out.as_mut());
     }
     Value::from(0i64)
