@@ -55,7 +55,13 @@ pub(crate) trait GenHost {
 
 /// The table grants only access to the exact continuation's home view
 /// and a single registration for its cleanup. No count changes on park.
-const PARK_TRANSFERS: &[u8; 16] = include_bytes!(concat!(env!("OUT_DIR"), "/park_transfers.bin"));
+const PARK_TRANSFERS: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/park_transfers.bin"));
+
+/// Task loans have their own action bit, separate from generator close.
+pub(crate) fn lend_wait(complete: bool, blocked: bool) -> bool {
+    let key = (usize::from(complete) << 1) | (usize::from(blocked) << 4);
+    PARK_TRANSFERS[key] & 4 != 0
+}
 
 fn on_stop(homes: crate::native::YieldHomes, yielded: bool, cleanup: bool, registered: bool) -> ((u64, u64), bool) {
     // An empty map is known. A missing map never lends a view.

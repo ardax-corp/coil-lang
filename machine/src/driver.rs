@@ -1567,7 +1567,7 @@ impl Driver<'_> {
         if block.is_some() {
             rec.state = TaskState::Blocked;
         } else {
-            rec.state = TaskState::Ready;
+            rec.ready();
             rec.wake = Some(if result_slot { Wake::Unit } else { Wake::Retry });
             if s.run_queue.front() != Some(&current) {
                 s.run_queue.push_back(current);
@@ -1699,7 +1699,13 @@ impl Driver<'_> {
             }
         };
         if let NativeOutcome::Parked(call, _) = out {
+            let certified = call.certifies_wait() && !self.park_retry
+                && self.rt.heap.memory() == common::MemoryStrategy::Counting;
             self.parked_tasks.insert(id, ParkedTask { call, retry: self.park_retry });
+            if certified {
+                let scheduler = self.rt.sched.as_mut().expect("scheduler");
+                scheduler.tasks.get_mut(&id).expect("parked task").publish_wait(true);
+            }
             self.task_base = base;
             return Some(false);
         }
@@ -1749,6 +1755,8 @@ impl Driver<'_> {
             let s = self.rt.sched.as_mut().expect("scheduler");
             s.current = id;
             let rec = s.tasks.get_mut(&id).expect("ready task");
+            debug_assert!(!rec.wait_published);
+            rec.wait_published = false;
             rec.state = TaskState::Running;
             rec.started = true;
             let wake = rec.wake.take();
@@ -1871,6 +1879,14 @@ impl Driver<'_> {
 
 impl Drop for Driver<'_> {
     fn drop(&mut self) {
+        // Revoke before dropping any heap-parked activation on teardown.
+        if !self.parked_tasks.is_empty() && let Some(s) = self.rt.sched.as_mut() {
+            for id in self.parked_tasks.keys() {
+                if let Some(rec) = s.tasks.get_mut(id) {
+                    rec.wait_published = false;
+                }
+            }
+        }
         // Tasks still waiting (the root task panicked): forget them.
         #[cfg(not(target_family = "wasm"))]
         if !self.tasks.is_empty() {
@@ -1895,6 +1911,17 @@ impl GcHost for Driver<'_> {
         use crate::memory::RootKind;
         for v in &self.gen_running {
             visit(HostRoot(v.heap_addr(), RootKind::Ambiguous));
+        }
+        // A task is a scheduler root, never a generator close candidate.
+        // The single-threaded scheduler cannot run or wake it in this walk.
+        if !self.parked_tasks.is_empty() && let Some(s) = self.rt.sched.as_ref() {
+            for (id, parked) in &self.parked_tasks {
+                if s.tasks.get(id).is_some_and(|r| r.wait_published && r.state == crate::task::TaskState::Blocked)
+                    && let Some(addr) = parked.call.wait_root()
+                {
+                    visit(HostRoot(addr, RootKind::Pinned));
+                }
+            }
         }
         // The task side not running: its argument roots. Frames, running
         // or parked, own counts for what they hold.
