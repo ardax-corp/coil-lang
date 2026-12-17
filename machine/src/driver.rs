@@ -1132,6 +1132,16 @@ impl<'a> Driver<'a> {
     unsafe fn host_collect(raw: *mut c_void, ctx: *mut NativeCtx) {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
+        // An extra compiled back-edge poll cannot service a task release
+        // before the root census. Leave the normal safepoint armed.
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        if (d.rt.sched.is_some() || !d.parked_tasks.is_empty())
+            && crate::conservative::wasi::compiled_poll(ctx)
+        {
+            // SAFETY: this is the live context supplied to host_collect.
+            unsafe { (*ctx).gc_due = 1 };
+            return;
+        }
         crate::conservative::from_here(|| d.rooted(ctx, crate::collect::safepoint));
         // Native code charges no fuel, so a heap over its cap stops it here.
         if d.rt.heap_cap_hit {
@@ -2486,7 +2496,7 @@ impl GcHost for Driver<'_> {
         // callback work before trusting the engine's half of the proof.
         let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
         let entry = self.program.native.lookup(self.program.main? as usize)?;
-        let (mut words, frames) = crate::conservative::wasi::take(*ctx, entry.data, pressure)?;
+        let (mut words, frames, trigger) = crate::conservative::wasi::take(*ctx, entry.data, pressure)?;
         let rt = &self.rt;
         if !self.standalone || self.depth != 1 || self.panicked || self.pads_running != 0
             || !self.gen_running.is_empty()
@@ -2496,9 +2506,9 @@ impl GcHost for Driver<'_> {
             return None;
         }
         // Automatic tracing accepts only an ordinary threshold poll.
-        // Keep parked owners and cap enforcement on their existing paths.
+        // Exclude scheduler work and cap enforcement.
         if pressure && (rt.heap.memory() != common::MemoryStrategy::MarkSweep
-            || !rt.heap.auto_cycles() || !rt.heap.cycles_due() || rt.heap.over_byte_cap() || rt.closeables
+            || !rt.heap.auto_cycles() || !rt.heap.cycles_due() || rt.heap.over_byte_cap()
             || rt.sched.is_some() || !self.parked_tasks.is_empty())
         {
             return None;
@@ -2515,7 +2525,6 @@ impl GcHost for Driver<'_> {
         let mut set = crate::conservative::yields::YieldSet::default();
         for o in rt.heap.objects() {
             let crate::memory::Object::Coroutine(gc) = o else { continue };
-            if pressure { return None }
             let active = frames?;
             let c = gc.as_ref();
             if !c.started || !c.saved_stack.is_empty() || (c.closeable && !rt.closeables)
@@ -2540,10 +2549,30 @@ impl GcHost for Driver<'_> {
             // for a complete census even after the last generator ran.
             return None;
         }
+        if pressure && (rt.closeables || set.len != 0) {
+            // A sweep can decrement counted edges even when a conservative
+            // word keeps their target marked. Never let that schedule a
+            // generator close. Check the same ownership relation used by
+            // reclaim_batch, including indirect paths through other owners.
+            if set.len == 0 { return None }
+            let mut children = Vec::new();
+            for o in rt.heap.objects() {
+                children.clear();
+                rt.heap.rc_children(o, &mut children);
+                if children.iter().any(|child| matches!(child, crate::memory::Object::Coroutine(_))) {
+                    if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                        eprintln!("coil roots: wasi retained coroutine edge");
+                    }
+                    return None;
+                }
+            }
+        }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());
         }
-        if pressure && let Some(n) = frames && n > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+        if trigger == Some(crate::conservative::wasi::Pressure::Interpreter)
+            && let Some(n) = frames && n > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report")
+        {
             eprintln!("coil roots: wasi interp pressure frames={n} words={}", words.len());
         }
         Some(words)

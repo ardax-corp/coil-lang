@@ -859,8 +859,8 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                     let _header = if e.back && !DEBUG && machine::conservative::on()
                         && (*ctx).has_finalizers == 0 && (*act).complete_frames(&*ctx, body)
                     {
-                        Some(machine::conservative::wasi::header(ctx, (*ctx).entry_data as usize,
-                            &(*act).regs, &(*act).scratch, Some((*act).frames.len())))
+                        machine::conservative::wasi::header(ctx, (*ctx).entry_data as usize,
+                            &(*act).regs, &(*act).scratch, (*act).frames.len(), machine::conservative::wasi::Pressure::Interpreter)
                     } else {
                         None
                     };

@@ -419,12 +419,18 @@ pub mod wasi {
     pub use super::yields::FRAMES;
     pub const WORDS: usize = 512;
 
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Pressure {
+        Interpreter,
+        Compiled,
+    }
+
     struct Snapshot {
         ctx: *mut NativeCtx,
         body: usize,
         words: Vec<u64>,
         census_frames: Option<usize>,
-        pressure: bool,
+        trigger: Option<Pressure>,
     }
 
     // A scoped handoff from the running engine to run_call. The generation
@@ -508,20 +514,20 @@ pub mod wasi {
     // single interpreted explicit frame historically uses the runtime
     // limit alone. Keep the tighter bound on chains and pressure polls.
     fn install(
-        ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], census_frames: Option<usize>, pressure: bool,
-    ) -> Clear {
+        ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], census_frames: Option<usize>, trigger: Option<Pressure>,
+    ) -> Option<Clear> {
         let n = regs.len().saturating_add(scratch.len());
         if ACTIVE.take().is_some() || n > crate::roots::limit()
             || census_frames.is_some_and(|count| !(1..=FRAMES).contains(&count))
-            || ((pressure || census_frames != Some(1)) && n > WORDS)
+            || ((trigger.is_some() || census_frames != Some(1)) && n > WORDS)
         {
-            return Clear;
+            return None;
         }
         let mut words = Vec::with_capacity(n);
         words.extend_from_slice(regs);
         words.extend_from_slice(scratch);
-        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, pressure, words }));
-        Clear
+        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, trigger, words }));
+        Some(Clear)
     }
 
     /// # Safety
@@ -529,22 +535,32 @@ pub mod wasi {
     /// for a fully interpreted program or a fully compiled sole main.
     /// Invoke only the matching gc_collect here.
     pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], census_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
-        let _clear = install(ctx, body, regs, &[], census_frames, false);
+        let _clear = install(ctx, body, regs, &[], census_frames, None);
         invoke()
     }
 
     /// # Safety
-    /// After the back edge's last move, supply either a complete direct
-    /// interpreter chain with its actual depth or a complete compiled chain
-    /// without parked census authority (None). Hold the guard only across
-    /// the synchronous native poll.
-    pub unsafe fn header(ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: Option<usize>) -> impl Drop + use<> {
-        install(ctx, body, regs, scratch, frames, true)
+    /// After the back edge's last move, supply the complete active
+    /// chain and its actual depth. Keep the guard only across this poll.
+    pub unsafe fn header(
+        ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: usize, trigger: Pressure,
+    ) -> Option<impl Drop + use<>> {
+        install(ctx, body, regs, scratch, Some(frames), Some(trigger))
     }
 
-    pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<(Vec<u64>, Option<usize>)> {
+    // Extra compiled polls must not run scheduler cleanup. Inspect only
+    // the trigger here. The driver still consumes the snapshot exactly once.
+    pub(crate) fn compiled_poll(ctx: *mut NativeCtx) -> bool {
+        let snap = ACTIVE.take();
+        let matched = snap.as_ref().is_some_and(|s| s.ctx == ctx && s.trigger == Some(Pressure::Compiled));
+        ACTIVE.set(snap);
+        matched
+    }
+
+    pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<(Vec<u64>, Option<usize>, Option<Pressure>)> {
         let snap = ACTIVE.take()?;
-        (snap.ctx == ctx && snap.body == body && snap.pressure == pressure).then_some((snap.words, snap.census_frames))
+        (snap.ctx == ctx && snap.body == body && snap.trigger.is_some() == pressure)
+            .then_some((snap.words, snap.census_frames, snap.trigger))
     }
 }
 

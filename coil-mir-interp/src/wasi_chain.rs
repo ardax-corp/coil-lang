@@ -221,13 +221,15 @@ unsafe fn poll(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize, token:
                 _ => return None,
             }
             let total = s.words.len() + n;
-            if total > WORDS || heap.objects().any(|o| matches!(o, machine::Object::Coroutine(_))) {
+            if total > WORDS {
                 return None;
             }
             let current = std::slice::from_raw_parts(words, n);
-            // Copy under the borrow. No parked owner is certified here.
-            let guard = machine::conservative::wasi::header(ctx, c.entry_data as usize, &s.words, current, None);
-            Some((guard, s.links.len() + 1, total))
+            // Only the driver can enumerate the independently parked set.
+            let frames = s.links.len() + 1;
+            let guard = machine::conservative::wasi::header(ctx, c.entry_data as usize, &s.words,
+                current, frames, machine::conservative::wasi::Pressure::Compiled)?;
+            Some((guard, frames, total))
         }) else { return };
         snapshot
     };

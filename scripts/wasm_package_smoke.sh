@@ -208,12 +208,16 @@ for mode in interp compiled; do
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
   [[ $actual == $'11 0 11 499\n11 0 11 499\n11 42 53\n71 71' ]]
   [[ $(awk '/^coil roots: wasi yield / {print $5}' "$out.trace" | uniq) == $'generation=1\ngeneration=2' ]]
+  passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.trace")
+  [[ $passes -gt 1 && $(grep -c '^coil roots: wasi census parked=1 ' "$out.trace") == "$passes" ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == "$passes" ]]
   # A partial snapshot cannot clear even the dead weak reference.
   total=$(awk '/^coil roots: wasi census parked=1 / {split($6,a,"="); if(!n || a[2]<n)n=a[2]} END{print n}' "$out.trace")
   [[ -n $total ]]
   retained=$'11 23 11 499\n11 23 11 499\n11 42 53\n71 71'
   [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
   [[ $(grep -c '^coil roots: wasi census ' "$out.short") == 0 ]]
+  [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   echo "ok   pressure_yield ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the
