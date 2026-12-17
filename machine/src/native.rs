@@ -91,7 +91,8 @@ pub struct NativeCtx {
     /// Non-zero when the call is to park instead of unwinding: see
     /// [`ParkedCall`].
     pub park: u64,
-    /// The word a parking call yields.
+    /// The word a parking call yields. For PARK_WAIT only, the exact
+    /// parked state lending a certified home, or zero for an opaque wait.
     pub park_word: u64,
     /// Why the call parked (`PARK_*`), once it did.
     pub park_kind: u64,
@@ -106,6 +107,8 @@ pub struct NativeCtx {
     /// enter a plain function value's body on this context (null: through
     /// the runtime).
     pub code: *const NativeCode,
+    /// A direct MIR wait may name a single stable slot here with mask 1
+    /// and the matching parked state in park_word. This grants no close.
     /// A generator body about to yield names its frame's homes here, and
     /// in [`Self::gen_mask`] the ones that own a count (`0`: unknown, so
     /// the cycle collector keeps the generator; [`GEN_FRAME_EMPTY`] when it
@@ -1257,6 +1260,21 @@ impl GenFiber {
 }
 
 impl ParkedCall {
+    /// Only the outermost MIR condition wait can attest to a live slot.
+    pub(crate) fn certifies_wait(&self) -> bool {
+        self.kind == PARK_WAIT && self.homes.base > GEN_FRAME_EMPTY && self.homes.mask == 1
+    }
+
+    pub(crate) fn wait_root(&self) -> Option<u64> {
+        if !self.certifies_wait() {
+            return None;
+        }
+        // SAFETY: run_call accepted this slot from this parked state.
+        // It is in the immutable MIR register buffer. Resume and drop
+        // both consume the call before the buffer can move or disappear.
+        Some(unsafe { *(self.homes.base as *const u64) })
+    }
+
     /// Whether its body has `defer`s, which a close must run.
     pub(crate) fn cleanup(&self) -> bool {
         self.entry.cleanup
@@ -1356,7 +1374,13 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
         let Some(free) = ctx.park_free else {
             unreachable!("a parked call names its engine's hooks");
         };
-        let homes = YieldHomes::take(&mut ctx);
+        let mut homes = YieldHomes::take(&mut ctx);
+        if ctx.park_kind == PARK_WAIT {
+            if ctx.park_word != ctx.parked as u64 {
+                homes = YieldHomes::default();
+            }
+            ctx.park_word = 0;
+        }
         let call = ParkedCall { entry: *entry, kind: ctx.park_kind, state: ctx.parked, free, homes };
         return NativeOutcome::Parked(call, ctx.park_word);
     }

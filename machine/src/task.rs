@@ -120,6 +120,9 @@ pub(crate) struct TaskRec {
     pub panic: Option<String>,
     /// It has run at least once (a task that never ran has nothing to unwind).
     pub started: bool,
+    /// The driver may read the counted home of this blocked task's
+    /// parked call. No ownership or continuation pointer lives here.
+    pub(crate) wait_published: bool,
     pub cancel: Cancel,
     /// Open `task::shield` sections: a cancel waits until they end.
     pub shield: u32,
@@ -128,6 +131,19 @@ pub(crate) struct TaskRec {
 }
 
 impl TaskRec {
+    pub(crate) fn publish_wait(&mut self, complete: bool) {
+        let blocked = self.state == TaskState::Blocked && matches!(self.block, Some(Block::Cond(_)))
+            && self.started && self.cancel == Cancel::None && self.shield == 0;
+        self.wait_published = crate::gen_fiber::lend_wait(complete, blocked);
+    }
+
+    /// All scheduler transitions out of a blocked wait revoke the view
+    /// first. A cancellation may subsequently wait for children again.
+    pub(crate) fn ready(&mut self) {
+        self.wait_published = false;
+        self.state = TaskState::Ready;
+    }
+
     pub(crate) fn new(coro: Option<RefCoroutine>, scope: ScopeId) -> Self {
         Self {
             coro,
@@ -140,6 +156,7 @@ impl TaskRec {
             joiners: Vec::new(),
             panic: None,
             started: false,
+            wait_published: false,
             cancel: Cancel::None,
             shield: 0,
             ending: None,
@@ -298,7 +315,7 @@ impl Scheduler {
         if let Some(rec) = self.tasks.get_mut(&id)
             && rec.state == TaskState::Blocked
         {
-            rec.state = TaskState::Ready;
+            rec.ready();
             rec.block = None;
             rec.timer_seq = None;
             rec.wake = Some(wake);
@@ -880,7 +897,7 @@ impl crate::runtime::Runtime {
                 }
                 let block = rec.block.take();
                 rec.timer_seq = None;
-                rec.state = TaskState::Ready;
+                rec.ready();
                 rec.wake = Some(match block {
                     Some(Block::Thread(_) | Block::IoRetry(_)) => Wake::Retry,
                     _ => Wake::Unit,
@@ -1033,13 +1050,14 @@ impl crate::runtime::Runtime {
             }
             return;
         }
+        rec.wait_published = false;
         rec.cancel = Cancel::Requested;
         if rec.shield > 0 || id == current || rec.state != TaskState::Blocked {
             return;
         }
         let block = rec.block.take();
         rec.timer_seq = None;
-        rec.state = TaskState::Ready;
+        rec.ready();
         // A thread wait left no result slot to write.
         rec.wake = Some(match block {
             Some(Block::Thread(_) | Block::IoRetry(_)) => Wake::Retry,
@@ -1129,6 +1147,37 @@ mod tests {
     /// A child task record with no coroutine, as `add_task` makes one.
     fn add_bare_task(s: &mut Scheduler, scope: ScopeId) -> TaskId {
         s.add_record(TaskRec::new(None, scope))
+    }
+
+    #[test]
+    fn condition_wait_lends_only_until_signal_or_cancel() {
+        for cancel in [false, true] {
+            let mut rt = crate::runtime::Runtime::new();
+            let s = rt.sched.insert(Box::new(Scheduler::new()));
+            let scope = s.open_scope();
+            let id = add_bare_task(s, scope);
+            s.run_queue.clear();
+            let rec = s.tasks.get_mut(&id).unwrap();
+            rec.started = true;
+            rec.state = TaskState::Blocked;
+            rec.block = Some(Block::Sleep);
+            rec.publish_wait(true);
+            assert!(!rec.wait_published);
+            rec.block = Some(Block::Cond(1));
+            rec.publish_wait(false);
+            assert!(!rec.wait_published);
+            rec.publish_wait(true);
+            assert!(rec.wait_published);
+            s.cond_waits.insert(1, vec![id]);
+            if cancel {
+                rt.task_request_cancel(id);
+            } else {
+                s.notify_cond(1);
+            }
+            let rec = &rt.sched.as_ref().unwrap().tasks[&id];
+            assert_eq!(rec.state, TaskState::Ready);
+            assert!(!rec.wait_published);
+        }
     }
 
     #[test]

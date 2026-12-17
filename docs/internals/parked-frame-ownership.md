@@ -1,4 +1,4 @@
-# Generator ownership during suspension
+# Generator and task ownership during suspension
 
 ## Compatibility contract
 
@@ -26,9 +26,9 @@ separate owners. The home mask identifies occurrences, never new counts.
 
 Coil selects whether the collector can see a counted frame and whether
 the suspension adds a close obligation. The machine build checks every
-combination of yield, complete map, cleanup and previous registration.
+combination of yield, complete map, cleanup, registration and task wait.
 A known empty frame can be published. Missing maps, including counted
-homes beyond the mask, and task waits stay opaque. Cleanup registration
+homes beyond the mask, and forwarded waits stay opaque. Cleanup registration
 is independent of map availability and happens at most once.
 
 On abandonment the existing close path unwinds armed pads. Their order
@@ -39,7 +39,7 @@ and the finalizer queue. Task waits and nested wait forwarding do not
 grant permission to scan a generator's homes.
 
 No change is needed to the program archive, MIR operations, NativeCtx
-layout or spill representation. Extending visibility to waiting tasks
+layout or spill representation. Extending visibility to further waits
 or larger masks requires a complete stable map for every participating
 frame and a synchronized detach before a wake or cancellation.
 
@@ -69,7 +69,7 @@ view would also grant `cycle_closes` permission to close the coroutine,
 but the task continuation belongs to the driver. Keep the existing
 `YIELDED` gate even if a wait happens to have a nonzero home base.
 
-The existing maps cannot prove a complete wait, even for one frame.
+A generator map alone cannot prove a complete wait, even for one frame.
 
 - Native `note_gen_frame` runs at yield and forwarded yield. A task wait
   switches fibers through `Driver::suspend` and swaps the native and
@@ -112,3 +112,40 @@ The existing maps cannot prove a complete wait, even for one frame.
 after signal or cancellation, before join. The caller and callee own
 distinct guards. Both must survive until cleanup, run their defers in
 stack order and finalize exactly once.
+
+### First supported wait
+
+Fresh MIR may prove one direct condition wait in a single straight-line
+task body. The count pass supplies the wait destination, one live local
+object and its unwind home. The only parameter is the scalar condition
+key. The host returns a scalar status into a separate register. There is
+no caller frame in the activation. The home must still hold the same
+owner on that return edge and on entry to the cancellation pad.
+
+The certificate is compiler-local. Archives deliberately omit it and
+their decoded bodies remain opaque. A heap-parked interpreter activation
+can lend a single stable slot to its scheduler. The parked state identity
+must match the outermost call. Only Counting reads this slot as a root,
+while the task remains blocked on that condition. No generator close
+obligation is created. A wake or cancellation revokes the loan before
+dispatch. The task continues to own the count throughout.
+
+At interpreter exit the call must have one frame, no caller or compiled
+callee, a matching entry and wait operation, and a home equal to the
+object register. Its register buffer stays allocated until the call is
+consumed. A wait has no yielded word, so the interpreter uses that field
+to identify the exact boxed activation that attests to the slot. The
+machine checks this against the final parked state and clears the field.
+A wrapper cannot reuse its callee's proof.
+
+The folded policy returns a separate task permission. The driver visits
+the borrowed home as a pinned host root only with that permission. A task
+record stores one flag, with no copied words and no per-owner callback
+at suspension. With heap parking enabled, the collector checks the
+parked task table for published slots during a root walk.
+
+The direct cases in `tests/memory/rc_direct_wait.coil` use the scheduler
+primitives that implement task conditions. They exercise fresh MIR with
+`COIL_NO_FIBERS=1`. Add `COIL_MIR_ARCHIVE_CHECK=1` to run the same
+lifecycle without the certificate. The usual child closure in
+`Scope::spawn` requires caller coverage and stays opaque.

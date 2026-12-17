@@ -84,6 +84,31 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
     }
 }
 
+/// After unlink, only an outermost activation may lend its own home.
+/// The register allocation stays fixed until the scheduler takes the
+/// parked call back. Fail closed on other frames, retries and mixed code.
+fn wait_slot(act: &Activation, ctx: &NativeCtx) -> Option<u64> {
+    let [frame] = act.frames.as_slice() else { return None };
+    if ctx.calls != 0 || act.callee.is_some() || act.rerun || act.rerun_op
+        || frame.base != 0 || !frame.homes.is_null() || frame.body as u64 != ctx.entry_data
+    {
+        return None;
+    }
+    // SAFETY: the parked frame's body lives for the program's run.
+    let body = unsafe { &*frame.body };
+    let f = &body.mir;
+    let (site, owner, home) = f.wait_owner?;
+    let op = f.blocks.get(frame.block as usize)?.insts.get(frame.ip as usize)?;
+    if !matches!(op, MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, dest, dest_hi: None, .. } if *dest == site)
+        || reg(site) >= f.types.len() || body.native.is_some() || body.ops.is_some()
+        || body.exec().counted_homes? & 1u64.checked_shl(u32::from(home))? == 0
+    {
+        return None;
+    }
+    let slot = act.regs.get(f.types.len() + usize::from(home))?;
+    (*slot != 0 && slot == act.regs.get(reg(owner))?).then_some(std::ptr::from_ref(slot) as u64)
+}
+
 /// The activation is done with this call: gone, or parked for the host to
 /// resume.
 unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
@@ -92,7 +117,18 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
         act.unlink();
         if act.parked {
             act.parked = false;
-            (*ctx).parked = Box::into_raw(Box::new(Parked { tag: 0, act })).cast();
+            let parked = Box::into_raw(Box::new(Parked { tag: 0, act }));
+            (*ctx).parked = parked.cast();
+            if (*ctx).park_kind == rt::PARK_WAIT {
+                // A wait yields no word. Bind the view to this exact state
+                // so a wrapping activation cannot publish its callee's map.
+                (*ctx).park_word = 0;
+                if let Some(slot) = wait_slot(&(*parked).act, &*ctx) {
+                    (*ctx).gen_homes = slot;
+                    (*ctx).gen_mask = 1;
+                    (*ctx).park_word = parked as u64;
+                }
+            }
             (*ctx).park_free = Some(free_parked);
             // Not a panic: a compiled caller leaves its frame with this one.
             (*ctx).bail = rt::BAIL_PARKED;
