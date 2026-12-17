@@ -732,6 +732,10 @@ fn cycle_incoming(int graph, int count) -> int {
 // side table changes. A drop can therefore discard the entire result.
 #[no_alloc]
 fn cycle_pass(int graph, int count) -> int {
+    // A valid empty graph probes for disposition rows. Older hooks return 0.
+    if count == 0 {
+        return 0x4359;
+    }
     let rows = load64(graph);
     let edges = load64(wrapping_add(graph, 8));
     let queue = load64(wrapping_add(graph, 16));
@@ -748,15 +752,29 @@ fn cycle_pass(int graph, int count) -> int {
         }
         row = wrapping_add(row, 32);
     }
-    // A positive trial count represents an owner outside this graph.
-    // The runtime has already marked roots, protected objects and the
-    // frontier at max_depth. Every row enters the queue at most once.
+    // Low bits are root, frontier, pin, cross-heap, close and drop.
+    // High bits carry the header kind. Old callers supply only 0 or 1.
+    // Output 0 can reclaim, 1 is live, 2 is protected and 4 owes
+    // cleanup if it remains unreachable. Only 1 and 2 enter the queue.
     let tail = queue;
     row = rows;
     while row != end {
         let mark = wrapping_add(row, 24);
-        if load64(row) > 0 || load64(mark) != 0 {
-            store64(mark, 1);
+        let facts = load64(mark);
+        let kind = facts >> 8;
+        // String, instance, enum, array, root, weak and function.
+        let plain = kind > 0 && kind <= 12 && ((1 << kind) & 0x164e) != 0;
+        let closing = kind == 7 && (facts & 16) != 0;
+        let state = 0;
+        if (facts & 14) != 0 || (facts > 1 && !plain && !closing) {
+            state = 2;
+        } else if load64(row) > 0 || (facts & 1) != 0 {
+            state = 1;
+        } else if (facts & 48) != 0 {
+            state = 4;
+        }
+        store64(mark, state);
+        if state == 1 || state == 2 {
             store64(tail, row);
             tail = wrapping_add(tail, 8);
         }
@@ -772,7 +790,7 @@ fn cycle_pass(int graph, int count) -> int {
             let child = load64(wrapping_add(edges, wrapping_mul(i, 8)));
             let target = wrapping_add(rows, wrapping_mul(child, 32));
             let mark = wrapping_add(target, 24);
-            if load64(mark) == 0 {
+            if (load64(mark) & 3) == 0 {
                 store64(mark, 1);
                 store64(tail, target);
                 tail = wrapping_add(tail, 8);
