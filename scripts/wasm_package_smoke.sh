@@ -358,6 +358,8 @@ for mode in interp compiled; do
 
   # The managed argument is a temporary. Both the compiled caller and
   # the interpreted callee also own an item across the explicit call.
+  pair_ok=$'\npair 1 12 12 53 63\n222 71 71 0\npair 1 12 12 54 54\n216 71 71 0'
+  pair_retained=$'\npair 0 12 12 53 63\n222 71 71 25\npair 0 12 12 54 54\n216 71 71 26'
   out="mixed_call.$mode"
   COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
     --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
@@ -365,13 +367,13 @@ for mode in interp compiled; do
       cat "$out.package.log" >&2; exit 1
     }
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
-  [[ $actual == $'1 11 11 41\n167 71 71 0\n1 11 11 42\n171 71 71 0' ]]
-  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 2 ]]
+  [[ $actual == $'1 11 11 41\n167 71 71 0\n1 11 11 42\n171 71 71 0'"$pair_ok" ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
   if [[ $mode == compiled ]]; then
     grep -q '^note: `probe` runs on the interpreter:' "$out.package.log"
-    [[ $(awk '/^coil roots: wasi mixed / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
+    [[ $(awk '/^coil roots: wasi mixed / {print $5}' "$out.trace") == $'generation=1\ngeneration=2\ngeneration=3\ngeneration=4' ]]
   fi
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'0 11 11 41\n167 71 71 23\n0 11 11 42\n171 71 71 24' ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'0 11 11 41\n167 71 71 23\n0 11 11 42\n171 71 71 24'"$pair_retained" ]]
   echo "ok   mixed_call ($mode)"
 
   # The same owners in the opposite direction. Only main needs MIR.
@@ -384,15 +386,15 @@ for mode in interp compiled; do
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
   if [[ $mode == compiled ]]; then
     grep -q '^note: `main` runs on the interpreter:' "$out.package.log"
-    [[ $(awk '/^coil roots: wasi reverse / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
+    [[ $(awk '/^coil roots: wasi reverse / {print $5}' "$out.trace") == $'generation=1\ngeneration=2\ngeneration=3\ngeneration=4' ]]
     # The same child cannot reuse the ticket for its second collection.
-    [[ $actual == $'second 0 29\n1 11 11 41\n167 71 71 0\nsecond 0 29\n1 11 11 42\n171 71 71 0' ]]
-    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 2 ]]
-  else
-    [[ $actual == $'second 1 0\n1 11 11 41\n167 71 71 0\nsecond 1 0\n1 11 11 42\n171 71 71 0' ]]
+    [[ $actual == $'second 0 29\n1 11 11 41\n167 71 71 0\nsecond 0 29\n1 11 11 42\n171 71 71 0'"$pair_ok" ]]
     [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
+  else
+    [[ $actual == $'second 1 0\n1 11 11 41\n167 71 71 0\nsecond 1 0\n1 11 11 42\n171 71 71 0'"$pair_ok" ]]
+    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 6 ]]
   fi
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'second 0 29\n0 11 11 41\n167 71 71 23\nsecond 0 29\n0 11 11 42\n171 71 71 24' ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'second 0 29\n0 11 11 41\n167 71 71 23\nsecond 0 29\n0 11 11 42\n171 71 71 24'"$pair_retained" ]]
   echo "ok   mir_caller ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the
