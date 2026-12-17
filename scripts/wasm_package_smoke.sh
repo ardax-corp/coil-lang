@@ -71,20 +71,26 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
   fi
-  expected='100 100 11 11 1 0 1 0 0'
+  indirect=24
+  applied=0
+  if [[ $mode == interp ]]; then
+    indirect=101
+    applied=1
+  fi
+  expected="$indirect 100 100 11 11 1 0 1 0 0"
   [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == "$expected" ]]
   for frames in 3 2 9 8; do
     [[ $(grep -c "^coil roots: wasi $mode chain frames=$frames " "$out.trace") == 1 ]]
   done
-  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
-  [[ $(grep -c '^coil roots: gc incomplete source=wasm retain-all' "$out.trace") == 1 ]]
+  [[ $(grep -c '^coil roots: wasi interp apply frames=3 ' "$out.trace") == "$applied" ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == $((4 + applied)) ]]
+  [[ $(grep -c '^coil roots: gc incomplete source=wasm retain-all' "$out.trace") == $((1 - applied)) ]]
   [[ $(grep -c 'storage refused' "$out.trace") == 0 ]]
-  # An incomplete indirect edge cannot authorize a suffix. A refused
-  # nine-frame snapshot must not poison the next eight-frame call.
+  # A refused nine-frame snapshot must not poison the next eight-frame call.
   eight=$(awk -v mode="$mode" '$4 == mode && $6 == "frames=8" {split($7,a,"=");print a[2]}' "$out.trace")
   [[ $eight -gt 0 ]]
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=$eight COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.eight") == '100 100 11 11 0 31 1 0 0' ]]
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11 0 31 0 31 32' ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$eight COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.eight") == "$indirect 100 100 11 11 0 31 1 0 0" ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '24 23 23 11 11 0 31 0 31 32' ]]
   echo "ok   caller ($mode)"
   # The direct MIR yield publishes a fresh snapshot on each park.
   # The compiled route must publish the actual completed park record.
