@@ -106,6 +106,7 @@ struct TaskFiber {
 
 #[cfg(not(target_family = "wasm"))]
 struct WaitHomes {
+    record_depth: std::num::NonZeroUsize,
     stopped: FrameHomes,
     caller: Option<FrameHomes>,
 }
@@ -169,11 +170,17 @@ impl TaskFiber {
         // Defer scheduler lookup until a complete tagged chain exists.
         let (rec, pc) = task()?;
         if code.site(entry as u32)?.body_id as usize != pc { return None }
-        Some((WaitHomes { stopped: read(p)?, caller }, rec))
+        let record_depth = std::num::NonZeroUsize::new(self.stack_base.checked_sub(record as usize)?)?;
+        Some((WaitHomes { record_depth, stopped: read(p)?, caller }, rec))
     }
 
-    fn visit_wait(&self, mut visit: impl FnMut(u64)) {
-        let Some(wait) = &self.wait else { return };
+    fn visit_wait(&self, visit: impl FnMut(u64)) {
+        if let Some(wait) = &self.wait {
+            Self::visit_homes(wait, visit);
+        }
+    }
+
+    fn visit_homes(wait: &WaitHomes, mut visit: impl FnMut(u64)) {
         for frame in std::iter::once(&wait.stopped).chain(&wait.caller) {
             let mut mask = frame.mask;
             while mask != 0 {
@@ -1666,7 +1673,10 @@ impl Driver<'_> {
             }
             14 => {
                 if let Some(s) = self.rt.sched.as_mut() {
-                    s.notify_cond(arg(0));
+                    #[cfg(not(target_family = "wasm"))]
+                    s.notify_cond(arg(0), |id| Some(self.tasks.get_mut(&id)?.wait.take()?.record_depth));
+                    #[cfg(target_family = "wasm")]
+                    s.notify_cond(arg(0), |_| None);
                 }
                 unit
             }
@@ -1974,6 +1984,7 @@ impl Driver<'_> {
             if id == until {
                 s.current = until;
                 let rec = s.tasks.get_mut(&until).expect("waiting task");
+                rec.notified_wait = None;
                 rec.state = TaskState::Running;
                 let wake = rec.wake.take();
                 return self.wake_value(wake);
@@ -1985,6 +1996,7 @@ impl Driver<'_> {
             s.current = id;
             let rec = s.tasks.get_mut(&id).expect("ready task");
             debug_assert!(!rec.wait_published);
+            rec.notified_wait = None;
             rec.wait_published = false;
             rec.state = TaskState::Running;
             rec.started = true;
@@ -2121,9 +2133,9 @@ impl Driver<'_> {
     /// Last step of main-program shutdown after the finalizer batch and
     /// host guard. No callback, scheduling or stack resumption from here.
     /// A loan alone never owes a decrement. Only consumption of the
-    /// complete, still-blocked activation replaces its skipped unwind.
+    /// complete, unresumed activation replaces its skipped unwind.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn retire_blocked_main_child(&mut self) {
+    pub(crate) fn retire_stopped_main_child(&mut self) {
         use crate::memory::{CoroState, Object};
         use crate::task::{Block, Cancel, ROOT, TaskState};
 
@@ -2139,10 +2151,8 @@ impl Driver<'_> {
         let Some((&id, fiber)) = self.tasks.iter().next() else { return };
         let Some(rec) = s.tasks.get(&id) else { return };
         if s.current != ROOT || s.tasks.len() != 2 || id == ROOT || !s.released.is_empty()
-            || !rec.wait_published || rec.state != TaskState::Blocked
-            || !matches!(rec.block, Some(Block::Cond(_))) || rec.wake.is_some()
             || rec.cancel != Cancel::None || !rec.inner.is_empty()
-            || !rec.started || rec.shield != 0 || fiber.wait.is_none()
+            || !rec.started || rec.shield != 0
             || !fiber.coro.as_ref().is_some_and(|f| f.started() && !f.done())
         {
             return;
@@ -2163,10 +2173,38 @@ impl Driver<'_> {
 
         // The fresh wait proof covers every frame acquisition with a
         // distinct counted unwind home and excludes user cleanup pads.
-        // Read only under the original permission. Preflight the entire
-        // set before taking any owner, including the scheduler's count.
+        // Notification destroyed the borrowed map. Only its one-shot
+        // receipt permits a fresh check against the live native call.
         let mut words = Vec::new();
-        fiber.visit_wait(|addr| words.push(addr));
+        if rec.wait_published && rec.notified_wait.is_none() && rec.state == TaskState::Blocked
+            && matches!(rec.block, Some(Block::Cond(_))) && rec.wake.is_none()
+        {
+            fiber.visit_wait(|addr| words.push(addr));
+        } else if let Some(depth) = rec.notified_wait
+            && !rec.wait_published && fiber.wait.is_none()
+            && rec.state == TaskState::Ready && rec.block.is_none()
+            && matches!(rec.wake, Some(crate::task::Wake::Status(crate::task::STATUS_OK)))
+            && s.run_queue.iter().filter(|&&queued| queued == id).count() == 1
+        {
+            let [(ctx, 0)] = fiber.native_roots.as_slice() else { return };
+            // SAFETY: suspend installed this context on the live task
+            // stack. Only run_tasks can resume this child, and it clears
+            // the receipt before switching stacks. Neither record nor
+            // fiber can be replaced while this driver holds both maps.
+            let Some(ctx) = (unsafe { ctx.as_ref() }) else { return };
+            if ctx.entry_data != 0 || !std::ptr::eq(ctx.code, Arc::as_ptr(&self.program.native))
+                || fiber.stack_base.checked_sub(depth.get()).map(|addr| addr as u64) != Some(ctx.calls)
+            {
+                return;
+            }
+            // SAFETY: the same unresumed host invocation still owns
+            // its linked head. Recheck both sites, bounds and masks.
+            let current = unsafe { fiber.wait_homes(ctx.calls, &self.program.native, || Some(((), c.resume_ip))) };
+            let Some((homes, ())) = current else { return };
+            TaskFiber::visit_homes(&homes, |addr| words.push(addr));
+        } else {
+            return;
+        }
         if words.is_empty() || words.iter().enumerate().any(|(i, &addr)| {
             let Some(obj @ Object::Instance(instance)) = heap.find_object_by_addr(addr) else { return true };
             words[..i].contains(&addr) || !private(obj) || !obj.is_finalized()
@@ -2193,6 +2231,7 @@ impl Driver<'_> {
         // close. Normal counted release handles the already-finalized leaves.
         let s = self.rt.sched.as_mut().expect("checked scheduler");
         let rec = s.tasks.get_mut(&id).expect("checked child");
+        rec.notified_wait = None;
         rec.wait_published = false;
         rec.coro = None;
         let mut fiber = self.tasks.remove(&id).expect("checked sole task");
@@ -2226,6 +2265,7 @@ impl Drop for Driver<'_> {
             let ids = ids.chain(self.tasks.keys());
             for id in ids {
                 if let Some(rec) = s.tasks.get_mut(id) {
+                    rec.notified_wait = None;
                     rec.wait_published = false;
                 }
             }

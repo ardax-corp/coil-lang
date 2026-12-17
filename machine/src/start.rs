@@ -65,7 +65,7 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
     let panicked = driver.panicked();
     #[cfg(not(target_family = "wasm"))]
     if panicked {
-        driver.retire_blocked_main_child();
+        driver.retire_stopped_main_child();
     }
     drop(driver);
     if std::env::var_os("COIL_NATIVE_STATS").is_some() {

@@ -123,6 +123,10 @@ pub(crate) struct TaskRec {
     /// The driver may read the counted homes of this blocked task's
     /// parked call or suspended JIT fiber. No ownership or continuation pointer lives here.
     pub(crate) wait_published: bool,
+    /// A direct condition signal withdrew a native view from this
+    /// record. Only the stop's byte distance from the fiber base
+    /// survives. No pointer, count or permission to visit a GC root.
+    pub(crate) notified_wait: Option<std::num::NonZeroUsize>,
     pub cancel: Cancel,
     /// Open `task::shield` sections: a cancel waits until they end.
     pub shield: u32,
@@ -134,12 +138,14 @@ impl TaskRec {
     pub(crate) fn publish_wait(&mut self, complete: bool) {
         let blocked = self.state == TaskState::Blocked && matches!(self.block, Some(Block::Cond(_)))
             && self.started && self.cancel == Cancel::None && self.shield == 0;
+        self.notified_wait = None;
         self.wait_published = crate::gen_fiber::lend_wait(complete, blocked);
     }
 
     /// All scheduler transitions out of a blocked wait revoke the view
     /// first. A cancellation may subsequently wait for children again.
     pub(crate) fn ready(&mut self) {
+        self.notified_wait = None;
         self.wait_published = false;
         self.state = TaskState::Ready;
     }
@@ -157,6 +163,7 @@ impl TaskRec {
             panic: None,
             started: false,
             wait_published: false,
+            notified_wait: None,
             cancel: Cancel::None,
             shield: 0,
             ending: None,
@@ -367,6 +374,7 @@ impl Scheduler {
             return;
         };
         let was_finished = rec.state.finished();
+        rec.notified_wait = None;
         rec.state = state;
         rec.ending = None;
         self.live -= 1;
@@ -454,10 +462,22 @@ impl Scheduler {
     }
 
     /// Wake every task waiting on condition `cond`.
-    pub(crate) fn notify_cond(&mut self, cond: CondId) {
+    pub(crate) fn notify_cond(&mut self, cond: CondId, mut withdraw_native: impl FnMut(TaskId) -> Option<std::num::NonZeroUsize>) {
         for id in self.cond_waits.remove(&cond).unwrap_or_default() {
-            if self.tasks.get(&id).is_some_and(|r| r.block == Some(Block::Cond(cond))) {
+            if let Some(rec) = self.tasks.get(&id)
+                && rec.block == Some(Block::Cond(cond))
+            {
+                // The driver owns the scheduler and the stopped fibers
+                // exclusively. Remove the native view before readying.
+                let withdrawn = if rec.state == TaskState::Blocked && rec.wait_published {
+                    withdraw_native(id)
+                } else {
+                    None
+                };
                 self.make_ready(id, Wake::Status(STATUS_OK));
+                if let Some(depth) = withdrawn {
+                    self.tasks.get_mut(&id).expect("notified child").notified_wait = Some(depth);
+                }
             }
         }
     }
@@ -1050,6 +1070,7 @@ impl crate::runtime::Runtime {
             }
             return;
         }
+        rec.notified_wait = None;
         rec.wait_published = false;
         rec.cancel = Cancel::Requested;
         if rec.shield > 0 || id == current || rec.state != TaskState::Blocked {
@@ -1172,11 +1193,14 @@ mod tests {
             if cancel {
                 rt.task_request_cancel(id);
             } else {
-                s.notify_cond(1);
+                s.notify_cond(1, |task| { assert_eq!(task, id); std::num::NonZeroUsize::new(64) });
             }
             let rec = &rt.sched.as_ref().unwrap().tasks[&id];
             assert_eq!(rec.state, TaskState::Ready);
             assert!(!rec.wait_published);
+            assert_eq!(rec.notified_wait.map(|n| n.get()), (!cancel).then_some(64));
+            rt.task_request_cancel(id);
+            assert!(rt.sched.as_ref().unwrap().tasks[&id].notified_wait.is_none());
         }
     }
 

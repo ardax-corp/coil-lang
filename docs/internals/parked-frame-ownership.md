@@ -255,13 +255,14 @@ existing layouts. The context, public entry ABI and archive versions
 are unchanged. Files compiled for a persistent code cache therefore
 continue to rely on ordinary Counting ownership.
 
-#### Root panic with a blocked native child
+#### Root panic with a stopped native child
 
-A published view adds no count. Normal dispatch revokes it and lets the
-continuation or its unwind pad release the frame's owners. At program
+A published view adds no count. Wake or cancellation revokes it before
+dispatch. The continuation or unwind pad releases the owners. At program
 exit a root panic can instead strand the task on a stack that cannot run
 again. After the shutdown callbacks and host guard finish, the main
-driver can take the skipped releases for one still-blocked child.
+driver can take the skipped releases for one child that is still
+blocked or has been notified but has yet to resume.
 
 This requires the exact fresh Counting proof above, including the
 compiler's exclusion of user cleanup before the stop. The scheduler
@@ -269,19 +270,37 @@ must own the only coroutine reference. Every home must still name a
 distinct private scalar instance whose finalizer has run and whose
 only count is the frame's. Check runtime roots again after callbacks.
 Reject pending cleanup, active cancellation, retained objects and
-withdrawn permissions as a unit.
+uncertified stops as a unit.
 
-The driver copies the words under the loan, revokes publication and
-takes the scheduler reference and the entire continuation. Only this
+For a blocked child the driver copies the words under the loan and
+revokes publication. For a notified child it must independently
+reconstruct them as described below. The driver then takes the
+scheduler reference and the entire continuation. Only this
 irreversible transfer gives the local list responsibility for the
 frame counts. Reset discards the stack without running pads. Mark the
 task done to disarm close, then use ordinary counted release for the
 instances and coroutine. The existing Coil release hook determines
 their disposition. No second finalizer pass runs.
 
-A ready task has lost the loan even when it has yet to resume. It
-would need an independent, single-use teardown certificate surviving
-notification. Deeper stacks need complete owner and cleanup evidence
+Condition notification removes the native map before the scheduler
+queues the task. Only the original record's byte distance from the
+fiber base survives in the task record. This scalar grants no root
+visit and cannot locate a stack on its own. The driver thread has
+exclusive access to both maps throughout notification and shutdown.
+Cross-thread wakers post events and cannot dispatch a fiber. Task IDs
+increase within a scheduler. Removing a record discards its receipt,
+and a new record starts empty. Cancellation clears the receipt even
+when the task is already ready. Both dispatch paths invalidate it
+before execution, including before a stack can return to the pool.
+
+After shutdown callbacks the driver requires the matching queued
+success, one queue entry and an intact stopped fiber. It compares
+the saved distance with the current native context's linked head and
+checks the program, entry, call sites, bounds and masks again. Only
+then can it read the stopped words for terminal validation. No map is
+republished. An ordinary ready state carries no such evidence.
+
+Deeper stacks need complete owner and cleanup evidence
 for every activation. Opaque resets can still leave counts outstanding
 until heap destruction. This path does not reclaim arbitrary host
 resources left on an abandoned native stack.

@@ -236,11 +236,17 @@ fn every_strategy_leaves_nothing_of_a_clean_program() {
 /// discarding the stopped stack and its scheduler record.
 #[test]
 fn blocked_native_child_releases_finalized_homes_on_root_panic() {
+    for notify in [false, true] {
+        stopped_child(notify);
+    }
+}
+
+fn stopped_child(notify: bool) {
     let dir = std::env::temp_dir().join(format!("coil_blocked_main_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("main.coil");
-    std::fs::write(&file, r#"
-use prelude::task::{task_scope_open, task_spawn, task_yield, task_cond_new, task_cond_wait};
+    let source = r#"
+use prelude::task::{task_scope_open, task_spawn, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
 use io::sync::println;
 use gc::collect;
 class Token { pub id: int, }
@@ -261,12 +267,16 @@ gen fn child(int key) -> coroutine<unit, unit, int> {
 }
 fn main() {
     let s = task_scope_open();
-    let _ = task_spawn(s, child(task_cond_new()));
+    let key = task_cond_new();
+    let _ = task_spawn(s, child(key));
     task_yield();
     collect();
+    // SIGNAL
     panic "main stopped";
 }
-"#).unwrap();
+"#;
+    let signal = if notify { "task_cond_notify(key); collect();" } else { "" };
+    std::fs::write(&file, source.replace("// SIGNAL", signal)).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_coil"));
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
