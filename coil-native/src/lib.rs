@@ -1174,31 +1174,52 @@ fn define_all<M: Module>(
     Ok(Ok((ids, defined, sites)))
 }
 
-/// Arrays made before a loop (the blocks of a natural loop of an edge back
-/// in block order) that the loop reads, writes or measures. Their views are taken
-/// where they are defined, not lazily at their first access: a lazy view
-/// is tested for "not taken yet" at every access, and in a loop that test
-/// and its view variables run every iteration (#3115).
-fn indexed_in_loop(f: &MirFunc) -> HashSet<ValueId> {
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut out = HashSet::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            let body = loop_body(f, t, blk.id);
-            let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
-            // An array made in the loop takes its view where it is made,
-            // in the loop, either way: it stays lazy.
-            let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
-            out.extend(insts().filter_map(|inst| match inst {
-                MirInst::Index { array, .. }
-                | MirInst::ArrayLen { array, .. }
-                | MirInst::CowIndex { array, .. }
-                | MirInst::StoreIndex { array, .. } => Some(*array).filter(|a| !made.contains(a)),
-                _ => None,
-            }));
+/// Native loop heuristics use edges back in block order. MIR block ids
+/// are their positions in the body, including after relayout.
+fn back_edges(preds: &[Vec<BlockId>]) -> impl Iterator<Item = (BlockId, BlockId)> + '_ {
+    preds.iter().enumerate().flat_map(|(i, sources)| {
+        let header = BlockId(i as u32);
+        sources.iter().copied().filter(move |&src| src >= header).map(move |src| (header, src))
+    })
+}
+
+/// Walk each back edge once for view placement, GC polls and loop membership.
+/// A header with several latches needs the union for entry refills, but an
+/// array can be invariant on just one latch's path (#3115).
+#[derive(Default)]
+struct LoopFacts {
+    blocks: HashSet<BlockId>,
+    gc_headers: HashSet<BlockId>,
+    indexed: HashSet<ValueId>,
+    refills: LoopRefills,
+}
+
+fn loop_facts(f: &MirFunc, preds: &[Vec<BlockId>], gc: bool, views: bool) -> LoopFacts {
+    let mut facts = LoopFacts::default();
+    for (header, src) in back_edges(preds) {
+        let body = loop_body(preds, header, src);
+        facts.blocks.extend(body.iter().copied());
+        if gc && loop_allocates(f, &body) {
+            facts.gc_headers.insert(header);
+        }
+        if views {
+            facts.indexed.extend(external_arrays(f, &body));
+            facts.refills.entry(header).or_default().0.extend(body);
         }
     }
-    out
+    facts
+}
+
+/// Arrays made outside `body` that it reads, writes or measures.
+fn external_arrays<'a>(f: &'a MirFunc, body: &'a HashSet<BlockId>) -> impl Iterator<Item = ValueId> + 'a {
+    let insts = move || body.iter().flat_map(move |&id| &f.block(id).insts);
+    let made: HashSet<ValueId> = insts().map(MirInst::dest).collect();
+    insts().filter_map(move |inst| match inst {
+        MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } | MirInst::CowIndex { array, .. } | MirInst::StoreIndex { array, .. } => {
+            Some(*array).filter(|a| !made.contains(a))
+        }
+        _ => None,
+    })
 }
 
 /// The blocks `blk` may jump to.
@@ -1212,29 +1233,21 @@ fn block_targets(blk: &compiler::native_mir::MirBlock) -> Vec<BlockId> {
 
 /// The natural loop of the back edge `src` -> `header`: the blocks that
 /// reach `src` without passing `header`, and `header`.
-fn loop_body(f: &MirFunc, header: BlockId, src: BlockId) -> HashSet<BlockId> {
-    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
-    for blk in &f.blocks {
-        for t in block_targets(blk) {
-            preds.entry(t).or_default().push(blk.id);
-        }
-    }
+fn loop_body(preds: &[Vec<BlockId>], header: BlockId, src: BlockId) -> HashSet<BlockId> {
     let mut body: HashSet<BlockId> = HashSet::from_iter([header]);
     let mut work = vec![src];
     while let Some(b) = work.pop() {
         if body.insert(b) {
-            work.extend(preds.get(&b).into_iter().flatten().copied());
+            work.extend(preds[b.index()].iter().copied());
         }
     }
     body
 }
 
-/// Whether the natural loop of the back edge `src` -> `header` (the
-/// blocks that reach `src` without passing `header`) has an op that may
-/// allocate, or a call (its callee may).
-fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
-    let body = loop_body(f, header, src);
-    f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts).any(|inst| match inst {
+/// Only an allocation sets `gc_due`. A loop without one can wait for
+/// the next safepoint past it.
+fn loop_allocates(f: &MirFunc, body: &HashSet<BlockId>) -> bool {
+    body.iter().flat_map(|&id| &f.block(id).insts).any(|inst| match inst {
         // A byte read in place.
         MirInst::HostInvoke { native_id, .. } if *native_id == common::STRING_BYTE_AT_ID => false,
         // An `Atomic` or `SharedBuffer` op on the lock object's cells, in
@@ -2361,18 +2374,6 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
     }
 }
 
-/// The blocks of `f`'s loops (of each edge back in block order).
-fn loop_blocks(f: &MirFunc) -> HashSet<BlockId> {
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut out = HashSet::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            out.extend(loop_body(f, t, blk.id));
-        }
-    }
-    out
-}
-
 /// What [`Lower::lower_block`] reads of the body's lowering.
 struct BlockCx<'a> {
     preds: &'a [Vec<BlockId>],
@@ -2526,16 +2527,16 @@ fn never_returns(f: &MirFunc, by_id: &HashMap<BlockId, &compiler::native_mir::Mi
 /// leaves on the other edge, `iv` a φ stepping by one, and whose blocks hold
 /// only ops that leave arrays where they are. `viewed` are the arrays
 /// with views.
-fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -> Vec<GuardLoop> {
+fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, singles: &SingleValues) -> Vec<GuardLoop> {
     const MAX_COEF: i64 = 1 << 16;
     const MAX_OFF: i64 = 1 << 20;
     const MAX_TERMS: usize = 4;
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut back: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            back.entry(t).or_default().push(blk.id);
-        }
+    for (header, src) in back_edges(preds) {
+        back.entry(header).or_default().push(src);
+    }
+    if back.is_empty() || viewed.is_empty() {
+        return Vec::new();
     }
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::default();
     let mut defs: HashMap<ValueId, &MirInst> = HashMap::default();
@@ -2575,7 +2576,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
     let mut out = Vec::new();
     for (&header, srcs) in &back {
         let [latch] = srcs.as_slice() else { continue };
-        let body = loop_body(f, header, *latch);
+        let body = loop_body(preds, header, *latch);
         // Innermost: no other loop's header inside.
         if back.keys().any(|h| *h != header && body.contains(h)) || header == f.entry {
             continue;
@@ -2707,7 +2708,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         terms.dedup();
         out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds, terms, no_overflow });
     }
-    out.sort_by_key(|g| order[&g.header]);
+    out.sort_by_key(|g| g.header);
     out
 }
 
@@ -2721,28 +2722,9 @@ type LoopRefills = HashMap<BlockId, (HashSet<BlockId>, HashSet<ValueId>)>;
 /// the edge into the loop, not by a refill in the loop: a call there, even
 /// on a path that runs once, has every value the loop keeps in a register
 /// spilled around it, so the whole loop reads them from the stack (#3177).
-fn loop_refills(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> LoopRefills {
-    let mut out: LoopRefills = HashMap::default();
-    if viewed.is_empty() {
-        return out;
-    }
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            let body = loop_body(f, t, blk.id);
-            let entry = out.entry(t).or_default();
-            entry.0.extend(body.iter().copied());
-        }
-    }
+fn loop_refills(f: &MirFunc, mut out: LoopRefills, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> LoopRefills {
     for (body, arrays) in out.values_mut() {
-        let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
-        let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
-        arrays.extend(insts().filter_map(|inst| match inst {
-            MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } | MirInst::CowIndex { array, .. } | MirInst::StoreIndex { array, .. } => {
-                Some(*array).filter(|a| !made.contains(a) && viewed.contains(a) && !lazy.contains(a))
-            }
-            _ => None,
-        }));
+        arrays.extend(external_arrays(f, body).filter(|a| viewed.contains(a) && !lazy.contains(a)));
     }
     out.retain(|_, (_, arrays)| !arrays.is_empty());
     out
@@ -8068,7 +8050,10 @@ impl<'a> Lower<'a> {
             }
         }
         let in_place = machine::native::array_slots().inline_view;
-        let in_loop = indexed_in_loop(f);
+        let preds = f.preds();
+        let gc = self.body_index.is_some_and(|i| self.plan.may_gc.contains(&i));
+        let LoopFacts { blocks, gc_headers: headers, indexed: in_loop, refills } = loop_facts(f, &preds, gc, !self.views.is_empty());
+        self.loop_blocks = blocks;
         self.lazy_views = self
             .views
             .keys()
@@ -8120,35 +8105,11 @@ impl<'a> Lower<'a> {
         let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
         self.at(None);
         self.bail_if(low, TRAP_STACK);
-        let gc = self.body_index.is_some_and(|i| self.plan.may_gc.contains(&i));
         // Live sets by block position: into the block past its phis, and
         // at each op (what lives after it and what it reads, which the
         // call it makes may move).
         if gc {
             self.safepoint();
-        }
-        // Loop headers (the targets of edges back in block order) are
-        // safepoints too.
-        let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        let mut headers = HashSet::default();
-        let mut back = Vec::new();
-        if gc {
-            for (i, blk) in f.blocks.iter().enumerate() {
-                let targets: Vec<BlockId> = match &blk.term {
-                    Some(Terminator::Jump { dest }) => vec![*dest],
-                    Some(Terminator::Br { taken, not_taken, .. }) => vec![*taken, *not_taken],
-                    Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
-                    _ => Vec::new(),
-                };
-                for t in targets.into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-                    back.push((t, blk.id));
-                }
-            }
-            // A loop with nothing in it that allocates leaves `gc_due` as
-            // it found it (only an allocation sets it): it polls at none of
-            // its headers, and a collection due on entry waits for the next
-            // safepoint past it.
-            headers.extend(back.iter().filter(|&&(h, src)| loop_allocates(f, h, src)).map(|&(h, _)| h));
         }
         // A loop that may run forever with no call in it polls the stack
         // limit at its header as an entry does, so a cancelled
@@ -8168,17 +8129,15 @@ impl<'a> Lower<'a> {
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
         self.singles = single_values(f);
-        self.loop_refills = loop_refills(f, &viewed, &self.lazy_views);
-        self.loop_blocks = loop_blocks(f);
+        self.loop_refills = loop_refills(f, refills, &viewed, &self.lazy_views);
         self.def_blocks = f.blocks.iter().flat_map(|b| b.insts.iter().map(move |i| (i.dest(), b.id))).collect();
-        let preds = f.preds();
         self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &preds));
         let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views, &self.loop_refills);
 
         // Loops checked once on the way in ([`GuardLoop`]): an edge into
         // the header goes to a block that runs the check and picks the
         // loop or its copy with no per-access checks.
-        let guards = if machine::native::array_slots().inline_view { guard_loops(f, &viewed, &self.singles) } else { Vec::new() };
+        let guards = if machine::native::array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
         let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[&g.header]).collect();
         let cx_blocks = BlockCx { preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
@@ -13867,7 +13826,7 @@ impl<'a> Lower<'a> {
                 // φ moves and view refills, and at joins where loop
                 // rotation needs a private target for header values.
                 let [et, en] = [*taken, *not_taken].map(|dest| {
-                    if preds[dest.index()] == [here] && !self.loop_refills.contains_key(&dest)
+                    if dest != f.entry && preds[dest.index()] == [here] && !self.loop_refills.contains_key(&dest)
                         && !f.block(dest).insts.iter().any(MirInst::is_phi)
                     {
                         self.blocks[&dest]
@@ -14538,7 +14497,31 @@ mod tests {
         let mut b3 = MirBlock::new(b(3));
         b3.term = Some(Terminator::Return { lo: Some(v(5)), hi: None, more: Vec::new() });
         f.blocks = vec![b0, b1, b2, b3];
-        assert_eq!(indexed_in_loop(&f), HashSet::from_iter([v(0)]));
+        assert_eq!(loop_facts(&f, &f.preds(), false, true).indexed, HashSet::from_iter([v(0)]));
+    }
+
+    #[test]
+    fn loop_entry_refills_cover_both_latches() {
+        let mut f = MirFunc::new("two_latches");
+        let (v, b) = (ValueId, BlockId);
+        f.params = vec![v(0), v(1), v(2)];
+        f.types = vec![MirTy::HeapRef, MirTy::HeapRef, MirTy::Bool, MirTy::I64, MirTy::I64];
+        f.blocks = (0..4).map(|id| MirBlock::new(b(id))).collect();
+        f.blocks[0].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[1].term = Some(Terminator::Br { cond: v(2), taken: b(2), not_taken: b(3) });
+        for i in 0..2 {
+            let arm = &mut f.blocks[i + 2];
+            arm.insts.push(MirInst::ArrayLen { dest: v(i as u32 + 3), array: v(i as u32) });
+            arm.term = Some(Terminator::Jump { dest: b(1) });
+        }
+        let facts = loop_facts(&f, &f.preds(), true, true);
+        let viewed = HashSet::from_iter([v(0), v(1)]);
+        assert_eq!(facts.indexed, viewed);
+        assert!(facts.gc_headers.is_empty());
+        let refills = loop_refills(&f, facts.refills, &viewed, &HashSet::default());
+        let (body, arrays) = &refills[&b(1)];
+        assert_eq!(*body, HashSet::from_iter([b(1), b(2), b(3)]));
+        assert_eq!(*arrays, viewed);
     }
 
     fn pin_pair(second: bool) -> MirFunc {
