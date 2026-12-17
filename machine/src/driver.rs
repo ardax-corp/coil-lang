@@ -2013,6 +2013,21 @@ impl Driver<'_> {
         Some((generation, edge.child.0))
     }
 
+    // Attribute only after checking the live owner. The leaf operands
+    // come from the interpreter, independently of the scheduler record.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn report_inventory(&self, id: crate::task::TaskId, parked: &ParkedTask) {
+        let Some((outer, inner)) = self.below_owner(id) else { return };
+        let Some(edge) = self.rt.sched.as_ref().and_then(|s| s.tasks.get(&id)).and_then(|r| r.below.as_ref()) else { return };
+        let Some(crate::memory::Object::Coroutine(gc)) = self.rt.heap.find_object_by_addr(edge.handle) else { return };
+        let task = parked.call.inventory(edge.handle);
+        let generator = gc.as_ref().native.as_ref().and_then(|f| f.call.as_ref())
+            .and_then(|call| call.inventory(edge.key as u64));
+        let total = task.zip(generator).and_then(|((_, a), (_, b))| a.checked_add(b))
+            .filter(|&n| n <= crate::roots::limit());
+        eprintln!("coil roots: parked inventory generations={outer}/{inner} task={task:?} generator={generator:?} words={total:?}");
+    }
+
     // The scheduler owns the task handle. The ordinary root snapshot
     // enumerates it separately. Match every blocked record against its
     // queue, parked activation and a complete heap coroutine census.
@@ -2664,6 +2679,7 @@ impl GcHost for Driver<'_> {
             for (&id, parked) in &self.parked_tasks {
                 if parked.call.kind == crate::native::PARK_BELOW {
                     eprintln!("coil roots: below census task={id} owner={:?}", self.below_owner(id));
+                    self.report_inventory(id, parked);
                 }
             }
         }

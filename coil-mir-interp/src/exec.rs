@@ -179,6 +179,72 @@ fn wait_mask_requires_the_whole_frame_in_the_shared_window() {
     assert_eq!(check(&[], 3, 0, &words), None);
 }
 
+/// Validate the entire suspended register file, including all homes
+/// and the leaf scratch vector. This is conservative word coverage:
+/// opaque wrapper words are copied, never classified as scalar or
+/// used to infer an edge. Only the actual typed leaf supplies an operand.
+///
+/// # Safety
+/// The frames and their bodies belong to this live, just unlinked
+/// activation. No callback may run before the inventory is copied.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+unsafe fn parked_operand<'a>(
+    a: &'a Activation, ctx: &NativeCtx, frames: impl Iterator<Item = &'a Frame>,
+) -> Option<u64> {
+    if !std::ptr::eq(a.ctx, ctx) || ctx.calls != 0 || a.site_record[0] != 0
+        || !ctx.resume.is_null() || ctx.park != 0 || ctx.bail != 0
+        || ctx.gen_homes != 0 || ctx.gen_mask != 0 || a.mixed.is_some()
+        || a.callee.is_some() || a.rerun || a.rerun_op || a.send.is_some()
+        || !a.locals.is_empty() || crate::debug::active()
+        || !unsafe { ctx.pads.as_ref() }?.is_empty()
+    {
+        return None;
+    }
+    let first = a.frames.first()?;
+    if first.body as u64 != ctx.entry_data || first.parked_apply.is_some() { return None }
+    // SAFETY: the interpreter owns every body until the call returns.
+    let entry = unsafe { &*first.body };
+    let program = program(entry);
+    if program.bodies.iter().any(|b| b.native.is_some()) { return None }
+    let mut end = 0usize;
+    let mut frames = frames.enumerate().peekable();
+    while let Some((i, frame)) = frames.next() {
+        let body = unsafe { &*frame.body };
+        let f = &body.mir;
+        if frame.base != end || !frame.homes.is_null() || f.home_base.is_some()
+            || body.program != entry.program || body.is_drop || body.refused
+            || !std::ptr::eq(frame, a.frames.get(i)?)
+        {
+            return None;
+        }
+        end = end.checked_add(f.types.len())?.checked_add(f.homes.len())?;
+        if end > a.regs.len() { return None }
+        let op = f.blocks.get(frame.block as usize)?.insts.get(frame.ip as usize)?;
+        if let Some((_, next)) = frames.peek() {
+            let child = match (op, next.parked_apply) {
+                (MirInst::Call { target, .. }, None) => program.body_at(*target)?,
+                (MirInst::CallIndirect { dicts: 0, pair: None, .. }, Some((pc, block, ip)))
+                    if (block, ip) == (frame.block, frame.ip) => program.body_at_pc(pc)?,
+                _ => return None,
+            };
+            if !std::ptr::eq(child, next.body) { return None }
+            continue;
+        }
+        if i.checked_add(1)? != a.frames.len() || end != a.regs.len() || f.opaque_words { return None }
+        let word = |v| a.regs.get(frame.base.checked_add(reg(v))?).copied();
+        return match (ctx.park_kind, op, a.scratch.as_slice()) {
+            (rt::PARK_BELOW, MirInst::ResumeCoro { handle, send: None, .. }, _)
+                if ty_of(f, *handle) == MirTy::HeapRef => word(*handle),
+            (rt::PARK_WAIT, MirInst::HostInvoke {
+                native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, ..
+            }, [key]) if args.len() == 1 && ty_of(f, args[0]) == MirTy::I64
+                && word(args[0]) == Some(*key) => Some(*key),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// The activation is done with this call: gone, or parked for the host to
 /// resume.
 unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
@@ -232,6 +298,15 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
                             _ => {}
                         }
                     }
+                }
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            if matches!((*ctx).park_kind, rt::PARK_WAIT | rt::PARK_BELOW)
+                && machine::conservative::wasi::inspecting_parks()
+            {
+                let a = &(*parked).act;
+                if let Some(operand) = parked_operand(a, &*ctx, a.frames.iter()) {
+                    machine::conservative::wasi::inspect_park(&*ctx, &a.regs, &a.scratch, a.frames.len(), operand);
                 }
             }
             if (*ctx).park_kind == rt::PARK_WAIT {
@@ -519,6 +594,8 @@ fn push(act: &mut Activation, body: &Body, homes: *mut u64) -> bool {
         body, base, block: exec.entry, ip: AT_BLOCK_START, homes,
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         applied: None,
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        parked_apply: None,
     });
     true
 }
@@ -621,8 +698,15 @@ unsafe fn unwind(act: *mut Activation, code: u64) -> u64 {
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         {
             (*act).mixed = None;
+            let park = (*(*act).ctx).park != 0 && (*(*act).ctx).parked.is_null()
+                && machine::conservative::wasi::inspecting_parks();
             for frame in &mut (*act).frames {
-                frame.applied = None;
+                if park {
+                    frame.parked_apply = frame.applied.take().or(frame.parked_apply);
+                } else {
+                    frame.parked_apply = None;
+                    frame.applied = None;
+                }
             }
         }
         let ctx = (*act).ctx;

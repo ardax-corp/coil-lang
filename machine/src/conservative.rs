@@ -524,6 +524,8 @@ pub mod wasi {
         state: usize,
         homes: (u64, u64),
         pub(crate) wait_arg: Option<i64>,
+        // A diagnostic copy is never an executable yield/wait proof.
+        inventory: Option<(u64, u64, usize)>,
         words: Vec<u64>,
     }
 
@@ -545,7 +547,7 @@ pub mod wasi {
         let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);
         let outer = OFFER.replace(Some(YieldRoots {
-            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, words: Vec::new(),
+            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, inventory: None, words: Vec::new(),
         }));
         // Native entries cannot unwind through their extern C boundary.
         let out = invoke();
@@ -572,13 +574,39 @@ pub mod wasi {
         OFFER.set(Some(r));
     }
 
+    pub fn inspecting_parks() -> bool {
+        crate::roots::reporting() && super::on()
+    }
+
+    /// Copy only for parity reports, after normal direct offers. A
+    /// diagnostic must neither replace nor promote an existing proof.
+    pub fn inspect_park(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], frames: usize, operand: u64) {
+        let Some(mut r) = OFFER.take() else { return };
+        if inspecting_parks() && frames != 0 && frames <= active_limit()
+            && r.ctx == std::ptr::from_ref(ctx) as usize && r.body == ctx.entry_data as usize
+            && r.state == 0 && !ctx.parked.is_null()
+            && matches!(ctx.park_kind, crate::native::PARK_WAIT | crate::native::PARK_BELOW)
+            && let Some(copy) = super::copy_active(regs, scratch, active_limit())
+        {
+            r.state = ctx.parked as usize;
+            r.inventory = Some((ctx.park_kind, operand, frames));
+            r.words = copy;
+        }
+        OFFER.set(Some(r));
+    }
+
     impl YieldRoots {
+        pub(crate) fn inventory(&self, kind: u64, operand: u64) -> Option<(usize, usize)> {
+            let (k, value, frames) = self.inventory?;
+            (k == kind && value == operand).then_some((frames, self.words.len()))
+        }
+
         pub(crate) fn identity(&self) -> (u64, usize) {
             (self.generation, self.state)
         }
 
         pub(crate) fn append(&self, body: usize, view: (u64, u64), words: &mut Vec<u64>) -> Option<()> {
-            if self.body != body || self.homes != view
+            if self.inventory.is_some() || self.body != body || self.homes != view
                 || words.len().checked_add(self.words.len())? > crate::roots::limit().min(WORDS)
             {
                 return None;

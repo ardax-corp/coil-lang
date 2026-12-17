@@ -1303,6 +1303,13 @@ impl ParkedCall {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn inventory(&self, operand: u64) -> Option<(usize, usize)> {
+        let r = self.roots.as_ref()?;
+        if r.identity() != (self.generation, self.state as usize) { return None }
+        r.inventory(self.kind, operand)
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn wait_arg(&self) -> Option<i64> {
         if self.kind != PARK_WAIT { return None }
         self.roots.as_ref()?.wait_arg
