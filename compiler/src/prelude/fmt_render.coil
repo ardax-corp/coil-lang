@@ -33,6 +33,20 @@ fn takes_argument(byte c) -> bool {
            c == 115 as byte;
 }
 
+/// MIR turns this loop into a scan and a single buffer extension.
+fn copy_literal(string fmt, int from, Vec<byte> out) -> int {
+    let i = from;
+    while i < fmt.len() {
+        let c = fmt[i];
+        if c == 37 as byte {
+            break;
+        }
+        out.push(c);
+        i = i + 1;
+    }
+    return i;
+}
+
 /// Copy `fmt` from byte `at` to `out` up to its next specifier that takes
 /// an argument: `%%` as `%`, and an unknown `%X` or a trailing `%` as they
 /// are. Returns the index of that specifier's letter, or `fmt.len()` when
@@ -41,30 +55,27 @@ fn walk(string fmt, int at, Vec<byte> out) -> int {
     let n = fmt.len();
     let i = at;
     while i < n {
-        // Keep the literal run separate so MIR can scan to the next
-        // percent and copy the whole run into the buffer at once.
-        while i < fmt.len() {
-            let c = fmt[i];
-            if c == 37 as byte {
-                break;
+        let c = fmt[i];
+        if c != 37 as byte {
+            // Short tails cost less to push directly than to set up a
+            // scan and bulk copy, especially for a one-byte prefix.
+            if n - i < 16 {
+                out.push(c);
+                i = i + 1;
+            } else {
+                i = copy_literal(fmt, i, out);
             }
+        } else if i + 1 == n {
             out.push(c);
-            i = i + 1;
-        }
-        if i == n {
-            return n;
-        }
-        if i + 1 == n {
-            out.push(37 as byte);
             return n;
         } else if fmt[i + 1] == 37 as byte {
-            out.push(37 as byte);
+            out.push(c);
             i = i + 2;
         } else if takes_argument(fmt[i + 1]) {
             return i + 1;
         } else {
             // The letter after it is text again (`%q`, `%é`).
-            out.push(37 as byte);
+            out.push(c);
             i = i + 1;
         }
     }
