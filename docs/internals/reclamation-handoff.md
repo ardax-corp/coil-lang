@@ -151,18 +151,24 @@ planner has no entry in the program strategy table.
 ## Repeated owners in a vector being destroyed
 
 After Counting accepts the parent through `release_action`, a local
-pointer-word vector can contain many copies of one child. The host
-checks the actual word buffer, including every niche bit, the local
-slots, counts and sharing flags. The private Coil `vector_release`
-planner receives only the child count and the number of edges. If an
-outside owner remains it batches the whole vector. Otherwise it leaves
-the last edge to the ordinary release loop.
+pointer-word vector can contain adjacent copies of a child. The host
+looks for a run at the first or second word. Without one it uses the
+ordinary walk. It scans each run in order, comparing the full word
+including niche bits, and checks local slots, counts and sharing flags.
+One singleton can separate runs. A longer gap returns the remaining
+suffix to the ordinary walk. No scratch buffer is needed.
+
+The private Coil `vector_release` planner receives only the child count
+and the current run length. If another owner remains it batches that
+run. Otherwise it leaves the last edge to the ordinary release loop.
+Before examining the next run the runtime completes every decrement in
+this one. A later occurrence of the same child gets a fresh count check.
 
 The host accepts a prefix only when it fits the buffer and leaves a
 positive count. No callback or safepoint separates validation from the
 count update. The remaining suffix follows the same order, last-owner
 hooks, finalizer queue and weak handling as before. The parent keeps its
 buffer until normal typed destruction returns it to its allocator.
-Mixed owners, traced or cross-heap edges, uncertain layouts and other
+Shared, traced or cross-heap edges, uncertain layouts and other
 representations retain the original element walk. No program strategy
 entry or archive field is added.

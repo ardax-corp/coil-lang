@@ -980,27 +980,45 @@ impl Heap {
         n
     }
 
-    /// The array has passed release_action. Combine decrements for a
-    /// uniform run of local pointer words, excluding the last owner.
+    /// The array has passed release_action. Only combine consecutive
+    /// identical words. Never skip a zero crossing or inspect a later
+    /// owner's count before processing the previous run's last edge.
     #[inline(never)]
-    fn retire_vector_prefix(&self, array: Gc<ObjArray>) -> usize {
+    fn release_vector_runs(&mut self, array: Gc<ObjArray>, stack: &mut Vec<Object>) -> Option<usize> {
+        let obj = Object::Array(array);
+        let a = array.as_ref();
+        if a.elem_kind() != common::WORD_POINTER || !self.rc_frees()
+            || self.counting.resources_only || obj.rc_count() != 0
+            || obj.is_xheap() || obj.is_traced() || obj.is_shared() || obj.is_pinned() || obj.is_weak_target()
+            || !self.slab.contains_slot(obj.addr())
+        {
+            return None;
+        }
+        let mut words = a.words()?;
+        let mut freed = 0;
+        while let Some((&word, rest)) = words.split_first() {
+            let len = 1 + rest.iter().position(|&v| v != word).unwrap_or(rest.len());
+            // One singleton can separate runs. For a longer gap, stop
+            // looking for runs and release the remaining suffix once.
+            if len == 1 && (rest.len() < 2 || rest[0] != rest[1]) {
+                return Some(freed + self.release_element_words(words, common::WORD_POINTER, stack));
+            }
+            let take = if len > 1 { self.retire_vector_run(word, len) } else { 0 };
+            if take < len {
+                freed += self.release_element_words(&words[take..len], common::WORD_POINTER, stack);
+            }
+            words = &words[len..];
+        }
+        Some(freed)
+    }
+
+    fn retire_vector_run(&self, word: Value, n: usize) -> usize {
         unsafe extern "C" {
             fn coil_bootstrap_rc_vector_release(ctx: *const u64, owners: u64, edges: u64) -> u64;
         }
-        let obj = Object::Array(array);
-        let a = array.as_ref();
-        let Some(words) = a.words() else { return 0 };
-        let n = words.len();
-        if a.elem_kind() != common::WORD_POINTER || n < 2 || !self.rc_frees()
-            || self.counting.resources_only || obj.rc_count() != 0
-            || obj.is_xheap() || obj.is_traced() || obj.is_pinned() || obj.is_weak_target()
-            || !self.slab.contains_slot(obj.addr()) || words[0] != words[n - 1]
-        {
-            return 0;
-        }
-        let Some(child) = TaggedTransfer::word_owner(self, words[0]) else { return 0 };
+        let Some(child) = TaggedTransfer::word_owner(self, word) else { return 0 };
         let owners = child.rc_count();
-        if n > owners as usize || !words[1..].iter().all(|&v| v == words[0]) {
+        if child.is_shared() || n > owners as usize {
             return 0;
         }
         // SAFETY: the private no-alloc plan receives only scalar counts.
@@ -1025,11 +1043,18 @@ impl Heap {
             return 0;
         }
         let Some(words) = a.as_ref().gc_words() else { return 0 };
-        let words = if kind == common::WORD_POINTER && words.len() >= 2 && words[0] == words[1] {
-            &words[self.retire_vector_prefix(a)..]
-        } else {
-            words
-        };
+        // Look for a run at the front or just after a single leading
+        // word. Vectors without repeats need no separate scan.
+        if kind == common::WORD_POINTER && words.len() >= 2
+            && (words[0] == words[1] || (words.len() >= 3 && words[1] == words[2]))
+            && let Some(freed) = self.release_vector_runs(a, stack)
+        {
+            return freed;
+        }
+        self.release_element_words(words, kind, stack)
+    }
+
+    fn release_element_words(&mut self, words: &[Value], kind: u8, stack: &mut Vec<Object>) -> usize {
         let (ptr, len) = (words.as_ptr(), words.len());
         // Pointer words: a young inline string at its last owner frees
         // without the general tests.
@@ -2044,7 +2069,7 @@ mod tests {
     }
 
     #[test]
-    fn vector_release_declines_mixed_and_shared_edges_without_touching_counts() {
+    fn vector_release_handles_mixed_and_shared_edges_in_order() {
         let mut heap = Heap::default();
         heap.set_memory(common::MemoryStrategy::Counting);
         let (left, _) = heap.alloc(ObjString::from("left"), Object::String);
@@ -2061,14 +2086,66 @@ mod tests {
                 words[8] = Value::from(right.addr());
             }
             let (parent, array) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_POINTER), Object::Array);
-            let counts = (left.rc_count(), right.rc_count());
-            assert_eq!(heap.retire_vector_prefix(array), 0);
-            assert_eq!((left.rc_count(), right.rc_count()), counts);
+            if shared {
+                let before = left.rc_count();
+                assert_eq!(heap.retire_vector_run(array.as_ref().words().unwrap()[0], 17), 0);
+                assert_eq!(left.rc_count(), before);
+            }
             assert_eq!(heap.rc_release(parent), 1);
             assert_eq!((left.rc_count(), right.rc_count()), (1, 1));
         }
         heap.rc_drop(Value::from(left.addr()));
         heap.rc_drop(Value::from(right.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn vector_release_rechecks_separated_owners_and_preserves_the_scalar_suffix() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        for held in [false, true] {
+            let (left, _) = heap.alloc(ObjString::from("left"), Object::String);
+            let (right, _) = heap.alloc(ObjString::from("right"), Object::String);
+            let (tail, _) = heap.alloc(ObjString::from("tail"), Object::String);
+            if held {
+                left.rc_inc();
+            }
+            let a = Value::from(left.addr());
+            let b = Value::from(right.addr());
+            let c = Value::from(tail.addr());
+            let tagged = Value::from(left.addr() | 1);
+            let words = vec![c, a, a, a, b, b, b, tagged, tagged, b, c, a, c];
+            let rows = ObjArray::new(words).of_kind(common::WORD_POINTER);
+            let (parent, _) = heap.alloc(rows, Object::Array);
+            parent.rc_inc();
+            assert_eq!(left.rc_count(), 6 + u32::from(held));
+            assert_eq!((right.rc_count(), tail.rc_count()), (4, 3));
+            assert_eq!(heap.rc_drop(Value::from(parent.addr())), if held { 3 } else { 4 });
+            if held {
+                assert_eq!(left.rc_count(), 1);
+                heap.rc_drop(a);
+            }
+            assert_eq!(heap.live_object_count(), 0);
+            assert_eq!(heap.size(), 0);
+        }
+    }
+
+    #[test]
+    fn vector_release_refuses_saturated_and_shared_runs() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("row"), Object::String);
+        let word = Value::from(s.addr());
+        let rows = ObjArray::new(vec![word; 8]).of_kind(common::WORD_POINTER);
+        let (parent, _) = heap.alloc(rows, Object::Array);
+        s.rc_set_count(COUNT_IMMORTAL - 1);
+        assert_eq!(heap.retire_vector_run(word, 8), 0);
+        assert_eq!(s.rc_count(), COUNT_IMMORTAL - 1);
+        s.rc_set_count(8);
+        s.set_shared();
+        assert_eq!(heap.retire_vector_run(word, 8), 0);
+        assert_eq!(s.rc_count(), 8);
+        assert_eq!(heap.rc_release(parent), 2);
         assert_eq!(heap.live_object_count(), 0);
     }
 

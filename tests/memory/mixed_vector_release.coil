@@ -1,0 +1,40 @@
+// @skip memory-arena Arena does not promise immediate finalizer execution.
+// @skip memory-gc Conservative roots can delay finalizers.
+use gc::collect;
+use tests::assert;
+
+shared class Item {
+    pub id: int,
+}
+
+static let order: int = 0;
+
+impl Item {
+    fn drop() {
+        order = order * 10 + self.id;
+        collect();
+        order = order * 10 + self.id;
+    }
+}
+
+#[inline(never)]
+fn build(Item kept) -> Vec<Item> {
+    let a = new Item(1);
+    let b = new Item(2);
+    let c = new Item(3);
+    return [a, a, a, b, b, b, kept, a, a, c, c, c, kept, kept];
+}
+
+#[inline(never)]
+fn consume(Vec<Item> rows) -> int {
+    return rows[0].id + rows[4].id + rows[6].id + rows[8].id + rows[9].id;
+}
+
+test("nonadjacent aliases retain terminal order through nested collection") {
+    order = 0;
+    let held = new Item(4);
+    let result = consume(build(held));
+    collect();
+    // Terminal edges occur in order 2, 1, 3. The release worklist is LIFO.
+    assert!(result == 11 && order == 331122 && held.id == 4);
+}
