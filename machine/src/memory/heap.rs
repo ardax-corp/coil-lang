@@ -3370,6 +3370,11 @@ fn vec_slots<T>(base: *const u8, v: &Vec<T>) -> [u32; 3] {
 /// The [`ArraySlots`] of this build.
 #[must_use]
 pub fn array_slots() -> ArraySlots {
+    static PROBED: std::sync::OnceLock<ArraySlots> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(probe_array_slots)
+}
+
+fn probe_array_slots() -> ArraySlots {
     let data = std::mem::offset_of!(GcData<ObjArray>, data) as u32;
     let header = GcHeader::new();
     let at = |base: *const u8, field: *const u8| (field as usize - base as usize) as u32;
