@@ -254,9 +254,10 @@ fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
 /// every word the program's code may hold ([`crate::conservative`]), sweep
 /// the traced objects left unmarked, then run the `drop`s of the counted
 /// (resource) objects they were the last owners of. Where the stacks can't
-/// all be scanned ([`crate::conservative::complete`]) nothing is freed.
+/// all be scanned ([`crate::conservative::coverage`]) nothing is freed.
 fn trace<H: GcHost + ?Sized>(h: &mut H) {
-    if !crate::conservative::complete() {
+    if let Err(source) = crate::conservative::coverage() {
+        crate::roots::report_unavailable(source);
         return;
     }
     let Some(roots) = crate::roots::trace_roots(h) else {

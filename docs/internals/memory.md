@@ -207,6 +207,26 @@ inside), and the interpreter's register buffers of those stacks. A word that lie
 live slot keeps that object. Where the stacks cannot all be read (wasm, `COIL_NO_FIBERS`) nothing
 is collected. A dead local of a frame that still runs keeps what it named until the frame returns.
 
+Stack coverage also requires a supported register spill and a known OS
+stack base. A failed base query retains everything for that thread's
+collections. The base used to identify its register buffers must stay
+stable across fiber switches. With `COIL_ROOT_PARITY=report`, an incomplete
+execution stack reports `source=stack-base`, `registers`, `parked-frames`
+or `wasm` and `retain-all` before taking a dense snapshot.
+
+An active MIR activation registers its register and scratch buffers.
+Parking unlinks them before boxing the activation. A certified wait
+publishes selected homes while blocked. That publication cannot cover
+all suspended generators, nested calls, temporaries or opaque frames.
+Enabling tracing there requires a stable, complete root view for every
+live activation until resume, transfer or abandonment. Compiled Wasm
+also needs to expose live locals and operand-stack references across
+calls to the runtime. Scanning linear memory alone cannot do that.
+
+Run `scripts/check_trace_roots.sh <stdlib-root>` with release products
+for the interpreter and both WASI modes. It checks retention and the
+reason for declining a sweep. No reclamation credit applies there.
+
 # The counting strategy
 
 The rest of this page is the default strategy: every object counted, and the cycle collector. It

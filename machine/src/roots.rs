@@ -222,6 +222,13 @@ fn mode() -> Mode {
     })
 }
 
+/// A trace stopped before the dense snapshot, so parity was not checked.
+pub(crate) fn report_unavailable(source: &str) {
+    if mode() == Mode::Report {
+        eprintln!("coil roots: gc incomplete source={source} retain-all");
+    }
+}
+
 fn limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {

@@ -405,26 +405,33 @@ fn spill_registers() -> [u64; 12] {
     regs
 }
 
-/// Whether this target's collector can find every root: native stacks it
-/// can scan and registers it can spill. Elsewhere (wasm, other
-/// architectures, frames parked on the heap) nothing is collected.
-pub(crate) fn complete() -> bool {
-    cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && !crate::native::parks()
+/// A complete dense snapshot still needs every live execution stack.
+/// No partial register mask can substitute for an opaque activation.
+pub(crate) fn coverage() -> Result<(), &'static str> {
+    if cfg!(target_family = "wasm") {
+        return Err("wasm");
+    }
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        return Err("registers");
+    }
+    if crate::native::parks() {
+        return Err("parked-frames");
+    }
+    if thread_stack_base() == 0 {
+        return Err("stack-base");
+    }
+    Ok(())
 }
 
 thread_local! {
-    static THREAD_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static THREAD_BASE: std::cell::OnceCell<usize> = const { std::cell::OnceCell::new() };
 }
 
-/// The base (highest address) of the calling thread's own stack.
+/// The stack may already have registered interpreter buffers or switched
+/// to a fiber when collection first runs. Keep its identity stable even
+/// when the query failed. Zero never authorizes a scan.
 fn thread_stack_base() -> usize {
-    let b = THREAD_BASE.get();
-    if b != 0 {
-        return b;
-    }
-    let b = os_stack_base().unwrap_or_else(|| here() + (1 << 20));
-    THREAD_BASE.set(b);
-    b
+    THREAD_BASE.with(|base| *base.get_or_init(|| os_stack_base().unwrap_or(0)))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -438,7 +445,7 @@ fn os_stack_base() -> Option<usize> {
         let (mut addr, mut size) = (std::ptr::null_mut(), 0usize);
         let ok = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
         libc::pthread_attr_destroy(&mut attr);
-        ok.then(|| addr as usize + size)
+        if ok && size != 0 { (addr as usize).checked_add(size) } else { None }
     }
 }
 
@@ -467,6 +474,17 @@ fn os_stack_base() -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn missing_stack_bound_never_authorizes_a_scan() {
+        std::thread::spawn(|| {
+            THREAD_BASE.with(|base| base.set(0).unwrap());
+            assert_eq!(thread_stack_base(), 0);
+            assert!(coverage().is_err());
+            assert_eq!(thread_stack_base(), 0);
+        }).join().unwrap();
+    }
 
     #[test]
     fn a_word_on_the_stack_is_found() {
