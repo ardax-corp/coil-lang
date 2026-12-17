@@ -272,16 +272,25 @@ Notification, cancellation and retry invalidate the loan. A second wait
 on the same key requires a fresh publication. Additional tasks, nested
 waits and a mix of generators and tasks retain everything.
 
-Allocation pressure has a separate publication at the existing loop poll
-in a standalone, fully interpreted MarkSweep main. An allocation sets
+A fully compiled application can publish a direct yield or direct
+condition wait for explicit collection in the outermost main. The emitter
+calls the optional `coil_wasi_offer_park_v1` only after writing the completed
+park record. The runtime checks the current call, site, record size and
+kind before copying the words. A wait requires the single integer parameter
+as its key. The same generation, scheduler and census checks still apply.
+A compiled caller chain cannot certify parked owners.
+
+Allocation pressure uses a single-use snapshot at the existing loop poll
+in a standalone, fully interpreted MarkSweep program. A bounded direct
+chain must account for every frame back to main. An allocation sets
 `gc_due`. On the back edge, after all parallel moves have committed and
 before starting the header, the interpreter copies registers, homes and
 scratch (at most 512 words). No host argument buffer is in use. The copy
 has no borrow into the activation and expires when the poll returns.
 Only the threshold branch of `safepoint` may consume it. Explicit collection
 and cap enforcement cannot use it. The pressure trace reports the count
-returned by the sweep. Additional frames, scheduled tasks, coroutines,
-and the entry and return polls have no automatic publication.
+returned by the sweep. Scheduled tasks, coroutines and
+the entry and return polls have no automatic publication.
 
 A fully compiled WASI package can also poll on a back edge of the
 parameterless MarkSweep main. The compiler checks the optional export
@@ -298,7 +307,7 @@ retain their existing return poll without the new back-edge publication.
 
 Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
 depth or word count, and missing publications retain everything. Compiled
-continuations and nested automatic safepoints remain unsupported.
+nested automatic safepoints remain unsupported.
 No archive metadata or standalone browser imports change.
 
 Stack coverage also requires a supported register spill and a known OS
@@ -351,7 +360,7 @@ homes, a missing publication or an active generator inhibit collection.
 
 Run `scripts/check_parked_trace.sh <stdlib-root>` for native MIR and
 `scripts/check_trace_roots.sh <stdlib-root>` to include a WASI caller with a
-parked generator, a one-word-short census and opaque compiled parks. The report counts suspended activations. Only a
+parked generator, a one-word-short census and a compiled caller with a parked generator. The report counts suspended activations. Only a
 complete census and a complete dense root snapshot permit a sweep.
 
 # The counting strategy
