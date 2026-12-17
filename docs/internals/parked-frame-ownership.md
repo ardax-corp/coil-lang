@@ -422,3 +422,64 @@ hit to lend roots. Closure dispatch requires proof of the target,
 capture aliases and cleanup across all activations. Neither a foreign
 frame nor a separately owned heap gets an owner transfer from this
 directory. They require their own lifetime and synchronization rules.
+
+### Cross-process admission boundary
+
+Exercise a normal archive and a separate experimental envelope from
+the same compile. End the writer before starting execution. Pass no
+receipt, source, keys or freshly compiled bodies to the reader. The
+reader must reject the envelope even when the issuing process verified
+it. Open the separately produced ordinary archive through its usual
+decoder and require opaque bodies. Never extract a replacement archive
+from a failed envelope. A valid detached directory can suggest sites
+for verification but cannot authorize them.
+
+`ArchivedProgram::source_files` provides paths for debugging. The
+archive contains no authenticated source graph, provenance for layout
+or startup tables, or proof of entry coverage before pruning. The MIR
+verifier establishes structural and SSA properties. It does not certify
+ownership of every input word, the origin of every indirect target, or
+the absence of aliases through the host. The direct shape checks cover
+recorded references under the fresh compiler's assumptions. Neither
+agreement among those tables nor a digest supplied alongside them can
+establish the assumptions after restart.
+
+The existing caches cannot supply this missing trust. The build key
+identifies a compile and `build_cache::load` checks freshness of listed
+dependencies. A standalone archive has no independent binding to that
+list or key. The source proof file concerns contracts and bounds. The
+code cache key concerns machine code reuse. None of these attest to
+a post-lowering ownership map for a complete linked program.
+
+Two routes could make a later admission sound.
+
+1. A trusted compiler checks ownership and entry coverage before pruning,
+   validates the emitted archive against that capture and authenticates
+   the whole artifact and directory. A trusted build service could sign
+   a statement covering their exact digests, the compiler build, host
+   ABI, target, policy and verifier revision, all module and generated
+   inputs, options, and the allowed entry surface. Bind the linked class
+   and static layouts, finalizers, startup snapshots and cleanup bodies
+   through the artifact digest. The reader needs a trust anchor supplied
+   independently of the file and a policy for allowed producer builds.
+   Verify the immutable bytes and execution context before using the
+   compiler's assertions. Re-run structural and site validation, reject
+   mismatched tables and retain stopped-frame validation at runtime.
+2. For semantic safety without trusting a producer, require a closed
+   execution domain with enforced entry points and modeled host effects.
+   Prove types and layouts from allocation through every load, cast and
+   store, including aliasing, heap identity and finalizer effects. Check
+   direct and indirect call targets, escaped handles, startup and external
+   callbacks. Track count and home ownership along every path, including
+   partial initialization, unwind, retry, signal, cancellation and task
+   teardown. At the stop require a bijection between live counted owners
+   and stable homes, and exactly one subsequent discharge per owner.
+   Unknown effects or unresolved reachability prevent certification.
+   This could establish safety but would not authenticate source origin.
+
+Neither route is implemented here. The only persisted behavior tested
+is normal execution with no WAIT grant. Run the ignored
+`direct_wait_restart_timings` pipeline test in release mode to compare
+warm ordinary archive reads with a refused full-envelope probe followed
+by a separate ordinary read. The optional probe models diagnostics only.
+The production loader incurs no probe or format change.

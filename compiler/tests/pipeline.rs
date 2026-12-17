@@ -658,6 +658,100 @@ fn wait_archive(pipeline: &Pipeline, compiled: &Compiled) -> common::ArchivedPro
     })
 }
 
+// Spawn the writer as its own test process. The reader never compiles
+// source and cannot inherit the writer's compiler, optimizer or receipt.
+#[test]
+fn direct_wait_after_writer_exit() {
+    wait_archive_restart(false);
+}
+
+#[test]
+#[ignore = "manual paired release timings after the writer exits"]
+fn direct_wait_restart_timings() {
+    wait_archive_restart(true);
+}
+
+fn wait_archive_restart(timings: bool) {
+    use compiler::native_mir::archive::wait::experimental::{read, write};
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::process::{Command, id};
+
+    const WRITER: &str = "COIL_TEST_WAIT_WRITER_DIR";
+    if let Some(dir) = std::env::var_os(WRITER) {
+        let mut pipeline = deny_pipeline();
+        let src = concat!(
+            include_str!("../../tests/memory/rc_direct_wait.coil"),
+            r#"
+fn main() {
+    if !exercise(false) { panic "signal"; }
+    if !exercise(true) { panic "cancel"; }
+    if !exercise_failure() { panic "unwind"; }
+}
+"#,
+        );
+        let compiled = compile(&mut pipeline, src).unwrap();
+        let program = wait_archive(&pipeline, &compiled);
+        let (envelope, receipt) = write(&pipeline, compiled.constants, &compiled.bodies).unwrap();
+        let issued = read(&envelope, Some(&receipt.expect("fresh evidence"))).unwrap();
+        assert!(issued.program == program);
+        assert!(issued.bodies.iter().any(|b| b.name == "direct_wait" && b.mir.wait_owners.is_some()));
+        let dir = PathBuf::from(dir);
+        File::create_new(dir.join("main.ccoil")).unwrap().write_all(&wait_bytes(&program)).unwrap();
+        File::create_new(dir.join("experimental.wait")).unwrap().write_all(&envelope).unwrap();
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("coil-wait-{}-{}", id(), std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "direct_wait_after_writer_exit", "--nocapture"])
+        .env(WRITER, &dir)
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let load = |file: &str| {
+        let mut bytes = rkyv::util::AlignedVec::<16>::new();
+        bytes.extend_from_slice(&fs::read(dir.join(file)).unwrap());
+        bytes
+    };
+    let archive = load("main.ccoil");
+    let envelope = load("experimental.wait");
+    if timings {
+        // Warm files. Include allocation, aligned copies and destruction.
+        // The negative control probes a separate full envelope on disk.
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..31 {
+            for i in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                if i == 1 {
+                    assert!(read(&load("experimental.wait"), None).is_none());
+                }
+                drop(std::hint::black_box(read(&load("main.ccoil"), None).unwrap()));
+                samples[i].push(start.elapsed().as_micros());
+            }
+        }
+        eprintln!("archive {} bytes, separate envelope {} bytes", archive.len(), envelope.len());
+        for (name, mut times) in ["ordinary", "probe then ordinary"].into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!("{name} median {} us {times:?}", times[15]);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(read(&envelope, None).is_none());
+    let loaded = read(&archive, None).expect("ordinary archive");
+    assert!(loaded.program.main.is_some());
+    assert!(loaded.bodies.iter().any(|b| b.name == "direct_wait"));
+    assert!(loaded.bodies.iter().all(|b| b.mir.wait_owners.is_none()));
+    let code = interpreted(loaded.bodies, &loaded.ids);
+    let start = coil_host::native_start(&deny_pipeline(), &loaded.program.struct_layouts, None);
+    let run = run_with_code(archived_thread_program(&loaded.program), code, start);
+    assert!(!run.panicked, "{}", run.output);
+}
+
 #[test]
 fn direct_wait_joint_archive_executes_with_transferred_layouts() {
     use compiler::native_mir::archive::wait::experimental::{read, write};

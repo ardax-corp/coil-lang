@@ -111,6 +111,10 @@ gen fn stop_scope() -> coroutine<unit, unit, int> {
 }
 
 test("direct wait unwinds once on sibling failure") {
+    assert!(exercise_failure());
+}
+
+fn exercise_failure() -> bool {
     drops = 0;
     released = 0;
     value = 0;
@@ -122,8 +126,7 @@ test("direct wait unwinds once on sibling failure") {
     let message = task_scope_error(s);
     collect();
     collect();
-    assert!(status == 1 && message == "stop the scope");
-    assert!(released == 1 && drops == 11 && value == 0);
+    return status == 1 && message == "stop the scope" && released == 1 && drops == 11 && value == 0;
 }
 
 test("scope failure unwinds all three owners of its blocked child") {
