@@ -425,12 +425,13 @@ pub mod wasi {
         Compiled,
     }
 
-    struct Snapshot {
+    pub(crate) struct Snapshot {
         ctx: *mut NativeCtx,
         body: usize,
-        words: Vec<u64>,
-        census_frames: Option<usize>,
-        trigger: Option<Pressure>,
+        pub(crate) words: Vec<u64>,
+        pub(crate) census_frames: Option<usize>,
+        pub(crate) trigger: Option<Pressure>,
+        pub(crate) compiled_chain: bool,
     }
 
     // A scoped handoff from the running engine to run_call. The generation
@@ -515,6 +516,7 @@ pub mod wasi {
     // limit alone. Keep the tighter bound on chains and pressure polls.
     fn install(
         ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], census_frames: Option<usize>, trigger: Option<Pressure>,
+        compiled_chain: bool,
     ) -> Option<Clear> {
         let n = regs.len().saturating_add(scratch.len());
         if ACTIVE.take().is_some() || n > crate::roots::limit()
@@ -526,7 +528,7 @@ pub mod wasi {
         let mut words = Vec::with_capacity(n);
         words.extend_from_slice(regs);
         words.extend_from_slice(scratch);
-        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, trigger, words }));
+        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, trigger, compiled_chain, words }));
         Some(Clear)
     }
 
@@ -536,7 +538,16 @@ pub mod wasi {
     /// against every live call record through main.
     /// Invoke only the matching gc_collect here.
     pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], census_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
-        let _clear = install(ctx, body, regs, &[], census_frames, None);
+        let _clear = install(ctx, body, regs, &[], census_frames, None, false);
+        invoke()
+    }
+
+    /// # Safety
+    /// As for publish, with the entire compiled chain independently
+    /// matched to live call records. Keep the stricter cleanup checks
+    /// local to this new route.
+    pub unsafe fn publish_chain(ctx: *mut NativeCtx, body: usize, regs: &[u64], frames: usize, invoke: impl FnOnce() -> u64) -> u64 {
+        let _clear = install(ctx, body, regs, &[], Some(frames), None, true);
         invoke()
     }
 
@@ -546,14 +557,14 @@ pub mod wasi {
     pub unsafe fn header(
         ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: usize, trigger: Pressure,
     ) -> Option<impl Drop + use<>> {
-        install(ctx, body, regs, scratch, Some(frames), Some(trigger))
+        install(ctx, body, regs, scratch, Some(frames), Some(trigger), false)
     }
 
     // Explicit collection can run task releases or drops before it
     // traces. A suspended chain cannot lend its words across that work.
     pub(crate) fn withdraw_chain() {
         if let Some(snap) = ACTIVE.take()
-            && (snap.trigger.is_some() || snap.census_frames.is_none_or(|n| n <= 1))
+            && !snap.compiled_chain
         {
             ACTIVE.set(Some(snap));
         }
@@ -568,10 +579,10 @@ pub mod wasi {
         None
     }
 
-    pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<(Vec<u64>, Option<usize>, Option<Pressure>)> {
+    pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<Snapshot> {
         let snap = ACTIVE.take()?;
         (snap.ctx == ctx && snap.body == body && snap.trigger.is_some() == pressure)
-            .then_some((snap.words, snap.census_frames, snap.trigger))
+            .then_some(snap)
     }
 }
 

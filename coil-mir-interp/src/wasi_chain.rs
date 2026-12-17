@@ -160,8 +160,11 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
         // complete walked the live call records to main. The current
         // spill adds exactly one frame. Mixed programs keep the old
         // active-only proof, which cannot authorize parked owners.
-        let census = current.compiled_application.then_some(frames);
-        machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, census, invoke)
+        if current.compiled_application {
+            machine::conservative::wasi::publish_chain(ctx, (*ctx).entry_data as usize, &words, frames, invoke)
+        } else {
+            machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, None, invoke)
+        }
     }
 }
 

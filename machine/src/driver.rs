@@ -2574,7 +2574,9 @@ impl GcHost for Driver<'_> {
         // callback work before trusting the engine's half of the proof.
         let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
         let entry = self.program.native.lookup(self.program.main? as usize)?;
-        let (mut words, frames, trigger) = crate::conservative::wasi::take(*ctx, entry.data, pressure)?;
+        let snapshot = crate::conservative::wasi::take(*ctx, entry.data, pressure)?;
+        let mut words = snapshot.words;
+        let frames = snapshot.census_frames;
         let rt = &self.rt;
         if !self.standalone || self.depth != 1 || self.panicked || self.pads_running != 0
             || !self.gen_running.is_empty()
@@ -2637,13 +2639,13 @@ impl GcHost for Driver<'_> {
         // Like a pressure poll, a nested collection must never schedule
         // a close while borrowing parked owners from its caller chain.
         if pressure && rt.closeables && set.len == 0 { return None }
-        if set.len != 0 && (pressure || frames.is_some_and(|n| n > 1)) {
+        if set.len != 0 && (pressure || snapshot.compiled_chain) {
             self.wasi_no_close_edges()?;
         }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());
         }
-        if trigger == Some(crate::conservative::wasi::Pressure::Interpreter)
+        if snapshot.trigger == Some(crate::conservative::wasi::Pressure::Interpreter)
             && let Some(n) = frames && n > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report")
         {
             eprintln!("coil roots: wasi interp pressure frames={n} words={}", words.len());
