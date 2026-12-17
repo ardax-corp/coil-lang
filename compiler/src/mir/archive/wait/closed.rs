@@ -1,6 +1,7 @@
 //! Archive-only partial proof. Inspection never grants a wait view.
 use super::*;
 use crate::mir::{BlockId, MirBinOp};
+mod count;
 
 const SOURCE: &str = include_str!("../../../../tests/fixtures/wait_closed.coil");
 
@@ -188,6 +189,8 @@ fn closed_wait_effects() {
     let program = common::decode_archived_program(&aligned).unwrap();
     let decoded = VerifiedProgram::verify(program).unwrap();
     let effects = inspect(&decoded).expect("local effects");
+    let pair = count::pair(&decoded, &effects).expect("reader counting hooks");
+    println!("two conditional count stores: {pair:?}");
     assert_eq!(decoded.bodies[effects.wait.ordinal].name, "direct_wait");
     assert_eq!(effects.wait.home, 0);
     assert!(decoded.bodies.iter().any(|b| b.entry == Some(effects.drop_entry) && b.name == "Token::drop"));

@@ -540,3 +540,80 @@ result, collector reentry, and teardown. Reject unmodeled indirect calls,
 foreign or cross-heap edges, pending frame lifetimes and new entry
 points. Keep ordinary interpretation opaque until the complete program
 passes and the scheduler independently confirms a stable blocked stop.
+
+### Count-hook equivalence experiment
+
+In the closed fixture reader, compile a fixed empty entry against the
+reader's embedded modules. Use no source, override or search root
+from the archive. Check the reference's discovered modules and strategy.
+Require exact equality of the decoded retain and release definitions
+with those reference bodies, including qualified link and MIR names,
+labels, instruction operands, control flow, types and debug locations.
+Require corresponding source slots for the embedded module. A source
+path cannot independently grant anything. Accept no relocation, alias,
+indirect dispatch or ordinary call into these hook labels.
+
+Record the count update as a typed requirement on the input word.
+Recover the count address and delta independently at the actual store.
+Associate it with the direct task's fresh allocation and each normal
+or pad count use of that owner. Do not infer that an integer passed to
+a matching hook is a valid object. The reader must still establish
+allocation provenance, live heap identity, flag stability, synchronization
+and slow-path contracts before using those facts for publication.
+
+The test checks the role-specific operation
+`store32(address, wrapping_add(load32(address), delta))`, where
+`address = wrapping_add(word & -2, layout(HEADER_COUNT))` and
+`delta` is +1 for retain and -1 for release. The layout operand selects
+the runtime's offset. No serialized byte offset is trusted. The full
+body comparison covers tag and range guards, the immortal check, shared
+counts and last-owner control flow. The result identifies both store
+sites, the task label, allocated SSA word, stable home, normal count
+tokens and the cleanup helper token. The result grants no execution or
+publication rights.
+
+The reference is compiled with the reader's built-ins and an empty
+entry. Its discovery graph must contain only that entry and embedded
+files, and its strategy and options must match. On the archive side
+the qualified names, exact source slot, complete lowered bodies and
+host primitive IDs establish **executable equivalence** in the checked
+build. The source import graph and override history cannot be recovered
+from MIR 33. A future source-origin requirement needs a module instance
+identity, exact import-to-definition bindings, resolved primitive ABI,
+override selection and an independently validated mapping from those
+definitions to linked bodies. Paths and self-reported identities cannot
+supply this evidence.
+
+Native code can inline the two count operations when they have not
+already been fused. The cleanup home's integer decrement goes through
+`coil_native_rc`. Interpreted explicit count operations also use that
+helper. Their execution still needs a checked contract for the host
+helper and the Coil slow paths it reaches. The experiment proves equivalence of
+the two definitions. It makes no claim about how often an engine
+executes either write.
+
+### Remaining gates for the closed archive
+
+1. Bind every reachable reserved role to a canonical reader definition
+   or a verified override. Include the interpreted strategy dispatch and
+   the runtime's build-only hooks. Reconstruct the complete root and
+   indirect target set before excluding unused roles.
+2. Attach typed context contracts to each role and host primitive. The
+   count input needs a live slot identity from a checked allocation,
+   the heap and span that own it, a valid header and synchronized
+   count access. Require capabilities for the other regions, including
+   cursor, stack, collector scratch, roots and finalizer queues. Require
+   shared-count and last-owner outcomes to maintain those invariants.
+3. Replay caller, task, cleanup and finalizer control flow through
+   the terminal paths. Account for aliases, every transfer, helper
+   calls, collection, cancellation and all exceptional exits. Restrict
+   the supported entry surface to exactly that closed program.
+4. Let a separately started reader publish only after complete agreement
+   and scheduler-side validation. Observe collection while blocked and
+   withdrawal before wake and teardown across the supported engines.
+   Keep unsupported inputs opaque and cached native images excluded.
+
+Cross-heap testing can proceed independently. Transfer between heaps
+needs its own publication, synchronization and retirement proof. The
+count-hook comparison establishes none of those transitions. A local
+archive subset must exclude sharing until the relevant contracts exist.
