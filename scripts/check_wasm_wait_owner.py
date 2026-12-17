@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def check(coil, runner, std, mode, level, directory):
-    def trace(path):
+    def trace(path, **env):
         wasm = str(Path(directory) / "owner.wasm")
         subprocess.run(
             [coil, "package", "--no-build-cache", "--memory", "gc", "--include-tests",
@@ -18,7 +18,7 @@ def check(coil, runner, std, mode, level, directory):
         )
         result = subprocess.run(
             ["node", "--no-warnings", "--no-turbo-fast-api-calls", "scripts/wasi_coil.mjs", wasm],
-            env=dict(os.environ, COIL_ROOT_PARITY="report"), stderr=subprocess.PIPE, text=True,
+            env=dict(os.environ, COIL_ROOT_PARITY="report", **env), stderr=subprocess.PIPE, text=True,
         )
         log = result.stderr
         assert result.returncode == 0, log
@@ -35,6 +35,32 @@ def check(coil, runner, std, mode, level, directory):
     ids = [int(i) for pair in parked for i in re.findall(r"\d+", pair)]
     assert len(ids) == 4 and 0 < ids[0] < ids[1] < ids[2] < ids[3], log
     assert log.count("gc incomplete") == 4 and "gc complete" not in log, log
+
+    rows = re.findall(r"parked inventory generations=(\d+)/(\d+) (.*)", log)
+    assert len(rows) == 4, log
+    if mode:
+        assert all(row[2] == "task=None generator=None words=None" for row in rows), log
+    else:
+        # Full conservative registers, homes and scratch. The second
+        # resume has another scratch word. Inlining removes __cond_wait.
+        frames, words = (4, 73) if level == 0 else (3, 62)
+        for i, (task, gen, row) in enumerate(rows):
+            which = int(i == 3)
+            assert [int(task), int(gen)] == ids[2 * which:2 * which + 2], log
+            n = 121 + which
+            assert row == (f"task=Some((2, {n})) generator=Some(({frames}, {words})) "
+                           f"words=Some({n + words})"), log
+        # Exactly enough for the first pair, one short on repark.
+        for limit in (121 + words, 121):
+            limited, _, _ = trace("tests/mem/marksweep_task_wait.coil", COIL_ROOT_SNAPSHOT_MAX=str(limit))
+            pairs = [line for line in limited.splitlines() if "parked inventory" in line]
+            assert len(pairs) == 4 and limited.count("gc incomplete") == 4, limited
+            assert pairs[-1].endswith("words=None"), limited
+            if limit == 121:
+                assert "task=None generator=Some" in pairs[-1], limited
+            else:
+                assert all(line.endswith(f"words=Some({limit})") for line in pairs[:3]), limited
+                assert "task=Some" in pairs[-1] and "generator=Some" in pairs[-1], limited
 
     log, parked, census = trace("scripts/wasm_wait_owner.coil")
     assert len(parked) == 1 and parked[0] != "None" and census == [parked[0], "None"], log
