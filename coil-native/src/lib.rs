@@ -929,6 +929,9 @@ fn jit_once(
     debug: Option<&common::ProgramDebug>,
 ) -> Result<Attempt, String> {
     let mut plan = plan_without(bodies, excluded, body_ids);
+    // The extended call record is private to this JIT and runtime.
+    // Never bake it into an image, object file or embedded export.
+    plan.wait_records = !keep_image && exports.is_empty() && debug.is_none();
     // As for an AOT library: the host may call an export from inside any C
     // call Coil makes.
     plan.ffi_callbacks |= !exports.is_empty();
@@ -1036,6 +1039,7 @@ fn jit_reserve(bodies: &[NativeBody], plan: &Plan) -> usize {
 // Which bodies compile
 
 struct Plan {
+    wait_records: bool,
     /// Indices into `bodies` that compile.
     compile: Vec<usize>,
     by_label: HashMap<Label, usize>,
@@ -2044,7 +2048,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     // in it (step 4c): none under the arena, where every object is born
     // immortal already.
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
-    Plan { compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
+    Plan { wait_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), born_count, born_traced, region_alloc }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -5294,6 +5298,9 @@ fn build_entry(
 
 // ---------------------------------------------------------------------------
 // Body lowering
+
+/// Stack address and dynamically checked mask at one condition call.
+type WaitRecord = (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value);
 
 struct Lower<'a> {
     x64: bool,
@@ -10091,7 +10098,14 @@ impl<'a> Lower<'a> {
                 // else the host call (out of range, a boxed string).
                 let byte_read = *native_id == common::STRING_BYTE_AT_ID && args.len() == 2 && self.str_views.contains_key(&args[0]);
                 let join = if byte_read { Some(self.byte_in_place(f, args[0], args[1])) } else { None };
-                let w = self.host_call(f, *native_id, *layout, args);
+                let wait = if self.plan.wait_records && *native_id == common::TASK_COND_WAIT_ID
+                    && dest_hi.is_none() && args.as_slice() == f.params.as_slice()
+                {
+                    self.wait_record(f, *dest)
+                } else {
+                    None
+                };
+                let w = self.host_call_with_wait(f, *native_id, *layout, args, wait);
                 if self.born.contains(dest) {
                     self.emit_hook(RETAIN, w);
                 }
@@ -10626,17 +10640,56 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// A fresh direct task wait can expose the same explicit stack
+    /// slot its unwind pad will consume. Check the actual home contents
+    /// against SSA before the host call. A mismatch disarms the whole set.
+    fn wait_record(&mut self, f: &MirFunc, dest: ValueId) -> Option<WaitRecord> {
+        let proof = f.wait_owners.as_ref()?;
+        if !proof.task_entry || proof.site != dest || self.is_pad || self.body_id.is_none()
+            || self.pad_fn.is_none() || proof.slots.is_empty()
+        {
+            return None;
+        }
+        let slot = self.homes_slot?;
+        let counted = f.counted_homes()?;
+        let mut mask = 0u64;
+        for &(_, h) in &proof.slots {
+            let bit = 1u64.checked_shl(u32::from(h))?;
+            if usize::from(h) >= f.homes.len() || counted & bit == 0 || mask & bit != 0 {
+                return None;
+            }
+            mask |= bit;
+        }
+        let mut armed = self.b.ins().iconst(types::I64, mask as i64);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        for &(owner, h) in &proof.slots {
+            let word = self.b.ins().stack_load(types::I64, types::I64, slot, i32::from(h) * 8);
+            let expected = self.get(f, owner);
+            let same = self.b.ins().icmp(IntCC::Equal, word, expected);
+            let live = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
+            let ok = self.b.ins().band(same, live);
+            armed = self.b.ins().select(ok, armed, zero);
+        }
+        Some((self.b.ins().stack_addr(types::I64, slot, 0), armed))
+    }
+
     /// Before a call that may run interpreted code: link this frame's call site
     /// into `NativeCtx::calls`, so a panic the runtime reports meanwhile names
     /// this frame in its backtrace. Returns the chain's previous head.
     fn push_call(&mut self) -> cranelift_codegen::ir::Value {
-        let slot = match self.calls_slot {
-            Some(s) => s,
-            None => {
+        self.push_record(None)
+    }
+
+    fn push_record(&mut self, wait: Option<WaitRecord>) -> cranelift_codegen::ir::Value {
+        // Other calls keep the two-word record, even in this body.
+        let slot = match (wait, self.calls_slot) {
+            (Some(_), _) => self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 32, 3,
+            )),
+            (None, Some(s)) => s,
+            (None, None) => {
                 let s = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                    16,
-                    3,
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 16, 3,
                 ));
                 self.calls_slot = Some(s);
                 s
@@ -10646,7 +10699,12 @@ impl<'a> Lower<'a> {
         let cx = self.cx();
         let prev = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_CALLS);
         self.b.ins().stack_store(types::I64, prev, slot, 0);
-        let site = self.site();
+        let mut site = self.site();
+        if let Some((base, mask)) = wait {
+            site |= machine::native::WAIT_SITE_TAG as i64;
+            self.b.ins().stack_store(types::I64, base, slot, 16);
+            self.b.ins().stack_store(types::I64, mask, slot, 24);
+        }
         let site = self.b.ins().iconst(types::I64, site);
         self.b.ins().stack_store(types::I64, site, slot, 8);
         let at = self.b.ins().stack_addr(types::I64, slot, 0);
@@ -12522,6 +12580,11 @@ impl<'a> Lower<'a> {
     /// its result word. The second word of a pair result is left in the
     /// context for the caller to read.
     fn host_call(&mut self, f: &MirFunc, native_id: u16, layout: u8, args: &[ValueId]) -> cranelift_codegen::ir::Value {
+        self.host_call_with_wait(f, native_id, layout, args, None)
+    }
+
+    fn host_call_with_wait(&mut self, f: &MirFunc, native_id: u16, layout: u8, args: &[ValueId],
+        wait: Option<WaitRecord>) -> cranelift_codegen::ir::Value {
         let fp = self.b.ins().iconst(types::I64, i64::from(native_id));
         let lay = self.b.ins().iconst(types::I64, i64::from(layout));
         let p = self.words_slot(f, args);
@@ -12530,7 +12593,7 @@ impl<'a> Lower<'a> {
         // this frame's words are roots.
         let collect = machine::native::direct_host_natives().get(usize::from(native_id)).is_some_and(|h| h.collect || h.on_machine);
         let roots = if collect { self.epoch_mark() } else { None };
-        let prev = if collect { Some(self.push_call()) } else { None };
+        let prev = if collect { Some(self.push_record(wait)) } else { None };
         let cx = self.cx();
         let call = self.b.ins().call(self.host, &[cx, fp, lay, p, n]);
         let w = self.b.inst_results(call)[0];

@@ -194,6 +194,11 @@ pub struct NativePad {
 /// and names their call sites only when asked.
 pub const SITES_SCAN: u64 = u64::MAX;
 
+/// Fresh JIT condition wait: [next, WAIT_SITE_TAG | site, homes, mask].
+/// Only the high half distinguishes it from a normal two-word record.
+/// Backtraces still read the low 32 bits as the original site.
+pub const WAIT_SITE_TAG: u64 = 0x5741_4954_0000_0000;
+
 /// Byte offset of [`NativeCtx::heap`].
 pub const NATIVE_CTX_HEAP: i32 = std::mem::offset_of!(NativeCtx, heap) as i32;
 

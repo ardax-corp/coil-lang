@@ -180,9 +180,71 @@ lifecycle without a certificate. The multi-owner cases collect between
 signal and dispatch, cancel a second task, and test sibling failure
 during scope teardown.
 
+### Native direct condition waits
+
+A fresh in-memory JIT can use the single-frame certificate when the
+task entry itself calls `task_cond_wait`. The direct form has one scalar
+key, a scalar pending return and no other frame owners outside its
+certified homes. The root task, nested calls, generators suspended
+under tasks, closure wrappers, callbacks and cleanup stay opaque.
+This path needs no register scan or inferred return-address map.
+
+#### Lowering and capture
+
+1. `coil-native/src/lib.rs` allocates the unwind homes in one explicit
+   Cranelift stack slot. `Lower::home_at` addresses it for stores and
+   the bail path passes it to the deferred cleanup helper. Its address
+   remains stable while the fiber is suspended inside that host call.
+2. At the exact certified `HostInvoke`, `Lower::wait_record` checks the
+   task-entry proof, destination, cleanup coverage and unique in-bounds
+   indices. Generated code compares every home to its live nonzero SSA
+   word. Any mismatch zeros the mask. Later acquisitions can have
+   cleanup homes outside the live set.
+3. `Lower::push_record` links four stack words for that call. The first
+   two are the previous link and the site with `WAIT_SITE_TAG` in its
+   upper half. The low half still names the backtrace site. The last
+   two words carry the home address and mask. Regular sites have a zero
+   high half and the interpreter's `SITES_SCAN` has all bits set.
+   Neither can authorize reading a payload. The existing pop restores
+   the previous link on return, before checking for a bail.
+4. `Driver::fiber_wait` passes the linked head through this suspension's
+   private task yielder for a Counting condition wait on a machine-code
+   context belonging to this program. No pointer is saved in the
+   scheduler or in an archive. After switching stacks and restoring
+   the driver's roots, `TaskFiber::wait_homes` requires one native
+   context at depth zero, no extra argument or generator roots, no
+   previous link and the task coroutine's exact entry id at this site.
+   Both the tagged record and the entire mask span must fit the
+   stopped fiber's aligned usable stack range. The driver checks that
+   every marked word belongs to the local heap.
+
+#### Publication and withdrawal
+
+Only after all checks pass does `TaskRec::publish_wait` apply the same
+folded Coil decision as a heap-parked MIR wait. The task retains its
+counts. The collector visits pinned words only while that permission
+and the blocked state both hold. The scheduler revokes permission
+before wake or cancellation can dispatch the task. The driver forgets
+the borrowed pointer before resuming the fiber and revokes outstanding
+permissions before tearing down its stacks. No generator close is
+authorized. A later stop on the same stack must independently qualify.
+
+Run `coil test tests/memory/rc_direct_wait.coil --engine native` for
+fresh JIT code. The two-stop case wakes at the first site, acquires
+another owner and cancels at the second site. A fresh first-site
+certificate cannot be reused there. Repeat with
+`COIL_CODE_IMAGE_CHECK=1` for the conservative image path.
+
+This private record is enabled only by `jit_once` without image capture,
+exports or archive debug metadata. Decoded MIR has no owner proof.
+`jit_keeping_image`, old and new images, AOT and WASI retain their
+existing layouts. The context, public entry ABI and archive versions
+are unchanged. Files compiled for a persistent code cache therefore
+continue to rely on ordinary Counting ownership.
+
 ### Extending coverage
 
-- **Native code** needs a map keyed to the actual stop or return address
+- **Additional native callers** need a map keyed to the stop or return address
   after register allocation. Each owner must be in a stable stack slot
   or an explicitly saved register with known stack bounds. A whole
   fiber chain must be accounted for before lending any view. Cached

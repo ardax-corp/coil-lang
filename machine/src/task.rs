@@ -121,7 +121,7 @@ pub(crate) struct TaskRec {
     /// It has run at least once (a task that never ran has nothing to unwind).
     pub started: bool,
     /// The driver may read the counted homes of this blocked task's
-    /// parked call. No ownership or continuation pointer lives here.
+    /// parked call or suspended JIT fiber. No ownership or continuation pointer lives here.
     pub(crate) wait_published: bool,
     pub cancel: Cancel,
     /// Open `task::shield` sections: a cancel waits until they end.
