@@ -294,22 +294,28 @@ impl StrData {
     pub fn concat(&self, tail: &str) -> Self {
         let head = self.as_str();
         let total = head.len() + tail.len();
-        let shared = matches!(self, Self::Shared { .. });
-        let mut plan = storage(total, if shared { Source::SharedJoin } else { Source::Join });
-        if plan == Storage::Claim {
-            let Self::Shared { buf, start, len, .. } = self else { unreachable!() };
-            let claimed = buf.try_append_at(start + *len as usize, tail.as_bytes());
-            #[cfg(feature = "string-audit")]
-            eprintln!("str-policy claim {claimed}");
-            if claimed {
-                return Self::Shared {
-                    buf: buf.clone(), start: *start, len: total as u32, accounted: tail.len() as u32,
-                };
+        // Specialize the two constant columns so a successful tail claim
+        // needs neither a second tag read nor the decode threshold.
+        let plan = if let Self::Shared { buf, start, len, .. } = self {
+            let action = storage(total, Source::SharedJoin);
+            if action == Storage::Claim {
+                let claimed = buf.try_append_at(start + *len as usize, tail.as_bytes());
+                #[cfg(feature = "string-audit")]
+                eprintln!("str-policy claim {claimed}");
+                if claimed {
+                    return Self::Shared {
+                        buf: buf.clone(), start: *start, len: total as u32, accounted: tail.len() as u32,
+                    };
+                }
+                // A lost race or insufficient space is a new decision, not a
+                // host growth path. No tail bytes have been written.
+                storage(total, Source::Join)
+            } else {
+                action
             }
-            // A lost race or insufficient space is a new decision, not a
-            // host growth path. No tail bytes have been written.
-            plan = storage(total, Source::Join);
-        }
+        } else {
+            storage(total, Source::Join)
+        };
         match plan {
             Storage::Inline => {
                 let mut bytes = [0u8; INLINE_MAX];

@@ -6,6 +6,8 @@
 
 use super::super::*;
 
+const STRING_RELEASE: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/string_release.bin"));
+
 /// `COIL_RC_LEAKS=1`: a heap that goes away names on stderr the objects
 /// still in it that are not immortal: what a static still held, or what
 /// counts leaked (no collector frees it).
@@ -944,8 +946,8 @@ impl Heap {
     /// collection's root buffer is no test: it is stale once that ends, and
     /// frames count their words. Returns how many objects it freed.
     pub(crate) fn rc_release(&mut self, obj: Object) -> usize {
-        if self.rc_free_plain_string(obj) {
-            return 1;
+        if let Object::String(s) = obj {
+            return usize::from(self.release_counted_string(s));
         }
         // A leaf names nothing: free it without the worklist.
         if self.rc_leaf(obj) && self.rc_releasable(obj) {
@@ -1119,8 +1121,8 @@ impl Heap {
             if !self.rc_dec_obj(o) {
                 continue;
             }
-            if self.rc_free_plain_string(o) {
-                n += 1;
+            if let Object::String(s) = o {
+                n += usize::from(self.release_counted_string(s));
                 continue;
             }
             if self.rc_leaf(o) && self.rc_releasable(o) {
@@ -1157,6 +1159,11 @@ impl Heap {
         if unsafe { *((addr + u64::from(sf.tag_at)) as *const u8) } != sf.inline_tag {
             return false;
         }
+        // This fused route is younger than any interned key and excludes
+        // weak targets. Require the same terminal-only Coil row.
+        const _: () = assert!(STRING_RELEASE[0] == 3);
+        #[cfg(feature = "string-audit")]
+        eprintln!("str-policy inline-release 3");
         self.counts.alloc_bytes -= sf.size as usize;
         debug_assert!(self.counts.live_count > 0);
         self.counts.live_count -= 1;
@@ -1169,23 +1176,63 @@ impl Heap {
         true
     }
 
-    /// Free `obj` on the spot when it is a plain string at count zero
-    /// (no weak handle names it, the intern table never took it): what
-    /// [`Self::rc_leaf`], [`Self::rc_releasable`] and [`Self::rc_free`]
-    /// decide for one, in one test, the commonest release of all (a text
-    /// workload's words). Whether it freed it; anything else goes the
-    /// general way.
+    /// Strings have no outgoing edges or finalizer. Select the last-owner
+    /// schedule once, before either the weak list or intern table changes.
     #[inline(always)]
-    fn rc_free_plain_string(&mut self, obj: Object) -> bool {
-        let Object::String(s) = obj else { return false };
-        if obj.rc_count() != 0 || s.as_ref().interned() || obj.is_weak_target() {
+    fn release_counted_string(&mut self, s: RefString) -> bool {
+        let obj = Object::String(s);
+        let live = obj.rc_count() != 0;
+        let plan = Self::string_schedule(s, live);
+        if plan == 0 {
             return false;
         }
-        self.freed_early = true;
-        // SAFETY: its count is zero and a string names nothing, as
-        // [`Self::rc_release`]'s leaf path frees one.
-        unsafe { self.dealloc_gc(s) };
+        // SAFETY: the folded table rejects all live rows. Only the last
+        // counted owner can reach disposal and no safepoint intervenes.
+        debug_assert!(!live);
+        unsafe { self.dispose_string(s, plan) };
         true
+    }
+
+    #[inline(always)]
+    fn string_schedule(s: RefString, live: bool) -> u8 {
+        let facts = usize::from(live)
+            | (usize::from(Object::String(s).is_weak_target()) << 1)
+            | (usize::from(s.as_ref().interned()) << 2);
+        // Specialize the most frequent schedule without changing the
+        // source of the decision. The nonzero rows handle all other states.
+        let plan = if facts == 0 { STRING_RELEASE[0] } else { STRING_RELEASE[facts] };
+        #[cfg(feature = "string-audit")]
+        eprintln!("str-policy release {facts} {plan}");
+        plan
+    }
+
+    /// SAFETY: the caller has authorized disposal. The build verifies
+    /// weak clear before intern removal before slot reclamation.
+    #[inline(always)]
+    unsafe fn dispose_string(&mut self, s: RefString, plan: u8) {
+        if plan != 3 {
+            self.unlink_string(s, plan);
+        }
+        self.freed_early = true;
+        // SAFETY: the caller's grant and the validated terminal action.
+        unsafe { self.dealloc_gc(s) };
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unlink_string(&mut self, s: RefString, mut plan: u8) {
+        if plan & 3 == 1 {
+            self.clear_weaks_to(Object::String(s).addr());
+            plan >>= 2;
+        }
+        if plan & 3 == 2 {
+            // An equal string may have replaced this entry.
+            if self.strings.find(&s.as_ref().data, s.as_ref().hash_code()).is_some_and(|i| i.as_ptr() == s.as_ptr()) {
+                self.strings.remove(s);
+            }
+            plan >>= 2;
+        }
+        debug_assert_eq!(plan, 3);
     }
 
     /// Free `obj`, whose owners are gone and whose words were released:
@@ -1195,16 +1242,16 @@ impl Heap {
     /// # Safety
     /// Nothing that will be read again names `obj`.
     pub(crate) unsafe fn rc_free(&mut self, obj: Object) {
+        if let Object::String(s) = obj {
+            // The caller already established death, including for cycle
+            // release. No second count-based eligibility test here.
+            let plan = Self::string_schedule(s, false);
+            // SAFETY: the caller's grant of disposal.
+            unsafe { self.dispose_string(s, plan) };
+            return;
+        }
         if obj.is_weak_target() {
             self.clear_weaks_to(obj.addr());
-        }
-        // An interned string leaves the table first (a program string
-        // is immortal and never gets here).
-        if let Object::String(st) = obj
-            && st.as_ref().interned()
-            && self.strings.find(&st.as_ref().data, st.as_ref().hash_code()).is_some_and(|i| i.as_ptr() == st.as_ptr())
-        {
-            self.strings.remove(st);
         }
         // A weak handle leaves the weak list (its target is no owner).
         if let Object::Weak(_) = obj
@@ -1979,6 +2026,38 @@ mod tests {
         let (c, _) = counting.alloc(ObjString::from("c"), Object::String);
         c.rc_set_immortal();
         assert!(!traced(c), "a constant is immortal, not traced");
+    }
+
+    #[test]
+    fn string_release_keeps_live_owners_then_clears_weak_and_intern_entries() {
+        for intern in [false, true] {
+            for weak in [false, true] {
+                let mut heap = Heap::default();
+                heap.set_rc_counting(true);
+                heap.set_rc_frees(true);
+                let text = "shared text across two ordinary string owners";
+                let s = if intern { heap.intern_str(text) } else { heap.alloc_string(text.to_owned()) };
+                let obj = Object::String(s);
+                obj.rc_set_count(2);
+                let handle = weak.then(|| {
+                    let w = crate::gc_handles::host_gc_weak(&mut heap, &[Value::from(obj.addr())]);
+                    let Some(Object::Weak(w)) = heap.find_object_by_addr(w.bits()) else { panic!("weak handle") };
+                    w
+                });
+                let live = heap.live_object_count();
+                assert_eq!(Heap::string_schedule(s, true), 0);
+                assert!(!heap.rc_dec_obj(obj));
+                assert!(handle.is_none_or(|w| !w.as_ref().cleared.get()));
+                if intern {
+                    assert!(Gc::ptr_eq(s, heap.intern_str(text)));
+                }
+                assert!(heap.rc_dec_obj(obj));
+                assert_eq!(heap.rc_release(obj), 1);
+                assert_eq!(heap.live_object_count(), live - 1);
+                assert!(handle.is_none_or(|w| w.as_ref().cleared.get()));
+                assert!(heap.strings.find(text, ObjString::hash(text)).is_none());
+            }
+        }
     }
 
     #[test]
