@@ -1,4 +1,5 @@
 use collections::map::HashMap;
+use gc::collect;
 use io::sync::print;
 use string::format;
 
@@ -36,17 +37,26 @@ enum Entry {
     Both(Item, Item),
 }
 
-fn main() {
+static let drops: int = 0;
+
+impl Item {
+    fn drop() {
+        drops = drops * 10 + self.id;
+    }
+}
+
+#[inline(never)]
+fn exercise() -> int {
     let m: HashMap<Key, Entry> = HashMap::with_capacity(16);
     let a = new Key(42, 1);
     let b = new Key(73, 2);
     let equal = new Key(42, 3);
-    let owner = new Item(19);
+    let owner = new Item(2);
     let score = 0;
     if m.insert(a, Entry::Both(owner, owner)) {
         score += 1;
     }
-    if m.insert(b, Entry::Plain(7)) {
+    if m.insert(b, Entry::Held(new Item(1))) {
         score += 2;
     }
     if !m.insert(equal, m.vals[0]) {
@@ -59,6 +69,7 @@ fn main() {
     if !m.insert(b, held) {
         score += 8;
     }
+    collect();
     let first = match m.vals[0] {
         Entry::Plain(n) => n,
         Entry::Held(item) => item.id,
@@ -69,5 +80,12 @@ fn main() {
         Entry::Held(item) => item.id,
         Entry::Both(x, y) => x.id + y.id,
     };
-    let _ = print(format("%i %i %i %i %i", score, calls, m.keys[0].serial, first, second));
+    let _ = print(format("%i %i %i %i %i ", score, calls, m.keys[0].serial, first, second));
+    return drops;
+}
+
+fn main() {
+    let during = exercise();
+    collect();
+    let _ = print(format("%i %i", during, drops));
 }

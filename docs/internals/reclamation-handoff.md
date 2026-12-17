@@ -315,12 +315,21 @@ drops first and the aliased child drops once after the map dies.
   show acquire and retire. Local zero in the alias case means carry.
   These counts cover the specified slot operations only.
 
-The compiled WASI check requires zero interpreted bodies. The owning
-insert twin of `map_both` currently lacks a runtime entry ID. Its
-caller also falls back. The script reports a skip for this combination.
-`map_direct` checks the same boxed vector actions independently. Compiling
-the whole map needs a callable entry for the generated owning twin with
-its parameter ownership and resume metadata intact.
+The compiled WASI check requires zero interpreted bodies. For
+`map_both`, T records a compiled owning twin after the stack check.
+All five inserts must enter the same twin. The fixture also checks the
+displaced child's drop while the duplicate references are still live
+and the last child's drop after leaving the map's scope. `map_direct`
+checks the boxed vector actions independently.
+
+For compiled WASI packages, a direct single-result owning twin with a
+matching source ABI can take its own label plus one as a private MIR
+entry ID. The code table, park records, stack fallback and unwind pad
+use that ID. Source locations still use the borrowed function's ID.
+The two functions may have different cleanup homes. Giving the twin
+the borrowed ID would dispatch to the wrong parameter ownership and
+potentially the wrong cleanup pad. This rule does not assign entries
+to layout-changing `$words` wrappers, including the test harness.
 
 Separately, Wasm rejects lane operations with more than two words. To
 reuse the existing wide helpers, bound the element width by

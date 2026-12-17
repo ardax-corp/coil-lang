@@ -2102,6 +2102,7 @@ pub const FIELD_ROUTE_BASE: i64 = 1 << 32;
 pub const PUSH_ROUTE_CHECK: bool = cfg!(feature = "push-route-check");
 pub const PUSH_ROUTE_BASE: i64 = 1 << 35;
 pub const INDEX_ROUTE_BASE: i64 = 1 << 36;
+pub const TWIN_ROUTE_BASE: i64 = 1 << 37;
 
 /// `SetField` of slot `index` on an instance with slots; return `value`.
 /// Anything else: bail.
@@ -2756,6 +2757,11 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_probe(ctx: *mut NativeCtx, id: u64) -> u64 {
+    #[cfg(feature = "push-route-check")]
+    if id >= TWIN_ROUTE_BASE as u64 {
+        eprintln!("wasm-twin entry {}", id - TWIN_ROUTE_BASE as u64);
+        return 0;
+    }
     #[cfg(feature = "push-route-check")]
     if id >= INDEX_ROUTE_BASE as u64 {
         eprintln!("index-owner coil inline {}", id - INDEX_ROUTE_BASE as u64);

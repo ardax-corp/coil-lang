@@ -1138,6 +1138,14 @@ impl<'a> Lower<'a> {
             self.c.end();
         }
         self.c.global_get(d).i32_const(cost).i32_sub().global_set(d);
+        // After the stack check: an interpreter fallback must not count
+        // as a compiled call of the private entry.
+        if machine::native::PUSH_ROUTE_CHECK && self.site_pc.is_some_and(|source| source != pc) {
+            self.ctx();
+            self.c.i64_const(machine::native::TWIN_ROUTE_BASE + i64::from(pc));
+            self.call_helper("coil_native_probe");
+            self.c.drop_();
+        }
         // The homes, zeroed: every `defer` starts disarmed.
         if let Some((hp, bytes)) = self.homes {
             let sp = self.env.sp;

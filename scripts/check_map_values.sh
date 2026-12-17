@@ -12,6 +12,11 @@ export XDG_CACHE_HOME=$tmp/cache
 
 trace() {
     awk -v want="$1" '
+        /^wasm-twin entry [0-9]+$/ {
+            if (!$3 || (entry && entry != $3)) bad++
+            entry = $3
+            order = order "T"
+        }
         /^(index-owner|word-push|tagged-value) / {
             if ($2 == "rust") bad++
             if ($1 == "tagged-value") order = order ($2 == "box-push" ? "B" : "S")
@@ -48,7 +53,7 @@ for shape in alias both direct; do
         fast=Pi0BVc1Pi0BVc1SVc3SVc3SVc3
         helper=Ph1BVc1Ph1BVc1SVc3SVc3SVc3
     elif [[ $shape = both ]]; then
-        expected="31 11112 1 5 38"
+        expected="31 11112 1 5 4 1 12"
         fast=Pi0Pi0Pi0Pi0Vi2Vi2Vi2
         helper=Ph1Ph1Ph1Ph1Vl0Vl3Vl3
     else
@@ -70,14 +75,19 @@ for shape in alias both direct; do
         cat "$tmp/build" >&2
         want=$helper
         if [[ $mode = 1 ]]; then
-            if [[ $shape = both ]] && grep -Fq 'HashMap::insert$inst$Key_Entry$own` runs on the interpreter: no entry id' "$tmp/build"; then
-                grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 2 run on the interpreter' "$tmp/build"
-                echo "SKIP compiled boxed-map insert (owning twin lacks an entry id)" >&2
-                continue
-            fi
             grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter' "$tmp/build"
             want=$fast
+            if [[ $shape = both ]]; then
+                # Two new slots, then self-assignment and two replacements.
+                # Every call must reach the same compiled owning twin.
+                want=TPi0Pi0TPi0Pi0TVi2TVi2TVi2
+            fi
         fi
         check "wasi-$mode" "$want" node --no-warnings --no-turbo-fast-api-calls scripts/wasi_coil.mjs "$tmp/test.wasm"
     done
+    if [[ $shape = both ]]; then
+        # A correct value trace without compiled twin entries is insufficient.
+        sed '/^wasm-twin entry /d' "$tmp/log" >"$tmp/control"
+        if trace "$want" "$tmp/control" >/dev/null; then exit 1; fi
+    fi
 done
