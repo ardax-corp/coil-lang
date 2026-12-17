@@ -260,17 +260,17 @@ or home view.
 The runtime flags past cleanup registrations even after the generator has
 been released. The interpreter may then use a verified empty coroutine census.
 
-A standalone interpreted root can also collect with a single child blocked
-directly in `task_cond_wait` on its scalar key. The scheduler publishes
-the wait through the same Coil loan decision as Counting and revokes
-permission when the child becomes ready. The ordinary root snapshot keeps
-the scheduler's coroutine. Its tracing words come from a full copy of the
-sole parked frame at the wait instruction. This works even for an archive
-without counted home certificates. The scope, task record, condition queue,
-parked call, invocation generation and sole heap coroutine must agree.
-Notification, cancellation and retry invalidate the loan. A second wait
-on the same key requires a fresh publication. Additional tasks, nested
-waits and a mix of generators and tasks retain everything.
+A standalone interpreted root can collect while all its children are
+directly blocked in `task_cond_wait` on scalar keys. The scheduler uses
+the same Coil loan decision as Counting. Each task needs a fresh
+publication on every wait, even when several children share a key.
+The ordinary root snapshot keeps each scheduler coroutine. A copy of
+each complete parked frame supplies its tracing words, even for an
+archive without counted home certificates. The sole scope, task records,
+condition queues, parked calls, invocation generations and heap coroutine
+census must account for the same distinct children within the frame and
+word budgets. Notification, cancellation, retry, nested waits and a mix
+of generators and tasks prevent collection.
 
 A fully compiled application can publish a direct yield or direct
 condition wait for explicit collection in the outermost main. The emitter
@@ -309,8 +309,8 @@ helper checks the generation captured at callee entry against the active
 caller links. It combines the caller copies and the current back-edge spill
 only after validating the chain and the combined word limit. A missing
 generation cannot authorize a sole-main poll. The driver can include a
-complete set of suspended generator records or a single directly blocked
-condition waiter. It checks the same generations and word bounds as for
+complete set of suspended generator records or directly blocked
+condition waiters. It checks the same generations and word bounds as for
 explicit collection. A notified waiter, a missing owner or a heap edge
 that could schedule a coroutine close prevents this pressure sweep.
 Pending task releases and other cleanup that could reenter the driver
