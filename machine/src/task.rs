@@ -1066,7 +1066,19 @@ impl crate::runtime::Runtime {
             s.run_queue.retain(|t| *t != id);
             s.finalize(id, TaskState::Dropped);
             if let Some(c) = coro {
+                // Allocation counted each saved argument. Before the first
+                // resume no frame has taken those counts. Use the same slot
+                // walk as coroutine destruction, including repeated owners.
+                let mut args = Vec::new();
+                if !c.as_ref().started && self.heap.rc_counting() {
+                    self.heap.rc_children(crate::memory::Object::Coroutine(c), &mut args);
+                }
                 crate::gen_fiber::finish(c);
+                // The saved stack is empty before any release. Use normal
+                // host-store retirement so callbacks wait for a safepoint.
+                for arg in args {
+                    self.heap.rc_dec_word(common::Value::from(arg.addr()), common::WORD_UNKNOWN);
+                }
             }
             return;
         }
