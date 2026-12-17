@@ -1,0 +1,91 @@
+"""Run from the repo with COIL RUNNER STDLIB to check automatic WASI channel collection."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def check(coil, runner, std, directory, level):
+    wasm = directory / "channel.wasm"
+    source = Path("scripts/wasm_pressure_channel.coil").read_text()
+
+    def package(text):
+        path = directory / "main.coil"
+        path.write_text(text)
+        subprocess.run(
+            [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
+             "--target", "wasm32-wasip1", "--runner", runner, f"-O{level}", path, "-o", wasm],
+            env=dict(os.environ, COIL_WASM_CODEGEN="0"), check=True,
+        )
+
+    def run(sweep, report=True, limit=None):
+        env = os.environ.copy()
+        env.pop("COIL_ROOT_PARITY", None)
+        env.pop("COIL_ROOT_SNAPSHOT_MAX", None)
+        if report:
+            env["COIL_ROOT_PARITY"] = "report"
+        if limit is not None:
+            env["COIL_ROOT_SNAPSHOT_MAX"] = str(limit)
+        result = subprocess.run(
+            ["node", "--no-warnings", "--no-turbo-fast-api-calls", "scripts/wasi_coil.mjs", wasm],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        first, last = (0, 0) if sweep else (23, 25)
+        assert result.stdout.splitlines() == [
+            f"{first} 22 14 159", "24 22 16 159", f"{last} 22 18 159", "429560",
+        ], result.stdout
+        if not sweep:
+            assert "gc complete" not in result.stderr and "pressure header" not in result.stderr
+        return result.stderr
+
+    package(source)
+    log = run(True)
+    run(True, report=False)
+    parked = re.findall(r"below parked task=\d+ owner=(.*)", log)
+    ids = [int(i) for pair in parked for i in re.findall(r"\d+", pair)]
+    assert len(parked) == 2 and len(ids) == 4 and ids == sorted(set(ids)) and ids[0] > 0
+    assert log.count("cancel=false held=false") == 2
+    # Attribute each completed pressure pass to its independently observed pair.
+    owner = None
+    widths = []
+    swept = []
+    refused = False
+    for line in log.splitlines():
+        if "below census task=" in line:
+            owner = line.split("owner=")[1]
+        if "gc incomplete" in line and owner == "None":
+            refused = True
+        if "wasi applied wait pressure active=" in line:
+            widths.append(int(line.split("words=")[1]))
+        if "wasi pressure header" in line:
+            assert owner in parked and int(line.split("reclaimed=")[1]) > 0
+            swept.append(owner)
+    assert refused and set(swept) == set(parked)
+    assert swept == sorted(swept, key=parked.index)
+    assert len(swept) == len(widths) == log.count("gc complete")
+    assert "gc incomplete" in run(False, limit=min(widths) - 1)
+    run(True, limit=max(widths))
+    package(source.replace("gc_threshold = 8192", "gc_threshold = 8388608"))
+    assert "gc incomplete" not in run(False)
+    # A third coroutine cannot be hidden by the known task/generator pair.
+    package(source.replace("#[allocator", """gen fn spare() -> coroutine<int, unit, int> {
+    let item = new Item(43, 2, 3, 4, 5);
+    yield item.n;
+    return item.n;
+}
+
+#[allocator""").replace("        let t = s.spawn", """        let extra = spare();
+        let start = (resume extra).expect_yield();
+        let t = s.spawn""").replace("        match t.join()", """        let end = (resume extra).expect_return();
+        if start != 43 || end != 43 { panic "extra"; }
+        match t.join()"""))
+    assert 'Err("foreign")' in run(False)
+    print(f"O{level} passed with {len(swept)} sweeps, words {min(widths)}..{max(widths)}")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        for opt in (0, 2):
+            check(*sys.argv[1:], Path(tmp), opt)
