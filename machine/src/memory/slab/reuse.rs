@@ -96,3 +96,50 @@ pub(super) fn room(kind: Kind) -> usize {
 pub(super) fn chunk(hook: Option<SlabFn>) -> *mut u8 {
     take(Kind::Chunk, hook).unwrap_or_else(|| map_chunk(CHUNK))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_limits_and_return_budget_preserve_boundaries() {
+        assert_eq!(stock(Kind::Chunk).cap, 256);
+        assert_eq!(stock(Kind::Level).cap, 32);
+        assert_eq!(return_interval(), 64);
+
+        let list = Stock::new(3);
+        let mut words = [0u64; 4];
+        let addresses = words.each_mut().map(|p| std::ptr::from_mut(p) as u64);
+        assert_eq!(list.budget(0), 0);
+        assert_eq!(list.budget(usize::MAX), 3);
+        assert_eq!(list.exchange(addresses[0], None), 1);
+        assert_eq!(list.budget(1), 1);
+        assert_eq!(list.budget(20), 2);
+        for &addr in &addresses[1..3] {
+            assert_eq!(list.exchange(addr, None), 1);
+        }
+        assert_eq!(list.budget(20), 0);
+        // A concurrent return may have used the last space since the snapshot.
+        assert_eq!(list.exchange(addresses[3], None), 0);
+        for &expected in addresses[..3].iter().rev() {
+            assert_eq!(list.exchange(0, None), expected);
+        }
+        assert_eq!(list.exchange(0, None), 0);
+        assert_eq!(list.budget(3), 3);
+    }
+
+    #[test]
+    fn inconsistent_stock_snapshot_never_grants_room() {
+        let list = Stock::new(3);
+        let mut word = 0u64;
+        let head = std::ptr::from_mut(&mut word) as u64;
+        for (first, count) in [(0, 1), (head, 0), (head, 4), (head, u64::MAX)] {
+            list.head.store(first, Ordering::Relaxed);
+            list.len.store(count, Ordering::Relaxed);
+            assert_eq!(list.budget(usize::MAX), 0);
+            assert_eq!(list.lock.load(Ordering::Relaxed), 0);
+            assert_eq!(list.head.load(Ordering::Relaxed), first);
+            assert_eq!(list.len.load(Ordering::Relaxed), count);
+        }
+    }
+}
