@@ -2219,6 +2219,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scalar_store_in_ok_arm_preserves_the_owned_error_word() {
+        let source = r#"
+func @consume(v0: heapref) -> i64 {
+bb0:
+    v1, v2 = call.maybe_obj 9 v0
+    v3 = iconst.i64 0
+    v4 = icmp.eq v2, v3
+    brif v4, bb1, bb2
+bb1:
+    v5 = storeindex.num v0, v3, v1
+    return v3
+bb2:
+    v6 = word.heapref.maybe_obj v1
+    v7 = matchpayload v6, 0
+    return v7
+}
+"#;
+        let mut f = crate::mir::parse_func(source).expect("pair with a scalar success and a boxed error");
+        insert_rc_all([(None, &mut f)], &HashMap::new());
+        // The call already supplied one owner. Casting the Err payload
+        // must not acquire a second one and strand the original.
+        let err = &f.blocks[2].insts;
+        assert!(!err.iter().any(|i| matches!(i, MirInst::RcInc { src: ValueId(6), .. })), "{f}");
+        assert!(err.iter().any(|i| matches!(i, MirInst::RcDec { src: ValueId(1), .. })), "{f}");
+    }
+
+    #[test]
     fn frame_transfer_moves_a_dying_root_once_per_edge() {
         let transfers = FrameTransfers::get();
         let root = ValueId(4);
