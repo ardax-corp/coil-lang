@@ -16,18 +16,19 @@ fn string(dst: &mut Vec<u8>, s: &str) {
     dst.extend(s.bytes());
 }
 
-// The private spill planner shares the bootstrap calling convention but
-// has no program strategy index. Keep the object and archive in sync.
+// The private planners share the bootstrap calling convention but
+// have no program strategy index. Keep the object and archive in sync.
 fn bootstrap_symbols() -> impl Iterator<Item = String> {
     crate::bootstrap_hooks()
         .map(|name| format!("coil_bootstrap_{}", name.strip_prefix("mem_slab::").unwrap()))
-        .chain(["coil_bootstrap_rc_spill_plan".to_owned()])
+        .chain(PRIVATE_PLANS.map(|name| format!("coil_bootstrap_rc_{name}")))
 }
 
-pub fn emit(hooks: &[&MirFunc], plan: &MirFunc, out: &std::path::Path) {
+pub fn emit(hooks: &[&MirFunc], plans: &[&MirFunc], out: &std::path::Path) {
     assert_eq!(hooks.len(), crate::bootstrap_hooks().count());
-    let funcs = hooks.iter().copied().chain([plan]);
-    let count = hooks.len() + 1;
+    assert_eq!(plans.len(), PRIVATE_PLANS.len());
+    let funcs = hooks.iter().chain(plans).copied();
+    let count = hooks.len() + plans.len();
     let mut obj = b"\0asm\x01\0\0\0".to_vec();
     // Import (ctx, id, a, b, c, atomic) and hook (ctx, a, b).
     section(

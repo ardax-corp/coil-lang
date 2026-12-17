@@ -22,4 +22,17 @@ fn spill_plan(int width, int kinds) -> int {
     return plan;
 }
 
+// A uniform vector owns one edge per element. Retire a prefix in bulk
+// but leave the terminal decrement to the usual last-owner machinery.
+#[no_alloc]
+fn vector_release(int owners, int edges) -> int {
+    if edges < 2 || owners < edges {
+        return 0;
+    }
+    if owners == edges {
+        return wrapping_sub(edges, 1);
+    }
+    return edges;
+}
+
 fn main() {}

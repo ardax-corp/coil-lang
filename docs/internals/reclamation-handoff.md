@@ -147,3 +147,22 @@ both terminal operations need 40 bits, so the plan never passes through
 a pointer-sized integer. The host reads the target's typed payload and
 applies the same validation and fallback as on native targets. The
 planner has no entry in the program strategy table.
+
+## Repeated owners in a vector being destroyed
+
+After Counting accepts the parent through `release_action`, a local
+pointer-word vector can contain many copies of one child. The host
+checks the actual word buffer, including every niche bit, the local
+slots, counts and sharing flags. The private Coil `vector_release`
+planner receives only the child count and the number of edges. If an
+outside owner remains it batches the whole vector. Otherwise it leaves
+the last edge to the ordinary release loop.
+
+The host accepts a prefix only when it fits the buffer and leaves a
+positive count. No callback or safepoint separates validation from the
+count update. The remaining suffix follows the same order, last-owner
+hooks, finalizer queue and weak handling as before. The parent keeps its
+buffer until normal typed destruction returns it to its allocator.
+Mixed owners, traced or cross-heap edges, uncertain layouts and other
+representations retain the original element walk. No program strategy
+entry or archive field is added.
