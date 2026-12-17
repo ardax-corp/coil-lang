@@ -60,10 +60,12 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
   fi
-  [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '100 100 11 11' ]]
-  [[ $(grep -c "^coil roots: wasi $mode chain frames=3 " "$out.trace") == 1 ]]
-  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 2 ]]
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11' ]]
+  [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '100 100 11 11 1 0' ]]
+  for frames in 3 2 8; do
+    [[ $(grep -c "^coil roots: wasi $mode chain frames=$frames " "$out.trace") == 1 ]]
+  done
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 3 ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11 0 31' ]]
   echo "ok   caller ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the

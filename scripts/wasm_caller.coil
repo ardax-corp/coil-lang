@@ -49,10 +49,33 @@ fn middle(int n) -> int {
     return result;
 }
 
+#[inline(never)]
+fn down(int depth) -> int {
+    let local = new Item(depth, 2, 3, 4, 5);
+    let v = if depth == 0 { collect() } else { down(depth - 1) };
+    if local.n != depth { panic "missing frame"; }
+    return v;
+}
+
+#[inline(never)]
+fn via(fn(int) -> int f, int n) -> int {
+    return f(n) + 1;
+}
+
 fn main() {
     let kept = new Item(11, 2, 3, 4, 5);
     let live = weak(kept);
+    // An indirect edge has no direct-call publication. Never use a
+    // partial suffix, even though the same callee can collect below.
+    if via(inner, 61) != 24 { panic "missing caller accepted"; }
     let first = middle(41);
     let second = inner(51);
-    let _ = println(format("%i %i %i %i", first, second, read(live), kept.n));
+    // Reject nine frames without leaving stale callers behind. The
+    // next eight-frame chain can sweep the same expired object.
+    let dead = expired(31);
+    if down(7) != 0 || read(dead) != 31 {
+        panic "incomplete chain collected";
+    }
+    let recovered = if down(6) > 0 { 1 } else { 0 };
+    let _ = println(format("%i %i %i %i %i %i", first, second, read(live), kept.n, recovered, read(dead)));
 }
