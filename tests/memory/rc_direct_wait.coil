@@ -213,3 +213,36 @@ test("three waiting frames keep four owners through wake and scope cancellation"
     assert!(blocked && queued && resumed && cancelling);
     assert!(closed == 0 && drops == 2222 && released == 8 && value == 0);
 }
+
+gen fn two_stops(int key) -> coroutine<unit, unit, int> {
+    let first = new Token(5);
+    let _ = task_cond_wait(key);
+    value = first.id;
+    let later = new Token(7);
+    let _ = task_cond_wait(key);
+    value = first.id + later.id;
+    return 0;
+}
+
+test("a second wait in the same frame cannot borrow the first wait's map") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let child = task_spawn(s, two_stops(key));
+    task_yield();
+    collect();
+    let stopped = drops == 0 && value == 0;
+    task_cond_notify(key);
+    collect();
+    task_yield();
+    collect();
+    let again = value == 5 && released == 0;
+    task_cancel(child);
+    let status = task_join(child);
+    let closed = task_scope_close(s);
+    collect();
+    assert!(stopped && again && status == 2 && closed == 0);
+    assert!(drops == 12 && released == 2 && value == 5);
+}
