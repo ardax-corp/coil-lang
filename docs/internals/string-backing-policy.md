@@ -56,7 +56,7 @@ include the following.
 - `Heap::intern_ref` chooses a copy for young or cross-heap strings.
   `promote_young` ages nursery objects in place. Generic generation,
   tracing, root handling and weak or intern table cleanup remain separate.
-- `counting/string_release.coil` computes an eight-row schedule for the
+- `compiler/src/mir/string_release.coil` computes an eight-row schedule for the
   counted string path. A live count selects no action. A terminal schedule
   clears weak targets, unlinks the interned key if its identity still
   matches and finally frees the slot. The build validates every row before
@@ -68,8 +68,18 @@ include the following.
   cannot be interned. Only a terminal-only plan for an inline last owner
   can return its slot directly. Zero leaves the word untouched for
   ordinary counted release, including shared backing drops. Constant
-  row indices allow the compiler to fold the decision. Native code that
-  releases inline values without entering the machine remains separate.
+  row indices allow the compiler to fold the decision.
+- For generated JIT and packaged native code, the compiler prepares the
+  embedded `mem_rc::last` hook once. The same `DIRECT` expression selects
+  the inline tag operand for a local, young, last owner with no links.
+  A grant uses the executing machine’s layout tag. A deferral uses 256,
+  outside the byte tag range, so inline words take `release_word`. The
+  archived hook retains that decision. No new layout index is needed.
+  The free gate, count check and header guard precede the tag load.
+  Shared views still use the Coil atomic decrement. A final buffer owner
+  restores the reference before entering ordinary release. The hook
+  accounts for the slot and pushes it on the nursery free list only
+  after acquiring permission to dispose of the payload.
 - `rawbuf.rs` still supports global backing when a pool is unavailable.
   Native layout probes construct real temporary strings before user code
   starts. Include the startup counts in any migration report.
@@ -112,3 +122,15 @@ shortcut, and compares ordinary terminal plan counts with completed frees.
 It assumes a single worker. Startup layout probes, including global
 backings, are counted separately. Neither generated native inline sites
 nor allocations outside these markers are covered by the route totals.
+
+Run `machine/tests/strings/native_last.coil` on the JIT and packaged
+runtime with call folding off. Expect `held5218`, `false` and `5218`
+on separate lines. Its helper combines a short UTF-8 string, a growing
+shared prefix and a second view. A weak reference must be cleared when the
+observed string dies. Machine-only counters cannot establish execution
+of the generated hook. For a route comparison, count eligible inline
+tags after the header guard, inline grants, non-final shared releases
+and completed nursery pushes separately. Compare against eligible inline
+owners received by the typed runtime helper. Disabling only the compiler
+projection should redirect all eligible inline owners to the helper
+with identical output and unchanged shared-view counts.
