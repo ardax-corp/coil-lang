@@ -1127,7 +1127,7 @@ impl Heap {
                 && !a.as_ref().holds_no_refs()
             {
                 n += self.rc_release_elements(obj, &mut stack);
-            } else if !self.rc_leaf(obj) {
+            } else if !self.rc_leaf(obj) && !self.retire_inline_children(obj, &mut stack) {
                 self.rc_dec_children(obj, &mut stack);
             }
             n += 1;
@@ -1584,6 +1584,11 @@ impl Heap {
         }
         let base = stack.len();
         self.rc_children(obj, stack);
+        self.retire_resolved_children(stack, base);
+    }
+
+    #[inline]
+    pub(super) fn retire_resolved_children(&self, stack: &mut Vec<Object>, base: usize) {
         // Keep only the children that became unowned, in discovery order.
         let mut next = base;
         for i in base..stack.len() {

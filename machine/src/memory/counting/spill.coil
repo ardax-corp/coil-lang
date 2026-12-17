@@ -3,12 +3,16 @@ use prelude::num::{wrapping_add, wrapping_sub};
 
 #[no_alloc]
 fn spill_plan(int width, int kinds) -> int {
-    if width < 5 || width > 13 || (kinds >> (width << 1)) != 0 {
+    if width < 1 || width > 13 || (kinds >> (width << 1)) != 0 {
         return 0;
     }
     // Lanes 1 through D fit before the two terminal opcodes.
-    // Pop low nibble first. Release the buffer (F), then its slot (E).
-    let plan = 0xef;
+    // Pop low nibble first. Inline rows have only the slot (E).
+    // A spill also releases the backing buffer (F) before the slot.
+    let plan = 0xe;
+    if width > 4 {
+        plan = 0xef;
+    }
     let i = width;
     while i > 0 {
         i = wrapping_sub(i, 1);

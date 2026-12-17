@@ -10,10 +10,10 @@ fn schedule(width: usize, kinds: common::PackedKinds) -> u64 {
     unsafe { coil_bootstrap_rc_spill_plan(std::ptr::null(), width as u64, kinds.into()) }
 }
 
-// Check every owner, including repeats, and both terminal actions before
+// Check every owner, including repeats, and the terminal actions before
 // the first decrement. A rejected plan has no effect on normal release.
 fn accepts(mut plan: u64, width: usize, kinds: common::PackedKinds) -> bool {
-    if !(5..=13).contains(&width) || kinds >> (2 * width) != 0 {
+    if !(1..=13).contains(&width) || kinds >> (2 * width) != 0 {
         return false;
     }
     for i in 0..width {
@@ -23,18 +23,22 @@ fn accepts(mut plan: u64, width: usize, kinds: common::PackedKinds) -> bool {
             _ => return false,
         }
     }
-    plan == 0xef
+    plan == if width <= INSTANCE_INLINE_FIELDS {
+        0xe
+    } else {
+        0xef
+    }
 }
 
 impl Heap {
     // A complete nominal class row overrides construction hints in
     // ClassSlotKinds. Tagged trailers, generic slots and records stay on
     // the dynamic walk. The cache fits thirteen edges plus F and E.
-    pub(in crate::memory::heap) fn instance_spill_plan(index: usize, row: &[u8]) -> u64 {
+    pub(in crate::memory::heap) fn instance_disposal_plan(index: usize, row: &[u8]) -> u64 {
         if index == 0
             || !index.is_multiple_of(2)
             || index / 2 >= common::RECORD_TYPE_ID_BASE as usize
-            || !(9..=13).contains(&row.len())
+            || !matches!(row.len(), 1..=INSTANCE_INLINE_FIELDS | 9..=13)
             || !row.contains(&common::WORD_POINTER)
             || !row.iter().all(|&k| {
                 matches!(
@@ -52,6 +56,50 @@ impl Heap {
         } else {
             0
         }
+    }
+
+    // Only the field sequence is static. The worklist has just checked
+    // release_action for this parent. Resolve every occurrence afresh
+    // before decrementing any child and keep the normal LIFO worklist.
+    // The caller executes E with rc_free, including weak and allocator hooks.
+    #[inline]
+    pub(super) fn retire_inline_children(&self, obj: Object, stack: &mut Vec<Object>) -> bool {
+        let Object::Instance(gc) = obj else {
+            return false;
+        };
+        let i = gc.as_ref();
+        if !i.storage.is_inline() || self.memory != common::MemoryStrategy::Counting {
+            return false;
+        }
+        let Some(layout) = self.class_layout.get(common::type_kinds_index(i.type_id)) else {
+            return false;
+        };
+        let words = i.slots();
+        let mut plan = layout.disposal_plan(words.len());
+        if plan == 0 {
+            return false;
+        }
+        let base = stack.len();
+        while plan != 0xe {
+            let field = (plan & 15) as usize - 1;
+            if let Some(child) = self.rc_object_of_kind(words[field], common::WORD_POINTER) {
+                stack.push(child);
+            }
+            plan >>= 4;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut expected = Vec::new();
+            self.reference_children(obj, &mut expected);
+            assert!(
+                stack[base..]
+                    .iter()
+                    .map(Object::addr)
+                    .eq(expected.iter().map(Object::addr))
+            );
+        }
+        self.retire_resolved_children(stack, base);
+        true
     }
 
     /// Called only after release_action accepted the last owner. No
@@ -84,7 +132,10 @@ impl Heap {
                 let Some(layout) = self.class_layout.get(index) else {
                     return false;
                 };
-                let plan = layout.spill_plan(i.slot_len());
+                if i.slot_len() <= INSTANCE_INLINE_FIELDS {
+                    return false;
+                }
+                let plan = layout.disposal_plan(i.slot_len());
                 if plan == 0 {
                     return false;
                 }
@@ -267,7 +318,7 @@ mod tests {
 
     #[test]
     fn spill_schedules_cover_all_packed_rows() {
-        for width in 5..=8 {
+        for width in 1..=8 {
             for kinds in 0..1 << (width * 2) {
                 let plan = schedule(width, kinds);
                 let known =
@@ -294,6 +345,54 @@ mod tests {
     }
 
     #[test]
+    fn inline_schedule_preserves_aliases_and_terminal_order() {
+        let mut heap = instance_heap(&[P, P, P, P]);
+        let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
+        let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
+        let (held, _) = heap.alloc(ObjString::from("held"), Object::String);
+        held.rc_inc();
+        let fields = [a.addr(), b.addr(), held.addr(), a.addr() | 1];
+        let (obj, _) = heap.alloc(
+            ObjInstance::with_slots(1, fields.map(Value::from).to_vec()),
+            Object::Instance,
+        );
+        let mut stack = vec![held];
+        assert_eq!((a.rc_count(), b.rc_count(), held.rc_count()), (2, 1, 2));
+        assert!(heap.retire_inline_children(obj, &mut stack));
+        assert_eq!((a.rc_count(), b.rc_count(), held.rc_count()), (0, 0, 1));
+        assert!(
+            stack
+                .iter()
+                .map(Object::addr)
+                .eq([held.addr(), b.addr(), a.addr()])
+        );
+        // SAFETY: the unowned parent has retired every child and has no finalizer.
+        unsafe { heap.rc_free(obj) };
+        assert_eq!(heap.rc_release(a), 1);
+        assert_eq!(heap.rc_release(b), 1);
+        assert!(heap.rc_dec_obj(held));
+        assert_eq!(heap.rc_release(held), 1);
+    }
+
+    #[test]
+    fn inline_schedule_requires_complete_nominal_rows() {
+        for (index, row) in [
+            (0, [P, S]),
+            (3, [S, P]),
+            (2, [P, common::WORD_UNKNOWN]),
+            (2, [common::WORD_TAGGED, P]),
+            (2, [S, S]),
+        ] {
+            assert_eq!(ClassLayout::new(index, &row).disposal_plan(2), 0);
+        }
+        let layout = ClassLayout::new(2, &[S, P]);
+        assert_eq!(layout.disposal_plan(1), 0);
+        assert_eq!(layout.disposal_plan(2), 0xe2);
+        assert_eq!(layout.scalar_prefix(), 1);
+        assert!(!accepts(0xef2, 2, pack_word_kinds([S, P])));
+    }
+
+    #[test]
     fn dense_spill_cache_preserves_every_field_and_scalar_prefix() {
         assert_eq!(std::mem::size_of::<ClassLayout>(), 8);
         for width in 9..=13 {
@@ -302,8 +401,8 @@ mod tests {
                     .map(|i| if mask & (1 << i) == 0 { S } else { P })
                     .collect();
                 let layout = ClassLayout::new(2, &row);
-                let plan = layout.spill_plan(width);
-                assert_eq!(layout.spill_plan(width - 1), 0);
+                let plan = layout.disposal_plan(width);
+                assert_eq!(layout.disposal_plan(width - 1), 0);
                 assert_eq!(
                     layout.scalar_prefix(),
                     row.iter().position(|&k| k == P).unwrap_or(width)
@@ -316,8 +415,8 @@ mod tests {
             }
         }
         let wide = ClassLayout::new(2, &[S; 512]);
-        assert_eq!((wide.scalar_prefix(), wide.spill_plan(512)), (512, 0));
-        assert_eq!(ClassLayout::new(2, &[P; 14]).spill_plan(14), 0);
+        assert_eq!((wide.scalar_prefix(), wide.disposal_plan(512)), (512, 0));
+        assert_eq!(ClassLayout::new(2, &[P; 14]).disposal_plan(14), 0);
     }
 
     #[test]
@@ -524,16 +623,16 @@ mod tests {
     #[test]
     fn instance_spill_requires_complete_rows_and_current_destructor_state() {
         let row = [P, S, S, S, S, S, S, S, P];
-        assert_eq!(Heap::instance_spill_plan(2, &row), 0xef91);
-        assert_eq!(Heap::instance_spill_plan(3, &row), 0);
+        assert_eq!(Heap::instance_disposal_plan(2, &row), 0xef91);
+        assert_eq!(Heap::instance_disposal_plan(3, &row), 0);
         assert_eq!(
-            Heap::instance_spill_plan(2, &[P; 13]),
+            Heap::instance_disposal_plan(2, &[P; 13]),
             0x0efd_cba9_8765_4321
         );
         for unknown in [common::WORD_UNKNOWN, common::WORD_TAGGED] {
             let mut partial = row;
             partial[4] = unknown;
-            assert_eq!(Heap::instance_spill_plan(2, &partial), 0);
+            assert_eq!(Heap::instance_disposal_plan(2, &partial), 0);
         }
         let mut heap = instance_heap(&row);
         let (child, _) = heap.alloc(ObjString::from("kept"), Object::String);

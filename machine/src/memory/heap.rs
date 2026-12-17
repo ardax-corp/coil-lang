@@ -178,7 +178,7 @@ impl ClassLayout {
     const WIDTH_SHIFT: u32 = 60;
 
     fn new(index: usize, row: &[u8]) -> Self {
-        let plan = Heap::instance_spill_plan(index, row);
+        let plan = Heap::instance_disposal_plan(index, row);
         if plan != 0 {
             debug_assert_eq!(plan >> 60, 0);
             Self(((row.len() as u64) << Self::WIDTH_SHIFT) | plan)
@@ -191,7 +191,7 @@ impl ClassLayout {
         if self.0 >> Self::WIDTH_SHIFT != 0 { (self.0 as usize & 15) - 1 } else { self.0 as usize }
     }
 
-    fn spill_plan(&self, width: usize) -> u64 {
+    fn disposal_plan(&self, width: usize) -> u64 {
         if width != 0 && self.0 >> Self::WIDTH_SHIFT == width as u64 {
             self.0 & ((1 << Self::WIDTH_SHIFT) - 1)
         } else {
