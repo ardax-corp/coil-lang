@@ -1937,52 +1937,70 @@ impl Driver<'_> {
     }
 
     // The scheduler owns the task handle. The ordinary root snapshot
-    // enumerates it separately. Match the sole blocked record against
-    // its queue, parked activation and a complete heap coroutine census.
+    // enumerates it separately. Match every blocked record against its
+    // queue, parked activation and a complete heap coroutine census.
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     fn wasi_condition(&self, active: usize, words: &mut Vec<u64>) -> Option<()> {
         use crate::task::{Block, Cancel, ROOT, TaskState};
         use crate::memory::{CoroState, Object};
         let s = self.rt.sched.as_ref()?;
         let root = s.tasks.get(&ROOT)?;
-        if s.current != ROOT || s.tasks.len() != 2 || s.live != 1 || s.scopes.len() != 1
+        use crate::conservative::yields::{FRAMES, YieldSet};
+        let n = self.parked_tasks.len();
+        if n == 0 || active == 0 || active.checked_add(n)? > FRAMES
+            || s.current != ROOT || s.tasks.len() != n + 1 || s.live != n || s.scopes.len() != 1
             || !s.released.is_empty() || s.stop_cancelled || !s.run_queue.is_empty()
             || !s.timers.is_empty() || !s.io_waits.is_empty() || !s.thread_waits.is_empty()
             || root.state != TaskState::Running || root.block.is_some() || root.wake.is_some()
             || root.coro.is_some() || !root.inner.is_empty() || root.cancel != Cancel::None || root.shield != 0
-            || self.parked_tasks.len() != 1 || self.pending_wake.is_some() || self.task_base != 0
+            || self.pending_wake.is_some() || self.task_base != 0
             || self.rt.closeables || self.rt.heap.memory() != common::MemoryStrategy::MarkSweep
         {
             return None;
         }
-        let (&id, parked) = self.parked_tasks.iter().next()?;
-        let rec = s.tasks.get(&id)?;
-        let Some(Block::Cond(key)) = rec.block else { return None };
-        let scope = s.scopes.get(&rec.scope)?;
-        if id == ROOT || parked.retry || !rec.started || !rec.wait_published || rec.notified_wait.is_some()
-            || rec.state != TaskState::Blocked || rec.wake.is_some() || rec.cancel != Cancel::None
-            || rec.shield != 0 || !rec.inner.is_empty() || !rec.joiners.is_empty() || rec.timer_seq.is_some()
-            || scope.owner != ROOT || scope.closed || scope.unfinished != 1 || scope.children.as_slice() != [id]
-            || s.cond_waits.len() != 1 || s.cond_waits.get(&key)?.as_slice() != [id]
+        let (&scope_id, scope) = s.scopes.iter().next()?;
+        if scope.owner != ROOT || scope.closed || scope.failed.is_some()
+            || scope.unfinished != n || scope.children.len() != n || s.cond_waits.len() > n
+            || s.cond_waits.values().any(|q| q.is_empty())
+            || s.cond_waits.values().map(Vec::len).sum::<usize>() != n
         {
             return None;
         }
-        let mut coros = self.rt.heap.objects().filter_map(|o| match o {
-            Object::Coroutine(gc) => Some(gc),
-            _ => None,
-        });
-        let gc = coros.next()?;
-        if gc.as_ptr() != rec.coro?.as_ptr() || coros.next().is_some() { return None }
-        let c = gc.as_ref();
-        let entry = self.program.native.lookup(c.resume_ip)?;
-        if !c.started || c.state != CoroState::Suspended || c.native.is_some() || c.closeable
-            || c.frame != (0, 0) || c.saved_live_mask != 0 || entry.arity != 1
-            || c.saved_stack.len() != 1 || c.saved_stack[0].as_int() != key
-        {
-            return None;
+        // Each distinct child must occur on its own queue. Equal totals
+        // exclude duplicate and foreign queue entries, even on shared keys.
+        let mut expected = [None; FRAMES];
+        for (i, &id) in scope.children.iter().enumerate() {
+            let parked = self.parked_tasks.get(&id)?;
+            let rec = s.tasks.get(&id)?;
+            let Some(Block::Cond(key)) = rec.block else { return None };
+            if id == ROOT || scope.children[..i].contains(&id) || rec.scope != scope_id
+                || !s.cond_waits.get(&key)?.contains(&id)
+                || parked.retry || !rec.started || !rec.wait_published || rec.notified_wait.is_some()
+                || rec.state != TaskState::Blocked || rec.wake.is_some() || rec.cancel != Cancel::None
+                || rec.shield != 0 || !rec.inner.is_empty() || !rec.joiners.is_empty() || rec.timer_seq.is_some()
+            {
+                return None;
+            }
+            expected[i] = Some((rec.coro?.as_ptr(), key, parked));
         }
-        let mut set = crate::conservative::yields::YieldSet::default();
-        parked.call.append_park(&entry, (0, 0), Some(key), active, &mut set, words)
+        // One heap walk regardless of waiter count. Consume identities
+        // exactly once, borrowing only from independently enumerated slots.
+        let mut set = YieldSet::default();
+        for o in self.rt.heap.objects() {
+            let Object::Coroutine(gc) = o else { continue };
+            let slot = expected[..n].iter_mut().find(|e| e.is_some_and(|(ptr, _, _)| ptr == gc.as_ptr()))?;
+            let (_, key, parked) = slot.take()?;
+            let c = gc.as_ref();
+            let entry = self.program.native.lookup(c.resume_ip)?;
+            if !c.started || c.state != CoroState::Suspended || c.native.is_some() || c.closeable
+                || c.frame != (0, 0) || c.saved_live_mask != 0 || entry.arity != 1
+                || c.saved_stack.len() != 1 || c.saved_stack[0].as_int() != key
+            {
+                return None;
+            }
+            parked.call.append_park(&entry, (0, 0), Some(key), active, &mut set, words)?;
+        }
+        (set.len == n).then_some(())
     }
 
     /// [`Self::run_task`] where tasks park.
