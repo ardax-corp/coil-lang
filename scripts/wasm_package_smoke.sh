@@ -32,7 +32,7 @@ cd "$work"
 for mode in interp compiled; do
   codegen=0
   [[ $mode == compiled ]] && codegen=1
-  # The nested call always retains. Only the sole published main
+  # Both nested calls retain. Only the outermost main
   # publishes its words. A truncated publication must retain both items.
   out="roots.$mode"
   COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
@@ -45,9 +45,9 @@ for mode in interp compiled; do
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
   fi
   [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '1 1 11 0 11 37' ]]
-  grep -q '^coil roots: gc complete .*static=1 .*parity=ok' "$out.trace"
+  grep -q '^coil roots: gc complete .*static=[1-9][0-9]* .*parity=ok' "$out.trace"
   if [[ $mode == compiled ]]; then
-    grep -q '^coil roots: wasi compiled main words=' "$out.trace"
+    [[ $(grep -c '^coil roots: wasi compiled main words=' "$out.trace") == 1 ]]
   fi
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "$retained" ]]
   echo "ok   roots ($mode)"

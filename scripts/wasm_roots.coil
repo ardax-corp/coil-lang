@@ -35,11 +35,23 @@ fn nested() -> int {
     return collect() + 1;
 }
 
+static let entered: bool = false;
+
+#[inline(never)]
 fn main() {
+    // The entry id alone cannot prove there is no caller.
+    if entered {
+        if collect() != 0 {
+            panic "nested main collected";
+        }
+        return;
+    }
+    entered = true;
     let kept = new Item(11, 2, 3, 4, 5);
     let live = weak(kept);
     let dead = expired(23);
     let first = nested();
+    main();
     let freed = if collect() > 0 { 1 } else { 0 };
     let held = match saved { Some(v) => v.n, None => 0, };
     let _ = println(format("%i %i %i %i %i %i", first, freed, read(live), read(dead), kept.n, held));
