@@ -5,8 +5,21 @@ The current archive version is `ARCHIVE_MAJOR.ARCHIVE_MINOR` in
 additive change; any other change to the format bumps the major and resets the
 minor. A runtime loads an archive of its own major and a minor it knows, and no
 other: there are no legacy decoders. The format of the MIR section has a version of
-its own, `FORMAT` in `compiler/src/mir/archive.rs` (32 today; a reader takes
-32 only and refuses any other).
+its own, `FORMAT` in `compiler/src/mir/archive.rs` (33 today; a reader takes
+33 only and refuses any other).
+
+## Major 9
+
+Minor 0 combines the memory branch with the Coil format renderer from
+main. Rebuild archives from both 8.x lineages. They used 8.60 for
+different layouts and section 32 for incompatible MIR bodies. In
+particular, the memory branch retained instruction 23 and added region
+allocations, while main removed instruction 23 without those allocations.
+
+The combined MIR section uses format 33, includes region allocations
+and reserves tag 23. The host table keeps main’s entire prefix through
+`string_concat` at 269. The memory natives follow at 270 through 301.
+Numbers in the memory branch history below refer to its pre-merge builds.
 
 ## Major 8
 
@@ -327,6 +340,17 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
 
+Minor 60 (`format` and string `+` in Coil) drops the MIR `Format`
+instruction: `format` renders in the embedded `fmt_render` module
+([format-renderer.md](format-renderer.md)) and string `+` is `string`'s
+`Add`, host native **269** `string_concat` (`a + b`, appended in place
+when `a` ends at its shared buffer's tail). Tag 23 stays reserved and the
+helper `coil_native_format` is gone. The MIR section is a new `FORMAT`, 32
+(`common::MIR_SECTION_NO_FORMAT_OP_FORMAT`), and the reader refuses 31: an
+older archive is recompiled.
+
+### Memory development branch before integration
+
 Minor 84 appends the wide-instance release plan and spill layout indices.
 Older Counting hooks still defer spills to the runtime.
 
@@ -443,6 +467,8 @@ Minor 60 (memory strategies, step 0 of `memory-strategy.md`) adds
 counts and frees nothing). The runtime runs the program under it, and refuses
 an archive whose code it does not know. The rkyv layout of the program
 changes, so an 8.59 archive no longer decodes: rebuild it.
+
+### Shared history through 8.59
 
 Minor 59 allows a receiving `yield from` to take a scalar completion
 word. Older verifiers require a heap reference. The MIR section 31 byte

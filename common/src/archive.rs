@@ -13,10 +13,10 @@ use rkyv::{Archive, Deserialize, Serialize};
 use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 
 /// Archive ABI major. Bump (and reset minor to 0) on incompatible layout/opcode changes.
-pub const ARCHIVE_MAJOR: u16 = 8;
+pub const ARCHIVE_MAJOR: u16 = 9;
 
 /// Archive minor. Bump on an additive change to the format.
-pub const ARCHIVE_MINOR: u16 = 84;
+pub const ARCHIVE_MINOR: u16 = 0;
 
 /// Packed `ARCHIVE_MAJOR.ARCHIVE_MINOR` stamped into new archives.
 pub const ARCHIVE_VERSION: u32 = pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR);
@@ -672,7 +672,13 @@ mod tests {
 
     #[test]
     fn another_major_and_a_newer_minor_are_refused() {
-        for version in [pack_archive_version(ARCHIVE_MAJOR - 1, 0), pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR + 1)] {
+        for version in [
+            pack_archive_version(ARCHIVE_MAJOR - 1, 0),
+            // Both branches used section 32 with different native tables.
+            pack_archive_version(8, 60),
+            pack_archive_version(8, 84),
+            pack_archive_version(ARCHIVE_MAJOR, ARCHIVE_MINOR + 1),
+        ] {
             assert!(matches!(decode_archived_program(&program(version)), Err(ArchiveDecodeError::Version(v)) if v == version));
         }
     }

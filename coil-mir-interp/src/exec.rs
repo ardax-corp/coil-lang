@@ -1225,11 +1225,6 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 check!();
                 set!(*dest, 0);
             }
-            MirInst::Format { dest, fmt, args } => {
-                let w = rt::coil_native_format(ctx, get!(*fmt), words!(args), args.len() as u64);
-                check!();
-                set!(*dest, w);
-            }
             MirInst::Stringify { dest, src, tag } => {
                 // The instruction's packed operand.
                 let op = common::stringify_instruction_operand(*tag);

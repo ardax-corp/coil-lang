@@ -153,7 +153,6 @@ pub fn barrier_pairs(f: &MirFunc) -> HashMap<ValueId, ValueId> {
                 | MirInst::ArrayPush { dest, .. }
                 | MirInst::LanePush { dest, .. }
                 | MirInst::LanesToWords { dest, .. }
-                | MirInst::Format { dest, .. }
                 | MirInst::Stringify { dest, .. }
                 | MirInst::Cow { dest, .. }
                 | MirInst::CowIndex { dest, .. } => pending = Some(*dest),

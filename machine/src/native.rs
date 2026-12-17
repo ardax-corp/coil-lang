@@ -2873,117 +2873,6 @@ pub unsafe extern "C" fn coil_native_stringify(ctx: *mut NativeCtx, word: u64, t
     s.as_ptr() as *mut u8 as u64
 }
 
-/// The `n` argument words at `args`.
-fn words_slice<'a>(args: *const u64, n: u64) -> &'a [u64] {
-    // SAFETY: native code passes `n` words at `args` (none when `n == 0`).
-    if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(args, n as usize) } }
-}
-
-/// The strings a format of only `%s` (after the head's) appends: `None` when
-/// the format has anything else, the count is off (or over 8), or an operand
-/// is not a string (the general renderer handles those).
-fn concat_tails<'a>(rest: &str, args: &[u64]) -> Option<([&'a str; 8], usize)> {
-    if args.len() > 8 || rest.len() != 2 * args.len() || !rest.as_bytes().chunks(2).all(|c| c == b"%s") {
-        return None;
-    }
-    let mut out = [""; 8];
-    for (slot, &w) in out.iter_mut().zip(args) {
-        let Some(crate::memory::Object::String(g)) = object(w) else {
-            return None;
-        };
-        // SAFETY: a live string object outlives this call.
-        *slot = unsafe { &*std::ptr::from_ref(g.as_ref().data.as_str()) };
-    }
-    Some((out, args.len()))
-}
-
-/// `f` with an empty scratch string, reused across calls on this thread so
-/// a format renders without an allocation of its own (a nested call, which
-/// the runtime never makes, gets a fresh one).
-fn with_scratch<R>(f: impl FnOnce(&mut String) -> R) -> R {
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    }
-    SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut s) => {
-            s.clear();
-            let r = f(&mut s);
-            // Keep a big render's buffer only while it is modest.
-            if s.capacity() > 1 << 16 {
-                *s = String::new();
-            }
-            r
-        }
-        Err(_) => f(&mut String::new()),
-    })
-}
-
-/// `FORMAT` with the format string `fmt` and the `n` argument words at
-/// `args` (in order), as the runtime's handler: a leading `%s` appends the rest
-/// to the first argument (in place when that string ends at its buffer's
-/// tail), and with no arguments only `%%` is rewritten.
-///
-/// # Safety
-/// `ctx` is the call's [`NativeCtx`]; `fmt` is a string object; `args`
-/// points at `n` words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_format(ctx: *mut NativeCtx, fmt: u64, args: *const u64, n: u64) -> u64 {
-    use crate::memory::{GcData, ObjString, Object};
-    let Some(heap) = (unsafe { heap(ctx) }) else {
-        return unsafe { bail(ctx) };
-    };
-    let Some(Object::String(_)) = object(fmt) else {
-        return unsafe { bail(ctx) };
-    };
-    // SAFETY: checked above.
-    let format_string = unsafe { &*common::Value::from(fmt).as_ptr::<GcData<ObjString>>() }.as_ref().data.as_str();
-    let words: &[u64] = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(args, n as usize) } };
-    let mut words = words.iter().map(|&w| common::Value::from(w));
-    let addr = if n == 0 {
-        if !format_string.contains("%%") {
-            return fmt;
-        }
-        let message = format_string.replace("%%", "%");
-        heap.alloc_string(message).as_ptr() as *mut u8 as u64
-    } else {
-        let (head, rest) = match format_string.strip_prefix("%s") {
-            Some(rest) => (words.next(), rest),
-            None => (None, format_string),
-        };
-        // String `+` and `join` lower to `"%s%s…"` with string operands: append
-        // them straight onto the head, with no format parse or temporary render.
-        if let Some(Some(Object::String(gh))) = head.map(|h| object(h.bits()))
-            && let Some((tails, count)) = concat_tails(rest, &words_slice(args, n)[1..])
-        {
-            let joined = match &tails[..count] {
-                [one] => gh.as_ref().concat(one),
-                many => with_scratch(|tail| {
-                    for t in many {
-                        tail.push_str(t);
-                    }
-                    gh.as_ref().concat(tail)
-                }),
-            };
-            let addr = heap.alloc(joined, Object::String).0.addr();
-            unsafe { note_alloc(ctx, heap) };
-            return addr;
-        }
-        let joined = with_scratch(|message| {
-            crate::format::render_format_into(message, rest, || words.next().unwrap_or_default());
-            match head {
-                Some(head) => match object(head.bits()) {
-                    Some(Object::String(gh)) => gh.as_ref().concat(message),
-                    _ => ObjString::new(crate::format::string_at(heap, head.bits()) + message),
-                },
-                None => ObjString::from_data(crate::memory::StrData::copy_of(message)),
-            }
-        });
-        heap.alloc(joined, Object::String).0.addr()
-    };
-    unsafe { note_alloc(ctx, heap) };
-    addr
-}
-
 /// `FreeEarly`: the runtime frees `word` now. With finalizers in the
 /// program the free may run `drop`s (a collection may run: native code roots
 /// its words around this call then). A `drop` that panicked unwinds with
@@ -4669,7 +4558,6 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
         ("coil_native_lane_view", coil_native_lane_view as *const u8),
         ("coil_native_probe", coil_native_probe as *const u8),
         ("coil_native_free_early", coil_native_free_early as *const u8),
-        ("coil_native_format", coil_native_format as *const u8),
         ("coil_native_stringify", coil_native_stringify as *const u8),
         ("coil_native_eq", coil_native_eq as *const u8),
         ("coil_native_str_eq", coil_native_str_eq as *const u8),
@@ -4705,7 +4593,7 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
     &TABLE.0
 }
 
-const HELPERS: usize = 65;
+const HELPERS: usize = 64;
 
 #[cfg(test)]
 mod pin_tests {

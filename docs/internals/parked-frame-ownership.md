@@ -209,11 +209,11 @@ during scope teardown.
 ### Proposed archive extension for single-frame waits
 
 This is a design only. The current `CNMIR` reader accepts exactly format
-32 and rejects extra bytes after the bodies. The outer archive has a
-fixed layout. Appending an optional table to format 32 would break its
-readers. The integrated #3412 series already uses archive 8.84.
+33 and rejects extra bytes after the bodies. The outer archive has a
+fixed layout. Appending an optional table to format 33 would break its
+readers. The combined runtime uses archive 9.0.
 Allocate an unused archive minor and a new MIR format together at
-integration. The new reader must accept format 32 unchanged with no
+integration. The new reader must accept format 33 unchanged with no
 wait evidence. Require the allocated outer minor or later for the new
 format and reject a newer minor on older readers. Check this pairing
 in the loader, cache and package paths before using the section.

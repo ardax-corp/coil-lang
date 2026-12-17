@@ -61,7 +61,7 @@ fn event(inst: &MirInst, func: &crate::mir::MirFunc, constants: &HashSet<crate::
             MirAllocKind::Fn { .. } | MirAllocKind::PolyFn { .. } | MirAllocKind::PolyFnCapture { .. } => "allocates a function value",
         },
         MirInst::AllocAt { .. } => "allocates an object",
-        MirInst::Format { .. } | MirInst::Stringify { .. } => "builds a string",
+        MirInst::Stringify { .. } => "builds a string",
         MirInst::ArrayPush { .. } | MirInst::LanePush { .. } => "may grow an array",
         MirInst::LanesToWords { .. } => "boxes an array's elements",
         MirInst::VecLoop { kind: crate::mir::VecLoopKind::Push { .. }, .. } => "may grow an array",

@@ -831,14 +831,6 @@ pub enum MirInst {
         msg: ValueId,
         explicit: bool,
     },
-    /// `FORMAT n` (I4 / Q9 R1). Dest / `fmt` are [`MirTy::HeapRef`].
-    /// Reconstructs the shipped opcode — not a second Format lowering.
-    /// Allocating safepoint (R3); pair with [`Self::GcBarrier`].
-    Format {
-        dest: ValueId,
-        fmt: ValueId,
-        args: Vec<ValueId>,
-    },
     /// `STRINGIFY` (I4 / Q9 R1). Dest is [`MirTy::HeapRef`].
     /// Allocating safepoint (R3); pair with [`Self::GcBarrier`].
     Stringify {
@@ -1401,7 +1393,6 @@ impl MirInst {
             | Self::Print { dest, .. }
             | Self::FreeEarly { dest, .. }
             | Self::Panic { dest, .. }
-            | Self::Format { dest, .. }
             | Self::Stringify { dest, .. }
             | Self::Cow { dest, .. }
             | Self::CowIndex { dest, .. }
@@ -1459,7 +1450,6 @@ impl MirInst {
             | Self::Print { dest, .. }
             | Self::FreeEarly { dest, .. }
             | Self::Panic { dest, .. }
-            | Self::Format { dest, .. }
             | Self::Stringify { dest, .. }
             | Self::Cow { dest, .. }
             | Self::CowIndex { dest, .. }
@@ -1579,11 +1569,6 @@ impl MirInst {
             Self::RcInc { src, guard, .. } | Self::RcDec { src, guard, .. } => std::iter::once(*src).chain(*guard).collect(),
             Self::RcReuse { src, .. } => vec![*src],
             Self::AllocAt { slot, elems, .. } => slot.iter().copied().chain(elems.iter().copied()).collect(),
-            Self::Format { fmt, args, .. } => {
-                let mut v = vec![*fmt];
-                v.extend(args.iter().copied());
-                v
-            }
             Self::ByteScan { from, bound, streams, scalars, .. } => [*from, *bound]
                 .into_iter()
                 .chain(streams.iter().flat_map(|&(a, i)| [a, i]))
@@ -1713,12 +1698,6 @@ impl MirInst {
                 *src = map(*src);
                 if let Some(g) = guard {
                     *g = map(*g);
-                }
-            }
-            Self::Format { fmt, args, .. } => {
-                *fmt = map(*fmt);
-                for v in args.iter_mut() {
-                    *v = map(*v);
                 }
             }
             Self::ByteScan { from, bound, streams, scalars, .. } => {

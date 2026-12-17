@@ -56,7 +56,7 @@ the default build stays identical to `main` until a program picks another strate
    `load8` / `load16` / `load32` / `load64`, `store8` to `store64`, `cas64`,
    `fetch_add64` (sequentially consistent, on an aligned word) and `copy`
    (`memmove`), each on an address held as an `int`. They are host natives
-   269 to 279 (`machine/src/raw_mem.rs` for the interpreter); native code
+   270 to 280 (`machine/src/raw_mem.rs` for the interpreter); native code
    lowers all but `copy` to the instruction (`Lower::lower_raw_mem`). A
    module that names `mem::raw` needs `--allow-memory` (every module) or
    `--allow-memory=MODULE` (that module and the modules under it), the grant
@@ -221,7 +221,7 @@ the default build stays identical to `main` until a program picks another strate
        heap as anywhere else. The walk is flow-insensitive; a site past the
        escape facts' first 63 is never flagged.
      - MIR lowering puts a flagged `Make`'s own `Alloc` in
-       `MirFunc::region_allocs` (MIR section format 32 archives it).
+       `MirFunc::region_allocs` (MIR section format 33 archives it).
        Native code emits the `mem_region::alloc` hook there in place of
        the program's: it bumps the open region's per-class cursors (layout
        entry `HEAP_REGION_BUMPS`) and asks `mem::region::refill` for a

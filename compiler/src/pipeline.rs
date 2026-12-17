@@ -1119,6 +1119,13 @@ impl Pipeline {
         }
         self.record_module_dep(from, &core);
         self.enqueue_file(core);
+        // The `FORMAT` renderer a `format` lowers to calls of, which only
+        // needs `core`.
+        let fmt_render = crate::macros::fmt_render_module_path();
+        if from != fmt_render {
+            self.record_module_dep(from, &fmt_render);
+            self.enqueue_file(fmt_render);
+        }
     }
 
     /// Native code counts through the embedded hooks (memory strategies,

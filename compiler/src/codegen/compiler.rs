@@ -5356,6 +5356,12 @@ impl Compiler {
                 self.emit_builtin_entry(&fqn, &params, boolean.clone(), false, |b, a| b.bin(op, a[0], a[1], boolean.clone()));
             }
         }
+        // `string`'s `Add` concatenates (`string_concat`), as `a + b` does.
+        {
+            let params = [(string.clone(), true), (string.clone(), true)];
+            let fqn = Generics::builtin_instance_fqn("Add", "string", "add");
+            self.emit_builtin_entry(&fqn, &params, string.clone(), false, |b, a| b.bin(BinOp::StrConcat, a[0], a[1], string.clone()));
+        }
         // `string` orders by its UTF-8 bytes (coil-stdlib#48), a `byte` as
         // its int word (#2777).
         for (ty, word) in [("string", &string), ("byte", &int)] {

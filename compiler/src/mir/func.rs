@@ -1227,19 +1227,6 @@ impl MirFunc {
                     return Err(format!("{dest} Panic msg is not heapref"));
                 }
             }
-            MirInst::Format { dest, fmt, args } => {
-                if self.vty(*dest) != MirTy::HeapRef {
-                    return Err(format!("{dest} Format dest is not heapref"));
-                }
-                if self.vty(*fmt) != MirTy::HeapRef && self.vty(*fmt) != MirTy::Value {
-                    return Err(format!("{dest} Format fmt type"));
-                }
-                for (i, a) in args.iter().enumerate() {
-                    if !self.vty(*a).is_specialized() {
-                        return Err(format!("{dest} Format arg {i} type"));
-                    }
-                }
-            }
             MirInst::Cow { dest, src, .. } => {
                 if self.vty(*dest) != MirTy::HeapRef || self.vty(*src) != MirTy::HeapRef {
                     return Err(format!("{dest} Cow type"));

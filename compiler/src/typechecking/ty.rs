@@ -578,7 +578,7 @@ pub const BUILTIN_SCALARS: [BuiltinScalar; 7] = [
         no_heap: false,
         repr_backing: true,
         casts_to: &[],
-        traits: &["Eq", "Show", "Lt", "Le", "Gt", "Ge", "Ord", "Length", "Hash", "Default"],
+        traits: &["Add", "Eq", "Show", "Lt", "Le", "Gt", "Ge", "Ord", "Length", "Hash", "Default"],
     },
     BuiltinScalar {
         name: BOOL,
