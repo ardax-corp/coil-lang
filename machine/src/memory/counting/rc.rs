@@ -671,6 +671,10 @@ impl Heap {
             return false;
         }
         let Some(plan) = TupleStore::prepare(self, array, index, words, mask) else {
+            #[cfg(feature = "push-route-check")]
+            if words.len() == 3 && mask == 3 {
+                eprintln!("three-store fallback");
+            }
             return self.rc_set_wide_lanes(array.as_mut(), index, words);
         };
         for obj in plan.incoming.into_iter().flatten() {
@@ -686,6 +690,12 @@ impl Heap {
         }
         for obj in plan.outgoing.into_iter().flatten() {
             self.rc_dec_pending(obj);
+        }
+        #[cfg(feature = "push-route-check")]
+        if mask == 3 {
+            let acquired = plan.incoming.iter().flatten().count();
+            let retired = plan.outgoing.iter().flatten().count();
+            eprintln!("three-store coil {acquired} {retired}");
         }
         true
     }
@@ -1963,6 +1973,33 @@ impl TaggedTransfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declined_tuple_store_preserves_the_backing_and_both_owner_counts() {
+        use crate::native::{NativeCtx, TRAP_OUT_OF_BOUNDS, coil_native_lane_store_wide, wide_lane_k};
+        let mut heap = Heap::default();
+        let (old, _) = heap.alloc(ObjString::from("old"), Object::String);
+        let (new, _) = heap.alloc(ObjString::from("new"), Object::String);
+        new.rc_inc();
+        let words = [Value::from(old.addr()), Value::from(old.addr()), Value::from(7i64)];
+        let (holder, array) = heap.alloc(ObjArray::from_lanes(words.to_vec(), 3, 3), Object::Array);
+        holder.rc_inc();
+        let mut buf = [new.addr(), new.addr(), 8, 0, 0, 0];
+        let k = wide_lane_k(3, 3, 0, 0, &mut buf, 3);
+        for index in [-1, 1] {
+            // SAFETY: holder and incoming owners are live in ctx's heap.
+            // The buffer contains the three leaves followed by the masks.
+            unsafe {
+                let mut ctx = NativeCtx::with_heap(0, &mut heap);
+                assert_eq!(coil_native_lane_store_wide(&mut ctx, holder.addr(), index, buf.as_ptr(), k), 0);
+                assert_eq!(ctx.trap, TRAP_OUT_OF_BOUNDS);
+                assert_ne!(ctx.bail, 0);
+            }
+            assert_eq!(array.as_ref().get_lanes(0).unwrap(), words);
+            assert_eq!((old.rc_count(), new.rc_count()), (2, 1));
+            assert!(heap.counting.pending.borrow().is_empty());
+        }
+    }
 
     #[test]
     fn tuple_store_acquires_the_entire_element_before_displacing_owners() {

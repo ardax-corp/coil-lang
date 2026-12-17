@@ -374,7 +374,29 @@ marker for each read. The helper observes unchanged owner counts
 for duplicate and distinct children. Reading at length or at −1 must
 run the deferred cleanup and report the bounds error at the read.
 
-Wide stores, other masks, nested elements, larger elements,
+### Three-word indexed replacement
+
+The store uses the same checked 48-byte scratch as append and passes
+the index separately to `coil_native_lane_store_wide`. The scratch
+contains borrowed inputs. It is released before the caller checks
+the status and unwinds. The existing helper checks the index before
+changing the slot. Its local Counting plan reserves retirement space,
+acquires all changed incoming edges, publishes the three words together
+and retires the displaced edges in lane order. Equal lanes carry their
+owners. Two lanes naming the same child still represent two edges.
+The helper retains its existing paths for boxed backings and owners
+outside the local plan.
+
+Run `scripts/check_three_word_store.sh <standard-library-source-root>`.
+The fixture follows a single slot through a scalar change, one changed
+edge, a swap, a repeated owner and a new duplicate pair. It checks
+the published values, the first child's lifetime, the final drop total
+and the transfer counts without assuming order among independent drops.
+At length and −1 the final store must unwind once without publishing.
+The Rust helper test also checks the old slot, both owner counts and
+pending queue after those errors.
+
+Other masks, nested elements, larger elements,
 standalone modules and runners without the export retain the interpreter
 path for these wide operations. A wide result still requires separate
 call and return lowering.

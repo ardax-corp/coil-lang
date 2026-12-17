@@ -21,6 +21,7 @@ mod lanes;
 mod maps;
 
 pub const WIDE_INDEX: &str = "coil_native_lane_index_wide";
+pub const WIDE_STORE: &str = "coil_native_lane_store_wide";
 pub const WIDE_PUSH: &str = "coil_native_lane_push_wide";
 
 /// The runner's helpers a body may call, by name, with their wasm types.
@@ -270,8 +271,13 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
             let supported = ty_of(f, *index) == MirTy::I64 && three_word_lane(f, shape, *array, *dest, *dest_hi, dest_more);
             return (!supported).then(|| "unsupported wide lane index shape".to_string());
         }
-        MirInst::LaneStore { more, .. } => {
-            return (!more.is_empty()).then(|| "a lane element of more than two words (not compiled yet)".to_string());
+        MirInst::LaneStore { dest, array, index, lo, hi, more, shape } => {
+            if more.is_empty() {
+                return None;
+            }
+            let supported = ty_of(f, *dest) == MirTy::Bool && ty_of(f, *index) == MirTy::I64
+                && three_word_lane(f, shape, *array, *lo, *hi, more);
+            return (!supported).then(|| "unsupported wide lane store shape".to_string());
         }
         MirInst::Call { dest_more, .. } => {
             return (!dest_more.is_empty()).then(|| "a call of more than two result words".to_string());
@@ -2281,6 +2287,17 @@ impl<'a> Lower<'a> {
                 self.c.i64_load(self.env.ctx_ret_hi);
                 self.set_word(*dest_hi);
             }
+            MirInst::LaneStore { dest, array, index, lo, hi, more, shape } if !more.is_empty() => {
+                let [last] = more.as_slice() else { return Err("unsupported wide lane store width".into()) };
+                let site = self.site(loc);
+                self.write_three(*array, Some(*index), [*lo, *hi, *last], shape, site)?;
+                self.c.i64_eqz().if_();
+                self.bail(TRAP_HELPER, site);
+                self.c.end();
+                self.check(site);
+                self.c.i64_const(1);
+                self.set(*dest);
+            }
             MirInst::LaneStore { dest, array, index, lo, hi, shape, .. } => {
                 let site = self.site(loc);
                 self.ctx();
@@ -2305,7 +2322,7 @@ impl<'a> Lower<'a> {
                     self.call_helper("coil_native_lane_push");
                 } else {
                     let [last] = more.as_slice() else { return Err("unsupported wide lane push width".into()) };
-                    self.push_three(*array, [*lo, *hi, *last], shape, site)?;
+                    self.write_three(*array, None, [*lo, *hi, *last], shape, site)?;
                 }
                 self.c.local_set(self.t0);
                 self.check(site);
@@ -2523,25 +2540,32 @@ impl<'a> Lower<'a> {
 
     /// One synchronous helper call. The buffer holds three element words
     /// and the three-word trailer that wide_lane_k writes for this shape.
-    fn push_three(&mut self, array: ValueId, values: [ValueId; 3], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
-        if !self.env.helpers.contains_key(WIDE_PUSH) {
-            return Err("runner has no wide push helper".into());
+    fn write_three(&mut self, array: ValueId, index: Option<ValueId>, values: [ValueId; 3], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
+        let (helper, route) = match index {
+            Some(_) => (WIDE_STORE, machine::native::THREE_STORE_ROUTE),
+            None => (WIDE_PUSH, machine::native::THREE_PUSH_ROUTE),
+        };
+        if !self.env.helpers.contains_key(helper) {
+            return Err(format!("runner has no {helper} helper"));
         }
         let mut trailer = [0; 3];
         let k = machine::native::wide_lane_k(3, shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
         self.check_lane_scratch(48, site);
         if machine::native::PUSH_ROUTE_CHECK {
             self.ctx();
-            self.c.i64_const(machine::native::THREE_PUSH_ROUTE);
+            self.c.i64_const(route);
             self.call_helper("coil_native_probe");
             self.c.drop_();
         }
         self.ctx();
         self.get(array);
+        if let Some(i) = index {
+            self.get(i);
+        }
         let bytes = self.words(&values.map(Some), &trailer);
         debug_assert_eq!(bytes, 48);
         self.c.i64_const(k as i64);
-        self.call_helper(WIDE_PUSH);
+        self.call_helper(helper);
         // Restore even when the caller's subsequent bail check unwinds.
         self.release(bytes);
         Ok(())

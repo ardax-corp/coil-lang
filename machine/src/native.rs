@@ -2132,6 +2132,7 @@ pub const PUSH_ROUTE_BASE: i64 = 1 << 35;
 pub const INDEX_ROUTE_BASE: i64 = 1 << 36;
 pub const TWIN_ROUTE_BASE: i64 = 1 << 37;
 pub const THREE_PUSH_ROUTE: i64 = 1 << 38;
+pub const THREE_STORE_ROUTE: i64 = 1 << 40;
 pub const THREE_INDEX_ROUTE: i64 = 1 << 39;
 
 /// `SetField` of slot `index` on an instance with slots; return `value`.
@@ -2787,6 +2788,11 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_probe(ctx: *mut NativeCtx, id: u64) -> u64 {
+    #[cfg(feature = "push-route-check")]
+    if id == THREE_STORE_ROUTE as u64 {
+        eprintln!("wasm-store three");
+        return 0;
+    }
     #[cfg(feature = "push-route-check")]
     if id == THREE_INDEX_ROUTE as u64 {
         eprintln!("wasm-index three");
