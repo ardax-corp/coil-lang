@@ -1,4 +1,4 @@
-// One required owner crosses a call or return. Each input is one bit.
+// One required owner crosses a call, return or phi edge. Each input is one bit.
 // Only the first occurrence can take a dying source's existing owner.
 const AVAILABLE = TAKEN ^ 1;
 
