@@ -2,9 +2,8 @@
 //! collection of `tests/mem/root_snapshot.coil` the root set Coil enumerates
 //! from the host's validated snapshot (`mem_slab::root_set`) equals the
 //! collector's own, on each engine and strategy that collects, and a
-//! snapshot cut short keeps every object without changing the output. The
-//! counting cycle collector takes its roots from the snapshot
-//! (`source=snapshot`), MarkSweep from its own walk (`source=walk`); with
+//! snapshot cut short keeps every object without changing the output. Both
+//! collectors require a complete snapshot for explicit roots. With
 //! the snapshot cut short `tests/mem/cycle_roots.coil` frees no cycle.
 
 use std::process::{Command, Output};
@@ -65,7 +64,7 @@ fn coil_enumerates_the_collectors_roots() {
     ] {
         let (lines, seen) = reports(&run(PROGRAM, args, env), &expected(PROGRAM), what);
         assert!(lines.len() >= 8, "{what}: too few collections: {lines:#?}");
-        let source = if args.contains(&"gc") { " source=walk " } else { " source=snapshot " };
+        let source = " source=snapshot ";
         for line in &lines {
             assert!(line.contains(" complete ") && line.contains(source) && line.ends_with("parity=ok"), "{what}: {line}");
         }
@@ -103,14 +102,14 @@ fn the_cycle_collector_frees_nothing_without_a_complete_snapshot() {
 }
 
 #[test]
-fn marksweep_still_walks_when_the_shadow_snapshot_is_incomplete() {
+fn marksweep_retains_everything_when_the_snapshot_is_incomplete() {
     for args in [&["--memory", "gc"][..], &["--memory", "gc", "--mir"][..]] {
         let (lines, _) = reports(&run(PROGRAM, args, &[("COIL_ROOT_SNAPSHOT_MAX", "0")]), &expected(PROGRAM), "marksweep");
         assert!(lines.iter().any(|l| l.contains(" incomplete ")), "{lines:#?}");
         for line in lines {
-            assert!(line.contains(" source=walk "), "{line}");
+            assert!(line.contains(" source=snapshot "), "{line}");
             if line.contains(" incomplete ") {
-                assert!(line.ends_with("parity=skipped"), "{line}");
+                assert!(line.ends_with("retain-all"), "{line}");
             }
         }
     }

@@ -574,10 +574,11 @@ An incomplete snapshot keeps every object: the pass finds no garbage and
 the collection ends, so no cycle is ever freed on a partial root set (the
 next collection tries again). A protocol error is a runtime bug: it panics
 in a debug build and whenever parity is checked; a release build without
-the check keeps every object the same way. MarkSweep still takes its
-roots from `for_each_root`, and `roots::shadow` captures a snapshot at the
-same point of the same collection. An incomplete shadow snapshot skips
-only that comparison (`parity=skipped`). MarkSweep still traces and sweeps.
+the check keeps every object the same way. MarkSweep uses the same validated
+snapshot for explicit roots. It passes their canonical addresses to
+`discover_roots` alongside the separate conservative word buffer.
+An incomplete snapshot retains everything and rearms the collection
+threshold without tracing, sweeping or running sweep callbacks.
 
 `for_each_root` is the oracle. With parity checking on, the collector's
 snapshot set and the oracle's set are compared as ids with kind bits at
@@ -585,7 +586,7 @@ the same safepoint, and a difference panics; the oracle is walked only
 then. Debug builds compare by default; `COIL_ROOT_PARITY=1` compares in a
 release build, `=report` also prints a line per collection with the
 records per source and where the collector took its roots from
-(`source=snapshot` for Counting, `source=walk` for MarkSweep), and `=0`
+(`source=snapshot` for both collectors), and `=0`
 turns it off. `tests/root_snapshot_cli.rs` runs
 `tests/mem/root_snapshot.coil` on native code, the MIR interpreter, a code
 image and under `MarkSweep`, and with a one-record limit, and

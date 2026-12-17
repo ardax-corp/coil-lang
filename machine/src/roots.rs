@@ -5,11 +5,8 @@
 //! No address crosses that boundary, and an incomplete snapshot keeps
 //! every object.
 //!
-//! The counting cycle collector takes its roots from the snapshot
-//! ([`cycle_roots`]); an incomplete snapshot or a broken protocol skips the
-//! pass. MarkSweep still takes its roots from
-//! [`crate::collect::for_each_root`] and [`shadow`] builds the snapshot at
-//! the same point of the same collection. Either way
+//! Counting and MarkSweep both use the validated explicit roots. A
+//! partial reply skips reclamation. MarkSweep scans stack words separately.
 //! [`crate::collect::for_each_root`] is the oracle: when parity checking is
 //! on (debug builds, `COIL_ROOT_PARITY=1`, or `=report` for a line on
 //! stderr per check) the two root sets are compared and a difference
@@ -232,17 +229,10 @@ fn limit() -> usize {
     })
 }
 
-/// Compare the collector's roots with the snapshot's at this point of a
-/// collection, when parity checking is on. Called where the collector has
-/// just read [`crate::collect::for_each_root`], before the heap changes.
-pub(crate) fn shadow<H: GcHost + ?Sized>(h: &H) {
-    let mode = mode();
-    if mode == Mode::Off {
-        return;
-    }
-    let snap = RootSnapshot::capture(h, limit());
-    let set = enumerate(&snap);
-    verify(h, mode, "walk", &snap, &set);
+/// Explicit trace roots use canonical addresses for discover_roots.
+/// Conservative stack words still go through its interior lookup.
+pub(crate) fn trace_roots<H: GcHost + ?Sized>(h: &H) -> Option<Vec<u64>> {
+    snapshot_roots(h, |o| o.addr())
 }
 
 /// The roots of one pass of the counting cycle collector, from a snapshot
@@ -250,16 +240,22 @@ pub(crate) fn shadow<H: GcHost + ?Sized>(h: &H) {
 /// the pass: the snapshot passed its limit, or (in a release build without
 /// parity checking; otherwise a panic) the entry broke its protocol.
 pub(crate) fn cycle_roots<H: GcHost + ?Sized>(h: &H) -> Option<Vec<Object>> {
+    snapshot_roots(h, |o| o)
+}
+
+// Project only after validating the entire dense reply. Never repair
+// a partial selection with the parity oracle.
+fn snapshot_roots<H: GcHost + ?Sized, T>(h: &H, project: impl Fn(Object) -> T) -> Option<Vec<T>> {
     let snap = RootSnapshot::capture(h, limit());
     let set = enumerate(&snap);
     let mode = mode();
     if mode != Mode::Off {
-        verify(h, mode, "snapshot", &snap, &set);
+        verify(h, mode, &snap, &set);
     } else if matches!(set, Err(RetainAll::Protocol)) && cfg!(debug_assertions) {
         protocol_broken(&snap);
     }
     let set = set.ok()?;
-    Some(set.roots.iter().map(|&(id, _)| snap.object(id)).collect())
+    Some(set.roots.iter().map(|&(id, _)| project(snap.object(id))).collect())
 }
 
 /// The trusted entry refused or garbled a snapshot: a runtime bug.
@@ -268,23 +264,20 @@ fn protocol_broken(snap: &RootSnapshot) -> ! {
 }
 
 /// Check `set` against the oracle ([`crate::collect::for_each_root`]) and
-/// print the report line. `source` names where the collector took its
-/// roots from.
-fn verify<H: GcHost + ?Sized>(h: &H, mode: Mode, source: &str, snap: &RootSnapshot, set: &Result<RootSet, RetainAll>) {
+/// print the report line.
+fn verify<H: GcHost + ?Sized>(h: &H, mode: Mode, snap: &RootSnapshot, set: &Result<RootSet, RetainAll>) {
     let line = match set {
         Ok(set) => {
             check(h, snap, set);
             format!("roots={} accepted={} unresolved={} scalars={} parity=ok", set.roots.len(), set.accepted, set.unresolved, set.scalars)
         }
-        // MarkSweep has already walked the roots. Only its check is skipped.
-        Err(RetainAll::Incomplete) if source == "walk" => "parity=skipped".to_string(),
         Err(RetainAll::Incomplete) => "retain-all".to_string(),
         Err(RetainAll::Protocol) => protocol_broken(snap),
     };
     if mode == Mode::Report {
         let counts: Vec<String> = SOURCES.iter().zip(snap.per_source).map(|(s, n)| format!("{}={n}", format!("{s:?}").to_lowercase())).collect();
         eprintln!(
-            "coil roots: {} {} source={source} {} {line}",
+            "coil roots: {} {} source=snapshot {} {line}",
             h.rt().heap.memory().name(),
             if snap.complete { "complete" } else { "incomplete" },
             counts.join(" "),

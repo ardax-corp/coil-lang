@@ -259,9 +259,12 @@ fn trace<H: GcHost + ?Sized>(h: &mut H) {
     if !crate::conservative::complete() {
         return;
     }
-    let mut roots = Vec::new();
-    for_each_root(h, &mut |addr, _| roots.push(addr));
-    crate::roots::shadow(h);
+    let Some(roots) = crate::roots::trace_roots(h) else {
+        // Retain everything and rearm the threshold as for an incomplete
+        // Counting pass. Do not retry at every allocation safepoint.
+        h.rt_mut().heap.cycles_ran();
+        return;
+    };
     let mut words = Vec::new();
     // The runtime itself (on the stack of an embedding or the driver) holds
     // its roots precisely, and stale words of its own (a chunk's bounds).
