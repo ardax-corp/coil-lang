@@ -329,6 +329,27 @@ thread_local! {
 pub unsafe extern "C" fn coil_wasi_collect_main_v1(
     ctx: *mut NativeCtx, pc: u64, layout: u64, words: *const u64, n: usize, record: *const u64,
 ) -> u64 {
+    // SAFETY: this entry publishes a single complete main frame.
+    unsafe { collect_wasi(ctx, pc, layout, words, n, record, None) }
+}
+
+/// # Safety
+/// As for coil_wasi_collect_main_v1, but outer is a dedicated two-word
+/// site record followed by n words. Only a direct main call to the
+/// verified leaf can link it. The leaf links record for its host call.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_collect_pair_v1(
+    ctx: *mut NativeCtx, pc: u64, layout: u64, outer: *const u64, n: usize, record: *const u64, leaf: u64,
+) -> u64 {
+    // SAFETY: the caller supplies the reserved record, checked below.
+    unsafe { collect_wasi(ctx, pc, layout, outer, n, record, Some(leaf)) }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+unsafe fn collect_wasi(
+    ctx: *mut NativeCtx, pc: u64, layout: u64, words: *const u64, n: usize, record: *const u64, leaf: Option<u64>,
+) -> u64 {
     let id = common::host_native_id(common::GC_COLLECT_NATIVE).expect("gc_collect is a standard native");
     // SAFETY: the same mixed-program entry contract as coil_native_defer_pc.
     unsafe {
@@ -336,7 +357,7 @@ pub unsafe extern "C" fn coil_wasi_collect_main_v1(
         let Some(e) = rt::entry_of(ctx, pc) else { return invoke() };
         let c = &*ctx;
         if words.is_null() || n == 0 || n > 512 || e.data == 0 || e.data as u64 != c.entry_data
-            || c.calls != record as u64 || (!record.is_null() && *record != 0)
+            || c.calls != record as u64
             || c.bail != 0 || c.park != 0 || !c.parked.is_null() || !c.resume.is_null()
             || c.gen_homes != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)
             || !native_ok() || crate::debug::active()
@@ -345,12 +366,23 @@ pub unsafe extern "C" fn coil_wasi_collect_main_v1(
         }
         let body = &*(e.data as *const Body);
         if body.native.is_none() || body.pc as u64 != pc || !body.mir.params.is_empty()
-            || n != body.mir.types.len() + body.mir.homes.len()
+            || n != body.mir.types.len() + body.mir.homes.len() + usize::from(leaf.is_some())
         {
             return invoke();
         }
+        let (words, route) = if let Some(leaf) = leaf {
+            if record.is_null() || *record != words as u64 || *words != 0 || leaf == pc { return invoke() }
+            let Some(child) = rt::entry_of(ctx, leaf).filter(|e| e.data != 0) else { return invoke() };
+            let child = &*(child.data as *const Body);
+            if child.native.is_none() || child.pc as u64 != leaf || child.program != body.program
+                || !child.mir.is_collect_leaf() { return invoke() }
+            (words.add(2), "caller")
+        } else {
+            if !record.is_null() && *record != 0 { return invoke() }
+            (words, "main")
+        };
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-            eprintln!("coil roots: wasi compiled main words={n}");
+            eprintln!("coil roots: wasi compiled {route} words={n}");
         }
         machine::conservative::wasi::publish(ctx, e.data, std::slice::from_raw_parts(words, n), invoke)
     }
@@ -1260,15 +1292,18 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                 let w = if args.is_empty() && machine::conservative::on()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
-                    && (*act).sole_frame(&*ctx, body)
+                    && (*act).complete_frames(&*ctx, body)
                     && (*ctx).pads.as_ref().is_some_and(Vec::is_empty)
                     && !crate::debug::active()
                     && (&*body.program).bodies.iter().all(|b| b.native.is_none())
                 {
-                    // SAFETY: no caller or external pad. The op has no argument
-                    // words and pair results are stored in regs before the next
-                    // op. The driver checks context identity and other owners.
-                    machine::conservative::wasi::publish(ctx, body as *const Body as usize, &(*act).regs, invoke)
+                    if (*act).frames.len() == 2 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                        eprintln!("coil roots: wasi interp caller words={}", (*act).regs.len());
+                    }
+                    // SAFETY: the activation owns all registers and homes.
+                    // No arguments or external pads. Pair results have been
+                    // stored in regs. The driver verifies the outer entry.
+                    machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &(*act).regs, invoke)
                 } else {
                     invoke()
                 };
@@ -1406,7 +1441,7 @@ unsafe fn regs_now(act: *mut Activation) -> *mut u64 {
 }
 
 #[inline(always)]
-fn program(body: &Body) -> &crate::Program {
+pub(crate) fn program(body: &Body) -> &crate::Program {
     // SAFETY: a body's program outlives it.
     unsafe { &*body.program }
 }

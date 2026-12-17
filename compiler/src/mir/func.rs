@@ -190,6 +190,17 @@ fn resolve_cycle(subst: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
 }
 
 impl MirFunc {
+    /// A frame whose only operation is an explicit collection. Its one
+    /// register is the result, still undefined when the host is entered.
+    pub fn is_collect_leaf(&self) -> bool {
+        let [b] = self.blocks.as_slice() else { return false };
+        let [MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. }] = b.insts.as_slice() else { return false };
+        self.entry == b.id && self.types.len() == 1 && dest.index() == 0
+            && self.homes.is_empty() && self.params.is_empty() && self.cleanup.is_none() && self.home_base.is_none()
+            && args.is_empty() && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
+            && matches!(&b.term, Some(Terminator::Return { lo: Some(v), hi: None, more }) if v == dest && more.is_empty())
+    }
+
     /// Drop the spare capacity building left in this body's vectors (about
     /// half its instruction storage): it is kept until the program lowers
     /// (docs/internals/compile-memory.md). Maps keep theirs, since

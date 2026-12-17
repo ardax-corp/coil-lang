@@ -429,7 +429,7 @@ pub mod wasi {
 
     /// # Safety
     /// The sole activation must publish all registers and
-    /// homes of its sole frame. Invoke only the matching gc_collect here.
+    /// homes of every frame. Invoke only the matching gc_collect here.
     pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = Clear;
         if ACTIVE.take().is_none() && regs.len() <= crate::roots::limit() {

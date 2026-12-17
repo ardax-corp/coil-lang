@@ -72,6 +72,20 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             return Err("the runner has a different compiled main root protocol".into());
         }
         env.collect_main = Some((pc, idx));
+        if r.exports.contains_key(emit::COLLECT_PAIR)
+            && bodies.iter().any(|b| b.mir.is_collect_leaf())
+            && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
+            && main.mir.params.is_empty()
+        {
+            let (helper, ty) = r.func(emit::COLLECT_PAIR)?;
+            if ty.params != [enc::I32, enc::I64, enc::I64, enc::I32, enc::I32, enc::I32, enc::I64] || ty.results != [enc::I64] {
+                return Err("the runner has a different compiled caller root protocol".into());
+            }
+            let n = main.mir.types.len() + main.mir.homes.len() + 1;
+            if n <= 512 && env.data_at.checked_add((n as u32 + 2) * 8).is_some() {
+                env.collect_pair = Some((n, helper));
+            }
+        }
     }
     let l = lower_all(&env, &bodies, &pcs);
     Ok(finish(&r, &env, &bodies, &l.callees, l.funcs, l.sites, &l.data, l.refused))
@@ -97,6 +111,7 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
             words: emit::ret_words(&b.mir),
             is_drop: b.name.ends_with("::drop") && b.mir.params.len() == 1,
             may_park: false,
+            collect_leaf: b.mir.is_collect_leaf(),
         })
         .collect();
     let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| b.entry.map(|l| (l, i))).collect();
@@ -118,7 +133,9 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
         let mirs: Vec<&compiler::native_mir::MirFunc> = bodies.iter().map(|b| &b.mir).collect();
         park::may_park(&mirs, &mut callees, &by_label);
         let mut sites = Vec::new();
-        let mut data = Vec::new();
+        // One dedicated [previous, site, main words..., leaf result]
+        // record. It is visible only while linked into the active ctx.
+        let mut data = vec![0; env.collect_pair.map_or(0, |(n, _)| n + 2)];
         let mut funcs = Vec::new();
         let mut changed = false;
         for (i, b) in bodies.iter().enumerate() {
@@ -281,6 +298,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
     Ok(emit::Env {
         custom_strategy: g.custom_strategy,
         collect_main: None,
+        collect_pair: None,
         hash_seed: word(32),
         string: std::array::from_fn(|i| word(33 + i)),
         direct,

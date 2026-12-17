@@ -227,10 +227,22 @@ checks the linked site, entry identity, word count and unwind state before using
 the same driver gate. A compiled trace line counts words offered to that gate.
 Acceptance still requires the complete runtime snapshot and the driver checks.
 
-Older runners, mixed packages, nested calls, automatic safepoints and larger
-compiled frames retain everything at those sites. Supporting general calls
-requires publishing every caller's live words and transferring them to any
-parked continuation before unlinking.
+A second supported shape is a direct call from parameterless `main` to
+a parameterless function whose entire MIR is `return gc_collect()`. Its
+single result register is still zero at entry. There are no callee homes,
+arguments or earlier operations. The combined frame limit is 512 words.
+The interpreter checks the exact suspended call and contiguous register
+ranges. In a fully compiled package the optional `coil_wasi_collect_pair_v1`
+helper checks the two linked site records and the leaf's MIR. Only the
+outermost main links the dedicated package record, which holds the normal
+previous link and site followed by all main words and the empty result
+slot. The ordinary return path restores the prior link before checking for
+a bail. Scratch from an earlier call cannot qualify without that chain.
+
+A missing runner helper, mixed code, more callers, automatic safepoints
+and oversized compiled frames retain everything at those sites. General
+calls require publishing every caller's live words and transferring them
+to any parked continuation before unlinking.
 
 Stack coverage also requires a supported register spill and a known OS
 stack base. A failed base query retains everything for that thread's

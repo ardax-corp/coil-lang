@@ -308,8 +308,8 @@ the default build stays identical to `main` until a program picks another strate
      is every object made immortal on purpose (`rc_set_immortal`). Only a
      program whose strategy traces pays for the hooks: they are one relaxed
      load (`conservative::on`) otherwise. Native MIR supplements the stack scan
-     with validated parked publications. A complete standalone WASI main-frame
-     snapshot can substitute for a native scan (see [memory.md](memory.md)).
+     with validated parked publications. A complete standalone WASI
+     snapshot from main or its direct collection leaf can substitute for the scan (see [memory.md](memory.md)).
      Being conservative, a dead word in a live
      frame (a local of an inlined callee) keeps what it names:
      `tests/mem/marksweep_collect.coil` marks its garbage makers

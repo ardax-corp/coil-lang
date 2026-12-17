@@ -20,6 +20,7 @@ use crate::module::FuncType;
 mod lanes;
 mod maps;
 
+pub const COLLECT_PAIR: &str = "coil_wasi_collect_pair_v1";
 pub const COLLECT_MAIN: &str = "coil_wasi_collect_main_v1";
 pub const WIDE_INDEX: &str = "coil_native_lane_index_wide";
 pub const WIDE_STORE: &str = "coil_native_lane_store_wide";
@@ -100,6 +101,8 @@ pub struct Env {
     pub custom_strategy: bool,
     /// Packaged program's main entry and optional runner helper.
     pub collect_main: Option<(u32, u32)>,
+    /// Total word count and optional runner helper for one direct caller.
+    pub collect_pair: Option<(usize, u32)>,
     pub helpers: HashMap<&'static str, u32>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
@@ -155,6 +158,7 @@ pub struct Callee {
     pub is_drop: bool,
     /// A call of it may park ([`crate::park::may_park`]).
     pub may_park: bool,
+    pub collect_leaf: bool,
 }
 
 /// A body's wasm type: `ctx`, then its parameters; one result per word.
@@ -1443,6 +1447,57 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn spill_words(&mut self, at: i32) {
+        for (i, &local) in self.loc.iter().enumerate() {
+            self.c.i32_const(at).local_get(local).i64_store(i as u32 * 8);
+        }
+        if let Some((hp, _)) = self.homes {
+            self.c.i32_const(at).i32_const((self.loc.len() * 8) as i32).i32_add().local_get(hp);
+            self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
+        }
+    }
+
+    /// A normal push_call already saved the previous link. Only the
+    /// outermost main may substitute a record with a complete spill.
+    /// pop_call still restores from the original record before any bail.
+    fn publish_caller(&mut self, site: u64) {
+        let (Some((main, _)), Some((n, _)), Some(p), Some(_)) =
+            (self.env.collect_main, self.env.collect_pair, &self.park, self.park_site) else { return };
+        if self.pc != Some(main) || self.park_words() + 1 != n
+            || self.callees.iter().any(|c| c.func.is_none()) { return }
+        let at = self.env.data_at as i32;
+        let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
+        self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
+        self.c.local_get(p.calls).i64_load(0).i64_eqz().raw(enc::I32_AND).if_();
+        self.c.i32_const(at).i64_const(0).i64_store(0);
+        self.c.i32_const(at).i64_const(site as i64).i64_store(8);
+        self.spill_words(at.wrapping_add(16));
+        self.ctx();
+        self.c.i64_const(i64::from(self.env.data_at)).i64_store(self.env.ctx_calls);
+        self.c.end();
+    }
+
+    /// Only this zero-argument, single-instruction leaf can borrow the
+    /// caller record. Its result local is still zero. The runner matches
+    /// both links before reading any published words.
+    fn collect_pair(&mut self, layout: u8, site: u64) -> bool {
+        let (Some((main, _)), Some((n, helper)), Some(pc), Some(p), Some(_)) =
+            (self.env.collect_main, self.env.collect_pair, self.pc, &self.park, self.park_site) else { return false };
+        if pc == main || !self.f.is_collect_leaf() || self.callees.iter().any(|c| c.func.is_none()) {
+            return false;
+        }
+        let record = p.calls;
+        self.push_call(site);
+        self.ctx();
+        self.c.i64_const(i64::from(main)).i64_const(i64::from(layout));
+        self.c.i32_const(self.env.data_at as i32).i32_const(n as i32).local_get(record).i64_const(i64::from(pc));
+        self.c.call(helper).local_set(self.t0);
+        self.drop_views();
+        self.pop_call();
+        self.check(site);
+        true
+    }
+
     /// Spill the same complete word set as a parked frame. At the start
     /// of a zero-argument instruction no operand survives between ops.
     /// Scratch and phi temporaries die within an op or edge. Cached views
@@ -1467,13 +1522,7 @@ impl<'a> Lower<'a> {
         self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
         self.ctx();
         self.c.i64_load(self.env.ctx_calls).i64_eqz().raw(enc::I32_AND).if_();
-        for (i, &local) in self.loc.iter().enumerate() {
-            self.c.i32_const(at).local_get(local).i64_store(i as u32 * 8);
-        }
-        if let Some((hp, _)) = self.homes {
-            self.c.i32_const(at).i32_const((self.loc.len() * 8) as i32).i32_add().local_get(hp);
-            self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
-        }
+        self.spill_words(at);
         self.c.i32_const(at).local_set(self.u0).end();
         self.push_call(site);
         self.ctx();
@@ -1807,7 +1856,7 @@ impl<'a> Lower<'a> {
                 }
                 if !(args.is_empty() && dest_hi.is_none()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
-                    && self.collect_main(*layout, site))
+                    && (self.collect_main(*layout, site) || self.collect_pair(*layout, site)))
                 {
                     self.host_call(*native_id, *layout, args, site);
                 }
@@ -2811,6 +2860,9 @@ impl<'a> Lower<'a> {
                 let record = callee.may_park;
                 if record {
                     self.push_call(site);
+                    if callee.collect_leaf && args.is_empty() {
+                        self.publish_caller(site);
+                    }
                 }
                 self.c.call(func);
                 if record {
