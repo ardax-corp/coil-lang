@@ -1,0 +1,82 @@
+use collections::map::HashMap;
+use gc::collect;
+use tests::assert;
+
+class Child {
+    pub id: int,
+}
+
+#[inline(never)]
+fn first<T>(Vec<T> xs) -> T {
+    return xs[0];
+}
+
+test("rehash and compact retain live map entries and independent copies") {
+    let m: HashMap<int, Child> = HashMap::new();
+    let kept = new Child(100);
+    let i = 0;
+    while i < 64 {
+        m.insert(i, new Child(i));
+        i += 1;
+    }
+    m.insert(61, kept);
+    m.insert(61, kept);
+    let copy = m;
+    i = 0;
+    while i < 48 {
+        assert!(m.remove(i));
+        i += 1;
+    }
+    collect();
+    assert!(copy.len() == 64 && m.len() == 16);
+    assert!((m.get(61) ?? new Child(0)).id == 100);
+    assert!((m.get(63) ?? new Child(0)).id == 63);
+    assert!((copy.get(1) ?? new Child(0)).id == 1);
+    m.clear();
+    m.insert(0, kept);
+    assert!(m.len() == 1 && copy.len() == 64);
+    assert!((m.get(0) ?? new Child(0)).id == 100);
+}
+
+test("mixed vector owners survive growth, boxed replacement and removal") {
+    let kept = new Child(11);
+    let xs: Vec<(Child, (int, int))> = [];
+    xs.push((kept, (1, 2)));
+    xs.push((new Child(3), (4, 5)));
+    let saved = first(xs);
+    xs[0] = (new Child(6), (7, 8));
+    xs.insert(1, (kept, (9, 10)));
+    let _ = xs.remove(2);
+    collect();
+    assert!(saved[0].id == 11 && xs[0][0].id == 6 && xs[1][0].id == 11);
+    xs.clear();
+    assert!(saved[1][1] == 2 && kept.id == 11);
+}
+
+enum Entry {
+    Absent,
+    Number(int),
+    Live(Child),
+}
+
+test("changing a tag keeps only active owners across mixed lane replacements") {
+    let keep = new Child(33);
+    let rows: Vec<Entry> = [Entry::Absent, Entry::Live(keep), Entry::Number(77)];
+    rows[0] = Entry::Live(keep);
+    rows[1] = Entry::Number(11);
+    rows[2] = Entry::Live(new Child(9));
+    collect();
+    let sum = 0;
+    for row in rows {
+        match row {
+            Entry::Live(k) => {
+                sum += k.id;
+            },
+            Entry::Number(n) => {
+                sum += n;
+            },
+            Entry::Absent => {},
+        }
+    }
+    assert!(sum == 53 && keep.id == 33);
+}

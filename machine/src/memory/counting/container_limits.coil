@@ -1,0 +1,7 @@
+// Shared by the linked planner and the native and Wasm insert guards.
+// Rebuild above half occupancy, including tombstones in the used count.
+const MAP_LOAD_SHIFT = 1;
+
+// Look across at most one singleton when looking for runs of vector
+// owners. A larger gap switches the remaining suffix to ordered release.
+const VECTOR_LOOKAHEAD = 1;

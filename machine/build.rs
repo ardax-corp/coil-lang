@@ -10,9 +10,21 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 }
 
 // Shared by the native linker and the wasm function and symbol lists.
-const PRIVATE_PLANS: [&str; 2] = ["spill_plan", "vector_release"];
+const PRIVATE_PLANS: [&str; 4] = ["spill_plan", "vector_release", "map_capacity", "vector_capacity"];
 
 fn main() {
+    println!("cargo:rerun-if-changed=src/memory/counting/container_limits.coil");
+    let limits = include_str!("src/memory/counting/container_limits.coil");
+    let load = compiler::bootstrap_int_constant(limits, &[], "MAP_LOAD_SHIFT")
+        .expect("fold map load threshold");
+    // Existing archives inline the half-full guard. A change needs a
+    // coordinated compatibility decision before accepting those images.
+    assert_eq!(load, 1);
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let lookahead = compiler::bootstrap_int_constant(limits, &[], "VECTOR_LOOKAHEAD")
+        .expect("fold vector release lookahead");
+    assert!((0..=1).contains(&lookahead));
+    std::fs::write(out.join("container_limits.bin"), [load as u8, lookahead as u8]).unwrap();
     tagged_transfers();
     park_transfers();
     println!("cargo:rerun-if-changed=build.rs");
@@ -32,7 +44,10 @@ fn main() {
                 path == "<coil>/mem_slab.coil" || path.ends_with("<input>.coil")
             })));
             pipeline
-                .compile_src(include_str!("src/memory/counting/spill.coil"))
+                .compile_src(concat!(
+                    include_str!("src/memory/counting/container_limits.coil"),
+                    include_str!("src/memory/counting/spill.coil")
+                ))
                 .expect("compile bootstrap slab");
             native_mir::take_native_capture()
         })

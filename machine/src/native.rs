@@ -1600,8 +1600,7 @@ pub unsafe extern "C" fn coil_native_store_index(ctx: *mut NativeCtx, addr: u64,
     gc.as_mut().store_indexed(index, next, false);
     if let Some(heap) = counting {
         let kind = gc.as_ref().elem_kind();
-        heap.rc_inc_word(next, kind);
-        heap.rc_dec_word(old, kind);
+        heap.rc_replace_element(old, next, kind);
     }
     value
 }
@@ -1719,8 +1718,7 @@ pub unsafe extern "C" fn coil_native_lane_store(
         gc.as_mut().store_indexed(index, common::Value::from(boxed), false);
         if heap.rc_counting() {
             let kind = gc.as_ref().elem_kind();
-            heap.rc_inc_word(common::Value::from(boxed), kind);
-            heap.rc_dec_word(old, kind);
+            heap.rc_replace_element(old, common::Value::from(boxed), kind);
         }
         unsafe { note_alloc(ctx, heap) };
         true
@@ -1994,8 +1992,7 @@ pub unsafe extern "C" fn coil_native_lane_store_wide(ctx: *mut NativeCtx, addr: 
         gc.as_mut().store_indexed(index, common::Value::from(boxed), false);
         if heap.rc_counting() {
             let kind = gc.as_ref().elem_kind();
-            heap.rc_inc_word(common::Value::from(boxed), kind);
-            heap.rc_dec_word(old, kind);
+            heap.rc_replace_element(old, common::Value::from(boxed), kind);
         }
         unsafe { note_alloc(ctx, heap) };
         true
@@ -2490,8 +2487,7 @@ pub unsafe extern "C" fn coil_native_cow_index(ctx: *mut NativeCtx, addr: u64, i
         gc.as_mut().store_indexed(index, copy, false);
         if heap.rc_counting() {
             let kind = gc.as_ref().elem_kind();
-            heap.rc_inc_word(copy, kind);
-            heap.rc_dec_word(old, kind);
+            heap.rc_replace_element(old, copy, kind);
         }
         unsafe { note_alloc(ctx, heap) };
         return copy.bits();

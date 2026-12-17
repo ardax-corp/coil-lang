@@ -3312,6 +3312,50 @@ impl From<&str> for ObjString {
     }
 }
 
+use super::{RawBuf, rawbuf};
+
+/// Size a managed vector in physical elements. The caller retains the
+/// original allocator and publishes no length change until growth succeeds.
+#[inline]
+fn growth_extra<T>(buf: &RawBuf<T>, extra: usize, word_push: bool) -> Option<usize> {
+    unsafe extern "C" {
+        fn coil_bootstrap_rc_vector_capacity(ctx: *const u64, current: u64, request: i64) -> u64;
+    }
+    let need = buf.len().checked_add(extra)?;
+    let required = i64::try_from(need).ok()?;
+    let request = if word_push { 0 } else if size_of::<T>() == 1 { -required } else { required };
+    // SAFETY: a private, pure scalar function. The capacity is bounded
+    // by the live allocation and no pointer or allocator crosses the call.
+    let cap = unsafe { coil_bootstrap_rc_vector_capacity(std::ptr::null(), buf.capacity() as u64, request) };
+    let cap = usize::try_from(cap).ok()?;
+    if cap < need || cap > isize::MAX as usize / size_of::<T>() {
+        return None;
+    }
+    Some(cap - buf.len())
+}
+
+#[cold]
+#[inline(never)]
+fn grow_elements<T>(buf: &mut RawBuf<T>, extra: usize, word_push: bool) {
+    let grow = growth_extra(buf, extra, word_push).expect("vector capacity overflow");
+    buf.reserve_exact(grow);
+}
+
+#[inline]
+pub(crate) fn reserve_elements<T>(buf: &mut RawBuf<T>, extra: usize) {
+    if extra > buf.capacity() - buf.len() {
+        grow_elements(buf, extra, false);
+    }
+}
+
+#[inline]
+fn push_element<T>(buf: &mut RawBuf<T>, value: T, word_push: bool) {
+    if let Err(value) = buf.push_within_capacity(value) {
+        grow_elements(buf, 1, word_push);
+        assert!(buf.push_within_capacity(value).is_ok(), "missing reserved vector slot");
+    }
+}
+
 /// Element storage of an [`ObjArray`].
 ///
 /// `Bytes` holds one byte per element and is lossless: it only ever holds
@@ -3322,11 +3366,6 @@ impl From<&str> for ObjString {
 /// space optimisation and never depends on the static element type.
 /// `repr(u8)`: the discriminant is the first byte, so native code tells
 /// word storage apart in place ([`array_slots`]).
-/// The element capacity a word array's first growth by a push takes.
-const SMALL_ARRAY_GROWTH: usize = 8;
-
-use super::{RawBuf, rawbuf};
-
 #[repr(u8)]
 enum ArrayData {
     /// One word per element.
@@ -3810,6 +3849,7 @@ impl ObjArray {
             panic!("push_lanes on an array of one-word elements");
         };
         debug_assert_eq!(lanes.len(), *k);
+        reserve_elements(words, lanes.len());
         words.extend_from_slice(lanes);
         if mask != 0 {
             self.note();
@@ -3840,6 +3880,7 @@ impl ObjArray {
             panic!("insert_lanes on an array of one-word elements");
         };
         let at = i * *k;
+        reserve_elements(words, lanes.len());
         words.splice(at..at, lanes.iter().copied());
         if mask != 0 {
             self.note();
@@ -4278,13 +4319,7 @@ impl ObjArray {
             if !self.may_hold_refs {
                 self.may_hold_refs = true;
             }
-            // A first growth to 8 words rather than `Vec`'s 4: most arrays
-            // built by pushing pass 4 elements, and each growth is a
-            // `realloc` and a copy.
-            if w.len() == w.capacity() && w.capacity() < SMALL_ARRAY_GROWTH {
-                w.reserve_exact(SMALL_ARRAY_GROWTH - w.len());
-            }
-            w.push(v);
+            push_element(w, v, true);
         } else {
             self.push_packed(v);
         }
@@ -4296,17 +4331,18 @@ impl ObjArray {
         if let ArrayData::Bytes(b) = &mut self.data
             && let Some(byte) = byte_of(v)
         {
-            b.push(byte);
+            push_element(b, byte, false);
             return;
         }
         if let ArrayData::Singles(s) = &mut self.data
             && let Some(single) = single_of(v)
         {
-            s.push(single);
+            push_element(s, single, false);
             return;
         }
         self.note();
-        self.words_vec().push(v);
+        let words = self.words_vec();
+        push_element(words, v, false);
     }
 
     /// How many words the elements take: one per element, `k` per element
@@ -4438,17 +4474,21 @@ impl ObjArray {
         if let ArrayData::Bytes(b) = &mut self.data
             && let Some(byte) = byte_of(v)
         {
+            reserve_elements(b, 1);
             b.insert(i, byte);
             return;
         }
         if let ArrayData::Singles(s) = &mut self.data
             && let Some(single) = single_of(v)
         {
+            reserve_elements(s, 1);
             s.insert(i, single);
             return;
         }
         self.note();
-        self.words_vec().insert(i, v);
+        let words = self.words_vec();
+        reserve_elements(words, 1);
+        words.insert(i, v);
     }
 
     /// Remove element `i` (caller checks `i < len`).
@@ -4501,6 +4541,7 @@ impl ObjArray {
     /// Append elements `lo..hi` of `src` (caller checks bounds; `src` is
     /// another array). Packed into packed is one copy.
     pub fn extend_from(&mut self, src: &Self, lo: usize, hi: usize) {
+        self.reserve(hi - lo);
         match (&mut self.data, &src.data) {
             (ArrayData::Bytes(out), ArrayData::Bytes(inp)) => out.extend_from_slice(&inp[lo..hi]),
             (ArrayData::Singles(out), ArrayData::Singles(inp)) => out.extend_from_slice(&inp[lo..hi]),
@@ -4519,7 +4560,6 @@ impl ObjArray {
             }
             (ArrayData::Lanes { .. }, _) | (_, ArrayData::Lanes { .. }) => lane_misuse(),
             _ => {
-                self.reserve(hi - lo);
                 for i in lo..hi {
                     self.push(src.get(i).expect("in bounds"));
                 }
@@ -4529,15 +4569,17 @@ impl ObjArray {
 
     /// Append `bytes`, each as an `int` element.
     pub fn extend_bytes(&mut self, bytes: &[u8]) {
-        match &mut self.data {
-            ArrayData::Bytes(out) => out.extend_from_slice(bytes),
-            ArrayData::Words(out) => out.extend(bytes.iter().map(|&b| Value::from(i64::from(b)))),
-            ArrayData::Singles(_) => {
-                self.note();
-                self.words_vec().extend(bytes.iter().map(|&b| Value::from(i64::from(b))));
-            }
-            ArrayData::Lanes { .. } => lane_misuse(),
+        if let ArrayData::Bytes(out) = &mut self.data {
+            reserve_elements(out, bytes.len());
+            out.extend_from_slice(bytes);
+            return;
         }
+        if matches!(self.data, ArrayData::Singles(_)) {
+            self.note();
+        }
+        let out = self.words_vec();
+        reserve_elements(out, bytes.len());
+        out.extend(bytes.iter().map(|&b| Value::from(i64::from(b))));
     }
 
     /// Push `v` `n` times.
@@ -4545,27 +4587,30 @@ impl ObjArray {
         if let ArrayData::Bytes(b) = &mut self.data
             && let Some(byte) = byte_of(v)
         {
+            reserve_elements(b, n);
             b.resize(b.len() + n, byte);
             return;
         }
         if let ArrayData::Singles(s) = &mut self.data
             && let Some(single) = single_of(v)
         {
+            reserve_elements(s, n);
             s.resize(s.len() + n, single);
             return;
         }
         self.note();
         let w = self.words_vec();
+        reserve_elements(w, n);
         w.resize(w.len() + n, v);
     }
 
     pub fn reserve(&mut self, extra: usize) {
         let k = &usize::from(self.stride);
         match &mut self.data {
-            ArrayData::Words(w) => w.reserve(extra),
-            ArrayData::Bytes(b) => b.reserve(extra),
-            ArrayData::Singles(s) => s.reserve(extra),
-            ArrayData::Lanes { words } => words.reserve(extra * *k),
+            ArrayData::Words(w) => reserve_elements(w, extra),
+            ArrayData::Bytes(b) => reserve_elements(b, extra),
+            ArrayData::Singles(s) => reserve_elements(s, extra),
+            ArrayData::Lanes { words } => reserve_elements(words, extra.checked_mul(*k).expect("lane capacity overflow")),
         }
     }
 
@@ -6426,6 +6471,37 @@ mod tests {
         let table: Table<u32> = Table::new();
         assert!(table.is_empty());
         assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn vector_growth_matches_each_physical_element_layout() {
+        for start in 0..=17 {
+            let mut words = ObjArray::with_capacity(start);
+            for _ in 0..=start {
+                words.push(Value::from(7i64));
+            }
+            assert_eq!(words.capacity(), if start < 8 { 8 } else { 2 * start });
+            for extra in [1, 4, 9, 37] {
+                let mut bytes = rawbuf::with_capacity::<u8>(start);
+                let mut single = rawbuf::with_capacity::<f32>(start);
+                let mut wide = rawbuf::with_capacity::<Value>(start);
+                bytes.resize(start, 0);
+                single.resize(start, 0.0);
+                wide.resize(start, Value::default());
+                reserve_elements(&mut bytes, extra);
+                reserve_elements(&mut single, extra);
+                reserve_elements(&mut wide, extra);
+                let target = (start * 2).max(start + extra);
+                assert_eq!(bytes.capacity(), target.max(8));
+                assert_eq!(single.capacity(), target.max(4));
+                assert_eq!(wide.capacity(), target.max(4));
+                assert_eq!((bytes.len(), single.len(), wide.len()), (start, start, start));
+            }
+        }
+        let mut lanes = ObjArray::from_lanes(vec![Value::default(); 6], 3, 0);
+        lanes.reserve(8);
+        assert_eq!(lanes.capacity(), 10);
+        assert_eq!(lanes.len(), 2);
     }
 
     #[test]

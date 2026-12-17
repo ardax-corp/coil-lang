@@ -316,3 +316,14 @@ fn tag_keys_match_by_word_or_by_tag() {
     assert_eq!(find(&mut heap, 11, b2, common::KEY_EQ_WORD), -1);
     assert_eq!(find(&mut heap, 10, b2, common::KEY_EQ_TAG), -1);
 }
+
+#[test]
+fn capacity_plan_preserves_the_spare_slot_and_reuses_tombstone_space() {
+    for bits in 3..=29 {
+        let cap = 1usize << bits;
+        assert_eq!(cap_for(cap / 2 - 1, 0), cap);
+        assert_eq!(cap_for(cap / 2, 0), 2 * cap);
+        assert_eq!(cap_for(1, cap), cap);
+    }
+    assert_eq!(cap_for(0, 0), 8);
+}

@@ -53,12 +53,12 @@ impl TupleStore {
                 continue;
             }
             let before = edge(old[j])?;
-            if old[j] == words[j] {
-                continue;
-            }
-            plan.incoming[j] = edge(words[j])?;
-            plan.outgoing[j] = before;
-            reserve += usize::from(before.is_some());
+            let same = old[j] == words[j];
+            let after = if same { before } else { edge(words[j])? };
+            let actions = TaggedTransfer::actions(before, after, same);
+            plan.incoming[j] = after.filter(|_| actions & 1 != 0);
+            plan.outgoing[j] = before.filter(|_| actions & 2 != 0);
+            reserve += usize::from(plan.outgoing[j].is_some());
         }
         if heap.rc_frees() && reserve != 0 {
             heap.counting.pending.borrow_mut().reserve(reserve);
@@ -546,7 +546,8 @@ impl Heap {
         let arr = array.as_mut();
         let ArrayData::Words(words) = &mut arr.data else { return None };
         if end > words.capacity() {
-            words.try_reserve(n).ok()?;
+            let grow = growth_extra(words, n, false)?;
+            words.try_reserve_exact(grow).ok()?;
         }
         // The local count and initialized suffix commit without allocation
         // or a callback. Value is Copy and resize publishes the final length.
@@ -562,6 +563,10 @@ impl Heap {
         let arr = array.as_ref();
         if arr.lanes() != 2 || index >= arr.len() {
             return false;
+        }
+        // The installed mask is authoritative even on a generic store.
+        if !self.rc_counting() || arr.tag_mask() == 0 {
+            return array.as_mut().set_lanes(index, &words);
         }
         let Some(plan) = TaggedTransfer::prepare(self, array, index, &words, mask) else {
             let before = self.rc_before_lane(Value::from(Object::Array(array).addr()), index);
@@ -595,14 +600,25 @@ impl Heap {
     /// [`Self::rc_after`] of [`Self::rc_before_lane`]'s element.
     pub fn rc_after_lane(&self, before: Option<(Object, Vec<u64>, usize)>) {
         let Some((o, old, index)) = before else { return };
-        for a in old {
-            if let Some(o) = unsafe { Object::from_header(a) } {
-                self.rc_dec_pending(o);
+        // These are ordered batches, not an address-sorted census. No
+        // local carry was certified before the store. Preserve the order
+        // of pending zero crossings even for shared and dynamic owners.
+        let new = self.rc_lane_words(o, index);
+        let actions = TaggedTransfer::steps(!old.is_empty(), !new.is_empty(), false);
+        if actions & 2 != 0 {
+            for a in old {
+                // SAFETY: the snapshot holds each edge until its retirement.
+                if let Some(o) = unsafe { Object::from_header(a) } {
+                    self.rc_dec_pending(o);
+                }
             }
         }
-        for a in self.rc_lane_words(o, index) {
-            if let Some(o) = unsafe { Object::from_header(a) } {
-                self.rc_inc_obj(o);
+        if actions & 1 != 0 {
+            for a in new {
+                // SAFETY: the published lane is live through this operation.
+                if let Some(o) = unsafe { Object::from_header(a) } {
+                    self.rc_inc_obj(o);
+                }
             }
         }
     }
@@ -652,12 +668,8 @@ impl Heap {
             if old[j] == lanes[j] {
                 continue;
             }
-            if let Some(o) = self.rc_object(lanes[j]) {
-                self.rc_inc_obj(o);
-            }
-            if let Some(o) = self.rc_object(old[j]) {
-                self.rc_dec_pending(o);
-            }
+            // Preserve the full slot lookup for a dynamically shaped lane.
+            self.rc_replace_element(old[j], lanes[j], common::WORD_UNKNOWN);
         }
         true
     }
@@ -681,32 +693,28 @@ impl Heap {
         let Some((obj, old)) = before else { return };
         let new = self.rc_words(obj);
         let (mut i, mut j) = (0, 0);
-        let by_addr = |a: u64| unsafe { Object::from_header(a) };
+        // Each step considers the least address still present in either
+        // sorted census. Coil decides whether that occurrence transfers,
+        // leaves or enters. Repeated edges consume one occurrence at a time.
         while i < old.len() || j < new.len() {
-            match (old.get(i), new.get(j)) {
-                (Some(a), Some(b)) if a == b => {
-                    i += 1;
-                    j += 1;
+            let a = old.get(i).copied().unwrap_or(u64::MAX);
+            let b = new.get(j).copied().unwrap_or(u64::MAX);
+            let addr = a.min(b);
+            let actions = TaggedTransfer::steps(a == addr, b == addr, a == b);
+            i += usize::from(a == addr);
+            j += usize::from(b == addr);
+            if actions & 3 == 0 {
+                continue;
+            }
+            // SAFETY: both snapshots contain only validated live object
+            // addresses. No pending retirements run during this diff.
+            if let Some(o) = unsafe { Object::from_header(addr) } {
+                if actions & 1 != 0 {
+                    self.rc_inc_obj(o);
                 }
-                (Some(&a), Some(&b)) if a < b => {
-                    if let Some(o) = by_addr(a) {
-                        self.rc_dec_pending(o);
-                    }
-                    i += 1;
+                if actions & 2 != 0 {
+                    self.rc_dec_pending(o);
                 }
-                (Some(&a), None) => {
-                    if let Some(o) = by_addr(a) {
-                        self.rc_dec_pending(o);
-                    }
-                    i += 1;
-                }
-                (_, Some(&b)) => {
-                    if let Some(o) = by_addr(b) {
-                        self.rc_inc_obj(o);
-                    }
-                    j += 1;
-                }
-                (None, None) => break,
             }
         }
     }
@@ -780,6 +788,25 @@ impl Heap {
     pub fn rc_inc_word(&self, v: Value, kind: u8) {
         if let Some(o) = self.rc_object_of_kind(v, kind) {
             self.rc_inc_obj(o);
+        }
+    }
+
+    /// Account for an already committed single-word container store.
+    /// Generic words need the normal host lookup, including foreign and
+    /// immortal cases. Only a live local edge may carry without touching
+    /// either count. All other replacements retain before retiring.
+    #[inline]
+    pub(crate) fn rc_replace_element(&self, old: Value, new: Value, kind: u8) {
+        let incoming = self.rc_object_of_kind(new, kind);
+        let outgoing = self.rc_object_of_kind(old, kind);
+        let carry = matches!((outgoing, incoming), (Some(a), Some(b))
+            if a.addr() == b.addr() && TaggedTransfer::local(self, a));
+        let actions = TaggedTransfer::actions(outgoing, incoming, carry);
+        if actions & 1 != 0 && let Some(o) = incoming {
+            self.rc_inc_obj(o);
+        }
+        if actions & 2 != 0 && let Some(o) = outgoing {
+            self.rc_dec_pending(o);
         }
     }
 
@@ -1025,7 +1052,7 @@ impl Heap {
             let len = 1 + rest.iter().position(|&v| v != word).unwrap_or(rest.len());
             // One singleton can separate runs. For a longer gap, stop
             // looking for runs and release the remaining suffix once.
-            if len == 1 && (rest.len() < 2 || rest[0] != rest[1]) {
+            if len == 1 && !Self::following_run(rest) {
                 return Some(freed + self.release_element_words(words, common::WORD_POINTER, stack));
             }
             let take = if len > 1 { self.retire_vector_run(word, len) } else { 0 };
@@ -1035,6 +1062,12 @@ impl Heap {
             words = &words[len..];
         }
         Some(freed)
+    }
+
+    #[inline]
+    fn following_run(rest: &[Value]) -> bool {
+        const LOOKAHEAD: u8 = include_bytes!(concat!(env!("OUT_DIR"), "/container_limits.bin"))[1];
+        LOOKAHEAD != 0 && rest.len() >= 2 && rest[0] == rest[1]
     }
 
     fn retire_vector_run(&self, word: Value, n: usize) -> usize {
@@ -1071,7 +1104,7 @@ impl Heap {
         // Look for a run at the front or just after a single leading
         // word. Vectors without repeats need no separate scan.
         if kind == common::WORD_POINTER && words.len() >= 2
-            && (words[0] == words[1] || (words.len() >= 3 && words[1] == words[2]))
+            && (words[0] == words[1] || Self::following_run(&words[1..]))
             && let Some(freed) = self.release_vector_runs(a, stack)
         {
             return freed;
@@ -1757,10 +1790,20 @@ impl TaggedTransfer {
     }
 
     #[inline]
+    fn steps(old: bool, new: bool, same: bool) -> u8 {
+        let key = usize::from(old) | (usize::from(new) << 1) | (usize::from(same) << 2);
+        TAGGED_TRANSFERS[key]
+    }
+
+    #[inline]
+    fn actions(old: Option<Object>, new: Option<Object>, same: bool) -> u8 {
+        Self::steps(old.is_some(), new.is_some(), same)
+    }
+
+    #[inline]
     fn plan(heap: &Heap, old: Option<Object>, new: Option<Object>) -> Self {
         let same = old.as_ref().map(Object::addr) == new.as_ref().map(Object::addr);
-        let key = usize::from(old.is_some()) | (usize::from(new.is_some()) << 1) | (usize::from(same) << 2);
-        let actions = TAGGED_TRANSFERS[key];
+        let actions = Self::actions(old, new, same);
         let acquire = new.filter(|_| actions & 1 != 0);
         let retire = old.filter(|_| actions & 2 != 0);
         if retire.is_some_and(|o| o.rc_count() == 1) {
@@ -2409,6 +2452,41 @@ mod tests {
         assert!(heap.counting.pending.borrow().is_empty());
         heap.rc_drop(next);
         heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+
+    #[test]
+    fn container_diff_counts_repeated_aliases_and_carries_matching_owners() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (a, _) = heap.alloc(ObjString::from("first"), Object::String);
+        let (b, _) = heap.alloc(ObjString::from("second"), Object::String);
+        let (c, _) = heap.alloc(ObjString::from("last"), Object::String);
+        c.rc_inc();
+        let va = Value::from(a.addr());
+        let vb = Value::from(b.addr());
+        let vc = Value::from(c.addr());
+        let (holder, mut array) = heap.alloc(ObjArray::new(vec![va, vb, va, vb]), Object::Array);
+        holder.rc_inc();
+        let word = Value::from(holder.addr());
+        let before = heap.rc_before(word);
+        array.as_mut().clear();
+        for v in [vc, va, vc, va, va] {
+            array.as_mut().push(v);
+        }
+        heap.rc_after(before);
+        assert_eq!((a.rc_count(), b.rc_count(), c.rc_count()), (3, 0, 3));
+        assert_eq!(*heap.counting.pending.borrow(), [b.addr()]);
+        assert_eq!(heap.rc_release_pending(), 1);
+        let tagged = Value::from(a.addr() | 1);
+        array.as_mut().store_indexed(1, tagged, false);
+        heap.rc_replace_element(va, tagged, common::WORD_UNKNOWN);
+        assert_eq!(a.rc_count(), 3);
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_drop(word);
+        assert_eq!(c.rc_count(), 1);
+        heap.rc_drop(vc);
         assert_eq!(heap.live_object_count(), 0);
     }
 

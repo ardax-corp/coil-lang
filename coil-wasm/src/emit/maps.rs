@@ -506,7 +506,7 @@ impl Lower<'_> {
             self.c.local_get(m.vlen).local_get(m.vcap).raw(enc::I64_GE_U).br_if(3);
         }
         // Growth due (`2 * (used + 1) > cells`), or no room: the native.
-        self.c.local_get(m.p).i64_load(8).i64_const(1).raw(enc::I64_ADD).i64_const(1).raw(enc::I64_SHL);
+        self.c.local_get(m.p).i64_load(8).i64_const(1).raw(enc::I64_ADD).i64_const(i64::from(machine::map_table::LOAD_SHIFT)).raw(enc::I64_SHL);
         self.c.local_get(m.mask).i64_const(1).raw(enc::I64_ADD).raw(enc::I64_GT_U).br_if(3);
         self.c.local_get(m.len).local_get(m.room).raw(enc::I64_GE_U).br_if(3);
         self.c.local_get(m.len).local_get(m.mask).i64_const(1 + HEADER as i64).raw(enc::I64_ADD).raw(enc::I64_SUB).local_set(n);
