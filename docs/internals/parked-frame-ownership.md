@@ -255,6 +255,37 @@ existing layouts. The context, public entry ABI and archive versions
 are unchanged. Files compiled for a persistent code cache therefore
 continue to rely on ordinary Counting ownership.
 
+#### Root panic with a blocked native child
+
+A published view adds no count. Normal dispatch revokes it and lets the
+continuation or its unwind pad release the frame's owners. At program
+exit a root panic can instead strand the task on a stack that cannot run
+again. After the shutdown callbacks and host guard finish, the main
+driver can take the skipped releases for one still-blocked child.
+
+This requires the exact fresh Counting proof above, including the
+compiler's exclusion of user cleanup before the stop. The scheduler
+must own the only coroutine reference. Every home must still name a
+distinct private scalar instance whose finalizer has run and whose
+only count is the frame's. Check runtime roots again after callbacks.
+Reject pending cleanup, active cancellation, retained objects and
+withdrawn permissions as a unit.
+
+The driver copies the words under the loan, revokes publication and
+takes the scheduler reference and the entire continuation. Only this
+irreversible transfer gives the local list responsibility for the
+frame counts. Reset discards the stack without running pads. Mark the
+task done to disarm close, then use ordinary counted release for the
+instances and coroutine. The existing Coil release hook determines
+their disposition. No second finalizer pass runs.
+
+A ready task has lost the loan even when it has yet to resume. It
+would need an independent, single-use teardown certificate surviving
+notification. Deeper stacks need complete owner and cleanup evidence
+for every activation. Opaque resets can still leave counts outstanding
+until heap destruction. This path does not reclaim arbitrary host
+resources left on an abandoned native stack.
+
 ### Extending coverage
 
 - **Additional native callers** need an exact linked record at each

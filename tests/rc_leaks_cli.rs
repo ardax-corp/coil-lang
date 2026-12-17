@@ -230,3 +230,53 @@ fn every_strategy_leaves_nothing_of_a_clean_program() {
         assert!(!stderr.contains("coil rc-leaks"), "--memory {memory}: {stderr}");
     }
 }
+
+/// The child cannot unwind after root panic. Its helper and entry each
+/// own counted scalar instances. Shutdown runs their callbacks before
+/// discarding the stopped stack and its scheduler record.
+#[test]
+fn blocked_native_child_releases_finalized_homes_on_root_panic() {
+    let dir = std::env::temp_dir().join(format!("coil_blocked_main_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.coil");
+    std::fs::write(&file, r#"
+use prelude::task::{task_scope_open, task_spawn, task_yield, task_cond_new, task_cond_wait};
+use io::sync::println;
+use gc::collect;
+class Token { pub id: int, }
+impl Token { fn drop() { let _ = println(self.id.show()); } }
+#[inline(never)]
+fn leaf(int key) -> int {
+    let c = new Token(100);
+    let _ = task_cond_wait(key);
+    return c.id;
+}
+static let result: int = 0;
+gen fn child(int key) -> coroutine<unit, unit, int> {
+    let a = new Token(1);
+    let b = new Token(10);
+    let n = leaf(key);
+    result = n + b.id + a.id;
+    return 0;
+}
+fn main() {
+    let s = task_scope_open();
+    let _ = task_spawn(s, child(task_cond_new()));
+    task_yield();
+    collect();
+    panic "main stopped";
+}
+"#).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_coil"));
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let out = cmd.env("COIL_RC_LEAKS", "1").arg("--no-build-cache").arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("panic: main stopped"), "{err}");
+    assert!(!err.contains("coil rc-leaks"), "{err}");
+    let mut ids = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, ["1", "10", "100"]);
+}

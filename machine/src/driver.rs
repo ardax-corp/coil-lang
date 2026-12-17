@@ -271,7 +271,7 @@ impl Drop for TaskFiber {
         {
             // A task that never resumes (the root task panicked): its
             // native frames cannot unwind, so the stack is reclaimed as
-            // it is; what they own leaks.
+            // it is. Only terminally transferred counts can be recovered.
             // SAFETY: nothing runs on the fiber's stack again.
             unsafe { coro.force_reset() };
             crate::conservative::forget(self.stack_base);
@@ -2116,6 +2116,94 @@ impl Driver<'_> {
                 true
             }
         }
+    }
+
+    /// Last step of main-program shutdown after the finalizer batch and
+    /// host guard. No callback, scheduling or stack resumption from here.
+    /// A loan alone never owes a decrement. Only consumption of the
+    /// complete, still-blocked activation replaces its skipped unwind.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn retire_blocked_main_child(&mut self) {
+        use crate::memory::{CoroState, Object};
+        use crate::task::{Block, Cancel, ROOT, TaskState};
+
+        let heap = &self.rt.heap;
+        if !self.panicked || self.finalizer_aborted || self.pads_running != 0
+            || heap.memory() != common::MemoryStrategy::Counting || !heap.rc_frees()
+            || heap.drops_due() || !heap.counting.pending.borrow().is_empty()
+            || self.tasks.len() != 1 || !self.parked_tasks.is_empty()
+        {
+            return;
+        }
+        let Some(s) = self.rt.sched.as_ref() else { return };
+        let Some((&id, fiber)) = self.tasks.iter().next() else { return };
+        let Some(rec) = s.tasks.get(&id) else { return };
+        if s.current != ROOT || s.tasks.len() != 2 || id == ROOT || !s.released.is_empty()
+            || !rec.wait_published || rec.state != TaskState::Blocked
+            || !matches!(rec.block, Some(Block::Cond(_))) || rec.wake.is_some()
+            || rec.cancel != Cancel::None || !rec.inner.is_empty()
+            || !rec.started || rec.shield != 0 || fiber.wait.is_none()
+            || !fiber.coro.as_ref().is_some_and(|f| f.started() && !f.done())
+        {
+            return;
+        }
+        // Restrict this terminal handoff to private, singly owned objects.
+        // In particular a shutdown callback may have retained an owner.
+        let private = |obj: Object| heap.owns_slot(obj.addr()) && !obj.is_xheap()
+            && !obj.is_shared() && !obj.is_pinned() && !obj.is_weak_target() && obj.rc_count() == 1;
+        let Some(gc) = rec.coro else { return };
+        let task = Object::Coroutine(gc);
+        if !private(task) { return }
+        let c = gc.as_ref();
+        if !c.started || c.state != CoroState::Suspended || c.closeable || c.native.is_some()
+            || c.frame != (0, 0) || c.saved_stack.len() != 1
+        {
+            return;
+        }
+
+        // The fresh wait proof covers every frame acquisition with a
+        // distinct counted unwind home and excludes user cleanup pads.
+        // Read only under the original permission. Preflight the entire
+        // set before taking any owner, including the scheduler's count.
+        let mut words = Vec::new();
+        fiber.visit_wait(|addr| words.push(addr));
+        if words.is_empty() || words.iter().enumerate().any(|(i, &addr)| {
+            let Some(obj @ Object::Instance(instance)) = heap.find_object_by_addr(addr) else { return true };
+            words[..i].contains(&addr) || !private(obj) || !obj.is_finalized()
+                || !heap.class_leaf(instance.as_ref().type_id, instance.as_ref().slot_len())
+        }) {
+            return;
+        }
+
+        // Counted aliases were excluded above. Also exclude external
+        // runtime roots. The task record itself must be the sole root
+        // for the coroutine. No host callback runs during this check.
+        let mut task_roots = 0;
+        let mut rooted = false;
+        self.rt.for_each_root(&mut |addr, _| {
+            task_roots += usize::from(addr == task.addr());
+            rooted |= words.contains(&addr);
+        });
+        if task_roots != 1 || rooted {
+            return;
+        }
+
+        // Consume the only continuation and its record. The local list
+        // now owns the counts across stack reset. Finish disarms generator
+        // close. Normal counted release handles the already-finalized leaves.
+        let s = self.rt.sched.as_mut().expect("checked scheduler");
+        let rec = s.tasks.get_mut(&id).expect("checked child");
+        rec.wait_published = false;
+        rec.coro = None;
+        let mut fiber = self.tasks.remove(&id).expect("checked sole task");
+        fiber.wait = None;
+        drop(fiber);
+        crate::gen_fiber::finish(gc);
+        for word in words {
+            self.rt.heap.rc_drop(Value::from(word));
+        }
+        self.rt.heap.rc_drop(Value::from(task.addr()));
+        self.rt.task_drop_scheduler();
     }
 
     /// Trade the running side's native calls, argument roots, call depth
