@@ -850,6 +850,21 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                 ip = to.first as usize;
                 if to.header && (*ctx).gc_due != 0 {
                     (*frame).ip = AT_BLOCK_START;
+                    // Every edge move has committed. All call results
+                    // are in registers, and no host argv is outstanding.
+                    // Copy even the parallel-move scratch before polling.
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    let _header = if e.back && !DEBUG && machine::conservative::on()
+                        && (*act).frames.len() == 1 && (*act).complete_frames(&*ctx, body)
+                        && (*ctx).pads.as_ref().is_some_and(Vec::is_empty)
+                        && !crate::debug::active() && (*ctx).has_finalizers == 0
+                        && (&*body.program).bodies.iter().all(|b| b.native.is_none())
+                    {
+                        Some(machine::conservative::wasi::header(ctx, (*ctx).entry_data as usize,
+                            &(*act).regs, &(*act).scratch))
+                    } else {
+                        None
+                    };
                     rt::coil_native_collect(ctx);
                     regs = (*act).regs.as_mut_ptr().add((*frame).base);
                 }
@@ -1327,7 +1342,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                 let w = if args.is_empty() && machine::conservative::on()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
-                    && (*act).complete_frames(&*ctx, body)
+                    && (*act).scratch.is_empty() && (*act).complete_frames(&*ctx, body)
                     && (*ctx).pads.as_ref().is_some_and(Vec::is_empty)
                     && !crate::debug::active()
                     && (&*body.program).bodies.iter().all(|b| b.native.is_none())

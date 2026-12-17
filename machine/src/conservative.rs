@@ -408,7 +408,7 @@ fn spill_registers() -> [u64; 12] {
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
 pub(crate) mod yields;
 
-/// One synchronous, argument-free WASI collection. Never expose
+/// One synchronous WASI collection at an approved boundary. Never expose
 /// borrowed storage across a host call or reuse it for a later safepoint.
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 pub mod wasi {
@@ -424,6 +424,7 @@ pub mod wasi {
         body: usize,
         words: Vec<u64>,
         interpreted_frames: Option<usize>,
+        pressure: bool,
     }
 
     // A scoped handoff from the interpreter to run_call. The generation
@@ -510,14 +511,29 @@ pub mod wasi {
     pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], interpreted_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = Clear;
         if ACTIVE.take().is_none() && regs.len() <= crate::roots::limit() {
-            ACTIVE.set(Some(Snapshot { ctx, body, interpreted_frames, words: regs.to_vec() }));
+            ACTIVE.set(Some(Snapshot { ctx, body, interpreted_frames, pressure: false, words: regs.to_vec() }));
         }
         invoke()
     }
 
-    pub(crate) fn take(ctx: *mut NativeCtx, body: usize) -> Option<(Vec<u64>, Option<usize>)> {
+    /// # Safety
+    /// The only active frame must be the interpreted entry after the
+    /// back edge's last move. Keep the guard only for the immediately
+    /// following native poll. No borrow survives into the driver.
+    pub unsafe fn header(ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64]) -> impl Drop + use<> {
+        let n = regs.len().saturating_add(scratch.len());
+        if ACTIVE.take().is_none() && n <= WORDS.min(crate::roots::limit()) {
+            let mut words = Vec::with_capacity(n);
+            words.extend_from_slice(regs);
+            words.extend_from_slice(scratch);
+            ACTIVE.set(Some(Snapshot { ctx, body, interpreted_frames: Some(1), pressure: true, words }));
+        }
+        Clear
+    }
+
+    pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<(Vec<u64>, Option<usize>)> {
         let snap = ACTIVE.take()?;
-        (snap.ctx == ctx && snap.body == body).then_some((snap.words, snap.interpreted_frames))
+        (snap.ctx == ctx && snap.body == body && snap.pressure == pressure).then_some((snap.words, snap.interpreted_frames))
     }
 }
 

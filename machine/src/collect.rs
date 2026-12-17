@@ -38,7 +38,7 @@ pub(crate) trait GcHost {
     fn rt(&self) -> &Runtime;
     fn rt_mut(&mut self) -> &mut Runtime;
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn wasi_words(&self) -> Option<Vec<u64>> { None }
+    fn wasi_words(&self, _pressure: bool) -> Option<Vec<u64>> { None }
     /// Opaque hosts cannot certify suspended execution.
     fn parked_words(&self, _: &mut Vec<u64>) -> Result<usize, &'static str> {
         Err("parked-frames")
@@ -244,13 +244,13 @@ pub(crate) fn for_each_root<H: GcHost + ?Sized>(h: &H, visit: &mut dyn FnMut(u64
 /// counting strategy's cycle collector ([`crate::memory::counting::collector`]),
 /// the tracing one's mark and sweep ([`trace`]); a strategy that collects
 /// nothing has none.
-fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
+fn strategy_collect<H: GcHost + ?Sized>(h: &mut H, pressure: bool) {
     let policy = crate::memory::capabilities(h.rt().heap.memory());
     if !policy.collects {
         return;
     }
     if policy.traces {
-        trace(h);
+        trace(h, pressure);
     } else {
         crate::memory::counting::collector::collect(h);
     }
@@ -261,13 +261,13 @@ fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
 /// the traced objects left unmarked, then run the `drop`s of the counted
 /// (resource) objects they were the last owners of. Without a complete
 /// native scan or a certified WASI frame snapshot nothing is freed.
-fn trace<H: GcHost + ?Sized>(h: &mut H) {
+fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
     // Native stack evidence and one-shot WASI evidence are disjoint.
     // A native coverage failure cannot borrow a WASI publication.
     let (scan_native, mut words) = match crate::conservative::coverage() {
         Ok(()) => (true, Vec::new()),
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-        Err("wasm") => match h.wasi_words() {
+        Err("wasm") => match h.wasi_words(_pressure) {
             Some(words) => (false, words),
             None => {
                 crate::roots::report_unavailable("wasm");
@@ -301,7 +301,11 @@ fn trace<H: GcHost + ?Sized>(h: &mut H) {
         let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
         crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
     }
-    h.rt_mut().heap.trace_and_sweep(&roots, &words);
+    let _reclaimed = h.rt_mut().heap.trace_and_sweep(&roots, &words);
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    if _pressure && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+        eprintln!("coil roots: wasi pressure header words={} reclaimed={}", words.len(), _reclaimed);
+    }
     // No object the sweep left names one it freed.
     #[cfg(feature = "rc-check")]
     h.rt().heap.rc_check();
@@ -322,7 +326,7 @@ pub(crate) fn collect<H: GcHost + ?Sized>(h: &mut H) {
     if !h.rt().heap.counting.due.is_empty() || h.rt().task_coros_released() {
         h.run_due_drops();
     }
-    strategy_collect(h);
+    strategy_collect(h, false);
     h.rt_mut().heap.release_chunks_if_due();
 }
 
@@ -343,7 +347,7 @@ pub(crate) fn safepoint<H: GcHost + ?Sized>(h: &mut H) {
         h.run_due_drops();
     }
     if h.rt().heap.cycles_due() {
-        strategy_collect(h);
+        strategy_collect(h, true);
         h.rt_mut().heap.release_chunks_if_due();
     }
     if h.rt().heap.get().over_byte_cap() {
@@ -416,7 +420,7 @@ mod tests {
                 // none of them, so the threshold follows from what is left.
                 let held = host.0.heap.size();
                 host.0.heap.set_threshold_inputs_for_test(held.saturating_add(bytes), options, cap);
-                strategy_collect(&mut host);
+                strategy_collect(&mut host, false);
                 assert_eq!(host.0.heap.cycle_runs(), runs + 1, "{strategy:?} ran");
                 let left = host.0.heap.size();
                 assert_eq!(

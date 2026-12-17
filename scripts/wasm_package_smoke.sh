@@ -150,6 +150,31 @@ for mode in interp compiled; do
   fi
   echo "ok   wait ($mode)"
 
+  # Only allocation pressure can collect in this loop. The explicit
+  # collection fixture above must never be reported as a pressure pass.
+  [[ $(grep -c '^coil roots: wasi pressure ' "roots.$mode.trace") == 0 ]]
+  out="pressure.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_pressure.coil" 2> "$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  retained='11 23 11 499'
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  if [[ $mode == interp ]]; then
+    [[ $actual == '11 0 11 499' ]]
+    passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.trace")
+    [[ $passes -gt 0 && $(grep -c '^coil roots: gc complete .*static=1 .*parity=ok' "$out.trace") == "$passes" ]]
+    words=$(awk '/^coil roots: wasi pressure header / {split($6,a,"="); print a[2]; exit}' "$out.trace")
+    [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
+    [[ $(grep -c '^coil roots: wasi pressure ' "$out.short") == 0 ]]
+  else
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+    [[ $actual == "$retained" ]]
+    [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
+  fi
+  echo "ok   pressure ($mode)"
+
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
   for strategy in bump recycle; do

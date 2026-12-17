@@ -272,9 +272,20 @@ Notification, cancellation and retry invalidate the loan. A second wait
 on the same key requires a fresh publication. Additional tasks, nested
 waits and a mix of generators and tasks retain everything.
 
+Allocation pressure has a separate publication at the existing loop poll
+in a standalone, fully interpreted MarkSweep main. An allocation sets
+`gc_due`. On the back edge, after all parallel moves have committed and
+before starting the header, the interpreter copies registers, homes and
+scratch (at most 512 words). No host argument buffer is in use. The copy
+has no borrow into the activation and expires when the poll returns.
+Only the threshold branch of `safepoint` may consume it. Explicit collection
+and cap enforcement cannot use it. The pressure trace reports the count
+returned by the sweep. Additional frames, scheduled tasks, coroutines,
+and the entry and return polls have no automatic publication.
+
 Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
-depth or word count, and missing publications retain everything. Automatic
-safepoints and compiled continuations have no publication through this protocol.
+depth or word count, and missing publications retain everything. Compiled
+continuations and compiled automatic safepoints remain unsupported.
 No archive metadata or standalone browser imports change.
 
 Stack coverage also requires a supported register spill and a known OS

@@ -2480,18 +2480,26 @@ impl GcHost for Driver<'_> {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn wasi_words(&self) -> Option<Vec<u64>> {
+    fn wasi_words(&self, pressure: bool) -> Option<Vec<u64>> {
         // Only the main call of a fresh program has no embedding-owned
         // slots. Reject other contexts, unknown owners and any possible
         // callback work before trusting the engine's half of the proof.
         let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
         let entry = self.program.native.lookup(self.program.main? as usize)?;
-        let (mut words, frames) = crate::conservative::wasi::take(*ctx, entry.data)?;
+        let (mut words, frames) = crate::conservative::wasi::take(*ctx, entry.data, pressure)?;
         let rt = &self.rt;
         if !self.standalone || self.depth != 1 || self.panicked || self.pads_running != 0
             || !self.gen_running.is_empty()
             || !rt.finalizer_by_type.is_empty() || !rt.heap.counting.due.is_empty()
             || !rt.ffi_arg_roots.is_empty() || !rt.ffi.closures.is_empty() || !rt.ffi.adopted.is_empty()
+        {
+            return None;
+        }
+        // Automatic tracing accepts only an ordinary threshold poll.
+        // Keep parked owners and cap enforcement on their existing paths.
+        if pressure && (frames != Some(1) || rt.heap.memory() != common::MemoryStrategy::MarkSweep
+            || !rt.heap.auto_cycles() || !rt.heap.cycles_due() || rt.heap.over_byte_cap() || rt.closeables
+            || rt.sched.is_some() || !self.parked_tasks.is_empty())
         {
             return None;
         }
@@ -2507,6 +2515,7 @@ impl GcHost for Driver<'_> {
         let mut set = crate::conservative::yields::YieldSet::default();
         for o in rt.heap.objects() {
             let crate::memory::Object::Coroutine(gc) = o else { continue };
+            if pressure { return None }
             let active = frames?;
             let c = gc.as_ref();
             if !c.started || !c.saved_stack.is_empty() || (c.closeable && !rt.closeables)

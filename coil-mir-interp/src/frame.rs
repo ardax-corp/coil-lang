@@ -117,7 +117,7 @@ impl Activation {
             }
         }
         self.site_record[0] == 0 && ctx.calls == self.site_record.as_ptr() as u64
-            && self.scratch.is_empty() && self.locals.is_empty() && !self.parked
+            && self.locals.is_empty() && !self.parked
             && !self.rerun && !self.rerun_op && self.send.is_none() && self.callee.is_none()
             && ctx.bail == 0 && ctx.park == 0 && ctx.parked.is_null() && ctx.resume.is_null() && ctx.gen_homes == 0
     }
