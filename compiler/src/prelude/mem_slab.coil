@@ -382,6 +382,24 @@ fn region_refill(int cursor, int rec) -> int {
     return first;
 }
 
+// Reuse only a nonempty list of the exact size and alignment. Rows are
+// [packed class key, released count]. Return a one-based row or zero.
+// The host owns the lists and pops the newest chunk after validation.
+#[no_alloc]
+fn refill_candidate(int rows, int request) -> int {
+    let key = load64(request);
+    let count = load64(wrapping_add(request, 8));
+    let i = 0;
+    while i < count {
+        if load64(rows) == key && load64(wrapping_add(rows, 8)) != 0 {
+            return wrapping_add(i, 1);
+        }
+        rows = wrapping_add(rows, 16);
+        i = wrapping_add(i, 1);
+    }
+    return 0;
+}
+
 // Rows are [chunk index, free slot count]. Spare (-1) and previously
 // released (-2) markers follow the counts, in scan precedence order.
 #[no_alloc]
