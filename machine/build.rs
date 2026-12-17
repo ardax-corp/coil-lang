@@ -4,6 +4,15 @@ mod bootstrap_native;
 mod bootstrap_wasm;
 use compiler::native_mir::{self, MirConst, MirFunc, MirInst, MirUnaryOp, Terminator};
 
+// These helpers belong to the linked bootstrap object only.
+fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
+    common::SLAB_HOOKS.into_iter().chain([
+        "mem_slab::count_free_slots",
+        "mem_slab::filter_free_slots",
+        "mem_slab::prune_nursery_chunks",
+    ])
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
@@ -14,7 +23,12 @@ fn main() {
         .stack_size(32 << 20)
         .spawn(|| {
             native_mir::start_native_capture();
-            compiler::Pipeline::new()
+            let mut pipeline = compiler::Pipeline::new();
+            // Retain host-only bodies in the build-time object, not user archives.
+            pipeline.set_keep_fns_in(Some(std::sync::Arc::new(|path: &str| {
+                path == "<coil>/mem_slab.coil"
+            })));
+            pipeline
                 .compile_src("fn main() {}")
                 .expect("compile bootstrap slab");
             native_mir::take_native_capture()
@@ -22,15 +36,17 @@ fn main() {
         .unwrap()
         .join()
         .unwrap();
-    let hooks = common::SLAB_HOOKS.map(|name| {
-        let f = &bodies
-            .iter()
-            .find(|b| b.name == name)
-            .unwrap_or_else(|| panic!("missing {name}"))
-            .mir;
-        assert_eq!(f.params.len(), 2);
-        f
-    });
+    let hooks: Vec<_> = bootstrap_hooks()
+        .map(|name| {
+            let f = &bodies
+                .iter()
+                .find(|b| b.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .mir;
+            assert_eq!(f.params.len(), 2);
+            f
+        })
+        .collect();
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32" {
         bootstrap_wasm::emit(&hooks, &out);

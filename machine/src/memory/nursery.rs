@@ -26,10 +26,8 @@ impl Heap {
         if !self.has_young() {
             return;
         }
-        let mut promoted = Vec::new();
         let mut free = Vec::new();
         for (chunk, first, end, size) in self.slab.young_spans() {
-            promoted.push(chunk);
             for addr in slots(first, end, size) {
                 let header = unsafe { &*(addr as *const GcHeader) };
                 if header.kind.get() == 0 {
@@ -41,7 +39,7 @@ impl Heap {
             let tail = self.slab.chunk_slots_end(chunk);
             free.extend(slots(end, tail, size).map(|a| unsafe { NonNull::new_unchecked(a as *mut u8) }));
         }
-        self.slab.finish_young(&promoted, free);
+        self.slab.finish_young(free);
     }
 
 }

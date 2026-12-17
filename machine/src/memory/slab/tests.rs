@@ -78,9 +78,8 @@ fn a_release_keeps_the_other_freed_nursery_slots() {
     }
     assert_eq!(slab.release_empty_chunks(), CHUNK);
     // The next allocations take exactly the second chunk's freed slots.
-    let mut again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
-    again.sort_unstable();
-    kept.sort_unstable();
+    let again: Vec<usize> = (0..kept.len()).map(|_| slab.alloc_young(layout).as_ptr() as usize).collect();
+    kept.reverse();
     assert_eq!(again, kept);
 }
 
@@ -141,4 +140,126 @@ fn chunk_table_keeps_entries_across_segment_growth() {
     }
     assert_eq!(t.position(first(n - 1) as u64 + CHUNK as u64), None);
     assert_eq!(t.position(0x10), None);
+}
+
+#[test]
+fn prune_nursery_chunks_keeps_survivors_in_list_order() {
+    let mut chunks = ChunkTable::new();
+    for i in 0..5 {
+        let address = (0x7000_0000 + i * CHUNK) as *mut u8;
+        chunks.push(Chunk::new(address, PageMeta::new(32, 8, 0)));
+    }
+    let record = |i| chunks.get(i).unwrap();
+    let mut head = 0;
+    for i in [3, 0, 4, 1, 2] {
+        let chunk = record(i);
+        chunk.link.store(head, Ordering::Relaxed);
+        head = std::ptr::from_ref(chunk) as u64;
+    }
+    assert_eq!(list_indices(head), [2, 1, 4, 0, 3]);
+    head = prune_nursery_chunks(head, &[false, false, true, true, true]);
+    assert_eq!(list_indices(head), [1, 0]);
+    assert_eq!(prune_nursery_chunks(head, &[true; 5]), 0);
+    assert_eq!(prune_nursery_chunks(0, &[]), 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn old_release_preserves_free_order_across_chunks_and_batches() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let n = CHUNK / 32;
+    let slots: Vec<_> = (0..n * 3).map(|_| slab.alloc(layout)).collect();
+    let mut kept = Vec::new();
+    for i in 0..n {
+        slab.free(slots[i]);
+        if i % 2 == 0 {
+            let slot = slots[n + i];
+            kept.push(slot);
+            slab.free(slot);
+        }
+    }
+    // A whole consecutive chunk between survivors spans many batches.
+    for &slot in &slots[2 * n..] {
+        slab.free(slot);
+    }
+    slab.free(slots[n + 1]);
+    kept.push(slots[n + 1]);
+    assert_eq!(slab.release_empty_chunks(), 2 * CHUNK);
+    for expected in kept.into_iter().rev() {
+        assert_eq!(slab.alloc(layout), expected);
+    }
+    assert_eq!(slab.release_empty_chunks(), 0);
+}
+
+#[test]
+fn transferred_slots_receive_remote_frees_before_release() {
+    let mut source = Slab::new();
+    source.publish();
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let a = source.alloc(layout);
+    let b = source.alloc(layout);
+    let mut owner = Slab::new();
+    let id = owner.publish();
+    owner.absorb(source);
+    let addresses = [a.as_ptr() as u64, b.as_ptr() as u64];
+    std::thread::spawn(move || {
+        for addr in addresses {
+            assert_eq!(published_owner(addr), Some(id));
+            assert!(remote_free(addr));
+        }
+    }).join().unwrap();
+    assert!(owner.remote_frees_due());
+    assert_eq!(owner.drop_empty_chunks(0, 1), 0);
+    assert_eq!(owner.take_remote_frees(), addresses);
+    assert!(!owner.remote_frees_due());
+    owner.free(a);
+    owner.free(b);
+    assert_eq!(owner.drop_empty_chunks(0, 1), CHUNK);
+    assert!(!owner.contains_slot(addresses[0]));
+}
+
+#[test]
+fn slot_filter_preserves_order_at_every_batch_boundary() {
+    // All masks and splits of six slots, including unknown membership.
+    for mask in 0..64 {
+        for split in 1..=6 {
+            let mut slots = [[0u64; 2]; 6];
+            let addresses = slots.each_mut().map(|s| s.as_mut_ptr() as u64);
+            let empty: [bool; 6] = std::array::from_fn(|i| mask & (1 << i) != 0);
+            let mut rows: Vec<_> = addresses.iter().enumerate().map(|(i, &addr)| {
+                FreeClass::link(addr, addresses.get(i + 1).copied().unwrap_or(0));
+                slot_row(addr, (empty[i] || i % 2 == 0).then_some(i))
+            }).collect();
+            let mut filter = SlotFilter::default();
+            filter.apply(&mut rows[..split], &empty, split == 6);
+            filter.apply(&mut rows[split..], &empty, true);
+            let mut at = filter.first;
+            for i in 0..6 {
+                if !empty[i] {
+                    assert_eq!(at, addresses[i]);
+                    at = FreeClass::next(at);
+                }
+            }
+            assert_eq!(at, 0);
+        }
+    }
+}
+
+#[test]
+fn promotion_keeps_existing_spares_and_detaches_all_used_chunks() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let cursor = slab.young_class(layout);
+    let promoted = slab.alloc_young(layout);
+    slab.add_spare_chunk(cursor);
+    let spare = slab.bumps[cursor].spare;
+    assert_ne!(spare, 0);
+    slab.finish_young(vec![promoted]);
+    assert!(!slab.has_young_chunks());
+    assert!(slab.bumps_clear());
+    assert_eq!(slab.bumps[cursor].spare, spare);
+    assert_eq!(slab.alloc(layout), promoted);
+    assert_ne!(slab.alloc_young(layout), promoted);
+    assert_eq!(slab.bumps[cursor].used, spare);
 }

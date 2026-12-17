@@ -75,6 +75,15 @@ macro_rules! bootstrap_entries {
 }
 common::slab_entries!(bootstrap_entries);
 
+unsafe extern "C" {
+    #[link_name = "coil_bootstrap_count_free_slots"]
+    pub(crate) fn count_free_slots(ctx: *const u64, rows: u64, request: u64) -> u64;
+    #[link_name = "coil_bootstrap_filter_free_slots"]
+    pub(crate) fn filter_free_slots(ctx: *const u64, rows: u64, request: u64) -> u64;
+    #[link_name = "coil_bootstrap_prune_nursery_chunks"]
+    pub(crate) fn prune_nursery_chunks(ctx: *const u64, head: u64, empty: u64) -> u64;
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn coil_bootstrap_primitive(
     ctx: *const u64,
