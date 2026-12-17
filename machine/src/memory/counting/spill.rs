@@ -30,10 +30,37 @@ fn accepts_storage(mut plan: u64, width: usize, kinds: common::PackedKinds, in_s
     plan == if in_slot { 0xe } else { 0xef }
 }
 
+// A single flat field with its scalar tag immediately after the payload.
+// Only the two checked Coil schedules are shared. Each retirement reads
+// the current class trailer and tag, just as the slot visitor does.
+fn tagged_pair_plan(row: &[u8], words: &[Value]) -> u64 {
+    use common::{WORD_POINTER, WORD_SCALAR, WORD_TAGGED};
+    if words.len() != 2
+        || row.len() != 2 + common::TAGGED_ENTRY_BYTES
+        || !row.starts_with(&[WORD_TAGGED, WORD_SCALAR, 1, 0])
+        || words[1].bits() >= 64
+    {
+        return 0;
+    }
+    static PLANS: std::sync::OnceLock<[u64; 3]> = std::sync::OnceLock::new();
+    let plans = PLANS.get_or_init(|| {
+        let mut table = [0; 3];
+        for kind in [WORD_SCALAR, WORD_POINTER] {
+            let kinds = common::pack_word_kinds([kind, WORD_SCALAR]);
+            let plan = schedule(2, kinds);
+            assert!(accepts(plan, 2, kinds), "invalid tagged pair disposal plan");
+            table[usize::from(kind)] = plan;
+        }
+        table
+    });
+    let kind = common::ClassSlotKinds::new(row, 2).next_kind(words);
+    plans[usize::from(kind)]
+}
+
 impl Heap {
     // A complete nominal class row overrides construction hints in
-    // ClassSlotKinds. Tagged trailers, generic slots and records stay on
-    // the dynamic walk. The cache fits thirteen edges plus F and E.
+    // ClassSlotKinds. Tagged trailers require the live tag. Generic slots
+    // and records stay on the dynamic walk. The cache fits thirteen edges plus F and E.
     pub(in crate::memory::heap) fn instance_disposal_plan(index: usize, row: &[u8]) -> u64 {
         if index == 0
             || !index.is_multiple_of(2)
@@ -88,6 +115,9 @@ impl Heap {
         };
         let words = i.slots();
         let mut plan = layout.disposal_plan(words.len());
+        if plan == 0 && width == 2 && (1..common::RECORD_TYPE_ID_BASE).contains(&i.type_id) {
+            plan = tagged_pair_plan(self.class_field_kinds(i.type_id), words);
+        }
         if plan == 0 {
             return false;
         }
@@ -402,6 +432,48 @@ mod tests {
         assert_eq!(layout.disposal_plan(2), 0xe2);
         assert_eq!(layout.scalar_prefix(), 1);
         assert!(!accepts(0xef2, 2, pack_word_kinds([S, P])));
+    }
+
+    #[test]
+    fn tagged_pair_plans_follow_current_tag_and_class_mask() {
+        let mut row = vec![common::WORD_TAGGED, S];
+        common::push_tagged_entry(&mut row, 1, 1 << 1);
+        let mut words = [Value::from(7u64), Value::from(0u64)];
+        assert_eq!(tagged_pair_plan(&row, &words), 0xe);
+        words[1] = Value::from(1u64);
+        assert_eq!(tagged_pair_plan(&row, &words), 0xe1);
+        let mut other = vec![common::WORD_TAGGED, S];
+        common::push_tagged_entry(&mut other, 1, 1 << 63);
+        assert_eq!(tagged_pair_plan(&other, &words), 0xe);
+        words[1] = Value::from(63u64);
+        assert_eq!(tagged_pair_plan(&other, &words), 0xe1);
+        assert_eq!(tagged_pair_plan(&row, &words), 0xe);
+        assert_eq!(tagged_pair_plan(&row, &words[..1]), 0);
+        assert_eq!(tagged_pair_plan(&[common::WORD_UNKNOWN, S], &words), 0);
+    }
+
+    #[test]
+    fn tagged_pair_retires_only_the_active_owner() {
+        let mut row = vec![common::WORD_TAGGED, S];
+        common::push_tagged_entry(&mut row, 1, 1);
+        let mut heap = instance_heap(&row);
+        let (held, _) = heap.alloc(ObjString::from("held"), Object::String);
+        held.rc_inc();
+        let before = heap.size();
+        for (payload, tag, count) in [(held.addr(), 0u64, 2), (9u64, 1, 1), (held.addr(), 0, 2)] {
+            let words = vec![Value::from(payload), Value::from(tag)];
+            let (obj, _) = heap.alloc(ObjInstance::with_slots(1, words), Object::Instance);
+            assert_eq!(held.rc_count(), count);
+            let mut stack = Vec::new();
+            assert!(heap.retire_slot_children(obj, &mut stack));
+            assert!(stack.is_empty());
+            assert_eq!(held.rc_count(), 1);
+            // SAFETY: this unowned test parent has retired all children and has no finalizer.
+            unsafe { heap.rc_free(obj) };
+            assert_eq!(heap.size(), before);
+        }
+        assert!(heap.rc_dec_obj(held));
+        assert_eq!(heap.rc_release(held), 1);
     }
 
     #[test]

@@ -1,0 +1,58 @@
+// @skip memory-arena Checks Counting reclamation.
+// @skip memory-gc Checks Counting reclamation.
+// @output 23 2 14
+use gc::collect;
+use io::sync::print;
+use string::format;
+
+shared class Child {
+    pub id: int,
+}
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+impl Child {
+    fn drop() {
+        drops += 1;
+        total += self.id;
+    }
+}
+
+enum Item {
+    Number(int),
+    Owner(Child),
+}
+
+class Slot {
+    pub item: Item,
+}
+
+#[inline(never)]
+fn read(Slot slot) -> int {
+    return match slot.item {
+        Item::Number(n) => n,
+        Item::Owner(c) => c.id,
+    };
+}
+
+#[inline(never)]
+fn replace() -> int {
+    let a = new Child(5);
+    let b = new Child(9);
+    let rows: Vec<Slot> = [];
+    rows.push(new Slot(Item::Owner(a)));
+    rows.push(new Slot(Item::Number(1)));
+    rows.push(new Slot(Item::Owner(b)));
+    rows[0].item = Item::Number(5);
+    rows[1].item = Item::Owner(b);
+    return read(rows[0]) + read(rows[1]) + read(rows[2]);
+}
+
+fn main() {
+    let sum = replace();
+    collect();
+    collect();
+    let _ = print(format("%i %i %i", sum, drops, total));
+}
