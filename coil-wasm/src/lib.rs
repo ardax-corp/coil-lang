@@ -94,7 +94,10 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             use enc::{I32 as P, I64 as W};
             let (enter, a) = r.func(emit::ROOTS_ENTER)?;
             let (leave, b) = r.func(emit::ROOTS_LEAVE)?;
-            let (collect, c) = r.func(emit::COLLECT_CHAIN)?;
+            // A v2 runner also withdraws active-only snapshots before
+            // cleanup when other bodies in this package require MIR.
+            let active_chain = r.exports.contains_key(emit::ACTIVE_CHAIN);
+            let (collect, c) = r.func(if active_chain { emit::ACTIVE_CHAIN } else { emit::COLLECT_CHAIN })?;
             if a.params != [P, P, P, P, P, P] || a.results != [W]
                 || b.params != [P, W] || !b.results.is_empty()
                 || c.params != [P, P, W, P, P, P] || c.results != [W]
@@ -157,7 +160,7 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
-            env.chain = Some(emit::Chain { wide, enter, leave, collect, poll, mixed, reverse, arrays });
+            env.chain = Some(emit::Chain { wide, enter, leave, collect, active_chain, poll, mixed, reverse, arrays });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
@@ -199,35 +202,40 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
             may_park: false,
             collect_leaf: b.mir.is_collect_leaf(),
             mixed_call: env.chain.is_some_and(|c| c.mixed.is_some()) && emit::explicit_collect(&b.mir),
-            collects: env.chain.is_some_and(|chain| emit::explicit_collect(&b.mir)
-                || (chain.poll.is_some() && emit::has_loop(&b.mir))),
+            collects: false,
         })
         .collect();
     let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| b.entry.map(|l| (l, i))).collect();
     // Which bodies get code: those the emitter takes whole that have an
     // entry the runtime can name.
     let mut refused: Vec<Option<String>> = bodies.iter().zip(&callees).map(|(b, c)| if c.pc.is_none() { Some("no entry id".to_string()) } else { emit::refusal(&b.mir) }).collect();
-    // Spill only across direct edges that can reach a collection or loop.
-    let mut callees = callees;
-    if env.chain.is_some() {
-        loop {
-            let mut changed = false;
-            for (i, b) in bodies.iter().enumerate() {
-                if !callees[i].collects && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op| {
-                    matches!(op, compiler::native_mir::MirInst::Call { target, .. }
-                        if by_label.get(target).is_some_and(|&j| callees[j].collects))
-                }) {
-                    callees[i].collects = true;
-                    changed = true;
-                }
-            }
-            if !changed { break }
-        }
-    }
     // A body refused while lowering changes what its callers call, so
     // lower again until nothing more is refused.
     loop {
         let mut callees = callees.clone();
+        // Spill only across direct edges that can reach a collection or loop.
+        if let Some(chain) = env.chain {
+            // A lowering refusal can make this a mixed package. Pressure
+            // polling still needs the package-wide proof, so do not open
+            // generations for loop-only edges in that case.
+            let poll = chain.poll.is_some() && refused.iter().all(Option::is_none);
+            for (c, b) in callees.iter_mut().zip(bodies) {
+                c.collects = emit::explicit_collect(&b.mir) || (poll && emit::has_loop(&b.mir));
+            }
+            loop {
+                let mut changed = false;
+                for (i, b) in bodies.iter().enumerate() {
+                    if !callees[i].collects && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op| {
+                        matches!(op, compiler::native_mir::MirInst::Call { target, .. }
+                            if by_label.get(target).is_some_and(|&j| callees[j].collects))
+                    }) {
+                        callees[i].collects = true;
+                        changed = true;
+                    }
+                }
+                if !changed { break }
+            }
+        }
         // The first function appended is `fold_mul` ([`emit::fold_mul_body`]).
         let mut next = env.fold_mul + 1;
         for (c, why) in callees.iter_mut().zip(&refused) {

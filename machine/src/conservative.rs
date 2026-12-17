@@ -597,6 +597,7 @@ pub mod wasi {
         Interpreter,
         Compiled,
         ExplicitCompiledChain,
+        Mixed,
     }
 
     thread_local! {
@@ -633,7 +634,7 @@ pub mod wasi {
         if ACTIVE.take().is_some() || census_frames == Some(0) { return None }
         let limit = match (source, census_frames, trigger) {
             (Source::Interpreter, None, _) => return None,
-            (Source::Interpreter | Source::ExplicitCompiledChain, Some(_), _)
+            (Source::Interpreter, Some(_), _) | (Source::ExplicitCompiledChain, _, None)
             | (Source::Compiled, Some(1), None)
             | (Source::Compiled, Some(_), Some(Pressure::Compiled)) => active_limit(),
             _ => {
@@ -652,7 +653,7 @@ pub mod wasi {
             }
             return None;
         };
-        let compiled_chain = source == Source::ExplicitCompiledChain;
+        let compiled_chain = matches!(source, Source::ExplicitCompiledChain | Source::Mixed);
         ACTIVE.set(Some(Snapshot { ctx, body, census_frames, trigger, compiled_chain, words }));
         Some(Clear)
     }
@@ -681,15 +682,14 @@ pub mod wasi {
     pub unsafe fn publish_chain(
         ctx: *mut NativeCtx, body: usize, callers: &[u64], current: &[u64], frames: Option<usize>,
     ) -> Option<impl Drop + use<>> {
-        let source = if frames.is_some() { Source::ExplicitCompiledChain } else { Source::Compiled };
-        install(ctx, body, callers, current, frames, None, source)
+        install(ctx, body, callers, current, frames, None, Source::ExplicitCompiledChain)
     }
 
     /// # Safety
     /// As for publish_chain, with the matching MIR entry and its copied
     /// argument also validated. Never certify parked owners on this path.
     pub unsafe fn publish_mixed(ctx: *mut NativeCtx, main: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
-        let _clear = install(ctx, main, regs, &[], None, None, Source::ExplicitCompiledChain);
+        let _clear = install(ctx, main, regs, &[], None, None, Source::Mixed);
         invoke()
     }
 

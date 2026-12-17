@@ -1,4 +1,4 @@
-//! Direct calls in a fully compiled WASI package. Each caller lends
+//! Direct compiled calls in a WASI package. Each caller lends
 //! its words only until return. Explicit calls and pressure polls
 //! independently validate the live chain before copying its words.
 
@@ -6,7 +6,7 @@ use crate::Body;
 use machine::native::{self as rt, NativeCtx};
 use std::cell::RefCell;
 
-use machine::conservative::wasi::{FRAMES, WORDS, active_limit, take_spill};
+use machine::conservative::wasi::{WORDS, active_limit, take_spill};
 
 struct Link {
     ctx: usize,
@@ -71,7 +71,7 @@ pub unsafe extern "C" fn coil_wasi_wide_spill_v1(ctx: *mut NativeCtx, pc: u32, n
         let Some(e) = rt::entry_of(ctx, u64::from(pc)) else { return null };
         if e.data == 0 || e.generator { return null }
         let body = &*(e.data as *const Body);
-        if body.pc != pc || body.native.is_none() || !(&*body.program).compiled_application
+        if body.pc != pc || body.native.is_none()
             || body.mir.types.len().checked_add(body.mir.homes.len()) != Some(n)
         {
             return null;
@@ -121,23 +121,17 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
     // SAFETY: scratch is read synchronously and never retained.
     unsafe {
         if !take_spill(ctx, u64::from(pc), spill, n) { return 0 }
-        let Some(current) = frame(ctx, pc, record, n) else { return 0 };
+        if frame(ctx, pc, record, n).is_none() { return 0 }
         CALLERS.with_borrow_mut(|s| {
             let linked = if s.links.is_empty() { *record == 0 } else { s.follows(&*ctx, *record, pc) };
             if !linked {
                 return 0;
             }
             let Some(generation) = s.generation.checked_add(1) else { return 0 };
-            // Leave room for a nonempty callee. Mixed applications keep
-            // their original limits. Reserve both arrays before changing
-            // either length or issuing a token. A refused edge cannot be
-            // skipped because the next record has to follow the saved top.
-            let limit = if current.compiled_application {
-                active_limit()
-            } else {
-                if s.links.len() >= FRAMES - 1 { return 0 }
-                active_limit().min(WORDS)
-            };
+            // Reserve space for a nonempty callee. The active chain
+            // alone never grants a census or a pressure poll. Every
+            // new link has to follow the saved physical top.
+            let limit = active_limit();
             let reason = match s.words.len().checked_add(n) {
                 None => Some("overflow"),
                 Some(end) if end >= limit => Some("budget"),
@@ -181,6 +175,17 @@ pub extern "C" fn coil_wasi_roots_leave_v1(ctx: *mut NativeCtx, generation: u64)
 /// scratch is complete and lies outside all borrowed caller snapshots.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
+    ctx: *mut NativeCtx, pc: u32, layout: u64, record: *const u64, spill: *const u64, n: usize,
+) -> u64 {
+    // SAFETY: v1 uses the same spill and physical record layout.
+    unsafe { coil_wasi_collect_chain_v2(ctx, pc, layout, record, spill, n) }
+}
+
+/// # Safety
+/// Same as v1. A package may also contain MIR bodies. Only a complete
+/// compiled stack may publish here, with no parked census in that case.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_collect_chain_v2(
     ctx: *mut NativeCtx, pc: u32, layout: u64, record: *const u64, spill: *const u64, n: usize,
 ) -> u64 {
     let id = common::host_native_id(common::GC_COLLECT_NATIVE).expect("gc_collect is a standard native");

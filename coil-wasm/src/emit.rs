@@ -30,6 +30,7 @@ pub const MIR_CANCEL: &str = "coil_wasi_mir_cancel_v1";
 pub const CALL_MIR: &str = "coil_wasi_call_mir_v1";
 pub const ROOTS_ENTER: &str = "coil_wasi_roots_enter_v1";
 pub const ROOTS_LEAVE: &str = "coil_wasi_roots_leave_v1";
+pub const ACTIVE_CHAIN: &str = "coil_wasi_collect_chain_v2";
 pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
 
 #[derive(Clone, Copy)]
@@ -38,6 +39,7 @@ pub struct Chain {
     pub enter: u32,
     pub leave: u32,
     pub collect: u32,
+    pub active_chain: bool,
     pub poll: Option<u32>,
     pub mixed: Option<u32>,
     pub arrays: Option<(u32, u32)>,
@@ -1613,7 +1615,7 @@ impl<'a> Lower<'a> {
         let (main, _) = self.env.collect_main?;
         self.park_site?;
         let n = self.park_words();
-        if !self.active_spill_fits(n) || self.callees.iter().any(|c| c.func.is_none()) { return None }
+        if !self.active_spill_fits(n) || (!chain.active_chain && self.callees.iter().any(|c| c.func.is_none())) { return None }
         Some((chain, main, self.pc?, self.park.as_ref()?.calls))
     }
 
@@ -1747,7 +1749,7 @@ impl<'a> Lower<'a> {
         let (pc, helper) = self.env.collect_main?;
         let n = self.park_words();
         if self.pc != Some(pc) || !self.f.params.is_empty() || !self.active_spill_fits(n)
-            || self.callees.iter().any(|c| c.func.is_none())
+            || (!self.env.chain.is_some_and(|c| c.active_chain) && self.callees.iter().any(|c| c.func.is_none()))
         {
             return None;
         }
@@ -1796,6 +1798,7 @@ impl<'a> Lower<'a> {
 
     fn poll_main(&mut self, from: BlockId) {
         let Some(poll) = self.env.poll_main else { return };
+        if self.callees.iter().any(|c| c.func.is_none()) { return }
         let Some((pc, _, n, at)) = self.main_spill() else { return };
         self.ctx();
         self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz().if_();
@@ -2153,7 +2156,7 @@ impl<'a> Lower<'a> {
                 }
                 if !(args.is_empty() && dest_hi.is_none()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
-                    && (self.collect_main(*layout, site) || self.collect_chain(*layout, site) || self.collect_reverse(*layout, site) || self.collect_pair(*layout, site)))
+                    && (self.collect_main(*layout, site) || self.collect_reverse(*layout, site) || self.collect_chain(*layout, site) || self.collect_pair(*layout, site)))
                 {
                     self.host_call(*native_id, *layout, args, site);
                 }

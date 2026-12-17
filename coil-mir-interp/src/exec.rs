@@ -439,7 +439,13 @@ unsafe fn collect_wasi(
             eprintln!("coil roots: wasi compiled {route} words={n}");
         }
         // Only the sole compiled main can admit parked snapshots.
-        let frames = (leaf.is_none() && (&*body.program).compiled_application).then_some(1);
+        if !(&*body.program).compiled_application {
+            let _guard = machine::conservative::wasi::publish_chain(
+                ctx, e.data, &[], std::slice::from_raw_parts(words, n), None,
+            );
+            return invoke();
+        }
+        let frames = leaf.is_none().then_some(1);
         machine::conservative::wasi::publish(ctx, e.data, std::slice::from_raw_parts(words, n), frames, invoke)
     }
 }

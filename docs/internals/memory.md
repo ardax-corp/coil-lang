@@ -235,7 +235,7 @@ the poll or explicit collection. The runtime snapshot word limit applies.
 Overflow or failed reservation leaves no publication. A census with
 parked owners still needs the combined frame and word budgets.
 
-A frame over 512 words in a fully compiled package uses the optional
+A frame over 512 words on a compiled direct chain uses the optional
 `coil_wasi_wide_spill_v1` runner helper. The runner checks the body and
 its exact register and home count before lending a separate host buffer.
 Only the immediate spill may write there. Before reading it the runner
@@ -244,8 +244,7 @@ Reservation failure skips all stores. The existing package scratch and
 generation word never move. Older runners keep the 512-word limit.
 Mixed calls and parked snapshots retain their own bounds.
 
-In a fully compiled
-package the runner can copy multiple spills up to the runtime snapshot
+On a compiled active chain the runner can copy multiple spills up to the runtime snapshot
 word limit. It checks the total and reserves space for the caller link
 and words before issuing a generation. The current spill joins the saved
 callers in a single fallible copy before collection. Overflow, insufficient
@@ -267,6 +266,17 @@ bail or park handling. A mismatch discards all links. The driver can consume
 only a fresh copy made at the explicit host call. Caller links alone never
 enable collection. The existing `coil_wasi_collect_pair_v1` path remains for
 older runners supporting just a direct `return gc_collect()` leaf.
+
+A runner exporting `coil_wasi_collect_chain_v2` also accepts explicit
+collection on a wholly compiled active stack in a package containing
+interpreted bodies. The same linked records and spills must reach the
+outermost compiled main. A returned interpreted call cannot disqualify
+that stack. A live interpreted caller or callee breaks the compiled proof
+and needs its own checked handoff. Sites with a dedicated interpreted
+caller token still use that single-use protocol. The driver withdraws
+the active snapshot before cleanup and refuses parked owners. Pressure
+polls retain the full-package requirement. Older runners keep their
+existing package checks.
 
 With the optional `coil_wasi_call_mir_v1` export, a compiled main can
 lend a single spill to a direct interpreted child taking one heap reference
