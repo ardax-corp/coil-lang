@@ -1,0 +1,83 @@
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use gc::{set_auto_collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+static let saved: Option<Item> = None;
+
+// No explicit collection. Each iteration replaces the previous root.
+#[inline(never)]
+fn nested() {
+    let kept = new Item(11, 2, 3, 4, 5);
+    let live = weak(kept);
+    let dead = expired(23);
+    let i = 0;
+    while i < 500 {
+        saved = Some(new Item(i, 2, 3, 4, 5));
+        i += 1;
+    }
+    let held = match saved { Some(v) => v.n, None => 0, };
+    let _ = println(format("%i %i %i %i", read(live), read(dead), kept.n, held));
+}
+
+static let result: int = 0;
+
+gen fn target(int key) -> coroutine<unit, unit, int> {
+    let item = new Item(41, 2, 3, 4, 5);
+    let w = weak(item);
+    let _ = task_cond_wait(key);
+    result = item.n + read(w);
+    return 0;
+}
+
+gen fn joiner(int id) -> coroutine<unit, unit, int> {
+    let item = new Item(53, 2, 3, 4, 5);
+    let w = weak(item);
+    if task_join(id) != 0 { panic "join failed"; }
+    result += item.n + read(w);
+    return 0;
+}
+
+#[allocator(MarkSweep, gc_threshold = 8192)]
+fn main() {
+    let owner = new Item(71, 2, 3, 4, 5);
+    let w = weak(owner);
+    let scope = task_scope_open();
+    let key = task_cond_new();
+    let id = task_spawn(scope, target(key));
+    let child = task_spawn(scope, joiner(id));
+    task_yield();
+    task_yield();
+    nested();
+    task_cond_notify(key);
+    task_yield();
+    // The target has finished. The joiner's old snapshot is withdrawn.
+    let _ = println(format("%i", result));
+    nested();
+    let _ = set_auto_collect(false);
+    let status = task_join(child);
+    let _ = task_scope_close(scope);
+    let _ = println(format("%i %i %i", owner.n + read(w), result, status));
+}

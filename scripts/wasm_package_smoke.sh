@@ -264,6 +264,28 @@ for mode in interp compiled; do
   [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   echo "ok   pressure_waiters ($mode)"
 
+  out="pressure_join.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_pressure_join.coil" 2>"$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  if [[ $mode == compiled ]]; then
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+  fi
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  [[ $actual == $'11 0 11 499\n82\n11 23 11 499\n142 188 0' ]]
+  [[ $(grep -c '^coil roots: wasi blocked join ' "$out.trace") -gt 1 ]]
+  passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.trace")
+  [[ $passes -gt 1 && $(grep -c '^coil roots: wasi blocked pressure frames=2 ' "$out.trace") == "$passes" ]]
+  [[ $(grep -c '^coil roots: gc complete .*task=2 .*parity=ok' "$out.trace") == "$passes" ]]
+  total=$(awk '/^coil roots: wasi blocked pressure / {split($7,a,"="); if(!n || a[2]<n)n=a[2]} END{print n}' "$out.trace")
+  [[ -n $total ]]
+  retained=$'11 23 11 499\n82\n11 23 11 499\n142 188 0'
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
+  [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
+  echo "ok   pressure_join ($mode)"
+
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
   for strategy in bump recycle; do
