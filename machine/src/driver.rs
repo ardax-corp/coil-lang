@@ -742,9 +742,7 @@ impl<'a> Driver<'a> {
         if self.rt.heap.rc_counting() {
             // Counts free what dies: the scope's end only runs the `drop`s
             // its owner's last decrement will owe (plan step 7).
-            let drops = self.rt.heap.rc_doomed_drops(v);
-            // One already at zero is released by [`Self::run_drops`].
-            self.rt.heap.counting.due.retain(|a| !drops.iter().any(|o| o.addr() == *a));
+            let drops = self.rt.heap.rc_scope_drops(v);
             if !self.run_drops(v, &drops) {
                 return false;
             }
