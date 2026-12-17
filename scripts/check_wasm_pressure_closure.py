@@ -7,16 +7,18 @@ import sys
 import tempfile
 
 
-def check(coil, runner, std, directory, level):
+def check(coil, runner, std, directory, level, mode):
     def package(source):
         path = directory / "main.coil"
         path.write_text(source)
-        subprocess.run(
+        built = subprocess.run(
             [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
              "--target", "wasm32-wasip1", "--runner", runner, f"-O{level}",
              path, "-o", wasm],
-            env=dict(os.environ, COIL_WASM_CODEGEN="0"), check=True,
+            env=dict(os.environ, COIL_WASM_CODEGEN=str(mode)), check=True, capture_output=True, text=True,
         )
+        if mode:
+            assert re.search(r"compiled [1-9]\d* bodies to wasm; 0 run on the interpreter", built.stderr), built.stderr
 
     def run(dead, limit=None, report=True):
         env = os.environ.copy()
@@ -40,12 +42,14 @@ def check(coil, runner, std, directory, level):
     package(source)
     log = run(0)
     run(0, report=False)
-    widths = re.findall(r"wasi interp apply pressure frames=3 words=(\d+)", log)
+    engine = "compiled" if mode else "interp"
+    widths = re.findall(rf"wasi {engine} apply pressure frames=3 words=(\d+)", log)
     passes = re.findall(r"wasi pressure header words=(\d+) reclaimed=([1-9]\d*)", log)
     assert len(passes) > 1 and widths == [w for w, _ in passes], log
     assert "gc incomplete" not in log and log.count("gc complete") == len(passes), log
     minimum = min(map(int, widths))
-    assert "gc incomplete" in run(23, minimum - 1)
+    short = run(23, minimum - 1)
+    assert "storage refused reason=budget" in short, short
     assert "gc complete" in run(0, max(map(int, widths)))
     package(source.replace("gc_threshold = 8192", "gc_threshold = 8388608"))
     assert "gc incomplete" not in run(23)
@@ -63,10 +67,11 @@ def check(coil, runner, std, directory, level):
     let _ = println(answer.show());""")
     package(parked)
     assert "gc incomplete" in run(23)
-    print(f"O{level} passed with {len(passes)} sweeps and {sum(int(n) for _, n in passes)} reclaimed")
+    print(f"codegen={mode} O{level} passed with {len(passes)} sweeps and {sum(int(n) for _, n in passes)} reclaimed")
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        for opt in (0, 2):
-            check(*sys.argv[1:], Path(tmp), opt)
+        for mode in (1, 0):
+            for opt in (0, 2):
+                check(*sys.argv[1:], Path(tmp), opt, mode)
