@@ -1,0 +1,46 @@
+// One ordinary capture plus the Scope argument. A caller-local item
+// stays live independently of the captured channel.
+use task::{scope, Scope, Channel};
+use gc::{collect, weak, upgrade};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+fn main() {
+    let held = new Item(73, 2, 3, 4, 5);
+    let w = weak(held);
+    let ch: Channel<int> = task::channel(1);
+    let total = scope(fn (Scope s) use (ch) {
+        let local = new Item(11, 2, 3, 4, 5);
+        let live = weak(local);
+        collect();
+        let t = s.spawn(fn () use (ch) {
+            let _ = ch.send(11);
+            0
+        });
+        let _ = t.join();
+        match ch.try_recv() {
+            Result::Ok(v) => v + local.n + match upgrade(live) {
+                Some(p) => p.n,
+                None => 0,
+            },
+            Result::Err(_) => -1,
+        }
+    });
+    let result = match total {
+        Result::Ok(n) => n,
+        Result::Err(_) => -2,
+    };
+    let after = match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+    let _ = println(format("%i %i %i", held.n, after, result));
+}

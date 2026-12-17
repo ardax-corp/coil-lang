@@ -75,6 +75,11 @@ impl Callee {
         Self { state, free }
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn identity(&self) -> usize {
+        self.state as usize
+    }
+
     /// The state, for a resume, which frees it.
     pub(crate) fn into_raw(self) -> *mut c_void {
         let state = self.state;

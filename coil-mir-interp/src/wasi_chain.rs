@@ -6,8 +6,9 @@ use crate::Body;
 use machine::native::{self as rt, NativeCtx};
 use std::cell::RefCell;
 
-use machine::conservative::wasi::{WORDS, active_limit, take_spill};
+use machine::conservative::wasi::{WORDS, WaitLease, active_limit, take_spill};
 
+#[derive(Clone)]
 struct Link {
     ctx: usize,
     entry: u64,
@@ -34,6 +35,14 @@ thread_local! {
 }
 
 impl Chain {
+    fn resolved_prefix(&self, entry: u64) -> Option<(usize, usize)> {
+        match (&self.ancestor, self.links.len()) {
+            (None, 2) if entry != 0 => Some((entry as usize, 2)),
+            (Some(a), 1) if a.pair && entry == 0 => Some((a.main, a.frames.checked_add(1)?)),
+            _ => None,
+        }
+    }
+
     // Every extension must follow the actual linked site, on the same
     // live context and in the body the direct caller entered. Unknown
     // records (indirect calls, pads, callbacks) break the chain.
@@ -52,8 +61,15 @@ impl Chain {
 
     // SAFETY: as for complete. Only the current compiled apply body
     // may have temporarily replaced the original main entry.
-    unsafe fn records(&self, c: &NativeCtx, mut prev: u64, main: u64) -> bool {
-        let mut generation = self.generation;
+    unsafe fn records(&self, c: &NativeCtx, prev: u64, main: u64) -> bool {
+        // SAFETY: the live predecessor contract is unchanged.
+        unsafe { self.records_at(c, prev, main, self.generation) }
+    }
+
+    // SAFETY: as for records. A renewed publication still has to
+    // match the original physical link and its suspended predecessor.
+    unsafe fn records_at(&self, c: &NativeCtx, mut prev: u64, main: u64, physical: u64) -> bool {
+        let mut generation = physical;
         for link in self.links.iter().rev() {
             if prev == 0 || prev != link.record || link.generation > generation
                 || link.ctx != std::ptr::from_ref(c) as usize || link.entry != main
@@ -69,7 +85,7 @@ impl Chain {
         match &self.ancestor {
             None => prev == 0,
             Some(a) => main == 0 && self.links.len() == 1 && a.ctx == std::ptr::from_ref(c) as usize
-                && prev == a.record && self.links[0].generation == self.generation
+                && prev == a.record && self.links[0].generation == physical
                 // SAFETY: the linked predecessor is the synchronous
                 // activation record held live by the ancestor guard.
                 && unsafe { *(prev as *const [u64; 4]) == a.site },
@@ -82,6 +98,7 @@ impl Chain {
 // into its registers is retained. Each apply needs a fresh linked site,
 // a fresh generation and a fresh comparison of materialized arguments.
 struct Ancestor {
+    pair: bool,
     ctx: usize,
     main: usize,
     record: u64,
@@ -111,7 +128,12 @@ pub(crate) unsafe fn lend_ancestor(
 ) -> Option<impl Drop + use<>> {
     use compiler::native_mir::{MirInst, MirTy};
     let g = &child.mir;
-    if g.ret_ty != Some(MirTy::HeapRef) || g.ret_hi_ty.is_some() || !g.ret_more_tys.is_empty()
+    // For a two-word result, the wrapper stores ret_hi only on return.
+    // Neither destination has been written during this nested call.
+    // Keep the full low destination (including MaybeObj) in the caller
+    // copy. The ancestor guard expires before either result is stored.
+    let pair = g.ret_ty == Some(MirTy::I64) && g.ret_hi_ty == Some(MirTy::I64);
+    if (!pair && (g.ret_ty != Some(MirTy::HeapRef) || g.ret_hi_ty.is_some())) || !g.ret_more_tys.is_empty()
         || g.opaque_words || g.home_base.is_some() || child.is_drop || child.refused || child.native.is_none()
         || child.program != parent.program || a.mixed.is_some() || !crate::exec::native_ok()
         || !g.blocks.iter().flat_map(|b| &b.insts).any(|op|
@@ -126,17 +148,19 @@ pub(crate) unsafe fn lend_ancestor(
         || !unsafe { a.active_frames(c, parent) }
         || a.frames.iter().any(|fr| {
             let b = unsafe { &*fr.body };
-            b.native.is_some() || b.is_drop || b.mir.home_base.is_some() || b.mir.opaque_words
+            b.native.is_some() || b.is_drop || (pair && b.refused) || b.mir.home_base.is_some() || b.mir.opaque_words
         })
     {
         return None;
     }
     let fr = a.frames.last()?;
     let op = parent.mir.blocks.get(fr.block as usize)?.insts.get(fr.ip as usize)?;
-    let MirInst::Call { target, args: sources, dest_hi: None, dest_more, .. } = op else { return None };
+    let MirInst::Call { target, args: sources, dest, dest_hi, dest_more, .. } = op else { return None };
+    if dest_hi.is_some() != pair || (pair && (!matches!(compiler::native_mir::ty_of(&parent.mir, *dest), MirTy::I64 | MirTy::MaybeObj)
+        || dest_hi.is_none_or(|v| compiler::native_mir::ty_of(&parent.mir, v) != MirTy::I64))) { return None }
     let e = unsafe { rt::entry_of(a.ctx, u64::from(child.pc))? };
     if !dest_more.is_empty() || !std::ptr::eq(crate::exec::program(parent).body_at(*target)?, child)
-        || e.data != std::ptr::from_ref(child) as usize || e.generator || e.ret_words != 1
+        || e.data != std::ptr::from_ref(child) as usize || e.generator || e.ret_words != 1 + u8::from(pair)
         || e.arity as usize != args.len()
     {
         return None;
@@ -152,7 +176,7 @@ pub(crate) unsafe fn lend_ancestor(
     CALLERS.with_borrow_mut(|s| {
         if s.ancestor.is_some() || !s.links.is_empty() || !s.words.is_empty() { return None }
         s.ancestor = Some(Ancestor {
-            ctx: a.ctx as usize, main: c.entry_data as usize, record: c.calls, site: a.site_record,
+            pair, ctx: a.ctx as usize, main: c.entry_data as usize, record: c.calls, site: a.site_record,
             frames: a.frames.len(), child: e.data, pc: child.pc, args: checked, words,
         });
         Some(EndAncestor)
@@ -247,7 +271,25 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
             }
             // A package with interpreted bodies needs the checked
             // prefix for apply. Do not disturb direct generations.
-            if child == u32::MAX && !current.compiled_application { return 0 }
+            if child == u32::MAX && !current.compiled_application {
+                // Only a compiled entry and its direct caller of the
+                // closure. Both physical records must still be linked.
+                let [root] = s.links.as_slice() else { return 0 };
+                if root.entry == 0 || root.base != 0 || root.applied.is_some()
+                    || root.site == rt::NO_SITE || *record.add(1) == rt::NO_SITE
+                    || !s.complete(&*ctx, *record, pc)
+                {
+                    return 0;
+                }
+                let main = &*(root.entry as *const Body);
+                let Some(e) = rt::entry_of(ctx, pc.into()) else { return 0 };
+                let caller = &*(e.data as *const Body);
+                if main.program != caller.program || [main, caller].iter().any(|b|
+                    b.native.is_none() || b.is_drop || b.refused || b.mir.opaque_words || b.mir.home_base.is_some())
+                {
+                    return 0;
+                }
+            }
             let linked = if s.links.is_empty() { *record == 0 } else { s.follows(&*ctx, *record, pc) };
             if !linked {
                 return 0;
@@ -299,13 +341,27 @@ pub unsafe extern "C" fn coil_wasi_apply_v1(
             let b = &*(e.data as *const Body);
             // A body may own cleanup code. Its homes are spilled with
             // the frame. Active pads and bail are rejected by frame().
-            if b.pc != e.pc || b.native.is_none() || b.is_drop || b.mir.home_base.is_some()
+            if b.pc != e.pc || b.is_drop || b.mir.home_base.is_some()
                 || !b.mir.ret_more_tys.is_empty() || words.len() != b.mir.params.len()
             {
                 return;
             }
             CALLERS.with_borrow_mut(|s| {
-                if !(&*b.program).compiled_application && (s.ancestor.is_none() || b.mir.opaque_words) { return }
+                if b.native.is_none() {
+                    use compiler::native_mir::{MirTy, ty_of};
+                    // Fully materialized managed parameters only. A
+                    // captured prefix precedes the explicit arguments.
+                    let Some((main, _)) = s.resolved_prefix(c.entry_data) else { return };
+                    if main == 0 || e.arity as usize != words.len() || s.generation != generation
+                        || b.refused || b.mir.opaque_words || b.mir.ret_hi_ty.is_some()
+                        || n == 0 || n >= words.len() as u64 || c.gc_due != 0
+                        || !b.mir.params.iter().all(|&p| ty_of(&b.mir, p) == MirTy::HeapRef)
+                        || !s.records(c, c.calls, c.entry_data)
+                        || (*(main as *const Body)).program != b.program || (*b.program).compiled_application
+                    {
+                        return;
+                    }
+                } else if !(&*b.program).compiled_application && (s.ancestor.as_ref().is_none_or(|a| a.pair) || b.mir.opaque_words) { return }
                 let Some(top) = s.links.last_mut() else { return };
                 if top.generation != generation || top.record != c.calls || top.entry != c.entry_data
                     || top.ctx != ctx as usize || top.child != u32::MAX || top.applied.is_some()
@@ -493,8 +549,11 @@ unsafe fn poll(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize, token:
 
 /// # Safety
 /// The package just filled this coil_native_park_frame record, including
-/// all value words and homes. The emitter certifies the exact direct site
-/// and, for a condition wait or sibling join, its sole integer parameter as the argument.
+/// all value words and homes. For PARK_BELOW it certifies either a
+/// typed no-send resume or a zero-argument apply. For a nested wait it
+/// certifies a condition site or a direct call owning a child record.
+/// A standalone wait or join still requires a sole integer parameter
+/// used directly as the argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_wasi_offer_park_v1(
     ctx: *mut NativeCtx, rec: *const u64, pc: u32, site: u32, kind: u32,
@@ -504,23 +563,101 @@ pub unsafe extern "C" fn coil_wasi_offer_park_v1(
     unsafe {
         let c = &*ctx;
         if rec.is_null() || c.parked.cast_const().cast::<u64>() != rec || c.park_kind != u64::from(kind)
-            || c.bail != rt::BAIL_PARKED || c.calls != 0 || c.park != 0 || !c.resume.is_null()
+            || c.bail != rt::BAIL_PARKED || c.park != 0 || !c.resume.is_null()
             || !c.pads.as_ref().is_some_and(Vec::is_empty)
             || !crate::exec::native_ok() || crate::debug::active() || !machine::conservative::on()
         {
             return;
         }
         let Some(e) = rt::entry_of(ctx, u64::from(pc)) else { return };
-        if e.data == 0 || e.data as u64 != c.entry_data { return }
+        if e.data == 0 { return }
         let body = &*(e.data as *const Body);
         let f = &body.mir;
         let n = f.types.len() + f.homes.len();
-        if body.pc != pc || body.native.is_none() || n == 0 || n > WORDS || site == 0
-            || *rec.cast::<[u64; rt::PARK_HEAD]>() != [rt::PARK_MAGIC, n as u64, u64::from(site), u64::from(pc), 0, 0]
+        let [magic, size, saved, id, child, free] = *rec.cast::<[u64; rt::PARK_HEAD]>();
+        if body.pc != pc || body.native.is_none() || n == 0 || site == 0
+            || [magic, size, saved, id] != [rt::PARK_MAGIC, n as u64, u64::from(site), u64::from(pc)]
         {
             return;
         }
         let words = std::slice::from_raw_parts(rec.add(rt::PARK_HEAD), n);
+        if c.park_kind == rt::PARK_WAIT && (child != 0 || c.calls != 0) {
+            use compiler::native_mir::{MirInst, MirTy, ty_of};
+            // A direct compiled call keeps the generator entry installed.
+            // A compiled leaf called from MIR has no installed entry.
+            // Its immediate owner must independently certify the key.
+            if (c.entry_data == 0 && (child != 0 || c.calls == 0 || e.arity != 1 || e.ret_words != 1))
+                || (e.generator && e.data as u64 != c.entry_data)
+                || body.refused || body.is_drop || f.home_base.is_some() || f.opaque_words
+                || c.gen_homes != 0 || c.gen_mask != 0 || (child == 0) != (free == 0)
+                || usize::try_from(child).is_err() || n > active_limit()
+            {
+                return;
+            }
+            let ops = || f.blocks.iter().flat_map(|b| &b.insts);
+            let key = if child == 0 {
+                // Every possible blocking condition must use the same
+                // typed register. A join is never a condition certificate.
+                let mut slot = None;
+                for op in ops() {
+                    match op {
+                        MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, .. }
+                            if args.len() == 1 && ty_of(f, args[0]) == MirTy::I64
+                                && slot.is_none_or(|p| p == args[0]) => slot = Some(args[0]),
+                        MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, .. } => return,
+                        _ => {}
+                    }
+                }
+                let Some(slot) = slot else { return };
+                if c.entry_data == 0 && f.params.as_slice() != [slot] { return }
+                let Some(k) = words.get(crate::reg(slot)) else { return };
+                Some(*k)
+            } else {
+                None
+            };
+            let calls = |pc, mir| ops().any(|op| matches!(op, MirInst::Call { target, .. }
+                if crate::exec::program(body).body_at(*target).is_some_and(|b| b.pc == pc && b.native.is_none() == mir)));
+            machine::conservative::wasi::offer_wait_frame(c, words, pc, child as usize, key, e.generator, calls);
+            return;
+        }
+        if e.data as u64 != c.entry_data { return }
+        if c.park_kind == rt::PARK_BELOW {
+            use compiler::native_mir::{MirInst, MirTy, ty_of};
+            if e.generator || body.refused || body.is_drop || f.home_base.is_some()
+                || c.gen_homes != 0 || c.gen_mask != 0 || n > active_limit()
+            {
+                return;
+            }
+            let ops = || f.blocks.iter().flat_map(|b| &b.insts);
+            let handle = if child == 0 {
+                // Require the same typed source at every resume. The
+                // emitter's site numbers refer to split blocks, not MIR
+                // indices. Never guess which handle is active by value.
+                if c.calls == 0 || free != 0 || f.opaque_words { return }
+                let mut slot = None;
+                for op in ops() {
+                    match op {
+                        MirInst::ResumeCoro { handle, send: None, .. }
+                            if ty_of(f, *handle) == MirTy::HeapRef
+                                && slot.is_none_or(|p| p == *handle) => slot = Some(*handle),
+                        MirInst::ResumeCoro { .. } | MirInst::CallIndirect { .. } => return,
+                        _ => {}
+                    }
+                }
+                let Some(h) = slot.and_then(|v| words.get(crate::reg(v))) else { return };
+                Some(*h)
+            } else {
+                // The wrapper may contain erased words. Copy all of
+                // them conservatively, deriving no operand from them.
+                if c.calls != 0 || free == 0 || ops().any(|op| matches!(op, MirInst::ResumeCoro { .. })) {
+                    return;
+                }
+                None
+            };
+            machine::conservative::wasi::offer_below(c, words, child as usize, handle);
+            return;
+        }
+        if c.calls != 0 || n > WORDS || child != 0 || free != 0 { return }
         let (route, key) = match c.park_kind {
             rt::PARK_YIELD if e.generator => ("yield", None),
             rt::PARK_WAIT if f.params.len() == 1 && !f.opaque_words && c.gen_homes == 0 && c.gen_mask == 0 => {
@@ -625,10 +762,14 @@ impl Arguments {
     }
 }
 
-// A compiled main can lend one spill to the first explicit collection
-// in a checked prefix of the direct MIR child. No address from the offer is
-// dereferenced. Only a live, independently linked site is inspected.
+// A compiled main can lend a spill to a direct MIR child at a checked
+// instruction, or a two-frame prefix to a resolved MIR closure. The
+// latter rechecks both live records and every managed parameter at
+// the first explicit collection. Neither path certifies parked owners.
 pub(crate) struct Handoff {
+    // Distinct from the physical call generation used by roots_leave.
+    publication: u64,
+    pub(crate) wait_lease: Option<WaitLease>,
     link: Link,
     child: usize,
     args: Arguments,
@@ -682,19 +823,76 @@ impl Handoff {
                     (Arguments::check(main, &s.words, slots.iter().copied(), child, actual)?,
                         (child.exec().entry, collect_prefix(child)?))
                 };
-                Some(Self { link: s.links.pop()?, child: e.data, args, block, ip, words: std::mem::take(&mut s.words) })
+                Some(Self { wait_lease: None, publication: generation, link: s.links.pop()?, child: e.data, args, block, ip, words: std::mem::take(&mut s.words) })
             })
         }
     }
 
+    // SAFETY: called immediately after materializing a fresh entry's
+    // parameters. The physical caller record belongs to that activation.
+    pub(crate) unsafe fn applied(a: &crate::frame::Activation, b: &Body, c: &NativeCtx) -> Option<Box<Self>> {
+        if b.native.is_some() || a.site_record[0] == 0 || c.entry_data != std::ptr::from_ref(b) as u64
+            || c.calls != a.site_record.as_ptr() as u64 || !rt::parks()
+        {
+            return None;
+        }
+        CALLERS.with_borrow_mut(|s| {
+            let top = s.links.last()?;
+            s.resolved_prefix(top.entry)?;
+            if top.applied != Some((b.pc, c.entry_data))
+                || top.child != u32::MAX || top.generation != s.generation
+                || !unsafe { s.records(c, a.site_record[0], top.entry) }
+            {
+                return None;
+            }
+            let n = b.mir.params.len();
+            let split = s.words.len().checked_sub(n)?;
+            let values = &s.words[split..];
+            if !b.mir.params.iter().zip(values).all(|(&p, w)| a.regs.get(crate::reg(p)) == Some(w))
+                || s.words.len().checked_add(a.regs.len())? > active_limit().min(WORDS)
+            {
+                return None;
+            }
+            // Consume the resolution before executing MIR. The two
+            // physical records stay linked until their matching leaves.
+            let link = top.clone();
+            s.links.last_mut()?.applied.take()?;
+            Some(Box::new(Self {
+                wait_lease: None, publication: link.generation, link, child: c.entry_data as usize,
+                args: Arguments { values: values.to_vec(), scalars: Vec::new() },
+                block: 0, ip: 0, words: s.words[..split].to_vec(),
+            }))
+        })
+    }
+
     // SAFETY: a live activation in the synchronous call below.
-    pub(crate) unsafe fn snapshot(mut self, a: &crate::frame::Activation, body: &Body, c: &NativeCtx) -> Option<(usize, Vec<u64>)> {
+    pub(crate) unsafe fn snapshot(&mut self, a: &crate::frame::Activation, body: &Body, c: &NativeCtx) -> Option<(usize, Vec<u64>, Option<usize>)> {
         let [f] = a.frames.as_slice() else { return None };
-        if !CALLERS.with_borrow(|s| s.generation == self.link.generation && s.links.is_empty() && s.words.is_empty())
-            || c.calls != a.site_record.as_ptr() as u64 || a.site_record[0] != self.link.record
+        if c.calls != a.site_record.as_ptr() as u64 || a.site_record[0] != self.link.record
             || self.link.ctx != std::ptr::from_ref(c) as usize || self.child != c.entry_data as usize
-            || self.link.child != body.pc || !std::ptr::eq(f.body, body) || f.body as usize != self.child
-            || f.base != 0 || !f.homes.is_null() || f.block != self.block || f.ip as usize != self.ip
+        {
+            return None;
+        }
+        let applied = self.link.applied.is_some();
+        let mut main = self.link.entry as usize;
+        let mut depth = None;
+        let current = CALLERS.with_borrow(|s| {
+            if s.generation != self.publication { return false }
+            if !applied { return s.links.is_empty() && s.words.is_empty() }
+            // SAFETY: the current activation is still the physical
+            // head and records walks only its live predecessors.
+            let Some((entry, prefix)) = s.resolved_prefix(self.link.entry) else { return false };
+            main = entry;
+            let Some(total) = prefix.checked_add(1) else { return false };
+            depth = Some(total);
+            s.words.strip_prefix(self.words.as_slice()) == Some(self.args.values.as_slice())
+                && self.link.applied == Some((body.pc, c.entry_data))
+                && s.links.last().is_some_and(|l| l.generation == self.link.generation && l.applied.is_none() && l.child == u32::MAX)
+                && unsafe { s.records_at(c, a.site_record[0], self.link.entry, self.link.generation) }
+        });
+        if !current || (applied && (c.has_finalizers != 0 || c.gc_due != 0))
+            || (!applied && self.link.child != body.pc) || !std::ptr::eq(f.body, body) || f.body as usize != self.child
+            || f.base != 0 || !f.homes.is_null() || (!applied && (f.block != self.block || f.ip as usize != self.ip))
             || (self.args.values.is_empty() && (c.gc_due != 0 || c.has_finalizers != 0))
             || a.regs.len() != body.mir.types.len() + body.mir.homes.len() || !a.scratch.is_empty() || !a.locals.is_empty()
             || a.parked || a.rerun || a.rerun_op || a.send.is_some() || a.callee.is_some()
@@ -705,18 +903,38 @@ impl Handoff {
         }
         // SAFETY: link() saved the wrapper's still-live direct call site.
         unsafe {
-            if *(a.site_record[0] as *const [u64; 2]) != [0, self.link.site]
+            if (!applied && *(a.site_record[0] as *const [u64; 2]) != [0, self.link.site])
                 || !c.pads.as_ref().is_some_and(Vec::is_empty)
             {
                 return None;
             }
         }
+        // Keep only the frozen compiled prefix between calls. Re-read
+        // current MIR registers and check the parameters on every offer.
+        let mut words = if applied { self.words.clone() } else { std::mem::take(&mut self.words) };
         // SAFETY: the synchronous activation still owns this context.
-        unsafe { self.args.append(c, &mut self.words, body, &a.regs)? };
+        unsafe { self.args.append(c, &mut words, body, &a.regs)? };
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-            self.args.report("mixed", self.link.generation, body, self.words.len());
+            self.args.report(if applied { "resolved-mir" } else { "mixed" }, self.publication, body, words.len());
         }
-        Some((self.link.entry as usize, self.words))
+        Some((main, words, depth))
+    }
+
+    // Each publication is consumed even if a wake prevented reconciliation.
+    // A nested generation or a withdrawn link revokes the lease.
+    pub(crate) fn renew(&mut self, lease: WaitLease) -> bool {
+        CALLERS.with_borrow_mut(|s| {
+            if self.link.applied.is_none() || s.generation != self.publication
+                || !s.links.last().is_some_and(|l| l.generation == self.link.generation)
+            {
+                return false;
+            }
+            let Some(next) = s.generation.checked_add(1) else { return false };
+            s.generation = next;
+            self.wait_lease = Some(lease);
+            self.publication = next;
+            true
+        })
     }
 }
 

@@ -2015,7 +2015,10 @@ impl Driver<'_> {
     // The single condition waiter has exactly two suspended calls.
     // Validate the complete set before borrowing either inventory.
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn wait_pair(&self, depth: usize, out: &mut Vec<u64>) -> Result<(usize, usize), &'static str> {
+    fn wait_pair(
+        &self, depth: usize, out: &mut Vec<u64>,
+        attempt: Option<&crate::conservative::wasi::Attempt>,
+    ) -> Result<(usize, usize), &'static str> {
         use crate::memory::{CoroState, Object};
         use crate::native::{PARK_BELOW, PARK_WAIT};
         use crate::task::{Block, Cancel, ROOT, TaskState};
@@ -2023,30 +2026,90 @@ impl Driver<'_> {
         let rt = &self.rt;
         let s = rt.sched.as_ref().ok_or("scheduler")?;
         let root = s.tasks.get(&ROOT).ok_or("root")?;
-        if s.current != ROOT || s.tasks.len() != 2 || s.live != 1 || s.scopes.len() != 1
-            || self.parked_tasks.len() != 1 || self.task_base != 0 || self.pending_wake.is_some()
+        if s.current != ROOT || s.scopes.len() != 1
+            || self.task_base != 0 || self.pending_wake.is_some()
             || !self.gen_running.is_empty() || self.gen_waiting || self.park_retry
-            || !s.released.is_empty() || s.stop_cancelled || !s.run_queue.is_empty()
+            || !s.released.is_empty() || s.stop_cancelled
             || !s.timers.is_empty() || !s.io_waits.is_empty() || !s.thread_waits.is_empty()
             || root.state != TaskState::Running || root.coro.is_some() || root.block.is_some()
-            || root.wake.is_some() || root.cancel != Cancel::None || root.shield != 0
-            || root.below.is_some() || root.timer_seq.is_some() || root.ending.is_some()
+            || root.wake.is_some() || root.below.is_some()
             || rt.heap.memory() != common::MemoryStrategy::MarkSweep
         {
             return Err("scheduler");
         }
         let (&scope_id, scope) = s.scopes.iter().next().ok_or("scope")?;
-        let &[id] = scope.children.as_slice() else { return Err("children") };
-        let rec = s.tasks.get(&id).ok_or("child")?;
-        let parked = self.parked_tasks.get(&id).ok_or("park")?;
-        if id == ROOT || rec.scope != scope_id || scope.owner != ROOT || scope.closed
-            || scope.failed.is_some() || scope.unfinished != 1 || rec.timer_seq.is_some()
-            || rec.ending.is_some() || parked.retry || parked.wait.is_some()
-            || [root, rec].iter().any(|r| !r.joiners.is_empty() || !r.inner.is_empty()
-                || r.notified_wait.is_some() || r.wait_published || r.mir_wait.is_some() || r.panic.is_some())
+        let children = scope.children.as_slice();
+        if children.len() > 1 || s.tasks.len() != children.len() + 1 || s.live != children.len()
+            || scope.unfinished != children.len() || scope.owner != ROOT || scope.closed || scope.failed.is_some()
+            || s.tasks.values().any(|r| r.timer_seq.is_some() || r.ending.is_some()
+                || !r.joiners.is_empty() || !r.inner.is_empty() || r.notified_wait.is_some()
+                || r.wait_published || r.mir_wait.is_some() || r.panic.is_some()
+                || r.cancel != Cancel::None || r.shield != 0)
         {
             return Err("overlap");
         }
+        let child = children.first().copied();
+        let bound = match attempt {
+            Some(a) => Some((a, a.bind(scope_id, child).ok_or("changed-scope")?)),
+            None => None,
+        };
+        let mut started = 0;
+        for &id in children {
+            let rec = s.tasks.get(&id).ok_or("child")?;
+            if id == ROOT || rec.scope != scope_id || rec.coro.is_none() { return Err("child") }
+            if rec.started {
+                let parked = self.parked_tasks.get(&id).ok_or("park")?;
+                if parked.retry || parked.wait.is_some() || parked.call.kind != PARK_BELOW {
+                    return Err("overlap");
+                }
+                started += 1;
+            }
+        }
+        if self.parked_tasks.len() != started { return Err("park") }
+
+        // A fully accounted runnable set (possibly empty) lends no
+        // blocked roots. Keep only the caller identity and a generation
+        // floor. A missing publication on a blocked child never qualifies.
+        if s.run_queue.iter().eq(children) && s.cond_waits.is_empty() {
+            if let Some((a, lease)) = bound
+                && children.iter().all(|id| {
+                    let r = &s.tasks[id];
+                    r.state == TaskState::Ready && r.block.is_none() && r.below.is_none()
+                        && match r.wake {
+                            Some(crate::task::Wake::Status(crate::task::STATUS_OK)) => r.started,
+                            None => !r.started,
+                            _ => false,
+                        }
+                })
+            {
+                // No other suspended or closing owner can accompany
+                // this retry. Do not recover words from a withdrawn edge.
+                let mut task = child.and_then(|id| s.tasks[&id].coro);
+                let mut generator = started != 0;
+                for o in rt.heap.objects() {
+                    let Object::Coroutine(gc) = o else { continue };
+                    if o.is_finalized() { return Err("claimed") }
+                    let addr = gc.as_ptr();
+                    if task.is_some_and(|t| t.as_ptr() == addr) {
+                        task = None;
+                    } else if generator && rt.heap.sole_close_registration(addr as u64)
+                        && self.waiting_child(addr as u64).is_some()
+                    {
+                        generator = false;
+                    } else {
+                        return Err("foreign");
+                    }
+                }
+                if task.is_none() && !generator {
+                    a.require_fresh(lease);
+                }
+            }
+            return Err("scheduler");
+        }
+        if !s.run_queue.is_empty() || started != 1 { return Err("scheduler") }
+        let id = child.ok_or("child")?;
+        let rec = &s.tasks[&id];
+        let parked = &self.parked_tasks[&id];
         let edge = rec.below.as_ref().ok_or("withdrawn")?;
         if s.cond_waits.len() != 1 || s.cond_waits.get(&edge.key).map(Vec::as_slice) != Some(&[id])
             || rec.block != Some(Block::Cond(edge.key))
@@ -2097,7 +2160,8 @@ impl Driver<'_> {
             return Err("registration");
         }
         let (generation, state) = parked.call.park_id(&entry, PARK_BELOW).ok_or("parent")?;
-        if generation != edge.generation || edge.child.1 == state
+        if bound.is_some_and(|(_, lease)| generation <= lease.after)
+            || generation != edge.generation || edge.child.1 == state
             || call.park_id(&body, PARK_WAIT) != Some(edge.child)
             || self.below_owner(id) != Some((generation, edge.child.0))
         {
@@ -2124,6 +2188,9 @@ impl Driver<'_> {
         out.try_reserve_exact(words).map_err(|_| "reservation")?;
         out.extend_from_slice(task);
         out.extend_from_slice(generator);
+        if let Some((a, lease)) = bound {
+            a.reconciled(lease);
+        }
         Ok((frames, words))
     }
 
@@ -2800,7 +2867,7 @@ impl GcHost for Driver<'_> {
                 {
                     return None;
                 }
-                let pair = self.wait_pair(depth, &mut words);
+                let pair = self.wait_pair(depth, &mut words, snapshot.attempt.as_ref());
                 if crate::roots::reporting() {
                     eprintln!("coil roots: parked reconciliation {pair:?}");
                 }

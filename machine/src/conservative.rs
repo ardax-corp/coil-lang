@@ -506,6 +506,41 @@ pub mod wasi {
         Compiled,
     }
 
+    // This is permission to make a new offer, never a sweep result.
+    #[derive(Clone, Copy)]
+    pub struct WaitLease {
+        scope: crate::task::ScopeId,
+        child: Option<crate::task::TaskId>,
+        pub(crate) after: u64,
+    }
+
+    pub(crate) struct Attempt {
+        prior: Option<WaitLease>,
+        result: std::rc::Rc<Cell<Option<WaitLease>>>,
+    }
+
+    impl Attempt {
+        pub(crate) fn bind(&self, scope: crate::task::ScopeId, child: Option<crate::task::TaskId>) -> Option<WaitLease> {
+            let mut lease = self.prior.unwrap_or(WaitLease { scope, child, after: 0 });
+            if lease.scope != scope || (lease.child.is_some() && lease.child != child) {
+                return None;
+            }
+            lease.child = child;
+            Some(lease)
+        }
+
+        pub(crate) fn require_fresh(&self, mut lease: WaitLease) {
+            // All parked invocations already issued, including nested
+            // generator calls, must be replaced. NEXT never wraps.
+            lease.after = lease.after.max(NEXT.get());
+            self.result.set(Some(lease));
+        }
+
+        pub(crate) fn reconciled(&self, lease: WaitLease) {
+            self.result.set(Some(lease));
+        }
+    }
+
     pub(crate) struct Snapshot {
         ctx: *mut NativeCtx,
         body: usize,
@@ -514,12 +549,19 @@ pub mod wasi {
         // The active closure stack alone. Never authorizes the general
         // generator, direct-wait or pressure paths.
         pub(crate) apply_depth: Option<usize>,
+        pub(crate) attempt: Option<Attempt>,
         pub(crate) trigger: Option<Pressure>,
         pub(crate) compiled_chain: bool,
     }
 
     // A scoped handoff from the running engine to run_call. The generation
     // belongs to exactly one invocation, even when resume reuses addresses.
+    enum PartialPark {
+        Worker(usize, u64),
+        MirLeaf { state: usize, pc: u32, key: u64, caller: u64 },
+        Wait { state: usize, pc: u32, key: u64, frames: usize, mir: bool },
+    }
+
     pub(crate) struct YieldRoots {
         generation: u64,
         ctx: usize,
@@ -529,6 +571,8 @@ pub mod wasi {
         pub(crate) wait_arg: Option<i64>,
         // Separate from direct yield and direct wait publications.
         inventory: Option<(u64, u64, usize)>,
+        // An incomplete chain is never returned by receive (state = 0).
+        partial: Option<PartialPark>,
         words: Vec<u64>,
     }
 
@@ -550,7 +594,7 @@ pub mod wasi {
         let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);
         let outer = OFFER.replace(Some(YieldRoots {
-            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, inventory: None, words: Vec::new(),
+            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, inventory: None, partial: None, words: Vec::new(),
         }));
         // Native entries cannot unwind through their extern C boundary.
         let out = invoke();
@@ -564,7 +608,7 @@ pub mod wasi {
     pub unsafe fn offer(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>) {
         let Some(mut r) = OFFER.take() else { return };
         if r.ctx != std::ptr::from_ref(ctx) as usize || r.body != ctx.entry_data as usize
-            || r.state != 0 || regs.len().saturating_add(scratch.len()) > WORDS
+            || r.partial.is_some() || r.state != 0 || regs.len().saturating_add(scratch.len()) > WORDS
         {
             return;
         }
@@ -585,13 +629,115 @@ pub mod wasi {
         let Some(mut r) = OFFER.take() else { return };
         if super::on() && frames != 0 && frames <= active_limit()
             && r.ctx == std::ptr::from_ref(ctx) as usize && r.body == ctx.entry_data as usize
-            && r.state == 0 && !ctx.parked.is_null()
+            && r.partial.is_none() && r.state == 0 && !ctx.parked.is_null()
             && matches!(ctx.park_kind, crate::native::PARK_WAIT | crate::native::PARK_BELOW)
             && let Some(copy) = super::copy_active(regs, scratch, active_limit())
         {
             r.state = ctx.parked as usize;
             r.inventory = Some((ctx.park_kind, operand, frames));
             r.words = copy;
+        }
+        OFFER.set(Some(r));
+    }
+
+    /// # Safety
+    /// A compiled worker parked at a typed resume, or its outer
+    /// zero-argument apply parked around exactly that worker. Copies
+    /// are tied to the current run_call generation, never to an address
+    /// alone. No intermediate state is a direct wait or a complete offer.
+    pub unsafe fn offer_below(ctx: &NativeCtx, words: &[u64], child: usize, handle: Option<u64>) {
+        let Some(mut r) = OFFER.take() else { return };
+        if r.ctx != std::ptr::from_ref(ctx) as usize || r.state != 0
+            || ctx.parked.is_null() || ctx.park_kind != crate::native::PARK_BELOW
+        {
+            return;
+        }
+        match (r.partial, handle) {
+            (None, Some(h)) if child == 0 && h != 0 && r.body != ctx.entry_data as usize => {
+                let Some(copy) = super::copy_active(words, &[], active_limit()) else { return };
+                r.words = copy;
+                r.partial = Some(PartialPark::Worker(ctx.parked as usize, h));
+            }
+            (Some(PartialPark::Worker(state, h)), None) if state == child && r.body == ctx.entry_data as usize
+                && state != ctx.parked as usize => {
+                let Some(copy) = super::copy_active(words, &r.words, active_limit()) else { return };
+                r.words = copy;
+                r.partial = None;
+                r.state = ctx.parked as usize;
+                r.inventory = Some((ctx.park_kind, h, 2));
+            }
+            _ => return,
+        }
+        OFFER.set(Some(r));
+    }
+
+    /// # Safety
+    /// The just-boxed MIR activation owns exactly the compiled condition
+    /// leaf offered under its live call record. Neither pointer is followed.
+    /// A compiled caller must still take this box before publication.
+    pub unsafe fn offer_mir_wait(
+        ctx: &NativeCtx, words: &[u64], pc: u32, record: u64, child: usize, target: u32, operand: u64,
+    ) {
+        let Some(mut r) = OFFER.take() else { return };
+        let Some(PartialPark::MirLeaf { state, pc: leaf, key, caller }) = r.partial.take() else { return };
+        if r.ctx != std::ptr::from_ref(ctx) as usize || r.state != 0 || ctx.parked.is_null()
+            || r.body == 0 || r.body == ctx.entry_data as usize || ctx.park_kind != crate::native::PARK_WAIT
+            || state != child || state == ctx.parked as usize || leaf != target || caller != record || key != operand
+            || words.is_empty() || r.words.len().checked_add(words.len()).is_none_or(|n| n > active_limit())
+            || r.words.try_reserve(words.len()).is_err()
+        {
+            return;
+        }
+        r.words.extend_from_slice(words);
+        r.partial = Some(PartialPark::Wait { state: ctx.parked as usize, pc, key, frames: 2, mir: true });
+        OFFER.set(Some(r));
+    }
+
+    /// # Safety
+    /// Each call supplies one freshly filled compiled park record, in
+    /// unwind order. The leaf has a typed condition key. Every subsequent
+    /// direct caller must own the exact previous record and name its body.
+    pub unsafe fn offer_wait_frame(
+        ctx: &NativeCtx, words: &[u64], pc: u32, child: usize, key: Option<u64>,
+        generator: bool, calls: impl FnOnce(u32, bool) -> bool,
+    ) {
+        let Some(mut r) = OFFER.take() else { return };
+        if r.ctx != std::ptr::from_ref(ctx) as usize || r.body == 0
+            || r.state != 0 || ctx.parked.is_null() || ctx.park_kind != crate::native::PARK_WAIT
+            || generator != (ctx.calls == 0)
+        {
+            return;
+        }
+        let state = ctx.parked as usize;
+        // A MIR direct call temporarily clears entry_data. A leaf
+        // alone cannot authorize a wait, even if its key matches.
+        if ctx.entry_data == 0 {
+            let Some(key) = key else { return };
+            if child != 0 || generator || r.partial.is_some() || words.is_empty() { return }
+            let Some(copy) = super::copy_active(words, &[], active_limit()) else { return };
+            r.words = copy;
+            r.partial = Some(PartialPark::MirLeaf { state, pc, key, caller: ctx.calls });
+            OFFER.set(Some(r));
+            return;
+        }
+        if r.body != ctx.entry_data as usize { return }
+        let (key, frames) = match (r.partial.take(), key) {
+            (None, Some(key)) if child == 0 && !generator => (key, 1),
+            (Some(PartialPark::Wait { state: prev, pc: target, key, frames, mir }), None)
+                if prev == child && prev != state && calls(target, mir) => (key, frames + 1),
+            _ => return,
+        };
+        if words.is_empty() || r.words.len().checked_add(words.len()).is_none_or(|n| n > active_limit())
+            || r.words.try_reserve(words.len()).is_err()
+        {
+            return;
+        }
+        r.words.extend_from_slice(words);
+        if generator {
+            r.state = state;
+            r.inventory = Some((ctx.park_kind, key, frames));
+        } else {
+            r.partial = Some(PartialPark::Wait { state, pc, key, frames, mir: false });
         }
         OFFER.set(Some(r));
     }
@@ -698,7 +844,7 @@ pub mod wasi {
         } else {
             (None, census_frames)
         };
-        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, apply_depth, trigger, compiled_chain, words }));
+        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, apply_depth, attempt: None, trigger, compiled_chain, words }));
         Some(Clear)
     }
 
@@ -717,6 +863,24 @@ pub mod wasi {
     pub unsafe fn publish_applied(ctx: *mut NativeCtx, body: usize, regs: &[u64], depth: usize, invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = install(ctx, body, regs, &[], Some(depth), None, Source::Applied);
         invoke()
+    }
+
+    /// # Safety
+    /// A synchronous, revalidated compiled prefix and its single MIR
+    /// closure, including all materialized arguments. Never authorize
+    /// another call from this copy, even if park addresses are reused.
+    pub unsafe fn publish_resolved(
+        ctx: *mut NativeCtx, main: usize, words: &[u64], depth: usize, prior: Option<WaitLease>, invoke: impl FnOnce() -> u64,
+    ) -> (u64, Option<WaitLease>) {
+        let Some(_guard) = install(ctx, main, words, &[], Some(depth), None, Source::Applied)
+            else { return (invoke(), None) };
+        let mut snap = ACTIVE.take().expect("freshly installed active snapshot");
+        let receipt = std::rc::Rc::new(Cell::new(None));
+        snap.attempt = Some(Attempt { prior, result: receipt.clone() });
+        snap.compiled_chain = true;
+        ACTIVE.set(Some(snap));
+        let result = invoke();
+        (result, receipt.get())
     }
 
     /// # Safety

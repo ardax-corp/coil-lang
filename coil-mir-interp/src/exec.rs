@@ -86,7 +86,9 @@ pub(crate) unsafe fn enter(
                     out
                 } else {
                     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-                    { act.mixed = mixed; }
+                    {
+                        act.mixed = mixed.or_else(|| crate::wasi_chain::Handoff::applied(&act, body, &*ctx));
+                    }
                     run::<false>(&raw mut act)
                 }
             }
@@ -245,11 +247,56 @@ unsafe fn parked_operand<'a>(
     None
 }
 
+// SAFETY: finish just boxed this activation. Its compiled callee
+// belongs to that box and the enclosing direct caller is still live.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+unsafe fn offer_mir_wait(a: &Activation, c: &NativeCtx, record: u64) {
+    let [frame] = a.frames.as_slice() else { return };
+    let Some(child) = &a.callee else { return };
+    if c.park_kind != rt::PARK_WAIT || record == 0 || c.calls == 0
+        || c.calls != a.site_record[0] || a.site_record[1] != rt::SITES_SCAN
+        || frame.body as u64 != c.entry_data || frame.base != 0 || !frame.homes.is_null()
+        || !std::ptr::eq(a.ctx, c) || c.park != 0 || c.bail != 0 || !c.resume.is_null()
+        || c.gen_homes != 0 || c.gen_mask != 0 || a.rerun || a.rerun_op || a.send.is_some()
+        || !a.locals.is_empty() || !a.scratch.is_empty() || a.mixed.is_some()
+        || frame.applied.is_some() || frame.parked_apply.is_some() || !native_ok() || crate::debug::active()
+        || !unsafe { c.pads.as_ref() }.is_some_and(Vec::is_empty)
+    {
+        return;
+    }
+    // SAFETY: the parked frame and its immutable program are live.
+    let b = unsafe { &*frame.body };
+    let f = &b.mir;
+    let [param] = f.params.as_slice() else { return };
+    if b.native.is_some() || b.refused || b.is_drop || f.opaque_words || f.home_base.is_some()
+        || ty_of(f, *param) != MirTy::HeapRef || f.ret_hi_ty.is_none() || !f.ret_more_tys.is_empty()
+        || f.types.len().checked_add(f.homes.len()) != Some(a.regs.len())
+    {
+        return;
+    }
+    let Some(MirInst::Call { target, args, dest_hi: None, dest_more, .. }) =
+        f.blocks.get(frame.block as usize).and_then(|block| block.insts.get(frame.ip as usize))
+        else { return };
+    let [arg] = args.as_slice() else { return };
+    let Some(leaf) = program(b).body_at(*target) else { return };
+    if !dest_more.is_empty() || ty_of(f, *arg) != MirTy::I64 || leaf.native.is_none()
+        || leaf.program != b.program || leaf.pc == u32::MAX || b.pc == u32::MAX
+    {
+        return;
+    }
+    let Some(&key) = a.regs.get(reg(*arg)) else { return };
+    // SAFETY: one complete activation, no unrecorded scratch or
+    // outstanding result. The leaf and wrapper remain separate proofs.
+    unsafe { machine::conservative::wasi::offer_mir_wait(c, &a.regs, b.pc, record, child.identity(), leaf.pc, key) }
+}
+
 /// The activation is done with this call: gone, or parked for the host to
 /// resume.
 unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
     // SAFETY: the activation of the call `ctx` belongs to.
     unsafe {
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        let record = (*ctx).calls;
         act.unlink();
         if act.parked {
             act.parked = false;
@@ -305,7 +352,9 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
                 && machine::conservative::on()
             {
                 let a = &(*parked).act;
-                if let Some(operand) = parked_operand(a, &*ctx, a.frames.iter()) {
+                if a.callee.is_some() {
+                    offer_mir_wait(a, &*ctx, record);
+                } else if let Some(operand) = parked_operand(a, &*ctx, a.frames.iter()) {
                     machine::conservative::wasi::offer_inventory(&*ctx, &a.regs, &a.scratch, a.frames.len(), operand);
                 }
             }
@@ -1165,7 +1214,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     };
                     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                     let ancestor = if offer.is_none() && !args.is_empty() && args.len() == cf.params.len()
-                        && dest_hi.is_none() && dest_more.is_empty() && machine::conservative::on()
+                        && dest_more.is_empty() && machine::conservative::on()
                     {
                         crate::wasi_chain::lend_ancestor(&*act, body, callee, &words)
                     } else { None };
@@ -1497,9 +1546,19 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let collecting = args.is_empty() && machine::conservative::on()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id));
                 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-                let w = if collecting && let Some(ticket) = (*act).mixed.take() {
-                    if let Some((main, words)) = ticket.snapshot(&*act, body, &*ctx) {
-                        machine::conservative::wasi::publish_mixed(ctx, main, &words, invoke)
+                let w = if collecting && let Some(mut ticket) = (*act).mixed.take() {
+                    if let Some((main, words, depth)) = ticket.snapshot(&*act, body, &*ctx) {
+                        if let Some(depth) = depth {
+                            let (w, lease) = machine::conservative::wasi::publish_resolved(
+                                ctx, main, &words, depth, ticket.wait_lease, invoke,
+                            );
+                            if let Some(lease) = lease && (*ctx).bail == 0 && (*ctx).park == 0 && ticket.renew(lease) {
+                                (*act).mixed = Some(ticket);
+                            }
+                            w
+                        } else {
+                            machine::conservative::wasi::publish_mixed(ctx, main, &words, invoke)
+                        }
                     } else {
                         invoke()
                     }

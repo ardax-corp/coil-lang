@@ -239,8 +239,12 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
             let compiled = refused.iter().all(Option::is_none);
             let poll = chain.poll.is_some() && compiled;
             for (c, b) in callees.iter_mut().zip(bodies) {
+                // An indirect target can resolve to MIR. Spill the
+                // direct prefix too, leaving validation to the resolver.
+                let apply = chain.apply.is_some() && (compiled
+                    || (chain.active_chain && !b.mir.opaque_words && b.mir.home_base.is_none()));
                 c.collects = emit::explicit_collect(&b.mir) || (poll && emit::has_loop(&b.mir))
-                    || (compiled && chain.apply.is_some() && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op|
+                    || (apply && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op|
                         matches!(op, compiler::native_mir::MirInst::CallIndirect { dicts: 0, pair: None, .. })));
             }
             loop {

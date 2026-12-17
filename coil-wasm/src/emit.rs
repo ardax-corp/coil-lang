@@ -1194,20 +1194,49 @@ impl<'a> Lower<'a> {
             self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
         }
         // Only after every local and home has reached the record.
-        // A wrapping call, yield-from or indirect wait has no certificate.
-        if let (Some(offer), Some(p)) = (self.env.offer_park, &self.park)
-            && words <= 512 && self.callees.iter().all(|c| c.func.is_some())
-        {
+        // Direct wait/yield certificates still require a fully compiled
+        // package. PARK_BELOW only describes a potential task segment.
+        if let (Some(offer), Some(p)) = (self.env.offer_park, &self.park) {
+            let direct = words <= 512 && self.callees.iter().all(|c| c.func.is_some());
             for (i, b) in self.f.blocks.iter().enumerate() {
                 let Some(&site) = p.site_of.get(&i) else { continue };
+                let mut nested_wait = false;
+                let mut wrapper = false;
                 let kind = match b.insts.first() {
-                    Some(MirInst::Yield { from: false, .. }) => machine::native::PARK_YIELD,
+                    Some(MirInst::ResumeCoro { handle, send: None, .. })
+                        if !self.f.opaque_words && ty_of(self.f, *handle) == MirTy::HeapRef => machine::native::PARK_BELOW,
+                    Some(MirInst::CallIndirect { args, dicts: 0, pair: None, .. })
+                        if args.is_empty() => machine::native::PARK_BELOW,
+                    Some(MirInst::Call { target, args, dest_hi, .. }) if self.by_label.get(target)
+                        .is_some_and(|&i| {
+                            let c = &self.callees[i];
+                            c.func.is_some() || (c.pc.is_some() && c.words == 2 && dest_hi.is_some()
+                                && c.params == 1 && args.len() == 1 && ty_of(self.f, args[0]) == MirTy::HeapRef)
+                        }) => {
+                        wrapper = true;
+                        machine::native::PARK_WAIT
+                    }
+                    Some(MirInst::Yield { from: false, .. }) if direct => machine::native::PARK_YIELD,
                     Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, .. })
-                        if self.f.params.len() == 1 && args.as_slice() == self.f.params.as_slice()
+                        if direct && self.f.params.len() == 1 && args.as_slice() == self.f.params.as_slice()
                             && ty_of(self.f, self.f.params[0]) == MirTy::I64 && !self.f.opaque_words => machine::native::PARK_WAIT,
+                    Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, .. })
+                        if args.len() == 1 && ty_of(self.f, args[0]) == MirTy::I64 && !self.f.opaque_words => {
+                        nested_wait = true;
+                        machine::native::PARK_WAIT
+                    }
                     _ => continue,
                 };
-                self.c.local_get(ps).i32_const(site as i32).raw(enc::I32_EQ).if_();
+                self.c.local_get(ps).i32_const(site as i32).raw(enc::I32_EQ);
+                // Older runners reject these offers because they have
+                // either a linked caller or an owned child record.
+                if nested_wait {
+                    self.c.local_get(0).i64_load(self.env.ctx_calls).i64_eqz().i32_eqz().raw(enc::I32_AND);
+                }
+                if wrapper {
+                    self.c.local_get(rec).i64_load(4 * 8).i64_eqz().i32_eqz().raw(enc::I32_AND);
+                }
+                self.c.if_();
                 self.c.local_get(0).local_get(rec).i32_const(pc as i32).i32_const(site as i32);
                 self.c.i32_const(kind as i32).call(offer).end();
             }
