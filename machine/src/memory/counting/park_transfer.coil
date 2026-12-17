@@ -1,0 +1,9 @@
+// A stop carries the frame's counts without retaining individual slots.
+// Only a yield with complete homes can lend that view to the collector.
+const PUBLISH = YIELDED & COMPLETE;
+
+const UNREGISTERED = REGISTERED ^ 1;
+
+const ARM = CLEANUP & UNREGISTERED;
+
+const PLAN = PUBLISH + 2 * ARM;
