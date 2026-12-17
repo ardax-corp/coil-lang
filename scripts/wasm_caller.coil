@@ -1,5 +1,5 @@
-// Both attempts reach the same leaf. Only the direct call from main
-// can publish the full chain. The earlier call must keep the weak alive.
+// Each frame keeps a different live object. The caller and the middle
+// frame do not pass their objects to the collecting function.
 use gc::{collect, weak, upgrade, Weak};
 use io::sync::println;
 use string::format;
@@ -27,20 +27,32 @@ fn read(Weak<Item> w) -> int {
 }
 
 #[inline(never)]
-fn sweep() -> int {
-    return collect();
+fn inner(int n) -> int {
+    let local = new Item(n, 2, 3, 4, 5);
+    let live = weak(local);
+    let dead = expired(23);
+    let freed = if collect() > 0 { 1 } else { 0 };
+    if read(live) != n || local.n != n {
+        panic "lost callee";
+    }
+    return freed * 100 + read(dead);
 }
 
 #[inline(never)]
-fn deeper() -> int {
-    return sweep() + 1;
+fn middle(int n) -> int {
+    let held = new Item(n, 2, 3, 4, 5);
+    let live = weak(held);
+    let result = inner(n + 1);
+    if read(live) != n || held.n != n {
+        panic "lost middle";
+    }
+    return result;
 }
 
 fn main() {
     let kept = new Item(11, 2, 3, 4, 5);
     let live = weak(kept);
-    let dead = expired(23);
-    let first = deeper();
-    let freed = if sweep() > 0 { 1 } else { 0 };
-    let _ = println(format("%i %i %i %i %i", first, freed, read(live), read(dead), kept.n));
+    let first = middle(41);
+    let second = inner(51);
+    let _ = println(format("%i %i %i %i", first, second, read(live), kept.n));
 }

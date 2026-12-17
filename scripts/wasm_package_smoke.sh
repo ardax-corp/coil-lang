@@ -32,15 +32,14 @@ cd "$work"
 for mode in interp compiled; do
   codegen=0
   [[ $mode == compiled ]] && codegen=1
-  # Both nested calls retain. Only the outermost main
-  # publishes its words. A truncated publication must retain both items.
+  # Recursive main retains. A direct callee and main can each collect.
   out="roots.$mode"
   COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
     --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
     -o "$out.wasm" "$root/scripts/wasm_roots.coil" 2> "$out.package.log" || {
       cat "$out.package.log" >&2; exit 1
     }
-  retained='1 0 11 23 11 37'
+  retained='0 0 11 23 11 37'
   if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
   fi
@@ -61,10 +60,10 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
   fi
-  [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '1 1 11 0 11' ]]
-  [[ $(grep -c "^coil roots: wasi $mode caller words=" "$out.trace") == 1 ]]
-  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 1 ]]
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '1 0 11 23 11' ]]
+  [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '100 100 11 11' ]]
+  [[ $(grep -c "^coil roots: wasi $mode chain frames=3 " "$out.trace") == 1 ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 2 ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11' ]]
   echo "ok   caller ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the

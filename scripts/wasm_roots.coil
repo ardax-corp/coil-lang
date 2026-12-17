@@ -1,5 +1,5 @@
 // The five-field shape uses the allocation helper in both engines.
-// Print nested collect + 1, direct sweep progress, two weak upgrades,
+// Print nested sweep progress, direct sweep progress, two weak upgrades,
 // a live local and a static reachable only through the runtime snapshot.
 use gc::{collect, weak, upgrade, Weak};
 use io::sync::println;
@@ -32,7 +32,7 @@ static let saved: Option<Item> = None;
 #[inline(never)]
 fn nested() -> int {
     saved = Some(new Item(37, 2, 3, 4, 5));
-    return collect() + 1;
+    return if collect() > 0 { 1 } else { 0 };
 }
 
 static let entered: bool = false;
@@ -50,9 +50,11 @@ fn main() {
     let kept = new Item(11, 2, 3, 4, 5);
     let live = weak(kept);
     let dead = expired(23);
-    let first = nested();
     main();
+    let first = nested();
+    let later = expired(29);
     let freed = if collect() > 0 { 1 } else { 0 };
+    if read(later) != 0 && freed != 0 { panic "second sweep missed garbage"; }
     let held = match saved { Some(v) => v.n, None => 0, };
     let _ = println(format("%i %i %i %i %i %i", first, freed, read(live), read(dead), kept.n, held));
 }
