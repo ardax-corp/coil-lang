@@ -2790,19 +2790,16 @@ pub unsafe extern "C" fn coil_native_string(ctx: *mut NativeCtx, idx: u64) -> u6
         return unsafe { bail(ctx) };
     };
     let data = unsafe { &*c.strings.add(idx as usize) };
-    // A heap that shares objects takes the frozen arena's copy, which any
-    // thread names in place (B3.2).
-    if heap.shares_objects() {
-        let handle = common::Value::from(crate::frozen::program_string(data).addr());
-        unsafe { *c.string_cache.add(idx as usize) = handle };
-        return handle.bits();
-    }
-    let s = heap.intern_program_string(data);
-    let handle = common::Value::from(s.as_ptr() as *mut u8 as u64);
-    // No collection runs during native code, so the cache entry stays
-    // valid until the runtime's next sweep clears it, as after `STRING`.
+    #[cfg(feature = "string-audit")]
+    eprintln!("cache-policy miss");
+    let (obj, local) = heap.intern_program_string(data);
+    let handle = common::Value::from(obj.addr());
     unsafe { *c.string_cache.add(idx as usize) = handle };
-    unsafe { note_alloc(ctx, heap) };
+    if local {
+        unsafe { note_alloc(ctx, heap) };
+    }
+    #[cfg(feature = "string-audit")]
+    eprintln!("cache-policy cached {}", if local { "local" } else { "frozen" });
     handle.bits()
 }
 

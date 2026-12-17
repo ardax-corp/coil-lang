@@ -108,6 +108,8 @@ pub fn program_string(data: &str) -> crate::memory::Object {
     heap.promote_young();
     obj.rc_set_immortal();
     obj.set_shared();
+    #[cfg(feature = "string-audit")]
+    eprintln!("cache-policy published");
     obj
 }
 

@@ -16,3 +16,9 @@ const PLAN = HIT + MISS * FRESH;
 // A local program cache must outlive counting and tracing collection.
 // The shared frozen arena owns its constants separately.
 const PIN = COUNTED | TRACED;
+
+// A heap publishing objects to peers cannot own a cached constant that
+// may outlive that heap. Route it to the process-wide frozen arena (2).
+const LOCAL_CACHE = 1 - SHARING;
+
+const CACHE = SHARING * 2 + LOCAL_CACHE * PIN;

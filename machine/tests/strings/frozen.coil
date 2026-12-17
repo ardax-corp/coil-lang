@@ -1,0 +1,14 @@
+use thread::{spawn, join, Shared};
+use io::sync::println;
+
+fn read(int i) -> string {
+    return "worker-immutable-unicode-prefix-界" + i.show();
+}
+
+fn main() {
+    let h = spawn(read, 7).ok() ?? panic "spawn";
+    let received = join(h).ok() ?? panic "join";
+    let held = Shared::new(received);
+    let _ = println(held.get() + "✓");
+    let _ = println(held.get());
+}

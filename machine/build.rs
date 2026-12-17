@@ -197,15 +197,15 @@ fn string_intern() {
         let bit = |k: usize| ((i >> k) & 1) as i64;
         let facts = [
             ("HIT", bit(0)), ("MANAGED", bit(1)), ("YOUNG", bit(2)), ("FOREIGN", bit(3)),
-            ("COUNTED", bit(4)), ("TRACED", bit(5)),
+            ("COUNTED", bit(4)), ("TRACED", bit(5)), ("SHARING", bit(6)),
         ];
         compiler::bootstrap_int_constant(src, &facts, name).expect("fold Coil intern policy")
     };
     let mut plans = [0u8; 16];
-    let mut pins = [0u8; 4];
-    for i in 0..64 {
+    let mut cache = [0u8; 8];
+    for i in 0..128 {
         let plan = fold(i, "PLAN");
-        let pin = fold(i, "PIN");
+        let target = fold(i, "CACHE");
         let request = i & 15;
         let mode = i >> 4;
         // Never replace a live identity or link foreign/nursery storage.
@@ -215,13 +215,20 @@ fn string_intern() {
             3 => request == 2,
             _ => false,
         });
-        assert!(pin == 1 || (pin == 0 && mode == 0));
+        // A raw cache word must survive every collection and every
+        // receiving thread. Never publish a thread-local pointer.
+        assert!(match target {
+            0 => mode == 0,
+            1 => mode < 4,
+            2 => mode >= 4,
+            _ => false,
+        });
         if mode == 0 { plans[request] = plan as u8; }
-        if request == 0 { pins[mode] = pin as u8; }
+        if request == 0 { cache[mode] = target as u8; }
         assert_eq!(plans[request], plan as u8);
-        assert_eq!(pins[mode], pin as u8);
+        assert_eq!(cache[mode], target as u8);
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("string_intern.bin"), plans).unwrap();
-    std::fs::write(out.join("string_pin.bin"), pins).unwrap();
+    std::fs::write(out.join("string_cache.bin"), cache).unwrap();
 }
