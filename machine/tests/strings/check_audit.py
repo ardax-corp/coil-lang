@@ -18,6 +18,10 @@ def check(mode, path):
             raise SystemExit(f"missing {event}")
     if mode == "rc" and not events["str-policy retain 1"]:
         raise SystemExit("exclusive RC view did not compact in place")
+    if mode == "rc" and not events["str-policy release 0 3"]:
+        raise SystemExit("no ordinary counted string reached the Coil release schedule")
+    if mode != "rc" and any(row.startswith("str-policy release ") for row in events):
+        raise SystemExit("unexpected counted release of an uncounted string")
     for phase, log in (("startup", before), ("program", body), ("shutdown", after)):
         rows = [s for s in log.splitlines() if s.startswith("str-policy ")]
         storage = sum(s.startswith("str-policy storage ") for s in rows)

@@ -1,7 +1,7 @@
 # String backing policy
 
 This slice covers representation, growth after concatenation and compaction of
-kept views. It is independent of the format parser and scalar renderer.
+kept views, and counted string disposal. It is independent of the format parser and scalar renderer.
 The policy is private to the machine build. It changes neither the public
 string API nor the MIR archive or host native IDs.
 
@@ -56,11 +56,16 @@ include the following.
 - `Heap::intern_ref` chooses a copy for young or cross-heap strings.
   `promote_young` ages nursery objects in place. Generic generation,
   tracing, root handling and weak or intern table cleanup remain separate.
-- `counting/rc.rs` still contains `rc_free_young_string` and
-  `rc_free_plain_string` shortcuts. These bypass the ordinary release
-  decision. String object disposal and shared-buffer final release have
-  separate host implementations. The backing audit does not count object
-  release decisions or prove equivalence of those shortcuts.
+- `counting/string_release.coil` computes an eight-row schedule for the
+  counted string path. A live count selects no action. A terminal schedule
+  clears weak targets, unlinks the interned key if its identity still
+  matches and finally frees the slot. The build validates every row before
+  linking. Already authorized disposal, including cycle cleanup, uses the
+  terminal row without changing the collector's eligibility decision.
+  The young inline shortcut still tests header facts and recycles a slot in
+  Rust. It requires the terminal-only row at compile time and has its own
+  audit event. Native inline sites can also skip the host call. These sites
+  are not included in dynamic table lookup totals.
 - `rawbuf.rs` still supports global backing when a pool is unavailable.
   Native layout probes construct real temporary strings before user code
   starts. Include the startup counts in any migration report.
@@ -80,3 +85,18 @@ mode in place of rc. Check successful exit and compare stdout against the
 checkpoint. The script requires live decode, view, claim, growth and
 retention events and rejects global backing inside the two markers.
 Count startup and shutdown separately. Disable auditing for timings.
+
+For the counted last owner, run `machine/tests/strings/last_owner.coil` in
+RC mode. The weak upgrade prints `false` after the helper returns. The
+audit must show one `str-policy release 2 13` between markers. The two
+numbers encode the weak-only state and clear-then-retire plan. The
+`string_release_keeps_live_owners_then_clears_weak_and_intern_entries`
+machine test covers all eight states, including a live interned key and
+the weak-plus-interned schedule. Native layout probe allocations before
+the markers remain separate from runtime routes.
+
+`machine/tests/strings/batch.coil` separately releases 64 inline words as a
+group. Its `inline-release` events are host shortcut executions with a
+build-time plan constraint. Count those separately from `release` events,
+which use the counted string schedule. Neither count includes native code
+that disposes inline values without entering the machine.
