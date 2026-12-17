@@ -430,7 +430,7 @@ fn rpo(func: &MirFunc) -> Vec<BlockId> {
         }
         seen[i] = true;
         if let Some(term) = &func.block(b).term {
-            for s in term.succs() {
+            for s in term.successors() {
                 dfs(func, s, seen, post);
             }
         }

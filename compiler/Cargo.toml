@@ -8,6 +8,7 @@ default = []
 dissect = []
 
 [dependencies]
+smallvec = "1"
 rustc-hash = "2"
 common = { path = "../common" }
 parser = { path = "../parser" }

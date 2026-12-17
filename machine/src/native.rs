@@ -1612,8 +1612,8 @@ fn lane_box_wide(heap: &mut crate::memory::Heap, words: &[common::Value], mask: 
         use crate::memory::{ObjEnum, Object};
         let n = nest[at.0];
         at.0 += 1;
-        let mut items = Vec::with_capacity(usize::from(n));
-        let mut kinds = Vec::with_capacity(usize::from(n));
+        let mut items = smallvec::SmallVec::<[common::Value; common::PACKED_KIND_WORDS]>::new();
+        let mut kinds = smallvec::SmallVec::<[u8; common::PACKED_KIND_WORDS]>::new();
         for _ in 0..n {
             if nest[at.0] != 0 {
                 items.push(build(heap, words, mask, nest, at));
@@ -1634,7 +1634,7 @@ fn lane_box_wide(heap: &mut crate::memory::Heap, words: &[common::Value], mask: 
 
 /// The leaves of a boxed wide element `word` (its tuple, nested as `nest`
 /// says) into `out`; `false` if it is not such a tuple.
-fn lane_unbox_wide(word: common::Value, nest: &[u8], at: &mut usize, out: &mut Vec<u64>) -> bool {
+fn lane_unbox_wide(word: common::Value, nest: &[u8], at: &mut usize, out: &mut smallvec::SmallVec<[u64; common::PACKED_KIND_WORDS]>) -> bool {
     let n = usize::from(nest[*at]);
     *at += 1;
     let Some(crate::memory::Object::Enum(t)) = object(word.bits()) else {
@@ -1748,7 +1748,7 @@ pub unsafe extern "C" fn coil_native_lane_index_wide(ctx: *mut NativeCtx, addr: 
     let Some(nest) = common::lane_nest_unpack(nest_lo, nest_hi, k) else {
         return unsafe { bail(ctx) };
     };
-    let mut leaves = Vec::with_capacity(k);
+    let mut leaves = smallvec::SmallVec::new();
     if !lane_unbox_wide(boxed, &nest, &mut 0, &mut leaves) || leaves.len() != k {
         return unsafe { bail(ctx) };
     }
