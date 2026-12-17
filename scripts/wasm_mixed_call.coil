@@ -45,7 +45,11 @@ fn main() {
     let _ = set_auto_collect(false);
     let owner = new Item(71, 2, 3, 4, 5);
     let w = weak(owner);
-    let dead = expired(23);
-    let answer = probe(new Item(41, 2, 3, 4, 5));
-    let _ = println(format("%i %i %i %i", answer, read(w), owner.n, read(dead)));
+    let i = 0;
+    while i < 2 {
+        let dead = expired(23 + i);
+        let answer = probe(new Item(41 + i, 2, 3, 4, 5));
+        let _ = println(format("%i %i %i %i", answer, read(w), owner.n, read(dead)));
+        i += 1;
+    }
 }

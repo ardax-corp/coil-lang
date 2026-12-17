@@ -358,13 +358,13 @@ for mode in interp compiled; do
       cat "$out.package.log" >&2; exit 1
     }
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
-  [[ $actual == $'1 11 11 41\n167 71 71 0' ]]
-  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 1 ]]
+  [[ $actual == $'1 11 11 41\n167 71 71 0\n1 11 11 42\n171 71 71 0' ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 2 ]]
   if [[ $mode == compiled ]]; then
     grep -q '^note: `probe` runs on the interpreter:' "$out.package.log"
-    [[ $(grep -c '^coil roots: wasi mixed ' "$out.trace") == 1 ]]
+    [[ $(awk '/^coil roots: wasi mixed / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
   fi
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'0 11 11 41\n167 71 71 23' ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'0 11 11 41\n167 71 71 23\n0 11 11 42\n171 71 71 24' ]]
   echo "ok   mixed_call ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the
