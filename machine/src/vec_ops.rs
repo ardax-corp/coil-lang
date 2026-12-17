@@ -242,6 +242,10 @@ pub fn host_vec_extend_range(heap: &mut Heap, args: &[Value]) -> Value {
         if lo > hi || hi > inp.as_ref().len() {
             return Value::from(from);
         }
+        if heap.rc_copy_uniform_words(out, inp, lo, hi).is_some() {
+            heap.account_array(out.as_mut());
+            return Value::from(to);
+        }
         out.as_mut().extend_from(inp.as_ref(), lo, hi);
     } else if let Some(s) = heap.str_at(src) {
         match s.as_ref().data.as_bytes().get(lo..hi) {

@@ -494,6 +494,28 @@ impl Heap {
         }
     }
 
+    /// Reduce a uniform range of live pointer words to one counted fill.
+    /// Distinct arrays own separate buffers. No source borrow crosses growth.
+    pub(crate) fn rc_copy_uniform_words(&self, dst: Gc<ObjArray>, src: Gc<ObjArray>, lo: usize, hi: usize) -> Option<()> {
+        let source = src.as_ref();
+        if source.elem_kind() != common::WORD_POINTER || dst.as_ref().elem_kind() != common::WORD_POINTER
+            || !self.rc_frees() || self.counting.resources_only || src.as_ptr() == dst.as_ptr()
+            || !TaggedTransfer::local(self, Object::Array(src))
+        {
+            return None;
+        }
+        let range = source.words()?.get(lo..hi)?;
+        let (&value, rest) = range.split_first()?;
+        // Compare full words, including niche bits. Sample the far end
+        // before scanning a potentially long repeated prefix.
+        if rest.last() != Some(&value) || (value.heap_addr() & !1) == Object::Array(src).addr()
+            || !rest.iter().all(|&v| v == value)
+        {
+            return None;
+        }
+        self.rc_fill_words(dst, value, range.len())
+    }
+
     /// Append copies of one live pointer into existing word storage.
     /// None leaves the counts, storage and length untouched for host_vec_fill.
     pub(crate) fn rc_fill_words(&self, mut array: Gc<ObjArray>, value: Value, n: usize) -> Option<()> {
@@ -1945,6 +1967,83 @@ mod tests {
         // A count at zero stays there.
         assert!(!a.rc_dec());
         assert_eq!(a.rc_count(), 0);
+    }
+
+    #[test]
+    fn uniform_range_acquires_only_the_copied_suffix() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("row"), Object::String);
+        s.rc_inc();
+        let word = Value::from(s.addr());
+        let tagged = Value::from(s.addr() | 1);
+        let mut rows = vec![tagged; 34];
+        rows[0] = word;
+        rows[33] = word;
+        let (src, input) = heap.alloc(ObjArray::new(rows).of_kind(common::WORD_POINTER), Object::Array);
+        src.rc_inc();
+        let mut rows = ObjArray::with_capacity(33).of_kind(common::WORD_POINTER);
+        rows.push(word);
+        let (dst, mut output) = heap.alloc(rows, Object::Array);
+        dst.rc_inc();
+        let initial = output.as_ref().capacity();
+        assert_eq!(s.rc_count(), 36);
+        assert_eq!(heap.rc_copy_uniform_words(output, input, 1, 33), Some(()));
+        assert_eq!(output.as_ref().capacity(), initial);
+        assert_eq!(s.rc_count(), 68);
+        let (a, b) = (Value::from(dst.addr()), Value::from(src.addr()));
+        let args = [a, b, Value::from(1i64), Value::from(33i64)];
+        assert_eq!(crate::vec_ops::host_vec_extend_range(&mut heap, &args).as_int(), 33);
+        assert_eq!(output.as_mut().take_resize(), None);
+        assert_eq!(s.rc_count(), 100);
+        let words = output.as_ref().words().unwrap();
+        assert_eq!(words[0], word);
+        assert_eq!(words[1..], [tagged; 64]);
+        assert_eq!(input.as_ref().len(), 34);
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_drop(b);
+        assert_eq!(s.rc_count(), 66);
+        heap.rc_drop(a);
+        assert_eq!(s.rc_count(), 1);
+        heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn uniform_range_refuses_aliases_mixed_words_and_shared_sources_before_growth() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("row"), Object::String);
+        s.rc_inc();
+        let word = Value::from(s.addr());
+        let tagged = Value::from(s.addr() | 1);
+        let rows = ObjArray::new(vec![word, tagged, word, word]).of_kind(common::WORD_POINTER);
+        let (src, input) = heap.alloc(rows, Object::Array);
+        src.rc_inc();
+        let (dst, output) = heap.alloc(ObjArray::with_capacity(0).of_kind(common::WORD_POINTER), Object::Array);
+        dst.rc_inc();
+        let b = Value::from(src.addr());
+        for (lo, hi) in [(0, 3), (1, 1), (3, 5), (3, 2)] {
+            assert_eq!(heap.rc_copy_uniform_words(output, input, lo, hi), None);
+        }
+        assert_eq!(heap.rc_copy_uniform_words(input, input, 2, 4), None);
+        let args = [b, b, Value::from(2i64), Value::from(4i64)];
+        assert_eq!(crate::vec_ops::host_vec_extend_range(&mut heap, &args).as_int(), 2);
+        s.rc_set_count(COUNT_IMMORTAL - 3);
+        assert_eq!(heap.rc_copy_uniform_words(output, input, 2, 4), None);
+        assert_eq!(s.rc_count(), COUNT_IMMORTAL - 3);
+        s.rc_set_count(5);
+        heap.publish_for_threads();
+        src.set_xheap();
+        heap.xlive_add(1);
+        assert_eq!(heap.rc_copy_uniform_words(output, input, 2, 4), None);
+        assert_eq!(input.as_ref().words().unwrap(), [word, tagged, word, word]);
+        assert_eq!(output.as_ref().capacity(), 0);
+        assert_eq!(s.rc_count(), 5);
+        heap.rc_drop(b);
+        heap.rc_drop(Value::from(dst.addr()));
+        heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
     }
 
     #[test]
