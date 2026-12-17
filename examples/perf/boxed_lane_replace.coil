@@ -1,0 +1,26 @@
+// A generic read materializes one-word boxes before repeated lane stores.
+// Include reclamation of displaced variants. Run with --fold-calls off.
+use io::sync::print;
+use string::format;
+
+#[inline(never)]
+fn first<T>(Vec<T> xs) -> T {
+    return xs[0];
+}
+
+fn main() {
+    let xs: Vec<Option<int>> = [Some(1), Some(2)];
+    let seed = first(xs);
+    let i = 0;
+    while i < 1000000 {
+        xs[i % 2] = Some(i);
+        i += 1;
+    }
+    let n = match xs[1] {
+        Some(v) => v,
+        None => 0,
+    };
+    if seed == Some(1) {
+        let _ = print(format("%i", n));
+    }
+}

@@ -1,0 +1,33 @@
+use tests::assert;
+use string::format;
+use gc::collect;
+
+#[inline(never)]
+fn first<T>(Vec<T> items) -> T {
+    return items[0];
+}
+
+test("replacing a boxed lane keeps held values and shared payloads alive") {
+    let s = format("item-%i", 42);
+    let items: Vec<Result<int, string>> = [Err(s), Ok(3)];
+    let held = first(items);
+    items[0] = Err(s);
+    items[1] = Err(s);
+    items[0] = Ok(9);
+    collect();
+    assert!(held == Err("item-42"));
+    assert!(items[0] == Ok(9) && items[1] == Err("item-42"));
+    items[1] = Ok(4);
+    collect();
+    assert!(held == Err("item-42") && items[1] == Ok(4));
+}
+
+test("boxed options cross shared unit variants and fresh payloads") {
+    let xs: Vec<Option<int>> = [Some(1), None];
+    let held = first(xs);
+    xs[0] = Some(7);
+    xs[1] = Some(8);
+    xs[0] = None;
+    collect();
+    assert!(held == Some(1) && xs[0] == None && xs[1] == Some(8));
+}
