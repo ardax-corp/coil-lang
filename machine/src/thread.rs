@@ -3595,6 +3595,62 @@ mod tests {
     }
 
     #[test]
+    fn fork_product_keeps_nested_string_vector_owners_until_last_release() {
+        for width in [3, 5, common::PACKED_KIND_WORDS] {
+            let mut source = Heap::default();
+            source.set_memory(common::MemoryStrategy::Counting);
+            source.publish_for_threads();
+            let live = source.live_object_count();
+            let (s, _) = source.alloc(crate::memory::ObjString::from("alias"), Object::String);
+            let text = Value::from(s.addr());
+            let data = ObjArray::new(vec![text; 17]).of_kind(common::WORD_POINTER);
+            let (a, _) = source.alloc(data, Object::Array);
+            let mut values = vec![Value::from(7i64); width];
+            let mut kinds = vec![common::WORD_SCALAR; width];
+            for i in [0, width - 1] {
+                values[i] = Value::from(a.addr());
+                kinds[i] = common::WORD_POINTER;
+            }
+            let tuple = ObjEnum::tuple(&values, common::pack_word_kinds(kinds));
+            let (root, _) = source.alloc(tuple, Object::Enum);
+            let v = Value::from(root.addr());
+            source.rc_retain(v);
+            let writable = copy_statics_out(&source, &[v.bits()], &[common::WORD_POINTER], false);
+            assert!(matches!(&writable[0], Some(SpawnArg::Value(_))));
+            drop(writable);
+            let mut args = copy_statics_out(&source, &[v.bits(); 3], &[common::WORD_POINTER; 3], true);
+            drop(args.pop());
+            source.rc_drop(v);
+            let words = [root.addr(), a.addr(), s.addr()];
+            let returned = std::thread::spawn(move || {
+                let mut rt = crate::runtime::Runtime::new();
+                rt.statics = vec![Value::default(); 2];
+                let heap = rt.heap.owned_mut();
+                heap.set_memory(common::MemoryStrategy::Counting);
+                heap.publish_for_threads();
+                let counts = |h: &Heap| words.map(|w| h.rc_object(Value::from(w)).unwrap().rc_count());
+                for (slot, arg) in rt.statics.iter_mut().zip(args) {
+                    install_worker_static(heap, slot, arg.unwrap());
+                    assert_eq!(slot.bits(), words[0]);
+                    assert_eq!(counts(heap), [2, 2, 17]);
+                }
+                assert!(!heap.carry_read_owner(words[0], true));
+                heap.rc_release_pending();
+                assert_eq!(counts(heap), [2, 2, 17]);
+                let returned = value_to_portable(heap, Value::from(words[2])).unwrap();
+                rt.reset_isolate();
+                returned
+            }).join().unwrap();
+            assert_eq!(source.drain_remote_frees(), 2);
+            assert_eq!(source.live_object_count(), live + 1);
+            assert_eq!(s.rc_count(), 1);
+            drop(returned);
+            source.drain_remote_frees();
+            assert_eq!(source.live_object_count(), live);
+        }
+    }
+
+    #[test]
     fn read_static_products_keep_repeated_string_edges_until_source_retirement() {
         for width in [3, 5, common::PACKED_KIND_WORDS] {
             let mut source = Heap::default();

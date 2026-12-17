@@ -313,8 +313,12 @@ each other's objects instead of copying them. In place so far:
   For a tuple the published object must be shared and unpinned, have
   the product tag and a zero finalizer key, and store three to sixteen
   words. Each word must have an explicit scalar stamp or a pointer
-  stamp resolving to a string under the same checks as a read-only
-  vector. The tuple keeps every string occurrence, including aliases.
+  stamp resolving to a string or a same-heap string vector. Check each
+  current vector slot with the same string proof as a top-level vector.
+  Only the tuple count moves into each worker slot. The tuple owns each
+  occurrence of a vector or string, including aliases. A vector owns
+  its buffer and each string slot until retirement. This check stops
+  at one vector level. Other nested arrays keep decode and retain.
   The first four words fit inline. Wider tuples own their spill buffer. The
   transport count keeps the tuple and that buffer alive together.
   Only the source heap retires the buffer after the last owner goes.

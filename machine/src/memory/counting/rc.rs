@@ -2013,7 +2013,7 @@ impl Heap {
                 {
                     return false;
                 }
-                // A tuple owns each stamped string occurrence just as a
+                // A tuple owns each stamped pointer occurrence just as a
                 // read-only vector does. Do not inspect scalar bits as edges.
                 let mut home = None;
                 for (i, &value) in payload.as_slice().iter().enumerate() {
@@ -2021,7 +2021,7 @@ impl Heap {
                         common::WORD_SCALAR => continue,
                         common::WORD_POINTER => {
                             let owner = home.get_or_insert_with(|| crate::memory::published_owner(o.addr()));
-                            if !owner.is_some_and(|id| self.fork_string_edge(id, value)) {
+                            if !owner.is_some_and(|id| self.fork_product_edge(id, value)) {
                                 return false;
                             }
                         }
@@ -2042,6 +2042,22 @@ impl Heap {
             _ => return false,
         }
         TaggedTransfer::steps(true, true, o.addr() == word) & 4 != 0
+    }
+
+    // Only the tuple count moves. Its read-only transport pins each
+    // array and its buffer, but an earlier sharing mark does not certify
+    // today's elements. Check exactly one array level, never recurse.
+    fn fork_product_edge(&self, home: crate::memory::HeapId, word: Value) -> bool {
+        if self.fork_string_edge(home, word) {
+            return true;
+        }
+        if crate::memory::published_owner(word.bits()) != Some(home) {
+            return false;
+        }
+        let Some(child @ Object::Array(a)) = self.rc_object(word) else { return false };
+        child.addr() == word.bits() && child.is_xheap() && child.is_shared()
+            && !child.is_pinned() && !child.is_traced() && (1..COUNT_IMMORTAL - 1).contains(&child.rc_count())
+            && self.fork_string_edges(child.addr(), a.as_ref())
     }
 
     // The SharedWord pins the read-only array during this check.
