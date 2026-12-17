@@ -272,8 +272,15 @@ census must account for the same distinct children within the frame and
 word budgets. Notification, cancellation, retry, nested waits and a mix
 of generators and tasks prevent collection.
 
-A fully compiled application can publish a direct yield or direct
-condition wait for explicit collection in the outermost main. The emitter
+With exactly two children, one may instead be blocked directly in
+`task_join` on its condition-blocked sibling. The parked argument and
+scheduler operation must match, including the kind of wait. The sibling
+must list exactly that joiner. An already delivered status or a stale
+join list prevents collection. This tracing proof does not grant
+Counting ownership of the suspended frame.
+
+A fully compiled application can publish a direct yield, condition
+wait or supported sibling join for explicit collection in the outermost main. The emitter
 calls the optional `coil_wasi_offer_park_v1` only after writing the completed
 park record. The runtime checks the current call, site, record size and
 kind before copying the words. A wait requires the single integer parameter
@@ -310,7 +317,7 @@ caller links. It combines the caller copies and the current back-edge spill
 only after validating the chain and the combined word limit. A missing
 generation cannot authorize a sole-main poll. The driver can include a
 complete set of suspended generator records or directly blocked
-condition waiters. It checks the same generations and word bounds as for
+waiters under the same condition and sibling-join rules. It checks the same generations and word bounds as for
 explicit collection. A notified waiter, a missing owner or a heap edge
 that could schedule a coroutine close prevents this pressure sweep.
 Pending task releases and other cleanup that could reenter the driver
