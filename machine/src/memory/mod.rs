@@ -13,7 +13,7 @@ pub use heap::*;
 pub use orphans::{adopt_orphan, let_go_of_heap, reap_orphans};
 pub use slab::{Bump, HeapId, FREE_LINK, published_may_contain, published_owner, orphans_due, published_span, remote_free};
 pub use strbuf::{SLICEABLE_MIN, StrData};
-pub(crate) use strbuf::shared_layout;
+pub(crate) use strbuf::{shared_layout, Retention};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 

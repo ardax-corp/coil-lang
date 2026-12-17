@@ -10,9 +10,10 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 }
 
 // Shared by the native linker and the wasm function and symbol lists.
-const PRIVATE_PLANS: [&str; 2] = ["spill_plan", "vector_release"];
+const PRIVATE_PLANS: [&str; 4] = ["spill_plan", "vector_release", "string_growth", "string_retention"];
 
 fn main() {
+    string_classes();
     tagged_transfers();
     park_transfers();
     println!("cargo:rerun-if-changed=build.rs");
@@ -21,6 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
     println!("cargo:rerun-if-changed=src/memory/counting/spill.coil");
+    println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
     let bodies = std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(|| {
@@ -32,7 +34,7 @@ fn main() {
                 path == "<coil>/mem_slab.coil" || path.ends_with("<input>.coil")
             })));
             pipeline
-                .compile_src(include_str!("src/memory/counting/spill.coil"))
+                .compile_src(concat!(include_str!("src/memory/counting/spill.coil"), "\n", include_str!("src/memory/string_storage.coil")))
                 .expect("compile bootstrap slab");
             native_mir::take_native_capture()
         })
@@ -53,7 +55,7 @@ fn main() {
     let plans = PRIVATE_PLANS.map(|name| {
         let suffix = format!("::{name}");
         let f = bodies.iter().find(|b| b.name == name || b.name.ends_with(&suffix))
-            .unwrap_or_else(|| panic!("missing Counting planner {name}"));
+            .unwrap_or_else(|| panic!("missing bootstrap planner {name}"));
         assert_eq!(f.mir.params.len(), 2);
         &f.mir
     });
@@ -111,4 +113,41 @@ fn park_transfers() {
     });
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("park_transfers.bin"), table).unwrap();
+}
+
+// Fold all four string length classes once. Each engine and the native
+// short-string lowering read the same Coil policy, including cross builds.
+fn string_classes() {
+    println!("cargo:rerun-if-changed=src/memory/string_classes.coil");
+    let src = include_str!("src/memory/string_classes.coil");
+    let columns = ["COPY", "DECODE", "SLICE", "SHARED_SLICE", "JOIN", "SHARED_JOIN"];
+    let mut rows = [[0u8; 6]; 4];
+    let fold = |class: usize, name: &str| {
+        let facts = [
+            ("SMALL", i64::from(class == 0)),
+            ("LARGE", i64::from(class >= 2)),
+            ("WIDE", i64::from(class == 3)),
+        ];
+        compiler::bootstrap_int_constant(src, &facts, name).expect("fold Coil string storage")
+    };
+    let inline = fold(0, "INLINE_BYTES");
+    let sliceable = fold(0, "SLICEABLE_BYTES");
+    assert!((0..=30).contains(&inline) && (inline + 1..=i64::from(i32::MAX)).contains(&sliceable));
+    for (class, row) in rows.iter_mut().enumerate() {
+        for (column, name) in columns.iter().enumerate() {
+            let action = fold(class, name);
+            assert!((0..=5).contains(&action));
+            assert!(action != 0 || class == 0);
+            assert!(class != 3 || action == 1);
+            assert!(action != 3 || column == 3);
+            assert!(action != 4 || column == 5);
+            assert!(action != 5 || column == 4);
+            row[column] = action as u8;
+        }
+    }
+    assert_eq!(rows[0], [0; 6], "native short strings must be inline");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("string_classes.rs"), format!(
+        "pub(super) const INLINE: usize = {inline};\npub(super) const SLICEABLE: usize = {sliceable};\nconst ROWS: [[u8; 6]; 4] = {rows:?};\n"
+    )).unwrap();
 }

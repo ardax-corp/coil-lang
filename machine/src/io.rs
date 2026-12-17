@@ -1524,7 +1524,7 @@ pub fn from_bytes(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_bytes
     use crate::str_bytes::StringErrorTag;
     let packed = heap.array_at(buf.bits()).and_then(|arr| {
         let b = arr.as_ref().bytes()?;
-        Some(std::str::from_utf8(b).map(|s| (s.len() >= crate::memory::SLICEABLE_MIN).then(|| StrData::shared_copy(s)).flatten().unwrap_or_else(|| StrData::copy_of(s))))
+        Some(std::str::from_utf8(b).map(StrData::decode))
     });
     let data = match packed {
         Some(Ok(data)) => data,

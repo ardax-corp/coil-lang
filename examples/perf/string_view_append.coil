@@ -1,0 +1,27 @@
+// Repeated non-tail joins on the same decoded view. Both branches must copy
+// while the source stays immutable. The checksum includes both byte lengths.
+use io::sync::println;
+use string::{slice_bytes, from_bytes};
+
+fn main() {
+    let bytes: Vec<byte> = Vec::new();
+    for i in 0..8192 {
+        bytes.push((97 + i % 26) as byte);
+    }
+    let src = match from_bytes(bytes) {
+        Ok(s) => s,
+        Err(_) => "",
+    };
+    let n = 0;
+    for i in 0..300000 {
+        let start = i % 7800;
+        let part = match slice_bytes(src, start, start + 64) {
+            Ok(s) => s,
+            Err(_) => "",
+        };
+        let a = part + "é";
+        let b = part + "!";
+        n = n + a.len() + b.len();
+    }
+    let _ = println(n.show());
+}

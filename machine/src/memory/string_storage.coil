@@ -1,0 +1,24 @@
+// Private bootstrap planner. Only lengths and representation facts cross
+// this boundary, never pointers, owner words or references to the bytes.
+// Growth is requested only for non-inline concatenations that need space.
+#[no_alloc]
+fn string_growth(int size, int maximum) -> int {
+    // The initial backing charge must fit too.
+    if size > (maximum >> 1) {
+        return 1;
+    }
+    return size << 1;
+}
+
+// The low bit certifies that the host may replace this object's data.
+// Only uncharged views can require compaction.
+#[no_alloc]
+fn string_retention(int view, int capacity) -> int {
+    if ((view >> 1) << 3) >= capacity {
+        return 0;
+    }
+    if (view & 1) != 0 {
+        return 1;
+    }
+    return 2;
+}

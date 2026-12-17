@@ -8,6 +8,8 @@ default = []
 # The cycle collector at every safepoint, after a check of every count
 # (`Heap::rc_check`): reference-count soundness testing only.
 rc-check = []
+# Diagnostic builds only. One event per string decision or backing transition.
+string-audit = []
 
 [dependencies]
 allocator-api2 = "0.2.21"
