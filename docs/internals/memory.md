@@ -275,6 +275,12 @@ consumes its generation at the first collection. A second collection
 cannot reuse that snapshot. Return or cancellation withdraws any
 outstanding loan.
 
+With both `coil_wasi_call_mir_v2` and `coil_wasi_mir_enter_v2`, these
+direct calls can pass multiple heap references within the same 512-word
+combined budget. Each position must match the source register, argument
+word and child parameter, even when two positions alias. An incomplete
+list cannot authorize collection. The v1 helpers still handle one argument.
+
 An interpreted program can also have multiple generators parked at direct
 yields. Each must own its sole frame's homes. At park the interpreter copies
 registers, homes and scratch into the call that owns the continuation.

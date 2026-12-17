@@ -49,7 +49,11 @@ fn probe(Item arg) -> int {
 fn pair_probe(Item first, Item other) -> int {
     let kept = new Item(12, 2, 3, 4, 5);
     let live = weak(kept);
-    let freed = if collect() > 0 { 1 } else { 0 };
+    let freed = if collect() > 0 {
+        1
+    } else {
+        0
+    };
     let (x, y, z) = split3(first.n);
     let answer = x + y + z - 3 + other.n;
     let _ = println(format("pair %i %i %i %i %i", freed, kept.n, read(live), first.n, other.n));
@@ -71,7 +75,11 @@ fn main() {
     while i < 4 {
         let dead = expired(23 + i);
         let a = new Item(51 + i, 2, 3, 4, 5);
-        let b = if i == 2 { new Item(63, 2, 3, 4, 5) } else { a };
+        let b = if i == 2 {
+            new Item(63, 2, 3, 4, 5)
+        } else {
+            a
+        };
         let answer = pair_probe(a, b);
         let _ = println(format("%i %i %i %i", answer, read(w), owner.n, read(dead)));
         i += 1;
