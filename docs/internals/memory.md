@@ -235,8 +235,16 @@ the poll or explicit collection. The runtime snapshot word limit applies.
 Overflow or failed reservation leaves no publication. A census with
 parked owners still needs the combined frame and word budgets.
 
-The compiled package uses at most eight active frames and 512 words
-in total. It traces direct calls that can reach an explicit collection. At each
+Each compiled frame can spill at most 512 words. In a fully compiled
+package the runner can copy multiple spills up to the runtime snapshot
+word limit. It checks the total and reserves space for the caller link
+and words before issuing a generation. The current spill joins the saved
+callers in a single fallible copy before collection. Overflow, insufficient
+budget or failed reservation prevents publication. A missing link cannot
+start a new chain below main. The stack budget, mixed calls and parked
+census limits remain independent of this storage.
+
+The package traces direct calls that can reach an explicit collection. At each
 such call it spills every local and home into shared package scratch. Outgoing
 argument operands are copies of those locals. The current frame spills again
 at its own zero-argument collection. Cached views are invalidated on return.

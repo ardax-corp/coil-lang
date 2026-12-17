@@ -6,7 +6,7 @@ use crate::Body;
 use machine::native::{self as rt, NativeCtx};
 use std::cell::RefCell;
 
-pub(crate) use machine::conservative::wasi::{FRAMES, WORDS};
+use machine::conservative::wasi::{FRAMES, WORDS, active_limit};
 
 struct Link {
     ctx: usize,
@@ -99,14 +99,36 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
 ) -> u64 {
     // SAFETY: scratch is read synchronously and never retained.
     unsafe {
-        if spill.is_null() || frame(ctx, pc, record, n).is_none() { return 0 }
+        if spill.is_null() { return 0 }
+        let Some(current) = frame(ctx, pc, record, n) else { return 0 };
         CALLERS.with_borrow_mut(|s| {
-            if s.links.len() >= FRAMES - 1 || s.words.len() + n >= WORDS
-                || (if s.links.is_empty() { *record != 0 } else { !s.follows(&*ctx, *record, pc) })
-            {
+            let linked = if s.links.is_empty() { *record == 0 } else { s.follows(&*ctx, *record, pc) };
+            if !linked {
                 return 0;
             }
             let Some(generation) = s.generation.checked_add(1) else { return 0 };
+            // Leave room for a nonempty callee. Mixed applications keep
+            // their original limits. Reserve both arrays before changing
+            // either length or issuing a token. A refused edge cannot be
+            // skipped because the next record has to follow the saved top.
+            let limit = if current.compiled_application {
+                active_limit()
+            } else {
+                if s.links.len() >= FRAMES - 1 { return 0 }
+                active_limit().min(WORDS)
+            };
+            let reason = match s.words.len().checked_add(n) {
+                None => Some("overflow"),
+                Some(end) if end >= limit => Some("budget"),
+                _ if s.links.try_reserve(1).is_err() || s.words.try_reserve(n).is_err() => Some("reservation"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                    eprintln!("coil roots: wasi caller storage refused reason={reason}");
+                }
+                return 0;
+            }
             s.generation = generation;
             s.links.push(Link { ctx: ctx as usize, entry: (*ctx).entry_data, record: record as u64,
                 site: *record.add(1), child, base: s.words.len(), generation });
@@ -147,24 +169,23 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
         if spill.is_null() { return invoke() }
         let Some(current) = frame(ctx, pc, record, n) else { return invoke() };
         let snapshot = CALLERS.with_borrow(|s| {
-            if !s.complete(&*ctx, *record, pc) || s.words.len() + n > WORDS { return None }
-            let mut words = Vec::with_capacity(s.words.len() + n);
-            words.extend_from_slice(&s.words);
-            words.extend_from_slice(std::slice::from_raw_parts(spill, n));
-            Some((s.links.len() + 1, words))
+            if !s.complete(&*ctx, *record, pc) { return None }
+            let frames = s.links.len().checked_add(1)?;
+            let total = s.words.len().checked_add(n)?;
+            let current_words = std::slice::from_raw_parts(spill, n);
+            // Copy once into owned host storage. No CALLERS borrow or
+            // package scratch reference crosses the host invocation.
+            let guard = machine::conservative::wasi::publish_chain(
+                ctx, (*ctx).entry_data as usize, &s.words, current_words,
+                current.compiled_application.then_some(frames),
+            )?;
+            Some((guard, frames, total))
         });
-        let Some((frames, words)) = snapshot else { return invoke() };
+        let Some((_guard, frames, total)) = snapshot else { return invoke() };
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-            eprintln!("coil roots: wasi compiled chain frames={frames} words={}", words.len());
+            eprintln!("coil roots: wasi compiled chain frames={frames} words={total}");
         }
-        // complete walked the live call records to main. The current
-        // spill adds exactly one frame. Mixed programs keep the old
-        // active-only proof, which cannot authorize parked owners.
-        if current.compiled_application {
-            machine::conservative::wasi::publish_chain(ctx, (*ctx).entry_data as usize, &words, frames, invoke)
-        } else {
-            machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, None, invoke)
-        }
+        invoke()
     }
 }
 
@@ -232,13 +253,10 @@ unsafe fn poll(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize, token:
                     && s.links.last()?.generation == generation && s.complete(c, c.calls, body.pc) => {}
                 _ => return None,
             }
-            let total = s.words.len() + n;
-            if total > WORDS {
-                return None;
-            }
+            let total = s.words.len().checked_add(n)?;
             let current = std::slice::from_raw_parts(words, n);
             // Only the driver can enumerate the independently parked set.
-            let frames = s.links.len() + 1;
+            let frames = s.links.len().checked_add(1)?;
             let guard = machine::conservative::wasi::header(ctx, c.entry_data as usize, &s.words,
                 current, frames, machine::conservative::wasi::Pressure::Compiled)?;
             Some((guard, frames, total))

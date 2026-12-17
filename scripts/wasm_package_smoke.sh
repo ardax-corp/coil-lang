@@ -66,6 +66,8 @@ for mode in interp compiled; do
     [[ $(grep -c "^coil roots: wasi $mode chain frames=$frames " "$out.trace") == 1 ]]
   done
   [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
+  [[ $(grep -c '^coil roots: gc incomplete source=wasm retain-all' "$out.trace") == 1 ]]
+  [[ $(grep -c 'storage refused' "$out.trace") == 0 ]]
   # An incomplete indirect edge cannot authorize a suffix. A refused
   # nine-frame snapshot must not poison the next eight-frame call.
   eight=$(awk -v mode="$mode" '$4 == mode && $6 == "frames=8" {split($7,a,"=");print a[2]}' "$out.trace")
@@ -231,6 +233,12 @@ for mode in interp compiled; do
     [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.fit") -ge 2 ]]
     [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == $'21 22\n23 24\n2756' ]]
     [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
+    grep -q '^coil roots: wasi active storage refused reason=budget$' "$out.short"
+    if [[ $mode == compiled ]]; then
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=512 COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.partial") == $'21 22\n23 24\n2756' ]]
+      grep -q '^coil roots: wasi caller storage refused reason=budget$' "$out.partial"
+      [[ $(grep -c '^coil roots: gc complete' "$out.partial") == 0 ]]
+    fi
     echo "ok   active_census ($mode, O$level)"
   done
 

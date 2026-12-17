@@ -445,7 +445,7 @@ pub mod wasi {
     use crate::native::NativeCtx;
     use std::cell::Cell;
 
-    /// Fixed limits for compiled spills and censuses with parked owners.
+    /// Fixed limits for individual compiled spills and parked censuses.
     pub use super::yields::FRAMES;
     pub const WORDS: usize = 512;
 
@@ -541,31 +541,44 @@ pub mod wasi {
         fn drop(&mut self) { ACTIVE.set(None); }
     }
 
-    #[derive(PartialEq)]
+    #[derive(Clone, Copy, PartialEq)]
     enum Source {
         Interpreter,
         Compiled,
         ExplicitCompiledChain,
     }
 
-    // An interpreted activation owns one contiguous register file and
-    // validates every direct call before publication. It needs no spill
-    // area. Compiled chains still require their bounded transport. A
-    // parked census independently checks the combined budgets on append.
+    /// Budget for a complete active set, independent of the per-site
+    /// scratch capacity. Caller storage is reserved before collection.
+    pub fn active_limit() -> usize { crate::roots::limit() }
+
+    // Only validated direct chains and interpreter activations can use
+    // the aggregate budget. Parked owners check both bounds on append.
     fn install(
         ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], census_frames: Option<usize>, trigger: Option<Pressure>,
         source: Source,
     ) -> Option<Clear> {
         if ACTIVE.take().is_some() || census_frames == Some(0) { return None }
-        let limit = crate::roots::limit();
-        let limit = if source == Source::Interpreter {
-            census_frames?;
-            limit
-        } else {
-            if census_frames.is_some_and(|n| n > FRAMES) { return None }
-            limit.min(WORDS)
+        let limit = match (source, census_frames, trigger) {
+            (Source::Interpreter, None, _) => return None,
+            (Source::Interpreter | Source::ExplicitCompiledChain, Some(_), _)
+            | (Source::Compiled, Some(_), Some(Pressure::Compiled)) => active_limit(),
+            _ => {
+                if census_frames.is_some_and(|n| n > FRAMES) { return None }
+                active_limit().min(WORDS)
+            }
         };
-        let words = super::copy_active(regs, scratch, limit)?;
+        let Some(words) = super::copy_active(regs, scratch, limit) else {
+            if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                let reason = match regs.len().checked_add(scratch.len()) {
+                    None => "overflow",
+                    Some(n) if n > limit => "budget",
+                    _ => "reservation",
+                };
+                eprintln!("coil roots: wasi active storage refused reason={reason}");
+            }
+            return None;
+        };
         let compiled_chain = source == Source::ExplicitCompiledChain;
         ACTIVE.set(Some(Snapshot { ctx, body, census_frames, trigger, compiled_chain, words }));
         Some(Clear)
@@ -589,12 +602,14 @@ pub mod wasi {
     }
 
     /// # Safety
-    /// As for publish, with the entire compiled chain independently
-    /// matched to live call records. Keep the stricter cleanup checks
-    /// local to this new route.
-    pub unsafe fn publish_chain(ctx: *mut NativeCtx, body: usize, regs: &[u64], frames: usize, invoke: impl FnOnce() -> u64) -> u64 {
-        let _clear = install(ctx, body, regs, &[], Some(frames), None, Source::ExplicitCompiledChain);
-        invoke()
+    /// Match the entire compiled caller chain to live call records,
+    /// including the current spill. Only a fully compiled application
+    /// may supply census depth. Drop the guard after this host call.
+    pub unsafe fn publish_chain(
+        ctx: *mut NativeCtx, body: usize, callers: &[u64], current: &[u64], frames: Option<usize>,
+    ) -> Option<impl Drop + use<>> {
+        let source = if frames.is_some() { Source::ExplicitCompiledChain } else { Source::Compiled };
+        install(ctx, body, callers, current, frames, None, source)
     }
 
     /// # Safety
