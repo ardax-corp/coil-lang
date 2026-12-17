@@ -53,23 +53,32 @@ fn policy(methods: &[Output<'_>]) -> Result<MemoryStrategy, String> {
         .ok_or_else(|| "the runtime cannot implement this combination of memory strategy capabilities".into())
 }
 
-/// Only an impl of the imported language trait selects a policy. A local
-/// trait of the same name must never affect memory management.
-fn selected(ast: &Output<'_>, name: &str) -> Option<Result<MemoryStrategy, String>> {
+/// User modules must import the language trait. The sealed module
+/// defines the trait itself and cannot import it from another module.
+fn selected(ast: &Output<'_>, name: &str, embedded: bool) -> Option<Result<MemoryStrategy, String>> {
     let E::Program(items) = ast.1.as_ref() else { return None };
-    let binding = items.iter().find_map(|item| match item.1.as_ref() {
-        E::Use { path, name, alias, .. } if path == &["mem"] && (name == "Strategy" || name == "*") =>
-            Some(alias.as_deref().unwrap_or("Strategy")),
-        _ => None,
-    })?;
-    items.iter().find_map(|item| match item.1.as_ref() {
+    let binding = if embedded {
+        "Strategy"
+    } else {
+        items.iter().find_map(|item| match item.1.as_ref() {
+            E::Use { path, name, alias, .. } if path == &["mem"] && (name == "Strategy" || name == "*") =>
+                Some(alias.as_deref().unwrap_or("Strategy")),
+            _ => None,
+        })?
+    };
+    let mut implementations = items.iter().filter_map(|item| match item.1.as_ref() {
         E::TypeClassImpl { class, args, type_params, methods, .. }
             if *class == binding && matches!(args.as_slice(), [(_, t)] if matches!(t.as_ref(), E::Type(n) if *n == name)) =>
         {
             Some(if type_params.is_empty() { policy(methods) } else { Err("a memory strategy must be a concrete type".into()) })
         }
         _ => None,
-    })
+    });
+    let first = implementations.next()?;
+    if embedded && implementations.next().is_some() {
+        return Some(Err(format!("duplicate embedded Strategy implementation for {name}")));
+    }
+    Some(first)
 }
 
 use parser::ast::{AttrArgs, AttrLit, FieldModifier};
@@ -160,6 +169,10 @@ pub(crate) struct Registration<'a> {
 
 /// Collect class registrations before tree shaking removes unused types.
 pub(crate) fn registrations<'a>(ast: &Output<'a>) -> Vec<(parser::SimpleSpan, Result<Registration<'a>, String>)> {
+    registered(ast, false)
+}
+
+fn registered<'a>(ast: &Output<'a>, embedded: bool) -> Vec<(parser::SimpleSpan, Result<Registration<'a>, String>)> {
     let E::Program(items) = ast.1.as_ref() else { return vec![] };
     let mut out = Vec::new();
     for (span, node) in items {
@@ -174,12 +187,51 @@ pub(crate) fn registrations<'a>(ast: &Output<'a>) -> Vec<(parser::SimpleSpan, Re
             let Some(key) = key.filter(|_| marks.next().is_none() && type_params.is_empty()) else {
                 return Err("expected one `#[memory_strategy(Name)]` on a concrete class".into());
             };
-            let policy = selected(ast, name).unwrap_or_else(|| Err(format!("allocator `{name}` needs an impl of `mem::Strategy` in its module")))?;
+            let policy = selected(ast, name, embedded).unwrap_or_else(|| Err(format!("allocator `{name}` needs an impl of `mem::Strategy` in its module")))?;
             Ok(Registration { key, ty: name, policy })
         })();
         out.push((*span, result));
     }
     out
+}
+
+/// The sealed prelude defines Strategy itself. Only this path may use its
+/// unqualified impls without an import. Keep parser data off the hot path.
+fn builtin_profiles(source: &str) -> Result<Vec<MemoryStrategy>, String> {
+    let ast = parser::Pratt::default().parse(source)
+        .map_err(|_| "invalid embedded memory strategy module".to_string())?;
+    let mut profiles = Vec::new();
+    for (_, registration) in registered(&ast, true) {
+        let Registration { key, ty, policy } = registration?;
+        // The evaluated capabilities choose the profile. A changed ABI
+        // meaning is an error, never a silent change to existing archives.
+        if policy.name() != key || policy.type_name() != ty || profiles.contains(&policy) {
+            return Err(format!("inconsistent embedded memory policy for {ty}"));
+        }
+        profiles.push(policy);
+    }
+    if profiles.len() != MemoryStrategy::ALL.len() {
+        return Err("incomplete embedded memory strategy module".into());
+    }
+    Ok(profiles)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static BUILTIN_CHOICE: std::cell::Cell<Option<MemoryStrategy>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn builtin(key: &str) -> Result<MemoryStrategy, String> {
+    static PROFILES: std::sync::LazyLock<Result<Vec<MemoryStrategy>, String>> =
+        std::sync::LazyLock::new(|| builtin_profiles(include_str!("prelude/mem.coil")));
+    let profiles = PROFILES.as_ref().map_err(Clone::clone)?;
+    let selected = profiles.iter().copied().find(|m| m.name() == key).ok_or_else(|| {
+        let names: Vec<_> = MemoryStrategy::ALL.iter().map(|m| m.name()).collect();
+        format!("invalid --memory `{key}` (expected {})", names.join("|"))
+    })?;
+    #[cfg(test)]
+    BUILTIN_CHOICE.set(Some(selected));
+    Ok(selected)
 }
 
 pub fn fields<'a>(ast: &'a Output<'static>, class: &str) -> &'a [Output<'static>] {
@@ -443,6 +495,23 @@ pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_selection_uses_sealed_capabilities_and_rejects_drift() {
+        let src = include_str!("prelude/mem.coil");
+        assert_eq!(builtin_profiles(src).unwrap(), MemoryStrategy::ALL);
+        for profile in MemoryStrategy::ALL {
+            assert_eq!(builtin(profile.name()), Ok(profile));
+        }
+        assert_eq!(builtin("absent"), MemoryStrategy::parse("absent"));
+        let head = src.find("impl Strategy for NoFree").unwrap();
+        let changed = src[..head].to_owned() + &src[head..].replacen("return false;", "return true;", 1);
+        assert!(builtin_profiles(&changed).is_err());
+        let duplicate = format!("{src}\nimpl Strategy for NoFree {{}}");
+        assert!(builtin_profiles(&duplicate).is_err());
+        assert!(builtin_profiles(&src.replace("#[memory_strategy(none)]", "")).is_err());
+        assert!(builtin_profiles(&src.replace("memory_strategy(none)", "memory_strategy(gc)")).is_err());
+    }
 
     #[test]
     fn embedded_policies_match_the_runtime() {

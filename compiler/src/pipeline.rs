@@ -861,7 +861,7 @@ impl Pipeline {
                 self.registered_strategy = Some((qualified.clone(), key.to_owned()));
                 reg.policy
             }
-            None => MemoryStrategy::parse(key).unwrap_or_else(|text| {
+            None => crate::strategy::builtin(key).unwrap_or_else(|text| {
                 errors.push((entry.to_owned(), Message::error(ErrorCode::MemoryStrategy,
                     format!("{text} or a registered `#[memory_strategy(Name)]`"), range.clone())));
                 MemoryStrategy::default()
@@ -2353,7 +2353,7 @@ impl Pipeline {
     /// A CLI name is resolved only after the program's modules are known.
     pub fn set_memory_name(&mut self, name: impl Into<String>) {
         let name = name.into();
-        if let Ok(memory) = common::MemoryStrategy::parse(&name) {
+        if let Ok(memory) = crate::strategy::builtin(&name) {
             self.set_memory(memory);
         } else {
             self.memory_flag = Some(name);
@@ -2708,6 +2708,21 @@ mod tests {
 
     
     use super::Pipeline;
+
+    #[test]
+    fn builtin_selection_rechecks_nofree_for_the_program() {
+        use crate::strategy::BUILTIN_CHOICE;
+        use common::MemoryStrategy::NoFree;
+        let mut pipeline = Pipeline::new();
+        BUILTIN_CHOICE.set(None);
+        pipeline.set_memory_name("none");
+        assert_eq!(BUILTIN_CHOICE.take(), Some(NoFree));
+        // The final program choice must still consult the Coil-derived
+        // profiles after imports and registered strategies are known.
+        assert!(pipeline.choose_program_memory(std::path::Path::new("main.coil")).is_empty());
+        assert_eq!(BUILTIN_CHOICE.take(), Some(NoFree));
+        assert_eq!(pipeline.memory(), NoFree);
+    }
 
     /// Coverage compiles keep never-called functions from accepted files;
     /// the default tree-shake drops them.
