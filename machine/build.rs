@@ -12,6 +12,26 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 // Shared by the native linker and the wasm function and symbol lists.
 const PRIVATE_PLANS: [&str; 6] = ["spill_plan", "vector_release", "map_capacity", "vector_capacity", "string_growth", "string_retention"];
 
+// One row per observable kind, splitting instance registration. The
+// compatibility check protects native inline allocation and existing MIR.
+fn resource_birth() {
+    println!("cargo:rerun-if-changed=src/memory/counting/resource_birth.coil");
+    let src = include_str!("src/memory/counting/resource_birth.coil");
+    let rows: [u8; 7] = std::array::from_fn(|i| {
+        let facts = [
+            ("STRING", i64::from(i == 0)), ("ARRAY", i64::from(i == 1)),
+            ("ENUM_VALUE", i64::from(i == 2)), ("FUNCTION", i64::from(i == 3)),
+            ("INSTANCE", i64::from(i == 4 || i == 5)), ("REGISTERED", i64::from(i == 5)),
+        ];
+        let action = compiler::bootstrap_int_constant(src, &facts, "UNCOUNTED")
+            .expect("fold resource birth policy");
+        u8::try_from(action).unwrap()
+    });
+    assert_eq!(rows, [1, 1, 1, 1, 1, 0, 0], "incompatible birth policy");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("resource_birth.bin"), rows).unwrap();
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=src/memory/counting/container_limits.coil");
     let limits = include_str!("src/memory/counting/container_limits.coil");
@@ -33,6 +53,7 @@ fn main() {
         values.extend(compiler::bootstrap_memory_capabilities(strategy).values().map(u8::from));
     }
     std::fs::write(out.join("strategy_caps.bin"), values).unwrap();
+    resource_birth();
     string_classes();
     string_intern();
     string_release();

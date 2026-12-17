@@ -307,12 +307,21 @@ impl Heap {
     /// change touches it and nothing frees it before its heap ends.
     #[inline]
     pub(crate) fn born_uncounted(&self, obj: Object) -> bool {
-        self.counting.resources_only
-            && match obj {
-                Object::String(_) | Object::Array(_) | Object::Enum(_) | Object::Fn(_) => true,
-                Object::Instance(gc) => !self.has_finalizer(gc.as_ref().type_id),
-                _ => false,
+        if !self.counting.resources_only {
+            return false;
+        }
+        let [string, array, variant, function, plain, registered, other] = RESOURCE_BIRTH;
+        let action = match obj {
+            Object::String(_) => string,
+            Object::Array(_) => array,
+            Object::Enum(_) => variant,
+            Object::Fn(_) => function,
+            Object::Instance(gc) => {
+                if self.has_finalizer(gc.as_ref().type_id) { registered } else { plain }
             }
+            _ => other,
+        };
+        action != 0
     }
 
     /// Makes a new object immortal when [`Self::born_uncounted`] says so,
@@ -2226,6 +2235,29 @@ mod tests {
         }
         assert!(!heap.slab_remote_frees_due());
         assert_eq!(heap.live_object_count(), live, "the array and every string it named are freed");
+    }
+
+    #[test]
+    fn resource_birth_preserves_counted_handles_and_current_registration() {
+        for strategy in common::MemoryStrategy::ALL {
+            let mut heap = Heap::default();
+            heap.set_memory(strategy);
+            let selective = matches!(strategy, common::MemoryStrategy::Arena | common::MemoryStrategy::MarkSweep);
+            let (before, _) = heap.alloc(ObjInstance::with_slots(70, vec![]), Object::Instance);
+            assert_eq!(before.rc_count() == COUNT_IMMORTAL, selective);
+            assert_eq!(before.is_traced(), strategy == common::MemoryStrategy::MarkSweep);
+            heap.register_finalizer_type(70);
+            let (after, _) = heap.alloc(ObjInstance::with_slots(70, vec![]), Object::Instance);
+            let (root, _) = heap.alloc(ObjRoot { payload: None }, Object::Root);
+            for obj in [after, root] {
+                assert!(!heap.born_uncounted(obj));
+                assert_eq!(obj.rc_count(), 0);
+                assert!(!obj.is_traced());
+            }
+            let (array, _) = heap.alloc(ObjArray::new(vec![]), Object::Array);
+            assert_eq!(heap.born_uncounted(array), selective);
+            assert_eq!(array.rc_count() == COUNT_IMMORTAL, selective);
+        }
     }
 
     /// Under the tracing collector (memory strategies step 5a) every object

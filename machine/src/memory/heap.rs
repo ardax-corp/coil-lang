@@ -3269,7 +3269,7 @@ impl ObjEnum {
 }
 
 impl GcSized for ObjEnum {
-    const BORN: Born = Born::Uncounted;
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[2]);
     const NURSERY: bool = true;
 
     fn finalizer_type_id(&self) -> Option<u32> {
@@ -3360,7 +3360,7 @@ impl ObjString {
 }
 
 impl GcSized for ObjString {
-    const BORN: Born = Born::Uncounted;
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[0]);
     const HOLDS_REFS: bool = false;
     /// Bump-allocated, and freed onto its class's intrusive free list,
     /// which native code pops and pushes too (an interned string is old:
@@ -5031,7 +5031,7 @@ impl fmt::Display for ObjRwLock {
 }
 
 impl GcSized for ObjArray {
-    const BORN: Born = Born::Uncounted;
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[1]);
     const NURSERY: bool = true;
 
     fn size(&self) -> usize {
@@ -5060,7 +5060,7 @@ impl GcSized for ObjWeak {
 }
 
 impl GcSized for ObjFn {
-    const BORN: Born = Born::Uncounted;
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[3]);
     const NURSERY: bool = true;
 
     fn size(&self) -> usize {
@@ -5360,7 +5360,16 @@ pub trait GcSized: Sized {
     }
     /// What count an object of this kind is born with under a strategy
     /// that counts only resource objects (the arena).
-    const BORN: Born = Born::Counted;
+    const BORN: Born = Born::fixed(RESOURCE_BIRTH[6]);
+}
+
+// The fixed and type-erased paths share the build-folded Coil choices.
+const RESOURCE_BIRTH: [u8; 7] = *include_bytes!(concat!(env!("OUT_DIR"), "/resource_birth.bin"));
+
+impl Born {
+    const fn fixed(uncounted: u8) -> Self {
+        if uncounted == 0 { Self::Counted } else { Self::Uncounted }
+    }
 }
 
 /// [`GcSized::BORN`]: how the count an object is born with is chosen.

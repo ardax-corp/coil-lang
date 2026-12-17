@@ -18,6 +18,13 @@ A *resource object* is an instance of a class with a `drop`, a coroutine, a stre
 it keeps its count under Counting, Arena and MarkSweep, so its `drop` runs when its last counted
 owner goes, at the end of its scope as under `Counting`.
 
+For Arena and MarkSweep, the machine build folds the private Coil rule
+`resource_birth.coil` into the fixed allocation headers and the per-instance
+choice. The host observes object kind and current class registration. It
+applies the count and trace bits before publication. Late enum registration
+still restores a count before first ownership. Handle closure and callback
+execution stay with the runtime.
+
 ## Choosing and configuring a user strategy
 
 [The Batch example](../../examples/memory_policy.coil) registers a class with
