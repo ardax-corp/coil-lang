@@ -14,6 +14,59 @@ pub(crate) fn rc_leaks_shown() -> bool {
     *ON.get_or_init(|| std::env::var_os("COIL_RC_LEAKS").is_some_and(|v| v == "1"))
 }
 
+/// Pre-write snapshot for one local managed tuple. The holder keeps the
+/// old objects alive, the frame keeps the incoming ones alive. Never keep
+/// this across a poll or pass addresses to a strategy.
+struct TupleStore {
+    incoming: [Option<Object>; 3],
+    outgoing: [Option<Object>; 3],
+}
+
+impl TupleStore {
+    fn prepare(heap: &Heap, array: Gc<ObjArray>, index: usize, words: &[Value], mask: u64) -> Option<Self> {
+        let arr = array.as_ref();
+        if !heap.rc_counting() || heap.counting.resources_only || !(1..=7).contains(&mask)
+            || arr.tag_mask() != mask || arr.lanes() != 3 || words.len() != 3 || index >= arr.len()
+        {
+            return None;
+        }
+        // Require a live local slot before inspecting the count. Exclude
+        // saturation so acquiring a duplicate cannot lose an increment.
+        let local = |o: Object| {
+            heap.slab.contains_slot(o.addr()) && !o.is_xheap() && !o.is_traced()
+                && (1..COUNT_IMMORTAL - 3).contains(&o.rc_count())
+        };
+        if !local(Object::Array(array)) {
+            return None;
+        }
+        let edge = |v: Value| -> Option<Option<Object>> {
+            if v.bits() == 0 {
+                return Some(None);
+            }
+            heap.rc_object(v).filter(|&o| local(o)).map(Some)
+        };
+        let old = arr.get_lanes(index)?;
+        let mut plan = Self { incoming: [None; 3], outgoing: [None; 3] };
+        let mut reserve = 0;
+        for j in 0..3 {
+            if mask & (1 << j) == 0 {
+                continue;
+            }
+            let before = edge(old[j])?;
+            if old[j] == words[j] {
+                continue;
+            }
+            plan.incoming[j] = edge(words[j])?;
+            plan.outgoing[j] = before;
+            reserve += usize::from(before.is_some());
+        }
+        if heap.rc_frees() && reserve != 0 {
+            heap.counting.pending.borrow_mut().reserve(reserve);
+        }
+        Some(plan)
+    }
+}
+
 impl GcHeader {
     #[inline]
     fn inc(&self) {
@@ -464,6 +517,34 @@ impl Heap {
                 self.rc_inc_obj(o);
             }
         }
+    }
+
+    /// Shared LaneStore boundary. An unsupported shape or owner takes the
+    /// original path before any count changes. The old and new tuples
+    /// coexist until every changed incoming lane owns its word.
+    pub(crate) fn rc_store_wide_element(&self, mut array: Gc<ObjArray>, index: usize, words: &[Value], mask: u64) -> bool {
+        let arr = array.as_ref();
+        if index >= arr.len() || words.len() != arr.lanes() {
+            return false;
+        }
+        let Some(plan) = TupleStore::prepare(self, array, index, words, mask) else {
+            return self.rc_set_wide_lanes(array.as_mut(), index, words);
+        };
+        for obj in plan.incoming.into_iter().flatten() {
+            self.rc_inc_obj(obj);
+        }
+        // The checked slot cannot disappear: this operation never polls.
+        // set_lanes publishes all three words and marks the array for rescan.
+        if !array.as_mut().set_lanes(index, words) {
+            for obj in plan.incoming.into_iter().flatten() {
+                self.rc_dec_obj(obj);
+            }
+            return false;
+        }
+        for obj in plan.outgoing.into_iter().flatten() {
+            self.rc_dec_pending(obj);
+        }
+        true
     }
 
     /// Store `lanes` as element `index` of wide lane array `arr` (`k` > 2
@@ -1415,6 +1496,69 @@ impl<'a> WordKinds<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuple_store_acquires_the_entire_element_before_displacing_owners() {
+        use crate::native::{NativeCtx, coil_native_lane_store_wide, wide_lane_k};
+        let mut heap = Heap::default();
+        let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
+        let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
+        let words = vec![Value::from(a.addr()), Value::from(7i64), Value::from(b.addr())];
+        let (holder, array) = heap.alloc(ObjArray::from_lanes(words, 3, 5), Object::Array);
+        holder.rc_inc();
+        let store = |heap: &mut Heap, left: u64, scalar: u64, right: u64| {
+            let mut buf = [left, scalar, right, 0, 0, 0];
+            let k = wide_lane_k(3, 5, 0, 0, &mut buf, 3);
+            // SAFETY: ctx is live for this helper. The buffer contains one
+            // element followed by its shape, and holder is the local array.
+            unsafe {
+                let mut ctx = NativeCtx::with_heap(0, heap);
+                assert_eq!(coil_native_lane_store_wide(&mut ctx, holder.addr(), 0, buf.as_ptr(), k), 1);
+                assert_eq!(ctx.bail, 0);
+            }
+        };
+        // Both old owners are unique. Interleaving increments with
+        // decrements would transiently enqueue a during this swap.
+        store(&mut heap, b.addr(), 8, a.addr());
+        assert_eq!((a.rc_count(), b.rc_count()), (1, 1));
+        assert!(heap.counting.pending.borrow().is_empty());
+        store(&mut heap, b.addr(), 9, b.addr());
+        assert_eq!((a.rc_count(), b.rc_count()), (0, 2));
+        assert_eq!(*heap.counting.pending.borrow(), [a.addr()]);
+        store(&mut heap, b.addr(), 9, b.addr());
+        store(&mut heap, b.addr(), 10, b.addr());
+        assert_eq!(array.as_ref().get_lanes(0).unwrap()[1].bits(), 10);
+        assert_eq!(b.rc_count(), 2);
+        store(&mut heap, 0, 11, b.addr());
+        assert_eq!(b.rc_count(), 1);
+        store(&mut heap, 0, 12, 0);
+        assert_eq!(b.rc_count(), 0);
+        assert_eq!(*heap.counting.pending.borrow(), [a.addr(), b.addr()]);
+        assert_eq!(heap.rc_release_pending(), 2);
+        assert_eq!(heap.live_object_count(), 1);
+    }
+
+    #[test]
+    fn tuple_store_declines_unverified_edges_before_mutation() {
+        let mut heap = Heap::default();
+        let (a, _) = heap.alloc(ObjString::from("owned"), Object::String);
+        let words = [Value::from(a.addr()), Value::from(7i64), Value::default()];
+        let (holder, array) = heap.alloc(ObjArray::from_lanes(words.to_vec(), 3, 5), Object::Array);
+        holder.rc_inc();
+        let next = [Value::default(), Value::from(8i64), Value::from(a.addr())];
+        assert!(TupleStore::prepare(&heap, array, 0, &next, 5).is_some());
+        assert!(TupleStore::prepare(&heap, array, 0, &next, 1).is_none());
+        assert!(!heap.rc_store_wide_element(array, 1, &next, 5));
+        assert!(!heap.rc_store_wide_element(array, 0, &next[..2], 5));
+        a.set_xheap();
+        assert!(TupleStore::prepare(&heap, array, 0, &next, 5).is_none());
+        assert_eq!(array.as_ref().get_lanes(0), Some(words.as_slice()));
+        assert_eq!(a.rc_count(), 1);
+        assert!(heap.counting.pending.borrow().is_empty());
+        assert!(heap.rc_store_wide_element(array, 0, &next, 5));
+        assert_eq!(array.as_ref().get_lanes(0), Some(next.as_slice()));
+        assert_eq!(a.rc_count(), 1);
+    }
 
     #[test]
     fn a_mutation_moves_the_owners_its_words_gained_and_lost() {
