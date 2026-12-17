@@ -265,6 +265,55 @@ mod tests {
     }
 
     #[test]
+    fn growing_fill_preserves_the_buffer_when_the_pool_declines_growth() {
+        use crate::memory::{Heap, ObjArray, ObjString, Object};
+        use common::Value;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn decline(op: usize, ctx: *const u64, a: u64, b: u64) -> u64 {
+            if op == 2 {
+                ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                return 0;
+            }
+            // SAFETY: use the ordinary test pool for allocation and release.
+            unsafe { hook(op, ctx, a, b) }
+        }
+
+        let code = Arc::new(unsafe {
+            NativeCode::new(vec![], vec![]).with_interpreted_strategy(decline, |name| match name {
+                "mem_slab::alloc_bytes" => Some(1),
+                "mem_slab::realloc_bytes" => Some(2),
+                "mem_slab::free_bytes" => Some(3),
+                _ => None,
+            })
+        });
+        let pool = Binding::new(&code).pool().unwrap();
+        let p = ByteAllocator::allocate_in(Layout::new::<Value>(), || Some(pool)).unwrap();
+        // SAFETY: one uninitialized word allocated with the pool prefix.
+        let mut words = unsafe { RawBuf::<Value>::from_raw_parts_in(p.cast().as_ptr(), 0, 1, ByteAllocator) };
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("kept"), Object::String);
+        s.rc_inc();
+        let word = Value::from(s.addr());
+        words.push(word);
+        let rows = ObjArray::from_raw_words(words).of_kind(common::WORD_POINTER);
+        let (holder, mut array) = heap.alloc(rows, Object::Array);
+        holder.rc_inc();
+        assert_eq!(heap.rc_fill_words(array, word, 4), None);
+        assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 1);
+        assert_eq!(array.as_ref().words().unwrap().as_ptr(), p.cast::<Value>().as_ptr());
+        assert_eq!(array.as_ref().words().unwrap(), &[word]);
+        assert_eq!(array.as_ref().capacity(), 1);
+        assert_eq!(array.as_mut().take_resize(), None);
+        assert_eq!(s.rc_count(), 2);
+        heap.rc_drop(Value::from(holder.addr()));
+        heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
     fn resize_after_driver_exit_on_another_thread() {
         let code = Arc::new(unsafe {
             NativeCode::new(vec![], vec![]).with_interpreted_strategy(hook, |name| match name {
