@@ -25,10 +25,12 @@ impl MirBlock {
     }
 }
 
-/// Compiler-local evidence for one direct condition wait. Each pair
+/// Compiler-local evidence at a wait or its direct call site. Each pair
 /// names an owned SSA definition and its distinct unwind home.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaitOwners {
+    /// A helper cannot attest to a task entry, or vice versa.
+    pub task_entry: bool,
     pub site: ValueId,
     pub slots: Vec<(ValueId, u16)>,
 }

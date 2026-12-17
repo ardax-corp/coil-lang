@@ -84,43 +84,81 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
     }
 }
 
-/// After unlink, only an outermost activation may lend its own homes.
-/// The register allocation stays fixed until the scheduler takes the
-/// parked call back. Fail closed on other frames, retries and mixed code.
+/// After unlink, lend one register buffer or nothing. A direct helper
+/// shares that buffer with its caller. Bits skip the helper's SSA words
+/// so the scheduler still withdraws the complete set with one flag.
 fn wait_slots(act: &Activation, ctx: &NativeCtx) -> Option<(u64, u64)> {
-    let [frame] = act.frames.as_slice() else { return None };
+    let entry = act.frames.first()?;
     if ctx.calls != 0 || act.callee.is_some() || act.rerun || act.rerun_op
-        || frame.base != 0 || !frame.homes.is_null() || frame.body as u64 != ctx.entry_data
+        || act.frames.len() > 2 || entry.base != 0 || entry.body as u64 != ctx.entry_data
     {
         return None;
     }
-    // SAFETY: the parked frame's body lives for the program's run.
-    let body = unsafe { &*frame.body };
-    let f = &body.mir;
-    let proof = f.wait_owners.as_ref()?;
-    let site = proof.site;
-    let op = f.blocks.get(frame.block as usize)?.insts.get(frame.ip as usize)?;
-    if !matches!(op, MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, dest, dest_hi: None, .. } if *dest == site)
-        || reg(site) >= f.types.len() || body.native.is_some() || body.ops.is_some()
-    {
-        return None;
-    }
-    // Validate the complete set before making any slot visible. The pad
-    // may also release owners created only after this wait.
-    let counted = body.exec().counted_homes?;
-    let homes = act.regs.get(f.types.len()..)?;
+    let mut base = None;
     let mut mask = 0u64;
-    for &(owner, home) in &proof.slots {
-        let bit = 1u64.checked_shl(u32::from(home))?;
+    for (i, frame) in act.frames.iter().enumerate() {
+        // SAFETY: the parked activation owns its frames until resume
+        // or drop. Their bodies and program outlive the activation.
+        let body = unsafe { &*frame.body };
+        let f = &body.mir;
+        let proof = f.wait_owners.as_ref()?;
+        if proof.task_entry != (i == 0) || !frame.homes.is_null()
+            || body.native.is_some() || body.ops.is_some() || reg(proof.site) >= f.types.len()
+        {
+            return None;
+        }
+        let op = f.blocks.get(frame.block as usize)?.insts.get(frame.ip as usize)?;
+        let homes = frame.base.checked_add(f.types.len())?;
+        let end = homes.checked_add(f.homes.len())?;
+        match (op, act.frames.get(i + 1)) {
+            (MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, dest, dest_hi: None, .. }, None)
+                if *dest == proof.site && end == act.regs.len() => {}
+            (MirInst::Call { target, dest, dest_hi: None, dest_more, .. }, Some(next))
+                if *dest == proof.site && dest_more.is_empty() && next.base == end
+                    && std::ptr::eq(program(body).body_at(*target)?, next.body) => {}
+            _ => return None,
+        }
+        let start = *base.get_or_insert(homes);
+        mask |= wait_mask(
+            &proof.slots, body.exec().counted_homes?, homes - start,
+            act.regs.get(frame.base..homes)?, act.regs.get(homes..end)?,
+        )?;
+    }
+    Some((act.regs.get(base?..)?.as_ptr() as u64, mask))
+}
+
+/// Check each home in frame coordinates, then place its bit in the
+/// activation. Shifting a completed frame mask could silently lose bits.
+fn wait_mask(slots: &[(ValueId, u16)], counted: u64, offset: usize, regs: &[u64], homes: &[u64]) -> Option<u64> {
+    let mut mask = 0u64;
+    for &(owner, home) in slots {
         let slot = *homes.get(usize::from(home))?;
-        if mask & bit != 0 || counted & bit == 0 || slot == 0
-            || reg(owner) >= f.types.len() || slot != act.regs[reg(owner)]
+        let index = offset.checked_add(usize::from(home))?;
+        let bit = 1u64.checked_shl(u32::try_from(index).ok()?)?;
+        if mask & bit != 0 || counted & 1u64.checked_shl(u32::from(home))? == 0
+            || slot == 0 || slot != *regs.get(reg(owner))?
         {
             return None;
         }
         mask |= bit;
     }
-    (mask != 0).then_some((homes.as_ptr() as u64, mask))
+    (mask != 0).then_some(mask)
+}
+
+#[test]
+fn wait_mask_requires_the_whole_frame_in_the_shared_window() {
+    let pair = [(ValueId(0), 0), (ValueId(1), 1)];
+    let words = [10, 11];
+    let check = |slots: &[(ValueId, u16)], counted, offset, homes: &[u64]| {
+        wait_mask(slots, counted, offset, &words, homes)
+    };
+    assert_eq!(check(&pair, 3, 62, &words), Some(3 << 62));
+    assert_eq!(check(&pair, 3, 63, &words), None);
+    assert_eq!(check(&pair, 1, 0, &words), None);
+    assert_eq!(check(&pair, 3, 0, &words[..1]), None);
+    assert_eq!(check(&pair, 3, 0, &[10, 12]), None);
+    assert_eq!(check(&[pair[0], pair[0]], 3, 0, &words), None);
+    assert_eq!(check(&[], 3, 0, &words), None);
 }
 
 /// The activation is done with this call: gone, or parked for the host to

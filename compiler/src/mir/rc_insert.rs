@@ -58,7 +58,15 @@ pub fn insert_rc_all<'a>(bodies: impl IntoIterator<Item = (Option<Label>, &'a mu
     let mut coros = owning_bodies(bodies.iter().map(|(_, f)| &**f));
     coros.extend(owning.iter().copied());
     let quiet = quiet_bodies(bodies.iter().map(|(l, f)| (*l, &**f)), &coros);
-    let mut facts = Facts { numbers, wide_numbers, quiet, owned_params: HashMap::new(), twin_of: twins.clone() };
+    // A direct caller can only lend across a scalar return from a
+    // straight-line helper. Its actual home proof is checked at park.
+    let wait_helpers = bodies.iter().filter_map(|(label, f)| {
+        let l = (*label)?;
+        (f.params.len() == 1 && f.blocks.len() == 1 && !coros.contains(&l)
+            && f.blocks[0].insts.iter().any(|op| matches!(op,
+                MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, .. }))).then_some(l)
+    }).collect();
+    let mut facts = Facts { wait_helpers, numbers, wide_numbers, quiet, owned_params: HashMap::new(), twin_of: twins.clone() };
     // Which parameters a tail twin releases: its caller hands each an owner.
     let owned_params: HashMap<Label, Vec<bool>> = bodies
         .iter()
@@ -251,6 +259,7 @@ fn keeps_param(f: &MirFunc) -> bool {
 
 /// What the pass knows of the other bodies.
 struct Facts {
+    wait_helpers: HashSet<Label>,
     /// The bodies that return only numbers ([`number_returns`]).
     numbers: HashSet<Label>,
     /// Per body returning more than two words, not all numbers: which of
@@ -659,7 +668,8 @@ fn insert_rc_in(func: &mut MirFunc, pad: bool, facts: &Facts, own: Option<Label>
     let twin = own.is_some_and(|l| facts.owned_params.contains_key(&l))
         && func.blocks.iter().any(|b| b.insts.last().is_some_and(|i| is_tail_call_inst(func, b, i)));
     func.wait_owners = None;
-    let (ops, homes) = pass.run(func, !pad && !twin, coro && !twin && !pad);
+    let wait = (coro || own.is_some_and(|l| facts.wait_helpers.contains(&l))).then_some((coro, &facts.wait_helpers));
+    let (ops, homes) = pass.run(func, !pad && !twin, wait);
     n += ops;
     if let Some(p) = func.cleanup.as_deref_mut() {
         n += release_object_homes(p, &object_homes);
@@ -1536,11 +1546,11 @@ impl Pass {
         out
     }
 
-    /// A direct task entry with no other frame-owned storage. Before
+    /// A direct task entry or helper with no other frame-owned storage. Before
     /// the wait allow only construction of local objects with scalar
     /// fields. In particular no transfer, call, phi or external owner
     /// can hide behind the wait's argument or its scalar return word.
-    fn wait_owners(&self, f: &MirFunc, live_after: &[HashSet<ValueId>], homes: &HashMap<ValueId, u16>) -> Option<Box<WaitOwners>> {
+    fn wait_owners(&self, task_entry: bool, helpers: &HashSet<Label>, f: &MirFunc, live_after: &[HashSet<ValueId>], homes: &HashMap<ValueId, u16>) -> Option<Box<WaitOwners>> {
         let [key] = f.params.as_slice() else { return None };
         if self.root(*key).is_some() || ty_of(f, *key) != MirTy::I64 || f.opaque_words
             || !f.homes.is_empty() || f.cleanup.is_some() || f.home_base.is_some()
@@ -1568,14 +1578,20 @@ impl Pass {
                 MirInst::HeapFieldStore { object, scalar: true, owned: None, .. }
                     if slots.last().is_some_and(|&(v, _)| self.owned(*object) == Some(v)) => {}
                 MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, dest, dest_hi: None, args, .. }
+                | MirInst::Call { dest, dest_hi: None, args, .. }
                     if args.as_slice() == [*key] && self.root(*dest).is_none() => {
+                    if let MirInst::Call { target, dest_more, .. } = inst
+                        && (!task_entry || !helpers.contains(target) || !dest_more.is_empty() || ty_of(f, *dest) != MirTy::I64)
+                    {
+                        return None;
+                    }
                     // SSA definitions are unique. Require exact equality
                     // with the owners live across the scalar return edge.
                     let live = &live_after[i];
                     if slots.is_empty() || live.len() != slots.len() || slots.iter().any(|(v, _)| !live.contains(v)) {
                         return None;
                     }
-                    return Some(Box::new(WaitOwners { site: *dest, slots }));
+                    return Some(Box::new(WaitOwners { task_entry, site: *dest, slots }));
                 }
                 _ => return None,
             }
@@ -1583,7 +1599,7 @@ impl Pass {
         None
     }
 
-    fn run(&self, func: &mut MirFunc, unwinds: bool, task_entry: bool) -> (usize, HashMap<ValueId, u16>) {
+    fn run(&self, func: &mut MirFunc, unwinds: bool, wait: Option<(bool, &HashSet<Label>)>) -> (usize, HashMap<ValueId, u16>) {
         if self.base.is_empty() {
             return (0, HashMap::new());
         }
@@ -1636,8 +1652,10 @@ impl Pass {
                     live.extend(self.used_roots(inst));
                 }
             }
-            if task_entry && n == 1 && !homes.is_empty() && matches!(term, Terminator::Return { .. }) {
-                func.wait_owners = self.wait_owners(func, &live_after, &homes);
+            if let Some((task_entry, helpers)) = wait
+                && n == 1 && !homes.is_empty() && matches!(term, Terminator::Return { .. })
+            {
+                func.wait_owners = self.wait_owners(task_entry, helpers, func, &live_after, &homes);
             }
             // Roots this block moves into an owning twin, past which it
             // neither releases nor frees them.
