@@ -295,6 +295,26 @@ each other's objects instead of copying them. In place so far:
   dropped heap gives its chunks and its directory levels back to a
   bounded stock the next heap takes from (`slab/reuse.rs`),
   instead of an unmap and a fresh map per job.
+- **Counting worker statics.** Each published `SharedWord` owns one
+  count, even when several slots name one string. A compiler fork can
+  install that count directly in a fresh read-only static. The worker
+  resolves the word on its published heap and checks for a counted
+  cross-heap string owned elsewhere. The build-folded Coil plan in
+  `machine/src/memory/counting/tagged_transfer.coil` chooses carry
+  when the incoming and installed owners name the same object. This
+  saves a retain and a deferred decrement per installed token. The
+  token stays live through lookup and is consumed at the store. A
+  cancelled job that never installs it drops the token as usual.
+  `Runtime::finish_isolate` releases each installed slot on teardown.
+  The last remote decrement still hands the slot to the owning heap
+  under the existing atomic and queue protocol. No raw address is
+  saved beyond its token's lifetime for later admission.
+  Other payloads and strategies keep their decode and retain rules.
+  Argument decoding can fail before the worker owns all arguments.
+  Extending carry there needs a surviving owner for each decoded word
+  until the complete batch commits or unwinds. Mutable spawns may
+  copy the top, and adopted results move an entire heap. Neither
+  transition has the fresh read-only static contract.
 - **Heaps that outlive their thread** (`machine/src/memory/orphans.rs`).
   Each heap id counts its marked objects that are alive. A job whose heap
   still has some when it ends leaves it as an orphan; what other threads

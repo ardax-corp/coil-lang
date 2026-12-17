@@ -2113,6 +2113,25 @@ fn spawn_arg_from(heap: &Heap, v: Value, statics: bool) -> Result<SpawnArg, Thre
     Ok(SpawnArg::Value(encode_root(heap, v, statics)?))
 }
 
+/// Install into a fresh worker static. Only a compiler fork's read
+/// argument names the very same object without a possible top copy.
+/// Consume the token at the store, with no fallible work in between.
+/// Otherwise keep the decode, deferred release and retain protocol.
+pub(crate) fn install_worker_static(heap: &mut Heap, slot: &mut Value, arg: SpawnArg) {
+    debug_assert_eq!(*slot, Value::default());
+    match arg {
+        SpawnArg::Read(PortableValue::Shared(w)) if heap.carry_read_string(w.0) => {
+            *slot = Value::from(w.into_raw());
+        }
+        other => {
+            if let Ok(v) = spawn_arg_to_value(heap, other) {
+                heap.rc_retain(v);
+                *slot = v;
+            }
+        }
+    }
+}
+
 pub(crate) fn spawn_arg_to_value(heap: &mut Heap, arg: SpawnArg) -> Result<Value, ThreadErrorTag> {
     match arg {
         SpawnArg::Value(pv) => portable_to_arg(heap, pv),
@@ -3029,6 +3048,48 @@ mod tests {
     use super::*;
     use crate::memory::{Member, ObjFn};
     use std::time::Duration;
+
+    #[test]
+    fn worker_statics_carry_each_read_string_and_retire_on_the_source_heap() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let (s, _) = source.alloc(crate::memory::ObjString::from("shared static"), Object::String);
+        let (a, _) = source.alloc(ObjArray::new(vec![Value::from(42i64)]), Object::Array);
+        source.rc_retain(Value::from(s.addr()));
+        source.rc_retain(Value::from(a.addr()));
+        let words = [s.addr(), s.addr(), a.addr(), s.addr()];
+        let mut args = copy_statics_out(&source, &words, &[common::WORD_POINTER; 4], true);
+        drop(args.pop()); // discarded before execution
+        assert_eq!(s.rc_count(), 3);
+        source.rc_drop(Value::from(s.addr()));
+        source.rc_drop(Value::from(a.addr()));
+        std::thread::spawn(move || {
+            let mut rt = crate::runtime::Runtime::new();
+            rt.statics = vec![Value::default(); 3];
+            let heap = rt.heap.owned_mut();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            for (slot, arg) in rt.statics.iter_mut().zip(args) {
+                install_worker_static(heap, slot, arg.unwrap());
+            }
+            assert_eq!(rt.statics[0].bits(), words[0]);
+            assert_eq!(rt.statics[1], rt.statics[0]);
+            assert_eq!(heap.rc_object(rt.statics[0]).unwrap().rc_count(), 2);
+            // The array still has a deferred transport owner.
+            let array = heap.rc_object(rt.statics[2]).unwrap();
+            assert_eq!(array.rc_count(), 2);
+            heap.rc_release_pending();
+            assert_eq!(array.rc_count(), 1);
+            assert_eq!(heap.rc_object(rt.statics[0]).unwrap().rc_count(), 2);
+            rt.reset_isolate();
+        }).join().unwrap();
+        assert_eq!(source.live_object_count(), live + 2);
+        assert_eq!(source.drain_remote_frees(), 2);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+    }
 
     /// A thread the program spawns has no cancel; a speculative job's
     /// cancel reaches the jobs it spawned, the ones it spawns after, and

@@ -1677,6 +1677,30 @@ impl<'a> WordKinds<'a> {
 // The two low action bits acquire and retire. A carried owner needs neither.
 const TAGGED_TRANSFERS: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/tagged_transfers.bin"));
 
+#[inline]
+fn owner_actions(old: bool, new: bool, same: bool) -> u8 {
+    let key = usize::from(old) | (usize::from(new) << 1) | (usize::from(same) << 2);
+    TAGGED_TRANSFERS[key]
+}
+
+impl Heap {
+    // The caller holds a SharedWord through installation. Check the
+    // destination's own resolution before allowing the transport owner
+    // to become the static owner. No graph, handle or finalizer effects.
+    pub(crate) fn carry_read_string(&self, word: u64) -> bool {
+        if self.memory() != common::MemoryStrategy::Counting || !self.rc_frees() || !self.shares_objects() {
+            return false;
+        }
+        let Some(o @ Object::String(_)) = self.rc_object(Value::from(word)) else {
+            return false;
+        };
+        if !o.is_xheap() || self.owns_slot(o.addr()) || !(1..COUNT_IMMORTAL - 1).contains(&o.rc_count()) {
+            return false;
+        }
+        owner_actions(true, true, o.addr() == word) & 4 != 0
+    }
+}
+
 struct TaggedTransfer {
     acquire: Option<Object>,
     retire: Option<Object>,
@@ -1759,8 +1783,7 @@ impl TaggedTransfer {
     #[inline]
     fn plan(heap: &Heap, old: Option<Object>, new: Option<Object>) -> Self {
         let same = old.as_ref().map(Object::addr) == new.as_ref().map(Object::addr);
-        let key = usize::from(old.is_some()) | (usize::from(new.is_some()) << 1) | (usize::from(same) << 2);
-        let actions = TAGGED_TRANSFERS[key];
+        let actions = owner_actions(old.is_some(), new.is_some(), same);
         let acquire = new.filter(|_| actions & 1 != 0);
         let retire = old.filter(|_| actions & 2 != 0);
         if retire.is_some_and(|o| o.rc_count() == 1) {

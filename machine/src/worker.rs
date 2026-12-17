@@ -142,12 +142,8 @@ fn run_on(rt: &mut Runtime, job: Job) {
         // A job reads the spawner's statics, as on the runtime.
         rt.statics = vec![Value::default(); program.static_slot_count as usize];
         for (i, arg) in statics.into_iter().flatten().enumerate().take(rt.statics.len()) {
-            if let Some(arg) = arg
-                && let Ok(v) = crate::thread::spawn_arg_to_value(rt.heap.get_mut(), arg)
-            {
-                // The static owns its copy (reference counts).
-                rt.heap.get_mut().rc_retain(v);
-                rt.statics[i] = v;
+            if let Some(arg) = arg {
+                crate::thread::install_worker_static(rt.heap.get_mut(), &mut rt.statics[i], arg);
             }
         }
         let driver_program = DriverProgram {
