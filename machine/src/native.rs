@@ -1296,13 +1296,21 @@ impl ParkedCall {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    pub(crate) fn append_yield(
-        &self, entry: &NativeEntry, view: (u64, u64), active: usize,
+    pub(crate) fn condition_key(&self) -> Option<i64> {
+        if self.kind != PARK_WAIT { return None }
+        self.roots.as_ref()?.condition
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn append_park(
+        &self, entry: &NativeEntry, view: (u64, u64), condition: Option<i64>, active: usize,
         set: &mut crate::conservative::yields::YieldSet, words: &mut Vec<u64>,
     ) -> Option<()> {
-        if self.kind != PARK_YIELD || !self.entry.generator || self.entry.pc != entry.pc
-            || self.entry.data != entry.data || view.0 == 0
-        {
+        let kind_matches = match condition {
+            Some(key) => self.condition_key() == Some(key),
+            None => self.kind == PARK_YIELD && self.entry.generator && view.0 != 0,
+        };
+        if !kind_matches || self.entry.pc != entry.pc || self.entry.data != entry.data {
             return None;
         }
         set.accept(active, (self.generation, self.state as usize), self.roots.as_ref().map(|r| r.identity()))?;
@@ -1340,7 +1348,10 @@ impl ParkedCall {
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         drop(self.roots.take());
         let state = std::mem::replace(&mut self.state, std::ptr::null_mut());
-        run_call(&entry, &[], Some((state, word, how)), env)
+        run_call(&entry, &[], Some((state, word, how)), env,
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            (self.kind == PARK_WAIT),
+        )
     }
 }
 
@@ -1377,12 +1388,27 @@ pub unsafe fn raise_cancel(ctx: *mut NativeCtx) {
 
 /// Run `entry` with `args`.
 pub(crate) fn call(entry: &NativeEntry, args: &[u64], env: &NativeEnv) -> NativeOutcome {
-    run_call(entry, args, None, env)
+    run_call(entry, args, None, env,
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        false,
+    )
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+pub(crate) use call as call_task;
+
+/// The scheduler can park even a plain task body with no generator yield.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+pub(crate) fn call_task(entry: &NativeEntry, args: &[u64], env: &NativeEnv) -> NativeOutcome {
+    run_call(entry, args, None, env, true)
 }
 
 /// Run `entry` with `args`, or go on with parked state `(state, word, how)`.
 #[inline(never)]
-fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_void, u64, u64)>, env: &NativeEnv) -> NativeOutcome {
+fn run_call(
+    entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_void, u64, u64)>, env: &NativeEnv,
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] task: bool,
+) -> NativeOutcome {
     let marker = 0u8;
     let sp = std::ptr::addr_of!(marker) as u64;
     let mut ctx = unsafe { NativeCtx::with_heap(stack_limit_at(sp), env.heap) };
@@ -1432,7 +1458,7 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
     let (out, generation, roots) = {
         let ptr = &raw mut ctx;
         let invoke = || unsafe { (entry.entry)(ptr, args.as_ptr()) };
-        if entry.generator && crate::conservative::on() {
+        if (entry.generator || task) && crate::conservative::on() {
             crate::conservative::wasi::receive(ptr, entry.data, invoke)
         } else {
             (invoke(), 0, None)

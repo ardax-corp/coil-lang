@@ -182,7 +182,7 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
             let parked = Box::into_raw(state);
             (*ctx).parked = parked.cast();
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-            if (*ctx).park_kind == rt::PARK_YIELD && machine::conservative::on() {
+            if matches!((*ctx).park_kind, rt::PARK_YIELD | rt::PARK_WAIT) && machine::conservative::on() {
                 let a = &(*parked).act;
                 if let [frame] = a.frames.as_slice()
                     && (*ctx).calls == 0 && (*ctx).resume.is_null()
@@ -194,12 +194,25 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
                     let body = &*frame.body;
                     let f = &body.mir;
                     let op = f.blocks.get(frame.block as usize).and_then(|b| b.insts.get(frame.ip as usize));
-                    if matches!(op, Some(MirInst::Yield { from: false, .. }))
-                        && a.regs.len() == f.types.len() + f.homes.len()
+                    if a.regs.len() == f.types.len() + f.homes.len()
                         // The active collector checks the entire program.
                         && body.native.is_none()
                     {
-                        machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch);
+                        // An archive has no counted wait proof. For tracing,
+                        // copy every word at the actual blocking instruction.
+                        match ((*ctx).park_kind, op, a.scratch.as_slice()) {
+                            (rt::PARK_YIELD, Some(MirInst::Yield { from: false, .. }), _) => {
+                                machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch, None);
+                            }
+                            (rt::PARK_WAIT, Some(MirInst::HostInvoke {
+                                native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, ..
+                            }), [key]) if f.params.len() == 1 && args.as_slice() == f.params.as_slice()
+                                && ty_of(f, f.params[0]) == MirTy::I64 && !f.opaque_words
+                                && a.regs.get(reg(f.params[0])) == Some(key) => {
+                                machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch, Some(*key as i64));
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }

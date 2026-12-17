@@ -32,6 +32,10 @@ gen fn wait(int key) -> coroutine<unit, unit, int> {
     let w = weak(item);
     let _ = task_cond_wait(key);
     result = item.n + read(w);
+    let next = new Item(53, 2, 3, 4, 5);
+    let u = weak(next);
+    let _ = task_cond_wait(key);
+    result += next.n + read(u) + item.n + read(w);
     return 0;
 }
 
@@ -49,6 +53,11 @@ fn main() {
     let e = expired(27);
     let g = if collect() > 0 { 1 } else { 0 };
     let _ = println(format("%i %i %i", g, read(e), result));
+    task_yield();
+    let r = expired(31);
+    let k = if collect() > 0 { 1 } else { 0 };
+    let _ = println(format("%i %i %i", k, read(r), result));
+    task_cond_notify(key);
     let status = task_join(id);
     let _ = task_scope_close(s);
     let _ = println(format("%i %i %i", live.n + read(v), result, status));

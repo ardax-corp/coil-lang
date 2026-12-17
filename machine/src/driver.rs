@@ -1900,6 +1900,55 @@ impl Driver<'_> {
         unreachable!("no fibers: a task parks")
     }
 
+    // The scheduler owns the task handle. The ordinary root snapshot
+    // enumerates it separately. Match the sole blocked record against
+    // its queue, parked activation and a complete heap coroutine census.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn wasi_condition(&self, active: usize, words: &mut Vec<u64>) -> Option<()> {
+        use crate::task::{Block, Cancel, ROOT, TaskState};
+        use crate::memory::{CoroState, Object};
+        let s = self.rt.sched.as_ref()?;
+        let root = s.tasks.get(&ROOT)?;
+        if s.current != ROOT || s.tasks.len() != 2 || s.live != 1 || s.scopes.len() != 1
+            || !s.released.is_empty() || s.stop_cancelled || !s.run_queue.is_empty()
+            || !s.timers.is_empty() || !s.io_waits.is_empty() || !s.thread_waits.is_empty()
+            || root.state != TaskState::Running || root.block.is_some() || root.wake.is_some()
+            || root.coro.is_some() || !root.inner.is_empty() || root.cancel != Cancel::None || root.shield != 0
+            || self.parked_tasks.len() != 1 || self.pending_wake.is_some() || self.task_base != 0
+            || self.rt.closeables || self.rt.heap.memory() != common::MemoryStrategy::MarkSweep
+        {
+            return None;
+        }
+        let (&id, parked) = self.parked_tasks.iter().next()?;
+        let rec = s.tasks.get(&id)?;
+        let Some(Block::Cond(key)) = rec.block else { return None };
+        let scope = s.scopes.get(&rec.scope)?;
+        if id == ROOT || parked.retry || !rec.started || !rec.wait_published || rec.notified_wait.is_some()
+            || rec.state != TaskState::Blocked || rec.wake.is_some() || rec.cancel != Cancel::None
+            || rec.shield != 0 || !rec.inner.is_empty() || !rec.joiners.is_empty() || rec.timer_seq.is_some()
+            || scope.owner != ROOT || scope.closed || scope.unfinished != 1 || scope.children.as_slice() != [id]
+            || s.cond_waits.len() != 1 || s.cond_waits.get(&key)?.as_slice() != [id]
+        {
+            return None;
+        }
+        let mut coros = self.rt.heap.objects().filter_map(|o| match o {
+            Object::Coroutine(gc) => Some(gc),
+            _ => None,
+        });
+        let gc = coros.next()?;
+        if gc.as_ptr() != rec.coro?.as_ptr() || coros.next().is_some() { return None }
+        let c = gc.as_ref();
+        let entry = self.program.native.lookup(c.resume_ip)?;
+        if !c.started || c.state != CoroState::Suspended || c.native.is_some() || c.closeable
+            || c.frame != (0, 0) || c.saved_live_mask != 0 || entry.arity != 1
+            || c.saved_stack.len() != 1 || c.saved_stack[0].as_int() != key
+        {
+            return None;
+        }
+        let mut set = crate::conservative::yields::YieldSet::default();
+        parked.call.append_park(&entry, (0, 0), Some(key), active, &mut set, words)
+    }
+
     /// [`Self::run_task`] where tasks park.
     fn run_parked_task(&mut self, id: crate::task::TaskId, coro: crate::memory::RefCoroutine, input: TaskResume) -> Option<bool> {
         use crate::native::{RESUME_CANCEL, RESUME_RETRY, RESUME_VALUE};
@@ -1938,12 +1987,13 @@ impl Driver<'_> {
             }
             None => {
                 let (entry, words) = start.expect("a new task's call");
-                crate::native::call(&entry, &words, &env)
+                crate::native::call_task(&entry, &words, &env)
             }
         };
         if let NativeOutcome::Parked(call, _) = out {
             let certified = call.certifies_wait() && !self.park_retry
                 && self.rt.heap.memory() == common::MemoryStrategy::Counting;
+            #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
             if self.program.native.mir_parks && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep
                 && !self.park_retry
                 && let Some(generation) = call.wait_key().and_then(crate::conservative::parked_generation)
@@ -1958,6 +2008,10 @@ impl Driver<'_> {
                     _ => None,
                 }.map(|queue| MirWait { task: id, queue, coroutine: coro.as_ptr() as u64, generation });
             }
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            let certified = certified || (!self.park_retry && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep
+                && call.condition_key().is_some_and(|key| self.rt.sched.as_ref()
+                    .and_then(|s| s.tasks.get(&id)).is_some_and(|r| r.block == Some(crate::task::Block::Cond(key)))));
             self.parked_tasks.insert(id, ParkedTask { call, retry: self.park_retry });
             if certified {
                 let scheduler = self.rt.sched.as_mut().expect("scheduler");
@@ -2435,11 +2489,15 @@ impl GcHost for Driver<'_> {
         let (mut words, frames) = crate::conservative::wasi::take(*ctx, entry.data)?;
         let rt = &self.rt;
         if !self.standalone || self.depth != 1 || self.panicked || self.pads_running != 0
-            || rt.sched.is_some() || !self.parked_tasks.is_empty() || !self.gen_running.is_empty()
+            || !self.gen_running.is_empty()
             || !rt.finalizer_by_type.is_empty() || !rt.heap.counting.due.is_empty()
             || !rt.ffi_arg_roots.is_empty() || !rt.ffi.closures.is_empty() || !rt.ffi.adopted.is_empty()
         {
             return None;
+        }
+        if rt.sched.is_some() || !self.parked_tasks.is_empty() {
+            self.wasi_condition(frames?, &mut words)?;
+            return Some(words);
         }
         // Never run a close to obtain a snapshot or treat a counted
         // mask as a tracing map.
@@ -2461,7 +2519,7 @@ impl GcHost for Driver<'_> {
                     let fiber = c.native.as_ref()?;
                     let entry = self.program.native.lookup(c.resume_ip)?;
                     if !entry.generator || fiber.cleanup != c.closeable { return None }
-                    fiber.call.as_ref()?.append_yield(&entry, c.frame, active, &mut set, &mut words)?;
+                    fiber.call.as_ref()?.append_park(&entry, c.frame, None, active, &mut set, &mut words)?;
                 }
                 crate::memory::CoroState::Done if c.native.is_none() && c.frame == (0, 0) => {}
                 _ => return None,
@@ -2488,7 +2546,9 @@ impl GcHost for Driver<'_> {
         }
         // A task is a scheduler root, never a generator close candidate.
         // The single-threaded scheduler cannot run or wake it in this walk.
-        if !self.parked_tasks.is_empty() && let Some(s) = self.rt.sched.as_ref() {
+        if !self.parked_tasks.is_empty() && self.rt.heap.memory() == common::MemoryStrategy::Counting
+            && let Some(s) = self.rt.sched.as_ref()
+        {
             for (id, parked) in &self.parked_tasks {
                 if s.tasks.get(id).is_some_and(|r| r.wait_published && r.state == crate::task::TaskState::Blocked)
                 {

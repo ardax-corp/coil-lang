@@ -138,8 +138,8 @@ pub(crate) struct TaskRec {
     pub panic: Option<String>,
     /// It has run at least once (a task that never ran has nothing to unwind).
     pub started: bool,
-    /// The driver may read the counted homes of this blocked task's
-    /// parked call or suspended JIT fiber. No ownership or continuation pointer lives here.
+    /// Lends this blocked task's counted homes or the WASI interpreter's
+    /// tracing snapshot. No ownership or continuation pointer lives here.
     pub(crate) wait_published: bool,
     /// A direct condition signal withdrew a native view from this
     /// record. Only the stop's byte distance from the fiber base

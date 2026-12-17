@@ -434,6 +434,7 @@ pub mod wasi {
         body: usize,
         state: usize,
         homes: (u64, u64),
+        pub(crate) condition: Option<i64>,
         words: Vec<u64>,
     }
 
@@ -446,7 +447,7 @@ pub mod wasi {
         let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);
         let outer = OFFER.replace(Some(YieldRoots {
-            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), words: Vec::new(),
+            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), condition: None, words: Vec::new(),
         }));
         // Native entries cannot unwind through their extern C boundary.
         let out = invoke();
@@ -455,15 +456,16 @@ pub mod wasi {
     }
 
     /// # Safety
-    /// Only the sole, direct interpreted yield may offer its complete
+    /// Only a direct interpreted yield or condition wait may offer its complete
     /// immutable state here, immediately before returning to run_call.
-    pub unsafe fn offer(ctx: &NativeCtx, regs: &[u64], scratch: &[u64]) {
+    pub unsafe fn offer(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], condition: Option<i64>) {
         let Some(mut r) = OFFER.take() else { return };
         if r.ctx != std::ptr::from_ref(ctx) as usize || r.body != ctx.entry_data as usize
             || r.state != 0 || regs.len().saturating_add(scratch.len()) > WORDS
         {
             return;
         }
+        r.condition = condition;
         r.state = ctx.parked as usize;
         r.homes = (ctx.gen_homes, ctx.gen_mask);
         r.words.reserve_exact(regs.len() + scratch.len());
@@ -485,7 +487,8 @@ pub mod wasi {
             }
             words.extend_from_slice(&self.words);
             if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-                eprintln!("coil roots: wasi yield generation={} words={} total={}", self.generation, self.words.len(), words.len());
+                let kind = if self.condition.is_some() { "wait" } else { "yield" };
+                eprintln!("coil roots: wasi {kind} generation={} words={} total={}", self.generation, self.words.len(), words.len());
             }
             Some(())
         }

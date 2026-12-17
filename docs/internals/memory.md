@@ -260,9 +260,21 @@ or home view.
 The runtime flags past cleanup registrations even after the generator has
 been released. The interpreter may then use a verified empty coroutine census.
 
+A standalone interpreted root can also collect with a single child blocked
+directly in `task_cond_wait` on its scalar key. The scheduler publishes
+the wait through the same Coil loan decision as Counting and revokes
+permission when the child becomes ready. The ordinary root snapshot keeps
+the scheduler's coroutine. Its tracing words come from a full copy of the
+sole parked frame at the wait instruction. This works even for an archive
+without counted home certificates. The scope, task record, condition queue,
+parked call, invocation generation and sole heap coroutine must agree.
+Notification, cancellation and retry invalidate the loan. A second wait
+on the same key requires a fresh publication. Additional tasks, nested
+waits and a mix of generators and tasks retain everything.
+
 Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
 depth or word count, and missing publications retain everything. Automatic
-safepoints, compiled continuations and task waits have no publication through this protocol.
+safepoints and compiled continuations have no publication through this protocol.
 No archive metadata or standalone browser imports change.
 
 Stack coverage also requires a supported register spill and a known OS
