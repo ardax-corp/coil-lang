@@ -1,5 +1,5 @@
 // Only a blocked condition wait has a complete publication here.
-use gc::collect;
+use gc::{collect, Weak, weak, upgrade};
 use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
 use io::sync::println;
 use string::format;
@@ -20,12 +20,14 @@ fn garbage() {
     }
 }
 
+static let witness: Option<Weak<Vec<int>>> = Option::None;
 static let seen: int = 0;
 
 gen fn reader(int key) -> coroutine<unit, unit, int> {
-    let held = [91, 92, 93];
+    let held = Vec::from([key, key + 1, key + 2]);
+    witness = Option::Some(weak(held));
     let _ = task_cond_wait(key);
-    seen = held[2];
+    seen = held[2] - key + 91;
     return 0;
 }
 
@@ -36,6 +38,13 @@ fn main() {
     task_yield();
     garbage();
     let blocked = collect();
+    match witness {
+        Option::Some(w) => match upgrade(w) {
+            Option::Some(v) => { if v[1] != key + 1 { panic "wrong vector"; } },
+            Option::None => panic "lost blocked vector",
+        },
+        Option::None => panic "missing witness",
+    };
     if seen != 0 { panic "premature wake"; }
     task_cond_notify(key);
     garbage();

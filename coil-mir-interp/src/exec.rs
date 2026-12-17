@@ -170,7 +170,7 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
         if act.parked {
             act.parked = false;
             let mut state = Box::new(Parked { tag: 0, act, roots: None });
-            if !cfg!(target_family = "wasm") && (*ctx).park_kind == rt::PARK_YIELD
+            if !cfg!(target_family = "wasm") && matches!((*ctx).park_kind, rt::PARK_YIELD | rt::PARK_WAIT)
                 && (*ctx).heap.as_ref().is_some_and(|h| h.memory() == common::MemoryStrategy::MarkSweep)
                 && state.act.callee.is_none() && !state.act.frames.is_empty()
                 && state.act.frames.iter().all(|frame| frame.homes.is_null())

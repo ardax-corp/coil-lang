@@ -41,4 +41,8 @@ wait_check "$coil" --mir "${args[@]}"
 wait_check "$coil" --mir -O0 "${args[@]}"
 "$coil" compile "${args[@]}" -o "$tmp/wait.ccoil"
 wait_check "$coil" run --mir --no-build-cache "$tmp/wait.ccoil"
+COIL_ROOT_SNAPSHOT_MAX=0 "$coil" --mir "${args[@]}" >"$tmp/out" 2>"$tmp/err"
+grep -qx 'kept 0 0' "$tmp/out"
+grep -Eq '^coil roots: gc incomplete source=snapshot .* retain-all$' "$tmp/err"
+if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
 echo "blocked task traced and ready task retains all"

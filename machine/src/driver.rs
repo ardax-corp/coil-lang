@@ -2256,6 +2256,40 @@ impl Driver<'_> {
     }
 }
 
+impl Driver<'_> {
+    /// Only the running root and one direct, blocked condition waiter.
+    /// The scheduler owns its coroutine, the driver owns its parked box.
+    /// No wake word exists yet. Resume takes the call out of the driver
+    /// before withdrawing its publication or changing activation words.
+    fn blocked_mir_words(&self, words: &mut Vec<u64>) -> Result<Option<u64>, &'static str> {
+        use crate::task::{Block, Cancel, ROOT, TaskState};
+        let missing = "parked-frames";
+        let Some(s) = &self.rt.sched else {
+            return if self.parked_tasks.is_empty() { Ok(None) } else { Err(missing) };
+        };
+        let (&id, task) = self.parked_tasks.iter().next().ok_or(missing)?;
+        let root = s.tasks.get(&ROOT).ok_or(missing)?;
+        let rec = s.tasks.get(&id).ok_or(missing)?;
+        let Some(Block::Cond(key)) = rec.block else { return Err(missing) };
+        if id == ROOT || s.current != ROOT || s.live != 1 || s.tasks.len() != 2
+            || self.parked_tasks.len() != 1 || task.retry || !s.released.is_empty()
+            || root.state != TaskState::Running || root.coro.is_some() || root.block.is_some()
+            || rec.state != TaskState::Blocked || !rec.started || !s.run_queue.is_empty()
+            || s.cond_waits.get(&key).map(Vec::as_slice) != Some(&[id][..])
+            || [root, rec].iter().any(|r| r.wake.is_some() || !r.inner.is_empty()
+                || r.cancel != Cancel::None || r.shield != 0 || r.ending.is_some()
+                || r.wait_published || r.notified_wait.is_some())
+        {
+            return Err(missing);
+        }
+        let coro = rec.coro.ok_or(missing)?;
+        if !task.call.trace_wait_words(words) {
+            return Err("parked-task");
+        }
+        Ok(Some(coro.as_ptr() as u64))
+    }
+}
+
 impl Drop for Driver<'_> {
     fn drop(&mut self) {
         // Revoke both kinds of borrowed view before releasing storage.
@@ -2284,17 +2318,25 @@ impl GcHost for Driver<'_> {
         use crate::memory::{CoroState, Object};
         // One active MIR entry on a known native stack. Scheduler
         // transitions, nested activations and foreign pads stay opaque.
-        if !self.program.native.mir_parks || !self.parked_tasks.is_empty()
-            || self.rt.sched.is_some() || !self.gen_running.is_empty()
+        if !self.program.native.mir_parks || !self.gen_running.is_empty()
             || self.pending_wake.is_some() || self.pads_running != 0
             || self.rt.native_roots.len() != 1 || !crate::conservative::active_mir_buffers()
         {
             return Err("parked-frames");
         }
+        let mut waiter = self.blocked_mir_words(words)?;
         let mut count = 0;
         for obj in self.rt.heap.objects() {
             let Object::Coroutine(gc) = obj else { continue };
             let c = gc.as_ref();
+            if waiter == Some(gc.as_ptr() as u64) {
+                if !c.started || c.state != CoroState::Suspended || c.native.is_some() {
+                    return Err("parked-task");
+                }
+                waiter = None;
+                count += 1;
+                continue;
+            }
             if !c.started || c.state == CoroState::Done {
                 if c.native.is_some() {
                     return Err("parked-generator");
@@ -2306,6 +2348,9 @@ impl GcHost for Driver<'_> {
                 return Err("parked-generator");
             }
             count += 1;
+        }
+        if waiter.is_some() {
+            return Err("parked-task");
         }
         Ok(count)
     }

@@ -224,10 +224,20 @@ host visits all suspended generators, including those whose reachability
 has yet to be decided. Their words go through the existing conservative
 interior lookup and Coil trace. Stale words can keep objects alive longer.
 
-Mixed execution, debugger frames, external homes, a missing publication,
-an active generator or a live scheduler inhibit this collection. The
-counted wait mask cannot stand in for all of a task's live temporaries
-during blocking and notification. WASI still lacks complete execution
+The same publication covers a direct MIR condition wait when the root
+is running and its only child is blocked. The scheduler roots the task
+coroutine and its saved arguments. The driver owns the suspended call.
+The collector matches its task id, condition queue and live coroutine
+before using the boxed activation's entire word copy. The counted wait
+mask alone cannot cover temporary values. The scheduler has no pending
+wake or result in this state. Only the driver can resume the call. It
+removes the call from the task table before the interpreter withdraws
+the copy and modifies the activation. Notification makes the record
+ineligible even if the copy still exists.
+
+Other live scheduler shapes, mixed execution, debugger frames, external
+homes, a missing publication or an active generator inhibit collection.
+WASI still lacks complete execution
 roots. Compiled Wasm needs to expose live locals and operand-stack
 references across calls to the runtime.
 
