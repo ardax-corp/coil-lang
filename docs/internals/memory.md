@@ -311,8 +311,8 @@ Other live scheduler shapes, mixed execution, debugger frames, external
 homes, a missing publication or an active generator inhibit collection.
 
 Run `scripts/check_parked_trace.sh <stdlib-root>` for native MIR and
-`scripts/check_trace_roots.sh <stdlib-root>` to include the two WASI
-retention controls. The report counts suspended activations. Only a
+`scripts/check_trace_roots.sh <stdlib-root>` to include a WASI caller with a
+parked generator, a one-word-short census and opaque compiled parks. The report counts suspended activations. Only a
 complete census and a complete dense root snapshot permit a sweep.
 
 # The counting strategy
