@@ -95,10 +95,9 @@ impl Activation {
     /// The live interpreter activation owns the context and program.
     pub(crate) unsafe fn complete_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
         let Some(first) = self.frames.first() else { return false };
-        if self.frames.len() > crate::wasi_chain::FRAMES
-            || (self.frames.len() > 1 && self.regs.len() > crate::wasi_chain::WORDS)
-            || first.body as u64 != ctx.entry_data || first.base != 0
-        {
+        // This is the activation's own contiguous storage. Walk every
+        // frame, independent of the compiled spill and park table sizes.
+        if first.body as u64 != ctx.entry_data || first.base != 0 {
             return false;
         }
         for (i, frame) in self.frames.iter().enumerate() {
@@ -111,7 +110,9 @@ impl Activation {
             {
                 return false;
             }
-            let end = frame.base + f.types.len() + f.homes.len();
+            let Some(end) = frame.base.checked_add(f.types.len()).and_then(|n| n.checked_add(f.homes.len()))
+                else { return false };
+            if end > self.regs.len() { return false }
             if let Some(next) = self.frames.get(i + 1) {
                 let op = f.blocks.get(frame.block as usize).and_then(|b| b.insts.get(frame.ip as usize));
                 let Some(compiler::native_mir::MirInst::Call { target, .. }) = op else { return false };

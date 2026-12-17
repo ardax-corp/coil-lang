@@ -24,7 +24,6 @@ fn read(Weak<Item> w) -> int {
     };
 }
 
-
 static let saved: Option<Item> = None;
 
 #[inline(never)]

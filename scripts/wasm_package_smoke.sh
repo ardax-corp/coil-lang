@@ -195,6 +195,31 @@ for mode in interp compiled; do
   [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   echo "ok   pressure_chain ($mode)"
 
+  # No parked table or compiled spill is needed for an interpreted
+  # activation. Every recursive caller keeps its own owner across both
+  # a pressure poll and a later explicit collection.
+  if [[ $mode == interp ]]; then
+    for level in 0 2; do
+      out="active_census.$level"
+      COIL_WASM_CODEGEN=0 "$coil" package -O"$level" --fold-calls off \
+        --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+        -o "$out.wasm" "$root/scripts/wasm_active_census.coil" 2>"$out.package.log" || {
+          cat "$out.package.log" >&2; exit 1
+        }
+      actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+      [[ $actual == $'0 0\n0 0\n2756' ]]
+      words=$(awk '/^coil roots: wasi interp chain frames=14 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
+      [[ $words -gt 512 ]]
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=$words COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.fit") == "$actual" ]]
+      grep -q "^coil roots: wasi interp pressure frames=14 words=$words$" "$out.fit"
+      grep -q '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.fit"
+      [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.fit") -ge 2 ]]
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == $'21 22\n23 24\n2756' ]]
+      [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
+      echo "ok   active_census (interp, O$level)"
+    done
+  fi
+
   # Two successive direct yields across allocation pressure in a callee.
   out="pressure_yield.$mode"
   COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \

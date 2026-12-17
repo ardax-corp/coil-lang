@@ -408,6 +408,36 @@ fn spill_registers() -> [u64; 12] {
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
 pub(crate) mod yields;
 
+// Finish all fallible storage acquisition before entering the collector.
+// This is host scratch only, never allocated through the managed heap.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+fn active_buffer(regs: usize, scratch: usize, limit: usize) -> Option<Vec<u64>> {
+    let n = regs.checked_add(scratch)?;
+    if n > limit { return None }
+    let mut words = Vec::new();
+    words.try_reserve_exact(n).ok()?;
+    Some(words)
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+fn copy_active(regs: &[u64], scratch: &[u64], limit: usize) -> Option<Vec<u64>> {
+    let mut words = active_buffer(regs.len(), scratch.len(), limit)?;
+    words.extend_from_slice(regs);
+    words.extend_from_slice(scratch);
+    Some(words)
+}
+
+#[test]
+fn active_snapshot_is_all_or_nothing() {
+    let regs = [7; 575];
+    let scratch = [8, 9];
+    let words = copy_active(&regs, &scratch, 577).unwrap();
+    assert_eq!(words, [&regs[..], &scratch[..]].concat());
+    assert!(copy_active(&regs, &scratch, 576).is_none());
+    assert!(active_buffer(usize::MAX, 1, usize::MAX).is_none());
+    assert!(active_buffer(usize::MAX, 0, usize::MAX).is_none());
+}
+
 /// One synchronous WASI collection at an approved boundary. Never expose
 /// borrowed storage across a host call or reuse it for a later safepoint.
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -415,7 +445,7 @@ pub mod wasi {
     use crate::native::NativeCtx;
     use std::cell::Cell;
 
-    /// Shared limits for active chains and all parked yields.
+    /// Fixed limits for compiled spills and censuses with parked owners.
     pub use super::yields::FRAMES;
     pub const WORDS: usize = 512;
 
@@ -511,34 +541,50 @@ pub mod wasi {
         fn drop(&mut self) { ACTIVE.set(None); }
     }
 
-    // One single-use snapshot, invalidated on reentry or return. The
-    // single interpreted explicit frame historically uses the runtime
-    // limit alone. Keep the tighter bound on chains and pressure polls.
+    #[derive(PartialEq)]
+    enum Source {
+        Interpreter,
+        Compiled,
+        ExplicitCompiledChain,
+    }
+
+    // An interpreted activation owns one contiguous register file and
+    // validates every direct call before publication. It needs no spill
+    // area. Compiled chains still require their bounded transport. A
+    // parked census independently checks the combined budgets on append.
     fn install(
         ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], census_frames: Option<usize>, trigger: Option<Pressure>,
-        compiled_chain: bool,
+        source: Source,
     ) -> Option<Clear> {
-        let n = regs.len().saturating_add(scratch.len());
-        if ACTIVE.take().is_some() || n > crate::roots::limit()
-            || census_frames.is_some_and(|count| !(1..=FRAMES).contains(&count))
-            || ((trigger.is_some() || census_frames != Some(1)) && n > WORDS)
-        {
-            return None;
-        }
-        let mut words = Vec::with_capacity(n);
-        words.extend_from_slice(regs);
-        words.extend_from_slice(scratch);
+        if ACTIVE.take().is_some() || census_frames == Some(0) { return None }
+        let limit = crate::roots::limit();
+        let limit = if source == Source::Interpreter {
+            census_frames?;
+            limit
+        } else {
+            if census_frames.is_some_and(|n| n > FRAMES) { return None }
+            limit.min(WORDS)
+        };
+        let words = super::copy_active(regs, scratch, limit)?;
+        let compiled_chain = source == Source::ExplicitCompiledChain;
         ACTIVE.set(Some(Snapshot { ctx, body, census_frames, trigger, compiled_chain, words }));
         Some(Clear)
     }
 
     /// # Safety
-    /// Publish every active register and home. Supply a frame count only
-    /// for a fully interpreted program or a fully compiled chain verified
-    /// against every live call record through main.
-    /// Invoke only the matching gc_collect here.
+    /// Supply the complete contiguous register and home buffer of a
+    /// verified direct interpreter chain through main. Invoke only the
+    /// matching explicit collection while the activation is suspended.
+    pub unsafe fn publish_interpreted(ctx: *mut NativeCtx, body: usize, regs: &[u64], frames: usize, invoke: impl FnOnce() -> u64) -> u64 {
+        let _clear = install(ctx, body, regs, &[], Some(frames), None, Source::Interpreter);
+        invoke()
+    }
+
+    /// # Safety
+    /// Publish a complete compiled spill for the matching explicit
+    /// collection. Only a fully compiled sole main may supply depth here.
     pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], census_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
-        let _clear = install(ctx, body, regs, &[], census_frames, None, false);
+        let _clear = install(ctx, body, regs, &[], census_frames, None, Source::Compiled);
         invoke()
     }
 
@@ -547,7 +593,7 @@ pub mod wasi {
     /// matched to live call records. Keep the stricter cleanup checks
     /// local to this new route.
     pub unsafe fn publish_chain(ctx: *mut NativeCtx, body: usize, regs: &[u64], frames: usize, invoke: impl FnOnce() -> u64) -> u64 {
-        let _clear = install(ctx, body, regs, &[], Some(frames), None, true);
+        let _clear = install(ctx, body, regs, &[], Some(frames), None, Source::ExplicitCompiledChain);
         invoke()
     }
 
@@ -557,7 +603,11 @@ pub mod wasi {
     pub unsafe fn header(
         ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: usize, trigger: Pressure,
     ) -> Option<impl Drop + use<>> {
-        install(ctx, body, regs, scratch, Some(frames), Some(trigger), false)
+        let source = match trigger {
+            Pressure::Interpreter => Source::Interpreter,
+            Pressure::Compiled => Source::Compiled,
+        };
+        install(ctx, body, regs, scratch, Some(frames), Some(trigger), source)
     }
 
     // Explicit collection can run task releases or drops before it

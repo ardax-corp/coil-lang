@@ -227,11 +227,16 @@ checks the linked site, entry identity, word count and unwind state before using
 the same driver gate. A compiled trace line counts words offered to that gate.
 Acceptance still requires the complete runtime snapshot and the driver checks.
 
-Direct calls from a parameterless `main` can publish up to eight active
-frames and 512 words in total. This includes ordinary callees with arguments,
-locals and homes. The interpreter checks each suspended instruction against
-the next frame's body and verifies contiguous register ranges. The compiled
-package traces direct calls that can reach an explicit collection. At each
+For direct calls from a parameterless `main`, the interpreter checks
+each suspended instruction against the next frame's body and verifies
+contiguous register ranges. It copies the entire active register file,
+including arguments and homes, into fallibly reserved host storage before
+the poll or explicit collection. The runtime snapshot word limit applies.
+Overflow or failed reservation leaves no publication. A census with
+parked owners still needs the combined frame and word budgets.
+
+The compiled package uses at most eight active frames and 512 words
+in total. It traces direct calls that can reach an explicit collection. At each
 such call it spills every local and home into shared package scratch. Outgoing
 argument operands are copies of those locals. The current frame spills again
 at its own zero-argument collection. Cached views are invalidated on return.
@@ -295,7 +300,7 @@ in a standalone, fully interpreted MarkSweep program. A bounded direct
 chain must account for every frame back to main. An allocation sets
 `gc_due`. On the back edge, after all parallel moves have committed and
 before starting the header, the interpreter copies registers, homes and
-scratch (at most 512 words). No host argument buffer is in use. The copy
+scratch within the runtime snapshot limit. No host argument buffer is in use. The copy
 has no borrow into the activation and expires when the poll returns.
 Only the threshold branch of `safepoint` may consume it. Explicit collection
 and cap enforcement cannot use it. The pressure trace reports the count
