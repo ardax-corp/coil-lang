@@ -1,10 +1,10 @@
-# Publishing one owner across a frame boundary
+# Transferring owners at calls, returns and joins
 
 At MIR count insertion a caller knows which words an owning callee
 will release. A returning frame knows which words its caller expects
-to own. Both need to send exactly one owner per required word. The
-source root, last use and other words on the same edge are all known
-here, before either backend lowers count instructions.
+to own. Each counted phi at a join also needs one owner on each
+incoming edge. The source root, last use and other words on the same
+edge are all known before either backend lowers count instructions.
 
 ## Contract
 
@@ -27,6 +27,23 @@ actual word. Repeated occurrences acquire after the first move. The
 probe that selects a direct owning twin consults the same policy without
 committing a move. The call commits transfers in argument order.
 
+## Control-flow joins
+
+Rust computes which roots remain live in a successor, excluding its phi
+definitions. On this edge LAST means the source root is absent from that
+set. Each edge starts with an empty move set, including loop backedges.
+Two mutually exclusive paths can each move the same owner. Two phis
+fed by that owner on one path can move it only once. If the successor
+also uses the source independently, both phis acquire.
+
+A match payload bound on the taken edge keeps its existing acquisition
+before the transfer. Carrying an owner clears its old unwind home when
+present. The destination still uses the ordinary phi home setup. Missing
+homes need no clear. The pass still skips scalar inputs, retains ambiguous
+words conservatively and retires other dying roots after the transfers.
+It places this work on the selected edge, splitting critical edges as
+before.
+
 ## Compatibility
 
 The existing analysis supplies root identity, liveness, operand kinds,
@@ -42,7 +59,7 @@ Known scalars pass through. A potentially managed unclassified word
 keeps its conservative increment. End-of-frame retirement skips moved
 roots. The caller still treats a call result as already owned and
 releases discarded results. Defer homes, unwind pads, pair cancellation,
-phi edges, host calls, suspended frames and foreign handoff debt retain
+host calls, suspended frames and foreign handoff debt retain
 their previous rules. Rust still validates and mutates runtime counts.
 
 Only the compiler uses this policy. Existing MIR operations, archive

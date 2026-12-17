@@ -1810,18 +1810,16 @@ impl Pass {
                                 }
                             }
                         }
-                        // Each φ arg: moved when its root dies on this edge
-                        // (once), else incremented.
+                        // Each successor gets a separate move set. A bound
+                        // payload acquired above can supply one phi owner.
                         let mut moved: HashSet<ValueId> = HashSet::new();
                         for (v, phi) in phi_args_from(sb, b) {
-                            // A φ that is no root (a number) owns nothing.
-                            if self.root(phi) != Some(phi) {
+                            if self.root(phi) != Some(phi) || (self.root(v).is_none() && !self.maybe_object(func, v)) {
                                 continue;
                             }
-                            match self.owned(v) {
-                                // A bound payload was incremented above when it
-                                // flows on: the φ takes that owner.
-                                Some(r) if !into.contains(&r) && moved.insert(r) => {
+                            match transfers.carried(self.owned(v), |r| !into.contains(&r), &moved) {
+                                Some(r) => {
+                                    moved.insert(r);
                                     // The φ's home takes it over.
                                     if let Some(&h) = homes.get(&r) {
                                         let zero = tok(&mut new_types);
@@ -1830,8 +1828,7 @@ impl Pass {
                                         ops.push(MirInst::HomeStore { dest: tok(&mut new_types), home: h, value: zero });
                                     }
                                 }
-                                _ if self.root(v).is_none() && !self.maybe_object(func, v) => {}
-                                _ => ops.push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None }),
+                                None => ops.push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None }),
                             }
                         }
                         // Owned roots that die on this edge.
@@ -2100,6 +2097,37 @@ mod tests {
         insert_rc_all([(Some(Label(1)), &mut borrowed), (Some(Label(2)), &mut owned)], &twins);
         assert!(matches!(rc_ops(&borrowed).as_slice(), [MirInst::RcInc { src: ValueId(0), .. }]), "{borrowed}");
         assert!(rc_ops(&owned).is_empty(), "{owned}");
+    }
+
+    #[test]
+    fn phi_transfer_counts_repeated_sources_per_edge() {
+        // Both arms feed the same two phis. An owned source can move
+        // once on each mutually exclusive edge unless the join reads it.
+        let source = r#"
+func @join(v0: heapref, v1: bool) -> i64 {
+bb0:
+    v2 = call.heapref 9 v0
+    brif v1, bb1, bb2
+bb1:
+    jump bb3
+bb2:
+    jump bb3
+bb3:
+    v3 = phi.heapref [bb1: v2, bb2: v2]
+    v4 = phi.heapref [bb1: v2, bb2: v2]
+    v5 = call.i64 10 v3, v4
+    return v5
+}
+"#;
+        for (input, increments) in [(source.to_owned(), 1), (source.replace("10 v3, v4", "10 v3, v4, v2"), 2)] {
+            let mut f = crate::mir::parse_func(&input).expect("diamond with two owned phis");
+            insert_rc_all([(None, &mut f)], &HashMap::new());
+            for arm in &f.blocks[1..=2] {
+                let acquired = arm.insts.iter().filter(|i| matches!(i, MirInst::RcInc { src: ValueId(2), .. })).count();
+                assert_eq!(acquired, increments, "{f}");
+                assert!(!arm.insts.iter().any(|i| matches!(i, MirInst::RcDec { src: ValueId(2), .. })), "{f}");
+            }
+        }
     }
 
     fn rc_ops(f: &MirFunc) -> Vec<&MirInst> {
