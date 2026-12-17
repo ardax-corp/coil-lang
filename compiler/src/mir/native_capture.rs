@@ -65,10 +65,17 @@ pub fn start_raw_capture() {
 /// (a macro's expansion program) has bodies and labels of its own, which
 /// the outer program's capture must not take.
 pub fn without_native_capture<R>(f: impl FnOnce() -> R) -> R {
-    let saved = NATIVE_CAPTURE.with(|c| c.borrow_mut().take());
-    let out = f();
-    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = saved);
-    out
+    // A nested compiler (for example a user macro) chooses its own
+    // strategy. Restore both parts of the parent even on unwind.
+    struct Restore(Option<Capture>, common::MemoryStrategy);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NATIVE_CAPTURE.with(|c| *c.borrow_mut() = self.0.take());
+            set_native_memory(self.1);
+        }
+    }
+    let _restore = Restore(NATIVE_CAPTURE.with(|c| c.borrow_mut().take()), native_memory());
+    f()
 }
 
 /// Any capture is open: the compile hands its bodies over.
@@ -445,5 +452,22 @@ pub fn replace_const_calls(results: &[(ConstCall, ConstResult)]) {
                 mir.blocks[blk].insts[i] = inst;
             }
         }
+    });
+}
+
+#[test]
+fn nested_capture_restores_the_outer_memory_strategy() {
+    use common::MemoryStrategy::{Counting, MarkSweep};
+    without_native_capture(|| {
+        set_native_memory(MarkSweep);
+        start_native_capture();
+        without_native_capture(|| {
+            assert!(!capture_open());
+            set_native_memory(Counting);
+            start_raw_capture();
+            assert!(capture_open());
+        });
+        assert!(capture_open());
+        assert_eq!(native_memory(), MarkSweep);
     });
 }
