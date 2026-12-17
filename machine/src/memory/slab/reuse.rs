@@ -84,6 +84,52 @@ impl Stock {
     }
 }
 
+/// One mapping private to a byte pool. Reuse the linked stock exchange,
+/// including its lock, but keep the original fallible page allocation.
+/// A mapped buffer must never cross from one provider to another.
+pub(in crate::memory) struct SpareMapping<const LEN: usize>(Stock);
+
+impl<const LEN: usize> SpareMapping<LEN> {
+    pub(in crate::memory) fn new() -> Self {
+        const { assert!(LEN >= size_of::<u64>()) };
+        Self(Stock::new(1))
+    }
+
+    #[cfg(test)]
+    pub(in crate::memory) fn has_spare(&self) -> bool {
+        self.0.len.load(Ordering::Relaxed) == 1
+    }
+
+    pub(in crate::memory) fn take_or_map(&self) -> *mut u8 {
+        let ptr = self.0.exchange(0, None) as *mut u8;
+        if ptr.is_null() {
+            return crate::os_pages::try_map(LEN);
+        }
+        // SAFETY: the stock transferred exclusive ownership of LEN bytes.
+        // A reused mapping must give the same zeroed bytes as a fresh one.
+        unsafe { ptr.write_bytes(0, LEN) };
+        ptr
+    }
+
+    /// SAFETY: ptr is a live mapping from this stock, no longer in use.
+    pub(in crate::memory) unsafe fn give(&self, ptr: *mut u8) {
+        if self.0.exchange(ptr as u64, None) == 0 {
+            // SAFETY: this mapping did not enter the stock.
+            unsafe { crate::os_pages::unmap(ptr, LEN) };
+        }
+    }
+}
+
+impl<const LEN: usize> Drop for SpareMapping<LEN> {
+    fn drop(&mut self) {
+        let ptr = self.0.exchange(0, None) as *mut u8;
+        if !ptr.is_null() {
+            // SAFETY: the only spare belongs to this pool until teardown.
+            unsafe { crate::os_pages::unmap(ptr, LEN) };
+        }
+    }
+}
+
 fn stock(kind: Kind) -> &'static Stock {
     match kind {
         Kind::Chunk => &STOCKS.pages,

@@ -2,7 +2,7 @@
 //! to another thread. A single word before the data owns the allocating
 //! pool. The array itself stays three machine words for inline access.
 
-use super::slab::Slab;
+use super::slab::{Slab, SpareMapping};
 use crate::native::NativeCode;
 use allocator_api2::alloc::{AllocError, Allocator};
 use parking_lot::Mutex;
@@ -52,6 +52,7 @@ impl Binding {
                     Arc::new(Pool {
                         code: self.code.clone(),
                         slab: Mutex::new(slab),
+                        spare: SpareMapping::new(),
                     })
                 })
                 .clone(),
@@ -62,6 +63,7 @@ impl Binding {
 pub(crate) struct Pool {
     code: Arc<NativeCode>,
     slab: Mutex<Slab>,
+    spare: SpareMapping<WITH_OWNER>,
 }
 
 // SAFETY: the slab is private, never published, and touched only while
@@ -91,7 +93,7 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
     let pool = unsafe { &*(arg as *const Pool) };
     let map = id == u64::from(common::MEM_OS_MAP_ID);
     let len = if map { a } else { b } as usize;
-    if len <= 32768 {
+    if len <= SLAB_LIMIT {
         let layout = Layout::from_size_align(len.next_power_of_two(), 8).expect("buffer class");
         let mut slab = pool.slab.lock();
         if map {
@@ -101,6 +103,16 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
             Slab::class_of(layout),
             NonNull::new(a as *mut u8).expect("live buffer"),
         );
+    } else if len <= WITH_OWNER && !crate::os_pages::host_allocator() {
+        // A payload still fits 32 KiB but its owner takes it past the
+        // slab limit. Keep one full-size mapping, including that word.
+        // Embeddings retain the exact map/unmap requests they supplied.
+        if map {
+            return pool.spare.take_or_map() as u64;
+        }
+        // SAFETY: the byte hook returns the same base and padded length
+        // to the pool named by the allocation's owner.
+        unsafe { pool.spare.give(a as *mut u8) };
     } else if map {
         return crate::os_pages::try_map(len) as u64;
     } else {
@@ -111,6 +123,9 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
 }
 
 const PREFIX: usize = 8;
+const SLAB_LIMIT: usize = 32 * 1024;
+const WITH_OWNER: usize = SLAB_LIMIT + PREFIX;
+
 fn padded(layout: Layout) -> Result<(Layout, usize), AllocError> {
     let offset = layout.align().max(PREFIX);
     let n = layout.size().checked_add(offset).ok_or(AllocError)?;
@@ -289,18 +304,23 @@ mod tests {
             a.as_ptr().write_bytes(0x55, 32768);
             ByteAllocator.deallocate(a, layout(32768));
             ByteAllocator.deallocate(b, layout(32768));
+            assert!(pool.spare.has_spare());
             let first = alloc(32761);
+            assert!(!pool.spare.has_spare());
             assert_eq!(first, a);
             first.as_ptr().write(3);
             first.as_ptr().add(32759).write(7);
             let grown = ByteAllocator.grow(first, layout(32761), layout(32769)).unwrap().cast::<u8>();
             assert_eq!(grown.as_ptr().add(32759).read(), 7);
+            assert!(pool.spare.has_spare());
             let back = ByteAllocator.shrink(grown, layout(32769), layout(32768)).unwrap().cast::<u8>();
             assert_eq!(back, a);
+            assert!(!pool.spare.has_spare());
             let small = ByteAllocator.shrink(back, layout(32768), layout(32760)).unwrap().cast::<u8>();
             assert_eq!(small.as_ptr().read(), 3);
             assert_eq!(small.as_ptr().add(32759).read(), 7);
             ByteAllocator.deallocate(small, layout(32760));
+            assert!(pool.spare.has_spare());
         }
         let wide = Layout::from_size_align(32768, 16).unwrap();
         let p = ByteAllocator::allocate_in(wide, || panic!("over-aligned buffer must bypass pool")).unwrap();
@@ -379,6 +399,8 @@ mod tests {
             unsafe { RawBuf::<u64>::from_raw_parts_in(p.cast().as_ptr(), 0, 4, ByteAllocator) };
         words.push(42);
         std::thread::spawn(move || {
+            words.reserve_exact(4095);
+            assert_eq!(words[0], 42);
             words.reserve(65536);
             assert_eq!(words[0], 42);
             words.shrink_to_fit();

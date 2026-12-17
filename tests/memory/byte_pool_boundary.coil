@@ -10,7 +10,11 @@ fn check_buffer(int count) -> bool {
     let saved = items;
     items[0] = -1;
     items.push(count);
-    return saved[0] == 0 && saved[count - 1] == count - 1 && saved.len() == count && items[0] == -1 && items[count] == count;
+    return saved[0] == 0 &&
+           saved[count - 1] == count - 1 &&
+           saved.len() == count &&
+           items[0] == -1 &&
+           items[count] == count;
 }
 
 test("growing an owned buffer leaves its snapshot intact across the pool boundary") {
