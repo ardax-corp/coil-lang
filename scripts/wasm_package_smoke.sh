@@ -207,9 +207,13 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     out=wide_spill
     {
-      sed '/^fn group/,$d' "$root/scripts/wasm_active_census.coil"
+      sed '/^static let saved/q' "$root/scripts/wasm_active_census.coil"
       for body in wide main; do
-        if [[ $body == main ]]; then echo '#[allocator(MarkSweep, gc_threshold = 8192)]'; fi
+        if [[ $body == main ]]; then
+          echo '#[allocator(MarkSweep, gc_threshold = 8192)]'
+        else
+          echo '#[inline(never)]'
+        fi
         echo "fn $body() {"
         for i in {1..40}; do
           echo "let owner$i = new Item($i, 2, 3, 4, 5); let w$i = weak(owner$i);"
@@ -247,6 +251,7 @@ for mode in interp compiled; do
       [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm") == $'21\n23 1640\n0 1640' ]]
       [[ $(COIL_ROOT_SNAPSHOT_MAX=512 COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.low") == $'21\n23 1640\n23 1640' ]]
       [[ $(grep -c '^coil roots: gc complete' "$out.low") == 0 ]]
+      grep -q '^coil roots: wasi wide storage refused reason=budget$' "$out.low"
       echo "ok   wide_spill (compiled, O$level)"
     done
   fi

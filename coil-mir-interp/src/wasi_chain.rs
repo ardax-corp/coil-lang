@@ -6,7 +6,7 @@ use crate::Body;
 use machine::native::{self as rt, NativeCtx};
 use std::cell::RefCell;
 
-use machine::conservative::wasi::{FRAMES, WORDS, active_limit};
+use machine::conservative::wasi::{FRAMES, WORDS, active_limit, take_spill};
 
 struct Link {
     ctx: usize,
@@ -59,6 +59,27 @@ impl Chain {
     }
 }
 
+/// # Safety
+/// The package supplies its current context and body. Only generated
+/// stores of the complete spill may intervene before the consuming helper.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_wide_spill_v1(ctx: *mut NativeCtx, pc: u32, n: usize) -> *mut u64 {
+    let null = std::ptr::null_mut();
+    if n <= WORDS { return null }
+    // SAFETY: the active program owns the entry and its Body.
+    unsafe {
+        let Some(e) = rt::entry_of(ctx, u64::from(pc)) else { return null };
+        if e.data == 0 || e.generator { return null }
+        let body = &*(e.data as *const Body);
+        if body.pc != pc || body.native.is_none() || !(&*body.program).compiled_application
+            || body.mir.types.len().checked_add(body.mir.homes.len()) != Some(n)
+        {
+            return null;
+        }
+    }
+    machine::conservative::wasi::reserve_spill(ctx, pc, n)
+}
+
 struct Frame {
     compiled_application: bool,
 }
@@ -69,7 +90,7 @@ unsafe fn frame(ctx: *mut NativeCtx, pc: u32, record: *const u64, n: usize) -> O
     // SAFETY: the active native call owns this context and its entries.
     unsafe {
         let c = &*ctx;
-        if n == 0 || n > WORDS || record.is_null() || c.calls != record as u64
+        if n == 0 || record.is_null() || c.calls != record as u64
             || c.park != 0 || !c.parked.is_null() || !c.resume.is_null() || c.gen_homes != 0
             || c.bail != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)
             || !crate::exec::native_ok() || crate::debug::active()
@@ -99,7 +120,7 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
 ) -> u64 {
     // SAFETY: scratch is read synchronously and never retained.
     unsafe {
-        if spill.is_null() { return 0 }
+        if !take_spill(ctx, u64::from(pc), spill, n) { return 0 }
         let Some(current) = frame(ctx, pc, record, n) else { return 0 };
         CALLERS.with_borrow_mut(|s| {
             let linked = if s.links.is_empty() { *record == 0 } else { s.follows(&*ctx, *record, pc) };
@@ -166,7 +187,7 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
     // SAFETY: the spill and linked record belong to this host invocation.
     unsafe {
         let invoke = || rt::coil_native_host(ctx, id as u64, layout, std::ptr::NonNull::<u64>::dangling().as_ptr(), 0);
-        if spill.is_null() { return invoke() }
+        if !take_spill(ctx, u64::from(pc), spill, n) { return invoke() }
         let Some(current) = frame(ctx, pc, record, n) else { return invoke() };
         let snapshot = CALLERS.with_borrow(|s| {
             if !s.complete(&*ctx, *record, pc) { return None }
@@ -222,7 +243,7 @@ unsafe fn poll(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize, token:
     // Release all borrows, including CALLERS, before entering the driver.
     let (guard, frames, total) = unsafe {
         let c = &*ctx;
-        if words.is_null() || n == 0 || n > WORDS || c.gc_due == 0
+        if !take_spill(ctx, pc, words, n) || n == 0 || c.gc_due == 0
             || c.bail != 0 || c.park != 0 || !c.parked.is_null() || !c.resume.is_null()
             || c.gen_homes != 0 || c.has_finalizers != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)
             || !crate::exec::native_ok() || crate::debug::active()
@@ -734,7 +755,7 @@ pub unsafe extern "C" fn coil_wasi_mir_collect_v1(
         let c = &*ctx;
         if !loan.current(ctx, pc) || generation != loan.generation || spill.is_null()
             || record.is_null() || record as usize != loan.record || c.entry_data != 0
-            || c.gc_due != 0 || c.has_finalizers != 0 || frame(ctx, pc, record, n).is_none()
+            || c.gc_due != 0 || c.has_finalizers != 0 || n > WORDS || frame(ctx, pc, record, n).is_none()
             || *record != loan.caller || *record.add(1) == rt::NO_SITE
             || !rt::entry_of(ctx, u64::from(pc)).is_some_and(|e| e.data == loan.child)
             || loan.words.len() + n > WORDS

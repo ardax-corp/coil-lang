@@ -21,6 +21,7 @@ mod lanes;
 mod maps;
 
 pub const POLL_CHAIN: &str = "coil_wasi_poll_chain_v1";
+pub const WIDE_SPILL: &str = "coil_wasi_wide_spill_v1";
 pub const CALL_MIR_ARGS: &str = "coil_wasi_call_mir_v2";
 pub const MIR_ENTER_ARGS: &str = "coil_wasi_mir_enter_v2";
 pub const MIR_ENTER: &str = "coil_wasi_mir_enter_v1";
@@ -33,6 +34,7 @@ pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
 
 #[derive(Clone, Copy)]
 pub struct Chain {
+    pub wide: Option<u32>,
     pub enter: u32,
     pub leave: u32,
     pub collect: u32,
@@ -1136,7 +1138,7 @@ impl<'a> Lower<'a> {
     /// Words of this body's park record past its head: every value, then
     /// the homes.
     fn park_words(&self) -> usize {
-        self.f.types.len() + self.f.homes.len()
+        self.f.types.len().saturating_add(self.f.homes.len())
     }
 
     /// Byte offset of value `i` in the park record.
@@ -1560,13 +1562,47 @@ impl<'a> Lower<'a> {
     }
 
     fn spill_words(&mut self, at: i32) {
+        self.write_spill(Some(at));
+    }
+
+    // Both transports write the same locals followed by the same homes.
+    // A dynamic base in u0 has already passed the non-null check.
+    fn write_spill(&mut self, at: Option<i32>) {
+        let base = |c: &mut enc::Code| {
+            if let Some(addr) = at { c.i32_const(addr); } else { c.local_get(self.u0); }
+        };
         for (i, &local) in self.loc.iter().enumerate() {
-            self.c.i32_const(at).local_get(local).i64_store(i as u32 * 8);
+            base(&mut self.c);
+            self.c.local_get(local).i64_store(i as u32 * 8);
         }
         if let Some((hp, _)) = self.homes {
-            self.c.i32_const(at).i32_const((self.loc.len() * 8) as i32).i32_add().local_get(hp);
+            base(&mut self.c);
+            self.c.i32_const((self.loc.len() * 8) as i32).i32_add().local_get(hp);
             self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
         }
+    }
+
+    fn active_spill_fits(&self, n: usize) -> bool {
+        n > 0 && (n <= 512 || (self.env.chain.and_then(|c| c.wide).is_some()
+            && n <= (i32::MAX as usize) / 8))
+    }
+
+    // Leave the address in u0. A failed reservation writes nothing and
+    // passes null to the normal helper, which cannot publish a prefix.
+    // The generation slot and package data stay at their v1 offsets.
+    fn spill_active(&mut self, at: i32) {
+        let n = self.park_words();
+        if n <= 512 {
+            self.spill_words(at);
+            self.c.i32_const(at).local_set(self.u0);
+            return;
+        }
+        let helper = self.env.chain.and_then(|c| c.wide).expect("checked wide spill");
+        self.ctx();
+        self.c.i32_const(self.pc.expect("compiled entry") as i32).i32_const(n as i32)
+            .call(helper).local_tee(self.u0).if_();
+        self.write_spill(None);
+        self.c.end();
     }
 
     // Only an ordinary, fully compiled direct edge with a linked call
@@ -1577,7 +1613,7 @@ impl<'a> Lower<'a> {
         let (main, _) = self.env.collect_main?;
         self.park_site?;
         let n = self.park_words();
-        if n == 0 || n > 512 || self.callees.iter().any(|c| c.func.is_none()) { return None }
+        if !self.active_spill_fits(n) || self.callees.iter().any(|c| c.func.is_none()) { return None }
         Some((chain, main, self.pc?, self.park.as_ref()?.calls))
     }
 
@@ -1616,11 +1652,11 @@ impl<'a> Lower<'a> {
             self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
             self.c.local_get(record).i64_load(0).i64_eqz().raw(enc::I32_AND).if_();
         }
-        self.spill_words(self.env.data_at as i32);
+        self.spill_active(self.env.data_at as i32);
         self.ctx();
         let n = self.park_words() as i32;
         self.c.i32_const(pc as i32).i32_const(child as i32).local_get(record);
-        self.c.i32_const(self.env.data_at as i32).i32_const(n).call(chain.enter).local_set(self.t1);
+        self.c.local_get(self.u0).i32_const(n).call(chain.enter).local_set(self.t1);
         if pc == main { self.c.end(); }
     }
 
@@ -1652,12 +1688,12 @@ impl<'a> Lower<'a> {
     fn collect_chain(&mut self, layout: u8, site: u64) -> bool {
         let Some((chain, main, pc, record)) = self.chain_site() else { return false };
         if pc == main { return false }
-        self.spill_words(self.env.data_at as i32);
+        self.spill_active(self.env.data_at as i32);
         self.push_call(site);
         self.ctx();
         let n = self.park_words() as i32;
         self.c.i32_const(pc as i32).i64_const(i64::from(layout)).local_get(record);
-        self.c.i32_const(self.env.data_at as i32).i32_const(n).call(chain.collect).local_set(self.t0);
+        self.c.local_get(self.u0).i32_const(n).call(chain.collect).local_set(self.t0);
         self.drop_views();
         self.pop_call();
         self.check(site);
@@ -1710,17 +1746,19 @@ impl<'a> Lower<'a> {
     fn main_spill(&mut self) -> Option<(u32, u32, usize, i32)> {
         let (pc, helper) = self.env.collect_main?;
         let n = self.park_words();
-        if self.pc != Some(pc) || !self.f.params.is_empty() || n == 0 || n > 512
+        if self.pc != Some(pc) || !self.f.params.is_empty() || !self.active_spill_fits(n)
             || self.callees.iter().any(|c| c.func.is_none())
         {
             return None;
         }
+        if n > 512 { return Some((pc, helper, n, 0)) }
         if let Some(at) = self.main_scratch { return Some((pc, helper, n, at)) }
         // Fixed, aligned scratch in this package's data, like an inline
         // image. No shadow stack growth. Nested calls never write it.
         let end = self.data.len().checked_add(n).and_then(|i| u32::try_from(i).ok())
             .and_then(|i| i.checked_mul(8)).and_then(|bytes| self.env.data_at.checked_add(bytes))?;
         let at = (end - n as u32 * 8) as i32;
+        self.data.try_reserve_exact(n).ok()?;
         self.data.resize(self.data.len() + n, 0);
         self.main_scratch = Some(at);
         Some((pc, helper, n, at))
@@ -1740,16 +1778,16 @@ impl<'a> Lower<'a> {
             (self.env.chain.and_then(|c| c.poll), self.env.collect_main, self.pc, &self.park) else { return };
         let Some(token) = p.token else { return };
         let n = self.park_words();
-        if pc == main || n == 0 || n > 512 || self.callees.iter().any(|c| c.func.is_none()) { return }
+        if pc == main || !self.active_spill_fits(n) || self.callees.iter().any(|c| c.func.is_none()) { return }
         let at = self.env.data_at as i32;
         let rec = p.rec;
         self.ctx();
         self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz();
         self.c.local_get(rec).i32_eqz().raw(enc::I32_AND);
         self.c.local_get(token).i64_eqz().i32_eqz().raw(enc::I32_AND).if_();
-        self.spill_words(at);
+        self.spill_active(at);
         self.ctx();
-        self.c.i32_const(pc as i32).i32_const(at).i32_const(n as i32).local_get(token).call(poll);
+        self.c.i32_const(pc as i32).local_get(self.u0).i32_const(n as i32).local_get(token).call(poll);
         self.drop_views();
         let site = self.site(Some(self.f.term_loc(from)));
         self.check(site);
@@ -1767,9 +1805,9 @@ impl<'a> Lower<'a> {
             self.c.local_get(p.rec).i32_eqz().raw(enc::I32_AND);
         }
         self.c.if_();
-        self.spill_words(at);
+        self.spill_active(at);
         self.ctx();
-        self.c.i64_const(i64::from(pc)).i32_const(at).i32_const(n as i32).call(poll);
+        self.c.i64_const(i64::from(pc)).local_get(self.u0).i32_const(n as i32).call(poll);
         self.drop_views();
         let site = self.site(Some(self.f.term_loc(from)));
         self.check(site);
@@ -1781,8 +1819,8 @@ impl<'a> Lower<'a> {
         self.c.i32_const(0).local_set(self.u0);
         self.outer_main();
         self.c.if_();
-        self.spill_words(at);
-        self.c.i32_const(at).local_set(self.u0).end();
+        self.spill_active(at);
+        self.c.end();
         self.push_call(site);
         self.ctx();
         self.c.i64_const(i64::from(pc)).i64_const(i64::from(layout)).local_get(self.u0).i32_const(n as i32);

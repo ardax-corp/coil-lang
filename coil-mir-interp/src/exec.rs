@@ -409,7 +409,8 @@ unsafe fn collect_wasi(
         let invoke = || rt::coil_native_host(ctx, id as u64, layout, std::ptr::NonNull::<u64>::dangling().as_ptr(), 0);
         let Some(e) = rt::entry_of(ctx, pc) else { return invoke() };
         let c = &*ctx;
-        if words.is_null() || n == 0 || n > 512 || e.data == 0 || e.data as u64 != c.entry_data
+        if !machine::conservative::wasi::take_spill(ctx, pc, words, n) || n == 0
+            || (leaf.is_some() && n > 512) || e.data == 0 || e.data as u64 != c.entry_data
             || c.calls != record as u64
             || c.bail != 0 || c.park != 0 || !c.parked.is_null() || !c.resume.is_null()
             || c.gen_homes != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)

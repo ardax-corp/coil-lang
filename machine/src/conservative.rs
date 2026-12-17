@@ -438,6 +438,57 @@ fn active_snapshot_is_all_or_nothing() {
     assert!(active_buffer(usize::MAX, 0, usize::MAX).is_none());
 }
 
+// A wide spill is written synchronously by generated Wasm, before any
+// host invocation. Never borrow this vector across that invocation.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+#[derive(Default)]
+struct WideSpill {
+    words: Vec<u64>,
+    pending: Option<(usize, u32)>,
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "wasi")))]
+impl WideSpill {
+    fn reserve(&mut self, key: (usize, u32), n: usize, limit: usize) -> Option<*mut u64> {
+        self.pending = None;
+        let bytes = n.checked_mul(8)?;
+        if n == 0 || n > limit || bytes > isize::MAX as usize { return None }
+        if n > self.words.len() {
+            self.words.try_reserve_exact(n - self.words.len()).ok()?;
+        }
+        self.words.resize(n, 0);
+        let ptr = self.words.as_mut_ptr();
+        (ptr as usize).checked_add(bytes)?;
+        self.pending = Some(key);
+        Some(ptr)
+    }
+
+    fn take(&mut self, key: (usize, u32), ptr: *const u64, n: usize) -> bool {
+        self.pending.take() == Some(key) && ptr == self.words.as_ptr() && n == self.words.len()
+    }
+}
+
+#[test]
+fn wide_spill_requires_the_exact_one_shot_loan() {
+    let mut spill = WideSpill::default();
+    let key = (1, 2);
+    for (other, n) in [((1, 3), 600), ((2, 2), 600), (key, 599)] {
+        let ptr = spill.reserve(key, 600, 600).unwrap();
+        assert!(!spill.take(other, ptr, n));
+        assert!(!spill.take(key, ptr, 600));
+    }
+    let ptr = spill.reserve(key, 600, 600).unwrap();
+    assert!(!spill.take(key, ptr.wrapping_add(1), 600));
+    let ptr = spill.reserve(key, 600, 600).unwrap();
+    assert!(spill.take(key, ptr, 600));
+    assert!(!spill.take(key, ptr, 600));
+    let ptr = spill.reserve(key, 600, 600).unwrap();
+    assert!(spill.reserve(key, 600, 599).is_none());
+    assert!(!spill.take(key, ptr, 600));
+    assert!(spill.reserve(key, usize::MAX, usize::MAX).is_none());
+    assert!(spill.reserve(key, isize::MAX as usize / 8 + 1, usize::MAX).is_none());
+}
+
 /// One synchronous WASI collection at an approved boundary. Never expose
 /// borrowed storage across a host call or reuse it for a later safepoint.
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -548,6 +599,27 @@ pub mod wasi {
         ExplicitCompiledChain,
     }
 
+    thread_local! {
+        static WIDE: std::cell::RefCell<super::WideSpill> = Default::default();
+    }
+
+    /// Only a complete compiled frame may request this synchronous loan.
+    pub fn reserve_spill(ctx: *mut NativeCtx, pc: u32, n: usize) -> *mut u64 {
+        let limit = active_limit();
+        let slot = WIDE.with_borrow_mut(|s| s.reserve((ctx as usize, pc), n, limit));
+        if slot.is_none() && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            let reason = if n > limit { "budget" } else { "reservation" };
+            eprintln!("coil roots: wasi wide storage refused reason={reason}");
+        }
+        slot.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Consume a wide loan before any read, even on a mismatch.
+    pub fn take_spill(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize) -> bool {
+        if n <= WORDS { return !words.is_null() }
+        WIDE.with_borrow_mut(|s| s.take((ctx as usize, pc as u32), words, n)) && pc <= u64::from(u32::MAX)
+    }
+
     /// Budget for a complete active set, independent of the per-site
     /// scratch capacity. Caller storage is reserved before collection.
     pub fn active_limit() -> usize { crate::roots::limit() }
@@ -562,6 +634,7 @@ pub mod wasi {
         let limit = match (source, census_frames, trigger) {
             (Source::Interpreter, None, _) => return None,
             (Source::Interpreter | Source::ExplicitCompiledChain, Some(_), _)
+            | (Source::Compiled, Some(1), None)
             | (Source::Compiled, Some(_), Some(Pressure::Compiled)) => active_limit(),
             _ => {
                 if census_frames.is_some_and(|n| n > FRAMES) { return None }

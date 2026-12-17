@@ -235,7 +235,16 @@ the poll or explicit collection. The runtime snapshot word limit applies.
 Overflow or failed reservation leaves no publication. A census with
 parked owners still needs the combined frame and word budgets.
 
-Each compiled frame can spill at most 512 words. In a fully compiled
+A frame over 512 words in a fully compiled package uses the optional
+`coil_wasi_wide_spill_v1` runner helper. The runner checks the body and
+its exact register and home count before lending a separate host buffer.
+Only the immediate spill may write there. Before reading it the runner
+consumes the loan and matches the context, body, address and length.
+Reservation failure skips all stores. The existing package scratch and
+generation word never move. Older runners keep the 512-word limit.
+Mixed calls and parked snapshots retain their own bounds.
+
+In a fully compiled
 package the runner can copy multiple spills up to the runtime snapshot
 word limit. It checks the total and reserves space for the caller link
 and words before issuing a generation. The current spill joins the saved
@@ -343,7 +352,7 @@ A fully compiled WASI package can also poll on a back edge of the
 parameterless MarkSweep main. The compiler checks the optional export
 `coil_wasi_poll_main_v1` and spills after all phi assignments, only with
 `gc_due` set, the outermost stack budget, no previous caller and no
-restored park record. All main sites share one bounded spill area.
+restored park record. All main sites use the same checked spill protocol.
 The runner requires an empty direct-call chain and validates the entry,
 word count and pressure before calling `coil_native_collect`. It skips
 pending drops and heaps over their cap. A compiled poll

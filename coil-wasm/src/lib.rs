@@ -148,7 +148,16 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
-            env.chain = Some(emit::Chain { enter, leave, collect, poll, mixed, reverse, arrays });
+            let wide = if r.exports.contains_key(emit::WIDE_SPILL) {
+                let (idx, ty) = r.func(emit::WIDE_SPILL)?;
+                if ty.params != [P, P, P] || ty.results != [P] {
+                    return Err("the runner has a different wide spill protocol".into());
+                }
+                Some(idx)
+            } else {
+                None
+            };
+            env.chain = Some(emit::Chain { wide, enter, leave, collect, poll, mixed, reverse, arrays });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
