@@ -301,3 +301,137 @@ pub unsafe extern "C" fn coil_wasi_offer_park_v1(
         machine::conservative::wasi::offer(c, words, &[], key);
     }
 }
+
+// A compiled main can lend one spill to the first explicit collection
+// in the direct MIR child's entry block. No address from the offer is
+// dereferenced. Only a live, independently linked site is inspected.
+pub(crate) struct Handoff {
+    link: Link,
+    child: usize,
+    arg: u64,
+    ip: usize,
+    words: Vec<u64>,
+}
+
+impl Handoff {
+    // SAFETY: the wrapper's argument array and live caller record.
+    unsafe fn receive(ctx: *mut NativeCtx, pc: u64, args: *const u64, n: u64, generation: u64, slot: usize) -> Option<Self> {
+        use compiler::native_mir::{MirAllocKind, MirCastKind, MirInst, MirTy, ty_of};
+        let pc = u32::try_from(pc).ok()?;
+        // SAFETY: only mixed program entries with live Body data reach
+        // the package wrapper. An accepted link already validated main.
+        unsafe {
+            let c = &*ctx;
+            if n != 1 || generation == 0 || c.calls == 0 || c.has_finalizers != 0
+                || c.gc_due != 0 || !crate::exec::native_ok() || crate::debug::active()
+            {
+                return None;
+            }
+            CALLERS.with_borrow_mut(|s| {
+                let [top] = s.links.as_slice() else { return None };
+                if s.generation != generation || top.generation != generation || top.site == rt::NO_SITE || top.base != 0
+                    || !s.complete(c, c.calls, pc) || top.entry == 0
+                {
+                    return None;
+                }
+                let e = rt::entry_of(ctx, u64::from(pc))?;
+                if e.data == 0 || e.generator || e.arity != 1 || e.ret_words != 1 {
+                    return None;
+                }
+                let main = &*(c.entry_data as *const Body);
+                let child = &*(e.data as *const Body);
+                let f = &child.mir;
+                let arg = *args;
+                if child.program != main.program || child.pc != pc || child.native.is_some()
+                    || child.is_drop || child.refused || f.opaque_words
+                    || f.home_base.is_some() || f.params.len() != 1 || ty_of(f, f.params[0]) != MirTy::HeapRef
+                    || f.ret_ty != Some(MirTy::I64) || main.mir.types.get(slot) != Some(&MirTy::HeapRef)
+                    || s.words.get(slot) != Some(&arg)
+                    || s.words.len().checked_add(f.types.len())?.checked_add(f.homes.len())? > WORDS
+                {
+                    return None;
+                }
+                // No intervening call, control transfer, cleanup, capture
+                // or suspension can carry this permission to a later site.
+                // The ordinary cleanup homes are contiguous with the
+                // registers. External homes and cleanup execution cannot
+                // cross the handoff. unwind drops it before running pads.
+                let block = f.blocks.get(child.exec().entry as usize)?;
+                let collect = common::host_native_id(common::GC_COLLECT_NATIVE)?;
+                let weak = common::host_native_id("gc_weak")?;
+                let mut ops = block.insts.iter().enumerate();
+                let ip = loop {
+                    let (i, inst) = ops.next()?;
+                    match inst {
+                        MirInst::HostInvoke { native_id, args, dest_hi: None, .. }
+                            if usize::from(*native_id) == collect && args.is_empty() => break i,
+                        MirInst::HostInvoke { native_id, .. } if usize::from(*native_id) == weak => {}
+                        MirInst::Const { .. } | MirInst::Alloc { kind: MirAllocKind::Object { .. }, .. }
+                        | MirInst::Cast { kind: MirCastKind::Word, .. } | MirInst::HomeStore { .. }
+                        | MirInst::HeapFieldStore { scalar: true, owned: None, .. }
+                        | MirInst::KeepAlive { .. } | MirInst::ClearWord { .. } | MirInst::GcBarrier { .. }
+                        | MirInst::RcInc { .. } => {}
+                        _ => return None,
+                    }
+                };
+                Some(Self { link: s.links.pop()?, child: e.data, arg, ip, words: std::mem::take(&mut s.words) })
+            })
+        }
+    }
+
+    // SAFETY: a live activation in the synchronous call below.
+    pub(crate) unsafe fn snapshot(mut self, a: &crate::frame::Activation, body: &Body, c: &NativeCtx) -> Option<(usize, Vec<u64>)> {
+        let [f] = a.frames.as_slice() else { return None };
+        if !CALLERS.with_borrow(|s| s.generation == self.link.generation && s.links.is_empty() && s.words.is_empty())
+            || c.calls != a.site_record.as_ptr() as u64 || a.site_record[0] != self.link.record
+            || self.link.ctx != std::ptr::from_ref(c) as usize || self.child != c.entry_data as usize
+            || self.link.child != body.pc || !std::ptr::eq(f.body, body) || f.body as usize != self.child
+            || f.base != 0 || !f.homes.is_null() || f.block != body.exec().entry || f.ip as usize != self.ip
+            || a.regs.len() != body.mir.types.len() + body.mir.homes.len() || !a.scratch.is_empty() || !a.locals.is_empty()
+            || a.parked || a.rerun || a.rerun_op || a.send.is_some() || a.callee.is_some()
+            || c.park != 0 || c.bail != 0 || !c.parked.is_null() || !c.resume.is_null() || c.gen_homes != 0
+            || !crate::exec::native_ok() || crate::debug::active()
+        {
+            return None;
+        }
+        // SAFETY: link() saved the wrapper's still-live direct call site.
+        unsafe {
+            if *(a.site_record[0] as *const [u64; 2]) != [0, self.link.site]
+                || !c.pads.as_ref().is_some_and(Vec::is_empty)
+            {
+                return None;
+            }
+        }
+        if a.regs.get(crate::reg(body.mir.params[0])) != Some(&self.arg) { return None }
+        self.words.extend_from_slice(&a.regs);
+        if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            eprintln!("coil roots: wasi mixed generation={} child={} words={}", self.link.generation, body.pc, self.words.len());
+        }
+        Some((self.link.entry as usize, self.words))
+    }
+}
+
+/// # Safety
+/// Same as coil_native_call_pc, immediately after roots_enter on a
+/// direct main call. The wrapper consumes or revokes the ticket first.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_call_mir_v1(ctx: *mut NativeCtx, pc: u64, args: *const u64, n: u64, generation: u64, slot: usize) -> u64 {
+    // SAFETY: this is the same live argument array and context. The
+    // checked entry has the ordinary mixed-program MIR entry convention.
+    unsafe {
+        let Some(ticket) = Handoff::receive(ctx, pc, args, n, generation, slot) else {
+            // No outer spill is valid at this sole-main boundary. Also
+            // discard an orphaned link if the supplied token was zero.
+            CALLERS.with_borrow_mut(|s| {
+                s.links.clear();
+                s.words.clear();
+            });
+            return rt::coil_native_call_pc(ctx, pc, args, n);
+        };
+        let saved = (*ctx).entry_data;
+        (*ctx).entry_data = ticket.child as u64;
+        let out = crate::exec::enter(ctx, args, Some(Box::new(ticket)));
+        (*ctx).entry_data = saved;
+        out
+    }
+}

@@ -110,7 +110,16 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
-            env.chain = Some(emit::Chain { enter, leave, collect, poll });
+            let mixed = if r.exports.contains_key(emit::CALL_MIR) {
+                let (helper, ty) = r.func(emit::CALL_MIR)?;
+                if ty.params != [P, W, P, W, W, P] || ty.results != [W] {
+                    return Err("the runner has a different mixed call protocol".into());
+                }
+                Some(helper)
+            } else {
+                None
+            };
+            env.chain = Some(emit::Chain { enter, leave, collect, poll, mixed });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
@@ -151,6 +160,7 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
             is_drop: b.name.ends_with("::drop") && b.mir.params.len() == 1,
             may_park: false,
             collect_leaf: b.mir.is_collect_leaf(),
+            mixed_call: env.chain.is_some_and(|c| c.mixed.is_some()) && emit::explicit_collect(&b.mir),
             collects: env.chain.is_some_and(|chain| emit::explicit_collect(&b.mir)
                 || (chain.poll.is_some() && emit::has_loop(&b.mir))),
         })

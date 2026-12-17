@@ -19,6 +19,18 @@ use crate::{Body, reg};
 /// `ctx` is the call's live context and its `entry_data` a [`Body`] of a
 /// live program; `args` holds the body's arity in words.
 pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> u64 {
+    // SAFETY: the ordinary entry has no caller handoff.
+    unsafe {
+        enter(ctx, args, #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] None)
+    }
+}
+
+// SAFETY: same entry contract. Only the checked direct WASI wrapper
+// can supply a handoff, before any child instructions have executed.
+pub(crate) unsafe fn enter(
+    ctx: *mut NativeCtx, args: *const u64,
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] mixed: Option<Box<crate::wasi_chain::Handoff>>,
+) -> u64 {
     // SAFETY: as this function's.
     unsafe {
         let body = &*((*ctx).entry_data as *const Body);
@@ -52,6 +64,8 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
         // Another thread may poison the limit to cancel the call.
         let limit = std::sync::atomic::AtomicU64::from_ptr(&raw mut (*ctx).stack_limit).load(std::sync::atomic::Ordering::Relaxed);
         if (std::ptr::addr_of!(marker) as u64) < limit {
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            drop(mixed);
             rt::coil_native_unwind(ctx, TRAP_STACK, u64::from(body.entry_site));
             return 0;
         }
@@ -71,10 +85,14 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
                     crate::debug::leave(&raw mut act);
                     out
                 } else {
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    { act.mixed = mixed; }
                     run::<false>(&raw mut act)
                 }
             }
             false => {
+                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                drop(mixed);
                 rt::coil_native_unwind(ctx, TRAP_STACK, u64::from(body.entry_site));
                 0
             }
@@ -589,6 +607,8 @@ enum Flow {
 unsafe fn unwind(act: *mut Activation, code: u64) -> u64 {
     // SAFETY: the running activation.
     unsafe {
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        { (*act).mixed = None; }
         let ctx = (*act).ctx;
         if (*ctx).park != 0 || !(*ctx).parked.is_null() {
             // No unwind: the frames stay, for a resume. Parked in compiled
@@ -701,6 +721,8 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                     return unwind(act, TRAP_STACK);
                 }
                 if (*ctx).gc_due != 0 {
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    { (*act).mixed = None; }
                     rt::coil_native_collect(ctx);
                 }
                 exec.blocks[block].first as usize
@@ -1339,10 +1361,16 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let argv = words!(args);
                 let invoke = || rt::coil_native_host(ctx, u64::from(*native_id), u64::from(*layout), argv, args.len() as u64);
                 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-                let w = if args.is_empty() && machine::conservative::on()
-                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
-                    && (*act).scratch.is_empty() && (*act).complete_frames(&*ctx, body)
-                {
+                let collecting = args.is_empty() && machine::conservative::on()
+                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id));
+                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                let w = if collecting && let Some(ticket) = (*act).mixed.take() {
+                    if let Some((main, words)) = ticket.snapshot(&*act, body, &*ctx) {
+                        machine::conservative::wasi::publish_mixed(ctx, main, &words, invoke)
+                    } else {
+                        invoke()
+                    }
+                } else if collecting && (*act).scratch.is_empty() && (*act).complete_frames(&*ctx, body) {
                     if (*act).frames.len() > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                         eprintln!("coil roots: wasi interp chain frames={} words={}", (*act).frames.len(), (*act).regs.len());
                     }

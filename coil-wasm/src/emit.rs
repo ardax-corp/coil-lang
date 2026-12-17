@@ -21,6 +21,7 @@ mod lanes;
 mod maps;
 
 pub const POLL_CHAIN: &str = "coil_wasi_poll_chain_v1";
+pub const CALL_MIR: &str = "coil_wasi_call_mir_v1";
 pub const ROOTS_ENTER: &str = "coil_wasi_roots_enter_v1";
 pub const ROOTS_LEAVE: &str = "coil_wasi_roots_leave_v1";
 pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
@@ -31,6 +32,7 @@ pub struct Chain {
     pub leave: u32,
     pub collect: u32,
     pub poll: Option<u32>,
+    pub mixed: Option<u32>,
 }
 
 fn positions(f: &MirFunc) -> Vec<usize> {
@@ -198,6 +200,7 @@ pub struct Callee {
     pub may_park: bool,
     pub collect_leaf: bool,
     pub collects: bool,
+    pub mixed_call: bool,
 }
 
 /// A body's wasm type: `ctx`, then its parameters; one result per word.
@@ -1540,6 +1543,31 @@ impl<'a> Lower<'a> {
     fn chain_enter(&mut self, child: u32) -> Option<Chain> {
         let (chain, main, pc, record) = self.chain_site()?;
         if child == main { return None }
+        self.spill_caller(chain, main, pc, record, child);
+        if chain.poll.is_some() {
+            // Publish zero on refusal, including a recursive main.
+            self.c.i32_const(self.env.data_at as i32).local_get(self.t1).i64_store(512 * 8);
+        }
+        Some(chain)
+    }
+
+    // Only a direct, single managed argument from main. A receiver
+    // without the optional helper keeps the ordinary call_pc path.
+    fn mixed_enter(&mut self, child: u32) -> Option<u32> {
+        let chain = self.env.chain?;
+        let helper = chain.mixed?;
+        let (main, _) = self.env.collect_main?;
+        self.park_site?;
+        if self.pc != Some(main) || child == main || self.f.opaque_words
+            || self.f.home_base.is_some() || !(1..=512).contains(&self.park_words())
+        {
+            return None;
+        }
+        self.spill_caller(chain, main, main, self.park.as_ref()?.calls, child);
+        Some(helper)
+    }
+
+    fn spill_caller(&mut self, chain: Chain, main: u32, pc: u32, record: u32, child: u32) {
         if pc == main {
             let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
             self.c.i64_const(0).local_set(self.t1);
@@ -1552,11 +1580,6 @@ impl<'a> Lower<'a> {
         self.c.i32_const(pc as i32).i32_const(child as i32).local_get(record);
         self.c.i32_const(self.env.data_at as i32).i32_const(n).call(chain.enter).local_set(self.t1);
         if pc == main { self.c.end(); }
-        if chain.poll.is_some() {
-            // Publish zero on refusal, including a recursive main.
-            self.c.i32_const(self.env.data_at as i32).local_get(self.t1).i64_store(512 * 8);
-        }
-        Some(chain)
     }
 
     fn collect_chain(&mut self, layout: u8, site: u64) -> bool {
@@ -3076,7 +3099,16 @@ impl<'a> Lower<'a> {
                 }
                 self.c.local_get(self.spt).i64_const(n as i64);
                 self.push_call(site);
-                self.call_helper("coil_native_call_pc");
+                if site != NO_SITE && callee.mixed_call && callee.params == 1 && callee.words == 1
+                    && dest_hi.is_none() && let [Word::Value(v)] = args && ty_of(self.f, *v) == MirTy::HeapRef
+                    && let Some(helper) = self.mixed_enter(pc)
+                {
+                    // The wrapper removes this generation from the chain
+                    // before running any callee instructions, even on refusal.
+                    self.c.local_get(self.t1).i32_const(v.index() as i32).call(helper);
+                } else {
+                    self.call_helper("coil_native_call_pc");
+                }
                 self.pop_call();
                 self.set_word(dest);
                 self.release(bytes as u32);

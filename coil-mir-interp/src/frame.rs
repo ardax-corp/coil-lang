@@ -48,7 +48,9 @@ pub(crate) struct Activation {
     pub(crate) send: Option<u64>,
     /// Parked in compiled code the top frame called: that code's state.
     pub(crate) callee: Option<Callee>,
-    site_record: [u64; 4],
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) mixed: Option<Box<crate::wasi_chain::Handoff>>,
+    pub(crate) site_record: [u64; 4],
     /// Where [`Self::link`] named `regs` and `scratch` for the collector.
     words_at: [*const Vec<u64>; 2],
 }
@@ -83,7 +85,13 @@ impl Drop for Callee {
 impl Activation {
     pub(crate) fn new(ctx: *mut NativeCtx) -> Self {
         let (frames, regs, scratch) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-        Self { ctx, frames, regs, scratch, locals: Vec::new(), parked: false, rerun: false, rerun_op: false, send: None, callee: None, site_record: [0; 4], words_at: [std::ptr::null(); 2] }
+        Self {
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            mixed: None,
+            ctx, frames, regs, scratch, locals: Vec::new(), parked: false,
+            rerun: false, rerun_op: false, send: None, callee: None,
+            site_record: [0; 4], words_at: [std::ptr::null(); 2],
+        }
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
