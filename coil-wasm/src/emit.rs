@@ -641,7 +641,8 @@ impl<'a> Lower<'a> {
             let (single, finish, cancel) = chain.reverse?;
             let start = if f.params.len() == 1 { single } else { chain.arrays?.1 };
             (park.is_some() && (1..=512).contains(&f.params.len())
-                && f.params.iter().all(|&p| ty_of(f, p) == MirTy::HeapRef)
+                && f.params.iter().any(|&p| ty_of(f, p) == MirTy::HeapRef)
+                && f.params.iter().all(|&p| matches!(ty_of(f, p), MirTy::HeapRef | MirTy::I64 | MirTy::Bool | MirTy::F64))
                 && f.ret_ty == Some(MirTy::I64) && ret_words(f) == 1 && f.home_base.is_none()
                 && !f.opaque_words && f.types.len() + f.homes.len() <= 512
                 && callees.iter().any(|c| c.func.is_none()) && explicit_collect(f))
@@ -1591,7 +1592,8 @@ impl<'a> Lower<'a> {
         Some(chain)
     }
 
-    // Only direct managed arguments from main. A receiver
+    // Only direct typed arguments from main. The runner checks the
+    // source of each integer before excluding it from the root copy. A receiver
     // without the optional helper keeps the ordinary call_pc path.
     fn mixed_enter(&mut self, child: u32, n: usize) -> Option<u32> {
         let chain = self.env.chain?;
@@ -3166,7 +3168,9 @@ impl<'a> Lower<'a> {
                 self.push_call(site);
                 if site != NO_SITE && callee.mixed_call && callee.params == args.len() && (1..=512).contains(&n)
                     && callee.words == 1 && dest_hi.is_none()
-                    && args.iter().all(|w| matches!(w, Word::Value(v) if ty_of(self.f, *v) == MirTy::HeapRef))
+                    && args.iter().any(|w| matches!(w, Word::Value(v) if ty_of(self.f, *v) == MirTy::HeapRef))
+                    && args.iter().all(|w| matches!(w, Word::Value(v)
+                        if matches!(ty_of(self.f, *v), MirTy::HeapRef | MirTy::I64 | MirTy::Bool | MirTy::F64)))
                     && let Some(helper) = self.mixed_enter(pc, n)
                 {
                     self.c.local_get(self.t1);

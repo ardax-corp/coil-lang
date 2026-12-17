@@ -320,30 +320,93 @@ pub unsafe extern "C" fn coil_wasi_offer_park_v1(
     }
 }
 
-// Match by position, including repeated registers and equal handles.
-// An absent slot, padded word or scalar invalidates the entire loan.
-fn arguments(
-    caller: &Body, regs: &[u64], slots: impl ExactSizeIterator<Item = usize>, child: &Body, args: &[u64],
-) -> bool {
-    use compiler::native_mir::MirTy;
-    slots.len() == args.len() && slots.zip(args).all(|(slot, word)| {
-        caller.mir.types.get(slot) == Some(&MirTy::HeapRef) && regs.get(slot) == Some(word)
-    }) && parameters(child, args)
+// A plain I64 can carry an erased object. scalar_words is a lowering
+// fact, absent in archives. Admit only definitions known to be numbers
+// from the archived instruction itself (as in rc_insert).
+fn number(body: &Body, slot: usize) -> bool {
+    use compiler::native_mir::{MirBinOp, MirConst, MirInst};
+    body.mir.blocks.iter().flat_map(|b| &b.insts).any(|i| match i {
+        MirInst::Const { dest, c: MirConst::I64(_) } | MirInst::ArrayLen { dest, .. }
+        | MirInst::Bin { dest, op: MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div
+            | MirBinOp::Rem | MirBinOp::Pow, .. } => crate::reg(*dest) == slot,
+        _ => false,
+    })
 }
 
-fn parameters(child: &Body, args: &[u64]) -> bool {
-    use compiler::native_mir::MirTy;
-    (1..=WORDS).contains(&args.len()) && child.mir.params.len() == args.len()
-        && child.mir.params.iter().all(|&p| child.mir.types.get(crate::reg(p)) == Some(&MirTy::HeapRef))
+struct Arguments {
+    values: Vec<u64>,
+    // (argument position, caller source register), including repeats.
+    scalars: Vec<(usize, usize)>,
 }
 
-fn materialized(child: &Body, regs: &[u64], args: &[u64]) -> bool {
-    parameters(child, args) && child.mir.params.iter().zip(args).all(|(&p, word)| regs.get(crate::reg(p)) == Some(word))
-}
+impl Arguments {
+    fn check(
+        caller: &Body, regs: &[u64], slots: impl ExactSizeIterator<Item = usize>, child: &Body, args: &[u64],
+    ) -> Option<Self> {
+        use compiler::native_mir::MirTy;
+        if !(1..=WORDS).contains(&args.len()) || slots.len() != args.len() || child.mir.params.len() != args.len()
+            || caller.mir.opaque_words || child.mir.opaque_words
+        {
+            return None;
+        }
+        let mut scalars = Vec::new();
+        for (i, slot) in slots.enumerate() {
+            let ty = *caller.mir.types.get(slot)?;
+            let param = crate::reg(child.mir.params[i]);
+            if child.mir.types.get(param) != Some(&ty) || regs.get(slot) != Some(&args[i]) { return None }
+            match ty {
+                MirTy::HeapRef => {}
+                MirTy::I64 if number(caller, slot) => scalars.push((i, slot)),
+                MirTy::F64 | MirTy::Bool => scalars.push((i, slot)),
+                _ => return None,
+            }
+        }
+        if scalars.len() == args.len() { return None }
+        Some(Self { values: args.to_vec(), scalars })
+    }
 
-fn trace_args(route: &str, generation: u64, pc: u32, words: usize, args: &[u64]) {
-    let aliases = args.iter().enumerate().any(|(i, arg)| args[..i].contains(arg));
-    eprintln!("coil roots: wasi {route} generation={generation} child={pc} words={words} args={} aliases={aliases}", args.len());
+    // Validate original words before filtering. Never clear by value:
+    // a managed register may hold exactly the same bits as a number.
+    // Preserve the full extent, including homes and scratch, for limits.
+    // SAFETY: the running call owns the context and its live heap.
+    unsafe fn append(&self, c: &NativeCtx, snapshot: &mut Vec<u64>, child: &Body, regs: &[u64]) -> Option<()> {
+        let params = &child.mir.params;
+        if params.len() != self.values.len()
+            || !params.iter().zip(&self.values).all(|(&p, word)| regs.get(crate::reg(p)) == Some(word))
+        {
+            return None;
+        }
+        let base = snapshot.len();
+        snapshot.extend_from_slice(regs);
+        for &(i, slot) in &self.scalars {
+            snapshot[slot] = 0;
+            snapshot[base + crate::reg(params[i])] = 0;
+        }
+        // A cast, home or scratch may still duplicate the number.
+        // An independently validated managed argument witnesses a real
+        // owner of those bits. Otherwise retain all on an ambiguous copy.
+        for &(i, _) in &self.scalars {
+            let bits = self.values[i];
+            if bits == 0 || !snapshot.contains(&bits) { continue }
+            // SAFETY: no host call or allocation spans this range query.
+            let heap = unsafe { c.heap.as_ref()? };
+            if heap.may_be_ref(bits.into()) && !params.iter().enumerate().any(|(j, &p)| {
+                child.mir.types[crate::reg(p)] == compiler::native_mir::MirTy::HeapRef && self.values[j] == bits
+            }) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn report(&self, route: &str, generation: u64, child: &Body, words: usize) {
+        use compiler::native_mir::MirTy;
+        let managed = |i: usize| child.mir.types[crate::reg(child.mir.params[i])] == MirTy::HeapRef;
+        let aliases = self.values.iter().enumerate().any(|(i, arg)| managed(i)
+            && self.values[..i].iter().enumerate().any(|(j, v)| managed(j) && v == arg));
+        eprintln!("coil roots: wasi {route} generation={generation} child={} words={words} args={} scalars={} aliases={aliases}",
+            child.pc, self.values.len(), self.scalars.len());
+    }
 }
 
 // A compiled main can lend one spill to the first explicit collection
@@ -352,7 +415,7 @@ fn trace_args(route: &str, generation: u64, pc: u32, words: usize, args: &[u64])
 pub(crate) struct Handoff {
     link: Link,
     child: usize,
-    args: Vec<u64>,
+    args: Arguments,
     ip: usize,
     words: Vec<u64>,
 }
@@ -390,13 +453,13 @@ impl Handoff {
                 if child.program != main.program || child.pc != pc || child.native.is_some()
                     || child.is_drop || child.refused || f.opaque_words
                     || f.home_base.is_some() || f.ret_ty != Some(MirTy::I64)
-                    || !arguments(main, &s.words, slots.iter().copied(), child, actual)
                     || s.words.len().checked_add(f.types.len())?.checked_add(f.homes.len())? > WORDS
                 {
                     return None;
                 }
+                let args = Arguments::check(main, &s.words, slots.iter().copied(), child, actual)?;
                 let ip = collect_prefix(child)?;
-                Some(Self { link: s.links.pop()?, child: e.data, args: actual.to_vec(), ip, words: std::mem::take(&mut s.words) })
+                Some(Self { link: s.links.pop()?, child: e.data, args, ip, words: std::mem::take(&mut s.words) })
             })
         }
     }
@@ -424,10 +487,10 @@ impl Handoff {
                 return None;
             }
         }
-        if !materialized(body, &a.regs, &self.args) { return None }
-        self.words.extend_from_slice(&a.regs);
+        // SAFETY: the synchronous activation still owns this context.
+        unsafe { self.args.append(c, &mut self.words, body, &a.regs)? };
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-            trace_args("mixed", self.link.generation, body.pc, self.words.len(), &self.args);
+            self.args.report("mixed", self.link.generation, body, self.words.len());
         }
         Some((self.link.entry as usize, self.words))
     }
@@ -528,7 +591,7 @@ struct Loan {
     at: (u32, u32),
     child: usize,
     pc: u32,
-    args: Vec<u64>,
+    args: Arguments,
     record: usize,
     words: Vec<u64>,
 }
@@ -564,12 +627,13 @@ pub(crate) unsafe fn lend(
     }
     let op = f.blocks.get(frame.block as usize)?.insts.get(frame.ip as usize)?;
     let MirInst::Call { target, args: sources, dest_hi: None, dest_more, .. } = op else { return None };
-    if !dest_more.is_empty() || !arguments(main, &a.regs, sources.iter().copied().map(crate::reg), child, args)
+    if !dest_more.is_empty()
         || !std::ptr::eq(crate::exec::program(main).body_at(*target)?, child)
     {
         return None;
     }
     collect_prefix(child)?;
+    let checked = Arguments::check(main, &a.regs, sources.iter().copied().map(crate::reg), child, args)?;
     // SAFETY: the running activation owns the live context and entries.
     unsafe {
         let c = &*a.ctx;
@@ -596,7 +660,7 @@ pub(crate) unsafe fn lend(
         LOAN.set(Some(Loan {
             generation, ctx: a.ctx as usize, main: c.entry_data as usize, caller: c.calls,
             activation: a, site: a.site_record,
-            at: (frame.block, frame.ip), child: e.data, pc: child.pc, args: args.to_vec(), record: 0, words,
+            at: (frame.block, frame.ip), child: e.data, pc: child.pc, args: checked, record: 0, words,
         }));
         Some(Revoke)
     }
@@ -637,7 +701,7 @@ unsafe fn mir_enter(ctx: *mut NativeCtx, pc: u32, record: *const u64, args: &[u6
     let Some(mut loan) = LOAN.take() else { return 0 };
     // SAFETY: this is the context passed to this compiled entry.
     let c = unsafe { &*ctx };
-    if !loan.current(ctx, pc) || record.is_null() || loan.record != 0 || loan.args != args
+    if !loan.current(ctx, pc) || record.is_null() || loan.record != 0 || loan.args.values != args
         || c.calls != loan.caller || c.entry_data != 0 || !c.resume.is_null()
     {
         return 0;
@@ -690,13 +754,12 @@ pub unsafe extern "C" fn coil_wasi_mir_collect_v1(
         let child = &*(loan.child as *const Body);
         let words = std::slice::from_raw_parts(spill, n);
         if a.ctx != ctx || parent.body as usize != loan.main || (parent.block, parent.ip) != loan.at
-            || !materialized(child, words, &loan.args)
+            || loan.args.append(c, &mut loan.words, child, words).is_none()
         {
             return invoke();
         }
-        loan.words.extend_from_slice(words);
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-            trace_args("reverse", generation, pc, loan.words.len(), &loan.args);
+            loan.args.report("reverse", generation, child, loan.words.len());
         }
         machine::conservative::wasi::publish_mixed(ctx, loan.main, &loan.words, invoke)
     }
