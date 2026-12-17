@@ -268,7 +268,10 @@ fn through_archive(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> 
     let bytes = compiler::native_mir::archive::encode(&bodies, body_ids, &[]);
     let (back, pcs) = compiler::native_mir::archive::decode(&bytes).expect("the archive format reads what it wrote");
     assert_eq!(back.len(), bodies.len(), "bodies through the archive format");
-    for (a, b) in bodies.iter().zip(&back) {
+    for (mut a, b) in bodies.into_iter().zip(&back) {
+        // A decoded body must never inherit an in-memory wait proof.
+        assert!(b.mir.wait_owner.is_none());
+        a.mir.wait_owner = None;
         assert_eq!(a.name, b.name);
         assert_eq!(a.entry, b.entry, "{}", a.name);
         assert!(a.mir == b.mir, "{} changed through the archive format", a.name);

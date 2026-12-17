@@ -645,6 +645,36 @@ fn compile_src_with_tests(src: &str) -> (Pipeline, Compiled) {
     (pipeline, compiled)
 }
 
+#[test]
+fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
+    let src = include_str!("../../tests/memory/rc_direct_wait.coil");
+    let (pipeline, compiled) = compile_src_with_tests(src);
+    let f = compiled.body("direct_wait");
+    let (site, owner, home) = f.wait_owner.unwrap_or_else(|| panic!("no certified wait in {f}"));
+    let insts = &f.blocks[0].insts;
+    let at = insts.iter().position(|i| matches!(i, MirInst::HostInvoke {
+        native_id: common::TASK_COND_WAIT_ID, dest, ..
+    } if *dest == site)).unwrap();
+    assert!(insts[..at].iter().any(|i| matches!(i, MirInst::HomeStore { home: h, .. } if *h == home)));
+    assert!(insts[at + 1..].iter().any(|i| matches!(i, MirInst::RcDec { src, .. } if *src == owner)));
+    assert_ne!(f.counted_homes().unwrap() & (1 << home), 0);
+    let bytes = compiler::native_mir::archive::encode(&compiled.bodies, &body_ids(&pipeline), &[]);
+    let (decoded, _) = compiler::native_mir::archive::decode(&bytes).unwrap();
+    assert!(decoded.iter().all(|b| b.mir.wait_owner.is_none()));
+
+    // The interpreter's raw entry retains the safepoint barrier alias.
+    let mut raw = test_pipeline();
+    raw.set_include_tests(true);
+    raw.set_opt_level(compiler::OptLevel::None);
+    compiler::native_mir::start_raw_capture();
+    raw.compile_src(src).expect("direct wait in raw MIR");
+    let bodies = compiler::native_mir::take_native_capture();
+    assert!(bodies.iter().any(|b| b.name == "direct_wait" && b.mir.wait_owner.is_some()));
+
+    let (_, nested) = compile_src_with_tests(include_str!("../../tests/memory/rc_wait_owners.coil"));
+    assert!(nested.bodies.iter().all(|b| b.mir.wait_owner.is_none()));
+}
+
 fn run_harness_src(src: &str) -> String {
     let (pipeline, compiled) = compile_src_with_tests(src);
     run_compiled(compiled, &pipeline, None)

@@ -658,13 +658,23 @@ fn insert_rc_in(func: &mut MirFunc, pad: bool, facts: &Facts, own: Option<Label>
     // did before).
     let twin = own.is_some_and(|l| facts.owned_params.contains_key(&l))
         && func.blocks.iter().any(|b| b.insts.last().is_some_and(|i| is_tail_call_inst(func, b, i)));
-    let (ops, homes) = pass.run(func, !pad && !twin);
+    func.wait_owner = None;
+    let (ops, homes) = pass.run(func, !pad && !twin, coro && !twin && !pad);
     n += ops;
     if let Some(p) = func.cleanup.as_deref_mut() {
         n += release_object_homes(p, &object_homes);
     }
     n -= cancel_pairs(func, &homes);
-    n + unwind_homes(func, &homes)
+    n += unwind_homes(func, &homes);
+    // Both exits must release the same acquisition. A body without a
+    // generated pad (including a refused pad) cannot lend a wait root.
+    if let Some((_, owner, home)) = func.wait_owner
+        && (func.counted_homes().is_none_or(|mask| mask & (1 << home) == 0)
+            || !func.blocks[0].insts.iter().any(|i| matches!(i, MirInst::RcDec { src, guard: None, .. } if *src == owner)))
+    {
+        func.wait_owner = None;
+    }
+    n
 }
 
 /// Before a cleanup pad resumes the unwind (its `defer`s done), the words
@@ -1519,7 +1529,42 @@ impl Pass {
         out
     }
 
-    fn run(&self, func: &mut MirFunc, unwinds: bool) -> (usize, HashMap<ValueId, u16>) {
+    /// A direct task entry with no other frame-owned storage. Before
+    /// the wait allow only construction of one local object with scalar
+    /// fields. In particular no transfer, call, phi or external owner
+    /// can hide behind the wait's argument or its scalar return word.
+    fn wait_owner(&self, f: &MirFunc, live_after: &[HashSet<ValueId>], homes: &HashMap<ValueId, u16>) -> Option<(ValueId, ValueId, u16)> {
+        let [key] = f.params.as_slice() else { return None };
+        if self.root(*key).is_some() || ty_of(f, *key) != MirTy::I64 || f.opaque_words
+            || !f.homes.is_empty() || f.cleanup.is_some() || f.home_base.is_some()
+        {
+            return None;
+        }
+        let mut local = None;
+        for (i, inst) in f.blocks[0].insts.iter().enumerate() {
+            match inst {
+                MirInst::Const { .. } => {}
+                MirInst::GcBarrier { object, .. } if Some(*object) == local => {}
+                MirInst::Alloc { dest, kind: super::inst::MirAllocKind::Object { .. }, .. }
+                    if local.is_none() && !f.region_allocs.contains(dest) => local = Some(*dest),
+                // Raw MIR stores through the barrier's alias of the allocation.
+                MirInst::HeapFieldStore { object, scalar: true, owned: None, .. }
+                    if local.is_some() && self.owned(*object) == local => {}
+                MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, dest, dest_hi: None, args, .. }
+                    if args.as_slice() == [*key] && self.root(*dest).is_none() => {
+                    let owner = local?;
+                    let home = *homes.get(&owner)?;
+                    return (home < 64 && live_after[i].len() == 1 && live_after[i].contains(&owner)
+                        && ty_of(f, owner) == MirTy::HeapRef && self.owned(owner) == Some(owner))
+                        .then_some((*dest, owner, home));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn run(&self, func: &mut MirFunc, unwinds: bool, task_entry: bool) -> (usize, HashMap<ValueId, u16>) {
         if self.base.is_empty() {
             return (0, HashMap::new());
         }
@@ -1571,6 +1616,9 @@ impl Pass {
                 if !inst.is_phi() {
                     live.extend(self.used_roots(inst));
                 }
+            }
+            if task_entry && n == 1 && !homes.is_empty() && matches!(term, Terminator::Return { .. }) {
+                func.wait_owner = self.wait_owner(func, &live_after, &homes);
             }
             // Roots this block moves into an owning twin, past which it
             // neither releases nor frees them.
