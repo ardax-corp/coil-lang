@@ -1,0 +1,82 @@
+# String backing policy
+
+This slice covers representation, growth after concatenation and compaction of
+kept views. It is independent of the format parser and scalar renderer.
+The policy is private to the machine build. It changes neither the public
+string API nor the MIR archive or host native IDs.
+
+## Decisions and checks
+
+- The build folds `machine/src/memory/string_classes.coil` into four rows
+  covering inline, medium, large and wider-than-u32 lengths. The columns
+  select copy, decode, slice, shared slice, join and shared join. The build
+  checks the representation constraints before emitting the rows. The native
+  short-slice and packed-byte decode emitters get their limit from this same
+  policy through `StringAlloc.max`. They can construct inline strings without
+  calling the machine. They therefore have no per-call host audit event.
+- `StrData` stores up to 30 UTF-8 bytes inline. An ordinary longer copy is
+  owned. Packed decode checks UTF-8 before the policy selects a representation.
+  A dead input's medium byte array can pass directly to `OwnedText`. On an
+  error the caller gets the original array back. At 4096 bytes the plan
+  selects a shared copy. A long, valid slice of a shared value keeps its
+  buffer with an offset and zero charge. A long slice of owned text starts
+  a new shared buffer.
+- A shared join asks the host to claim the tail using a checked atomic
+  compare-and-exchange. A successful claim charges just the appended bytes.
+  If the tail moved or space ran out, the machine consults the join row
+  again. `string_growth` in `string_storage.coil` selects doubled capacity
+  or owned storage if the charge cannot fit. The host checks capacity,
+  header size and layout before allocating. No existing prefix is rewritten.
+- `string_keep` passes uncharged view length, capacity and permission to
+  replace to `string_retention`. Coil keeps a view at exactly one eighth
+  of capacity. Below it, an exclusive RC owner can be compacted in place.
+  Other callers receive a compact copy. Host checks include cross-heap
+  status, count and accounting. A denied exclusive action or invalid plan
+  stops execution. There is no Rust substitute for these two planners.
+- Both functions link into the private bootstrap object for native and
+  wasm32. The MIR interpreter, JIT and packaged native programs use the
+  machine implementation. The native fast paths can skip calls for
+  non-view keeps and short values.
+
+## Lifetime and remaining migration work
+
+The object and its external bytes have independent lifetimes. Owned storage
+uses `RawBuf<u8>`. Shared storage holds an atomic owner count and immutable
+claimed prefixes. The last handle releases through `ByteAllocator` after
+the release decrement and acquire fence. Each allocation prefix holds
+the allocating pool or a global-allocation marker. The pool keeps code
+and slab services alive after the creating driver exits. Taking packed bytes
+preserves that prefix. The audit observes the prefix without changing
+allocator dispatch. Owned events include adopted buffers, so do not
+interpret them as malloc counts.
+
+This is not a zero-fallback claim for all memory paths. Remaining surfaces
+include the following.
+
+- `Heap::intern_ref` chooses a copy for young or cross-heap strings.
+  `promote_young` ages nursery objects in place. Generic generation,
+  tracing, root handling and weak or intern table cleanup remain separate.
+- `counting/rc.rs` still contains `rc_free_young_string` and
+  `rc_free_plain_string` shortcuts. These bypass the ordinary release
+  decision. String object disposal and shared-buffer final release have
+  separate host implementations. The backing audit does not count object
+  release decisions or prove equivalence of those shortcuts.
+- `rawbuf.rs` still supports global backing when a pool is unavailable.
+  Native layout probes construct real temporary strings before user code
+  starts. Include the startup counts in any migration report.
+- `compiler/src/mir/string_keep.rs` excludes generic T stores and host map
+  key stores. Insertion and lookup of sliced strings in a real HashMap test
+  byte semantics only. Key replacement, removal, resize and final table
+  disposal need separate map coverage. No map or vector policy changes here.
+
+## Audit
+
+Build with `cargo build --release -p coil -p coil-rt --features machine/string-audit`.
+Use the matching runtime library for packages. Build `coil-embed` with
+the same feature for WASI. Run `machine/tests/strings/backing.coil` with
+`--fold-calls off --no-build-cache` and the stdlib root. Capture stderr and
+run `python3 machine/tests/strings/check_audit.py rc <log>` with the actual
+mode in place of rc. Check successful exit and compare stdout against the
+checkpoint. The script requires live decode, view, claim, growth and
+retention events and rejects global backing inside the two markers.
+Count startup and shutdown separately. Disable auditing for timings.
