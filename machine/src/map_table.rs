@@ -35,6 +35,8 @@ pub const HEADER: usize = 4;
 /// own seed, so it reads back what it was filled with.
 pub const SEED: usize = 3;
 const MIN_CAP: usize = 8;
+/// Coil's growth threshold, also inlined by both code generators.
+pub const LOAD_SHIFT: u8 = include_bytes!(concat!(env!("OUT_DIR"), "/container_limits.bin"))[0];
 /// The most cells a table holds: a cell's home is its tag's low bits.
 pub const MAX_CAP: u64 = 1 << 32;
 /// A slot word once its slot is removed.
@@ -77,15 +79,29 @@ fn seed_of(ix: &[Value]) -> u64 {
     ix[SEED].as_int() as u64
 }
 
-/// The smallest cell count (a power of two, at least [`MIN_CAP`]) that
-/// keeps `n` entries at most half full.
-fn cap_for(n: usize) -> usize {
-    let mut cap = MIN_CAP;
-    while (n + 1) * 2 > cap {
-        cap *= 2;
-    }
-    assert!(cap as u64 <= MAX_CAP, "map table: more than 2^31 entries");
+/// The private Coil planner chooses a fresh or rebuilt table's size.
+/// Only bounded scalar facts cross the call. The host checks the table
+/// invariants and target width before allocating any backing storage.
+fn cap_for(n: usize, current: usize) -> usize {
+    assert!((n as u64) < MAX_CAP / 2, "map table: more than 2^31 entries");
+    let cap = planned_capacity(n, current);
+    assert!(cap as u64 <= MAX_CAP);
     cap
+}
+
+/// Legacy indexes have no packed 32-bit slot number. Both layouts use
+/// the same growth policy and must fit the target's physical word array.
+pub(crate) fn planned_capacity(n: usize, current: usize) -> usize {
+    unsafe extern "C" {
+        fn coil_bootstrap_rc_map_capacity(ctx: *const u64, entries: u64, current: u64) -> u64;
+    }
+    assert!((n as u64) < (1 << 60), "map capacity overflow");
+    // SAFETY: n is bounded, current is zero or a validated power of two,
+    // and the private planner does not read the context.
+    let cap = unsafe { coil_bootstrap_rc_map_capacity(std::ptr::null(), n as u64, current as u64) };
+    assert!(cap.is_power_of_two() && cap >= current as u64);
+    assert!(cap >= MIN_CAP as u64 && cap / 2 > n as u64);
+    usize::try_from(cap).expect("map table capacity exceeds target width")
 }
 
 /// A well-formed table's cell count: `mask + 1` a power of two and the
@@ -130,7 +146,7 @@ fn fresh(cap: usize, room: usize, seed: u64) -> crate::RawBuf<Value> {
 pub fn host_map_table(heap: &mut Heap, args: &[Value]) -> Value {
     // As `key_index::table`: no presize past 2^28 entries (wasm32).
     let n = arg(args, 0).as_int().clamp(0, 1 << 28) as usize;
-    let words = fresh(cap_for(n), n, crate::hash_seed::seed());
+    let words = fresh(cap_for(n, 0), n, crate::hash_seed::seed());
     let (obj, _) = heap.alloc(ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR), Object::Array);
     Value::from(obj.addr())
 }
@@ -199,7 +215,7 @@ fn rebuild(ix: &mut crate::RawBuf<Value>, old_cap: usize, cap: usize, renumber: 
     let tail = HEADER + old_cap;
     let slots = ix.len() - tail;
     // Room for the slots the new cells take before they grow again.
-    let room = (cap / 2).max(slots + 1);
+    let room = (cap >> LOAD_SHIFT).max(slots + 1);
     let seed = seed_of(ix);
     let mut out = fresh(cap, room, seed);
     let mask = cap - 1;
@@ -237,9 +253,9 @@ fn rebuild(ix: &mut crate::RawBuf<Value>, old_cap: usize, cap: usize, renumber: 
 /// or tombstone cell of its probe sequence. Returns the slot.
 fn add(ix: &mut crate::RawBuf<Value>, cap: usize, h: i64) -> i64 {
     let used = ix[1].as_int().max(0) as usize;
-    let cap = if (used + 1) * 2 > cap {
+    let cap = if (used + 1) << LOAD_SHIFT > cap {
         let live = ix[2].as_int().max(0) as usize;
-        let new_cap = cap_for(live + 1).max(cap);
+        let new_cap = cap_for(live + 1, cap);
         rebuild(ix, cap, new_cap, false);
         new_cap
     } else {
@@ -253,6 +269,7 @@ fn add(ix: &mut crate::RawBuf<Value>, cap: usize, h: i64) -> i64 {
         if c == 0 || c & TOMB_REF == TOMB_REF {
             let s = ix.len() - (HEADER + cap);
             assert!(s < MAX_SLOTS, "map table: more than 2^32 - 2 slots");
+            crate::memory::reserve_elements(ix, 1);
             ix[HEADER + i] = cell(t, s);
             if c == 0 {
                 ix[1] = Value::from(ix[1].as_int() + 1);
@@ -520,8 +537,7 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
             vg.as_mut().store_indexed(found, v, false);
             if heap.rc_counting() {
                 let kind = vg.as_ref().elem_kind();
-                heap.rc_inc_word(v, kind);
-                heap.rc_dec_word(old, kind);
+                heap.rc_replace_element(old, v, kind);
             }
         }
         return Value::from(found);

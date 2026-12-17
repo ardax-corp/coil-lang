@@ -13216,7 +13216,7 @@ impl<'a> Lower<'a> {
                     let used = self.b.ins().load(types::I64, t, p, 8);
                     let reuse = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, tomb, 0);
                     let used1 = self.b.ins().iadd_imm_s(used, 1);
-                    let twice = self.b.ins().ishl_imm_u(used1, 1);
+                    let twice = self.b.ins().ishl_imm_u(used1, i64::from(machine::map_table::LOAD_SHIFT));
                     let no_grow = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, twice, cells);
                     let has_room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, room);
                     let ok = self.b.ins().band(no_grow, has_room);

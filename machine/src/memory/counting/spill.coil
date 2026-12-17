@@ -36,4 +36,46 @@ fn vector_release(int owners, int edges) -> int {
     return edges;
 }
 
+// Reserve a spare slot at half load. A rebuild caused by tombstones
+// can reuse the old capacity. Only live slots affect the growth target.
+#[no_alloc]
+fn map_capacity(int entries, int current) -> int {
+    let cap = current;
+    if cap < 8 {
+        cap = 8;
+    }
+    let need = wrapping_add(entries, 1) << MAP_LOAD_SHIFT;
+    while cap < need {
+        cap = cap << 1;
+    }
+    return cap;
+}
+
+// Called only on growth. A zero request denotes a single word push
+// into full storage. Negative requests denote the target byte count,
+// positive requests count words, lane words or single-precision elements.
+#[no_alloc]
+fn vector_capacity(int current, int request) -> int {
+    if request == 0 && current < 8 {
+        return 8;
+    }
+    let need = request;
+    let floor = 4;
+    if request < 0 {
+        need = wrapping_sub(0, request);
+        floor = 8;
+    }
+    let cap = current << 1;
+    if cap < 0 {
+        return 0;
+    }
+    if cap < floor {
+        cap = floor;
+    }
+    if cap < need {
+        cap = need;
+    }
+    return cap;
+}
+
 fn main() {}
