@@ -1032,14 +1032,45 @@ impl Slab {
         (tag as usize).checked_sub(1)
     }
 
+    /// Shared slow path for old, nursery and region refills. Pass only
+    /// scalar observations to Coil, never a Rust Vec or a page address.
+    fn take_released(&mut self, key: (u32, u32)) -> Option<(usize, *mut u8)> {
+        const BATCH: usize = 16;
+        let pack = |(size, align): (u32, u32)| u64::from(size) | (u64::from(align) << 32);
+        for batch in self.released.chunks_mut(BATCH) {
+            let mut rows = [[0u64; 2]; BATCH];
+            for (row, (class, list)) in rows.iter_mut().zip(batch.iter()) {
+                *row = [pack(*class), list.len() as u64];
+            }
+            let request = [pack(key), batch.len() as u64];
+            // SAFETY: both inputs live through the call. The helper reads
+            // only the initialized prefix and returns a scalar tag.
+            let tag = unsafe {
+                crate::native::bootstrap::refill_candidate(
+                    std::ptr::null(), rows.as_ptr() as u64, request.as_ptr() as u64,
+                )
+            };
+            if tag == 0 {
+                continue;
+            }
+            let (_, list) = batch.get_mut(usize::try_from(tag - 1).ok()?)?;
+            let &i = list.last()?;
+            let chunk = self.chunks.get(i)?;
+            assert_eq!((chunk.meta.slot_size, chunk.meta.slot_align), key);
+            assert!(self.released_mask[i] && !self.retired.get(i).copied().unwrap_or(false));
+            let ptr = chunk.ptr;
+            list.pop();
+            self.set_released(i, false);
+            return Some((i, ptr));
+        }
+        None
+    }
+
     /// A chunk of the class for the nursery: a released one of that class,
     /// else a new mapping. Its slots stay off the free lists.
     fn map_young_chunk(&mut self, slot_size: usize, align: usize) -> usize {
         let key = (slot_size as u32, align as u32);
-        if let Some((_, list)) = self.released.iter_mut().find(|(k, _)| *k == key)
-            && let Some(i) = list.pop()
-        {
-            self.set_released(i, false);
+        if let Some((i, _)) = self.take_released(key) {
             i
         } else {
             // The page provider guarantees 4096-byte alignment. Let
@@ -1603,13 +1634,7 @@ impl Slab {
 
     fn carve_page(&mut self, slot_size: usize, align: usize) -> NonNull<u8> {
         let key = (slot_size as u32, align as u32);
-        if let Some((_, list)) = self.released.iter_mut().find(|(k, _)| *k == key)
-            && let Some(i) = list.pop()
-            && let Some(c) = self.chunks.get(i)
-        {
-            // Same size class, so the table's meta still describes it.
-            let ptr = c.ptr;
-            self.set_released(i, false);
+        if let Some((_, ptr)) = self.take_released(key) {
             return self.carve_slots(ptr, slot_size, align, false);
         }
         let ptr = reuse::chunk(self.hooks().stock);

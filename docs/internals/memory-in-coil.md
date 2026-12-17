@@ -238,8 +238,14 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      program's interpreted entries when supplied.
    - Slab release (#3382). The host in `machine/src/memory/slab/`
      walks the lists while it owns the pages and resolves slot membership.
-     Three helpers linked by `machine/build.rs` run on every heap. They
+     Four helpers linked by `machine/build.rs` run on every heap. They
      have no program hook IDs or archive entries.
+     - `refill_candidate` selects a nonempty released list with the
+       requested size and alignment. Old, nursery and region refills
+       share this slow path after local slots and any spares run out.
+       The host checks the newest chunk's record, release mask and
+       retirement state before popping it. A miss leaves the stock
+       and mapping paths unchanged.
      - `count_free_slots` reduces bounded batches of chunk indices and
        counts, then applies spare and already-released markers. The
        existing `scan` hook selects chunks under the two budgets.
