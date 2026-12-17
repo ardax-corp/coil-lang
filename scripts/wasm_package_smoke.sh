@@ -367,6 +367,23 @@ for mode in interp compiled; do
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'0 11 11 41\n167 71 71 23\n0 11 11 42\n171 71 71 24' ]]
   echo "ok   mixed_call ($mode)"
 
+  # The same owners in the opposite direction. Only main needs MIR.
+  out="mir_caller.$mode"
+  COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_mir_caller.coil" 2>"$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  [[ $actual == $'1 11 11 41\n167 71 71 0\n1 11 11 42\n171 71 71 0' ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 2 ]]
+  if [[ $mode == compiled ]]; then
+    grep -q '^note: `main` runs on the interpreter:' "$out.package.log"
+    [[ $(awk '/^coil roots: wasi reverse / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
+  fi
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'0 11 11 41\n167 71 71 23\n0 11 11 42\n171 71 71 24' ]]
+  echo "ok   mir_caller ($mode)"
+
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
   for strategy in bump recycle; do
