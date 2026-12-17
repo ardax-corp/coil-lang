@@ -1948,7 +1948,8 @@ impl Driver<'_> {
                 && let Some(crate::task::Block::Cond(condition)) = rec.block
             {
                 rec.mir_wait = Some(crate::task::MirWait {
-                    task: id, condition, coroutine: coro.as_ptr() as u64, generation,
+                    task: id, queue: crate::task::WaitQueue::Condition(condition),
+                    coroutine: coro.as_ptr() as u64, generation,
                 });
             }
             self.parked_tasks.insert(id, ParkedTask { call, retry: self.park_retry });
@@ -2270,10 +2271,10 @@ impl Driver<'_> {
 
 impl Driver<'_> {
     /// The running root owns the driver exclusively. Every non-root
-    /// record must occur once in the condition queues, own a distinct
+    /// record must occur once across condition and ready queues, own a distinct
     /// coroutine and match the publication of its current parked call.
-    fn blocked_mir_words(&self, words: &mut Vec<u64>) -> Result<std::collections::HashSet<u64>, &'static str> {
-        use crate::task::{Block, Cancel, ROOT, TaskState};
+    fn waiting_mir_words(&self, words: &mut Vec<u64>) -> Result<std::collections::HashSet<u64>, &'static str> {
+        use crate::task::{Block, Cancel, ROOT, STATUS_OK, TaskState, WaitQueue, Wake};
         use std::collections::HashSet;
         let missing = "parked-frames";
         let mut coros = HashSet::new();
@@ -2283,9 +2284,9 @@ impl Driver<'_> {
         let root = s.tasks.get(&ROOT).ok_or(missing)?;
         let n = self.parked_tasks.len();
         if n == 0 || s.current != ROOT || s.live != n || s.tasks.len() - 1 != n
-            || !s.released.is_empty() || !s.run_queue.is_empty()
+            || !s.released.is_empty() || root.wake.is_some()
             || root.state != TaskState::Running || root.coro.is_some() || root.block.is_some()
-            || root.mir_wait.is_some() || s.tasks.values().any(|r| r.wake.is_some() || !r.inner.is_empty()
+            || root.mir_wait.is_some() || s.tasks.values().any(|r| !r.inner.is_empty()
                 || r.cancel != Cancel::None || r.shield != 0 || r.ending.is_some()
                 || r.wait_published || r.notified_wait.is_some())
         {
@@ -2296,27 +2297,33 @@ impl Driver<'_> {
         ids.try_reserve(n).map_err(|_| missing)?;
         coros.try_reserve(n).map_err(|_| missing)?;
         keys.try_reserve_exact(n).map_err(|_| missing)?;
-        for (&condition, queue) in &s.cond_waits {
-            for &id in queue {
-                if id == ROOT || ids.len() == n || !ids.insert(id) {
-                    return Err(missing);
-                }
-                let rec = s.tasks.get(&id).ok_or(missing)?;
-                let task = self.parked_tasks.get(&id).ok_or(missing)?;
-                if task.retry || rec.state != TaskState::Blocked || !rec.started
-                    || rec.block != Some(Block::Cond(condition))
-                {
-                    return Err(missing);
-                }
-                let addr = rec.coro.ok_or(missing)?.as_ptr() as u64;
-                let receipt = rec.mir_wait.ok_or("parked-task")?;
-                if receipt.task != id || receipt.condition != condition
-                    || receipt.coroutine != addr || !coros.insert(addr)
-                {
-                    return Err("parked-task");
-                }
-                keys.push((task.call.wait_key().ok_or(missing)?, receipt.generation));
+        let blocked = s.cond_waits.iter().flat_map(|(&condition, queue)| {
+            queue.iter().map(move |&id| (id, WaitQueue::Condition(condition)))
+        });
+        let notified = s.run_queue.iter().map(|&id| (id, WaitQueue::Notified));
+        for (id, queue) in blocked.chain(notified) {
+            if id == ROOT || ids.len() == n || !ids.insert(id) {
+                return Err(missing);
             }
+            let rec = s.tasks.get(&id).ok_or(missing)?;
+            let task = self.parked_tasks.get(&id).ok_or(missing)?;
+            let consistent = match queue {
+                WaitQueue::Condition(key) => rec.state == TaskState::Blocked
+                    && rec.block == Some(Block::Cond(key)) && rec.wake.is_none(),
+                WaitQueue::Notified => rec.state == TaskState::Ready && rec.block.is_none()
+                    && matches!(rec.wake, Some(Wake::Status(STATUS_OK))),
+            };
+            if task.retry || !rec.started || !consistent {
+                return Err(missing);
+            }
+            let addr = rec.coro.ok_or(missing)?.as_ptr() as u64;
+            let receipt = rec.mir_wait.ok_or("parked-task")?;
+            if receipt.task != id || receipt.queue != queue
+                || receipt.coroutine != addr || !coros.insert(addr)
+            {
+                return Err("parked-task");
+            }
+            keys.push((task.call.wait_key().ok_or(missing)?, receipt.generation));
         }
         if ids.len() != n || keys.len() != n || coros.len() != n
             || !crate::conservative::append_waits(&mut keys, words)
@@ -2362,7 +2369,7 @@ impl GcHost for Driver<'_> {
         {
             return Err("parked-frames");
         }
-        let mut waiters = self.blocked_mir_words(words)?;
+        let mut waiters = self.waiting_mir_words(words)?;
         let mut count = 0;
         for obj in self.rt.heap.objects() {
             let Object::Coroutine(gc) = obj else { continue };

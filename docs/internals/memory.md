@@ -224,27 +224,31 @@ host visits all suspended generators, including those whose reachability
 has yet to be decided. Their words go through the existing conservative
 interior lookup and Coil trace. Stale words can keep objects alive longer.
 
-When the root is running, all other tasks must be blocked directly on
-conditions. Each must appear exactly once across all condition queues,
-with a distinct live coroutine and a driver-owned parked call. Each
-scheduler receipt binds a task, condition and coroutine to a fresh
-publication generation. The driver checks the entire set under exclusive
+While the root runs, each child must be blocked directly on a condition
+or ready from a direct notification of that wait. Each must appear once
+across the condition queues and run queue, with a distinct live
+coroutine and a driver-owned parked call. At suspension the scheduler
+receipt binds the task, condition and coroutine to a fresh publication
+generation. The driver checks the entire set under exclusive
 scheduler access. It validates every box and generation under one
 registry lock before copying any wait words. Missing, duplicate or
 stale records inhibit collection. Generations never wrap.
 
-The scheduler roots the coroutines and saved arguments. No wake word
-or pending result exists in the admitted state. Notification or
-cancellation withdraws the receipt. Only the driver can resume a call.
-It removes the call before the interpreter withdraws its publication
-and changes the activation. A later wait publishes a fresh copy even
+The scheduler roots coroutines and saved arguments. A blocked waiter
+has no wake word. Direct notification checks the original condition and
+transfers the receipt to the run queue under exclusive access. The only
+new value is a scalar success status. The parked activation stays
+immutable. A generic wake with the same status has no such receipt.
+Cancellation and dispatch revoke the receipt. Only the driver can
+resume a call. It removes the call before the interpreter withdraws
+its publication and changes the activation. A later wait publishes a fresh copy even
 when its box reuses an address. Abandonment drops the publication.
 The counted wait mask alone cannot cover temporary values.
 
 Other live scheduler shapes, mixed execution, debugger frames, external
 homes, a missing publication or an active generator inhibit collection.
-WASI still lacks complete execution
-roots. Compiled Wasm needs to expose live locals and operand-stack
+WASI still lacks complete execution roots. Compiled Wasm needs to
+expose live locals and operand-stack
 references across calls to the runtime.
 
 Run `scripts/check_parked_trace.sh <stdlib-root>` for native MIR and

@@ -104,12 +104,18 @@ pub(crate) enum Wake {
     Retry,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitQueue {
+    Condition(CondId),
+    Notified,
+}
+
 /// Non-owning facts installed by the driver only for a blocked MIR call.
 /// No activation pointer survives in the scheduler.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MirWait {
     pub task: TaskId,
-    pub condition: CondId,
+    pub queue: WaitQueue,
     pub coroutine: u64,
     pub generation: std::num::NonZeroUsize,
 }
@@ -487,7 +493,20 @@ impl Scheduler {
                 } else {
                     None
                 };
+                // Only this direct condition signal carries an immutable
+                // activation across ready(). The wake is a scalar status.
+                // Generic wake, cancellation and dispatch revoke the facts.
+                let carry = rec.mir_wait.filter(|w| {
+                    rec.state == TaskState::Blocked && rec.wake.is_none()
+                        && rec.cancel == Cancel::None && !rec.wait_published
+                        && rec.notified_wait.is_none() && w.task == id
+                        && w.queue == WaitQueue::Condition(cond)
+                });
                 self.make_ready(id, Wake::Status(STATUS_OK));
+                if let Some(wait) = carry {
+                    self.tasks.get_mut(&id).expect("notified child").mir_wait =
+                        Some(MirWait { queue: WaitQueue::Notified, ..wait });
+                }
                 if let Some(depth) = withdrawn {
                     self.tasks.get_mut(&id).expect("notified child").notified_wait = Some(depth);
                 }
@@ -1197,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_and_cancellation_withdraw_one_mir_receipt() {
+    fn only_direct_signal_transfers_a_mir_receipt_until_cancel() {
         for cancel in [false, true] {
             let mut rt = crate::runtime::Runtime::new();
             let s = rt.sched.insert(Box::new(Scheduler::new()));
@@ -1211,7 +1230,7 @@ mod tests {
                 rec.state = TaskState::Blocked;
                 rec.block = Some(Block::Cond(key));
                 rec.mir_wait = Some(MirWait {
-                    task: id, condition: key, coroutine: 0, generation: std::num::NonZeroUsize::MIN,
+                    task: id, queue: WaitQueue::Condition(key), coroutine: 0, generation: std::num::NonZeroUsize::MIN,
                 });
                 s.cond_waits.insert(key, vec![id]);
             }
@@ -1220,9 +1239,19 @@ mod tests {
             } else {
                 s.notify_cond(1, |_| panic!("no native view"));
             }
-            let s = rt.sched.as_ref().unwrap();
+            if !cancel {
+                let wait = rt.sched.as_ref().unwrap().tasks[&a].mir_wait.unwrap();
+                assert!(wait.queue == WaitQueue::Notified);
+                assert_eq!(wait.generation, std::num::NonZeroUsize::MIN);
+                rt.task_request_cancel(a);
+            }
+            let s = rt.sched.as_mut().unwrap();
             assert!(s.tasks[&a].mir_wait.is_none());
             assert!(s.tasks[&b].mir_wait.is_some());
+            // Even an identical scalar is insufficient without the
+            // checked condition transition.
+            s.make_ready(b, Wake::Status(STATUS_OK));
+            assert!(s.tasks[&b].mir_wait.is_none());
         }
     }
 
