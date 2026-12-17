@@ -1212,6 +1212,65 @@ mod linked {
 
     const HELLO: &str = "use io::sync::println;\nfn main() { let _ = println(\"hello\"); }\n";
 
+    #[test]
+    fn counted_library_releases_rows_between_host_calls() {
+        let dir = temp_dir("embed_counted_rows");
+        let lib = dir.join("librows.a");
+        let src = r#"
+use gc::{weak, upgrade, collect};
+shared class Row { pub key: int, pub label: string, }
+
+#[inline(never)]
+fn build(int key) {
+    let rows: Vec<Row> = [];
+    for i in 0..8 {
+        rows.push(new Row(i, "record"));
+    }
+    return weak(rows[key]);
+}
+
+extern fn survivors() -> int {
+    let count = 0;
+    for i in 0..8 {
+        let w = build(i);
+        collect();
+        count += match upgrade(w) {
+            Option::Some(_) => 1,
+            Option::None => 0,
+        };
+    }
+    return count;
+}
+"#;
+        let o = package_to(&dir, &lib, src, &["--emit", "lib", "--memory", "rc", "-O2"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(&c, r#"
+#include "rows.h"
+#include <stdio.h>
+int main(void) {
+    coil_runtime *rt = coil_runtime_new();
+    if (!rt) return 1;
+    for (int i = 0; i < 4; ++i) {
+        long long live = survivors();
+        if (coil_runtime_panicked(rt) || !coil_runtime_collect(rt)) return 2;
+        coil_stats stats = {0};
+        coil_runtime_stats(rt, &stats);
+        if (stats.handles) return 3;
+        printf("%lld\n", live);
+    }
+    coil_runtime_free(rt);
+    return 0;
+}
+"#).unwrap();
+        let exe = dir.join("host");
+        link(&[&c, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(c_stdout(&run), "0\n0\n0\n0\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The program is in the image: the executable need not read its own file.
     #[cfg(unix)]
     #[test]

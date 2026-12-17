@@ -148,10 +148,16 @@ pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 5] {
     }
 }
 
+/// Count hooks compete for the same native entries. Slab, region and
+/// stack hooks are independent of this choice.
+pub fn is_count_hook(name: &str) -> bool {
+    MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name)
+}
+
 /// Whether `name` is a strategy's hook: a body native code emits in place
 /// and no body calls.
 pub fn is_memory_hook(name: &str) -> bool {
-    STACK_HOOKS.contains(&name) || MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name) || name == MEM_REGION_ALLOC || SLAB_HOOKS.contains(&name)
+    STACK_HOOKS.contains(&name) || is_count_hook(name) || name == MEM_REGION_ALLOC || SLAB_HOOKS.contains(&name)
 }
 
 /// `src` with each `LAYOUT_<name>` written as `layout(index)`

@@ -120,6 +120,30 @@ fn gc_prints_what_rc_prints() {
 }
 
 #[test]
+fn a_library_captures_only_its_selected_count_hooks() {
+    use compiler::MemoryStrategy::{Arena, Counting, MarkSweep, NoFree};
+    let file = program("library-hooks");
+    std::fs::write(&file, "extern fn total(int x) -> int { return x + 1; }\n").unwrap();
+    let archive = file.with_extension("ccoil");
+    for (name, memory) in [("rc", Counting), ("none", NoFree), ("arena", Arena), ("gc", MarkSweep)] {
+        ok(coil(&["compile".as_ref(), "--memory".as_ref(), name.as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()]), name);
+        let bytes = std::fs::read(&archive).unwrap();
+        let loaded = coil_cli::load_archive_bytes(&bytes).unwrap_or_else(|_| panic!("decode {name} archive"));
+        assert_eq!(loaded.memory, memory);
+        let (bodies, _) = compiler::native_mir::archive::decode(&loaded.native_mir).unwrap();
+        let selected = compiler::macros::memory_hooks(memory);
+        for family in [Counting, Arena, MarkSweep] {
+            for hook in compiler::macros::memory_hooks(family) {
+                assert_eq!(bodies.iter().filter(|b| b.name == hook).count(), usize::from(selected.contains(&hook)), "{name} {hook}");
+            }
+        }
+        for hook in compiler::macros::STACK_HOOKS.into_iter().chain(compiler::macros::SLAB_HOOKS) {
+            assert!(bodies.iter().any(|b| b.name == hook), "{name} missing {hook}");
+        }
+    }
+}
+
+#[test]
 fn a_gc_archive_carries_the_gc_hooks() {
     let file = program("gc-archive");
     let rc = ok(coil(&[file.as_os_str()]), "rc");

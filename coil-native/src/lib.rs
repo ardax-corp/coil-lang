@@ -209,11 +209,11 @@ fn jit_with(
 /// and the C entry of each of its `exports`, by name. The code's function
 /// names and source lines (from `debug`) go to a debugger for as long as the
 /// code lives (phase 6).
-pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn], debug: &common::ProgramDebug) -> Result<machine::embed::LoadedCode, String> {
+pub fn jit_loaded(section: &[u8], memory: common::MemoryStrategy, exports: &[common::ExportedFn], debug: &common::ProgramDebug) -> Result<machine::embed::LoadedCode, String> {
     if section.is_empty() {
-        return Err("the archive carries no native MIR".to_string());
+        return Err("the archive carries no native MIR, rebuild it".to_string());
     }
-    let (bodies, pcs) = section::decode(section)?;
+    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(section, memory)?;
     let (program, entries) = jit_with(&bodies, &pcs, exports, false, Some(debug))?;
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot compile to native code: {why}"));
@@ -224,11 +224,11 @@ pub fn jit_loaded(section: &[u8], exports: &[common::ExportedFn], debug: &common
 
 /// JIT an archive's native MIR section for the coming run, for a host with
 /// no runtime to run what does not compile: every body must.
-pub fn install_section(bytes: &[u8]) -> Result<(), String> {
+pub fn install_section(bytes: &[u8], memory: common::MemoryStrategy) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("the program carries no native MIR; build it again with `coil package`".to_string());
     }
-    let (bodies, pcs) = section::decode(bytes)?;
+    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(bytes, memory)?;
     let program = jit(&bodies, &pcs)?;
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot compile to native code: {why}"));

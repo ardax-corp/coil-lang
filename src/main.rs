@@ -400,10 +400,11 @@ fn cmd_build_and_run(
     }
     if let Some(cache) = &cache
         && let Some((report, loaded)) = cache.load().and_then(|hit| Some((hit.report, load_archive_bytes(&hit.archive).ok()?)))
+        && let Ok(decoded) = compiler::native_mir::archive::decode_executable(&loaded.native_mir, loaded.memory)
     {
         end_compile_progress();
         repeat_report(&report);
-        install_section(filename, &loaded);
+        install_section(&loaded, decoded);
         run_cached(pipeline, filename, &loaded);
         return;
     }
@@ -418,6 +419,9 @@ fn cmd_build_and_run(
     };
     print_opt_stats(opt_stats, opt_stats_json);
     let bodies = compiler::native_mir::take_native_capture();
+    if let Err(why) = compiler::native_mir::archive::validate_memory_hooks(&bodies, pipeline.memory()) {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot install compiled code ({why})"));
+    }
     if let Some(cache) = &cache {
         let bytes = archive_bytes(pipeline, constants.clone(), &bodies);
         cache.store(pipeline, filename, &bytes);
@@ -566,28 +570,17 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
     machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
 }
 
-/// Install an archive's MIR for the coming run. `name` is what the error
-/// says.
-fn install_section(name: &str, loaded: &LoadedArchive) {
-    let section = &loaded.native_mir;
+/// Check the binding before looking up an image, including on build cache hits.
+fn install_section(loaded: &LoadedArchive, (bodies, pcs): (Vec<compiler::native_mir::NativeBody>, std::collections::HashMap<String, u32>)) {
     let custom_strategy = loaded.strategy_type.strip_prefix("mem::") != Some(loaded.memory.type_name());
-    if section.is_empty() {
-        return;
-    }
     #[cfg(not(target_family = "wasm"))]
-    let key = code_cache_on().then(|| code_cache::key(section)).flatten();
+    let key = code_cache_on().then(|| code_cache::key(&loaded.native_mir)).flatten();
     #[cfg(target_family = "wasm")]
     let key: Option<String> = None;
     if install_cached_code(key.as_deref()) {
         return;
     }
-    match compiler::native_mir::archive::decode(section) {
-        Ok((bodies, pcs)) => install_bodies(bodies, &pcs, key.as_deref(), custom_strategy),
-        Err(e) => {
-            eprintln!("error: `{name}`: {e}");
-            exit(1);
-        }
-    }
+    install_bodies(bodies, &pcs, key.as_deref(), custom_strategy);
 }
 
 /// Function name to body entry.
@@ -751,7 +744,11 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str) {
         let _ = pipeline.finish_reporting();
     }
 
-    install_section(archive, &loaded);
+    let decoded = compiler::native_mir::archive::decode_executable(&loaded.native_mir, loaded.memory).unwrap_or_else(|e| {
+        eprintln!("error: `{archive}`: {e}");
+        exit(1);
+    });
+    install_section(&loaded, decoded);
 
     // Weak base_dir: archive parent, for relative FFI dload paths.
     // Allow flags are compile-time only; the artifact is the grant.

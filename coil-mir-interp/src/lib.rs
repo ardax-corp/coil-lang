@@ -284,11 +284,11 @@ fn through_archive(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> 
 /// the next run, as `coil_native::install_section` does with native code:
 /// the runner of a program packaged for a host with no native code
 /// (`coil package --target wasm32-wasip1`).
-pub fn install_section(bytes: &[u8]) -> Result<(), String> {
+pub fn install_section(bytes: &[u8], memory: common::MemoryStrategy) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("the program carries no MIR; build it again with `coil package`".to_string());
     }
-    let (bodies, pcs) = compiler::native_mir::archive::decode(bytes)?;
+    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(bytes, memory)?;
     let program = prepare(bodies, &pcs);
     if let Some((name, why)) = program.refused.first() {
         return Err(format!("`{name}` cannot run: {why}"));
@@ -305,11 +305,11 @@ pub fn install_section(bytes: &[u8]) -> Result<(), String> {
 /// entry id to its entry, and `sites` are the panic sites that code names,
 /// which come first in the program's sites. Every other body runs here, and
 /// a direct call to a compiled body enters its code.
-pub fn install_section_mixed(bytes: &[u8], compiled: &HashMap<u32, machine::native::NativeEntryFn>, sites: Vec<NativeSite>) -> Result<(), String> {
+pub fn install_section_mixed(bytes: &[u8], memory: common::MemoryStrategy, compiled: &HashMap<u32, machine::native::NativeEntryFn>, sites: Vec<NativeSite>) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("the program carries no MIR; build it again with `coil package`".to_string());
     }
-    let (bodies, pcs) = compiler::native_mir::archive::decode(bytes)?;
+    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(bytes, memory)?;
     let program = prepare_mixed(bodies, &pcs, compiled, sites);
     if let Some((name, why)) = program.refused.iter().find(|(name, _)| pcs.get(name).is_none_or(|pc| !compiled.contains_key(pc))) {
         return Err(format!("`{name}` cannot run: {why}"));

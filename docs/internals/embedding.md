@@ -25,6 +25,18 @@ args, task and job hooks), the `thread::Shared` frozen arena (never freed),
 the process-wide chunk directory and heap ids 1..=254, and `exit` / `abort`
 on some runtime paths.
 
+### Memory strategy for a library without `main`
+
+The compiler captures one family of native count hooks after applying
+registered overrides. Counting and NoFree share the RC family. Arena and
+MarkSweep each have their own. The linked package carries data only, so
+the packager checks the selected family before emitting native code.
+
+Recompile libraries and archives built without `main` if their compiler
+captured competing count families. Relink static hosts as well. Replacing
+the runtime alone cannot change the headers emitted by native code.
+This change leaves the archive format and host ABI unchanged.
+
 ## Phase 1: exports and the runtime lifecycle
 
 ```coil
@@ -212,6 +224,14 @@ coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: loo
   function key, `ExportSig` word, struct layout ids), which `coil compile`
   writes from `Pipeline::exports`. A program without `main` compiles as a
   library does.
+- **Memory strategy.** Executable MIR must contain one complete family of
+  memory hooks matching the archive's resolved policy. Counting and NoFree
+  share the RC family. A custom allocator keeps the reserved names of its
+  policy when it overrides a hook. The loader checks both native and
+  interpreted names and signatures before installing code. Recompile
+  archives that carry multiple families. This check assumes trusted
+  compiler output. Linked AOT packages carry data only and use the hooks
+  compiled into the linked object.
 - **Code.** `coil_native::jit_loaded` JITs the archive's native MIR with
   `jit_with(.., exports, ..)`: as `aot` does for a library, every extern call
   goes through the callback trampolines (`Plan::ffi_callbacks`) and

@@ -19,9 +19,11 @@ mod tests {
         let mut refused = body();
         refused.mir.emit_refusal = Some("no native code");
         let pcs = HashMap::from([("f".to_string(), 4u32)]);
-        let why = crate::install_section(&encode(&[refused], &pcs, &[])).expect_err("a refused body");
+        let mut bodies = vec![refused];
+        bodies.extend(crate::embedded_hooks().iter().cloned().map(|mir| NativeBody { name: mir.name.clone(), entry: None, mir }));
+        let why = crate::install_section(&encode(&bodies, &pcs, &[]), common::MemoryStrategy::Counting).expect_err("a refused body");
         assert!(why.contains("`f` cannot compile to native code"), "{why}");
-        let why = crate::install_section(&[]).expect_err("no section");
+        let why = crate::install_section(&[], common::MemoryStrategy::Counting).expect_err("no section");
         assert!(why.contains("no native MIR"), "{why}");
     }
 

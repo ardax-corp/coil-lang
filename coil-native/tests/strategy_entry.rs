@@ -13,6 +13,21 @@ fn bodies(src: &str) -> Vec<compiler::native_mir::NativeBody> {
 }
 
 #[test]
+fn executable_binding_follows_the_compiled_policy() {
+    use common::MemoryStrategy::{Arena, Counting, MarkSweep, NoFree};
+    use compiler::native_mir::archive::{decode_executable, encode};
+
+    for policy in [Counting, Arena, MarkSweep, NoFree] {
+        let source = format!("#[memory({})]\nfn main() {{}}", policy.type_name());
+        let section = encode(&bodies(&source), &Default::default(), &[]);
+        decode_executable(&section, policy).expect("matching strategy");
+        let other = if policy == MarkSweep { Counting } else { MarkSweep };
+        let Err(why) = decode_executable(&section, other) else { panic!("wrong strategy accepted") };
+        assert!(why.contains("rebuild"), "{why}");
+    }
+}
+
+#[test]
 fn each_strategy_gives_runtime_entries() {
     for src in ["fn main() {}", "#[memory(Arena)]\nfn main() {}", "#[memory(MarkSweep)]\nfn main() {}", "#[memory(NoFree)]\nfn main() {}"] {
         let bodies = bodies(src);
@@ -436,6 +451,9 @@ impl Batch {{
 fn main() {{}}
 "#, custom_source(), std::ptr::from_mut(&mut calls) as usize);
     let bodies = configured_bodies(&src).expect("bump hooks");
+    let section = compiler::native_mir::archive::encode(&bodies, &Default::default(), &[]);
+    let (bodies, _) = compiler::native_mir::archive::decode_executable(&section, common::MemoryStrategy::Arena)
+        .expect("custom allocator keeps its validated override");
     let entries = coil_native::strategy_entries(&bodies);
     let code = std::sync::Arc::new(machine::native::NativeCode::new(entries, vec![]));
     let mut heap = Heap::default();

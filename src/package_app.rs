@@ -78,6 +78,15 @@ fn refused_exit(refused: &[(String, String)]) -> ! {
 /// `Err` when the backend fails; a body it refuses ends the run.
 #[cfg(not(target_family = "wasm"))]
 fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8]) -> Result<coil_native::AotObject, String> {
+    // The linked package carries only data. Check the code against its
+    // selected strategy here, while the hook bodies are still available.
+    let mut expected = compiler::macros::memory_hooks(pipeline.memory());
+    let mut hooks = bodies.iter().map(|b| b.name.as_str()).filter(|name| compiler::macros::is_count_hook(name)).collect::<Vec<_>>();
+    hooks.sort_unstable();
+    expected.sort_unstable();
+    if hooks != expected {
+        return Err("native count hooks disagree with the selected memory strategy".into());
+    }
     let debug = pipeline.program_debug_full();
     let mut pcs: std::collections::HashMap<String, u32> = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     if bodies.iter().any(|b| b.name == coil_native::START_NAME) {

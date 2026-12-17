@@ -116,6 +116,49 @@ pub fn decode(bytes: &[u8]) -> Result<(Vec<NativeBody>, HashMap<String, u32>), S
     Ok((bodies, pcs))
 }
 
+/// Check the binding before any engine installs code for an executable
+/// archive. Linked AOT data and tooling use separate paths. A registered
+/// allocator replaces bodies under the resolved policy's reserved names.
+/// This checks consistency within a trusted compile, not trust in its code.
+pub fn decode_executable(bytes: &[u8], memory: common::MemoryStrategy) -> Result<(Vec<NativeBody>, HashMap<String, u32>), String> {
+    if bytes.is_empty() {
+        return Err("missing executable MIR, rebuild the archive".into());
+    }
+    let (bodies, pcs) = decode(bytes).map_err(|why| format!("{why}, rebuild the archive"))?;
+    validate_memory_hooks(&bodies, memory)?;
+    Ok((bodies, pcs))
+}
+
+/// The source runner can reuse a cached code image even on a fresh compile.
+pub fn validate_memory_hooks(bodies: &[NativeBody], memory: common::MemoryStrategy) -> Result<(), String> {
+    use crate::macros::{MEM_ARENA_HOOKS, MEM_GC_HOOKS, MEM_RC_HOOKS, memory_hooks};
+
+    let active = memory_hooks(memory);
+    let mut seen = [false; 5];
+    let family = |name: &str| MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name);
+    let invalid = || format!("expected exactly one complete set of {} memory hooks, rebuild the archive", memory.type_name());
+    for body in bodies {
+        // Native plans bind the outer name, interpreted hooks the MIR name.
+        if !family(&body.name) && !family(&body.mir.name) {
+            continue;
+        }
+        let i = active.iter().position(|&name| name == body.name).ok_or_else(invalid)?;
+        let f = &body.mir;
+        if seen[i] || body.name != f.name
+            || f.params.len() != [1, 1, 4, 1, 1][i]
+            || f.params.iter().any(|&v| f.ty(v) != MirTy::I64)
+            || f.ret_ty != Some(MirTy::I64) || f.ret_hi_ty.is_some()
+        {
+            return Err(invalid());
+        }
+        seen[i] = true;
+    }
+    if seen.contains(&false) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Encoding
 

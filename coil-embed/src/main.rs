@@ -118,9 +118,9 @@ fn main() {
         );
         exit(1);
     }
-    let install = move |bytes: &[u8]| match compiled {
-        Some((entries, sites)) => coil_mir_interp::install_section_mixed(bytes, &entries, sites),
-        None => coil_mir_interp::install_section(bytes),
+    let install = move |bytes: &[u8], memory| match compiled {
+        Some((entries, sites)) => coil_mir_interp::install_section_mixed(bytes, memory, &entries, sites),
+        None => coil_mir_interp::install_section(bytes, memory),
     };
     match coil_cli::run_package_in_memory(data, exe.into(), install) {
         Some(panicked) => exit(if panicked { 1 } else { 0 }),

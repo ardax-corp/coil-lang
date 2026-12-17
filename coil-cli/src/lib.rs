@@ -217,14 +217,14 @@ fn native_lock_start(data: &[u8], trailer: PackageTrailer, search: &mut Vec<Path
 /// links, if any: `Some(panicked)`, `None` when it cannot be read.
 pub fn run_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Option<bool> {
     let exe = std::env::current_exe().ok()?;
-    run_package(package, exe, machine::native::aot_host_natives(), ffi, |_| Ok(()))
+    run_package(package, exe, machine::native::aot_host_natives(), ffi, |_, _| Ok(()))
 }
 
 /// If this process is a packaged JIT runner, run the program appended to it,
 /// `Some(panicked)`. It makes its native code at start:
-/// `prepare` takes the archive's native MIR section and installs it for the
+/// `prepare` takes the archive's MIR and resolved policy and installs code for the
 /// run. Its error stops the program.
-pub fn try_run_embedded_with(prepare: impl FnOnce(&[u8]) -> Result<(), String>) -> Option<bool> {
+pub fn try_run_embedded_with(prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>) -> Option<bool> {
     let exe = std::env::current_exe().ok()?;
     let data = std::fs::read(&exe).ok()?;
     run_package(&data, exe, machine::standard_host_natives(), Some(&FFI_LINK), prepare)
@@ -235,7 +235,7 @@ pub fn try_run_embedded_with(prepare: impl FnOnce(&[u8]) -> Result<(), String>) 
 /// its own image (`coil-embed` for `wasm32-wasip1`). `exe` stands for the
 /// running program (its directory is where FFI would look). `Some(panicked)`;
 /// `None` when `data` holds no package.
-pub fn run_package_in_memory(data: &[u8], exe: PathBuf, prepare: impl FnOnce(&[u8]) -> Result<(), String>) -> Option<bool> {
+pub fn run_package_in_memory(data: &[u8], exe: PathBuf, prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>) -> Option<bool> {
     run_package(data, exe, machine::standard_host_natives(), Some(&FFI_LINK), prepare)
 }
 
@@ -245,7 +245,7 @@ fn run_package(
     exe: PathBuf,
     host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
     ffi: Option<&FfiLink>,
-    prepare: impl FnOnce(&[u8]) -> Result<(), String>,
+    prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>,
 ) -> Option<bool> {
     let (program, start) = match package_start(data, &exe, host_natives, ffi, prepare) {
         Ok(Some(ok)) => ok,
@@ -267,7 +267,7 @@ fn run_package(
 /// and its `extern fn`s then run on the runtime returned.
 pub fn start_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Result<Box<machine::Embedded>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this executable: {e}"))?;
-    let (program, start) = package_start(package, &exe, machine::native::aot_host_natives(), ffi, |_| Ok(()))?
+    let (program, start) = package_start(package, &exe, machine::native::aot_host_natives(), ffi, |_, _| Ok(()))?
         .ok_or_else(|| "the linked Coil package is corrupt".to_string())?;
     machine::Embedded::start(program, start).ok_or_else(|| "the linked native code does not cover the Coil program".to_string())
 }
@@ -275,7 +275,7 @@ pub fn start_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Result<Box
 /// Start the `.ccoil` at `path` for a host application that loads it
 /// (docs/internals/embedding.md, phase 4): `jit` makes its code. Its FFI
 /// loads no library (a deny-all dload gate) for now.
-pub fn start_loaded_archive(path: &Path, jit: impl FnOnce(&[u8], &[common::ExportedFn], &ProgramDebug) -> Result<machine::embed::LoadedCode, String>) -> Result<Box<machine::Embedded>, String> {
+pub fn start_loaded_archive(path: &Path, jit: impl FnOnce(&[u8], common::MemoryStrategy, &[common::ExportedFn], &ProgramDebug) -> Result<machine::embed::LoadedCode, String>) -> Result<Box<machine::Embedded>, String> {
     let shown = path.display();
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{shown}`: {e}"))?;
     let loaded = match load_archive_bytes(&bytes) {
@@ -293,7 +293,7 @@ pub fn start_loaded_archive(path: &Path, jit: impl FnOnce(&[u8], &[common::Expor
     for x in &loaded.exports {
         exports.push(x.exported().ok_or_else(|| format!("`{shown}`: `extern fn {}` has a signature this runtime cannot read", x.symbol))?);
     }
-    let (code, entries) = jit(&loaded.native_mir, &exports, &loaded.debug).map_err(|e| format!("`{shown}`: {e}"))?;
+    let (code, entries) = jit(&loaded.native_mir, loaded.memory, &exports, &loaded.debug).map_err(|e| format!("`{shown}`: {e}"))?;
     let (program, start) = program_start(&loaded, Some(path), Vec::new(), Some(DloadGate::deny_all()), machine::standard_host_natives(), Some(FFI_LINK.hook));
     machine::Embedded::load(program, start, code, entries).ok_or_else(|| format!("`{shown}`: its native code does not cover the program"))
 }
@@ -305,7 +305,7 @@ fn package_start(
     exe: &Path,
     host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
     ffi: Option<&FfiLink>,
-    prepare: impl FnOnce(&[u8]) -> Result<(), String>,
+    prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>,
 ) -> Result<Option<(std::sync::Arc<machine::ThreadProgram>, machine::NativeStart)>, String> {
     let Some(trailer) = read_package_trailer(data) else { return Ok(None) };
     let Some(archive) = embedded_archive_slice(data, trailer) else { return Ok(None) };
@@ -346,7 +346,7 @@ fn package_start(
         ffi_search_paths.push(parent.join("lib"));
     }
 
-    prepare(&loaded.native_mir).map_err(|msg| format!("error: {msg}"))?;
+    prepare(&loaded.native_mir, loaded.memory).map_err(|msg| format!("error: {msg}"))?;
     Ok(Some(program_start(&loaded, Some(exe), ffi_search_paths, dload_gate, host_natives, ffi.map(|f| f.hook))))
 }
 
