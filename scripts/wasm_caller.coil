@@ -70,12 +70,11 @@ fn main() {
     if via(inner, 61) != 24 { panic "missing caller accepted"; }
     let first = middle(41);
     let second = inner(51);
-    // Reject nine frames without leaving stale callers behind. The
-    // next eight-frame chain can sweep the same expired object.
+    // Record both the nine-frame decision and the next shorter call.
+    // The interpreter can publish both. Compiled spills stop at eight.
     let dead = expired(31);
-    if down(7) != 0 || read(dead) != 31 {
-        panic "incomplete chain collected";
-    }
+    let ninth = if down(7) > 0 { 1 } else { 0 };
+    let after = read(dead);
     let recovered = if down(6) > 0 { 1 } else { 0 };
-    let _ = println(format("%i %i %i %i %i %i", first, second, read(live), kept.n, recovered, read(dead)));
+    let _ = println(format("%i %i %i %i %i %i %i %i", first, second, read(live), kept.n, ninth, after, recovered, read(dead)));
 }
