@@ -141,7 +141,7 @@ pub(super) fn loop_analysis(func: &MirFunc) -> Option<LoopAnalysis> {
         let Some(term) = &b.term else {
             continue;
         };
-        for s in term.succs() {
+        for s in term.successors() {
             if s.index() >= n {
                 continue;
             }
@@ -1664,7 +1664,7 @@ bb5:
             let leaf = parse_func(&format!("func @leaf(v0: heapref, v1: i64) -> i64 {{\nbb0:\n    v2 = {op}\n    return v2\n}}\n")).unwrap();
             start_native_capture();
             capture_native_bodies(
-                [("f", Some(Label(6)), &caller), ("wrap", Some(Label(7)), &wrapper), ("leaf", Some(Label(8)), &leaf)].into_iter(),
+                [("f", Some(Label(6)), caller.clone()), ("wrap", Some(Label(7)), wrapper.clone()), ("leaf", Some(Label(8)), leaf)].into_iter(),
                 &Default::default(),
             );
             let bodies = take_native_capture();
