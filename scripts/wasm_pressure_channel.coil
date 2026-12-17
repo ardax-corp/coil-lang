@@ -71,10 +71,19 @@ fn main() {
                 saved = Some(new Item(i, 2, 3, 4, 5));
                 i += 1;
             }
-            let held = match saved { Some(v) => v.n, None => 0, };
-            let _ = println(format("%i %i %i %i", read(d), active.n + read(live), fresh.n + read(w), held));
-            if phase == 0 { let _ = ch.send(2); }
-            if phase == 1 { task::yield_now(); }
+            let held = match saved {
+                Some(v) => v.n,
+                None => 0,
+            };
+            let _ = println(
+                format("%i %i %i %i", read(d), active.n + read(live), fresh.n + read(w), held),
+            );
+            if phase == 0 {
+                let _ = ch.send(2);
+            }
+            if phase == 1 {
+                task::yield_now();
+            }
             phase += 1;
         }
         let _ = set_auto_collect(false);
