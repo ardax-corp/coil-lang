@@ -109,10 +109,31 @@ pub(super) struct LoopInfo {
 }
 
 pub(super) fn natural_loops(func: &MirFunc) -> Vec<LoopInfo> {
-    let n = func.blocks.len();
-    if n == 0 {
-        return Vec::new();
+    loop_analysis(func).map_or_else(Vec::new, |a| a.loops)
+}
+
+/// Keep the CFG facts for callers that also need to reason about exits.
+/// A rewrite invalidates all three together.
+pub(super) struct LoopAnalysis {
+    pub loops: Vec<LoopInfo>,
+    pub preds: Vec<Vec<BlockId>>,
+    pub dom: Dominators,
+}
+
+pub(super) fn loop_analysis(func: &MirFunc) -> Option<LoopAnalysis> {
+    // Every cycle has at least one non-forward edge, even if block ids
+    // are not in traversal order. A backward edge alone proves nothing.
+    let possible = func.blocks.iter().any(|b| match b.term {
+        Some(Terminator::Jump { dest }) => dest <= b.id,
+        Some(Terminator::Br { taken, not_taken, .. } | Terminator::JumpIfMatch { taken, not_taken, .. }) => {
+            taken <= b.id || not_taken <= b.id
+        }
+        Some(Terminator::Return { .. } | Terminator::Unreachable) | None => false,
+    });
+    if !possible {
+        return None;
     }
+    let n = func.blocks.len();
     let preds = func.preds();
     let dom = Dominators::new(func, &preds);
     let mut by_header: Vec<HashSet<BlockId>> = vec![HashSet::new(); n];
@@ -135,7 +156,7 @@ pub(super) fn natural_loops(func: &MirFunc) -> Vec<LoopInfo> {
             }
         }
     }
-    by_header
+    let loops: Vec<_> = by_header
         .into_iter()
         .enumerate()
         .filter_map(|(i, blocks)| {
@@ -148,7 +169,8 @@ pub(super) fn natural_loops(func: &MirFunc) -> Vec<LoopInfo> {
                 })
             }
         })
-        .collect()
+        .collect();
+    (!loops.is_empty()).then_some(LoopAnalysis { loops, preds, dom })
 }
 
 #[cfg(test)]
@@ -336,12 +358,9 @@ impl Dominators {
 /// at a constant of the sign and steps away from zero (the sieve's
 /// `k = k + p` with `p` from 2 up).
 pub fn spin_headers(func: &MirFunc) -> HashSet<BlockId> {
-    let loops = natural_loops(func);
-    if loops.is_empty() {
+    let Some(LoopAnalysis { loops, preds, dom }) = loop_analysis(func) else {
         return HashSet::new();
-    }
-    let preds = func.preds();
-    let dom = Dominators::new(func, &preds);
+    };
     let defs = func.defs();
     let mut out = HashSet::new();
     for lp in &loops {
@@ -1859,17 +1878,25 @@ bb5:
         text
     }
 
+    #[test]
+    fn forward_edges_need_no_dominator_tree() {
+        let f = crate::mir::parse_func(&join_chain(10)).unwrap();
+        DOM_STEPS.with(|c| c.set(0));
+        assert!(loop_analysis(&f).is_none());
+        assert_eq!(DOM_STEPS.with(|c| c.get()), 0);
+    }
+
     /// #1518: finding loops costs about linear work over a chain of joins.
     /// Each block kept the set of every block that dominates it, so each
     /// join's set held every join before it: a chain 8x longer took ~64x.
     #[test]
-    fn natural_loops_about_linear_over_join_chain() {
+    fn dominators_about_linear_over_join_chain() {
         let steps = |n: usize| {
             let text = join_chain(n);
             let f = crate::mir::parse_func(&text).expect(&text);
             f.verify().unwrap();
             DOM_STEPS.with(|c| c.set(0));
-            assert!(natural_loops(&f).is_empty());
+            Dominators::new(&f, &f.preds());
             DOM_STEPS.with(|c| c.get())
         };
         let small = steps(100);

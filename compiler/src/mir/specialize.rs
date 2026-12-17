@@ -122,14 +122,16 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
 /// forwarding (a loop-carried copy of an invariant reads as invariant),
 /// loop-invariant code motion, then CSE again over what moved together.
 fn loop_opts(func: &mut crate::mir::MirFunc) {
-    crate::mir::cse(func);
+    let removed = crate::mir::cse(func);
     check_after(func, "cse");
-    crate::mir::destprop(func);
+    let forwarded = crate::mir::destprop(func);
     check_after(func, "destprop");
-    crate::mir::licm(func);
+    let moved = crate::mir::licm(func);
     check_after(func, "licm");
-    crate::mir::cse(func);
-    check_after(func, "cse");
+    if removed > 0 || forwarded > 0 || moved > 0 {
+        crate::mir::cse(func);
+        check_after(func, "cse");
+    }
 }
 
 /// The variable that turns the MIR verifier on in any build.
