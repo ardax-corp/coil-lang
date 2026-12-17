@@ -57,10 +57,35 @@ fn tagged_pair_plan(row: &[u8], words: &[Value]) -> u64 {
     plans[usize::from(kind)]
 }
 
+// For a single generic field the class row says nothing about the
+// payload. The instance records its actual kind, which a later stamp
+// can refine. Never cache that kind by type id or infer it from bits.
+fn generic_cell_plan(row: &[u8], own: common::PackedKinds) -> u64 {
+    use common::{WORD_POINTER, WORD_SCALAR, WORD_UNKNOWN};
+    if row != [WORD_UNKNOWN] || (own != u32::from(WORD_POINTER) && own != u32::from(WORD_SCALAR)) {
+        return 0;
+    }
+    static PLANS: std::sync::OnceLock<[u64; 3]> = std::sync::OnceLock::new();
+    let plans = PLANS.get_or_init(|| {
+        let mut table = [0; 3];
+        for kind in [WORD_SCALAR, WORD_POINTER] {
+            let kinds = common::pack_word_kinds([kind]);
+            let plan = schedule(1, kinds);
+            assert!(
+                accepts(plan, 1, kinds),
+                "invalid generic cell disposal plan"
+            );
+            table[usize::from(kind)] = plan;
+        }
+        table
+    });
+    plans[own as usize]
+}
+
 impl Heap {
     // A complete nominal class row overrides construction hints in
-    // ClassSlotKinds. Tagged trailers require the live tag. Generic slots
-    // and records stay on the dynamic walk. The cache fits thirteen edges plus F and E.
+    // ClassSlotKinds. Tagged and generic fields require live facts.
+    // The cache fits thirteen edges plus F and E.
     pub(in crate::memory::heap) fn instance_disposal_plan(index: usize, row: &[u8]) -> u64 {
         if index == 0
             || !index.is_multiple_of(2)
@@ -115,6 +140,15 @@ impl Heap {
         };
         let words = i.slots();
         let mut plan = layout.disposal_plan(words.len());
+        if plan == 0
+            && width == 1
+            && (1..common::RECORD_TYPE_ID_BASE).contains(&i.type_id)
+            && !self.never_copied(i.type_id)
+            && !obj.is_xheap()
+            && !obj.is_pinned()
+        {
+            plan = generic_cell_plan(self.class_field_kinds(i.type_id), i.own_kinds());
+        }
         if plan == 0 && width == 2 && (1..common::RECORD_TYPE_ID_BASE).contains(&i.type_id) {
             plan = tagged_pair_plan(self.class_field_kinds(i.type_id), words);
         }
@@ -432,6 +466,60 @@ mod tests {
         assert_eq!(layout.disposal_plan(2), 0xe2);
         assert_eq!(layout.scalar_prefix(), 1);
         assert!(!accepts(0xef2, 2, pack_word_kinds([S, P])));
+    }
+
+    #[test]
+    fn generic_cell_requires_a_single_current_construction_kind() {
+        use common::WORD_UNKNOWN as U;
+        assert_eq!(generic_cell_plan(&[U], pack_word_kinds([S])), 0xe);
+        assert_eq!(generic_cell_plan(&[U], pack_word_kinds([P])), 0xe1);
+        for kinds in [
+            0,
+            pack_word_kinds([common::WORD_BYTE]),
+            pack_word_kinds([P, S]),
+        ] {
+            assert_eq!(generic_cell_plan(&[U], kinds), 0);
+        }
+        for row in [&[][..], &[P], &[common::WORD_TAGGED], &[U, S]] {
+            assert_eq!(generic_cell_plan(row, pack_word_kinds([P])), 0);
+        }
+    }
+
+    #[test]
+    fn generic_cell_declines_identity_and_rechecks_a_late_stamp() {
+        let mut heap = instance_heap(&[common::WORD_UNKNOWN]);
+        let (held, _) = heap.alloc(ObjString::from("kept"), Object::String);
+        held.rc_inc();
+        let before = heap.size();
+        let mut pending = Vec::new();
+        let (cell, mut gc) = heap.alloc(
+            ObjInstance::with_slots(1, vec![Value::from(held.addr())]),
+            Object::Instance,
+        );
+        assert_eq!(held.rc_count(), 2);
+        assert!(!heap.retire_slot_children(cell, &mut pending));
+        assert_eq!(held.rc_count(), 2);
+        heap.rc_add_instance_kinds(&mut gc, pack_word_kinds([P]));
+        assert_eq!(held.rc_count(), 2);
+        assert!(heap.retire_slot_children(cell, &mut pending));
+        assert_eq!(held.rc_count(), 1);
+        assert!(pending.is_empty());
+        // SAFETY: this unowned cell has retired its child and has no finalizer.
+        unsafe { heap.rc_free(cell) };
+        assert_eq!(heap.size(), before);
+        let (other, _) = heap.alloc(
+            ObjInstance::with_slots(1, vec![Value::from(held.addr())])
+                .with_own_kinds(pack_word_kinds([P])),
+            Object::Instance,
+        );
+        heap.register_identity_type(1);
+        assert!(!heap.retire_slot_children(other, &mut pending));
+        assert_eq!(held.rc_count(), 2);
+        assert_eq!(heap.rc_release(other), 1);
+        assert_eq!(held.rc_count(), 1);
+        assert_eq!(heap.size(), before);
+        assert!(heap.rc_dec_obj(held));
+        assert_eq!(heap.rc_release(held), 1);
     }
 
     #[test]
