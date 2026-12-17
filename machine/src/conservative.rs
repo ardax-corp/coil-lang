@@ -511,6 +511,9 @@ pub mod wasi {
         body: usize,
         pub(crate) words: Vec<u64>,
         pub(crate) census_frames: Option<usize>,
+        // The active closure stack alone. Never authorizes the general
+        // generator, direct-wait or pressure paths.
+        pub(crate) apply_depth: Option<usize>,
         pub(crate) trigger: Option<Pressure>,
         pub(crate) compiled_chain: bool,
     }
@@ -524,7 +527,7 @@ pub mod wasi {
         state: usize,
         homes: (u64, u64),
         pub(crate) wait_arg: Option<i64>,
-        // A diagnostic copy is never an executable yield/wait proof.
+        // Separate from direct yield and direct wait publications.
         inventory: Option<(u64, u64, usize)>,
         words: Vec<u64>,
     }
@@ -574,15 +577,13 @@ pub mod wasi {
         OFFER.set(Some(r));
     }
 
-    pub fn inspecting_parks() -> bool {
-        crate::roots::reporting() && super::on()
-    }
-
-    /// Copy only for parity reports, after normal direct offers. A
-    /// diagnostic must neither replace nor promote an existing proof.
-    pub fn inspect_park(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], frames: usize, operand: u64) {
+    /// # Safety
+    /// The just-parked, standalone MIR activation owns every word.
+    /// The caller validated every frame and the actual blocking operand.
+    /// Do not replace a direct offer or lend this copy to a direct wait.
+    pub unsafe fn offer_inventory(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], frames: usize, operand: u64) {
         let Some(mut r) = OFFER.take() else { return };
-        if inspecting_parks() && frames != 0 && frames <= active_limit()
+        if super::on() && frames != 0 && frames <= active_limit()
             && r.ctx == std::ptr::from_ref(ctx) as usize && r.body == ctx.entry_data as usize
             && r.state == 0 && !ctx.parked.is_null()
             && matches!(ctx.park_kind, crate::native::PARK_WAIT | crate::native::PARK_BELOW)
@@ -599,6 +600,11 @@ pub mod wasi {
         pub(crate) fn inventory(&self, kind: u64, operand: u64) -> Option<(usize, usize)> {
             let (k, value, frames) = self.inventory?;
             (k == kind && value == operand).then_some((frames, self.words.len()))
+        }
+
+        pub(crate) fn inventory_words(&self) -> Option<&[u64]> {
+            self.inventory?;
+            Some(&self.words)
         }
 
         pub(crate) fn identity(&self) -> (u64, usize) {
@@ -634,6 +640,7 @@ pub mod wasi {
         Interpreter,
         Compiled,
         ExplicitCompiledChain,
+        Applied,
         Mixed,
     }
 
@@ -671,7 +678,7 @@ pub mod wasi {
         if ACTIVE.take().is_some() || census_frames == Some(0) { return None }
         let limit = match (source, census_frames, trigger) {
             (Source::Interpreter, None, _) => return None,
-            (Source::Interpreter, Some(_), _) | (Source::ExplicitCompiledChain, _, None)
+            (Source::Interpreter, Some(_), _) | (Source::Applied, Some(_), None) | (Source::ExplicitCompiledChain, _, None)
             | (Source::Compiled, Some(1), None)
             | (Source::Compiled, Some(_), Some(Pressure::Compiled)) => active_limit(),
             _ => {
@@ -691,7 +698,12 @@ pub mod wasi {
             return None;
         };
         let compiled_chain = matches!(source, Source::ExplicitCompiledChain | Source::Mixed);
-        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, trigger, compiled_chain, words }));
+        let (apply_depth, census_frames) = if source == Source::Applied {
+            (census_frames, None)
+        } else {
+            (None, census_frames)
+        };
+        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, apply_depth, trigger, compiled_chain, words }));
         Some(Clear)
     }
 
@@ -701,6 +713,14 @@ pub mod wasi {
     /// matching explicit collection while the activation is suspended.
     pub unsafe fn publish_interpreted(ctx: *mut NativeCtx, body: usize, regs: &[u64], frames: usize, invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = install(ctx, body, regs, &[], Some(frames), None, Source::Interpreter);
+        invoke()
+    }
+
+    /// # Safety
+    /// A standalone all-MIR activation validated through each resolved
+    /// call, with no outstanding arguments. For this explicit call only.
+    pub unsafe fn publish_applied(ctx: *mut NativeCtx, body: usize, regs: &[u64], depth: usize, invoke: impl FnOnce() -> u64) -> u64 {
+        let _clear = install(ctx, body, regs, &[], Some(depth), None, Source::Applied);
         invoke()
     }
 
@@ -747,7 +767,7 @@ pub mod wasi {
     // traces. A suspended chain cannot lend its words across that work.
     pub(crate) fn withdraw_chain() {
         if let Some(snap) = ACTIVE.take()
-            && !snap.compiled_chain
+            && !snap.compiled_chain && snap.apply_depth.is_none()
         {
             ACTIVE.set(Some(snap));
         }

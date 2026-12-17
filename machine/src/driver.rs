@@ -1132,7 +1132,6 @@ impl<'a> Driver<'a> {
             unsafe { (*ctx).park = crate::native::PARK_BELOW };
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             if d.rt.heap.memory() == common::MemoryStrategy::MarkSweep && d.gen_running.is_empty()
-                && crate::roots::reporting()
                 && let Some(s) = d.rt.sched.as_ref()
                 && s.current != crate::task::ROOT
                 && let Some(rec) = s.tasks.get(&s.current)
@@ -2028,11 +2027,11 @@ impl Driver<'_> {
         eprintln!("coil roots: parked inventory generations={outer}/{inner} task={task:?} generator={generator:?} words={total:?}");
     }
 
-    // Diagnostic only. The single condition waiter has exactly two
-    // suspended calls. No other owner or queue may share this census.
-    // The result carries counts, never root words or collection authority.
+    // The single condition waiter has exactly two suspended calls.
+    // Validate the complete set before borrowing either inventory.
+    // A counts-only inspection never authorizes a collection.
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn inspect_wait_pair(&self) -> Result<(usize, usize), &'static str> {
+    fn wait_pair(&self, active: Option<(usize, &mut Vec<u64>)>) -> Result<(usize, usize), &'static str> {
         use crate::memory::{CoroState, Object};
         use crate::native::{PARK_BELOW, PARK_WAIT};
         use crate::task::{Block, Cancel, ROOT, TaskState};
@@ -2124,6 +2123,23 @@ impl Driver<'_> {
         let (mf, mw) = call.inventory(edge.key as u64).ok_or("generator-map")?;
         let frames = nf.checked_add(mf).ok_or("depth")?;
         let words = nw.checked_add(mw).filter(|&n| n <= crate::roots::limit()).ok_or("budget")?;
+        if let Some((depth, out)) = active {
+            // No counted edge may schedule a close as a side effect
+            // of sweeping an unreachable owner. Never run cleanup here.
+            self.wasi_no_close_edges().ok_or("close-edge")?;
+            let task = parked.call.inventory_words(edge.handle).ok_or("parent-copy")?;
+            let generator = call.inventory_words(edge.key as u64).ok_or("child-copy")?;
+            // The blocking ResumeCoro actually holds this suspended
+            // handle. Do not rely on a matching scalar elsewhere.
+            if !task.contains(&edge.handle) || depth == 0 || depth.checked_add(frames).is_none()
+                || out.len().checked_add(words).is_none_or(|n| n > crate::roots::limit())
+            {
+                return Err("coverage");
+            }
+            out.try_reserve_exact(words).map_err(|_| "reservation")?;
+            out.extend_from_slice(task);
+            out.extend_from_slice(generator);
+        }
         Ok((frames, words))
     }
 
@@ -2776,7 +2792,7 @@ impl GcHost for Driver<'_> {
         let entry = self.program.native.lookup(self.program.main? as usize)?;
         if !self.parked_tasks.is_empty() && crate::roots::reporting() {
             if self.parked_tasks.values().any(|p| p.call.kind == crate::native::PARK_BELOW) {
-                eprintln!("coil roots: parked reconciliation {:?}", self.inspect_wait_pair());
+                eprintln!("coil roots: parked reconciliation {:?}", self.wait_pair(None));
             }
             for (&id, parked) in &self.parked_tasks {
                 if parked.call.kind == crate::native::PARK_BELOW {
@@ -2805,6 +2821,18 @@ impl GcHost for Driver<'_> {
             return None;
         }
         if rt.sched.is_some() || !self.parked_tasks.is_empty() {
+            if let Some(depth) = snapshot.apply_depth {
+                if pressure || rt.gc_in_progress || rt.heap.drops_due() || rt.task_coros_released()
+                    || rt.heap.get().slab_remote_frees_due() || crate::memory::orphans_due()
+                {
+                    return None;
+                }
+                let (parked, _) = self.wait_pair(Some((depth, &mut words))).ok()?;
+                if crate::roots::reporting() {
+                    eprintln!("coil roots: wasi applied wait active={depth} parked={parked} words={}", words.len());
+                }
+                return Some(words);
+            }
             let active = frames?;
             self.wasi_blocked(active, &mut words)?;
             if pressure {

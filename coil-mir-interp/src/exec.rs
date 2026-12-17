@@ -302,11 +302,11 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
             }
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             if matches!((*ctx).park_kind, rt::PARK_WAIT | rt::PARK_BELOW)
-                && machine::conservative::wasi::inspecting_parks()
+                && machine::conservative::on()
             {
                 let a = &(*parked).act;
                 if let Some(operand) = parked_operand(a, &*ctx, a.frames.iter()) {
-                    machine::conservative::wasi::inspect_park(&*ctx, &a.regs, &a.scratch, a.frames.len(), operand);
+                    machine::conservative::wasi::offer_inventory(&*ctx, &a.regs, &a.scratch, a.frames.len(), operand);
                 }
             }
             if (*ctx).park_kind == rt::PARK_WAIT {
@@ -699,7 +699,7 @@ unsafe fn unwind(act: *mut Activation, code: u64) -> u64 {
         {
             (*act).mixed = None;
             let park = (*(*act).ctx).park != 0 && (*(*act).ctx).parked.is_null()
-                && machine::conservative::wasi::inspecting_parks();
+                && machine::conservative::on();
             for frame in &mut (*act).frames {
                 if park {
                     frame.parked_apply = frame.applied.take().or(frame.parked_apply);
@@ -1517,8 +1517,17 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                         eprintln!("coil roots: wasi interp apply frames={} words={}", (*act).frames.len(), (*act).regs.len());
                     }
-                    // Require the original entry and no parked owners.
-                    machine::conservative::wasi::publish_mixed(ctx, (*ctx).entry_data as usize, &(*act).regs, invoke)
+                    // The active depth is not a parked census. Only the
+                    // separately validated task/generator pair can use it.
+                    if (*act).frames.iter().all(|f| {
+                        let b = &*f.body;
+                        !b.refused && !b.is_drop && !b.mir.opaque_words && b.mir.home_base.is_none()
+                    }) {
+                        machine::conservative::wasi::publish_applied(ctx, (*ctx).entry_data as usize,
+                            &(*act).regs, (*act).frames.len(), invoke)
+                    } else {
+                        machine::conservative::wasi::publish_mixed(ctx, (*ctx).entry_data as usize, &(*act).regs, invoke)
+                    }
                 } else if collecting && crate::wasi_chain::sole_mir_entry(&*act, body, &*ctx) {
                     if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                         eprintln!("coil roots: wasi active MIR frames=1 words={}", (*act).regs.len());
