@@ -8,6 +8,8 @@ use super::super::*;
 
 const STRING_RELEASE: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/string_release.bin"));
 
+const STRING_DIRECT: &[u8; 16] = include_bytes!(concat!(env!("OUT_DIR"), "/string_direct.bin"));
+
 /// `COIL_RC_LEAKS=1`: a heap that goes away names on stderr the objects
 /// still in it that are not immortal: what a static still held, or what
 /// counts leaked (no collector frees it).
@@ -1145,6 +1147,8 @@ impl Heap {
                 // SAFETY: a pointer word in the slab's range is a live
                 // object's slot start (the count invariant).
                 if unsafe { self.rc_free_young_string(addr, sf) } {
+                    #[cfg(feature = "string-audit")]
+                    eprintln!("str-policy direct-return {addr}");
                     n += 1;
                     continue;
                 }
@@ -1189,18 +1193,21 @@ impl Heap {
         let p = addr as *mut u64;
         // SAFETY: the caller's: its header word first.
         let h = unsafe { p.read() };
+        // A local nursery string with one owner and no weak observer
+        // has LIVE=WEAK=INTERNED=0 after this edge (interning promotes).
+        // Compare the count and header together so both compound masks
+        // are loop invariants. A mismatch leaves the word untouched.
         if h & (sf.header_mask | count_bits) != sf.header_want | one {
             return false;
         }
-        // SAFETY: a string's slot: its `StrData` tag is at `tag_at`.
-        if unsafe { *((addr + u64::from(sf.tag_at)) as *const u8) } != sf.inline_tag {
+        // SAFETY: the guard established string kind before the tag load.
+        let tag = unsafe { *((addr + u64::from(sf.tag_at)) as *const u8) };
+        let plan = if tag == sf.inline_tag { STRING_DIRECT[8] } else { STRING_DIRECT[0] };
+        if plan == 0 {
             return false;
         }
-        // This fused route is younger than any interned key and excludes
-        // weak targets. Require the same terminal-only Coil row.
-        const _: () = assert!(STRING_RELEASE[0] == 3);
         #[cfg(feature = "string-audit")]
-        eprintln!("str-policy inline-release 3");
+        eprintln!("str-policy direct-plan {addr} {plan}");
         self.counts.alloc_bytes -= sf.size as usize;
         debug_assert!(self.counts.live_count > 0);
         self.counts.live_count -= 1;
@@ -1210,6 +1217,8 @@ impl Heap {
         unsafe { p.write(h & sf.header_keep) };
         // SAFETY: a young slot of the string class, poisoned.
         unsafe { self.slab.push_young_free(sf.class as usize, NonNull::new_unchecked(p.cast())) };
+        #[cfg(feature = "string-audit")]
+        eprintln!("str-policy direct-free {addr}");
         true
     }
 
@@ -1253,6 +1262,8 @@ impl Heap {
         self.freed_early = true;
         // SAFETY: the caller's grant and the validated terminal action.
         unsafe { self.dealloc_gc(s) };
+        #[cfg(feature = "string-audit")]
+        eprintln!("str-policy counted-free {plan}");
     }
 
     #[cold]

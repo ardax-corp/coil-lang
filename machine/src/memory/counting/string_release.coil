@@ -16,3 +16,13 @@ const CLEANUP = AFTER_WEAK << WEAK_SHIFT;
 const SCHEDULE = CLEANUP + WEAK;
 
 const PLAN = RETIRE * SCHEDULE;
+
+// A nursery word can retire directly only if no unlink, clear or buffer
+// drop is needed. Zero hands the untouched word to ordinary RC.
+const LINKS = WEAK | INTERNED;
+
+const NO_UNLINK = LINKS ^ 1;
+
+const SIMPLE = PLAN * NO_UNLINK;
+
+const DIRECT = SIMPLE * INLINE;

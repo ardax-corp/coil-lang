@@ -182,9 +182,17 @@ fn string_classes() {
 fn string_release() {
     println!("cargo:rerun-if-changed=src/memory/counting/string_release.coil");
     let src = include_str!("src/memory/counting/string_release.coil");
+    let mut direct = [0u8; 16];
     let rows: [u8; 8] = std::array::from_fn(|i| {
         let bit = |k: usize| ((i >> k) & 1) as i64;
-        let facts = [("LIVE", bit(0)), ("WEAK", bit(1)), ("INTERNED", bit(2))];
+        let mut facts = [("LIVE", bit(0)), ("WEAK", bit(1)), ("INTERNED", bit(2)), ("INLINE", 0)];
+        for inline in 0..=1 {
+            facts[3].1 = inline as i64;
+            let action = compiler::bootstrap_int_constant(src, &facts, "DIRECT")
+                .expect("fold direct nursery release");
+            assert!(action == 0 || (action == 3 && i == 0 && inline == 1), "invalid direct release");
+            direct[i | (inline << 3)] = action as u8;
+        }
         let plan = compiler::bootstrap_int_constant(src, &facts, "PLAN")
             .expect("fold string release schedule");
         let mut pending = plan;
@@ -203,4 +211,5 @@ fn string_release() {
     });
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("string_release.bin"), rows).unwrap();
+    std::fs::write(out.join("string_direct.bin"), direct).unwrap();
 }
