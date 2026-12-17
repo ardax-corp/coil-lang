@@ -189,7 +189,6 @@ object. More ops follow the same pattern:
 | `String` | `coil_native_string` | the program's string table and cache travel in `NativeCtx` |
 | `StrEq` | `coil_native_eq` | `value_eq::values_eq` |
 | `Stringify` | `coil_native_stringify` | |
-| `Format` | `coil_native_format` | |
 | `FreeEarly` | `coil_native_free_early` | a `drop` it runs may collect, so native code roots its words around it then |
 | `Print` | `coil_native_print` | |
 | `HostInvoke` | `coil_native_host` | below |

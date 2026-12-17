@@ -5,8 +5,8 @@ The current archive version is `ARCHIVE_MAJOR.ARCHIVE_MINOR` in
 additive change; any other change to the format bumps the major and resets the
 minor. A runtime loads an archive of its own major and a minor it knows, and no
 other: there are no legacy decoders. The format of the MIR section has a version of
-its own, `FORMAT` in `compiler/src/mir/archive.rs` (31 today; a reader takes
-31 only and refuses any other).
+its own, `FORMAT` in `compiler/src/mir/archive.rs` (32 today; a reader takes
+32 only and refuses any other).
 
 ## Major 8
 
@@ -326,6 +326,15 @@ an empty symbol: a call through an `extern fn(...)` value, whose words are
 (`FFI_OP_CALL` with operand bit `FFI_CALL_AT`) takes `0`, the address, the
 arguments and the signature's tags, and caches a CIF per signature. Older
 runtimes would read such a call as one into library `0`, hence the bump.
+
+Minor 60 (`format` and string `+` in Coil) drops the MIR `Format`
+instruction: `format` renders in the embedded `fmt_render` module
+([format-renderer.md](format-renderer.md)) and string `+` is `string`'s
+`Add`, host native **269** `string_concat` (`a + b`, appended in place
+when `a` ends at its shared buffer's tail). Tag 23 stays reserved and the
+helper `coil_native_format` is gone. The MIR section is a new `FORMAT`, 32
+(`common::MIR_SECTION_NO_FORMAT_OP_FORMAT`), and the reader refuses 31: an
+older archive is recompiled.
 
 Minor 59 allows a receiving `yield from` to take a scalar completion
 word. Older verifiers require a heap reference. The MIR section 31 byte

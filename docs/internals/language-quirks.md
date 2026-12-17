@@ -97,7 +97,7 @@ HIR to MIR. The notes below say what each covers.
 | Q6 | Counted desugar for array / Vec / `[T; N]` / literal range (`for_in_sum` / `for_in_range`). First-class `let r = 0..n` locals unbox (B5 / `for_in_range_value`). Free-fn param / returned numeric Range unbox (C2 / `for_in_range_param` / `for_in_range_ret`). Heap-field / array-held Range counted (C2b rung 1 / `for_in_range_field` / `for_in_range_array`). User `Iterator::next` on MIR (C2b rung 2 / `for_in_iter`); counted `into_iter` Range (`for_in_iter_range`). Records are not iterable (C2b rung 3, dict for-in, was removed). Coro for-in on MIR (C2b rung 4 / `for_in_coro`; `ResumeCoro` / `DoneCoro`) | History: [q6-iterator-protocol.md](q6-iterator-protocol.md). |
 | Q7 | Self, sibling and mutual calls are MIR `Call`s, one- or two-word | A planned tail call is marked in `MirFunc::tail_targets`. |
 | Q8 | Niche, two-slot and boxed `match` all lower to MIR branches | Layouts: [AGENTS.md](../../AGENTS.md) language facts. |
-| Q9 | Format and string ops are MIR instructions (`Print`, `Format`, `Stringify`); `from_bytes` / `to_bytes` are `HostInvoke`s | No second format lowering. History: [q9-format-string.md](q9-format-string.md). |
+| Q9 | String ops are MIR instructions (`Print`, `Stringify`); `format` renders in Coil (`fmt_render`), string `+` is `string_concat`; `from_bytes` / `to_bytes` are `HostInvoke`s | No second format lowering. History: [q9-format-string.md](q9-format-string.md). |
 
 Island history: [mir-islands.md](mir-islands.md),
 [opt-generalization.md](opt-generalization.md).
