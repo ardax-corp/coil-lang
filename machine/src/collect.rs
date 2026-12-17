@@ -37,6 +37,8 @@ pub(crate) struct HostRoot(pub(crate) u64, pub(crate) RootKind);
 pub(crate) trait GcHost {
     fn rt(&self) -> &Runtime;
     fn rt_mut(&mut self) -> &mut Runtime;
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn wasi_words(&self) -> Option<Vec<u64>> { None }
     /// Opaque hosts cannot certify suspended execution.
     fn parked_words(&self, _: &mut Vec<u64>) -> Result<usize, &'static str> {
         Err("parked-frames")
@@ -257,15 +259,27 @@ fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
 /// The `MarkSweep` collection (step 5): mark from the runtime's roots and
 /// every word the program's code may hold ([`crate::conservative`]), sweep
 /// the traced objects left unmarked, then run the `drop`s of the counted
-/// (resource) objects they were the last owners of. Where the stacks can't
-/// all be scanned ([`crate::conservative::coverage`]) nothing is freed.
+/// (resource) objects they were the last owners of. Without a complete
+/// native scan or a certified WASI interpreter snapshot nothing is freed.
 fn trace<H: GcHost + ?Sized>(h: &mut H) {
-    if let Err(source) = crate::conservative::coverage() {
-        crate::roots::report_unavailable(source);
-        return;
-    }
-    let mut words = Vec::new();
-    if crate::native::parks() {
+    // Native stack evidence and one-shot WASI evidence are disjoint.
+    // A native coverage failure cannot borrow a WASI publication.
+    let (scan_native, mut words) = match crate::conservative::coverage() {
+        Ok(()) => (true, Vec::new()),
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        Err("wasm") => match h.wasi_words() {
+            Some(words) => (false, words),
+            None => {
+                crate::roots::report_unavailable("wasm");
+                return;
+            }
+        },
+        Err(source) => {
+            crate::roots::report_unavailable(source);
+            return;
+        }
+    };
+    if scan_native && crate::native::parks() {
         match h.parked_words(&mut words) {
             Ok(count) => crate::roots::report_parked(count, words.len()),
             Err(source) => {
@@ -280,11 +294,13 @@ fn trace<H: GcHost + ?Sized>(h: &mut H) {
         h.rt_mut().heap.cycles_ran();
         return;
     };
-    // The runtime itself (on the stack of an embedding or the driver) holds
-    // its roots precisely, and stale words of its own (a chunk's bounds).
-    let rt = std::ptr::from_ref(h.rt()) as usize;
-    let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
-    crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
+    if scan_native {
+        // The runtime itself (on the stack of an embedding or the driver) holds
+        // its roots precisely, and stale words of its own (a chunk's bounds).
+        let rt = std::ptr::from_ref(h.rt()) as usize;
+        let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
+        crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
+    }
     h.rt_mut().heap.trace_and_sweep(&roots, &words);
     // No object the sweep left names one it freed.
     #[cfg(feature = "rc-check")]

@@ -1215,7 +1215,25 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             // A pad's end: the unwind goes on once the pad returns.
             MirInst::HostInvoke { dest, native_id, .. } if *native_id == common::UNWIND_RESUME_ID => set!(*dest, 0),
             MirInst::HostInvoke { dest, dest_hi, native_id, layout, args } => {
-                let w = rt::coil_native_host(ctx, u64::from(*native_id), u64::from(*layout), words!(args), args.len() as u64);
+                let argv = words!(args);
+                let invoke = || rt::coil_native_host(ctx, u64::from(*native_id), u64::from(*layout), argv, args.len() as u64);
+                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                let w = if args.is_empty() && machine::conservative::on()
+                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
+                    && (*act).sole_frame(&*ctx, body)
+                    && (*ctx).pads.as_ref().is_some_and(Vec::is_empty)
+                    && !crate::debug::active()
+                    && (&*body.program).bodies.iter().all(|b| b.native.is_none())
+                {
+                    // SAFETY: no caller or external pad. The op has no argument
+                    // words and pair results are stored in regs before the next
+                    // op. The driver checks context identity and other owners.
+                    machine::conservative::wasi::publish(ctx, body as *const Body as usize, &(*act).regs, invoke)
+                } else {
+                    invoke()
+                };
+                #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+                let w = invoke();
                 check!();
                 set!(*dest, w);
                 // A two-word result's tag (`HOST_ENUM_LAYOUT_PAIR`).

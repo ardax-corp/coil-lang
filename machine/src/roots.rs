@@ -235,7 +235,7 @@ pub(crate) fn report_unavailable(source: &str) {
     }
 }
 
-fn limit() -> usize {
+pub(crate) fn limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         std::env::var("COIL_ROOT_SNAPSHOT_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_LIMIT)

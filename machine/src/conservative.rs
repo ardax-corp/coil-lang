@@ -405,6 +405,45 @@ fn spill_registers() -> [u64; 12] {
     regs
 }
 
+/// One synchronous, argument-free interpreter collection. Never expose
+/// borrowed storage across a host call or reuse it for a later safepoint.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+pub mod wasi {
+    use crate::native::NativeCtx;
+    use std::cell::Cell;
+
+    struct Snapshot {
+        ctx: *mut NativeCtx,
+        body: usize,
+        words: Vec<u64>,
+    }
+
+    thread_local! {
+        static ACTIVE: Cell<Option<Snapshot>> = const { Cell::new(None) };
+    }
+
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) { ACTIVE.set(None); }
+    }
+
+    /// # Safety
+    /// The sole interpreter activation must publish all registers and
+    /// homes of its sole frame. Invoke only the matching gc_collect here.
+    pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
+        let _clear = Clear;
+        if ACTIVE.take().is_none() && regs.len() <= crate::roots::limit() {
+            ACTIVE.set(Some(Snapshot { ctx, body, words: regs.to_vec() }));
+        }
+        invoke()
+    }
+
+    pub(crate) fn take(ctx: *mut NativeCtx, body: usize) -> Option<Vec<u64>> {
+        let snap = ACTIVE.take()?;
+        (snap.ctx == ctx && snap.body == body).then_some(snap.words)
+    }
+}
+
 /// A parked activation has no stack to scan. Its immutable copy is
 /// keyed by the box identity, never by a dereferenceable borrowed view.
 /// No other thread can revoke or reuse that key while the host owns it.

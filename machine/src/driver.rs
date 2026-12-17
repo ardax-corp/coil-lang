@@ -307,6 +307,8 @@ pub(crate) struct DriverProgram {
 pub(crate) struct Driver<'a> {
     pub(crate) rt: &'a mut Runtime,
     program: DriverProgram,
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) standalone: bool,
     /// A panic was reported: the run stops.
     panicked: bool,
     /// Panics stop the run and are not printed: a speculative job's
@@ -389,6 +391,8 @@ impl<'a> Driver<'a> {
         Self {
             rt,
             program,
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            standalone: false,
             panicked: false,
             quiet: false,
             finalizer_aborted: false,
@@ -2405,6 +2409,26 @@ impl GcHost for Driver<'_> {
 
     fn rt_mut(&mut self) -> &mut Runtime {
         self.rt
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn wasi_words(&self) -> Option<Vec<u64>> {
+        // Only the main call of a fresh program has no embedding-owned
+        // slots. Reject other contexts, parked owners and any possible
+        // callback work before trusting the interpreter's half of the proof.
+        let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
+        let entry = self.program.native.lookup(self.program.main? as usize)?;
+        let words = crate::conservative::wasi::take(*ctx, entry.data)?;
+        let rt = &self.rt;
+        if !self.standalone || self.depth != 1 || self.panicked || self.pads_running != 0
+            || rt.sched.is_some() || !self.parked_tasks.is_empty() || !self.gen_running.is_empty()
+            || rt.closeables || !rt.finalizer_by_type.is_empty() || !rt.heap.counting.due.is_empty()
+            || !rt.ffi_arg_roots.is_empty() || !rt.ffi.closures.is_empty() || !rt.ffi.adopted.is_empty()
+            || rt.heap.objects().any(|o| matches!(o, crate::memory::Object::Coroutine(_)))
+        {
+            return None;
+        }
+        Some(words)
     }
 
     /// The generators whose fibers run now; the Runtime's roots are the

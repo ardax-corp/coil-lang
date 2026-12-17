@@ -307,9 +307,10 @@ the default build stays identical to `main` until a program picks another strate
      code caches outside the heap, are made immortal without `TRACED`, as
      is every object made immortal on purpose (`rc_set_immortal`). Only a
      program whose strategy traces pays for the hooks: they are one relaxed
-     load (`conservative::on`) otherwise. Where frames are parked on the
-     heap (`COIL_NO_FIBERS`, wasm) nothing is collected yet
-     (`conservative::complete`). Being conservative, a dead word in a live
+     load (`conservative::on`) otherwise. Native MIR supplements the stack scan
+     with validated parked publications. A direct standalone WASI interpreter
+     snapshot can substitute for a native scan (see [memory.md](memory.md)).
+     Being conservative, a dead word in a live
      frame (a local of an inlined callee) keeps what it names:
      `tests/mem/marksweep_collect.coil` marks its garbage makers
      `#[inline(never)]`. Under `--memory gc` the corpus fails only in the

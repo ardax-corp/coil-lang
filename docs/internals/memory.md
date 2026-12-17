@@ -204,8 +204,20 @@ spilled where the host call that collects was entered (`from_here`), every word 
 thread's stacks from there up (its own, then each fiber it switched into), the stack of each
 suspended fiber (a generator at a `yield`; a task that waits, with every generator fiber it waits
 inside), and the interpreter's register buffers of those stacks. A word that lies in or inside a
-live slot keeps that object. Where the execution roots cannot all be read, nothing
-is collected. A dead local of a frame that still runs keeps what it named until the frame returns.
+live slot keeps that object. A dead local of a frame that still runs can keep what it named
+until the frame returns. Where stacks cannot all be read, the collector retains everything
+unless the engine can publish every live word at that call.
+
+On wasm32 WASI, a direct zero-argument `gc_collect` in the sole interpreted frame of a
+standalone `main` can publish its full register and home buffer. The interpreter checks the
+call chain, empty scratch, pad and resume state, and absence of compiled bodies. The driver
+checks the context and entry against the running main, excluding other owners such as tasks,
+coroutines, foreign callbacks and registered finalizers. This single-use copy supplies the
+conservative words to `discover_roots`. The explicit root snapshot must still succeed. The
+snapshot limit applies separately to both buffers. Missing or partial publication retains
+everything. Automatic safepoints, nested calls, mixed packages and compiled WASI still skip
+tracing. Compiled frames would have to publish live Wasm locals and operand temporaries
+across calls and transfer those roots to any parked continuation before unlinking.
 
 Stack coverage also requires a supported register spill and a known OS
 stack base. A failed base query retains everything for that thread's
@@ -247,9 +259,6 @@ The counted wait mask alone cannot cover temporary values.
 
 Other live scheduler shapes, mixed execution, debugger frames, external
 homes, a missing publication or an active generator inhibit collection.
-WASI still lacks complete execution roots. Compiled Wasm needs to
-expose live locals and operand-stack
-references across calls to the runtime.
 
 Run `scripts/check_parked_trace.sh <stdlib-root>` for native MIR and
 `scripts/check_trace_roots.sh <stdlib-root>` to include the two WASI

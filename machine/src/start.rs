@@ -58,7 +58,11 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
     let (mut rt, driver_program) = prepare(program, start)?;
     let mut driver = Driver::new(&mut rt, driver_program);
     let guard = crate::thread::HostStateGuard::enter_driver(&mut driver);
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    { driver.standalone = true; }
     driver.run_program();
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    { driver.standalone = false; }
     driver.run_remaining_finalizers();
     driver.print_cow_report();
     drop(guard);

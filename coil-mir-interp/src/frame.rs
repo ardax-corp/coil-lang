@@ -86,6 +86,18 @@ impl Activation {
         Self { ctx, frames, regs, scratch, locals: Vec::new(), parked: false, rerun: false, rerun_op: false, send: None, callee: None, site_record: [0; 4], words_at: [std::ptr::null(); 2] }
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn sole_frame(&self, ctx: &NativeCtx, body: &Body) -> bool {
+        let [frame] = self.frames.as_slice() else { return false };
+        self.site_record[0] == 0 && ctx.calls == self.site_record.as_ptr() as u64
+            && ctx.entry_data == frame.body as u64 && std::ptr::eq(frame.body, body)
+            && frame.base == 0 && frame.homes.is_null()
+            && self.regs.len() == body.mir.types.len() + body.mir.homes.len()
+            && self.scratch.is_empty() && self.locals.is_empty() && !self.parked
+            && !self.rerun && !self.rerun_op && self.send.is_none() && self.callee.is_none()
+            && ctx.bail == 0 && ctx.park == 0 && ctx.parked.is_null() && ctx.resume.is_null() && ctx.gen_homes == 0
+    }
+
     /// Link this activation's call-site record into the context, for as
     /// long as it runs. It must not move from here on.
     ///
