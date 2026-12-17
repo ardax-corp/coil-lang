@@ -515,7 +515,11 @@ fn push(act: &mut Activation, body: &Body, homes: *mut u64) -> bool {
     // Zeroed: homes start disarmed, and a word no path defined reads `0`.
     act.resize_regs(base + words);
     let exec = body.exec();
-    act.frames.push(Frame { body, base, block: exec.entry, ip: AT_BLOCK_START, homes });
+    act.frames.push(Frame {
+        body, base, block: exec.entry, ip: AT_BLOCK_START, homes,
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        applied: None,
+    });
     true
 }
 
@@ -615,7 +619,12 @@ unsafe fn unwind(act: *mut Activation, code: u64) -> u64 {
     // SAFETY: the running activation.
     unsafe {
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-        { (*act).mixed = None; }
+        {
+            (*act).mixed = None;
+            for frame in &mut (*act).frames {
+                frame.applied = None;
+            }
+        }
         let ctx = (*act).ctx;
         if (*ctx).park != 0 || !(*ctx).parked.is_null() {
             // No unwind: the frames stay, for a resume. Parked in compiled
@@ -1153,6 +1162,19 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                                 let w = args.get(i).map_or(0, |v| v.bits());
                                 *new.add(reg(p)) = if ty_of(cf, p) == MirTy::Bool { as_bool(w) } else { w };
                             }
+                            // apply_value resolved the closure without a driver
+                            // continuation. Every argument (including captures)
+                            // is now in the activation. Bind the edge to this
+                            // child until pop, replacement or unwind.
+                            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                            if pair.is_none() && *dicts == 0 && args.len() == cf.params.len()
+                                && !callee.is_drop && cf.home_base.is_none()
+                                && cf.ret_hi_ty.is_none() && cf.ret_more_tys.is_empty()
+                            {
+                                let (child, callers) = (*act).frames.split_last_mut().unwrap();
+                                let parent = callers.last().unwrap();
+                                child.applied = Some((pc, parent.block, parent.ip));
+                            }
                             return Flow::Entered;
                         }
                     }
@@ -1399,6 +1421,14 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     // No arguments or external pads. Pair results have been
                     // stored in regs. The driver verifies the outer entry.
                     machine::conservative::wasi::publish_interpreted(ctx, (*ctx).entry_data as usize, &(*act).regs, (*act).frames.len(), invoke)
+                } else if collecting && (*act).scratch.is_empty() && (*ctx).has_finalizers == 0
+                    && (*act).applied_frames(&*ctx, body)
+                {
+                    if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                        eprintln!("coil roots: wasi interp apply frames={} words={}", (*act).frames.len(), (*act).regs.len());
+                    }
+                    // Require the original entry and no parked owners.
+                    machine::conservative::wasi::publish_mixed(ctx, (*ctx).entry_data as usize, &(*act).regs, invoke)
                 } else if collecting && crate::wasi_chain::sole_mir_entry(&*act, body, &*ctx) {
                     if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                         eprintln!("coil roots: wasi active MIR frames=1 words={}", (*act).regs.len());

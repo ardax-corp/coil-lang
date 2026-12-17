@@ -26,6 +26,10 @@ pub(crate) struct Frame {
     /// A cleanup pad's homes (its body's frame's copy); null: this frame's
     /// own, past its registers.
     pub(crate) homes: *mut u64,
+    /// Resolved apply PC and suspended caller position. Only a fully
+    /// materialized, ordinary indirect call can carry this witness.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) applied: Option<(usize, u32, u32)>,
 }
 
 /// The calls of one entry into the interpreter, innermost last.
@@ -113,6 +117,19 @@ impl Activation {
     /// # Safety
     /// The live interpreter activation owns the context and program.
     pub(crate) unsafe fn active_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
+        unsafe { self.validate_frames(ctx, body, false) }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    /// Explicit collection only. Do not extend the parked, pressure or
+    /// mixed proofs to indirect callers.
+    pub(crate) unsafe fn applied_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
+        self.frames.iter().any(|frame| frame.applied.is_some())
+            && unsafe { self.validate_frames(ctx, body, true) && (&*body.program).bodies.iter().all(|b| b.native.is_none()) }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    unsafe fn validate_frames(&self, ctx: &NativeCtx, body: &Body, allow_apply: bool) -> bool {
         let Some(first) = self.frames.first() else { return false };
         // This is the activation's own contiguous storage. Walk every
         // frame, independent of the compiled spill and park table sizes.
@@ -134,8 +151,15 @@ impl Activation {
             if end > self.regs.len() { return false }
             if let Some(next) = self.frames.get(i + 1) {
                 let op = f.blocks.get(frame.block as usize).and_then(|b| b.insts.get(frame.ip as usize));
-                let Some(compiler::native_mir::MirInst::Call { target, .. }) = op else { return false };
-                if end != next.base || !crate::exec::program(body).body_at(*target).is_some_and(|b| std::ptr::eq(b, next.body)) {
+                use compiler::native_mir::MirInst;
+                let program = crate::exec::program(body);
+                let child = match (op, next.applied) {
+                    (Some(MirInst::Call { target, .. }), None) => program.body_at(*target),
+                    (Some(MirInst::CallIndirect { dicts: 0, pair: None, .. }), Some((pc, block, ip)))
+                        if allow_apply && (block, ip) == (frame.block, frame.ip) => program.body_at_pc(pc),
+                    _ => return false,
+                };
+                if end != next.base || !child.is_some_and(|b| std::ptr::eq(b, next.body)) {
                     return false;
                 }
             } else if end != self.regs.len() || !std::ptr::eq(frame.body, body) {
