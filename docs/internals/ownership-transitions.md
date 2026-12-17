@@ -150,8 +150,12 @@ values, unit payloads, tuples, unknown kinds, wide stores and changes of
 backing stay on their existing paths. Pushes and whole-vector boxing
 still use the ordinary allocator.
 
-Reserve the pending release and rollback worklist space first. Allocation
-counts the payload edge once. The Coil transfer table selects actions for
+Keep the tag, word and kind together until the store chooses its path.
+A borrowed constant can fail the incoming owner check before the old
+box is inspected. Reuse a checked child only for identical pointer words.
+Reserve pending release and rollback worklist space before allocation.
+The fresh box takes one edge to the validated child without another slot
+walk or an intervening poll. The Coil transfer table selects actions for
 the distinct old and fresh identities, even if both contain the same
 child. Acquire the new outer owner before publishing the word and retire
 the old one only on success. If the write declines, reverse the outer

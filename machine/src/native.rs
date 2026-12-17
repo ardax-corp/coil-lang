@@ -1571,19 +1571,41 @@ pub unsafe extern "C" fn coil_native_store_index(ctx: *mut NativeCtx, addr: u64,
     value
 }
 
-// Only an unallocated payload can enter the fresh-owner transition.
-// A shared unit is already a complete value.
+// Keep construction data compact until the store has chosen its path.
+// This form can only build one unfinalized, single-word variant.
+#[derive(Clone, Copy)]
+pub(crate) struct LaneVariant {
+    pub(crate) tag: u32,
+    pub(crate) word: common::Value,
+    pub(crate) kind: u8,
+}
+
+impl LaneVariant {
+    #[inline]
+    pub(crate) fn into_enum(self) -> crate::memory::ObjEnum {
+        let payload = crate::memory::EnumPayload::one(self.word).with_kinds(common::pack_word_kinds([self.kind]));
+        crate::memory::ObjEnum::new(self.tag, payload)
+    }
+}
+
 enum LaneBox {
-    New(crate::memory::ObjEnum),
+    Variant(LaneVariant),
+    Pair(u64, u64),
     Shared(u64),
 }
 
 impl LaneBox {
     fn allocate(self, heap: &mut crate::memory::Heap) -> u64 {
-        match self {
-            Self::New(data) => heap.alloc(data, crate::memory::Object::Enum).0.addr(),
-            Self::Shared(word) => word,
-        }
+        use crate::memory::{ObjEnum, Object};
+        let data = match self {
+            Self::Variant(v) => v.into_enum(),
+            Self::Pair(lo, hi) => {
+                let kinds = common::pack_word_kinds([common::WORD_SCALAR, common::WORD_SCALAR]);
+                ObjEnum::tuple(&[common::Value::from(lo), common::Value::from(hi)], kinds)
+            }
+            Self::Shared(word) => return word,
+        };
+        heap.alloc(data, Object::Enum).0.addr()
     }
 }
 
@@ -1596,12 +1618,9 @@ fn lane_box(heap: &mut crate::memory::Heap, lo: u64, hi: u64, shape: [u64; 3]) -
 /// `payload_mask` is `0`, otherwise the enum variant of tag `hi`, whose
 /// payload is `lo` (or the empty tuple, under `unit_mask`) when it has one.
 fn lane_box_source(heap: &mut crate::memory::Heap, lo: u64, hi: u64, shape: [u64; 3]) -> LaneBox {
-    use crate::memory::{EnumPayload, ObjEnum};
     let [tag_mask, payload_mask, unit_mask] = shape;
     if payload_mask == 0 {
-        let kinds = common::pack_word_kinds([common::WORD_SCALAR, common::WORD_SCALAR]);
-        let items = [common::Value::from(lo), common::Value::from(hi)];
-        return LaneBox::New(ObjEnum::tuple(&items, kinds));
+        return LaneBox::Pair(lo, hi);
     }
     let tag = hi as u32;
     let bit = 1u64.checked_shl(tag).unwrap_or(0);
@@ -1615,8 +1634,7 @@ fn lane_box_source(heap: &mut crate::memory::Heap, lo: u64, hi: u64, shape: [u64
     } else {
         (lo, common::WORD_SCALAR)
     };
-    let payload = EnumPayload::one(common::Value::from(payload)).with_kinds(common::pack_word_kinds([kind]));
-    LaneBox::New(ObjEnum::new(tag, payload))
+    LaneBox::Variant(LaneVariant { tag, word: common::Value::from(payload), kind })
 }
 
 /// The two words of a boxed two-word element (an array of one word per
@@ -1702,10 +1720,10 @@ pub unsafe extern "C" fn coil_native_lane_store(
     let stored = if let Some(old) = old {
         let source = lane_box_source(heap, lo, hi, [tag_mask, payload_mask, unit_mask]);
         let result = match source {
-            LaneBox::New(data) => heap.rc_store_fresh_lane(gc, index, data).map_err(LaneBox::New),
-            shared => Err(shared),
+            LaneBox::Variant(data) => heap.rc_store_fresh_lane(gc, index, data),
+            _ => None,
         };
-        let ok = result.unwrap_or_else(|source| {
+        let ok = result.unwrap_or_else(|| {
             let boxed = common::Value::from(source.allocate(heap));
             gc.as_mut().store_indexed(index, boxed, false);
             if heap.rc_counting() {

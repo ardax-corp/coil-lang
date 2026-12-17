@@ -1,0 +1,24 @@
+// Run with --fold-calls off. Keep an alias to the old box while
+// replacing both slots with variants that share a local string.
+use io::sync::print;
+use string::format;
+
+#[inline(never)]
+fn first<T>(Vec<T> xs) -> T {
+    return xs[0];
+}
+
+fn main() {
+    let a = format("row-%i", 41);
+    let b = format("row-%i", 42);
+    let xs: Vec<Result<int, string>> = [Err(a), Err(b)];
+    let held = first(xs);
+    let i = 0;
+    while i < 1000000 {
+        xs[i % 2] = Err(a);
+        i += 1;
+    }
+    if xs[0] == Err(a) && xs[1] == Err(a) && held == Err(a) {
+        let _ = print(format("%i", i - 1));
+    }
+}

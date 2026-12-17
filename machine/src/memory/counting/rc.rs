@@ -5,6 +5,7 @@
 //! count reaches zero; cycles go to the cycle collector (`cycles.rs`).
 
 use super::super::*;
+use crate::native::LaneVariant;
 
 /// `COIL_RC_LEAKS=1`: a heap that goes away names on stderr the objects
 /// still in it that are not immortal: what a static still held, or what
@@ -534,33 +535,33 @@ impl Heap {
         Some(())
     }
 
-    /// Err returns the untouched construction data to the legacy boxer.
+    /// None lets the legacy boxer use the same unallocated payload.
     /// Once staged, a declined write is rolled back and must not be retried.
     #[inline]
-    pub(crate) fn rc_store_fresh_lane(&mut self, mut array: Gc<ObjArray>, index: i64, data: ObjEnum) -> Result<bool, ObjEnum> {
-        let Some(old) = TaggedTransfer::boxed_target(self, array, index, &data) else {
-            return Err(data);
-        };
-        Ok(self.publish_fresh_lane(old, data, |word| array.as_mut().store_indexed(index, word, false)))
+    pub(crate) fn rc_store_fresh_lane(&mut self, mut array: Gc<ObjArray>, index: i64, data: LaneVariant) -> Option<bool> {
+        let target = TaggedTransfer::boxed_target(self, array, index, data)?;
+        Some(self.publish_fresh_lane(target, |word| array.as_mut().store_indexed(index, word, false)))
     }
 
     #[inline]
-    fn publish_fresh_lane(&mut self, old: Object, data: ObjEnum, publish: impl FnOnce(Value) -> bool) -> bool {
+    fn publish_fresh_lane(&mut self, target: FreshLane, publish: impl FnOnce(Value) -> bool) -> bool {
         // Both edges are present and the new allocation cannot alias old.
         // Reserve for either outcome before allocation counts the child.
+        let FreshLane { old, child, data } = target;
         let actions = TAGGED_TRANSFERS[0b011];
         if actions & 2 != 0 && old.rc_count() == 1 {
             self.counting.pending.get_mut().reserve(1);
         }
-        // Freshness comes from this allocation, never from a zero count
-        // observed on a borrowed word. A proven scalar has no child edge
-        // to count, so skip the generic allocation's slot walk.
-        let (fresh, _) = if common::packed_word_kind(data.payload.kinds(), 0) == common::WORD_SCALAR {
-            self.alloc_unlocked(data, Object::Enum)
-        } else {
+        if child.is_some() {
             self.counting.stack.reserve(1);
-            self.alloc(data, Object::Enum)
-        };
+        }
+        // Exactly one typed payload. The local child was resolved before
+        // allocation and stays live through this no-poll transition. Give
+        // the box its own edge, even if the outgoing box has the same child.
+        let (fresh, _) = self.alloc_unlocked(data.into_enum(), Object::Enum);
+        if let Some(child) = child {
+            self.rc_inc_obj(child);
+        }
         if actions & 1 != 0 {
             fresh.rc_set_count(1);
         }
@@ -1632,6 +1633,13 @@ impl<'a> WordKinds<'a> {
 // The two low action bits acquire and retire. A carried owner needs neither.
 const TAGGED_TRANSFERS: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/tagged_transfers.bin"));
 
+// Valid for one publication only. No managed call or poll may intervene.
+struct FreshLane {
+    data: LaneVariant,
+    old: Object,
+    child: Option<Object>,
+}
+
 struct TaggedTransfer {
     acquire: Option<Object>,
     retire: Option<Object>,
@@ -1675,28 +1683,42 @@ impl TaggedTransfer {
     }
 
     #[inline]
-    fn boxed_target(heap: &Heap, array: Gc<ObjArray>, index: i64, data: &ObjEnum) -> Option<Object> {
+    fn boxed_target(heap: &Heap, array: Gc<ObjArray>, index: i64, data: LaneVariant) -> Option<FreshLane> {
         let arr = array.as_ref();
         if !heap.rc_frees() || heap.counting.resources_only || arr.elem_kind() != common::WORD_POINTER
-            || !Self::local(heap, Object::Array(array))
+            || data.tag == common::PRODUCT_TAG
         {
             return None;
         }
-        let old = Self::word_owner(heap, *arr.words()?.get(usize::try_from(index).ok()?)?)?;
-        let Object::Enum(previous) = old else { return None };
-        for variant in [previous.as_ref(), data] {
-            if variant.type_id != 0 || variant.is_tuple() || variant.payload.len() != 1 {
-                return None;
-            }
-            match common::packed_word_kind(variant.payload.kinds(), 0) {
-                common::WORD_SCALAR => {}
-                common::WORD_POINTER => {
-                    Self::word_owner(heap, variant.payload[0])?;
-                }
-                _ => return None,
-            }
+        let word = *arr.words()?.get(usize::try_from(index).ok()?)?;
+        // The caller holds the incoming word independently of the array.
+        // Reject borrowed constants before walking the holder and old box.
+        let child = match data.kind {
+            common::WORD_SCALAR => None,
+            common::WORD_POINTER => Some(Self::word_owner(heap, data.word)?),
+            _ => return None,
+        };
+        if !Self::local(heap, Object::Array(array)) {
+            return None;
         }
-        Some(old)
+        let old = Self::word_owner(heap, word)?;
+        let Object::Enum(previous) = old else { return None };
+        let previous = previous.as_ref();
+        if previous.type_id != 0 || previous.is_tuple() || previous.payload.len() != 1 {
+            return None;
+        }
+        match common::packed_word_kind(previous.payload.kinds(), 0) {
+            common::WORD_SCALAR => {}
+            common::WORD_POINTER => {
+                // Reuse the provenance check only for identical pointer words.
+                let prior = previous.payload[0];
+                if child.is_none() || prior != data.word {
+                    Self::word_owner(heap, prior)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(FreshLane { data, old, child })
     }
 
     #[inline]
@@ -2015,9 +2037,8 @@ mod tests {
         assert_eq!(a.rc_count(), 0);
     }
 
-    fn boxed_child(child: Object) -> ObjEnum {
-        let kinds = common::pack_word_kinds([common::WORD_POINTER]);
-        ObjEnum::new(1, EnumPayload::one(Value::from(child.addr())).with_kinds(kinds))
+    fn boxed_child(child: Object) -> LaneVariant {
+        LaneVariant { tag: 1, word: Value::from(child.addr()), kind: common::WORD_POINTER }
     }
 
     #[test]
@@ -2026,7 +2047,7 @@ mod tests {
         heap.set_memory(common::MemoryStrategy::Counting);
         let (s, _) = heap.alloc(ObjString::from("held"), Object::String);
         s.rc_inc();
-        let (old, _) = heap.alloc(boxed_child(s), Object::Enum);
+        let (old, _) = heap.alloc(boxed_child(s).into_enum(), Object::Enum);
         let rows = ObjArray::new(vec![Value::from(old.addr())]).of_kind(common::WORD_POINTER);
         let (holder, array) = heap.alloc(rows, Object::Array);
         holder.rc_inc();
@@ -2035,8 +2056,8 @@ mod tests {
         heap.rc_dec_pending(pending);
         let before = heap.live_object_count();
         let data = boxed_child(s);
-        let target = TaggedTransfer::boxed_target(&heap, array, 0, &data).unwrap();
-        assert!(!heap.publish_fresh_lane(target, data, |word| {
+        let target = TaggedTransfer::boxed_target(&heap, array, 0, data).unwrap();
+        assert!(!heap.publish_fresh_lane(target, |word| {
             assert_ne!(word.bits(), old.addr());
             assert_eq!(s.rc_count(), 3);
             assert_eq!(old.rc_count(), 1);
@@ -2048,7 +2069,7 @@ mod tests {
         assert_eq!(heap.live_object_count(), before);
         assert_eq!(*heap.counting.pending.borrow(), [pending.addr()]);
         assert_eq!(heap.rc_release_pending(), 1);
-        assert!(matches!(heap.rc_store_fresh_lane(array, 0, boxed_child(s)), Ok(true)));
+        assert!(matches!(heap.rc_store_fresh_lane(array, 0, boxed_child(s)), Some(true)));
         let fresh = heap.rc_object(array.as_ref().words().unwrap()[0]).unwrap();
         assert_ne!(fresh.addr(), old.addr());
         assert_eq!((fresh.rc_count(), old.rc_count(), s.rc_count()), (1, 0, 3));
@@ -2062,22 +2083,56 @@ mod tests {
     }
 
     #[test]
+    fn fresh_lane_distinct_children_are_validated_and_counted_independently() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (left, _) = heap.alloc(ObjString::from("left"), Object::String);
+        let (right, _) = heap.alloc(ObjString::from("right"), Object::String);
+        left.rc_inc();
+        right.rc_inc();
+        let (old, _) = heap.alloc(boxed_child(left).into_enum(), Object::Enum);
+        let rows = ObjArray::new(vec![Value::from(old.addr())]).of_kind(common::WORD_POINTER);
+        let (holder, array) = heap.alloc(rows, Object::Array);
+        holder.rc_inc();
+        let target = TaggedTransfer::boxed_target(&heap, array, 0, boxed_child(right)).unwrap();
+        assert!(!heap.publish_fresh_lane(target, |_| false));
+        assert_eq!((old.rc_count(), left.rc_count(), right.rc_count()), (1, 2, 1));
+        assert_eq!(heap.live_object_count(), 4);
+        assert_eq!(heap.rc_store_fresh_lane(array, 0, boxed_child(right)), Some(true));
+        assert_eq!((left.rc_count(), right.rc_count()), (2, 2));
+        assert_eq!(heap.rc_release_pending(), 1);
+        assert_eq!((left.rc_count(), right.rc_count()), (1, 2));
+
+        // A local incoming child cannot vouch for a different outgoing one.
+        heap.publish_for_threads();
+        right.set_xheap();
+        heap.xlive_add(1);
+        assert_eq!(heap.rc_store_fresh_lane(array, 0, boxed_child(left)), None);
+        assert_eq!((left.rc_count(), right.rc_count()), (1, 2));
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(right.rc_count(), 1);
+        heap.rc_drop(Value::from(left.addr()));
+        heap.rc_drop(Value::from(right.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
     fn fresh_lane_scalar_publication_keeps_the_original_box_for_an_alias() {
         let mut heap = Heap::default();
         heap.set_memory(common::MemoryStrategy::Counting);
-        let scalar = |v: i64| {
-            let payload = EnumPayload::one(Value::from(v)).with_kinds(common::pack_word_kinds([common::WORD_SCALAR]));
-            ObjEnum::new(1, payload)
-        };
-        let (old, _) = heap.alloc(scalar(2), Object::Enum);
+        let scalar = |v: i64| LaneVariant { tag: 1, word: Value::from(v), kind: common::WORD_SCALAR };
+        let (old, _) = heap.alloc(scalar(2).into_enum(), Object::Enum);
         let rows = ObjArray::new(vec![Value::from(old.addr()); 2]).of_kind(common::WORD_POINTER);
         let (holder, array) = heap.alloc(rows, Object::Array);
         holder.rc_inc();
         let before = heap.live_object_count();
-        assert!(!heap.publish_fresh_lane(old, scalar(3), |_| false));
+        let data = scalar(3);
+        let target = TaggedTransfer::boxed_target(&heap, array, 1, data).unwrap();
+        assert!(!heap.publish_fresh_lane(target, |_| false));
         assert_eq!(heap.live_object_count(), before);
         assert_eq!(old.rc_count(), 2);
-        assert!(matches!(heap.rc_store_fresh_lane(array, 1, scalar(4)), Ok(true)));
+        assert!(matches!(heap.rc_store_fresh_lane(array, 1, scalar(4)), Some(true)));
         let words = array.as_ref().words().unwrap();
         assert_eq!(words[0].bits(), old.addr());
         let Object::Enum(fresh) = heap.rc_object(words[1]).unwrap() else { unreachable!() };
@@ -2094,21 +2149,21 @@ mod tests {
         heap.set_memory(common::MemoryStrategy::Counting);
         let (s, _) = heap.alloc(ObjString::from("held"), Object::String);
         s.rc_inc();
-        let (old, _) = heap.alloc(boxed_child(s), Object::Enum);
+        let (old, _) = heap.alloc(boxed_child(s).into_enum(), Object::Enum);
         let unit = heap.immortal_unit_enum(0);
         let rows = ObjArray::new(vec![Value::from(old.addr()), Value::from(unit.addr())]).of_kind(common::WORD_POINTER);
         let (holder, array) = heap.alloc(rows, Object::Array);
         holder.rc_inc();
         let before = heap.live_object_count();
         for i in [-1, 1, 2] {
-            assert!(heap.rc_store_fresh_lane(array, i, boxed_child(s)).is_err());
+            assert!(heap.rc_store_fresh_lane(array, i, boxed_child(s)).is_none());
         }
         let (other, _) = heap.alloc(ObjString::from("shared"), Object::String);
         other.rc_inc();
         heap.publish_for_threads();
         other.set_xheap();
         heap.xlive_add(1);
-        assert!(heap.rc_store_fresh_lane(array, 0, boxed_child(other)).is_err());
+        assert!(heap.rc_store_fresh_lane(array, 0, boxed_child(other)).is_none());
         assert_eq!(heap.live_object_count(), before + 1);
         assert_eq!(array.as_ref().words().unwrap()[0].bits(), old.addr());
         assert_eq!((old.rc_count(), s.rc_count(), other.rc_count()), (1, 2, 1));
