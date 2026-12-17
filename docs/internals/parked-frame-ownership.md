@@ -320,12 +320,30 @@ The direct schema requires the following facts.
 - The original home clears before the normal unguarded decrement. The
   pad loads and decrements the matching homes before resuming unwind.
 
-The digest detects stale sections. Only exact ordered agreement on every
-body ordinal, entry, pc, operation, destination, owner and home installs
-the reconstructed proofs. Missing, extra or inconsistent rows leave the
-entire set opaque. Tests round-trip the outer archive, drop the original
-MIR, then verify and run signal and cancellation with collection while
-blocked. Legacy decoding of the same section also runs both cases.
+### Optional direct payload in the harness
+
+`Manifest::encode` writes a separate byte slice. Its presence and direct
+schema are selected out of band. There is no archive tag, version number
+or pointer in these bytes. An empty directory or unsupported schema has
+no payload.
+
+| Part | Bytes | Encoding |
+| --- | ---: | --- |
+| Checksum | 32 | SHA-256 of the raw SHA-256 digest of the exact MIR section followed by all row bytes |
+| Each row | 26 | Six little-endian u32 values for body ordinal, label, pc, instruction ordinal, destination and owner, followed by a little-endian u16 home |
+
+The single-block shape fixes the block at zero. Only one owner per row
+is supported. The byte length determines the number of rows. Require
+complete rows, at least one and at most the verified body count, before
+hashing or allocating records. Require strictly increasing in-range
+ordinals. A single row costs 58 bytes including the checksum.
+
+The checksum detects stale pairings or damage. Only exact agreement
+with the independently reconstructed directory admits any records.
+Even a correctly checksummed row for a different site leaves every body
+opaque. Tests drop the original MIR, then exercise the decoded payload
+and the ordinary archive without a payload on signal, cancellation and
+sibling failure with once-only finalization.
 
 The harness relies on exact fresh compiler provenance for the section
 and program tables. Closure over recorded references cannot prove that
@@ -338,45 +356,28 @@ The ordinary decoder, cached code and runtime publication are unchanged.
 
 ### Proposed archive extension for single-frame waits
 
-This is a design only. The current `CNMIR` reader accepts exactly format
-33 and rejects extra bytes after the bodies. The outer archive has a
-fixed layout. Appending an optional table to format 33 would break its
-readers. The combined runtime uses archive 9.0.
-Allocate an unused archive minor and a new MIR format together at
-integration. The new reader must accept format 33 unchanged with no
-wait evidence. Require the allocated outer minor or later for the new
-format and reject a newer minor on older readers. Check this pairing
-in the loader, cache and package paths before using the section.
+This design remains unallocated. Joint rehearsal `70ec1a95` uses
+archive 9.0 and MIR section 33. The two older section-32 lineages have
+different layouts and native tables. Preserve the joint reader's refusal
+of those inputs. Never append data to an existing format. The current
+reader rejects trailing bytes.
 
-For the new format retain the existing body encoding. Append a
-little-endian `u32` extension byte count. Zero means no evidence.
-Otherwise require exactly that many bytes, with this layout.
+After main synchronization, the integrator must reserve a compatible
+outer archive minor and distinct MIR section format together. Keep the
+joint baseline readable with no evidence. Require the new outer minor
+for the new section. Coordinate the loader, package and cache readers
+before enabling the writer. Unknown versions must follow the normal
+compatibility policy.
 
-| Field | Encoding | Rule |
-| --- | --- | --- |
-| Tag and schema | four bytes `WAIT`, `u16` 1, `u16` flags 0 | Unknown schema or flags leave waits opaque |
-| Record count | `u32` | At most the body count |
-| Body and position | four `u32` values per record | Body ordinal, block ordinal, op ordinal, destination SSA id |
-| Live homes | `u64` per record | Nonzero, distinct from the cleanup mask in meaning |
-| Owners | One `u32` SSA id per set bit | Increasing home index, exactly the population count |
-
-Require strictly increasing body ordinals and one wait per listed body.
-Check sizes against remaining bytes before allocation, consume the
-entire section and reject structural errors. Never install a prefix.
-Bind records to the actual decoded bodies before any relabeling or
-pad extraction. Do not persist pointers, register offsets or task ids.
-
-For schema 1 run SSA and dominance checks unconditionally. Independently
-derive the supported single-frame shape from the decoded body and entry
-metadata. Require a scalar key and status, direct task entry, one block,
-the exact condition host operation and no transfers, hidden owners or
-external homes. Replay the allowed allocation, scalar initialization,
-barrier alias and home-store prefix. Reconstruct the full set of live
-owned definitions across the wait and compare the exact owner-to-home
-mapping. Check a unique release on normal continuation and the matching
-armed home load and decrement on unwind. A cleanup mask alone does
-not establish either edge. Where erased source facts prevent proof,
-discard the evidence. Keep all runtime identity and slot checks.
+For the new section only, follow the existing body encoding with a
+length-delimited optional directory. Zero length means no evidence.
+Select the direct schema explicitly in the new framing. The checksum
+must cover the original section prefix through the last body, excluding
+the directory framing and checksum. Enforce exact framing and body-count
+bounds before allocation. Verify the program before deriving any WAIT
+facts and require full agreement before publication. A cache hit must
+never skip these checks to grant a view. Cached native code needs its
+own verified mapping to generated sites before it can participate.
 
 Before enabling writes, test a legacy section, a new empty section,
 one and several owners, missing and duplicate records, out-of-range

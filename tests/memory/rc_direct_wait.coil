@@ -110,6 +110,22 @@ gen fn stop_scope() -> coroutine<unit, unit, int> {
     panic "stop the scope";
 }
 
+test("direct wait unwinds once on sibling failure") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let _ = task_spawn(s, direct_wait(key));
+    let _ = task_spawn(s, stop_scope());
+    let status = task_scope_close(s);
+    let message = task_scope_error(s);
+    collect();
+    collect();
+    assert!(status == 1 && message == "stop the scope");
+    assert!(released == 1 && drops == 11 && value == 0);
+}
+
 test("scope failure unwinds all three owners of its blocked child") {
     drops = 0;
     released = 0;
