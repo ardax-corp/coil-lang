@@ -1849,6 +1849,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numeric_join_arm_does_not_make_the_whole_payload_scalar() {
+        let mut b = MirBuilder::new("join");
+        b.allow_host_edges = true;
+        let handle = b.add_param(MirTy::HeapRef).unwrap();
+        let join = common::host_native_id("thread_join").unwrap() as u16;
+        let (payload, tag) = b.ins_host_invoke_pair(join, vec![handle], MirTy::I64).unwrap();
+        b.mark_maybe_obj(payload);
+        // Reading the Ok binding as an int reuses the raw payload SSA word.
+        b.mark_scalar_word(payload);
+        b.mark_scalar_word(tag);
+        assert!(!b.func().scalar_words.contains(&payload));
+        assert!(b.func().scalar_words.contains(&tag));
+    }
+
+    #[test]
     fn heap_eq_is_dense_only_against_an_int_constant() {
         let mut b = MirBuilder::new("heap_eq");
         let x = b.add_param(MirTy::HeapRef).unwrap();
