@@ -1,6 +1,6 @@
-// Only a blocked condition wait has a complete publication here.
+// The activation stays immutable through notification, until dispatch.
 use gc::{collect, Weak, weak, upgrade};
-use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_cancel, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
 use io::sync::println;
 use string::format;
 
@@ -51,5 +51,14 @@ fn main() {
     let ready = collect();
     if task_join(id) != 0 || seen != 93 { panic "task root"; }
     let _ = task_scope_close(scope);
-    let _ = println(format("kept %i %i", blocked, ready));
+    let again = task_scope_open();
+    let cancelled = task_spawn(again, reader(key));
+    task_yield();
+    task_cond_notify(key);
+    task_cancel(cancelled);
+    garbage();
+    let refused = collect();
+    if task_join(cancelled) != 2 { panic "missing cancellation"; }
+    let _ = task_scope_close(again);
+    let _ = println(format("kept %i %i %i", blocked, ready, refused));
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native MIR only. Only direct blocked condition waits qualify.
+# Native MIR only. Direct condition waits include the notification-to-dispatch interval.
 set -euo pipefail
 coil=${CARGO_TARGET_DIR:-target}/release/coil
 export COIL_NO_FIBERS=1 COIL_ROOT_PARITY=report
@@ -32,9 +32,9 @@ echo "native parked MIR retains suspended words and sweeps garbage"
 args[0]=scripts/trace_parked_wait.coil
 wait_check() {
     "$@" >"$tmp/out" 2>"$tmp/err"
-    grep -Eq '^kept [1-9][0-9]* 0$' "$tmp/out"
-    grep -Eq '^coil roots: gc parked-mir frames=1 words=[1-9][0-9]*$' "$tmp/err"
-    grep -Eq '^coil roots: gc complete source=snapshot .*task=1 .*parity=ok$' "$tmp/err"
+    grep -Eq '^kept [1-9][0-9]* [1-9][0-9]* 0$' "$tmp/out"
+    test "$(grep -Ec '^coil roots: gc parked-mir frames=1 words=[1-9][0-9]*$' "$tmp/err")" = 2
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=1 .*parity=ok$' "$tmp/err")" = 2
     grep -qx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err"
 }
 wait_check "$coil" --mir "${args[@]}"
@@ -42,17 +42,17 @@ wait_check "$coil" --mir -O0 "${args[@]}"
 "$coil" compile "${args[@]}" -o "$tmp/wait.ccoil"
 wait_check "$coil" run --mir --no-build-cache "$tmp/wait.ccoil"
 COIL_ROOT_SNAPSHOT_MAX=0 "$coil" --mir "${args[@]}" >"$tmp/out" 2>"$tmp/err"
-grep -qx 'kept 0 0' "$tmp/out"
+grep -qx 'kept 0 0 0' "$tmp/out"
 grep -Eq '^coil roots: gc incomplete source=snapshot .* retain-all$' "$tmp/err"
 if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
-echo "blocked task traced and ready task retains all"
+echo "blocked and notified task traced, cancellation retains all"
 args[0]=scripts/trace_parked_set.coil
 set_check() {
     "$@" >"$tmp/out" 2>"$tmp/err"
-    grep -Eq '^set [1-9][0-9]* 0 [1-9][0-9]* [1-9][0-9]* 0$' "$tmp/out"
-    test "$(grep -Ec '^coil roots: gc parked-mir frames=2 words=[1-9][0-9]*$' "$tmp/err")" = 3
-    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=2 .*parity=ok$' "$tmp/err")" = 3
-    test "$(grep -cx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err")" = 2
+    grep -Eq '^set( [1-9][0-9]*){5}$' "$tmp/out"
+    test "$(grep -Ec '^coil roots: gc parked-mir frames=2 words=[1-9][0-9]*$' "$tmp/err")" = 5
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=2 .*parity=ok$' "$tmp/err")" = 5
+    if grep -q '^coil roots: gc incomplete ' "$tmp/err"; then exit 1; fi
 }
 set_check "$coil" --mir "${args[@]}"
 set_check "$coil" --mir -O0 "${args[@]}"
