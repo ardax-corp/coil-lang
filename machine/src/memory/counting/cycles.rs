@@ -16,6 +16,15 @@
 
 use super::super::*;
 
+/// Ownership of references in a collector's confirmed dead set.
+/// Counting always returns counted owners outside the set; only a tracing
+/// pass can prove that there are no counted owners worth visiting.
+#[derive(Clone, Copy)]
+pub(in crate::memory) enum ReclaimMode {
+    Counting,
+    Tracing { has_counted_objects: bool },
+}
+
 /// Scratch rows shared with mem_slab::cycle_pass. Every field is an
 /// eight-byte word even on wasm32. No object address crosses this ABI.
 #[derive(Clone, Copy, Debug)]
@@ -473,13 +482,18 @@ impl Heap {
         if garbage.is_empty() || !self.rc_frees() {
             return 0;
         }
-        self.reclaim_batch(garbage, false, true)
+        self.reclaim_batch(garbage, ReclaimMode::Counting)
     }
 
     /// Release edges before destroying any member of a dead set. Cycle
     /// lists are sorted by address. Under tracing an edge to a traced
     /// object never owns a count, irrespective of its reachability.
-    pub(crate) fn reclaim_batch(&mut self, garbage: &[Object], tracing: bool, counted: bool) -> usize {
+    pub(in crate::memory) fn reclaim_batch(&mut self, garbage: &[Object], mode: ReclaimMode) -> usize {
+        let (tracing, counted) = match mode {
+            ReclaimMode::Counting => (false, true),
+            ReclaimMode::Tracing { has_counted_objects } => (true, has_counted_objects),
+        };
+        debug_assert!(garbage.iter().all(|obj| obj.is_traced() == tracing));
         let dead: Vec<u64> = if tracing { Vec::new() } else { garbage.iter().map(Object::addr).collect() };
         debug_assert!(dead.windows(2).all(|p| p[0] < p[1]));
         let select = self.slab_code().and_then(|code| code.strategy().release_edges)

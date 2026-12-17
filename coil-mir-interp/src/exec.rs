@@ -1226,12 +1226,14 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let s = get!(*src);
                 set!(*dest, rt::coil_native_rc_reuse(ctx, s, u64::from(*moved)));
             }
-            MirInst::RcInc { dest, src, guard } | MirInst::RcDec { dest, src, guard } => {
-                if guard.is_none_or(|g| get!(g) != 0) {
-                    let s = get!(*src);
-                    rt::coil_native_rc(ctx, s, u64::from(matches!(inst, MirInst::RcDec { .. })));
+            MirInst::RcInc { .. } | MirInst::RcDec { .. } => {
+                let Ok(event) = f.frame_transition(inst) else {
+                    return Flow::Trap(TRAP_HELPER);
+                };
+                if let Some(word) = event.resolve(|v| get!(v)) {
+                    rt::coil_native_rc(ctx, word, u64::from(event.releases()));
                 }
-                set!(*dest, 0);
+                set!(event.token, 0);
             }
         }
         Flow::Next

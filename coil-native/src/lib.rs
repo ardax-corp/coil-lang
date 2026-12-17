@@ -10342,41 +10342,25 @@ impl<'a> Lower<'a> {
                 let zero = self.b.ins().iconst(types::I64, 0);
                 self.set(f, *dest, zero);
             }
-            // A word that is an object or null by its type: the count is
-            // read and written inline (reference-count plan step 6).
-            // The count a new object was made with ([`Self::born`]).
-            MirInst::RcInc { dest, .. } | MirInst::RcDec { dest, .. } if self.born_incs.contains(dest) || self.cow_counts.contains(dest) => {
-                let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
-            }
-            MirInst::RcInc { dest, src, guard: None } | MirInst::RcDec { dest, src, guard: None } if counted_inline(ty_of(f, *src)) => {
-                let s = self.get(f, *src);
-                let s = self.coerce(s, types::I64);
-                let dec = matches!(inst, MirInst::RcDec { .. });
-                self.emit_hook(if dec { RELEASE } else { RETAIN }, s);
-                let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
-            }
-            // A runtime call for now: the count is kept only in a check run
-            // until frames own their words (plan steps 4 and 6).
-            MirInst::RcInc { dest, src, guard } | MirInst::RcDec { dest, src, guard } => {
-                let s = self.get(f, *src);
-                let s = self.coerce(s, types::I64);
-                let dec = self.b.ins().iconst(types::I64, i64::from(matches!(inst, MirInst::RcDec { .. })));
-                match guard {
-                    Some(g) => {
-                        let g = self.get(f, *g);
-                        let g = self.coerce(g, types::I64);
-                        let (call, join) = (self.b.create_block(), self.b.create_block());
-                        self.b.ins().brif(g, call, &[], join, &[]);
-                        self.b.switch_to_block(call);
-                        let cx = self.cx();
-                        self.b.ins().call(self.rc, &[cx, s, dec]);
-                        self.b.ins().jump(join, &[]);
-                        self.b.switch_to_block(join);
-                    }
-                    None => {
-                        let (call, join) = self.maybe_object(s);
+            MirInst::RcInc { .. } | MirInst::RcDec { .. } => {
+                let event = f.frame_transition(inst)?;
+                // A fused allocation or COW transfer already supplied this owner.
+                if !self.born_incs.contains(&event.token) && !self.cow_counts.contains(&event.token) {
+                    let s = self.get(f, event.source);
+                    let s = self.coerce(s, types::I64);
+                    if event.inline_eligible() {
+                        self.emit_hook(if event.releases() { RELEASE } else { RETAIN }, s);
+                    } else {
+                        let dec = self.b.ins().iconst(types::I64, i64::from(event.releases()));
+                        let (call, join) = if let Some(g) = event.guard {
+                            let g = self.get(f, g);
+                            let g = self.coerce(g, types::I64);
+                            let (call, join) = (self.b.create_block(), self.b.create_block());
+                            self.b.ins().brif(g, call, &[], join, &[]);
+                            (call, join)
+                        } else {
+                            self.maybe_object(s)
+                        };
                         self.b.switch_to_block(call);
                         let cx = self.cx();
                         self.b.ins().call(self.rc, &[cx, s, dec]);
@@ -10385,7 +10369,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let zero = self.b.ins().iconst(types::I64, 0);
-                self.set(f, *dest, zero);
+                self.set(f, event.token, zero);
             }
             // A write's copy test: only a class instance or an array marked
             // shared may need a copy (`Heap::cow_unique` copies it when its
@@ -15091,6 +15075,52 @@ mod tests {
         b.term = Some(Terminator::Return { lo: Some(ValueId(1)), hi: None, more: Vec::new() });
         g.blocks.push(b);
         vec![NativeBody { name: "f".into(), entry: Some(Label(0)), mir: f }, NativeBody { name: "g".into(), entry: Some(Label(1)), mir: g }]
+    }
+
+    #[test]
+    fn wide_release_returns_each_owner_and_the_full_slot_charge() {
+        use machine::{ObjInstance, Object};
+        let pcs = StdHashMap::from([("f".to_string(), 0u32), ("g".to_string(), 1u32)]);
+        let p = jit(&counting_bodies(), &pcs).expect("jit");
+        let entry = p.entries.iter().find(|e| e.pc == 1).expect("decrement");
+        for n in 5..=9 {
+            let mut heap = machine::Heap::default();
+            heap.set_rc_counting(true);
+            heap.set_rc_frees(true);
+            heap.set_nursery(true);
+            let mut row = vec![common::WORD_SCALAR; n];
+            row[0] = common::WORD_POINTER;
+            row[n - 1] = common::WORD_POINTER;
+            let mut rows = vec![Box::<[u8]>::default(); 3];
+            rows[2] = row.into_boxed_slice();
+            heap.set_class_word_kinds(rows.into());
+            let (child, _) = heap.alloc(machine::ObjString::from("held"), Object::String);
+            child.rc_inc();
+            let live = heap.live_object_count();
+            // SAFETY: the heap owns its counters for the whole test.
+            let bytes = unsafe { (*heap.inline_alloc_ptrs().0).alloc_bytes };
+            for _ in 0..256 {
+                let mut slots = vec![common::Value::default(); n];
+                slots[0] = common::Value::from(child.addr());
+                slots[n - 1] = slots[0];
+                let (parent, _) = heap.alloc(ObjInstance::with_slots(1, slots), Object::Instance);
+                parent.rc_inc();
+                assert_eq!(child.rc_count(), 3);
+                let marker = 0u8;
+                let mut ctx = NativeCtx::new((std::ptr::addr_of!(marker) as u64).saturating_sub(NATIVE_STACK_BUDGET));
+                ctx.heap = &mut heap;
+                (ctx.alloc_counts, ctx.alloc_bumps) = heap.inline_alloc_ptrs();
+                let addr = parent.addr();
+                // SAFETY: g takes one live object word and releases it.
+                unsafe { (entry.entry)(&mut ctx, &addr) };
+                assert_eq!(ctx.bail, 0);
+                assert_eq!(child.rc_count(), 1);
+                assert_eq!(heap.live_object_count(), live);
+                // SAFETY: the same live heap's counters.
+                assert_eq!(unsafe { (*heap.inline_alloc_ptrs().0).alloc_bytes }, bytes);
+                assert!(heap.find_object_by_addr(addr).is_none());
+            }
+        }
     }
 
     /// The reference count ops (plan step 3): an increment, a guarded

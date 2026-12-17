@@ -225,6 +225,9 @@ pub struct Heap {
     class_plain: Vec<u32>,
     class_plain_at: u64,
     class_plain_len: u64,
+    // Same index and length as class_plain. Old hooks never see a wide plan.
+    class_wide: Vec<u32>,
+    class_wide_at: u64,
     /// Every `Weak` object, so [`Self::clear_dead_weaks`] visits the weaks
     /// instead of the heap (#1870). A superset: entries a sweep freed or a
     /// slot reuse replaced drop out when it next runs.
@@ -327,6 +330,8 @@ impl Default for Heap {
             class_plain: Vec::new(),
             class_plain_at: 0,
             class_plain_len: 0,
+            class_wide: Vec::new(),
+            class_wide_at: 0,
             weaks: Vec::new(),
             finalizer_types: Vec::new(),
             early_drop_types: Vec::new(),
@@ -606,11 +611,11 @@ impl Heap {
 
     /// Forget every finalizer type (a runtime reset).
     pub fn clear_finalizer_types(&mut self) {
+        self.identity_types.clear();
         self.finalizer_types.clear();
         self.sync_finalizer_words();
         self.sync_class_plain();
         self.early_drop_types.clear();
-        self.identity_types.clear();
         self.finalizable.clear();
     }
 
@@ -627,6 +632,9 @@ impl Heap {
             self.identity_types.resize(word + 1, 0);
         }
         self.identity_types[word] |= 1 << (type_id % 64);
+        if let Some(plan) = self.class_wide.get_mut(common::type_kinds_index(type_id)) {
+            *plan = 0;
+        }
     }
 
     /// Whether copy-on-write leaves objects of `type_id` as they are: a
@@ -1802,25 +1810,34 @@ impl Heap {
     /// Rebuild [`Self::class_plain`] from the class rows and the finalizer
     /// types.
     fn sync_class_plain(&mut self) {
-        let plain: Vec<u32> = self
+        const _: () = assert!(INSTANCE_WIDE_FIELDS <= 8 && INSTANCE_INLINE_FIELDS == ENUM_INLINE_ARITY);
+        let (plain, wide): (Vec<u32>, Vec<u32>) = self
             .class_kinds
             .iter()
             .enumerate()
             .map(|(index, row)| {
                 let type_id = if index % 2 == 1 { common::RECORD_TYPE_ID_BASE + (index / 2) as u32 } else { (index / 2) as u32 };
-                if row.is_empty() || row.len() > ENUM_INLINE_ARITY || self.has_finalizer(type_id) {
-                    return 0;
+                if row.is_empty() || type_id == 0 || row.len() > INSTANCE_WIDE_FIELDS || self.has_finalizer(type_id) {
+                    return (0, 0);
                 }
                 let mut packed = 0u32;
                 for (i, &k) in row.iter().enumerate() {
                     if !matches!(k, common::WORD_SCALAR | common::WORD_BYTE | common::WORD_POINTER) {
-                        return 0;
+                        return (0, 0);
                     }
                     packed |= u32::from(k) << (2 * i);
                 }
-                packed
+                if row.len() <= INSTANCE_INLINE_FIELDS {
+                    (packed, 0)
+                } else if self.never_copied(type_id) {
+                    (0, 0)
+                } else {
+                    (0, packed | ((row.len() as u32) << 16))
+                }
             })
-            .collect();
+            .unzip();
+        self.class_wide = wide;
+        self.class_wide_at = self.class_wide.as_ptr() as u64;
         self.class_plain = plain;
         self.class_plain_at = self.class_plain.as_ptr() as u64;
         self.class_plain_len = self.class_plain.len() as u64;
@@ -5389,6 +5406,16 @@ pub fn layout_value(which: i64) -> i64 {
         l::HEAP_CLASS_PLAIN_LEN => HEAP_CLASS_PLAIN_LEN_OFFSET as i64,
         l::RECORD_TYPE_BASE => i64::from(common::RECORD_TYPE_ID_BASE),
         l::RECORD_TYPE_END => i64::from(common::RECORD_TYPE_ID_END),
+        l::HEAP_CLASS_WIDE => std::mem::offset_of!(Heap, class_wide_at) as i64,
+        l::STORE_SPILL_TAG => inline::product_slots().spill_tag as i64,
+        l::STORE_SPILL_PTR_AT => inline::product_slots().spill_ptr_at as i64,
+        l::STORE_SPILL_LEN_AT => inline::product_slots().spill_len_at as i64,
+        l::STORE_SPILL_CAP_AT => inline::wide_free().0 as i64,
+        l::STORE_SPILL_KINDS_AT => inline::wide_free().1 as i64,
+        l::WIDE_TAIL_AT => size_of::<GcData<ObjInstance>>() as i64,
+        l::WIDE_EXCLUDED_FLAGS => i64::from(FLAG_SHARED | FLAG_PINNED | FLAG_FINALIZED),
+        l::WIDE_CLASS => inline::wide_free().2 as i64,
+        l::WIDE_SIZE => inline::wide_free().3 as i64,
         l::TABLE_SEGS => super::slab::TABLE_SEGS as i64,
         l::TABLE_LEN => super::slab::TABLE_LEN as i64,
         l::TABLE_LO => super::slab::TABLE_LO as i64,
@@ -5947,6 +5974,32 @@ pub use snapshot::SnapRoot;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_release_plans_follow_layout_and_registration() {
+        use common::{WORD_BYTE, WORD_POINTER, WORD_SCALAR};
+        let mut heap = thread_heap();
+        let mut rows = vec![Box::<[u8]>::default(); 11];
+        rows[2] = Box::new([WORD_POINTER, WORD_BYTE, WORD_SCALAR, WORD_SCALAR, WORD_POINTER]);
+        rows[4] = Box::new([WORD_POINTER; 8]);
+        rows[6] = Box::new([WORD_POINTER; 9]);
+        rows[8] = Box::new([WORD_POINTER, WORD_BYTE, 0, WORD_SCALAR, WORD_POINTER]);
+        rows[10] = Box::new([WORD_SCALAR; 4]);
+        heap.set_class_word_kinds(rows.into());
+        assert_eq!(heap.class_wide[2], (5 << 16) | 0x25e);
+        assert_eq!(heap.class_wide[4], (8 << 16) | 0xaaaa);
+        assert!(heap.class_wide[5..].iter().all(|&plan| plan == 0));
+        assert_eq!(heap.class_plain[2], 0);
+        assert_eq!(heap.class_plain[10], 0x55);
+        heap.register_identity_type(1);
+        assert_eq!(heap.class_wide[2], 0);
+        heap.register_finalizer_type(2);
+        assert_eq!(heap.class_wide[2], 0);
+        assert_eq!(heap.class_wide[4], 0);
+        heap.clear_finalizer_types();
+        assert_ne!(heap.class_wide[2], 0);
+        assert_ne!(heap.class_wide[4], 0);
+    }
 
     /// An instance of a class with no `drop` holding `slots`.
     fn cow_instance(heap: &mut Heap, slots: Vec<Value>) -> Object {

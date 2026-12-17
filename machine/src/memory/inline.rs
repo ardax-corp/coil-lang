@@ -411,6 +411,19 @@ pub fn instance_free() -> InstanceFree {
     })
 }
 
+/// Capacity and kinds offsets, nursery class and accounted bytes of a
+/// trailing instance. Keep the allocation and release probes in lockstep.
+pub(super) fn wide_free() -> (usize, usize, u32, u32) {
+    static PROBED: std::sync::OnceLock<(usize, usize, u32, u32)> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| {
+        let obj = ObjInstance::with_type_id_and_fields(1, INSTANCE_WIDE_FIELDS);
+        let base = product_slots().storage_at as usize;
+        let (_, _, _, cap, kinds) = spill_probe(&obj.storage);
+        let image = inline_object(InlineShape::Instance { type_id: 1, n: INSTANCE_WIDE_FIELDS as u8, kinds: 0 }).expect("wide instance");
+        (base + cap, base + kinds, image.class, image.size)
+    })
+}
+
 /// How native code allocates a short string inline (a slice of up to
 /// [`crate::memory::INLINE_MAX`] bytes, `string_slice_bytes`): the slot of
 /// a fresh young empty inline string from the string class's cursor, then

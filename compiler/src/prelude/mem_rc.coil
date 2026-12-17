@@ -244,70 +244,35 @@ fn last(int s) {
         store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
         return;
     }
-    // A plain young enum (no `drop`) or instance (of a class in the heap's
-    // plain table): young, no weak handle, not shared, an inline store
-    // whose words' kinds are known.
-    let kinds = -1;
-    let mh = head & LAYOUT_STRING_HEADER_MASK;
-    if mh == LAYOUT_ENUM_HEADER_WANT {
-        if load32(wrapping_add(o, LAYOUT_ENUM_TYPE_ID_AT)) == 0 {
-            kinds = load32(wrapping_add(o, LAYOUT_STORE_KINDS_AT));
-        }
-    } else if mh == LAYOUT_INSTANCE_HEADER_WANT {
-        let t = load32(wrapping_add(o, LAYOUT_INSTANCE_TYPE_ID_AT));
-        let x = wrapping_mul(t, 2);
-        if t >= LAYOUT_RECORD_TYPE_BASE && t < LAYOUT_RECORD_TYPE_END {
-            x = wrapping_add(wrapping_mul(wrapping_sub(t, LAYOUT_RECORD_TYPE_BASE), 2), 1);
-        }
-        if x < load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN_LEN)) {
-            kinds = load32(
-                wrapping_add(load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN)), wrapping_mul(x, 4)),
-            );
-        }
-    }
-    if kinds <= 0 || load8(wrapping_add(o, LAYOUT_STORE_TAG_AT)) != LAYOUT_STORE_INLINE_TAG {
+    if (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_ENUM_HEADER_WANT ||
+       (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_INSTANCE_HEADER_WANT {
+        release_tree(s);
+    } else {
         release_word(s, 1);
-        return;
     }
-    let n = load8(wrapping_add(o, LAYOUT_STORE_LEN_AT));
-    let m = 0x55 & wrapping_add(1 << wrapping_mul(2, n), -1);
-    if n == 0 || ((kinds | (kinds >> 1)) & m) != m {
-        release_word(s, 1);
-        return;
-    }
-    // `tree` reads an object's kinds from its store.
-    store32(wrapping_add(o, LAYOUT_STORE_KINDS_AT), kinds);
-    release_tree(o);
 }
 
-// The plain young enum or instance `o` (as `last` tested it, its kinds in
-// its store) lost its last owner: free it, with every such object its
-// words held the last owner of. Those wait on a list linked through their
-// count and type words (no other word names them), their kinds written to
-// their store. Their other words lose an owner through the runtime. Kept
-// apart from `last`, whose string path then saves no registers for this
-// loop.
+// Treat the last owner as one synthetic pointer lane, so root and child
+// share the exact same layout checks. Only validated objects join the
+// list linked through count and type. Each is disposed (all outgoing
+// owners returned) before its slot becomes visible to the allocator.
 #[no_alloc]
-fn tree(int o) {
+fn tree(int s) {
     let h = heap();
-    // The list: `o` alone, its link (count and type words) zero.
-    store32(wrapping_add(o, LAYOUT_HEADER_COUNT), 0);
-    store32(wrapping_add(o, LAYOUT_ENUM_TYPE_ID_AT), 0);
-    let list = o;
+    let list = 0;
     let bytes = 0;
     let live = 0;
-    while list != 0 {
-        let cur = list;
-        list = load32(wrapping_add(cur, LAYOUT_HEADER_COUNT)) |
-               (load32(wrapping_add(cur, LAYOUT_ENUM_TYPE_ID_AT)) << 32);
-        let len = load8(wrapping_add(cur, LAYOUT_STORE_LEN_AT));
-        let kinds = load32(wrapping_add(cur, LAYOUT_STORE_KINDS_AT));
-        // Bit `2i + 1` set for each pointer word (kind 2) of the store.
-        let p = kinds & 0xaaaaaaaa & ((kinds << 1) ^ -1) &
-                wrapping_add(1 << wrapping_mul(2, len), -1);
-        let at = wrapping_add(cur, LAYOUT_STORE_SLOTS_AT);
+    let cur = 0;
+    let p = 2;
+    let at = 0;
+    let class = 0;
+    let size = 0;
+    while true {
         while p != 0 {
-            let c = load64(at);
+            let c = s;
+            if cur != 0 {
+                c = load64(at);
+            }
             let a = c & -2;
             if (p & 2) != 0 && (c & 6) == 0 && a != 0 {
                 if a < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) ||
@@ -322,11 +287,13 @@ fn tree(int o) {
                     if cc > 1 && cc != LAYOUT_COUNT_IMMORTAL {
                         store32(wrapping_add(a, LAYOUT_HEADER_COUNT), wrapping_add(cc, -1));
                     } else if cc == 1 {
-                        // As `last` tests its object.
-                        let ak = -1;
+                        let ak = 0;
+                        let kinds_at = LAYOUT_STORE_KINDS_AT;
                         let amh = load64(a) & LAYOUT_STRING_HEADER_MASK;
                         if amh == LAYOUT_ENUM_HEADER_WANT {
-                            if load32(wrapping_add(a, LAYOUT_ENUM_TYPE_ID_AT)) == 0 {
+                            if load32(wrapping_add(a, LAYOUT_ENUM_TYPE_ID_AT)) == 0 &&
+                               load8(wrapping_add(a, LAYOUT_STORE_TAG_AT)) ==
+                               LAYOUT_STORE_INLINE_TAG {
                                 ak = load32(wrapping_add(a, LAYOUT_STORE_KINDS_AT));
                             }
                         } else if amh == LAYOUT_INSTANCE_HEADER_WANT {
@@ -339,24 +306,51 @@ fn tree(int o) {
                                 );
                             }
                             if x < load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN_LEN)) {
-                                ak = load32(
-                                    wrapping_add(
-                                        load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN)),
-                                        wrapping_mul(x, 4),
-                                    ),
-                                );
+                                let tag = load8(wrapping_add(a, LAYOUT_STORE_TAG_AT));
+                                if tag == LAYOUT_STORE_INLINE_TAG {
+                                    ak = load32(
+                                        wrapping_add(
+                                            load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN)),
+                                            wrapping_mul(x, 4),
+                                        ),
+                                    );
+                                } else if tag == LAYOUT_STORE_SPILL_TAG {
+                                    let plan = load32(
+                                        wrapping_add(
+                                            load64(wrapping_add(h, LAYOUT_HEAP_CLASS_WIDE)),
+                                            wrapping_mul(x, 4),
+                                        ),
+                                    );
+                                    // A zero-capacity spill owns no external buffer.
+                                    if plan != 0 &&
+                                       (load8(wrapping_add(a, LAYOUT_HEADER_FLAGS)) &
+                                        LAYOUT_WIDE_EXCLUDED_FLAGS) == 0 &&
+                                       load64(wrapping_add(a, LAYOUT_STORE_SPILL_LEN_AT)) ==
+                                       (plan >> 16) &&
+                                       load64(wrapping_add(a, LAYOUT_STORE_SPILL_CAP_AT)) == 0 &&
+                                       load64(wrapping_add(a, LAYOUT_STORE_SPILL_PTR_AT)) ==
+                                       wrapping_add(a, LAYOUT_WIDE_TAIL_AT) {
+                                        ak = plan & 0xffff;
+                                        kinds_at = LAYOUT_STORE_SPILL_KINDS_AT;
+                                    }
+                                }
                             }
                         }
-                        let an = load8(wrapping_add(a, LAYOUT_STORE_LEN_AT));
-                        let am = 0x55 & wrapping_add(1 << wrapping_mul(2, an), -1);
-                        if ak > 0 &&
-                           load8(wrapping_add(a, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG &&
-                           an != 0 &&
-                           ((ak | (ak >> 1)) & am) == am {
-                            store32(wrapping_add(a, LAYOUT_STORE_KINDS_AT), ak);
+                        if ak != 0 && kinds_at == LAYOUT_STORE_KINDS_AT {
+                            let an = load8(wrapping_add(a, LAYOUT_STORE_LEN_AT));
+                            let am = 0x55 & wrapping_add(1 << wrapping_mul(2, an), -1);
+                            if an == 0 || an > 4 || ((ak | (ak >> 1)) & am) != am {
+                                ak = 0;
+                            }
+                        }
+                        if ak != 0 {
+                            store32(wrapping_add(a, kinds_at), ak);
                             store32(wrapping_add(a, LAYOUT_HEADER_COUNT), list & 0xffffffff);
                             store32(wrapping_add(a, LAYOUT_ENUM_TYPE_ID_AT), list >> 32);
                             list = a;
+                        } else if cur == 0 {
+                            release_word(c, 1);
+                            return;
                         } else {
                             release_word(c, 0);
                         }
@@ -368,23 +362,45 @@ fn tree(int o) {
             p = p >> 2;
             at = wrapping_add(at, 8);
         }
-        store32(wrapping_add(cur, LAYOUT_ENUM_TYPE_ID_AT), 0);
-        let head = load64(cur);
-        let class = LAYOUT_ENUM_CLASS;
-        let size = LAYOUT_ENUM_SIZE;
-        if (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_INSTANCE_HEADER_WANT {
-            class = LAYOUT_INSTANCE_CLASS;
-            size = LAYOUT_INSTANCE_SIZE;
+        if cur != 0 {
+            store32(wrapping_add(cur, LAYOUT_ENUM_TYPE_ID_AT), 0);
+            let head = load64(cur);
+            store64(cur, head & LAYOUT_HEADER_KEEP);
+            let cursor = wrapping_add(bumps(), wrapping_mul(class, LAYOUT_BUMP_BYTES));
+            store64(
+                wrapping_add(cur, LAYOUT_BUMP_FREE_LINK),
+                load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
+            );
+            store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), cur);
+            bytes = wrapping_add(bytes, size);
+            live = wrapping_add(live, 1);
         }
-        store64(cur, head & LAYOUT_HEADER_KEEP);
-        let cursor = wrapping_add(bumps(), wrapping_mul(class, LAYOUT_BUMP_BYTES));
-        store64(
-            wrapping_add(cur, LAYOUT_BUMP_FREE_LINK),
-            load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
-        );
-        store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), cur);
-        bytes = wrapping_add(bytes, size);
-        live = wrapping_add(live, 1);
+        if list == 0 {
+            break;
+        }
+        cur = list;
+        list = load32(wrapping_add(cur, LAYOUT_HEADER_COUNT)) |
+               (load32(wrapping_add(cur, LAYOUT_ENUM_TYPE_ID_AT)) << 32);
+        let kinds = 0;
+        if load8(wrapping_add(cur, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_SPILL_TAG {
+            class = LAYOUT_WIDE_CLASS;
+            size = LAYOUT_WIDE_SIZE;
+            at = wrapping_add(cur, LAYOUT_WIDE_TAIL_AT);
+            kinds = load32(wrapping_add(cur, LAYOUT_STORE_SPILL_KINDS_AT));
+        } else {
+            class = LAYOUT_ENUM_CLASS;
+            size = LAYOUT_ENUM_SIZE;
+            if (load64(cur) & LAYOUT_STRING_HEADER_MASK) == LAYOUT_INSTANCE_HEADER_WANT {
+                class = LAYOUT_INSTANCE_CLASS;
+                size = LAYOUT_INSTANCE_SIZE;
+            }
+            at = wrapping_add(cur, LAYOUT_STORE_SLOTS_AT);
+            let len = load8(wrapping_add(cur, LAYOUT_STORE_LEN_AT));
+            kinds = load32(wrapping_add(cur, LAYOUT_STORE_KINDS_AT)) &
+                    wrapping_add(1 << wrapping_mul(2, len), -1);
+        }
+        // Only kind 2 is an owned pointer. Byte lanes have both bits set.
+        p = kinds & 0xaaaaaaaa & ((kinds << 1) ^ -1);
     }
     let counts = counters();
     store64(
