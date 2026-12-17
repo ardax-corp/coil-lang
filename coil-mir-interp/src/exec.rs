@@ -84,13 +84,13 @@ pub(crate) unsafe extern "C" fn entry(ctx: *mut NativeCtx, args: *const u64) -> 
     }
 }
 
-/// After unlink, lend one register buffer or nothing. A direct helper
-/// shares that buffer with its caller. Bits skip the helper's SSA words
-/// so the scheduler still withdraws the complete set with one flag.
+/// Every direct frame must own at least one bit in the same window.
+/// This bounds the walk even before checking individual home offsets.
+/// Bits skip each helper's SSA words. One flag withdraws the whole set.
 fn wait_slots(act: &Activation, ctx: &NativeCtx) -> Option<(u64, u64)> {
     let entry = act.frames.first()?;
     if ctx.calls != 0 || act.callee.is_some() || act.rerun || act.rerun_op
-        || act.frames.len() > 2 || entry.base != 0 || entry.body as u64 != ctx.entry_data
+        || act.frames.len() > u64::BITS as usize || entry.base != 0 || entry.body as u64 != ctx.entry_data
     {
         return None;
     }

@@ -58,14 +58,7 @@ pub fn insert_rc_all<'a>(bodies: impl IntoIterator<Item = (Option<Label>, &'a mu
     let mut coros = owning_bodies(bodies.iter().map(|(_, f)| &**f));
     coros.extend(owning.iter().copied());
     let quiet = quiet_bodies(bodies.iter().map(|(l, f)| (*l, &**f)), &coros);
-    // A direct caller can only lend across a scalar return from a
-    // straight-line helper. Its actual home proof is checked at park.
-    let wait_helpers = bodies.iter().filter_map(|(label, f)| {
-        let l = (*label)?;
-        (f.params.len() == 1 && f.blocks.len() == 1 && !coros.contains(&l)
-            && f.blocks[0].insts.iter().any(|op| matches!(op,
-                MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, .. }))).then_some(l)
-    }).collect();
+    let wait_helpers = direct_wait_helpers(&bodies, &coros);
     let mut facts = Facts { wait_helpers, numbers, wide_numbers, quiet, owned_params: HashMap::new(), twin_of: twins.clone() };
     // Which parameters a tail twin releases: its caller hands each an owner.
     let owned_params: HashMap<Label, Vec<bool>> = bodies
@@ -78,6 +71,41 @@ pub fn insert_rc_all<'a>(bodies: impl IntoIterator<Item = (Option<Label>, &'a mu
         .collect();
     facts.owned_params = owned_params;
     bodies.iter_mut().map(|(l, f)| insert_rc_in(f, false, &facts, *l, l.is_some_and(|l| coros.contains(&l)))).sum()
+}
+
+/// Find straight-line candidates by walking backwards from condition
+/// waits. A cycle without a wait cannot seed a proof. This only selects
+/// bodies for the count pass. Every live frame still needs its own proof.
+fn direct_wait_helpers(bodies: &[(Option<Label>, &mut MirFunc)], coros: &HashSet<Label>) -> HashSet<Label> {
+    let mut callers: HashMap<Label, Vec<Label>> = HashMap::new();
+    let mut pending = Vec::new();
+    for (label, f) in bodies {
+        let (Some(label), [key], [block]) = (*label, f.params.as_slice(), f.blocks.as_slice()) else { continue };
+        if coros.contains(&label) {
+            continue;
+        }
+        for op in &block.insts {
+            match op {
+                MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, args, .. } if args.as_slice() == [*key] => {
+                    pending.push(label);
+                    break;
+                }
+                MirInst::Call { target, args, dest_hi: None, dest_more, .. }
+                    if args.as_slice() == [*key] && dest_more.is_empty() => {
+                    callers.entry(*target).or_default().push(label);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut helpers = HashSet::new();
+    while let Some(label) = pending.pop() {
+        if helpers.insert(label) && let Some(parents) = callers.remove(&label) {
+            pending.extend(parents);
+        }
+    }
+    helpers
 }
 
 /// A tail call hands its callee the frame, so the caller can release
@@ -1581,7 +1609,7 @@ impl Pass {
                 | MirInst::Call { dest, dest_hi: None, args, .. }
                     if args.as_slice() == [*key] && self.root(*dest).is_none() => {
                     if let MirInst::Call { target, dest_more, .. } = inst
-                        && (!task_entry || !helpers.contains(target) || !dest_more.is_empty() || ty_of(f, *dest) != MirTy::I64)
+                        && (!helpers.contains(target) || !dest_more.is_empty() || ty_of(f, *dest) != MirTy::I64)
                     {
                         return None;
                     }
