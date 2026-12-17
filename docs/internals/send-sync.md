@@ -304,7 +304,7 @@ each other's objects instead of copying them. In place so far:
   precision floats or single scalar words with an explicit scalar
   stamp and no pointer lanes. The count keeps its buffer alive.
   A read-only static can also carry the owner of a string array
-  after the same bounded check of every current edge described for
+  after the same check of every current edge described for
   fork arguments below. Each slot takes one transport count. The
   array owns its buffer and every string occurrence until the source
   heap retires it. A repeated alias adds no extra child count.
@@ -354,9 +354,10 @@ each other's objects instead of copying them. In place so far:
   occurs in both fixed arrays and vectors. An empty array or a hint
   that no references have been seen cannot establish the stamp.
   These three storage formats have no child references.
-  A fourth case admits one to eight plain `WORD_POINTER` words with
-  stride one, no tag mask and traced references. The limit bounds
-  repeated directory lookups per array. Each word must resolve to
+  A fourth case admits nonempty arrays of plain `WORD_POINTER` words
+  with stride one, no tag mask and traced references. Each handoff
+  checks the pinned slice in one pass with constant scratch space.
+  Every word must resolve to
   an exact shared, unpinned string. A counted string must be live,
   unsaturated and marked cross-heap on the array's published heap.
   An immortal string must belong to the process-wide frozen arena and

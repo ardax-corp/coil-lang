@@ -3456,7 +3456,7 @@ mod tests {
         let live = source.live_object_count();
         let (s, _) = source.alloc(crate::memory::ObjString::from("shared"), Object::String);
         let first = Value::from(s.addr());
-        let (array, _) = source.alloc(ObjArray::new(vec![first; 8]).of_kind(common::WORD_POINTER), Object::Array);
+        let (array, _) = source.alloc(ObjArray::new(vec![first; 1025]).of_kind(common::WORD_POINTER), Object::Array);
         let v = Value::from(array.addr());
         source.rc_retain(v);
         let check = |source: &Heap, expected| {
@@ -3477,7 +3477,7 @@ mod tests {
         // Its old root mark is still set when the next job arrives.
         let write = |source: &mut Heap, word| {
             let before = source.rc_before(v);
-            source.array_at(v.bits()).unwrap().as_mut().set(7, word);
+            source.array_at(v.bits()).unwrap().as_mut().set(1024, word);
             source.rc_after(before);
             source.rc_release_pending();
             assert!(array.is_xheap());
@@ -3490,7 +3490,7 @@ mod tests {
         check(&source, false);
         write(&mut source, Value::default());
         check(&source, false);
-        assert_eq!(s.rc_count(), 7);
+        assert_eq!(s.rc_count(), 1024);
         // A live string on the right heap still needs its own sharing
         // evidence. Publishing that string separately changes admission.
         let (other, _) = source.alloc(crate::memory::ObjString::from("new"), Object::String);
@@ -3502,7 +3502,7 @@ mod tests {
         check(&source, true);
         write(&mut source, first);
         check(&source, true);
-        assert_eq!(s.rc_count(), 8);
+        assert_eq!(s.rc_count(), 1025);
         source.rc_drop(v);
         assert_eq!(source.live_object_count(), live);
     }
@@ -3543,7 +3543,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_words_decline_lanes_unknown_nested_and_long_arrays() {
+    fn fork_words_decline_lanes_unknown_nested_and_mixed_arrays() {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
@@ -3556,7 +3556,8 @@ mod tests {
             ObjArray::from_lanes(vec![Value::from(4i64), Value::from(5i64)], 2, 0),
             ObjArray::from_lanes(vec![pointer, Value::from(1u64)], 2, 2),
             ObjArray::new(vec![Value::from(inner.addr())]).of_kind(common::WORD_POINTER),
-            ObjArray::new(vec![pointer; 9]).of_kind(common::WORD_POINTER),
+            // A valid prefix cannot certify a non-string final edge.
+            ObjArray::new([&[pointer; 8][..], &[Value::from(inner.addr())]].concat()).of_kind(common::WORD_POINTER),
             ObjArray::with_capacity(4),
         ];
         let args = arrays.map(|array| {
@@ -3567,7 +3568,7 @@ mod tests {
             source.rc_drop(value);
             arg
         });
-        assert_eq!(child.rc_count(), 11);
+        assert_eq!(child.rc_count(), 10);
         std::thread::spawn(move || {
             let mut heap = Heap::default();
             heap.set_memory(common::MemoryStrategy::Counting);
@@ -3653,6 +3654,12 @@ mod tests {
 
     #[test]
     fn worker_statics_carry_the_vector_but_leave_each_string_edge_in_place() {
+        for repeats in [2, 7, 8, 4096] {
+            check_read_vector(repeats);
+        }
+    }
+
+    fn check_read_vector(repeats: usize) {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
@@ -3661,7 +3668,9 @@ mod tests {
             let (o, _) = source.alloc(crate::memory::ObjString::from(text), Object::String);
             Value::from(o.addr())
         });
-        let data = ObjArray::new(vec![s, s, t]).of_kind(common::WORD_POINTER);
+        let mut edges = vec![s; repeats];
+        edges.push(t);
+        let data = ObjArray::new(edges).of_kind(common::WORD_POINTER);
         let (array, _) = source.alloc(data, Object::Array);
         let v = Value::from(array.addr());
         source.rc_retain(v);
@@ -3679,17 +3688,18 @@ mod tests {
             let heap = rt.heap.owned_mut();
             heap.set_memory(common::MemoryStrategy::Counting);
             heap.publish_for_threads();
+            let aliases = repeats as u32;
             let counts = |h: &Heap| words.map(|x| h.rc_object(Value::from(x)).unwrap().rc_count());
             for (slot, arg) in rt.statics.iter_mut().zip(args) {
                 install_worker_static(heap, slot, arg.unwrap());
-                assert_eq!(counts(heap), [2, 2, 1]);
+                assert_eq!(counts(heap), [2, aliases, 1]);
             }
             assert_eq!(rt.statics[0], rt.statics[1]);
             heap.rc_release_pending();
-            assert_eq!(counts(heap), [2, 2, 1]);
+            assert_eq!(counts(heap), [2, aliases, 1]);
             let Some(Object::Array(a)) = heap.rc_object(rt.statics[0]) else { unreachable!() };
             let result = value_to_portable(heap, a.as_ref().words().unwrap()[1]).unwrap();
-            assert_eq!(counts(heap), [2, 3, 1]);
+            assert_eq!(counts(heap), [2, aliases + 1, 1]);
             rt.reset_isolate();
             result
         }).join().unwrap();

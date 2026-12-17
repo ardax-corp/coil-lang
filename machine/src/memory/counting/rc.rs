@@ -2042,8 +2042,9 @@ impl Heap {
             return false;
         }
         let Some(words) = array.words() else { return false };
-        // Bound directory lookups per array, even on repeated reads.
-        if !(1..=8).contains(&words.len()) {
+        // No slots means no evidence of string elements. Otherwise stream
+        // the pinned slice in constant space, including every repeated edge.
+        if words.is_empty() {
             return false;
         }
         let Some(home) = crate::memory::published_owner(root) else { return false };
