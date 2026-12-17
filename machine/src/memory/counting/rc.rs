@@ -975,9 +975,12 @@ impl Heap {
                 1 => {}
                 _ => unreachable!("invalid release action"),
             }
-            if let Object::Enum(gc) = obj
-                && self.release_owned_spill(gc, &mut stack)
-            {
+            let spilled = match obj {
+                Object::Enum(gc) => gc.as_ref().payload.spill_capacity() > 0,
+                Object::Instance(gc) => (9..=13).contains(&gc.as_ref().slot_len()),
+                _ => false,
+            };
+            if spilled && self.release_owned_spill(obj, &mut stack) {
                 n += 1;
                 continue;
             }

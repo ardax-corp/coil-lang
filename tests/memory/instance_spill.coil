@@ -1,0 +1,81 @@
+// @skip memory-arena A region can delay finalizers.
+// @skip memory-gc Conservative roots can delay finalizers.
+use gc::collect;
+use tests::assert;
+
+static let trace: int = 0;
+
+class Child {
+    pub id: int,
+}
+
+impl Child {
+    fn drop() {
+        trace = trace * 10 + self.id;
+        collect();
+    }
+}
+
+class Row {
+    pub a: Child,
+    pub f1: int,
+    pub f2: int,
+    pub f3: int,
+    pub b: Child,
+    pub f5: int,
+    pub f6: int,
+    pub f7: int,
+    pub c: Child,
+    pub f9: int,
+    pub f10: int,
+    pub f11: int,
+    pub d: Child,
+}
+
+class Guard {
+    pub child: Child,
+    pub f1: int,
+    pub f2: int,
+    pub f3: int,
+    pub f4: int,
+    pub f5: int,
+    pub f6: int,
+    pub f7: int,
+    pub f8: int,
+}
+
+impl Guard {
+    fn drop() {
+        trace = trace * 10 + self.child.id + 1;
+    }
+}
+
+#[inline(never)]
+fn make(Child kept) -> Row {
+    let a = new Child(1);
+    let b = new Child(2);
+    return new Row(a, 0, 0, 0, b, 0, 0, 0, kept, 0, 0, 0, a);
+}
+
+#[inline(never)]
+fn read(Row r) -> int {
+    return r.a.id + r.b.id + r.c.id + r.d.id;
+}
+
+#[inline(never)]
+fn dispose_guard() -> int {
+    let guard = new Guard(new Child(4), 1, 2, 3, 4, 5, 6, 7, 8);
+    return guard.f8;
+}
+
+test("external instance storage releases duplicate and terminal fields in order") {
+    trace = 0;
+    let held = new Child(3);
+    let x = read(make(held));
+    collect();
+    let a = trace;
+    let y = dispose_guard();
+    collect();
+    assert!(x == 7 && a == 12 && held.id == 3);
+    assert!(y == 8 && trace == 1254);
+}
