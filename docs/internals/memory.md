@@ -305,9 +305,15 @@ reclamation. This path relies on allocations that set `gc_due`. An
 inline bump alone does not request a poll. Older runners or emitters
 retain their existing return poll without the new back-edge publication.
 
+For a direct compiled call chain, the optional `coil_wasi_poll_chain_v1`
+helper checks the generation captured at callee entry against the active
+caller links. It combines the caller copies and the current back-edge spill
+only after validating the chain and the combined word limit. A missing
+generation cannot authorize a sole-main poll. Parked continuations still
+prevent automatic tracing.
+
 Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
-depth or word count, and missing publications retain everything. Compiled
-nested automatic safepoints remain unsupported.
+depth or word count, and missing publications retain everything.
 No archive metadata or standalone browser imports change.
 
 Stack coverage also requires a supported register spill and a known OS
