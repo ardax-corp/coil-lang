@@ -857,13 +857,10 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                     // Copy even the parallel-move scratch before polling.
                     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                     let _header = if e.back && !DEBUG && machine::conservative::on()
-                        && (*act).frames.len() == 1 && (*act).complete_frames(&*ctx, body)
-                        && (*ctx).pads.as_ref().is_some_and(Vec::is_empty)
-                        && !crate::debug::active() && (*ctx).has_finalizers == 0
-                        && (&*body.program).bodies.iter().all(|b| b.native.is_none())
+                        && (*ctx).has_finalizers == 0 && (*act).complete_frames(&*ctx, body)
                     {
                         Some(machine::conservative::wasi::header(ctx, (*ctx).entry_data as usize,
-                            &(*act).regs, &(*act).scratch, true))
+                            &(*act).regs, &(*act).scratch, Some((*act).frames.len())))
                     } else {
                         None
                     };
@@ -1345,9 +1342,6 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                 let w = if args.is_empty() && machine::conservative::on()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
                     && (*act).scratch.is_empty() && (*act).complete_frames(&*ctx, body)
-                    && (*ctx).pads.as_ref().is_some_and(Vec::is_empty)
-                    && !crate::debug::active()
-                    && (&*body.program).bodies.iter().all(|b| b.native.is_none())
                 {
                     if (*act).frames.len() > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                         eprintln!("coil roots: wasi interp chain frames={} words={}", (*act).frames.len(), (*act).regs.len());

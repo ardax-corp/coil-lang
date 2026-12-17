@@ -87,7 +87,13 @@ impl Activation {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    pub(crate) fn complete_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
+    /// Both explicit and pressure safepoints need the same complete
+    /// activation. The caller additionally certifies its instruction
+    /// boundary, including any parallel-move scratch.
+    ///
+    /// # Safety
+    /// The live interpreter activation owns the context and program.
+    pub(crate) unsafe fn complete_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
         let Some(first) = self.frames.first() else { return false };
         if self.frames.len() > crate::wasi_chain::FRAMES
             || (self.frames.len() > 1 && self.regs.len() > crate::wasi_chain::WORDS)
@@ -116,7 +122,12 @@ impl Activation {
                 return false;
             }
         }
-        self.site_record[0] == 0 && ctx.calls == self.site_record.as_ptr() as u64
+        // SAFETY: the activation and its context are live for this check.
+        let standalone = unsafe {
+            ctx.pads.as_ref().is_some_and(Vec::is_empty)
+                && (&*body.program).bodies.iter().all(|b| b.native.is_none())
+        };
+        standalone && !crate::debug::active() && self.site_record[0] == 0 && ctx.calls == self.site_record.as_ptr() as u64
             && self.locals.is_empty() && !self.parked
             && !self.rerun && !self.rerun_op && self.send.is_none() && self.callee.is_none()
             && ctx.bail == 0 && ctx.park == 0 && ctx.parked.is_null() && ctx.resume.is_null() && ctx.gen_homes == 0

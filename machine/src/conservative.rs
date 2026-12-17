@@ -504,31 +504,41 @@ pub mod wasi {
         fn drop(&mut self) { ACTIVE.set(None); }
     }
 
+    // One single-use snapshot, invalidated on reentry or return. The
+    // single interpreted explicit frame historically uses the runtime
+    // limit alone. Keep the tighter bound on chains and pressure polls.
+    fn install(
+        ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], census_frames: Option<usize>, pressure: bool,
+    ) -> Clear {
+        let n = regs.len().saturating_add(scratch.len());
+        if ACTIVE.take().is_some() || n > crate::roots::limit()
+            || census_frames.is_some_and(|count| !(1..=FRAMES).contains(&count))
+            || ((pressure || census_frames != Some(1)) && n > WORDS)
+        {
+            return Clear;
+        }
+        let mut words = Vec::with_capacity(n);
+        words.extend_from_slice(regs);
+        words.extend_from_slice(scratch);
+        ACTIVE.set(Some(Snapshot { ctx, body, census_frames, pressure, words }));
+        Clear
+    }
+
     /// # Safety
     /// Publish every active register and home. Supply a frame count only
     /// for a fully interpreted program or a fully compiled sole main.
     /// Invoke only the matching gc_collect here.
     pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], census_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
-        let _clear = Clear;
-        if ACTIVE.take().is_none() && regs.len() <= crate::roots::limit() {
-            ACTIVE.set(Some(Snapshot { ctx, body, census_frames, pressure: false, words: regs.to_vec() }));
-        }
+        let _clear = install(ctx, body, regs, &[], census_frames, false);
         invoke()
     }
 
     /// # Safety
-    /// The only active frame must be the given engine's entry after the
-    /// back edge's last move. Keep the guard only for the immediately
-    /// following native poll. No borrow survives into the driver.
-    pub unsafe fn header(ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], interpreted: bool) -> impl Drop + use<> {
-        let n = regs.len().saturating_add(scratch.len());
-        if ACTIVE.take().is_none() && n <= WORDS.min(crate::roots::limit()) {
-            let mut words = Vec::with_capacity(n);
-            words.extend_from_slice(regs);
-            words.extend_from_slice(scratch);
-            ACTIVE.set(Some(Snapshot { ctx, body, census_frames: interpreted.then_some(1), pressure: true, words }));
-        }
-        Clear
+    /// After the back edge's last move, supply either a complete direct
+    /// interpreter chain with its actual depth or a sole compiled main
+    /// (None). Hold the guard only across the synchronous native poll.
+    pub unsafe fn header(ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: Option<usize>) -> impl Drop + use<> {
+        install(ctx, body, regs, scratch, frames, true)
     }
 
     pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<(Vec<u64>, Option<usize>)> {

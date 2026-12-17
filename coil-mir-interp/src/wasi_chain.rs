@@ -194,7 +194,7 @@ pub unsafe extern "C" fn coil_wasi_poll_main_v1(ctx: *mut NativeCtx, pc: u64, wo
         {
             return;
         }
-        machine::conservative::wasi::header(ctx, e.data, std::slice::from_raw_parts(words, n), &[], false)
+        machine::conservative::wasi::header(ctx, e.data, std::slice::from_raw_parts(words, n), &[], None)
     };
     if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
         eprintln!("coil roots: wasi compiled poll words={n}");

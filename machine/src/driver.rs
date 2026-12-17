@@ -2497,7 +2497,7 @@ impl GcHost for Driver<'_> {
         }
         // Automatic tracing accepts only an ordinary threshold poll.
         // Keep parked owners and cap enforcement on their existing paths.
-        if pressure && (frames.is_some_and(|n| n != 1) || rt.heap.memory() != common::MemoryStrategy::MarkSweep
+        if pressure && (rt.heap.memory() != common::MemoryStrategy::MarkSweep
             || !rt.heap.auto_cycles() || !rt.heap.cycles_due() || rt.heap.over_byte_cap() || rt.closeables
             || rt.sched.is_some() || !self.parked_tasks.is_empty())
         {
@@ -2542,6 +2542,9 @@ impl GcHost for Driver<'_> {
         }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());
+        }
+        if pressure && let Some(n) = frames && n > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            eprintln!("coil roots: wasi interp pressure frames={n} words={}", words.len());
         }
         Some(words)
     }

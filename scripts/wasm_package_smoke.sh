@@ -178,9 +178,13 @@ for mode in interp compiled; do
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
   if [[ $mode == interp ]]; then
     [[ $actual == $'11 0 11 499\n71 71' ]]
-    passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.trace")
-    [[ $passes -gt 0 && $(grep -c '^coil roots: wasi interp pressure frames=2 ' "$out.trace") == "$passes" ]]
-    words=$(awk '/^coil roots: wasi pressure header / {split($6,a,"="); print a[2]; exit}' "$out.trace")
+    # Formatting the final output can itself poll in a different chain
+    # after returning. Isolate the two-frame loop with its exact limit.
+    words=$(awk '/^coil roots: wasi interp pressure frames=2 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
+    [[ -n $words ]]
+    [[ $(COIL_ROOT_SNAPSHOT_MAX=$words COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.fit") == "$actual" ]]
+    passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.fit")
+    [[ $passes -gt 0 && $(grep -c '^coil roots: wasi interp pressure frames=2 ' "$out.fit") == "$passes" ]]
     [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
     [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   else
