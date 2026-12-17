@@ -161,17 +161,15 @@ for mode in interp compiled; do
     }
   retained='11 23 11 499'
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
-  if [[ $mode == interp ]]; then
-    [[ $actual == '11 0 11 499' ]]
-    passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.trace")
-    [[ $passes -gt 0 && $(grep -c '^coil roots: gc complete .*static=1 .*parity=ok' "$out.trace") == "$passes" ]]
-    words=$(awk '/^coil roots: wasi pressure header / {split($6,a,"="); print a[2]; exit}' "$out.trace")
-    [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
-    [[ $(grep -c '^coil roots: wasi pressure ' "$out.short") == 0 ]]
-  else
+  [[ $actual == '11 0 11 499' ]]
+  passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.trace")
+  [[ $passes -gt 0 && $(grep -c '^coil roots: gc complete .*static=1 .*parity=ok' "$out.trace") == "$passes" ]]
+  words=$(awk '/^coil roots: wasi pressure header / {split($6,a,"="); print a[2]; exit}' "$out.trace")
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
+  [[ $(grep -c '^coil roots: wasi pressure ' "$out.short") == 0 ]]
+  if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
-    [[ $actual == "$retained" ]]
-    [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
+    [[ $(grep -c '^coil roots: wasi compiled poll ' "$out.trace") == "$passes" ]]
   fi
   echo "ok   pressure ($mode)"
 
