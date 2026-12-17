@@ -227,22 +227,29 @@ checks the linked site, entry identity, word count and unwind state before using
 the same driver gate. A compiled trace line counts words offered to that gate.
 Acceptance still requires the complete runtime snapshot and the driver checks.
 
-A second supported shape is a direct call from parameterless `main` to
-a parameterless function whose entire MIR is `return gc_collect()`. Its
-single result register is still zero at entry. There are no callee homes,
-arguments or earlier operations. The combined frame limit is 512 words.
-The interpreter checks the exact suspended call and contiguous register
-ranges. In a fully compiled package the optional `coil_wasi_collect_pair_v1`
-helper checks the two linked site records and the leaf's MIR. Only the
-outermost main links the dedicated package record, which holds the normal
-previous link and site followed by all main words and the empty result
-slot. The ordinary return path restores the prior link before checking for
-a bail. Scratch from an earlier call cannot qualify without that chain.
+Direct calls from a parameterless `main` can publish up to eight active
+frames and 512 words in total. This includes ordinary callees with arguments,
+locals and homes. The interpreter checks each suspended instruction against
+the next frame's body and verifies contiguous register ranges. The compiled
+package traces direct calls that can reach an explicit collection. At each
+such call it spills every local and home into shared package scratch. Outgoing
+argument operands are copies of those locals. The current frame spills again
+at its own zero-argument collection. Cached views are invalidated on return.
 
-A missing runner helper, mixed code, more callers, automatic safepoints
-and oversized compiled frames retain everything at those sites. General
-calls require publishing every caller's live words and transferring them
-to any parked continuation before unlinking.
+The optional runner exports `coil_wasi_roots_enter_v1`, `coil_wasi_roots_leave_v1`
+and `coil_wasi_collect_chain_v1` are used as a group. Enter copies scratch before
+the callee can overwrite it. Each link must name the same context and entry,
+the actual previous site and the expected direct callee. Only outermost main
+may start a chain. Leave withdraws the matching generation before any unlink,
+bail or park handling. A mismatch discards all links. The driver can consume
+only a fresh copy made at the explicit host call. Caller links alone never
+enable collection. The existing `coil_wasi_collect_pair_v1` path remains for
+older runners supporting just a direct `return gc_collect()` leaf.
+
+Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
+depth or word count, and missing publications retain everything. Automatic
+safepoints and parked continuations have no publication through this protocol.
+No archive metadata or standalone browser imports change.
 
 Stack coverage also requires a supported register spill and a known OS
 stack base. A failed base query retains everything for that thread's

@@ -391,7 +391,7 @@ unsafe fn collect_wasi(
 /// Whether compiled code may run a call here: not past its stack budget
 /// ([`coil_native_interp_pc`]).
 #[inline(always)]
-fn native_ok() -> bool {
+pub(crate) fn native_ok() -> bool {
     !NO_NATIVE.get()
 }
 
@@ -1297,8 +1297,8 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     && !crate::debug::active()
                     && (&*body.program).bodies.iter().all(|b| b.native.is_none())
                 {
-                    if (*act).frames.len() == 2 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-                        eprintln!("coil roots: wasi interp caller words={}", (*act).regs.len());
+                    if (*act).frames.len() > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                        eprintln!("coil roots: wasi interp chain frames={} words={}", (*act).frames.len(), (*act).regs.len());
                     }
                     // SAFETY: the activation owns all registers and homes.
                     // No arguments or external pads. Pair results have been

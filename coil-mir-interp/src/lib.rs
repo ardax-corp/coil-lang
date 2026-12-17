@@ -29,6 +29,8 @@ pub mod debug;
 mod exec;
 mod strategy;
 mod frame;
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+mod wasi_chain;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};

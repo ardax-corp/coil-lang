@@ -88,27 +88,35 @@ impl Activation {
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn complete_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
-        let (frame, top) = match self.frames.as_slice() {
-            [only] => (only, only),
-            [caller, child] if body.mir.is_collect_leaf() && self.regs.len() <= 512 => {
-                // Recover the caller through the live program, without
-                // trusting entry_data as a pointer. Only direct calls qualify.
-                let program = crate::exec::program(body);
-                let Some(parent) = program.bodies.iter().find(|b| std::ptr::eq(*b, caller.body)) else { return false };
-                let f = &parent.mir;
-                if !f.params.is_empty() || std::ptr::eq(parent, body)
-                    || child.base != f.types.len() + f.homes.len() { return false }
-                let op = f.blocks.get(caller.block as usize).and_then(|b| b.insts.get(caller.ip as usize));
-                let Some(compiler::native_mir::MirInst::Call { target, args, .. }) = op else { return false };
-                if !args.is_empty() || !program.body_at(*target).is_some_and(|b| std::ptr::eq(b, body)) { return false }
-                (caller, child)
+        let Some(first) = self.frames.first() else { return false };
+        if self.frames.len() > crate::wasi_chain::FRAMES
+            || (self.frames.len() > 1 && self.regs.len() > crate::wasi_chain::WORDS)
+            || first.body as u64 != ctx.entry_data || first.base != 0
+        {
+            return false;
+        }
+        for (i, frame) in self.frames.iter().enumerate() {
+            // SAFETY: the running activation and its program outlive this
+            // check. The context's entry_data is only compared, never read.
+            let current = unsafe { &*frame.body };
+            let f = &current.mir;
+            if !frame.homes.is_null() || current.program != body.program
+                || (i == 0 && !f.params.is_empty()) || (i != 0 && frame.body == first.body)
+            {
+                return false;
             }
-            _ => return false,
-        };
+            let end = frame.base + f.types.len() + f.homes.len();
+            if let Some(next) = self.frames.get(i + 1) {
+                let op = f.blocks.get(frame.block as usize).and_then(|b| b.insts.get(frame.ip as usize));
+                let Some(compiler::native_mir::MirInst::Call { target, .. }) = op else { return false };
+                if end != next.base || !crate::exec::program(body).body_at(*target).is_some_and(|b| std::ptr::eq(b, next.body)) {
+                    return false;
+                }
+            } else if end != self.regs.len() || !std::ptr::eq(frame.body, body) {
+                return false;
+            }
+        }
         self.site_record[0] == 0 && ctx.calls == self.site_record.as_ptr() as u64
-            && ctx.entry_data == frame.body as u64 && std::ptr::eq(top.body, body)
-            && frame.base == 0 && frame.homes.is_null() && top.homes.is_null()
-            && self.regs.len() == top.base + body.mir.types.len() + body.mir.homes.len()
             && self.scratch.is_empty() && self.locals.is_empty() && !self.parked
             && !self.rerun && !self.rerun_op && self.send.is_none() && self.callee.is_none()
             && ctx.bail == 0 && ctx.park == 0 && ctx.parked.is_null() && ctx.resume.is_null() && ctx.gen_homes == 0

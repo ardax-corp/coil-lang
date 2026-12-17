@@ -1,0 +1,158 @@
+//! Direct calls in a fully compiled WASI package. Each caller lends
+//! its words only until return. An automatic safepoint never consumes
+//! this stack. Only the explicit host operation can publish a snapshot.
+
+use crate::Body;
+use machine::native::{self as rt, NativeCtx};
+use std::cell::RefCell;
+
+pub(crate) const FRAMES: usize = 8;
+pub(crate) const WORDS: usize = 512;
+
+struct Link {
+    ctx: usize,
+    entry: u64,
+    record: u64,
+    site: u64,
+    child: u32,
+    base: usize,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Chain {
+    generation: u64,
+    links: Vec<Link>,
+    words: Vec<u64>,
+}
+
+thread_local! {
+    static CALLERS: RefCell<Chain> = RefCell::new(Chain::default());
+}
+
+impl Chain {
+    // Every extension must follow the actual linked site, on the same
+    // live context and in the body the direct caller entered. Unknown
+    // records (indirect calls, pads, callbacks) break the chain.
+    fn follows(&self, c: &NativeCtx, prev: u64, pc: u32) -> bool {
+        self.links.last().is_some_and(|top| top.ctx == std::ptr::from_ref(c) as usize
+            && top.entry == c.entry_data && top.record == prev && top.child == pc)
+    }
+
+    // SAFETY: prev comes from the current live NativeCtx::calls chain.
+    // Follow only that chain, never an address taken from the saved copy.
+    unsafe fn complete(&self, c: &NativeCtx, mut prev: u64, pc: u32) -> bool {
+        if !self.follows(c, prev, pc) { return false }
+        let mut generation = self.generation;
+        for link in self.links.iter().rev() {
+            if prev == 0 || prev != link.record || link.generation > generation
+                || link.ctx != std::ptr::from_ref(c) as usize || link.entry != c.entry_data
+            {
+                return false;
+            }
+            // SAFETY: a linked compiled call starts with [previous, site].
+            let [next, site] = unsafe { *(prev as *const [u64; 2]) };
+            if site != link.site { return false }
+            generation = link.generation - 1;
+            prev = next;
+        }
+        prev == 0
+    }
+}
+
+// SAFETY contract of both publishing helpers: ctx and its linked site
+// are live. The package installed mixed entries with Body in entry.data.
+unsafe fn frame(ctx: *mut NativeCtx, pc: u32, record: *const u64, n: usize) -> bool {
+    // SAFETY: the active native call owns this context and its entries.
+    unsafe {
+        let c = &*ctx;
+        if n == 0 || n > WORDS || record.is_null() || c.calls != record as u64
+            || c.park != 0 || !c.parked.is_null() || !c.resume.is_null() || c.gen_homes != 0
+            || c.bail != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)
+            || !crate::exec::native_ok() || crate::debug::active()
+        {
+            return false;
+        }
+        let Some(e) = rt::entry_of(ctx, u64::from(pc)).filter(|e| e.data != 0) else { return false };
+        let body = &*(e.data as *const Body);
+        body.pc == pc && body.native.is_some() && !e.generator
+            && body.mir.types.len() + body.mir.homes.len() == n
+            && if *record == 0 {
+                e.data as u64 == c.entry_data && body.mir.params.is_empty()
+            } else {
+                e.data as u64 != c.entry_data
+            }
+    }
+}
+
+/// # Safety
+/// The compiled direct caller supplies its freshly linked site, its
+/// own and the callee's ids and a full spill in package scratch. Only
+/// outermost main may pass a site without a previous link. The matching
+/// leave runs immediately after the call, including bail and park exits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
+    ctx: *mut NativeCtx, pc: u32, child: u32, record: *const u64, spill: *const u64, n: usize,
+) -> u64 {
+    // SAFETY: scratch is read synchronously and never retained.
+    unsafe {
+        if spill.is_null() || !frame(ctx, pc, record, n) { return 0 }
+        CALLERS.with_borrow_mut(|s| {
+            if s.links.len() >= FRAMES - 1 || s.words.len() + n >= WORDS
+                || (if s.links.is_empty() { *record != 0 } else { !s.follows(&*ctx, *record, pc) })
+            {
+                return 0;
+            }
+            let Some(generation) = s.generation.checked_add(1) else { return 0 };
+            s.generation = generation;
+            s.links.push(Link { ctx: ctx as usize, entry: (*ctx).entry_data, record: record as u64,
+                site: *record.add(1), child, base: s.words.len(), generation });
+            s.words.extend_from_slice(std::slice::from_raw_parts(spill, n));
+            generation
+        })
+    }
+}
+
+/// Drop the exact generation before unlinking its site. A refused
+/// push has no matching state. A mismatch invalidates all callers.
+#[unsafe(no_mangle)]
+pub extern "C" fn coil_wasi_roots_leave_v1(ctx: *mut NativeCtx, generation: u64) {
+    if generation == 0 { return }
+    CALLERS.with_borrow_mut(|s| {
+        if let Some(top) = s.links.pop()
+            && top.ctx == ctx as usize && top.generation == generation
+        {
+            s.words.truncate(top.base);
+        } else {
+            s.links.clear();
+            s.words.clear();
+        }
+    });
+}
+
+/// # Safety
+/// As for enter, at a zero-argument gc_collect. The current frame's
+/// scratch is complete and lies outside all borrowed caller snapshots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
+    ctx: *mut NativeCtx, pc: u32, layout: u64, record: *const u64, spill: *const u64, n: usize,
+) -> u64 {
+    let id = common::host_native_id(common::GC_COLLECT_NATIVE).expect("gc_collect is a standard native");
+    // SAFETY: the spill and linked record belong to this host invocation.
+    unsafe {
+        let invoke = || rt::coil_native_host(ctx, id as u64, layout, std::ptr::NonNull::<u64>::dangling().as_ptr(), 0);
+        if spill.is_null() || !frame(ctx, pc, record, n) { return invoke() }
+        let snapshot = CALLERS.with_borrow(|s| {
+            if !s.complete(&*ctx, *record, pc) || s.words.len() + n > WORDS { return None }
+            let mut words = Vec::with_capacity(s.words.len() + n);
+            words.extend_from_slice(&s.words);
+            words.extend_from_slice(std::slice::from_raw_parts(spill, n));
+            Some((s.links.len() + 1, words))
+        });
+        let Some((frames, words)) = snapshot else { return invoke() };
+        if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            eprintln!("coil roots: wasi compiled chain frames={frames} words={}", words.len());
+        }
+        machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, invoke)
+    }
+}

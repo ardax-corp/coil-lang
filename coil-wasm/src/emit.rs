@@ -20,6 +20,24 @@ use crate::module::FuncType;
 mod lanes;
 mod maps;
 
+pub const ROOTS_ENTER: &str = "coil_wasi_roots_enter_v1";
+pub const ROOTS_LEAVE: &str = "coil_wasi_roots_leave_v1";
+pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
+
+#[derive(Clone, Copy)]
+pub struct Chain {
+    pub enter: u32,
+    pub leave: u32,
+    pub collect: u32,
+}
+
+pub fn explicit_collect(f: &MirFunc) -> bool {
+    let id = common::host_native_id(common::GC_COLLECT_NATIVE);
+    f.blocks.iter().flat_map(|b| &b.insts).any(|op| matches!(op,
+        MirInst::HostInvoke { native_id, args, dest_hi: None, .. }
+            if args.is_empty() && Some(usize::from(*native_id)) == id))
+}
+
 pub const COLLECT_PAIR: &str = "coil_wasi_collect_pair_v1";
 pub const COLLECT_MAIN: &str = "coil_wasi_collect_main_v1";
 pub const WIDE_INDEX: &str = "coil_native_lane_index_wide";
@@ -103,6 +121,7 @@ pub struct Env {
     pub collect_main: Option<(u32, u32)>,
     /// Total word count and optional runner helper for one direct caller.
     pub collect_pair: Option<(usize, u32)>,
+    pub chain: Option<Chain>,
     pub helpers: HashMap<&'static str, u32>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
@@ -159,6 +178,7 @@ pub struct Callee {
     /// A call of it may park ([`crate::park::may_park`]).
     pub may_park: bool,
     pub collect_leaf: bool,
+    pub collects: bool,
 }
 
 /// A body's wasm type: `ctx`, then its parameters; one result per word.
@@ -1457,6 +1477,51 @@ impl<'a> Lower<'a> {
         }
     }
 
+    // Only an ordinary, fully compiled direct edge with a linked call
+    // site can extend the chain. The outgoing operand words are copies
+    // of locals. The same scratch can be reused as soon as enter returns.
+    fn chain_site(&self) -> Option<(Chain, u32, u32, u32)> {
+        let chain = self.env.chain?;
+        let (main, _) = self.env.collect_main?;
+        self.park_site?;
+        let n = self.park_words();
+        if n == 0 || n > 512 || self.callees.iter().any(|c| c.func.is_none()) { return None }
+        Some((chain, main, self.pc?, self.park.as_ref()?.calls))
+    }
+
+    fn chain_enter(&mut self, child: u32) -> Option<Chain> {
+        let (chain, main, pc, record) = self.chain_site()?;
+        if child == main { return None }
+        if pc == main {
+            let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
+            self.c.i64_const(0).local_set(self.t1);
+            self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
+            self.c.local_get(record).i64_load(0).i64_eqz().raw(enc::I32_AND).if_();
+        }
+        self.spill_words(self.env.data_at as i32);
+        self.ctx();
+        let n = self.park_words() as i32;
+        self.c.i32_const(pc as i32).i32_const(child as i32).local_get(record);
+        self.c.i32_const(self.env.data_at as i32).i32_const(n).call(chain.enter).local_set(self.t1);
+        if pc == main { self.c.end(); }
+        Some(chain)
+    }
+
+    fn collect_chain(&mut self, layout: u8, site: u64) -> bool {
+        let Some((chain, main, pc, record)) = self.chain_site() else { return false };
+        if pc == main { return false }
+        self.spill_words(self.env.data_at as i32);
+        self.push_call(site);
+        self.ctx();
+        let n = self.park_words() as i32;
+        self.c.i32_const(pc as i32).i64_const(i64::from(layout)).local_get(record);
+        self.c.i32_const(self.env.data_at as i32).i32_const(n).call(chain.collect).local_set(self.t0);
+        self.drop_views();
+        self.pop_call();
+        self.check(site);
+        true
+    }
+
     /// A normal push_call already saved the previous link. Only the
     /// outermost main may substitute a record with a complete spill.
     /// pop_call still restores from the original record before any bail.
@@ -1856,7 +1921,7 @@ impl<'a> Lower<'a> {
                 }
                 if !(args.is_empty() && dest_hi.is_none()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
-                    && (self.collect_main(*layout, site) || self.collect_pair(*layout, site)))
+                    && (self.collect_main(*layout, site) || self.collect_chain(*layout, site) || self.collect_pair(*layout, site)))
                 {
                     self.host_call(*native_id, *layout, args, site);
                 }
@@ -2864,7 +2929,16 @@ impl<'a> Lower<'a> {
                         self.publish_caller(site);
                     }
                 }
+                let chain = if record && callee.collects && args.iter().all(|a| matches!(a, Word::Value(_))) {
+                    callee.pc.and_then(|pc| self.chain_enter(pc))
+                } else { None };
                 self.c.call(func);
+                if let Some(chain) = chain {
+                    // The result stays on the operand stack. Withdraw this
+                    // exact generation before unlink, bail or park handling.
+                    self.ctx();
+                    self.c.local_get(self.t1).call(chain.leave);
+                }
                 if record {
                     self.pop_call();
                 }

@@ -72,7 +72,22 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             return Err("the runner has a different compiled main root protocol".into());
         }
         env.collect_main = Some((pc, idx));
-        if r.exports.contains_key(emit::COLLECT_PAIR)
+        if [emit::ROOTS_ENTER, emit::ROOTS_LEAVE, emit::COLLECT_CHAIN].iter().all(|name| r.exports.contains_key(*name))
+            && env.data_at.checked_add(8 * 512).is_some()
+            && bodies.iter().any(|b| emit::explicit_collect(&b.mir))
+        {
+            use enc::{I32 as P, I64 as W};
+            let (enter, a) = r.func(emit::ROOTS_ENTER)?;
+            let (leave, b) = r.func(emit::ROOTS_LEAVE)?;
+            let (collect, c) = r.func(emit::COLLECT_CHAIN)?;
+            if a.params != [P, P, P, P, P, P] || a.results != [W]
+                || b.params != [P, W] || !b.results.is_empty()
+                || c.params != [P, P, W, P, P, P] || c.results != [W]
+            {
+                return Err("the runner has a different compiled root chain protocol".into());
+            }
+            env.chain = Some(emit::Chain { enter, leave, collect });
+        } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
             && main.mir.params.is_empty()
@@ -112,12 +127,30 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
             is_drop: b.name.ends_with("::drop") && b.mir.params.len() == 1,
             may_park: false,
             collect_leaf: b.mir.is_collect_leaf(),
+            collects: env.chain.is_some() && emit::explicit_collect(&b.mir),
         })
         .collect();
     let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| b.entry.map(|l| (l, i))).collect();
     // Which bodies get code: those the emitter takes whole that have an
     // entry the runtime can name.
     let mut refused: Vec<Option<String>> = bodies.iter().zip(&callees).map(|(b, c)| if c.pc.is_none() { Some("no entry id".to_string()) } else { emit::refusal(&b.mir) }).collect();
+    // Spill only across direct edges that can reach an explicit collection.
+    let mut callees = callees;
+    if env.chain.is_some() {
+        loop {
+            let mut changed = false;
+            for (i, b) in bodies.iter().enumerate() {
+                if !callees[i].collects && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op| {
+                    matches!(op, compiler::native_mir::MirInst::Call { target, .. }
+                        if by_label.get(target).is_some_and(|&j| callees[j].collects))
+                }) {
+                    callees[i].collects = true;
+                    changed = true;
+                }
+            }
+            if !changed { break }
+        }
+    }
     // A body refused while lowering changes what its callers call, so
     // lower again until nothing more is refused.
     loop {
@@ -135,7 +168,10 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
         let mut sites = Vec::new();
         // One dedicated [previous, site, main words..., leaf result]
         // record. It is visible only while linked into the active ctx.
-        let mut data = vec![0; env.collect_pair.map_or(0, |(n, _)| n + 2)];
+        // The chain protocol instead shares a single synchronous spill
+        // area. The runner copies it before entering any callee.
+        let reserve = if env.chain.is_some() { 512 } else { env.collect_pair.map_or(0, |(n, _)| n + 2) };
+        let mut data = vec![0; reserve];
         let mut funcs = Vec::new();
         let mut changed = false;
         for (i, b) in bodies.iter().enumerate() {
@@ -299,6 +335,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         custom_strategy: g.custom_strategy,
         collect_main: None,
         collect_pair: None,
+        chain: None,
         hash_seed: word(32),
         string: std::array::from_fn(|i| word(33 + i)),
         direct,
