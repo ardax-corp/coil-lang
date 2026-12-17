@@ -35,3 +35,23 @@ test("reserved fills and growing fills keep every repeated owner") {
         assert!(growing[0] == expected);
     }
 }
+
+fn from_empty(string s, int n) -> Vec<string> {
+    let rows: Vec<string> = Vec::new();
+    let i = 0;
+    while i < n {
+        rows.push(s);
+        i = i + 1;
+    }
+    return rows;
+}
+
+test("a fill can grow from an empty vector and keep the source alive") {
+    assert!(from_empty("", 0).len() == 0);
+    let rows = from_empty(format("item-%i", 43), 257);
+    assert!(rows.len() == 257);
+    rows[0] = "first";
+    rows[256] = "last";
+    assert!(rows[1] == "item-43" && rows[255] == "item-43");
+    assert!(rows[0] == "first" && rows[256] == "last");
+}
