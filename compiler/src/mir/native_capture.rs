@@ -213,7 +213,7 @@ fn hoist_across_calls(bodies: &mut [NativeBody]) {
             && insts.clone().any(|i| matches!(i, MirInst::Call { target, .. } if preserves.contains(target)))
             && optimizable(f)
         {
-            super::licm::licm_with_callees(f, true, &preserves);
+            super::licm::licm_with_callees(f, &preserves);
             super::specialize::check_after(f, "licm_with_callees");
         }
     }

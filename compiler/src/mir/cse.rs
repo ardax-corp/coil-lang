@@ -24,16 +24,6 @@ use super::ty::MirTy;
 /// is the block before it: `if v[t] < x { x = v[t]; }` reads `v[t]` once
 /// (#3099).
 pub fn cse(func: &mut MirFunc) -> usize {
-    cse_with(func, true)
-}
-
-/// [`cse`] that leaves literals alone: an immediate operand is cheaper
-/// than a register another use reads.
-pub fn cse_lir(func: &mut MirFunc) -> usize {
-    cse_with(func, false)
-}
-
-fn cse_with(func: &mut MirFunc, literals: bool) -> usize {
     let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
     let pure_calls = std::mem::take(&mut func.pure_calls);
     let steady_calls = std::mem::take(&mut func.steady_calls);
@@ -56,9 +46,6 @@ fn cse_with(func: &mut MirFunc, literals: bool) -> usize {
             }
             let dest = inst.dest();
             if let Some(key) = expr_key(inst) {
-                if !literals && matches!(key, ExprKey::Const(_)) {
-                    continue;
-                }
                 if let Some(&prev) = avail.get(&key) {
                     subst.insert(dest, prev);
                 } else {
@@ -67,7 +54,7 @@ fn cse_with(func: &mut MirFunc, literals: bool) -> usize {
                 continue;
             }
             let ty = |v: ValueId| types.get(v.index()).copied().unwrap_or(MirTy::Value);
-            if let Some(key) = read_key(inst, &pure_calls, &func.invariant_loads, &ty, literals) {
+            if let Some(key) = read_key(inst, &pure_calls, &func.invariant_loads, &ty) {
                 if let Some(&prev) = reads.get(&key) {
                     subst.insert(dest, prev);
                 } else {
@@ -151,12 +138,11 @@ fn read_key(
     pure_calls: &HashSet<ValueId>,
     invariant_loads: &HashSet<ValueId>,
     ty: &impl Fn(ValueId) -> MirTy,
-    dense: bool,
 ) -> Option<ReadKey> {
-    // A field's object word too, in a dense body: the second read of
+    // A field's object word too: the second read of
     // `self.vals` borrows from the object as the first one does, and a
     // write that may change the field ends both.
-    let field_word = dense && matches!(inst, MirInst::ProductLoad { .. }) && ty(inst.dest()).is_heap_word();
+    let field_word = matches!(inst, MirInst::ProductLoad { .. }) && ty(inst.dest()).is_heap_word();
     if !ty(inst.dest()).is_numeric() && !field_word {
         return None;
     }
@@ -937,11 +923,8 @@ mod tests {
     }
 
     #[test]
-    fn lir_cse_keeps_each_literal() {
+    fn cse_shares_repeated_literals() {
         let body = "    v2 = iconst.i64 3\n    v3 = iadd v1, v2\n    v4 = iconst.i64 3\n    v5 = iadd v3, v4\n    return v5";
-        let mut f = parse(body);
-        assert_eq!(cse_lir(&mut f), 0);
-        assert_eq!(count(&f, |i| matches!(i, MirInst::Const { .. })), 2);
         let mut f = parse(body);
         assert_eq!(cse(&mut f), 1);
     }

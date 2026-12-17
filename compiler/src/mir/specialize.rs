@@ -19,18 +19,18 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
         check_after(func, "sccp");
     }
     if opts.mir_loop {
-        loop_opts(func, true);
+        loop_opts(func);
         // A nest walking memory across its rows walks along them instead;
         // the inner loop's row base is then invariant: hoist it.
         if crate::mir::interchange_loops(func) > 0 {
             check_after(func, "interchange_loops");
-            loop_opts(func, true);
+            loop_opts(func);
         }
         // A branch on a flag the loop does not change picks one of two
         // copies of the loop, ahead of it; in each the flag is a constant.
         if crate::mir::unswitch_loops(func) > 0 {
             check_after(func, "unswitch_loops");
-            loop_opts(func, true);
+            loop_opts(func);
         }
     }
     // A slot's copy-on-write check made twice in a block runs once, and a
@@ -45,7 +45,7 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
         check_after(func, "dedup_cow_checks");
         if crate::mir::hoist_cow_checks(func) + dropped > 0 {
             check_after(func, "hoist_cow_checks");
-            loop_opts(func, true);
+            loop_opts(func);
         }
     }
     if opts.mir_fold {
@@ -100,7 +100,7 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
     // Early-exit byte loops skip 64 no-op iterations at a time. Their
     // range setup is invariant in any outer loop: hoist it.
     if opts.mir_loop && crate::mir::byte_scan(func) > 0 {
-        loop_opts(func, true);
+        loop_opts(func);
         check_after(func, "byte_scan");
     }
     // Counted copy and fill loops run as one call.
@@ -118,19 +118,17 @@ pub fn optimize_mir(func: &mut crate::mir::MirFunc, opts: &OptimizeOptions) {
     }
 }
 
-/// The scalar passes both tiers run first: local CSE, trivial-φ copy
+/// The initial scalar passes: local CSE, trivial-φ copy
 /// forwarding (a loop-carried copy of an invariant reads as invariant),
 /// loop-invariant code motion, then CSE again over what moved together.
-/// `dense`: the body emits dense ([`crate::mir::licm`]).
-fn loop_opts(func: &mut crate::mir::MirFunc, dense: bool) {
-    let cse = if dense { crate::mir::cse } else { crate::mir::cse_lir };
-    cse(func);
+fn loop_opts(func: &mut crate::mir::MirFunc) {
+    crate::mir::cse(func);
     check_after(func, "cse");
     crate::mir::destprop(func);
     check_after(func, "destprop");
-    crate::mir::licm(func, dense);
+    crate::mir::licm(func);
     check_after(func, "licm");
-    cse(func);
+    crate::mir::cse(func);
     check_after(func, "cse");
 }
 
