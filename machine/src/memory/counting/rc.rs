@@ -2016,12 +2016,12 @@ impl Heap {
                 }
             }
             // The transport count pins a read-only array and its buffer.
-            // Scalar buffers have no child owners. Only argument slots
-            // have the separate proof for string edges.
+            // Both arguments and static slots carry only the root.
+            // The array still owns every string edge, including aliases.
             Object::Array(a) if o.is_shared() && !o.is_pinned() => {
                 let array = a.as_ref();
                 let leaf = array.is_packed() || array.is_singles() || array.is_scalar_words();
-                if !leaf && (!fork_argument || !self.fork_string_edges(o.addr(), array)) {
+                if !leaf && !self.fork_string_edges(o.addr(), array) {
                     return false;
                 }
             }
@@ -2030,7 +2030,7 @@ impl Heap {
         TaggedTransfer::steps(true, true, o.addr() == word) & 4 != 0
     }
 
-    // The SharedWord pins the read-only argument during this check.
+    // The SharedWord pins the read-only array during this check.
     // A joined caller can write a unique local without a runtime Cow,
     // so the root's old sharing mark says nothing about today's slots.
     // Check every current edge before transferring the root count.
@@ -2042,7 +2042,7 @@ impl Heap {
             return false;
         }
         let Some(words) = array.words() else { return false };
-        // Bound directory lookups per argument, even on repeated reads.
+        // Bound directory lookups per array, even on repeated reads.
         if !(1..=8).contains(&words.len()) {
             return false;
         }

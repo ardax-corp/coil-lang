@@ -303,8 +303,13 @@ each other's objects instead of copying them. In place so far:
   An array must be shared and unpinned, with packed bytes, single
   precision floats or single scalar words with an explicit scalar
   stamp and no pointer lanes. The count keeps its buffer alive.
-  Reference arrays in statics still use decode and retain. The
-  separate string edge check below applies only to fork arguments.
+  A read-only static can also carry the owner of a string array
+  after the same bounded check of every current edge described for
+  fork arguments below. Each slot takes one transport count. The
+  array owns its buffer and every string occurrence until the source
+  heap retires it. A repeated alias adds no extra child count.
+  Other reference arrays keep decode and retain. Ordinary writable
+  worker statics still use the isolate copy path.
   For a tuple the published object must be shared and unpinned, have
   the product tag and a zero finalizer key, and store three to sixteen
   words. Each word needs an explicit `WORD_SCALAR` kind. The first
@@ -351,7 +356,7 @@ each other's objects instead of copying them. In place so far:
   These three storage formats have no child references.
   A fourth case admits one to eight plain `WORD_POINTER` words with
   stride one, no tag mask and traced references. The limit bounds
-  repeated directory lookups per argument. Each word must resolve to
+  repeated directory lookups per array. Each word must resolve to
   an exact shared, unpinned string. A counted string must be live,
   unsaturated and marked cross-heap on the array's published heap.
   An immortal string must belong to the process-wide frozen arena and

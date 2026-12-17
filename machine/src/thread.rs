@@ -3466,6 +3466,7 @@ mod tests {
                 worker.set_memory(common::MemoryStrategy::Counting);
                 worker.publish_for_threads();
                 let batch = WorkerArgs::decode(&mut worker, args.into(), true).unwrap();
+                assert_eq!(worker.carry_read_owner(batch.values()[0].bits(), false), expected);
                 assert_eq!([batch.owns(0), batch.owns(1)], [expected; 2]);
                 batch.release(&mut worker);
             }).join().unwrap();
@@ -3574,6 +3575,7 @@ mod tests {
             let batch = WorkerArgs::decode(&mut heap, args.into(), true).unwrap();
             assert!(batch.carried.iter().all(Option::is_none));
             for &value in batch.values() {
+                assert!(!heap.carry_read_owner(value.bits(), false));
                 assert_eq!(heap.rc_object(value).unwrap().rc_count(), 2);
             }
             batch.release(&mut heap);
@@ -3647,6 +3649,58 @@ mod tests {
     #[test]
     fn worker_statics_carry_each_read_string_and_retire_on_the_source_heap() {
         check_static_alias(None);
+    }
+
+    #[test]
+    fn worker_statics_carry_the_vector_but_leave_each_string_edge_in_place() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let [s, t] = ["first", "last"].map(|text| {
+            let (o, _) = source.alloc(crate::memory::ObjString::from(text), Object::String);
+            Value::from(o.addr())
+        });
+        let data = ObjArray::new(vec![s, s, t]).of_kind(common::WORD_POINTER);
+        let (array, _) = source.alloc(data, Object::Array);
+        let v = Value::from(array.addr());
+        source.rc_retain(v);
+        // An ordinary spawn copies this static. Only a read-only fork can carry it.
+        let copied = copy_statics_out(&source, &[v.bits()], &[common::WORD_POINTER], false);
+        assert!(matches!(&copied[0], Some(SpawnArg::Value(_))));
+        drop(copied);
+        let mut args = copy_statics_out(&source, &[v.bits(); 3], &[common::WORD_POINTER; 3], true);
+        drop(args.pop()); // cancelled before installation
+        source.rc_drop(v);
+        let words = [v, s, t].map(|x| x.bits());
+        let returned = std::thread::spawn(move || {
+            let mut rt = crate::runtime::Runtime::new();
+            rt.statics = vec![Value::default(); 2];
+            let heap = rt.heap.owned_mut();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            let counts = |h: &Heap| words.map(|x| h.rc_object(Value::from(x)).unwrap().rc_count());
+            for (slot, arg) in rt.statics.iter_mut().zip(args) {
+                install_worker_static(heap, slot, arg.unwrap());
+                assert_eq!(counts(heap), [2, 2, 1]);
+            }
+            assert_eq!(rt.statics[0], rt.statics[1]);
+            heap.rc_release_pending();
+            assert_eq!(counts(heap), [2, 2, 1]);
+            let Some(Object::Array(a)) = heap.rc_object(rt.statics[0]) else { unreachable!() };
+            let result = value_to_portable(heap, a.as_ref().words().unwrap()[1]).unwrap();
+            assert_eq!(counts(heap), [2, 3, 1]);
+            rt.reset_isolate();
+            result
+        }).join().unwrap();
+        // Only the returned string outlives the array and its repeated edges.
+        assert_eq!(source.live_object_count(), live + 3);
+        assert_eq!(source.drain_remote_frees(), 2);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.rc_object(s).unwrap().rc_count(), 1);
+        drop(returned);
+        source.drain_remote_frees();
+        assert_eq!(source.live_object_count(), live);
     }
 
     #[test]
