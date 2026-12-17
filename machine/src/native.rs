@@ -198,6 +198,10 @@ pub const SITES_SCAN: u64 = u64::MAX;
 /// Only the high half distinguishes it from a normal two-word record.
 /// Backtraces still read the low 32 bits as the original site.
 pub const WAIT_SITE_TAG: u64 = 0x5741_4954_0000_0000;
+/// A helper wait has the same layout but requires exactly one caller.
+pub const WAIT_HELPER_TAG: u64 = 0x5741_4948_0000_0000;
+/// A direct task call adds a fifth word, the statically called helper PC.
+pub const WAIT_CALLER_TAG: u64 = 0x5741_4943_0000_0000;
 
 /// Byte offset of [`NativeCtx::heap`].
 pub const NATIVE_CTX_HEAP: i32 = std::mem::offset_of!(NativeCtx, heap) as i32;

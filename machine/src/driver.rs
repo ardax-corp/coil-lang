@@ -106,6 +106,12 @@ struct TaskFiber {
 
 #[cfg(not(target_family = "wasm"))]
 struct WaitHomes {
+    stopped: FrameHomes,
+    caller: Option<FrameHomes>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct FrameHomes {
     base: std::ptr::NonNull<u64>,
     mask: u64,
 }
@@ -134,35 +140,49 @@ impl TaskFiber {
         let p = record as *const u64;
         // SAFETY: all call records contain these two words.
         let (prev, site) = unsafe { (*p, *p.add(1)) };
-        if prev != 0 || site & !u64::from(u32::MAX) != crate::native::WAIT_SITE_TAG
-            || !fits(record, 32)
-        {
-            return None;
-        }
-        // Defer the scheduler lookup until we have a tagged candidate.
-        // Ordinary two-word calls (including old images) cannot lend homes.
+        const HIGH: u64 = !(u32::MAX as u64);
+        let read = |p: *const u64| {
+            // SAFETY: called only on a bounded, tagged live record with
+            // two extra words for the stable stack slot and checked mask.
+            let (base, mask) = unsafe { (*p.add(2), *p.add(3)) };
+            let words = (u64::BITS - mask.leading_zeros()) as usize;
+            if words == 0 || !fits(base, words * 8) { return None }
+            Some(FrameHomes { base: std::ptr::NonNull::new(base as *mut u64)?, mask })
+        };
+        // A helper must be immediately inside the certified task entry.
+        // Never accept a prefix of a longer chain or an untagged caller.
+        let (entry, caller) = match site & HIGH {
+            crate::native::WAIT_SITE_TAG if prev == 0 && fits(record, 32) => (site, None),
+            crate::native::WAIT_HELPER_TAG if prev != 0 && fits(record, 32) && fits(prev, 40) => {
+                let outer = prev as *const u64;
+                // SAFETY: the live link has a two-word header. Inspect
+                // the extra words only after confirming its distinct tag.
+                let (next, call) = unsafe { (*outer, *outer.add(1)) };
+                if next != 0 || call & HIGH != crate::native::WAIT_CALLER_TAG { return None }
+                let helper = code.site(site as u32)?.body_id;
+                // SAFETY: only a bounded five-word direct caller gets this tag.
+                if unsafe { *outer.add(4) } != u64::from(helper) { return None }
+                (call, Some(read(outer)?))
+            }
+            _ => return None,
+        };
+        // Defer scheduler lookup until a complete tagged chain exists.
         let (rec, pc) = task()?;
-        if code.site(site as u32)?.body_id as usize != pc {
-            return None;
-        }
-        // SAFETY: only the JIT's tagged wait has these two extra words.
-        let (base, mask) = unsafe { (*p.add(2), *p.add(3)) };
-        let words = (u64::BITS - mask.leading_zeros()) as usize;
-        if words == 0 || !fits(base, words * 8) {
-            return None;
-        }
-        Some((WaitHomes { base: std::ptr::NonNull::new(base as *mut u64)?, mask }, rec))
+        if code.site(entry as u32)?.body_id as usize != pc { return None }
+        Some((WaitHomes { stopped: read(p)?, caller }, rec))
     }
 
     fn visit_wait(&self, mut visit: impl FnMut(u64)) {
         let Some(wait) = &self.wait else { return };
-        let mut mask = wait.mask;
-        while mask != 0 {
-            let i = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            // SAFETY: the JIT checked each live home, wait_homes checked
-            // its range and the fiber cannot resume during a root walk.
-            visit(unsafe { *wait.base.as_ptr().add(i) });
+        for frame in std::iter::once(&wait.stopped).chain(&wait.caller) {
+            let mut mask = frame.mask;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                // SAFETY: the JIT checked each live home, wait_homes checked
+                // its range and the fiber cannot resume during a root walk.
+                visit(unsafe { *frame.base.as_ptr().add(i) });
+            }
         }
     }
 }
@@ -205,6 +225,41 @@ fn direct_wait_record_preserves_the_site_and_bounds_the_borrow() {
     // SAFETY: the legacy record is still live and spans the whole range.
     let view = unsafe { fiber.wait_homes::<()>(ctx.calls, &code, || panic!("legacy call looked up its task")) };
     assert!(view.is_none());
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn helper_wait_requires_the_exact_direct_caller_and_visits_both_sets() {
+    use crate::native::{NativeSite, WAIT_CALLER_TAG, WAIT_HELPER_TAG};
+    let site = |body_id| NativeSite { body_id, loc: common::DebugLoc::unknown() };
+    let code = NativeCode::new(Vec::new(), vec![site(12), site(23)]);
+    // A direct task call, two caller homes, a helper stop and one home.
+    let mut stack = [0u64, WAIT_CALLER_TAG, 0, 3, 23, 11, 22, 0, WAIT_HELPER_TAG | 1, 0, 1, 33];
+    let start = stack.as_ptr() as usize;
+    stack[2] = stack[5..].as_ptr() as u64;
+    stack[7] = start as u64;
+    stack[9] = stack[11..].as_ptr() as u64;
+    let mut ctx = NativeCtx::new(0);
+    ctx.calls = stack[7..].as_ptr() as u64;
+    assert_eq!(ctx.call_sites(), [1, 0]);
+    let mut fiber = TaskFiber {
+        coro: None, wait: None, stack_base: start + std::mem::size_of_val(&stack), stack_limit: start,
+        yielder: std::ptr::null(), native_roots: vec![(&raw mut ctx, 0)],
+        arg_roots: vec![], depth: 0, gen_running: vec![],
+    };
+    // SAFETY: both records and all three homes belong to the live array.
+    let read = |f: &TaskFiber, code: &NativeCode, pc| unsafe { f.wait_homes(ctx.calls, code, || Some(((), pc))) };
+    fiber.wait = Some(read(&fiber, &code, 12).unwrap().0);
+    let mut words = Vec::new();
+    fiber.visit_wait(|word| words.push(word));
+    assert_eq!(words, [33, 11, 22]);
+    fiber.wait = None;
+    assert!(read(&fiber, &code, 23).is_none());
+    let other = NativeCode::new(Vec::new(), vec![site(12), site(24)]);
+    assert!(read(&fiber, &other, 12).is_none());
+    // The call site alone cannot be used as the stopped host operation.
+    // SAFETY: this is the live outer call record from the same array.
+    assert!(unsafe { fiber.wait_homes(start as u64, &code, || Some(((), 12))) }.is_none());
 }
 
 #[cfg(not(target_family = "wasm"))]

@@ -654,6 +654,7 @@ fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
         ("direct_wait", 1, true, false),
         ("grouped_wait", 3, true, false),
         ("wait_outside", 1, true, true),
+        ("repeat_helper", 1, true, true),
         ("wait_inside", 1, false, false),
         ("wait_middle", 1, false, true),
         ("wait_chain", 2, true, true),
@@ -681,6 +682,17 @@ fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
     for (name, ..) in cases {
         check(compiled.body(name));
     }
+    // An earlier yield leaves the caller opaque even when its callee
+    // also runs under certified task entries. Repeated calls to one
+    // helper must select the first call's destination only.
+    assert!(compiled.body("unproved_caller").wait_owners.is_none());
+    let repeat = compiled.body("repeat_helper");
+    let calls = repeat.blocks[0].insts.iter().filter_map(|i| match i {
+        MirInst::Call { dest, .. } => Some(*dest),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(repeat.wait_owners.as_ref().unwrap().site, calls[0]);
     let bytes = compiler::native_mir::archive::encode(&compiled.bodies, &body_ids(&pipeline), &[]);
     let (decoded, _) = compiler::native_mir::archive::decode(&bytes).unwrap();
     assert!(decoded.iter().all(|b| b.mir.wait_owners.is_none()));

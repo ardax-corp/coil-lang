@@ -5288,8 +5288,14 @@ fn build_entry(
 // ---------------------------------------------------------------------------
 // Body lowering
 
-/// Stack address and dynamically checked mask at one condition call.
-type WaitRecord = (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value);
+/// A stopped frame at its exact wait or direct scalar call site.
+#[derive(Clone, Copy)]
+struct WaitRecord {
+    base: cranelift_codegen::ir::Value,
+    mask: cranelift_codegen::ir::Value,
+    tag: u64,
+    callee: Option<u32>,
+}
 
 struct Lower<'a> {
     x64: bool,
@@ -10121,7 +10127,7 @@ impl<'a> Lower<'a> {
                 let wait = if self.plan.wait_records && *native_id == common::TASK_COND_WAIT_ID
                     && dest_hi.is_none() && args.as_slice() == f.params.as_slice()
                 {
-                    self.wait_record(f, *dest)
+                    self.wait_record(f, *dest, None)
                 } else {
                     None
                 };
@@ -10607,7 +10613,16 @@ impl<'a> Lower<'a> {
         let (dest, dest_hi) = (&dest, &dest_hi);
         let (callee, fref, vals) = self.call_words(f, target, args)?;
         let roots = if self.plan.may_gc.contains(&callee) { self.epoch_mark() } else { None };
-        let prev = if self.plan.runtime_reach.contains(&callee) { Some(self.push_call()) } else { None };
+        let prev = if self.plan.runtime_reach.contains(&callee) {
+            // Only an ordinary non-tail call to this exact compiled body.
+            // A missing entry id never falls back to a debug alias.
+            let wait = if self.plan.wait_records && dest_hi.is_none() && dest_more.is_empty()
+                && args == f.params.as_slice() && !self.plan.drops.contains(&callee)
+            {
+                self.plan.pcs.get(&target).copied().and_then(|pc| self.wait_record(f, *dest, Some(pc)))
+            } else { None };
+            Some(self.push_record(wait))
+        } else { None };
         let call = self.b.ins().call(fref, &vals);
         let results = self.b.inst_results(call).to_vec();
         if let Some(prev) = prev {
@@ -10635,12 +10650,17 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// A fresh direct task wait can expose the same explicit stack
-    /// slot its unwind pad will consume. Check the actual home contents
-    /// against SSA before the host call. A mismatch disarms the whole set.
-    fn wait_record(&mut self, f: &MirFunc, dest: ValueId) -> Option<WaitRecord> {
+    /// Check the actual unwind homes against SSA before entering the
+    /// host or the helper. A mismatch disarms the entire local set.
+    fn wait_record(&mut self, f: &MirFunc, dest: ValueId, callee: Option<u32>) -> Option<WaitRecord> {
         let proof = f.wait_owners.as_ref()?;
-        if !proof.task_entry || proof.site != dest || self.is_pad || self.body_id.is_none()
+        let tag = match (proof.task_entry, callee) {
+            (true, None) => machine::native::WAIT_SITE_TAG,
+            (true, Some(_)) => machine::native::WAIT_CALLER_TAG,
+            (false, None) => machine::native::WAIT_HELPER_TAG,
+            (false, Some(_)) => return None,
+        };
+        if proof.site != dest || self.is_pad || self.body_id.is_none()
             || self.pad_fn.is_none() || proof.slots.is_empty()
         {
             return None;
@@ -10665,7 +10685,7 @@ impl<'a> Lower<'a> {
             let ok = self.b.ins().band(same, live);
             armed = self.b.ins().select(ok, armed, zero);
         }
-        Some((self.b.ins().stack_addr(types::I64, slot, 0), armed))
+        Some(WaitRecord { base: self.b.ins().stack_addr(types::I64, slot, 0), mask: armed, tag, callee })
     }
 
     /// Before a call that may run interpreted code: link this frame's call site
@@ -10678,8 +10698,8 @@ impl<'a> Lower<'a> {
     fn push_record(&mut self, wait: Option<WaitRecord>) -> cranelift_codegen::ir::Value {
         // Other calls keep the two-word record, even in this body.
         let slot = match (wait, self.calls_slot) {
-            (Some(_), _) => self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 32, 3,
+            (Some(record), _) => self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot, if record.callee.is_some() { 40 } else { 32 }, 3,
             )),
             (None, Some(s)) => s,
             (None, None) => {
@@ -10695,8 +10715,12 @@ impl<'a> Lower<'a> {
         let prev = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_CALLS);
         self.b.ins().stack_store(types::I64, prev, slot, 0);
         let mut site = self.site();
-        if let Some((base, mask)) = wait {
-            site |= machine::native::WAIT_SITE_TAG as i64;
+        if let Some(WaitRecord { base, mask, tag, callee }) = wait {
+            site |= tag as i64;
+            if let Some(pc) = callee {
+                let target = self.b.ins().iconst(types::I64, i64::from(pc));
+                self.b.ins().stack_store(types::I64, target, slot, 32);
+            }
             self.b.ins().stack_store(types::I64, base, slot, 16);
             self.b.ins().stack_store(types::I64, mask, slot, 24);
         }

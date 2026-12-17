@@ -246,3 +246,80 @@ test("a second wait in the same frame cannot borrow the first wait's map") {
     assert!(stopped && again && status == 2 && closed == 0);
     assert!(drops == 12 && released == 2 && value == 5);
 }
+
+test("scope failure unwinds both homes of a blocked direct helper") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let _ = task_spawn(s, wait_outside(key));
+    let _ = task_spawn(s, stop_scope());
+    let closed = task_scope_close(s);
+    let message = task_scope_error(s);
+    collect();
+    collect();
+    assert!(closed == 1 && message == "stop the scope");
+    assert!(value == 0 && drops == 11 && released == 2);
+}
+
+gen fn repeat_helper(int key) -> coroutine<unit, unit, int> {
+    let outer = new Token(1);
+    let n = wait_inside(key);
+    value = n + outer.id;
+    let m = wait_inside(key);
+    value = m + outer.id;
+    return 0;
+}
+
+test("a second call to the same waiting helper requires a new caller proof") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let child = task_spawn(s, repeat_helper(key));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    task_cond_notify(key);
+    collect();
+    task_yield();
+    collect();
+    let again = value == 11 && drops == 10 && released == 1;
+    task_cancel(child);
+    let status = task_join(child);
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && again && status == 2 && closed == 0);
+    assert!(drops == 21 && released == 3);
+}
+
+gen fn unproved_caller(int key) -> coroutine<unit, unit, int> {
+    let outer = new Token(1);
+    task_yield();
+    let n = wait_inside(key);
+    value = n + outer.id;
+    return 0;
+}
+
+test("a helper also runs under an uncertified caller that already yielded") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let child = task_spawn(s, unproved_caller(key));
+    task_yield();
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    task_cond_notify(key);
+    let status = task_join(child);
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && status == 0 && closed == 0);
+    assert!(value == 11 && drops == 11 && released == 2);
+}
