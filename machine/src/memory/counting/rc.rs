@@ -918,7 +918,6 @@ impl Heap {
                 1 => {}
                 _ => unreachable!("invalid release action"),
             }
-            #[cfg(not(target_arch = "wasm32"))]
             if let Object::Enum(gc) = obj
                 && self.release_owned_spill(gc, &mut stack)
             {

@@ -22,7 +22,7 @@ fn main() {
         .spawn(|| {
             native_mir::start_native_capture();
             let mut pipeline = compiler::Pipeline::new();
-            // Keep both native-only spill planning and the shared slab helpers
+            // Keep both private spill planning and the shared slab helpers
             // in the build-time capture. User programs do not carry them.
             pipeline.set_keep_fns_in(Some(std::sync::Arc::new(|path: &str| {
                 path == "<coil>/mem_slab.coil" || path.ends_with("<input>.coil")
@@ -46,16 +46,17 @@ fn main() {
             f
         })
         .collect();
+    let plan = bodies.iter().find(|b| b.name == "spill_plan" || b.name.ends_with("::spill_plan"))
+        .expect("missing Counting spill planner");
+    assert_eq!(plan.mir.params.len(), 2);
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32" {
-        bootstrap_wasm::emit(&hooks, &out);
+        bootstrap_wasm::emit(&hooks, &plan.mir, &out);
     } else {
         let mut m = bootstrap_native::module(&std::env::var("TARGET").unwrap());
         for f in hooks {
             bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem_slab::").unwrap());
         }
-        let plan = bodies.iter().find(|b| b.name == "spill_plan" || b.name.ends_with("::spill_plan"))
-            .expect("missing Counting spill planner");
         bootstrap_native::emit(&mut m, &plan.mir, "rc_spill_plan");
         bootstrap_native::finish(m, &out);
     }
