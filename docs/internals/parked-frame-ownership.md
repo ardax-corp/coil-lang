@@ -59,3 +59,56 @@ the frame's cleanup releases its owners. When a task parks in a nested
 call, wake delivery instead follows the existing wait chain. Cancellation
 uses the existing unwind path. Neither waiting nor cancellation infers a
 counted frame from a previously published yield.
+
+## Waiting task completeness
+
+A task record retains its coroutine from spawn through scope removal.
+A blocked task can still be signalled or cancelled. Counting already
+sees frame counts as external owners while the task waits. A generator
+view would also grant `cycle_closes` permission to close the coroutine,
+but the task continuation belongs to the driver. Keep the existing
+`YIELDED` gate even if a wait happens to have a nonzero home base.
+
+The existing maps cannot prove a complete wait, even for one frame.
+
+- Native `note_gen_frame` runs at yield and forwarded yield. A task wait
+  switches fibers through `Driver::suspend` and swaps the native and
+  argument roots. These do not identify each counted occurrence on
+  suspended caller and generator stacks. Root tasks and waits in cleanup
+  can also run the scheduler on the current stack.
+- MIR `yield_word` supplies the yielding frame only. In heap parking
+  mode `PARK_WAIT` preserves the activation including its callers.
+  `PARK_BELOW` can span additional generator continuations. An
+  `Activation` can also own an opaque compiled `Callee`. A single
+  `ParkedCall` therefore does not imply a single frame.
+- `counted_homes_of` reads cleanup decrements. A missing pad yields
+  `Some(0)` even when unwind homes were disabled or omitted for a tail
+  twin. `unwind_roots` filters representations and stops at the home
+  index limit. An empty mask alone cannot certify an owner-free wait.
+
+### Conditions for allowing a view
+
+1. Require positive compiler evidence at the stopped operation and
+   each caller's precise return site. Account for every owned occurrence,
+   including arguments kept for retry, with a stable home or a separately
+   identified existing owner. Require explicit evidence for empty frames.
+   Old archives without this evidence keep the existing behavior.
+2. The engine must attest to the entire parked chain and storage lifetime.
+   Reject the whole view on any unsupported frame, foreign transition,
+   unknown callee, active cleanup, missing site or unrepresented owner.
+   Start with a direct MIR wait with no opaque callee. Bind each home to
+   this task, this suspension, the activation and frame, and the slot.
+3. Only after the continuation is installed and still blocked may the
+   scheduler lend a view as task roots. Keep generator close eligibility
+   separate. The scheduler must withdraw the view before leaving blocked
+   state, including `make_ready`, cancellation and the forced wake path
+   in `task_wait_events`. Waiting for `run_parked_task` to remove the
+   call is too late. A collection can occur between signal and dispatch.
+   A cancellation that waits for children can block again without
+   executing the activation. It must stay opaque unless recertified.
+   Withdraw before teardown as well.
+
+`tests/memory/rc_wait_owners.coil` collects while blocked and again
+after signal or cancellation, before join. The caller and callee own
+distinct guards. Both must survive until cleanup, run their defers in
+stack order and finalize exactly once.
