@@ -59,3 +59,16 @@ set_check "$coil" --mir -O0 "${args[@]}"
 "$coil" compile "${args[@]}" -o "$tmp/set.ccoil"
 set_check "$coil" run --mir --no-build-cache "$tmp/set.ccoil"
 echo "two blocked tasks survive independent and shared-condition re-parking"
+args[0]=scripts/trace_parked_join.coil
+join_check() {
+    "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -Eq '^joined [1-9][0-9]* [1-9][0-9]*$' "$tmp/out"
+    grep -Eq '^joined [1-9][0-9]* 0$' "$tmp/out"
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=2 .*parity=ok$' "$tmp/err")" = 3
+    test "$(grep -cx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err")" = 1
+}
+join_check "$coil" --mir "${args[@]}"
+join_check "$coil" --mir -O0 "${args[@]}"
+"$coil" compile "${args[@]}" -o "$tmp/join.ccoil"
+join_check "$coil" run --mir --no-build-cache "$tmp/join.ccoil"
+echo "blocked sibling join traced, cancelled join retains all"
