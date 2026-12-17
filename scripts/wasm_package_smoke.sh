@@ -32,6 +32,17 @@ cd "$work"
 for mode in interp compiled; do
   codegen=0
   [[ $mode == compiled ]] && codegen=1
+  if [[ $mode == interp ]]; then
+    for level in 0 2; do
+      out="closure_roots.$level"
+      COIL_WASM_CODEGEN=0 "$coil" package --memory gc -O"$level" \
+        --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+        -o "$out.wasm" "$root/scripts/wasm_closure_roots.coil"
+      [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == 't7:0,t7:1,t7:2,' ]]
+      [[ $(grep -c 'gc complete source=snapshot' "$out.trace") == 3 ]]
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == 't7:10,t7:11,t7:12,' ]]
+    done
+  fi
   # Recursive main retains. A direct callee and main can each collect.
   out="roots.$mode"
   COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
