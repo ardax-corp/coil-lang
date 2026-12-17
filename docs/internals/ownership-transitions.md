@@ -1,0 +1,61 @@
+# Ownership transitions and barriers
+
+## Compatibility gate
+
+Keep the existing archive, strategy selection and counting conventions. A
+strategy requesting independent liveness needs a versioned capability
+agreement between compiler, archive reader and every execution engine.
+Until that agreement covers all operations below, no strategy can opt out
+of Rust's lifetime checks. A partial event stream never authorizes reuse,
+changes a root set or suppresses a destructor. Reject an unsupported
+capability before running a body. Existing strategies keep their present
+lowerings and Rust fallback.
+
+## Contract
+
+An owner is one initialized reference lane in a frame, root or container.
+An event identifies the owning location and the lane representation.
+Object identity comes from a runtime-validated heap and allocation
+generation. A reusable address alone is insufficient.
+
+* Acquire a fresh owner before exposing a copy. A borrow ends by the
+  owner's last use. A move transfers an initialized owner and invalidates
+  its source as one transition. Phi transfers are parallel on the selected
+  incoming edge, including duplicates. A false guard does nothing even if
+  the bits resemble an address. Preserve niche tags in transit.
+* For a store, validate the holder, lane and incoming value, reserve any
+  bookkeeping, and run a pre-write barrier with the old edge still
+  visible. Acquire the incoming owner or transfer it, publish the write,
+  record the new edge and then release the old owner. A self-store and
+  two equal edges retain the same multiplicity. A failed store leaves
+  ownership unchanged. No safepoint between reservation and commit.
+  Bulk, indexed and copy-on-write operations owe the same sequence per
+  initialized lane. Do not equate an allocation poll with a store barrier.
+* Calls declare borrowed and transferred parameters and owned result
+  lanes. Tail calls transfer before discarding the frame. Unwind,
+  cancellation and abandoned coroutine frames release initialized owners
+  once. Parking transfers the live map to the continuation and resuming
+  consumes it. Host roots, FFI callbacks, finalizer resurrection and
+  foreign heap publication require explicit entry and exit transitions.
+  Rust validates remote identities and performs atomic handoff.
+* Only complete root snapshots at a safepoint can inform tracing. Rust
+  accepts the root set and validates immutable layout plans, pending
+  resources, weak clearing and generation before consumption. Finish
+  disposal before slot reuse. Raw mappings and atomics stay in Rust.
+
+## Initial boundary
+
+The first axis is the **explicit frame acquire and release** still present
+in final MIR. Decode RcInc and RcDec into one typed transition in the
+verifier and the two executors. The guard selects execution before any
+heap effect. Unguarded proven heap words may use the selected native
+inline hooks. Ambiguous words and guarded words stay on the checked
+runtime path. The interpreter uses that path for both. The result remains
+a unit token. Keep fused allocation counts and copy-on-write transfers
+under their existing proofs.
+
+This axis does not recover elided events, instrument stores, model
+RcReuse or provide a custom ownership callback. A future complete stream
+must originate before count cancellation and fusion, with verification
+after each rewrite, archive round trips and engine parity including wasm.
+Keep that work behind a separate design review and draft gate.

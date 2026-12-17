@@ -42,6 +42,8 @@ mod exit_thread;
 mod unswitch;
 mod phi_sroa;
 mod cow_motion;
+mod ownership;
+pub use ownership::{FrameEffect, FrameTransition};
 mod rc_insert;
 mod rc_reuse;
 mod wide_ret;

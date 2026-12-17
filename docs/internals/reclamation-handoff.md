@@ -1,0 +1,123 @@
+# Ownership and reclamation handoff
+
+The memory-strategy migration separates selecting dead objects from returning
+their storage. These are distinct from source-language ownership rules:
+a collector that selects from a checked graph does not enforce a new
+ownership model.
+
+## Current boundary
+
+- Counting discovers a graph of actual objects and counted edges in the
+  host. Coil can classify dense rows; the host checks mandatory seeds and
+  closure under the host's edges before using the proposal. Invalid
+  proposals retain the batch. Neither the strategy nor the compiler can
+  infer suspended-frame, embedder or FFI roots from heap rows alone.
+- After callbacks, the collector must rebuild liveness before any physical
+  reclamation. This is not a second invocation of user destructors.
+- In `reclaim_batch`, the Coil release-edge hook selects outgoing owners;
+  duplicate edges are distinct owners. The host updates counts, clears
+  weak handles and bookkeeping, and destroys payloads before recycling
+  slots. The Coil slab can return storage without understanding the host
+  payload. The optimized last-owner path already handles eligible young
+  strings and known-layout plain objects in Coil.
+- `dealloc_gc` dispatches over actual Rust payload representations
+  including resources with Rust destructor obligations. A raw free or
+  general-purpose allocator callback cannot replace that dispatch.
+
+## Proposed next implementation slices
+
+1. **Keep the host authoritative at the boundary.** Introduce a private
+   reclamation batch type with explicit Counting and tracing variants,
+   constructed only by the matching collector, and consume it before
+   any callback-capable operation. Counted-edge updates and physical
+   destruction must not accept user-supplied addresses, generations,
+   object kinds or counts. Keep MarkSweep's non-owning traced edges
+   separate from Counting's dead-set membership test.
+2. **Generate release operations for an explicitly supported layout.**
+   Start with compiler-owned plain class and enum layouts beyond the
+   current small-layout fast path. Use the same layout metadata as live
+   scanning; unsupported kinds must stay on the existing path. Release
+   exactly once per owned field, with an explicit worklist for deep
+   object graphs. Do not let a user-provided strategy consume raw host
+   destructor tokens. Measure AOT instruction count, runtime and RSS
+   with matched work before widening the fast path.
+3. **Specify ownership transitions and barriers before new policy.**
+   For ownership differing from Counting, define moves, copies, stores
+   and overwrites at MIR level, including exceptional exits, frames,
+   FFI and cross-heap handoff. Require both the compiler verifier and
+   runtime entry paths to enforce the same contract. Do not treat
+   complete root snapshots as a substitute for these transitions.
+4. **Replace host payloads by family.** Only after a payload family
+   is represented by Coil-owned storage with defined release semantics
+   can its Rust destruction path go away. Preserve weak/intern
+   bookkeeping, slot provenance, and remote-free rules. Keep an
+   explicitly documented host bridge for resource families that
+   cannot move yet.
+
+The Counting regression `tests/memory/rc_reclaim_handoff.coil` exercises
+a root as the only strong path into a ring, weak observation before and
+after removing that root, duplicate references exiting the ring, and
+reclamation both with and without a separate live owner of the target.
+It is intentionally not an immediate-reclamation guarantee for Arena
+or conservative MarkSweep.
+
+## First ABI-sized slice: wider plain releases
+
+Reuse `coil_rc_last` / `coil_rc_tree` first; this avoids introducing another
+call on every released object. Add an engine-shared, immutable release-plan
+table indexed by the existing class/type ID, with a plan ID of zero meaning
+“host fallback.” Each nonzero plan describes only a validated storage
+representation: the actual initialized field count and packed known pointer
+and scalar lane kinds. Publish it beside the current plain-class table and
+reject unknown lane kinds or representation mismatches. Begin with a single
+new supported layout, not arbitrary Rust payloads.
+
+- In `compiler/src/prelude/mem_rc.coil`, extract the duplicated trusted
+  eligibility checks shared by `last` and `tree`; consult the new plan only
+  outside the inline fast path. Visit owned pointer lanes via the existing
+  worklist. Preserve weak, shared, interned, pinned, finalized and
+  cross-heap exclusions.
+- In `machine/src/memory/heap.rs`, publish the table from the same
+  registration data that establishes the actual instance slot layout.
+  For an out-of-line representation, distinguish destruction of the
+  backing allocation from recycling the fixed-size object slot. Initially
+  return backing storage through an existing trusted byte-release path
+  only where authoritative allocator provenance is available, otherwise
+  retain the host path.
+- If the compiled hook reads new table or payload fields, append layout
+  entries under `common/src/memory.rs` and bump the archive minor;
+  preserve existing indices and old archives' fallback. Exercise JIT,
+  packaged AOT, cached images and interpreted MIR before defaulting to it.
+  The current small-inline layout bypasses payload destructors only when
+  that is equivalent to the host path; applying the same shortcut to a
+  wide store could otherwise leak its backing allocation.
+
+This slice is deliberately not implemented by changing a width or bit
+mask: the existing table uses packed kinds and an inline-store precondition,
+and `Gc::recycle` owns the backing payload's destructor. Resource kinds and
+independent ownership strategies are separate follow-ups.
+
+## Implemented boundary on the staging branch
+
+Counting's native last-owner hook now accepts a second instance layout.
+Five through eight fields fit in a nursery slot with its own tail.
+The nonzero plan stores the exact width in the high half and two bits
+per field in the low half. It comes from the registered class or record
+row, with no unknown or tagged lanes. Finalizer and identity registration
+invalidate plans. The old inline table retains zero for wide rows.
+
+The root is a synthetic edge through the same checks as a child. Besides
+the young, unshared-across-heaps and no-weak header checks, a wide object
+must have no shared, pinned or finalized flag, a spill of the expected
+length, zero capacity and a pointer equal to its own tail. This is the
+representation for which EnumPayload::drop has no external allocation
+to release. The pointer is checked, never followed. Each pointer lane
+hands back one owner, including duplicates. A child losing its last
+owner transfers to the intrusive worklist or the runtime. Only after
+those transfers does the current slot enter its wide free list. The
+charge includes the entire tail even for five initialized fields.
+
+Larger spills, unknown kinds, resources and unsupported representations
+still use Rust. The interpreter retains its runtime release path.
+This adds no strategy capability. See [ownership transitions](ownership-transitions.md)
+for the separate explicit frame boundary and the remaining barriers.
