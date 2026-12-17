@@ -59,3 +59,29 @@ RcReuse or provide a custom ownership callback. A future complete stream
 must originate before count cancellation and fusion, with verification
 after each rewrite, archive round trips and engine parity including wasm.
 Keep that work behind a separate design review and draft gate.
+
+## Three-word tuple replacement
+
+Both engines already route a managed wide LaneStore through
+coil_native_lane_store_wide. The first store boundary covers only an
+existing three-word element with a nonzero static pointer mask that
+matches the array. The array and every non-null edge must be live local
+Counting objects. Neither a scalar lane nor the low tag of a niche value
+creates an extra owner. Ignore identical lanes, preserve the full stored
+bits, and keep one owner per duplicate occurrence.
+
+Prepare the old and new edges while the old tuple is visible. Reserve
+pending releases before acquiring any new owner. Acquire all changed
+incoming owners, publish the whole tuple and mark the array for rescanning
+in set_lanes, then return displaced owners to the existing pending queue
+in lane order. This prevents a permutation from briefly dropping a
+carried object to zero. The frame keeps its inputs throughout. The
+transition cannot suspend, invoke user code or authorize freeing a slot.
+
+A failed bounds check has no effects. If the heap cannot prove local
+eligibility, defer the entire operation to its existing implementation
+before taking an owner. Keep boxed, two-word, scalar-only, foreign,
+traced and other widths on their existing paths. There is no wire or
+strategy ABI change. The barrier is internal to the host. Independent
+ownership still needs durable identities, a verified policy interface
+and coverage of all other store and lifetime operations above.
