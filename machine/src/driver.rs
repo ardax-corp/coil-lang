@@ -118,7 +118,9 @@ impl TaskFiber {
     /// # Safety
     /// A nonzero record must be the live NativeCtx::calls head of the
     /// suspended host invocation. Its stack remains owned by this fiber.
-    unsafe fn wait_homes(&self, record: u64, code: &NativeCode, pc: usize) -> Option<WaitHomes> {
+    unsafe fn wait_homes<T>(
+        &self, record: u64, code: &NativeCode, task: impl FnOnce() -> Option<(T, usize)>,
+    ) -> Option<(WaitHomes, T)> {
         let fits = |base: u64, bytes: usize| {
             let Ok(base) = usize::try_from(base) else { return false };
             base.is_multiple_of(8) && base >= self.stack_limit
@@ -133,8 +135,14 @@ impl TaskFiber {
         // SAFETY: all call records contain these two words.
         let (prev, site) = unsafe { (*p, *p.add(1)) };
         if prev != 0 || site & !u64::from(u32::MAX) != crate::native::WAIT_SITE_TAG
-            || !fits(record, 32) || code.site(site as u32)?.body_id as usize != pc
+            || !fits(record, 32)
         {
+            return None;
+        }
+        // Defer the scheduler lookup until we have a tagged candidate.
+        // Ordinary two-word calls (including old images) cannot lend homes.
+        let (rec, pc) = task()?;
+        if code.site(site as u32)?.body_id as usize != pc {
             return None;
         }
         // SAFETY: only the JIT's tagged wait has these two extra words.
@@ -143,7 +151,7 @@ impl TaskFiber {
         if words == 0 || !fits(base, words * 8) {
             return None;
         }
-        Some(WaitHomes { base: std::ptr::NonNull::new(base as *mut u64)?, mask })
+        Some((WaitHomes { base: std::ptr::NonNull::new(base as *mut u64)?, mask }, rec))
     }
 
     fn visit_wait(&self, mut visit: impl FnMut(u64)) {
@@ -179,7 +187,7 @@ fn direct_wait_record_preserves_the_site_and_bounds_the_borrow() {
         arg_roots: vec![], depth: 0, gen_running: vec![],
     };
     // SAFETY: the call record and homes above remain live throughout.
-    let read = |f: &TaskFiber, ctx: &NativeCtx, pc| unsafe { f.wait_homes(ctx.calls, &code, pc) };
+    let read = |f: &TaskFiber, ctx: &NativeCtx, pc| unsafe { f.wait_homes(ctx.calls, &code, || Some(((), pc))) }.map(|(homes, ())| homes);
     fiber.wait = read(&fiber, &ctx, 12);
     let mut words = Vec::new();
     fiber.visit_wait(|w| words.push(w));
@@ -194,7 +202,9 @@ fn direct_wait_record_preserves_the_site_and_bounds_the_borrow() {
     fiber.stack_limit = ctx.calls as usize;
     fiber.stack_base = fiber.stack_limit + 16;
     assert_eq!(ctx.call_sites(), [0]);
-    assert!(read(&fiber, &ctx, 12).is_none());
+    // SAFETY: the legacy record is still live and spans the whole range.
+    let view = unsafe { fiber.wait_homes::<()>(ctx.calls, &code, || panic!("legacy call looked up its task")) };
+    assert!(view.is_none());
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2002,21 +2012,24 @@ impl Driver<'_> {
         self.swap_roots(f);
         match out {
             corosensei::CoroutineResult::Yield(record) => {
-                if record != 0 && let Some(s) = self.rt.sched.as_mut()
-                    && let Some(rec) = s.tasks.get_mut(&id)
-                    && matches!(rec.block, Some(crate::task::Block::Cond(_)))
-                    && let Some(coro) = rec.coro
-                {
-                    // SAFETY: fiber_wait yielded its linked head. The fiber
-                    // is suspended until the next resume or teardown.
-                    f.wait = unsafe { f.wait_homes(record, &self.program.native, coro.as_ref().resume_ip) };
-                    if f.wait.is_some() {
-                        let mut local = true;
-                        f.visit_wait(|addr| local &= self.rt.heap.owns_slot(addr));
-                        rec.publish_wait(local);
-                        if !rec.wait_published {
-                            f.wait = None;
-                        }
+                let scheduler = self.rt.sched.as_mut();
+                let task = move || {
+                    let rec = scheduler?.tasks.get_mut(&id)?;
+                    if !matches!(rec.block, Some(crate::task::Block::Cond(_))) {
+                        return None;
+                    }
+                    let pc = rec.coro?.as_ref().resume_ip;
+                    Some((rec, pc))
+                };
+                // SAFETY: fiber_wait yielded its linked head. The fiber
+                // is suspended until the next resume or teardown.
+                if record != 0 && let Some((homes, rec)) = unsafe { f.wait_homes(record, &self.program.native, task) } {
+                    f.wait = Some(homes);
+                    let mut local = true;
+                    f.visit_wait(|addr| local &= self.rt.heap.owns_slot(addr));
+                    rec.publish_wait(local);
+                    if !rec.wait_published {
+                        f.wait = None;
                     }
                 }
                 false
