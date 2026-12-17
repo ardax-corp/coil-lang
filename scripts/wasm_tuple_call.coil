@@ -24,7 +24,7 @@ fn exercise_tuple() {
     collect();
     check(saved[0].id == 11 && xs[0][0].id == 6 && xs[1][0].id == 11);
     xs.clear();
-    check(saved[1][1] == 2 && kept.id == 11);
+    check(saved[1][0] == 1 && saved[1][1] == 2 && kept.id == 11);
 }
 
 fn check(bool ok) {

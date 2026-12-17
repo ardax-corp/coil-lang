@@ -436,12 +436,13 @@ impl Arguments {
 }
 
 // A compiled main can lend one spill to the first explicit collection
-// in the direct MIR child's entry block. No address from the offer is
+// in a checked prefix of the direct MIR child. No address from the offer is
 // dereferenced. Only a live, independently linked site is inspected.
 pub(crate) struct Handoff {
     link: Link,
     child: usize,
     args: Arguments,
+    block: u32,
     ip: usize,
     words: Vec<u64>,
 }
@@ -455,7 +456,7 @@ impl Handoff {
         // the package wrapper. An accepted link already validated main.
         unsafe {
             let c = &*ctx;
-            if n != slots.len() as u64 || slots.is_empty() || slots.len() > WORDS || args.is_null()
+            if n != slots.len() as u64 || slots.len() > WORDS || args.is_null()
                 || generation == 0 || c.calls == 0 || c.has_finalizers != 0
                 || c.gc_due != 0 || !crate::exec::native_ok() || crate::debug::active()
             {
@@ -483,9 +484,15 @@ impl Handoff {
                 {
                     return None;
                 }
-                let args = Arguments::check(main, &s.words, slots.iter().copied(), child, actual)?;
-                let ip = collect_prefix(child)?;
-                Some(Self { link: s.links.pop()?, child: e.data, args, ip, words: std::mem::take(&mut s.words) })
+                let (args, (block, ip)) = if slots.is_empty() {
+                    if !f.params.is_empty() || f.ret_hi_ty.is_some() || !f.ret_more_tys.is_empty()
+                        || main.mir.opaque_words || main.mir.home_base.is_some() { return None }
+                    (Arguments { values: Vec::new(), scalars: Vec::new() }, empty_prefix(child)?)
+                } else {
+                    (Arguments::check(main, &s.words, slots.iter().copied(), child, actual)?,
+                        (child.exec().entry, collect_prefix(child)?))
+                };
+                Some(Self { link: s.links.pop()?, child: e.data, args, block, ip, words: std::mem::take(&mut s.words) })
             })
         }
     }
@@ -497,7 +504,8 @@ impl Handoff {
             || c.calls != a.site_record.as_ptr() as u64 || a.site_record[0] != self.link.record
             || self.link.ctx != std::ptr::from_ref(c) as usize || self.child != c.entry_data as usize
             || self.link.child != body.pc || !std::ptr::eq(f.body, body) || f.body as usize != self.child
-            || f.base != 0 || !f.homes.is_null() || f.block != body.exec().entry || f.ip as usize != self.ip
+            || f.base != 0 || !f.homes.is_null() || f.block != self.block || f.ip as usize != self.ip
+            || (self.args.values.is_empty() && (c.gc_due != 0 || c.has_finalizers != 0))
             || a.regs.len() != body.mir.types.len() + body.mir.homes.len() || !a.scratch.is_empty() || !a.locals.is_empty()
             || a.parked || a.rerun || a.rerun_op || a.send.is_some() || a.callee.is_some()
             || c.park != 0 || c.bail != 0 || !c.parked.is_null() || !c.resume.is_null() || c.gen_homes != 0
@@ -550,7 +558,19 @@ pub unsafe extern "C" fn coil_wasi_call_mir_v2(
             &[]
         };
         // Finish borrowing scratch before the child can reuse it.
-        let ticket = Handoff::receive(ctx, pc, args, n, generation, indices);
+        let ticket = if indices.is_empty() { None } else { Handoff::receive(ctx, pc, args, n, generation, indices) };
+        call_mir(ctx, pc, args, n, ticket)
+    }
+}
+
+/// # Safety
+/// As for v1, with no argument words and one result. The empty offer
+/// is distinct from a missing or malformed array descriptor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_call_mir_empty_v1(ctx: *mut NativeCtx, pc: u64, args: *const u64, n: u64, generation: u64) -> u64 {
+    // SAFETY: same linked record and argument area as the direct call.
+    unsafe {
+        let ticket = Handoff::receive(ctx, pc, args, n, generation, &[]);
         call_mir(ctx, pc, args, n, ticket)
     }
 }
@@ -574,6 +594,91 @@ unsafe fn call_mir(ctx: *mut NativeCtx, pc: u64, args: *const u64, n: u64, ticke
         (*ctx).entry_data = saved;
         out
     }
+}
+
+// A wide result cannot cross the package ABI. A direct MIR leaf can
+// return it inside this same activation. Check every word that run()
+// copies from the return buffer before the caller may reach a snapshot.
+fn wide_return(body: &Body, op: &compiler::native_mir::MirInst) -> Option<()> {
+    use compiler::native_mir::{MirInst, Terminator, MAX_CALL_RET_MORE};
+    let MirInst::Call { dest, dest_hi: Some(high), dest_more, target, args } = op else { return None };
+    let leaf = crate::exec::program(body).body_at(*target)?;
+    let g = &leaf.mir;
+    let [block] = g.blocks.as_slice() else { return None };
+    let Terminator::Return { lo: Some(lo), hi: Some(hi), more } = block.term.as_ref()? else { return None };
+    if leaf.native.is_some() || leaf.refused || leaf.is_drop || leaf.program != body.program || g.opaque_words
+        || g.home_base.is_some() || !g.homes.is_empty() || leaf.exec().entry != 0
+        || args.len() != g.params.len() || more.is_empty() || more.len() > MAX_CALL_RET_MORE
+        || more.len() != dest_more.len() || more.len() != g.ret_more_tys.len()
+        || !block.insts.iter().all(|i| matches!(i, MirInst::Const { .. } | MirInst::LaneIndex { .. }
+            | MirInst::RcInc { .. } | MirInst::KeepAlive { .. }))
+    {
+        return None;
+    }
+    let f = &body.mir;
+    for (&a, &p) in args.iter().zip(&g.params) {
+        if f.types.get(crate::reg(a))? != g.types.get(crate::reg(p))? { return None }
+    }
+    let src = [*lo, *hi].into_iter().chain(more.iter().copied());
+    let dst = [*dest, *high].into_iter().chain(dest_more.iter().copied());
+    let types = [g.ret_ty?, g.ret_hi_ty?].into_iter().chain(g.ret_more_tys.iter().copied());
+    for (i, ((s, d), ty)) in src.zip(dst.clone()).zip(types).enumerate() {
+        if g.types.get(crate::reg(s))? != &ty || f.types.get(crate::reg(d))? != &ty
+            || dst.clone().take(i).any(|v| v == d)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+// Follow only forward edges, stopping each path at the first explicit
+// site. No outstanding operands, nested native frames, pads or back-edge
+// polls. A failing bounds check unwinds and revokes the offer.
+fn empty_prefix(body: &Body) -> Option<(u32, usize)> {
+    use compiler::native_mir::{MirAllocKind, MirCastKind, MirInst, Terminator};
+    let f = &body.mir;
+    let exec = body.exec();
+    let collect = common::host_native_id(common::GC_COLLECT_NATIVE)?;
+    let mut pending = vec![exec.entry];
+    let mut seen = vec![false; f.blocks.len()];
+    let mut site = None;
+    'path: while let Some(index) = pending.pop() {
+        if std::mem::replace(seen.get_mut(index as usize)?, true) { continue }
+        let b = f.blocks.get(index as usize)?;
+        let e = exec.blocks.get(index as usize)?;
+        if e.header || e.tail { return None }
+        for (ip, inst) in b.insts.iter().enumerate() {
+            match inst {
+                MirInst::HostInvoke { native_id, args, dest_hi: None, .. }
+                    if usize::from(*native_id) == collect && args.is_empty() => {
+                        if site.replace((index, ip)).is_some() { return None }
+                        continue 'path;
+                    }
+                MirInst::HostInvoke { native_id: common::VEC_ROTATE_IN_ID | common::VEC_DRAIN_ID, dest_hi: None, .. } => {}
+                MirInst::HostInvoke { native_id, dest_hi: None, .. }
+                    if matches!(b.term, Some(Terminator::Unreachable))
+                        && usize::from(*native_id) == common::host_native_id("vec_insert")? => {}
+                MirInst::Call { .. } => wide_return(body, inst)?,
+                MirInst::Const { .. } | MirInst::Alloc { kind: MirAllocKind::Object { .. } | MirAllocKind::Lanes { .. }, .. }
+                | MirInst::Cast { kind: MirCastKind::Word, .. } | MirInst::HomeStore { .. }
+                | MirInst::HeapFieldStore { scalar: true, owned: None, .. }
+                | MirInst::KeepAlive { .. } | MirInst::ClearWord { .. } | MirInst::GcBarrier { .. }
+                | MirInst::RcInc { .. } | MirInst::RcDec { .. } | MirInst::Cow { field: None, .. }
+                | MirInst::LanesToWords { .. } | MirInst::LanePush { .. } | MirInst::LaneStore { .. }
+                | MirInst::LaneIndex { .. } | MirInst::ArrayLen { .. } | MirInst::Cmp { .. } => {}
+                _ => return None,
+            }
+        }
+        if !matches!(b.term, Some(Terminator::Jump { .. } | Terminator::Br { .. } | Terminator::Unreachable)) {
+            return None;
+        }
+        for edge in e.edges.iter().flatten() {
+            if edge.back { return None }
+            pending.push(edge.to);
+        }
+    }
+    site
 }
 
 fn collect_prefix(child: &Body) -> Option<usize> {

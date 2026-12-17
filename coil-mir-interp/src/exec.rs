@@ -800,6 +800,8 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                         // A `drop` this body's last owners left due runs
                         // before it returns, at the end of its scope (#3209).
                         if (*ctx).gc_due != 0 {
+                            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                            { (*act).mixed = None; }
                             (*frame).ip = AT_BLOCK_START;
                             rt::coil_native_collect(ctx);
                         }

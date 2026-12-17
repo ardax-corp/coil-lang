@@ -122,6 +122,15 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
+            let empty = if r.exports.contains_key(emit::CALL_MIR_EMPTY) {
+                let (helper, ty) = r.func(emit::CALL_MIR_EMPTY)?;
+                if ty.params != [P, W, P, W, W] || ty.results != [W] {
+                    return Err("the runner has a different zero-argument mixed call protocol".into());
+                }
+                Some(helper)
+            } else {
+                None
+            };
             let reverse = if [emit::MIR_ENTER, emit::MIR_COLLECT, emit::MIR_CANCEL].iter().all(|name| r.exports.contains_key(*name)) {
                 let (start, a) = r.func(emit::MIR_ENTER)?;
                 let (finish, b) = r.func(emit::MIR_COLLECT)?;
@@ -160,7 +169,7 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
-            env.chain = Some(emit::Chain { wide, enter, leave, collect, active_chain, poll, mixed, reverse, arrays });
+            env.chain = Some(emit::Chain { wide, enter, leave, collect, active_chain, poll, mixed, empty, reverse, arrays });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))

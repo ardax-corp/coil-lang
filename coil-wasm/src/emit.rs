@@ -22,6 +22,7 @@ mod maps;
 
 pub const POLL_CHAIN: &str = "coil_wasi_poll_chain_v1";
 pub const WIDE_SPILL: &str = "coil_wasi_wide_spill_v1";
+pub const CALL_MIR_EMPTY: &str = "coil_wasi_call_mir_empty_v1";
 pub const CALL_MIR_ARGS: &str = "coil_wasi_call_mir_v2";
 pub const MIR_ENTER_ARGS: &str = "coil_wasi_mir_enter_v2";
 pub const MIR_ENTER: &str = "coil_wasi_mir_enter_v1";
@@ -42,6 +43,7 @@ pub struct Chain {
     pub active_chain: bool,
     pub poll: Option<u32>,
     pub mixed: Option<u32>,
+    pub empty: Option<u32>,
     pub arrays: Option<(u32, u32)>,
     pub reverse: Option<(u32, u32, u32)>,
 }
@@ -1635,7 +1637,7 @@ impl<'a> Lower<'a> {
     // without the optional helper keeps the ordinary call_pc path.
     fn mixed_enter(&mut self, child: u32, n: usize) -> Option<u32> {
         let chain = self.env.chain?;
-        let helper = if n == 1 { chain.mixed? } else { chain.arrays?.0 };
+        let helper = match n { 0 => chain.empty?, 1 => chain.mixed?, _ => chain.arrays?.0 };
         let (main, _) = self.env.collect_main?;
         self.park_site?;
         if self.pc != Some(main) || child == main || self.f.opaque_words
@@ -3207,9 +3209,9 @@ impl<'a> Lower<'a> {
                 }
                 self.c.local_get(self.spt).i64_const(n as i64);
                 self.push_call(site);
-                if site != NO_SITE && callee.mixed_call && callee.params == args.len() && (1..=512).contains(&n)
+                if site != NO_SITE && callee.mixed_call && callee.params == args.len() && n <= 512
                     && callee.words == 1 && dest_hi.is_none()
-                    && args.iter().any(|w| matches!(w, Word::Value(v) if ty_of(self.f, *v) == MirTy::HeapRef))
+                    && (n == 0 || args.iter().any(|w| matches!(w, Word::Value(v) if ty_of(self.f, *v) == MirTy::HeapRef)))
                     && args.iter().all(|w| matches!(w, Word::Value(v)
                         if matches!(ty_of(self.f, *v), MirTy::HeapRef | MirTy::I64 | MirTy::Bool | MirTy::F64)))
                     && let Some(helper) = self.mixed_enter(pc, n)
@@ -3217,7 +3219,7 @@ impl<'a> Lower<'a> {
                     self.c.local_get(self.t1);
                     if let [Word::Value(v)] = args {
                         self.c.i32_const(v.index() as i32);
-                    } else {
+                    } else if n != 0 {
                         // enter copied the caller. Reuse its scratch for
                         // the ordered MIR source slots, never a deduped set.
                         let at = self.env.data_at as i32;

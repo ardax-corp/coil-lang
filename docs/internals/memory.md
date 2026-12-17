@@ -309,6 +309,17 @@ empty scratch, no pending caller loan and no outstanding compiled links.
 The driver still checks the original main identity. This explicit
 publication cannot authorize a pressure poll or a parked census.
 
+For a direct zero-argument call from compiled main into MIR, the optional
+`coil_wasi_call_mir_empty_v1` accepts a single-word outer result. The runner
+checks forward control flow to one explicit collection with no active
+nested call. A wide return within MIR must come from a checked direct leaf.
+Each return word must match the declared type and its distinct destination.
+The interpreter copies all words into registers before continuing, so neither
+the lane buffer nor the return buffer holds a live result at collection.
+The snapshot includes every register and home, requires empty scratch,
+and consumes the caller generation once. Unwind or cleanup revokes it.
+There is no wide return across the package boundary.
+
 An interpreted program can also have multiple generators parked at direct
 yields. Each must own its sole frame's homes. At park the interpreter copies
 registers, homes and scratch into the call that owns the continuation.
