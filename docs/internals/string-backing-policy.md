@@ -62,10 +62,14 @@ include the following.
   matches and finally frees the slot. The build validates every row before
   linking. Already authorized disposal, including cycle cleanup, uses the
   terminal row without changing the collector's eligibility decision.
-  The young inline shortcut still tests header facts and recycles a slot in
-  Rust. It requires the terminal-only row at compile time and has its own
-  audit event. Native inline sites can also skip the host call. These sites
-  are not included in dynamic table lookup totals.
+  The same schedule projects onto 16 direct-release cases with an
+  additional inline bit. The host checks local nursery membership, kind
+  and absence of weak handles before reading the tag. Young strings
+  cannot be interned. Only a terminal-only plan for an inline last owner
+  can return its slot directly. Zero leaves the word untouched for
+  ordinary counted release, including shared backing drops. Constant
+  row indices allow the compiler to fold the decision. Native code that
+  releases inline values without entering the machine remains separate.
 - `rawbuf.rs` still supports global backing when a pool is unavailable.
   Native layout probes construct real temporary strings before user code
   starts. Include the startup counts in any migration report.
@@ -95,8 +99,16 @@ machine test covers all eight states, including a live interned key and
 the weak-plus-interned schedule. Native layout probe allocations before
 the markers remain separate from runtime routes.
 
-`machine/tests/strings/batch.coil` separately releases 64 inline words as a
-group. Its `inline-release` events are host shortcut executions with a
-build-time plan constraint. Count those separately from `release` events,
-which use the counted string schedule. Neither count includes native code
-that disposes inline values without entering the machine.
+For RC logs, pass a third argument to `check_audit.py` for these fixtures.
+
+- `batch` for `batch.coil` requires exactly 64 direct grants, completed
+  nursery slot returns and caller acknowledgements in order by address.
+- `weak` for `last_owner.coil` requires one completed weak cleanup.
+- `mixed` for `mixed_batch.coil` requires one direct return and one weak
+  cleanup. The caller must still print the kept string and shared prefix.
+
+The checker rejects unknown routes, including the old `inline-release`
+shortcut, and compares ordinary terminal plan counts with completed frees.
+It assumes a single worker. Startup layout probes, including global
+backings, are counted separately. Neither generated native inline sites
+nor allocations outside these markers are covered by the route totals.

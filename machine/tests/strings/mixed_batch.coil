@@ -1,0 +1,29 @@
+use gc::{weak, upgrade, Weak};
+use io::sync::{println, eprintln};
+
+#[inline(never)]
+fn drop_words(string kept, string shared, int n) -> Weak<string> {
+    let words: Vec<string> = Vec::new();
+    let observed = "observed" + n.show();
+    let handle = weak(observed);
+    words.push(kept);
+    words.push(kept);
+    words.push(observed);
+    words.push(observed);
+    words.push("young" + n.show());
+    words.push(shared + "suffix");
+    words.push("abcdefghijklmnopqrstuvwxyz012345" + n.show());
+    let _ = println(words.len().show());
+    return handle;
+}
+
+fn main() {
+    let _ = eprintln("begin-string-test");
+    let kept = "keep" + 42.show();
+    let shared = "abcdefghijklmnopqrstuvwxyz012345" + kept;
+    let handle = drop_words(kept, shared, 42);
+    let _ = println(upgrade(handle).is_some().show());
+    let _ = println(kept);
+    let _ = println(shared);
+    let _ = eprintln("end-string-test");
+}
