@@ -1,0 +1,11 @@
+use string::format;
+use io::sync::println;
+
+fn main() {
+    let acc = "";
+    for i in 0..300000 {
+        let head = format("%s", acc);
+        acc = format("%s%s", head, "é");
+    }
+    let _ = println(acc.len().show());
+}

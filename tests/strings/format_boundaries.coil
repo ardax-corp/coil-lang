@@ -1,0 +1,58 @@
+// The renderer reads the unescaped bytes. An unknown letter consumes
+// no argument, even when it starts a multibyte character.
+use tests::assert;
+use string::format;
+use target;
+
+test("literal percent, unknown letters and UTF-8 preserve argument order") {
+    assert!(
+        format("%s%%é\x25q\x25日%i%%💚%s%", "pré", 13, "語") == "pré%é%q%日13%💚語%",
+    );
+    assert!(format("%%\x25q\x25é%%") == "%%q%é%");
+}
+
+test("pointer formatting uses the target address width and at least eight digits") {
+    assert!(format("%p %p", 0, 4294967295) == "00000000 ffffffff");
+    comptime if target::pointer_width() == 32 {
+        assert!(format("%p %p", 4294967296, -1) == "00000000 ffffffff");
+    } else {
+        assert!(format("%p %p", 4294967296, -1) == "100000000 ffffffffffffffff");
+    }
+}
+
+test("float formatting uses the widened word even for float32") {
+    assert!(format("%f|%f", -0.0, 0.1 as float32) == "-0.0|0.10000000149011612");
+}
+
+static let ORDER: int = 0;
+
+fn next_text(int d) -> string {
+    ORDER = ORDER * 10 + d;
+    return d.show();
+}
+
+test("append literal runs preserve argument order and immutable prefixes") {
+    ORDER = 0;
+    let prefix = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let s = format("%s: %s%%🐍%s\\end%", prefix, next_text(1), next_text(2));
+    assert!(s == "abcdefghijklmnopqrstuvwxyz0123456789: 1%🐍2\\end%");
+    assert!(ORDER == 12);
+    assert!(prefix == "abcdefghijklmnopqrstuvwxyz0123456789");
+    assert!(format("%s\x25q%%\x25é%s%", "A", "B") == "A%q%%éB%");
+    assert!(format("%s/%s/%s/%s/%s/%s", "1", "2", "3", "4", "5", "6") == "1/2/3/4/5/6");
+}
+
+test("a single string passes through once and keeps its contents after append") {
+    ORDER = 0;
+    let a = format("%s", next_text(1));
+    assert!(a == "1");
+    assert!(ORDER == 1);
+    let s = "🧵abcdefghijklmnopqrstuvwxyz0123456789";
+    let t = format("%s", s);
+    let u = format("%s%s", t, "!");
+    assert!(u == "🧵abcdefghijklmnopqrstuvwxyz0123456789!");
+    assert!(t == s);
+    assert!(format("%s", "") == "");
+    assert!(format("%s", "a\x00b%") == "a\x00b%");
+    assert!(format("%v", (42, "é")) == "(42, é)");
+}
