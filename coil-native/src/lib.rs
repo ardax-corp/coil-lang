@@ -49,6 +49,18 @@ use machine::native::{
     NativeEntry, NativeEntryFn, NativeSite, NO_SITE, TRAP_DIV_ZERO, TRAP_HELPER, TRAP_OVERFLOW, TRAP_SHIFT, TRAP_STACK,
 };
 
+// Probing creates representative objects. All lowering workers use
+// the same layout for this build, so probe once per compiler process.
+fn array_slots() -> machine::native::ArraySlots {
+    static SLOTS: std::sync::OnceLock<machine::native::ArraySlots> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(machine::native::array_slots)
+}
+
+fn product_slots() -> machine::native::ProductSlots {
+    static SLOTS: std::sync::OnceLock<machine::native::ProductSlots> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(machine::native::product_slots)
+}
+
 /// `NativeCtx::gc_epoch` before a call in which code may run
 /// ([`Lower::epoch_mark`]).
 struct Epoch(cranelift_codegen::ir::Value);
@@ -1174,67 +1186,71 @@ fn define_all<M: Module>(
     Ok(Ok((ids, defined, sites)))
 }
 
-/// Arrays made before a loop (the blocks of a natural loop of an edge back
-/// in block order) that the loop reads, writes or measures. Their views are taken
-/// where they are defined, not lazily at their first access: a lazy view
-/// is tested for "not taken yet" at every access, and in a loop that test
-/// and its view variables run every iteration (#3115).
-fn indexed_in_loop(f: &MirFunc) -> HashSet<ValueId> {
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut out = HashSet::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            let body = loop_body(f, t, blk.id);
-            let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
-            // An array made in the loop takes its view where it is made,
-            // in the loop, either way: it stays lazy.
-            let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
-            out.extend(insts().filter_map(|inst| match inst {
-                MirInst::Index { array, .. }
-                | MirInst::ArrayLen { array, .. }
-                | MirInst::CowIndex { array, .. }
-                | MirInst::StoreIndex { array, .. } => Some(*array).filter(|a| !made.contains(a)),
-                _ => None,
-            }));
-        }
-    }
-    out
+/// Native loop heuristics use edges back in block order. MIR block ids
+/// are their positions in the body, including after relayout.
+fn back_edges(preds: &[Vec<BlockId>]) -> impl Iterator<Item = (BlockId, BlockId)> + '_ {
+    preds.iter().enumerate().flat_map(|(i, sources)| {
+        let header = BlockId(i as u32);
+        sources.iter().copied().filter(move |&src| src >= header).map(move |src| (header, src))
+    })
 }
 
-/// The blocks `blk` may jump to.
-fn block_targets(blk: &compiler::native_mir::MirBlock) -> Vec<BlockId> {
-    match &blk.term {
-        Some(Terminator::Jump { dest }) => vec![*dest],
-        Some(Terminator::Br { taken, not_taken, .. }) | Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
-        _ => Vec::new(),
+/// Walk each back edge once for view placement, GC polls and loop membership.
+/// A header with several latches needs the union for entry refills, but an
+/// array can be invariant on just one latch's path (#3115).
+#[derive(Default)]
+struct LoopFacts {
+    blocks: HashSet<BlockId>,
+    gc_headers: HashSet<BlockId>,
+    indexed: HashSet<ValueId>,
+    refills: LoopRefills,
+}
+
+fn loop_facts(f: &MirFunc, preds: &[Vec<BlockId>], gc: bool, views: bool) -> LoopFacts {
+    let mut facts = LoopFacts::default();
+    for (header, src) in back_edges(preds) {
+        let body = loop_body(preds, header, src);
+        facts.blocks.extend(body.iter().copied());
+        if gc && loop_allocates(f, &body) {
+            facts.gc_headers.insert(header);
+        }
+        if views {
+            facts.indexed.extend(external_arrays(f, &body));
+            facts.refills.entry(header).or_default().0.extend(body);
+        }
     }
+    facts
+}
+
+/// Arrays made outside `body` that it reads, writes or measures.
+fn external_arrays<'a>(f: &'a MirFunc, body: &'a HashSet<BlockId>) -> impl Iterator<Item = ValueId> + 'a {
+    let insts = move || body.iter().flat_map(move |&id| &f.block(id).insts);
+    let made: HashSet<ValueId> = insts().map(MirInst::dest).collect();
+    insts().filter_map(move |inst| match inst {
+        MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } | MirInst::CowIndex { array, .. } | MirInst::StoreIndex { array, .. } => {
+            Some(*array).filter(|a| !made.contains(a))
+        }
+        _ => None,
+    })
 }
 
 /// The natural loop of the back edge `src` -> `header`: the blocks that
 /// reach `src` without passing `header`, and `header`.
-fn loop_body(f: &MirFunc, header: BlockId, src: BlockId) -> HashSet<BlockId> {
-    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
-    for blk in &f.blocks {
-        for t in block_targets(blk) {
-            preds.entry(t).or_default().push(blk.id);
-        }
-    }
+fn loop_body(preds: &[Vec<BlockId>], header: BlockId, src: BlockId) -> HashSet<BlockId> {
     let mut body: HashSet<BlockId> = HashSet::from_iter([header]);
     let mut work = vec![src];
     while let Some(b) = work.pop() {
         if body.insert(b) {
-            work.extend(preds.get(&b).into_iter().flatten().copied());
+            work.extend(preds[b.index()].iter().copied());
         }
     }
     body
 }
 
-/// Whether the natural loop of the back edge `src` -> `header` (the
-/// blocks that reach `src` without passing `header`) has an op that may
-/// allocate, or a call (its callee may).
-fn loop_allocates(f: &MirFunc, header: BlockId, src: BlockId) -> bool {
-    let body = loop_body(f, header, src);
-    f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts).any(|inst| match inst {
+/// Only an allocation sets `gc_due`. A loop without one can wait for
+/// the next safepoint past it.
+fn loop_allocates(f: &MirFunc, body: &HashSet<BlockId>) -> bool {
+    body.iter().flat_map(|&id| &f.block(id).insts).any(|inst| match inst {
         // A byte read in place.
         MirInst::HostInvoke { native_id, .. } if *native_id == common::STRING_BYTE_AT_ID => false,
         // An `Atomic` or `SharedBuffer` op on the lock object's cells, in
@@ -1296,6 +1312,21 @@ fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
     }
 }
 
+/// Per-worker scratch for the two parameter cleanup passes. CLIF block
+/// numbers are local to a function, so reset every active slot on reuse.
+#[derive(Default)]
+struct ParamScratch {
+    incoming: Vec<Incoming>,
+    work: Vec<Block>,
+}
+
+#[derive(Default)]
+struct Incoming {
+    seen: bool,
+    fixed: bool,
+    edges: Vec<(cranelift_codegen::ir::Inst, usize)>,
+}
+
 /// Remove each block parameter that every reachable edge into its block
 /// passes the same value (or the parameter itself), naming that value
 /// instead; to a fixed point. Lowering's variables (a view's pointer and
@@ -1305,51 +1336,69 @@ fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
 /// it every trip. Cranelift's `remove_constant_phis` keeps a parameter whose
 /// one value is itself a parameter (a view taken on two paths in front of
 /// the loop).
-fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
-    use cranelift_codegen::ir::{Block, BlockArg, Inst, InstructionData, Value};
+fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function, scratch: &mut ParamScratch) {
+    use cranelift_codegen::ir::{BlockArg, InstructionData, Value};
     let Some(entry) = func.layout.entry_block() else { return };
     // Reachable blocks, and the edges into each block: (branch, which
     // destination). A block any other kind of branch reaches keeps its
     // parameters.
-    let mut seen: HashSet<Block> = HashSet::from_iter([entry]);
-    let mut work = vec![entry];
-    let mut edges: HashMap<Block, Vec<(Inst, usize)>> = HashMap::default();
-    let mut fixed: HashSet<Block> = HashSet::from_iter([entry]);
+    let ParamScratch { incoming, work } = scratch;
+    let n = func.dfg.num_blocks();
+    if incoming.len() < n {
+        incoming.resize_with(n, Incoming::default);
+    }
+    let incoming = &mut incoming[..n];
+    for slot in incoming.iter_mut() {
+        slot.seen = false;
+        slot.fixed = false;
+        slot.edges.clear();
+    }
+    let start = &mut incoming[entry.as_u32() as usize];
+    start.fixed = true;
+    start.seen = true;
+    work.clear();
+    work.push(entry);
     while let Some(b) = work.pop() {
         let Some(inst) = func.layout.last_inst(b) else { continue };
         let simple = matches!(func.dfg.insts[inst], InstructionData::Jump { .. } | InstructionData::Brif { .. });
         for (ix, dest) in func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables).iter().enumerate() {
             let to = dest.block(&func.dfg.value_lists);
-            if simple {
-                edges.entry(to).or_default().push((inst, ix));
-            } else {
-                fixed.insert(to);
+            let slot = &mut incoming[to.as_u32() as usize];
+            if !simple {
+                slot.fixed = true;
+            } else if func.dfg.num_block_params(to) != 0 {
+                slot.edges.push((inst, ix));
             }
-            if seen.insert(to) {
+            if !slot.seen {
+                slot.seen = true;
                 work.push(to);
             }
         }
     }
     // Unreachable blocks go first: their branches would keep the
     // arguments of a removed parameter.
-    let dead: Vec<Block> = func.layout.blocks().filter(|b| !seen.contains(b)).collect();
-    for b in dead {
+    work.extend(func.layout.blocks().filter(|b| !incoming[b.as_u32() as usize].seen));
+    for b in work.drain(..) {
         while let Some(inst) = func.layout.first_inst(b) {
             func.layout.remove_inst(inst);
         }
         func.layout.remove_block(b);
     }
+    for (i, slot) in incoming.iter().enumerate() {
+        if !slot.fixed && !slot.edges.is_empty() {
+            work.push(Block::from_u32(i as u32));
+        }
+    }
     loop {
         let mut changed = false;
-        let mut blocks: Vec<Block> = edges.keys().copied().filter(|b| !fixed.contains(b)).collect();
-        blocks.sort_unstable();
-        for b in blocks {
+        for &b in work.iter() {
+            let edges = &incoming[b.as_u32() as usize].edges;
             let mut num = 0;
             while num < func.dfg.num_block_params(b) {
                 let param = func.dfg.block_params(b)[num];
                 let mut one: Option<Value> = None;
                 let mut trivial = true;
-                for &(inst, ix) in &edges[&b] {
+                for &(inst, ix) in edges {
                     let dest = func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[ix];
                     match dest.args(&func.dfg.value_lists).nth(num) {
                         Some(BlockArg::Value(v)) => {
@@ -1372,7 +1421,7 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
                     num += 1;
                     continue;
                 };
-                for &(inst, ix) in &edges[&b] {
+                for &(inst, ix) in edges {
                     let mut call = match &func.dfg.insts[inst] {
                         InstructionData::Jump { destination, .. } => *destination,
                         InstructionData::Brif { blocks, .. } => blocks[ix],
@@ -1577,8 +1626,6 @@ fn rotate_loops(func: &mut cranelift_codegen::ir::Function) -> bool {
 enum GuardStep {
     /// An element access a guard can check: array, index and view kind.
     Access(ValueId, ValueId, GuardView),
-    /// A byte load of this array: it has no word view.
-    Bytes(ValueId),
     /// An op that leaves every array where it is.
     Plain,
     /// Anything else: it may move or resize an array.
@@ -1589,7 +1636,7 @@ fn guard_step(f: &MirFunc, singles: &SingleValues, inst: &MirInst) -> GuardStep 
     match inst {
         MirInst::Index { dest, array, index, .. } => {
             if f.byte_loads.contains(dest) {
-                GuardStep::Bytes(*array)
+                GuardStep::Access(*array, *index, GuardView::Bytes)
             } else if singles.loads.contains_key(dest) && ty_of(f, *dest) == MirTy::F64 {
                 GuardStep::Access(*array, *index, GuardView::Singles)
             } else {
@@ -1689,7 +1736,6 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
                     break;
                 }
                 GuardStep::Access(..) | GuardStep::Plain => {}
-                GuardStep::Bytes(a) if a != array => {}
                 _ => break,
             }
         }
@@ -1707,14 +1753,14 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
 /// A compiled function; or the body that did not compile.
 type Done = Result<image::Func, (usize, String)>;
 
-fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, job: Job) -> Done {
+fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, job: Job) -> Done {
     ctx.clear();
     ctx.func = job.func;
     let mut plane = cranelift_codegen::control::ControlPlane::default();
     fold_constant_branches(&mut ctx.func);
-    remove_trivial_params(&mut ctx.func);
+    remove_trivial_params(&mut ctx.func, scratch);
     if rotate_loops(&mut ctx.func) {
-        remove_trivial_params(&mut ctx.func);
+        remove_trivial_params(&mut ctx.func, scratch);
     }
     if let Err(e) = ctx.compile(isa, &mut plane) {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
@@ -1776,8 +1822,9 @@ fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize,
     use std::sync::{Mutex, PoisonError, mpsc};
     if threads == 1 {
         let mut ctx = cranelift_codegen::Context::new();
+        let mut scratch = ParamScratch::default();
         let mut done = Vec::new();
-        let out = produce(&mut |job| done.push(compile_job(isa, &mut ctx, job)));
+        let out = produce(&mut |job| done.push(compile_job(isa, &mut ctx, &mut scratch, job)));
         return (out, done);
     }
     let (tx, rx) = mpsc::channel::<(usize, Job)>();
@@ -1785,11 +1832,12 @@ fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize,
     let finished: Mutex<Vec<(usize, Done)>> = Mutex::new(Vec::new());
     let work = || {
         let mut ctx = cranelift_codegen::Context::new();
+        let mut scratch = ParamScratch::default();
         loop {
             // The lock is released before the job runs.
             let next = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
             let Ok((at, job)) = next else { return };
-            let out = compile_job(isa, &mut ctx, job);
+            let out = compile_job(isa, &mut ctx, &mut scratch, job);
             finished.lock().unwrap_or_else(PoisonError::into_inner).push((at, out));
         }
     };
@@ -2361,20 +2409,9 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
     }
 }
 
-/// The blocks of `f`'s loops (of each edge back in block order).
-fn loop_blocks(f: &MirFunc) -> HashSet<BlockId> {
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let mut out = HashSet::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            out.extend(loop_body(f, t, blk.id));
-        }
-    }
-    out
-}
-
 /// What [`Lower::lower_block`] reads of the body's lowering.
 struct BlockCx<'a> {
+    preds: &'a [Vec<BlockId>],
     headers: &'a HashSet<BlockId>,
     spins: &'a HashSet<BlockId>,
     dropped_in: &'a HashMap<BlockId, HashSet<ValueId>>,
@@ -2382,9 +2419,10 @@ struct BlockCx<'a> {
 }
 
 /// How a guarded access reaches its array ([`GuardLoop`]): through the
-/// word view (a store: a plain one) or the singles view.
+/// word view (a store: a plain one), byte view or singles view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GuardView {
+    Bytes,
     Words { store: bool },
     Singles,
 }
@@ -2525,16 +2563,16 @@ fn never_returns(f: &MirFunc, by_id: &HashMap<BlockId, &compiler::native_mir::Mi
 /// leaves on the other edge, `iv` a φ stepping by one, and whose blocks hold
 /// only ops that leave arrays where they are. `viewed` are the arrays
 /// with views.
-fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -> Vec<GuardLoop> {
+fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, singles: &SingleValues) -> Vec<GuardLoop> {
     const MAX_COEF: i64 = 1 << 16;
     const MAX_OFF: i64 = 1 << 20;
     const MAX_TERMS: usize = 4;
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut back: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            back.entry(t).or_default().push(blk.id);
-        }
+    for (header, src) in back_edges(preds) {
+        back.entry(header).or_default().push(src);
+    }
+    if back.is_empty() || viewed.is_empty() {
+        return Vec::new();
     }
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::default();
     let mut defs: HashMap<ValueId, &MirInst> = HashMap::default();
@@ -2574,7 +2612,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
     let mut out = Vec::new();
     for (&header, srcs) in &back {
         let [latch] = srcs.as_slice() else { continue };
-        let body = loop_body(f, header, *latch);
+        let body = loop_body(preds, header, *latch);
         // Innermost: no other loop's header inside.
         if back.keys().any(|h| *h != header && body.contains(h)) || header == f.entry {
             continue;
@@ -2619,14 +2657,12 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         let mut arrays: HashMap<ValueId, Seen> = HashMap::default();
         let mut bad: HashSet<ValueId> = HashSet::default();
         let mut fine = true;
+        let mut stores = false;
         for b in body.iter().map(|b| by_id[b]) {
             for inst in &b.insts {
+                stores |= matches!(inst, MirInst::StoreIndex { .. });
                 let access = match guard_step(f, singles, inst) {
                     GuardStep::Access(array, index, view) => Some((array, index, view)),
-                    GuardStep::Bytes(array) => {
-                        bad.insert(array);
-                        None
-                    }
                     GuardStep::Plain => None,
                     GuardStep::Other => {
                         fine = false;
@@ -2646,7 +2682,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
                 e.0 = match (e.0, view) {
                     (None, v) => Some(v),
                     (Some(GuardView::Words { store: a }), GuardView::Words { store: b }) => Some(GuardView::Words { store: a || b }),
-                    (Some(GuardView::Singles), GuardView::Singles) => Some(GuardView::Singles),
+                    (Some(a), b) if a == b => Some(a),
                     _ => {
                         bad.insert(array);
                         e.0
@@ -2667,6 +2703,11 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         let mut terms: Vec<ValueId> = Vec::new();
         for (array, (view, cks, indexes, ops, read)) in arrays {
             let Some(view) = view.filter(|_| !bad.contains(&array)) else { continue };
+            // A store through any alias can widen packed bytes to words.
+            // Only reuse a byte pointer across a read-only loop.
+            if view == GuardView::Bytes && stores {
+                continue;
+            }
             covered.extend(indexes.into_iter().map(|i| (array, i)));
             no_overflow.extend(ops);
             terms.extend(read);
@@ -2706,7 +2747,7 @@ fn guard_loops(f: &MirFunc, viewed: &HashSet<ValueId>, singles: &SingleValues) -
         terms.dedup();
         out.push(GuardLoop { header, body, iv: *iv, bound: *bound, arrays: list, covered, checks, bounds, terms, no_overflow });
     }
-    out.sort_by_key(|g| order[&g.header]);
+    out.sort_by_key(|g| g.header);
     out
 }
 
@@ -2720,28 +2761,9 @@ type LoopRefills = HashMap<BlockId, (HashSet<BlockId>, HashSet<ValueId>)>;
 /// the edge into the loop, not by a refill in the loop: a call there, even
 /// on a path that runs once, has every value the loop keeps in a register
 /// spilled around it, so the whole loop reads them from the stack (#3177).
-fn loop_refills(f: &MirFunc, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> LoopRefills {
-    let mut out: LoopRefills = HashMap::default();
-    if viewed.is_empty() {
-        return out;
-    }
-    let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    for (i, blk) in f.blocks.iter().enumerate() {
-        for t in block_targets(blk).into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-            let body = loop_body(f, t, blk.id);
-            let entry = out.entry(t).or_default();
-            entry.0.extend(body.iter().copied());
-        }
-    }
+fn loop_refills(f: &MirFunc, mut out: LoopRefills, viewed: &HashSet<ValueId>, lazy: &HashSet<ValueId>) -> LoopRefills {
     for (body, arrays) in out.values_mut() {
-        let insts = || f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.insts);
-        let made: HashSet<ValueId> = insts().map(|inst| inst.dest()).collect();
-        arrays.extend(insts().filter_map(|inst| match inst {
-            MirInst::Index { array, .. } | MirInst::ArrayLen { array, .. } | MirInst::CowIndex { array, .. } | MirInst::StoreIndex { array, .. } => {
-                Some(*array).filter(|a| !made.contains(a) && viewed.contains(a) && !lazy.contains(a))
-            }
-            _ => None,
-        }));
+        arrays.extend(external_arrays(f, body).filter(|a| viewed.contains(a) && !lazy.contains(a)));
     }
     out.retain(|_, (_, arrays)| !arrays.is_empty());
     out
@@ -4300,8 +4322,8 @@ fn map_op(f: &MirFunc, native_id: u16, args: &[ValueId]) -> Option<MapOp> {
         (common::MAP_LIVE_ID, 2) => Some(MapOp::Live),
         (common::MAP_PROBE_ID, 3) => Some(MapOp::Probe),
         (common::MAP_FIND_ID, 5) => mode(4).map(|key| MapOp::Find { key }),
-        (common::MAP_UPSERT_ID, 5) if machine::native::array_slots().inline_push => mode(4).map(|key| MapOp::Upsert { key }),
-        (common::MAP_PUT_ID, 7) if machine::native::array_slots().inline_push => {
+        (common::MAP_UPSERT_ID, 5) if array_slots().inline_push => mode(4).map(|key| MapOp::Upsert { key }),
+        (common::MAP_PUT_ID, 7) if array_slots().inline_push => {
             let key = mode(4)?;
             let object = match const_i64(f, args[5])? {
                 common::WORD_MODE_NUMBER => false,
@@ -5357,7 +5379,7 @@ struct Lower<'a> {
     /// The debug label of each value that binds a named local
     /// ([`value_labels`]).
     labels: HashMap<ValueId, u32>,
-    blocks: HashMap<BlockId, Block>,
+    blocks: Vec<Block>,
     /// The context parameter. Once the body set the pinned register from
     /// it ([`Self::cx`]), uses read the register instead.
     ctx: cranelift_codegen::ir::Value,
@@ -5632,7 +5654,7 @@ impl<'a> Lower<'a> {
             plan,
             vars: Vec::new(),
             labels: HashMap::default(),
-            blocks: HashMap::default(),
+            blocks: Vec::new(),
             ctx,
             pinned: false,
             saved_pin: None,
@@ -6370,7 +6392,7 @@ impl<'a> Lower<'a> {
     /// every lane `lo .. hi` stores in them, or branch to `fail`. Their
     /// bytes go into [`Self::lane_bytes`].
     fn bytes_store_guard(&mut self, f: &MirFunc, stores: &[(ValueId, ValueId, u8, compiler::native_mir::VecExpr)], lo: cranelift_codegen::ir::Value, hi: cranelift_codegen::ir::Value, fail: Block) {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         for (array, off, _, _) in stores {
             let a = self.get(f, *array);
@@ -6633,7 +6655,7 @@ impl<'a> Lower<'a> {
         if !words_ok && !bytes_ok {
             return Ok(false);
         }
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let lo = self.get(f, *from);
         let lo = self.coerce(lo, types::I64);
@@ -6727,7 +6749,7 @@ impl<'a> Lower<'a> {
         rt: Block,
         exit: Block,
     ) {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let float = !bytes && Self::lane_is_float(value);
         let vty = if float { types::F64X2 } else { types::I64X2 };
@@ -8066,8 +8088,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let in_place = machine::native::array_slots().inline_view;
-        let in_loop = indexed_in_loop(f);
+        let in_place = array_slots().inline_view;
+        let preds = f.preds();
+        let gc = self.body_index.is_some_and(|i| self.plan.may_gc.contains(&i));
+        let LoopFacts { blocks, gc_headers: headers, indexed: in_loop, refills } = loop_facts(f, &preds, gc, !self.views.is_empty());
+        self.loop_blocks = blocks;
         self.lazy_views = self
             .views
             .keys()
@@ -8107,10 +8132,8 @@ impl<'a> Lower<'a> {
             }
             self.pad_fn = self.body_index.and_then(|i| self.pad_refs.get(&i).copied());
         }
-        for blk in &f.blocks {
-            let cl = self.b.create_block();
-            self.blocks.insert(blk.id, cl);
-        }
+        // MIR block ids are dense and follow layout order.
+        self.blocks = f.blocks.iter().map(|_| self.b.create_block()).collect();
         // Trap before the stack runs out. No site of its own: the caller's
         // call names the frame.
         let sp = self.b.ins().get_stack_pointer(types::I64);
@@ -8119,35 +8142,11 @@ impl<'a> Lower<'a> {
         let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
         self.at(None);
         self.bail_if(low, TRAP_STACK);
-        let gc = self.body_index.is_some_and(|i| self.plan.may_gc.contains(&i));
         // Live sets by block position: into the block past its phis, and
         // at each op (what lives after it and what it reads, which the
         // call it makes may move).
         if gc {
             self.safepoint();
-        }
-        // Loop headers (the targets of edges back in block order) are
-        // safepoints too.
-        let order: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        let mut headers = HashSet::default();
-        let mut back = Vec::new();
-        if gc {
-            for (i, blk) in f.blocks.iter().enumerate() {
-                let targets: Vec<BlockId> = match &blk.term {
-                    Some(Terminator::Jump { dest }) => vec![*dest],
-                    Some(Terminator::Br { taken, not_taken, .. }) => vec![*taken, *not_taken],
-                    Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
-                    _ => Vec::new(),
-                };
-                for t in targets.into_iter().filter(|t| order.get(t).is_some_and(|&j| j <= i)) {
-                    back.push((t, blk.id));
-                }
-            }
-            // A loop with nothing in it that allocates leaves `gc_due` as
-            // it found it (only an allocation sets it): it polls at none of
-            // its headers, and a collection due on entry waits for the next
-            // safepoint past it.
-            headers.extend(back.iter().filter(|&&(h, src)| loop_allocates(f, h, src)).map(|&(h, _)| h));
         }
         // A loop that may run forever with no call in it polls the stack
         // limit at its header as an entry does, so a cancelled
@@ -8162,28 +8161,27 @@ impl<'a> Lower<'a> {
         for s in fixed {
             self.str_bytes(f, s);
         }
-        let first = self.blocks[&f.entry];
+        let first = self.blocks[f.entry.index()];
         self.b.ins().jump(first, &[]);
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
         self.singles = single_values(f);
-        self.loop_refills = loop_refills(f, &viewed, &self.lazy_views);
-        self.loop_blocks = loop_blocks(f);
+        self.loop_refills = loop_refills(f, refills, &viewed, &self.lazy_views);
         self.def_blocks = f.blocks.iter().flat_map(|b| b.insts.iter().map(move |i| (i.dest(), b.id))).collect();
-        self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &f.preds()));
+        self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &preds));
         let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views, &self.loop_refills);
 
         // Loops checked once on the way in ([`GuardLoop`]): an edge into
         // the header goes to a block that runs the check and picks the
         // loop or its copy with no per-access checks.
-        let guards = if machine::native::array_slots().inline_view { guard_loops(f, &viewed, &self.singles) } else { Vec::new() };
+        let guards = if array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
-        let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[&g.header]).collect();
-        let cx_blocks = BlockCx { headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
+        let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[g.header.index()]).collect();
+        let cx_blocks = BlockCx { preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
         for blk in &f.blocks {
             for (k, g) in guards.iter().enumerate() {
                 let to = if g.body.contains(&blk.id) { slow_headers[k] } else { dispatch[k] };
-                self.blocks.insert(g.header, to);
+                self.blocks[g.header.index()] = to;
             }
             self.lower_block(f, blk, &cx_blocks, None)?;
         }
@@ -8192,15 +8190,16 @@ impl<'a> Lower<'a> {
             self.at(None);
             let dropped = dropped_in.get(&g.header).cloned().unwrap_or_default();
             let ok = self.guard_check(f, g, &dropped);
-            let fast: HashMap<BlockId, Block> = g.body.iter().map(|&b| (b, self.b.create_block())).collect();
-            self.b.ins().brif(ok, fast[&g.header], &[], slow_headers[k], &[]);
             let saved = self.blocks.clone();
             for (j, other) in guards.iter().enumerate() {
                 if j != k {
-                    self.blocks.insert(other.header, dispatch[j]);
+                    self.blocks[other.header.index()] = dispatch[j];
                 }
             }
-            self.blocks.extend(fast.iter().map(|(&b, &c)| (b, c)));
+            for &b in &g.body {
+                self.blocks[b.index()] = self.b.create_block();
+            }
+            self.b.ins().brif(ok, self.blocks[g.header.index()], &[], slow_headers[k], &[]);
             self.known_arms = g.checks.clone();
             let in_range = self.in_range.clone();
             self.in_range.extend(g.no_overflow.iter().copied());
@@ -8292,6 +8291,7 @@ impl<'a> Lower<'a> {
             }
             let vars = self.views[array];
             let len = match view {
+                GuardView::Bytes => self.b.use_var(vars.bytes),
                 GuardView::Singles => self.b.use_var(vars.singles),
                 GuardView::Words { .. } => self.b.use_var(vars.words),
             };
@@ -8312,7 +8312,7 @@ impl<'a> Lower<'a> {
     /// ([`GuardLoop`]).
     fn lower_block(&mut self, f: &MirFunc, blk: &compiler::native_mir::MirBlock, cx: &BlockCx<'_>, covered: Option<&HashSet<(ValueId, ValueId)>>) -> Result<(), String> {
         let (headers, spins, dropped_in, viewed) = (cx.headers, cx.spins, cx.dropped_in, cx.viewed);
-        let cl = self.blocks[&blk.id];
+        let cl = self.blocks[blk.id.index()];
         self.b.switch_to_block(cl);
         self.in_loop = self.loop_blocks.contains(&blk.id);
         self.mir_block = Some(blk.id);
@@ -8342,7 +8342,7 @@ impl<'a> Lower<'a> {
             _ => &[],
         };
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
-        let segments = if machine::native::array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
+        let segments = if array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
         let mut ii = 0;
         while ii < blk.insts.len() {
@@ -8359,6 +8359,7 @@ impl<'a> Lower<'a> {
                 let i = self.get(f, *index);
                 let i = self.coerce(i, types::I64);
                 let c = match view {
+                    GuardView::Bytes => unreachable!("byte loads never start an update segment"),
                     GuardView::Singles => self.singles_has(array, i),
                     GuardView::Words { .. } => self.view_has(array, i, true),
                 };
@@ -8415,8 +8416,8 @@ impl<'a> Lower<'a> {
         self.src_at(f.term_loc(blk.id));
         if !tail {
             match self.known_arms.get(&blk.id) {
-                Some(&dest) => self.term(f, blk.id, &Terminator::Jump { dest })?,
-                None => self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?,
+                Some(&dest) => self.term(f, cx.preds, blk.id, &Terminator::Jump { dest })?,
+                None => self.term(f, cx.preds, blk.id, blk.term.as_ref().ok_or("no terminator")?)?,
             }
         }
         Ok(())
@@ -8921,7 +8922,17 @@ impl<'a> Lower<'a> {
                 let w = self.b.inst_results(call)[0];
                 self.set_word(f, *dest, w);
             }
-            MirInst::Index { dest, array, index, .. } if self.singles.loads.contains_key(dest) && machine::native::array_slots().inline_view => {
+            // The loop guard checked both the representation and the
+            // complete index range. Emit just the load in the fast copy.
+            MirInst::Index { dest, array, index, .. } if self.guarded_now == Some(*array) && f.byte_loads.contains(dest) => {
+                let i = self.get(f, *index);
+                let p = self.b.use_var(self.views[array].ptr);
+                let at = self.b.ins().iadd(p, i);
+                let w = self.b.ins().uload8(types::I64, MemFlagsData::trusted(), at, 0);
+                self.set_word(f, *dest, w);
+                self.view_of(f, *dest);
+            }
+            MirInst::Index { dest, array, index, .. } if self.singles.loads.contains_key(dest) && array_slots().inline_view => {
                 self.single_index(f, *dest, *array, *index);
             }
             MirInst::Index { dest, array, index, .. } => {
@@ -8945,7 +8956,7 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(helper);
                 }
                 // A number element of an `f32` array, in its singles view.
-                if ty_of(f, *dest) == MirTy::F64 && machine::native::array_slots().inline_view {
+                if ty_of(f, *dest) == MirTy::F64 && array_slots().inline_view {
                     let (sfast, helper) = self.in_singles_view(*array, i);
                     self.b.switch_to_block(sfast);
                     let at = self.b.block_params(sfast)[0];
@@ -9044,7 +9055,7 @@ impl<'a> Lower<'a> {
             MirInst::StoreIndex { dest, array, index, value, .. }
                 if (self.singles.vars.contains(value) || self.singles.consts.contains_key(value))
                     && ty_of(f, *value) == MirTy::F64
-                    && machine::native::array_slots().inline_view =>
+                    && array_slots().inline_view =>
             {
                 self.single_store_index(f, *dest, *array, *index, *value);
             }
@@ -9109,7 +9120,7 @@ impl<'a> Lower<'a> {
                 // A byte into a byte array, in its byte view (a byte holds
                 // no object). Anything else takes the helper, which may
                 // move a byte array's storage to words.
-                let helper = if machine::native::array_slots().inline_view && vt == MirTy::F64 {
+                let helper = if array_slots().inline_view && vt == MirTy::F64 {
                     // A double that is exactly a single, into an `f32` array
                     // in its singles view.
                     let (sin, helper) = self.in_singles_view(*array, i);
@@ -9134,7 +9145,7 @@ impl<'a> Lower<'a> {
                     self.b.ins().store(MemFlagsData::trusted(), s, at, 0);
                     self.b.ins().jump(join, &[]);
                     helper
-                } else if machine::native::array_slots().inline_view && vt == MirTy::I64 {
+                } else if array_slots().inline_view && vt == MirTy::I64 {
                     let (bin, helper) = self.in_byte_view(*array, i);
                     self.b.switch_to_block(bin);
                     let bstore = self.b.create_block();
@@ -9186,7 +9197,7 @@ impl<'a> Lower<'a> {
                 // owner, the old one loses one (reference-count plan step 6).
                 // A number field's old and new words are numbers (`scalar`).
                 let inline = counted_inline(vt) || *scalar || matches!(vt, MirTy::F64 | MirTy::Bool);
-                if machine::native::product_slots().inline_stores && inline {
+                if product_slots().inline_stores && inline {
                     // In place when the object is an instance.
                     let (fast, slow) = self.field_slot(*object, o, *index, true);
                     self.b.switch_to_block(fast);
@@ -9400,7 +9411,7 @@ impl<'a> Lower<'a> {
                 let a = self.get(f, *array);
                 let v = self.get(f, *value);
                 let v = self.coerce(v, types::I64);
-                let l = machine::native::array_slots();
+                let l = array_slots();
                 // An owned push hands the array the frame's owner of the
                 // word: the helper counts it, so the frame's goes after it.
                 let moved = owned.filter(|_| counted_inline(ty_of(f, *value)));
@@ -11136,7 +11147,7 @@ impl<'a> Lower<'a> {
     /// in-place paths ([`Self::payload_views`]).
     fn enum_tag_word(&mut self, o: cranelift_codegen::ir::Value, view: Option<(Variable, Variable)>) -> cranelift_codegen::ir::Value {
         let o = self.coerce(o, types::I64);
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (kind, storage, inline, spill_test, spill, slow, done) = (
             self.b.create_block(),
@@ -11198,7 +11209,7 @@ impl<'a> Lower<'a> {
     /// bails when `o` is not an enum.
     fn enum_tag(&mut self, o: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
         let o = self.coerce(o, types::I64);
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (kind, read, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.append_block_param(done, types::I64);
@@ -11291,7 +11302,7 @@ impl<'a> Lower<'a> {
         let Some(&vars) = self.views.get(&v) else {
             return;
         };
-        if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && machine::native::array_slots().inline_view {
+        if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) && array_slots().inline_view {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);
             let [st, p, words, bytes, singles] = self.inline_view(a);
@@ -11309,7 +11320,7 @@ impl<'a> Lower<'a> {
         // array, and the test's blocks before its loop cost the loop
         // registers (#3290, as #3115). The two ways meet in the state word
         // alone, the pointer and length read from the view slot after.
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let not_array = l.inline_view && ty_of(f, v) == MirTy::HeapRef && !(at_def && self.indexed.contains(&v));
         let out = self.b.ins().stack_addr(types::I64, self.view_slot, 0);
         let r = if not_array {
@@ -11413,7 +11424,7 @@ impl<'a> Lower<'a> {
     /// or its singles ([`machine::VIEW_SINGLES`]), with the length in its
     /// kind's slot and `0` in the others; else state `0` and no length.
     fn inline_view(&mut self, a: cranelift_codegen::ir::Value) -> [cranelift_codegen::ir::Value; 5] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (kind_b, tag_b, words_b, bytes_test, bytes_b, join) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -11928,7 +11939,7 @@ impl<'a> Lower<'a> {
         let sw = self.coerce(sw, types::I64);
         // An array (a scan's byte array) is no string: known, no bytes,
         // without the call.
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let (kind_b, call_b) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(kind_b);
         self.b.set_cold_block(call_b);
@@ -12220,7 +12231,7 @@ impl<'a> Lower<'a> {
     /// lane kernel reads anything else).
     fn stream_bytes(&mut self, f: &MirFunc, s: ValueId) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
         let (p, n) = self.str_bytes(f, s);
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (arr, kind_b, tag_b, bytes_b, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         for _ in 0..3 {
@@ -12330,7 +12341,7 @@ impl<'a> Lower<'a> {
     /// current block, which is reached only when `a` is a non-null array
     /// holding words; anything else branches to `slow`.
     fn array_words(&mut self, a: cranelift_codegen::ir::Value, slow: Block) -> [cranelift_codegen::ir::Value; 3] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let (kind_b, tag_b, words_b) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.ins().brif(a, kind_b, &[], slow, &[]);
@@ -12354,7 +12365,7 @@ impl<'a> Lower<'a> {
     /// field shares with another field is marked shared, which the caller
     /// tests next.
     fn vec_words(&mut self, a: cranelift_codegen::ir::Value, slow: Block) -> [cranelift_codegen::ir::Value; 3] {
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let t = MemFlagsData::trusted();
         let words_b = self.b.create_block();
         let tag = self.b.ins().uload8(types::I64, t, a, l.data_at as i32);
@@ -12786,7 +12797,7 @@ impl<'a> Lower<'a> {
             }
             MapOp::Find { key } | MapOp::Upsert { key } | MapOp::Put { key, .. } => {
                 let upsert = !matches!(op, MapOp::Find { .. });
-                let l = machine::native::array_slots();
+                let l = array_slots();
                 // `map_put`: the map object's three fields, each a word
                 // array no other place shares (as `Cow`'s test reads the
                 // shared mark: a field holding another field's array is
@@ -13167,7 +13178,7 @@ impl<'a> Lower<'a> {
     /// jumps to the returned join block with its result.
     fn string_from_bytes_in_place(&mut self, f: &MirFunc, buf: ValueId, born: bool) -> Block {
         let t = MemFlagsData::trusted();
-        let l = machine::native::array_slots();
+        let l = array_slots();
         let sa = machine::native::string_alloc();
         let b = self.get(f, buf);
         let b = self.coerce(b, types::I64);
@@ -13536,7 +13547,7 @@ impl<'a> Lower<'a> {
         index: u32,
         store: bool,
     ) -> (Block, Block, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)) {
-        let l = machine::native::product_slots();
+        let l = product_slots();
         let flags = MemFlagsData::trusted();
         let (fast, slow) = (self.b.create_block(), self.b.create_block());
         self.b.append_block_param(fast, types::I64);
@@ -13710,14 +13721,13 @@ impl<'a> Lower<'a> {
     /// one of the two values the condition compares (a min or a max, as C
     /// compilers make one); an int or bool φ takes any (a `cmov`). Returns
     /// the join and its predecessor on the taken and on the other path.
-    fn pick(&self, f: &MirFunc, here: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
-        let block = |id: BlockId| f.blocks.iter().find(|b| b.id == id);
+    fn pick(&self, f: &MirFunc, preds: &[Vec<BlockId>], here: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
+        let block = |id: BlockId| f.blocks.get(id.index());
         // An empty block only `here` enters, and where it goes.
         let arm = |id: BlockId| {
             let b = block(id)?;
             let Some(Terminator::Jump { dest }) = b.term else { return None };
-            let only_here = f.blocks.iter().filter(|p| block_targets(p).contains(&id)).all(|p| p.id == here)
-                && block(here).is_some_and(|h| block_targets(h).iter().filter(|t| **t == id).count() == 1);
+            let only_here = preds[id.index()] == [here];
             (b.insts.is_empty() && only_here && dest != id).then_some(dest)
         };
         let (join, from_t, from_n) = match (arm(taken), arm(not_taken)) {
@@ -13754,7 +13764,7 @@ impl<'a> Lower<'a> {
     /// Assign the φs of `to` for the edge from `from`.
     fn edge_phis(&mut self, f: &MirFunc, from: BlockId, to: BlockId) -> Result<(), String> {
         self.edge_refills(f, from, to);
-        let blk = f.blocks.iter().find(|b| b.id == to).ok_or("missing block")?;
+        let blk = f.blocks.get(to.index()).ok_or("missing block")?;
         let mut moves = Vec::new();
         for inst in &blk.insts {
             if let MirInst::Phi { dest, args, .. } = inst {
@@ -13802,52 +13812,57 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn term(&mut self, f: &MirFunc, here: BlockId, t: &Terminator) -> Result<(), String> {
+    /// Emit the selects for a diamond recognized by `pick`.
+    fn emit_pick(&mut self, f: &MirFunc, cond: ValueId, (join, from_t, from_n): (BlockId, BlockId, BlockId)) -> Result<(), String> {
+        let c = self.get(f, cond);
+        let blk = f.block(join);
+        let mut moves = Vec::new();
+        for inst in &blk.insts {
+            if let MirInst::Phi { dest, args, .. } = inst {
+                let arg = |p: BlockId| args.iter().find(|(q, _)| *q == p).map(|(_, v)| *v).ok_or("φ without this edge");
+                moves.push((*dest, arg(from_t)?, arg(from_n)?));
+            }
+        }
+        // Read every source first: one φ may read another φ of the join.
+        let mut vals = Vec::new();
+        for &(dest, t, n) in &moves {
+            let x = if t == n {
+                self.get(f, t)
+            } else {
+                let (a, b) = (self.get(f, t), self.get(f, n));
+                self.b.ins().select(c, a, b)
+            };
+            let single = match self.single_var(dest) {
+                Some(var) => {
+                    let (a, b) = (self.single_of(f, t), self.single_of(f, n));
+                    Some((var, if t == n { a } else { self.b.ins().select(c, a, b) }))
+                }
+                None => None,
+            };
+            vals.push((dest, x, single));
+        }
+        for (dest, x, single) in vals {
+            self.set(f, dest, x);
+            if let Some((var, s)) = single {
+                self.b.def_var(var, s);
+            }
+        }
+        let to = self.blocks[join.index()];
+        self.b.ins().jump(to, &[]);
+        Ok(())
+    }
+
+    fn term(&mut self, f: &MirFunc, preds: &[Vec<BlockId>], here: BlockId, t: &Terminator) -> Result<(), String> {
         match t {
             Terminator::Jump { dest } => {
                 self.edge_phis(f, here, *dest)?;
-                let to = self.blocks[dest];
-                self.b.ins().jump(to, &[]);
-            }
-            Terminator::Br { cond, taken, not_taken } if self.pick(f, here, *cond, *taken, *not_taken).is_some() => {
-                let (join, from_t, from_n) = self.pick(f, here, *cond, *taken, *not_taken).expect("pick");
-                let c = self.get(f, *cond);
-                let blk = f.blocks.iter().find(|b| b.id == join).ok_or("missing block")?;
-                let mut moves = Vec::new();
-                for inst in &blk.insts {
-                    if let MirInst::Phi { dest, args, .. } = inst {
-                        let arg = |p: BlockId| args.iter().find(|(q, _)| *q == p).map(|(_, v)| *v).ok_or("φ without this edge");
-                        moves.push((*dest, arg(from_t)?, arg(from_n)?));
-                    }
-                }
-                // Read every source first: one φ may read another φ of the join.
-                let mut vals = Vec::new();
-                for &(dest, t, n) in &moves {
-                    let x = if t == n {
-                        self.get(f, t)
-                    } else {
-                        let (a, b) = (self.get(f, t), self.get(f, n));
-                        self.b.ins().select(c, a, b)
-                    };
-                    let single = match self.single_var(dest) {
-                        Some(var) => {
-                            let (a, b) = (self.single_of(f, t), self.single_of(f, n));
-                            Some((var, if t == n { a } else { self.b.ins().select(c, a, b) }))
-                        }
-                        None => None,
-                    };
-                    vals.push((dest, x, single));
-                }
-                for (dest, x, single) in vals {
-                    self.set(f, dest, x);
-                    if let Some((var, s)) = single {
-                        self.b.def_var(var, s);
-                    }
-                }
-                let to = self.blocks[&join];
+                let to = self.blocks[dest.index()];
                 self.b.ins().jump(to, &[]);
             }
             Terminator::Br { cond, taken, not_taken } => {
+                if let Some(pick) = self.pick(f, preds, here, *cond, *taken, *not_taken) {
+                    return self.emit_pick(f, *cond, pick);
+                }
                 let c = self.get(f, *cond);
                 // On x64 a branch on a spilled flag lowers to test r,r,
                 // reloading the same slot for each operand. Compare the
@@ -13857,15 +13872,26 @@ impl<'a> Lower<'a> {
                 } else {
                     c
                 };
-                // One block per edge, so a φ move on one edge never
-                // reaches the other successor.
-                let et = self.b.create_block();
-                let en = self.b.create_block();
+                // Branch directly to a plain arm. Keep a split edge for
+                // φ moves and view refills, and at joins where loop
+                // rotation needs a private target for header values.
+                let [et, en] = [*taken, *not_taken].map(|dest| {
+                    if dest != f.entry && preds[dest.index()] == [here] && !self.loop_refills.contains_key(&dest)
+                        && !f.block(dest).insts.iter().any(MirInst::is_phi)
+                    {
+                        self.blocks[dest.index()]
+                    } else {
+                        self.b.create_block()
+                    }
+                });
                 self.b.ins().brif(c, et, &[], en, &[]);
                 for (edge, dest) in [(et, *taken), (en, *not_taken)] {
+                    if edge == self.blocks[dest.index()] {
+                        continue;
+                    }
                     self.b.switch_to_block(edge);
                     self.edge_phis(f, here, dest)?;
-                    let to = self.blocks[&dest];
+                    let to = self.blocks[dest.index()];
                     self.b.ins().jump(to, &[]);
                 }
             }
@@ -13940,7 +13966,7 @@ impl<'a> Lower<'a> {
                         let check = self.b.create_block();
                         self.b.ins().brif(hit, check, &[], en, &[]);
                         self.b.switch_to_block(check);
-                        let l = machine::native::product_slots();
+                        let l = product_slots();
                         if l.inline_stores && payloads.len() <= machine::ENUM_INLINE_ARITY {
                             if let Some((vp, vn)) = view {
                                 let o = self.coerce(s, types::I64);
@@ -13965,11 +13991,11 @@ impl<'a> Lower<'a> {
                     self.view_of(f, *p);
                 }
                 self.edge_phis(f, here, *taken)?;
-                let to = self.blocks[taken];
+                let to = self.blocks[taken.index()];
                 self.b.ins().jump(to, &[]);
                 self.b.switch_to_block(en);
                 self.edge_phis(f, here, *not_taken)?;
-                let to = self.blocks[not_taken];
+                let to = self.blocks[not_taken.index()];
                 self.b.ins().jump(to, &[]);
             }
         }
@@ -14521,7 +14547,63 @@ mod tests {
         let mut b3 = MirBlock::new(b(3));
         b3.term = Some(Terminator::Return { lo: Some(v(5)), hi: None, more: Vec::new() });
         f.blocks = vec![b0, b1, b2, b3];
-        assert_eq!(indexed_in_loop(&f), HashSet::from_iter([v(0)]));
+        assert_eq!(loop_facts(&f, &f.preds(), false, true).indexed, HashSet::from_iter([v(0)]));
+    }
+
+    #[test]
+    fn a_byte_guard_requires_a_loop_without_element_stores() {
+        let mut f = MirFunc::new("bytes");
+        let (v, b) = (ValueId, BlockId);
+        f.params = vec![v(0), v(1), v(2)];
+        f.types = vec![MirTy::I64; 10];
+        f.types[0] = MirTy::HeapRef;
+        f.types[1] = MirTy::HeapRef;
+        f.types[6] = MirTy::Bool;
+        f.blocks = (0..4).map(|id| MirBlock::new(b(id))).collect();
+        for n in 0..2 {
+            f.blocks[0].insts.push(MirInst::Const { dest: v(3 + n), c: compiler::native_mir::MirConst::I64(i64::from(n)) });
+        }
+        f.blocks[0].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[1].insts.push(MirInst::Phi { dest: v(5), ty: MirTy::I64, args: vec![(b(0), v(3)), (b(2), v(8))] });
+        f.blocks[1].insts.push(MirInst::Cmp { dest: v(6), op: MirCmpOp::Lt, ty: MirTy::I64, lhs: v(5), rhs: v(2) });
+        f.blocks[1].term = Some(Terminator::Br { cond: v(6), taken: b(2), not_taken: b(3) });
+        f.blocks[2].insts.push(MirInst::Index { dest: v(7), array: v(0), index: v(5), unchecked: false });
+        f.byte_loads.insert(v(7));
+        f.blocks[2].insts.push(MirInst::Bin { dest: v(8), op: MirBinOp::Add, ty: MirTy::I64, lhs: v(5), rhs: v(4) });
+        f.blocks[2].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[3].term = Some(Terminator::Return { lo: None, hi: None, more: vec![] });
+        let viewed = HashSet::from_iter([v(0), v(1)]);
+        let guarded = |f: &MirFunc| guard_loops(f, &f.preds(), &viewed, &single_values(f)).iter().any(|g| g.covered.contains(&(v(0), v(5))));
+        assert!(guarded(&f));
+        // A different parameter could alias the array being read.
+        f.blocks[2].insts.push(MirInst::StoreIndex {
+            dest: v(9), array: v(1), index: v(5), value: v(2), unchecked: false, scalar: true, owned: None,
+        });
+        assert!(!guarded(&f));
+    }
+
+    #[test]
+    fn loop_entry_refills_cover_both_latches() {
+        let mut f = MirFunc::new("two_latches");
+        let (v, b) = (ValueId, BlockId);
+        f.params = vec![v(0), v(1), v(2)];
+        f.types = vec![MirTy::HeapRef, MirTy::HeapRef, MirTy::Bool, MirTy::I64, MirTy::I64];
+        f.blocks = (0..4).map(|id| MirBlock::new(b(id))).collect();
+        f.blocks[0].term = Some(Terminator::Jump { dest: b(1) });
+        f.blocks[1].term = Some(Terminator::Br { cond: v(2), taken: b(2), not_taken: b(3) });
+        for i in 0..2 {
+            let arm = &mut f.blocks[i + 2];
+            arm.insts.push(MirInst::ArrayLen { dest: v(i as u32 + 3), array: v(i as u32) });
+            arm.term = Some(Terminator::Jump { dest: b(1) });
+        }
+        let facts = loop_facts(&f, &f.preds(), true, true);
+        let viewed = HashSet::from_iter([v(0), v(1)]);
+        assert_eq!(facts.indexed, viewed);
+        assert!(facts.gc_headers.is_empty());
+        let refills = loop_refills(&f, facts.refills, &viewed, &HashSet::default());
+        let (body, arrays) = &refills[&b(1)];
+        assert_eq!(*body, HashSet::from_iter([b(1), b(2), b(3)]));
+        assert_eq!(*arrays, viewed);
     }
 
     fn pin_pair(second: bool) -> MirFunc {

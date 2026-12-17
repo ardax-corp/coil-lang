@@ -47,3 +47,19 @@ test("results compose") {
     assert!(outer == "[<1>|<1>]");
     assert!(outer.len() == 9);
 }
+
+test("decimal pairs preserve internal zeroes across literal runs") {
+    let n = 1000000000000000001;
+    let s = format(
+        "αβγδεζηθ: the buffer contains %i and %i, followed by 100%% of the remaining text ✓",
+        n,
+        -10009,
+    );
+    assert!(
+        s == "αβγδεζηθ: the buffer contains 1000000000000000001 and -10009, followed by 100% of the remaining text ✓",
+        s,
+    );
+    assert!(format("%i%i%i", 9, 100, 10001) == "910010001");
+    assert!(format("%i", -9223372036854775807 - 1) == "-9223372036854775808");
+    assert!(format("%u", -1) == "18446744073709551615");
+}

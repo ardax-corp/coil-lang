@@ -8980,11 +8980,7 @@ impl Compiler {
             }
         }
         if crate::mir::capture_open() {
-            let opts = self.opt_options.clone();
-            crate::mir::capture_native_bodies(
-                self.bodies.funcs().iter().filter_map(|f| Some((f.name.as_str(), f.entry, f.mir.as_deref()?))),
-                &opts,
-            );
+            crate::mir::capture_native_bodies(self.bodies.take_mir(), &self.opt_options);
         }
 
         // A body is named by its entry label; 0 names nothing.

@@ -117,3 +117,28 @@ fn panics(() -> int f) -> bool {
 test("a read past the end still panics") {
     assert!(panics(past_end));
 }
+
+#[inline(never)]
+fn adjacent(Vec<byte> bytes, int start, int end) -> int {
+    let h = 0;
+    for i in start..end {
+        h = (h * 3) + (bytes[i] as int) + (bytes[i + 1] as int);
+    }
+    return h;
+}
+
+fn past_last_pair() -> int {
+    return adjacent(to_bytes("abc"), 0, 3);
+}
+
+fn before_first_pair() -> int {
+    return adjacent(to_bytes("abc"), -1, 1);
+}
+
+test("a byte loop checks the whole range of both reads") {
+    assert!(adjacent(to_bytes("abc"), 0, 2) == 782);
+    assert!(adjacent(to_bytes("abc"), 1, 2) == 197);
+    assert!(adjacent(to_bytes(""), 0, 0) == 0);
+    assert!(panics(past_last_pair));
+    assert!(panics(before_first_pair));
+}

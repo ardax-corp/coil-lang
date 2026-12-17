@@ -149,13 +149,12 @@ impl Drop for ComptimeCapture {
 /// takes the passes: its pad reads only the homes the body stores, and
 /// every pass keeps a `HomeStore` where it is, ahead of what may panic
 /// after it (#3201).
-pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<Label>, &'a MirFunc)>, opts: &crate::opt::OptimizeOptions) {
+pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<Label>, MirFunc)>, opts: &crate::opt::OptimizeOptions) {
     NATIVE_CAPTURE.with(|c| {
         if let Some(capture) = c.borrow_mut().as_mut() {
             let raw = capture.raw;
             let first = capture.bodies.len();
-            capture.bodies.extend(bodies.map(|(name, entry, mir)| {
-                let mut mir = mir.clone();
+            capture.bodies.extend(bodies.map(|(name, entry, mut mir)| {
                 super::specialize::check_lowered(&mir);
                 if !raw && optimizable(&mir) {
                     super::specialize::optimize_mir(&mut mir, opts);
@@ -213,7 +212,7 @@ fn hoist_across_calls(bodies: &mut [NativeBody]) {
             && insts.clone().any(|i| matches!(i, MirInst::Call { target, .. } if preserves.contains(target)))
             && optimizable(f)
         {
-            super::licm::licm_with_callees(f, true, &preserves);
+            super::licm::licm_with_callees(f, &preserves);
             super::specialize::check_after(f, "licm_with_callees");
         }
     }

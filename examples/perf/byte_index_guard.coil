@@ -1,0 +1,26 @@
+// Dependent byte reads keep this scalar. The range covers both offsets.
+use io::sync::print;
+use string::format;
+
+#[inline(never)]
+fn checksum(Vec<byte> data, int n) -> int {
+    let h = 0;
+    for i in 0..n {
+        h = ((h << 3) ^ (data[i] as int)) + (data[i + 1] as int);
+        h = h & 65535;
+    }
+    return h;
+}
+
+fn main() {
+    let n = 1 << 18;
+    let data: Vec<byte> = Vec::with_capacity(n + 1);
+    for i in 0..(n + 1) {
+        data.push((i & 255) as byte);
+    }
+    let total = 0;
+    for r in 0..128 {
+        total += checksum(data, n - r);
+    }
+    let _ = print(format("%i", total));
+}
