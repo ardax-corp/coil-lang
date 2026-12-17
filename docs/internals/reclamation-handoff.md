@@ -262,3 +262,28 @@ replacement, a tombstone reused for an append, and another append.
 execute all four inline with no interpreted bodies. Multi-lane and custom
 equality keys can take the standard library's independent vector pushes
 and are outside this probe.
+
+## Map insertion with custom equality
+
+A custom equality operation runs in the standard library's probe loop.
+Only a miss registers a new slot and pushes a key. A hit keeps the key
+that compared equal and updates the value. No equality call runs inside
+a transfer or gets repeated to decide ownership.
+
+The same folded Coil schedule now handles counted word pushes and field
+stores. A push has no retiring slot. Inline code can transfer the exact
+frame owner, acquire a borrowed word, or discharge an independent frame
+owner after acquiring. Native code keeps its runtime alias check for the
+last case. The storage helper borrows the input and acquires a pointer
+edge before the caller discharges its own owner. Generic lookups, packed
+storage, allocation, tag checks and shared counts retain their existing
+host contracts.
+
+Run `PROFILE=release scripts/check_custom_key.sh <standard-library-source-root>`.
+The first fixture isolates the two key appends with scalar values. The
+second records the same keys followed by boxed value operations. The
+trace uses K for an appended key, B for a boxed append and S for a boxed
+replacement. The two-word MIR value in this fixture uses one-word
+backing. Its boxing operations are observed separately and are outside
+the key policy count. An element wider than two words still needs Wasm
+lowering before a compiled wide-lane claim is possible.

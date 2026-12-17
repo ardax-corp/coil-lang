@@ -9743,11 +9743,19 @@ impl<'a> Lower<'a> {
                     let one = self.b.ins().iconst(types::I8, 1);
                     self.b.ins().store(t, one, a, l.refs_at as i32);
                     let vt = ty_of(f, *value);
-                    if moved.is_some() {
-                        // The frame's owner moves into the array.
-                        self.owned_moves_in(f, v, *value, moved);
-                    } else if counted_inline(vt) {
-                        self.emit_hook(RETAIN, v);
+                    if counted_inline(vt) {
+                        let plan = machine::native::push_transfer(*value, moved);
+                        if plan.discharge {
+                            // Distinct registers can still alias at runtime.
+                            self.owned_moves_in(f, v, *value, moved);
+                        } else if plan.acquire {
+                            self.emit_hook(RETAIN, v);
+                        }
+                        if machine::native::PUSH_ROUTE_CHECK {
+                            let id = self.b.ins().iconst(types::I64, machine::native::PUSH_ROUTE_BASE + i64::from(plan.acquire));
+                            let cx = self.cx();
+                            self.b.ins().call(self.probe, &[cx, id]);
+                        }
                     } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
                         // A word that may name an object: the runtime counts it
                         // by the array's element kind.

@@ -1986,11 +1986,24 @@ impl<'a> Lower<'a> {
                 self.c.local_get(o).local_get(len).i32_const(1).i32_add().i32_store(l(lay::A_LEN_AT));
                 self.c.local_get(o).i32_const(1).i32_store8(l(lay::A_REFS_AT));
                 let vt = ty_of(f, *value);
-                if *owned != Some(*value) {
+                if counted_inline(vt) {
+                    let plan = machine::native::push_transfer(*value, *owned);
                     let v = self.l(*value);
-                    if counted_inline(vt) {
+                    if plan.acquire {
                         self.rc_inline(v, false);
-                    } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
+                    }
+                    if plan.discharge {
+                        self.release_owned(*owned);
+                    }
+                    if machine::native::PUSH_ROUTE_CHECK {
+                        self.ctx();
+                        self.c.i64_const(machine::native::PUSH_ROUTE_BASE + i64::from(plan.acquire));
+                        self.call_helper("coil_native_probe");
+                        self.c.drop_();
+                    }
+                } else if *owned != Some(*value) {
+                    let v = self.l(*value);
+                    if !matches!(vt, MirTy::F64 | MirTy::Bool) {
                         // A word that may name an object: the runtime counts
                         // one in the heap's span.
                         let scratch = self.u3;

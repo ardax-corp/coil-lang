@@ -16,6 +16,8 @@ spill-route-check = []
 map-route-check = []
 # Trace counted puts in scripts/check_map_put.sh only.
 map-put-route-check = []
+# Custom equality insertion audit only.
+push-route-check = ["map-route-check"]
 
 [dependencies]
 allocator-api2 = "0.2.21"

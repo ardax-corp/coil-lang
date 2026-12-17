@@ -107,13 +107,14 @@ fn main() {
 fn field_transfers() {
     println!("cargo:rerun-if-changed=src/memory/counting/field_transfer.coil");
     let source = include_str!("src/memory/counting/field_transfer.coil");
-    let table: [u8; 3] = std::array::from_fn(|i| {
-        let frame = i64::from(i != 0);
-        let direct = i64::from(i == 2);
-        let plan = compiler::bootstrap_int_constant(source, &[("FRAME", frame), ("DIRECT", direct)], "PLAN")
+    let table: [u8; 6] = std::array::from_fn(|i| {
+        let occupied = i as i64 / 3;
+        let frame = i64::from(!i.is_multiple_of(3));
+        let direct = i64::from(i % 3 == 2);
+        let plan = compiler::bootstrap_int_constant(source, &[("FRAME", frame), ("DIRECT", direct), ("OCCUPIED", occupied)], "PLAN")
             .expect("fold inline field transfer");
         assert!((0..8).contains(&plan));
-        assert_eq!(plan & 2, 2);
+        assert_eq!(plan & 2, 2 * occupied);
         assert_eq!((plan & 1) + direct, 1);
         assert_eq!((plan >> 2) + direct, frame);
         plan as u8

@@ -1714,6 +1714,8 @@ pub unsafe extern "C" fn coil_native_lane_store(
     }
     let old = gc.as_ref().read_indexed(index, false);
     let stored = if let Some(old) = old {
+        #[cfg(feature = "push-route-check")]
+        eprintln!("tagged-value box-store");
         let boxed = lane_box(heap, lo, hi, [tag_mask, payload_mask, unit_mask]);
         gc.as_mut().store_indexed(index, common::Value::from(boxed), false);
         if heap.rc_counting() {
@@ -1751,6 +1753,8 @@ pub unsafe extern "C" fn coil_native_lane_push(ctx: *mut NativeCtx, addr: u64, l
         let last = gc.as_ref().len().saturating_sub(1);
         heap.rc_after_lane(heap.rc_before_lane(common::Value::from(addr), last).map(|(o, _, i)| (o, Vec::new(), i)));
     } else {
+        #[cfg(feature = "push-route-check")]
+        eprintln!("tagged-value box-push");
         let boxed = lane_box(heap, lo, hi, [tag_mask, payload_mask, unit_mask]);
         gc.as_mut().push(common::Value::from(boxed));
         if heap.rc_counting() {
@@ -2049,7 +2053,7 @@ pub unsafe extern "C" fn coil_native_lane_push_wide(ctx: *mut NativeCtx, addr: u
     addr
 }
 
-/// Statically folded Coil actions for an inline counted field store.
+/// Statically folded Coil actions for a counted field store or word push.
 /// The backend still owns validation and the actual frame handoff.
 pub struct FieldTransfer {
     pub acquire: bool,
@@ -2058,19 +2062,39 @@ pub struct FieldTransfer {
 }
 
 pub fn field_transfer<T: PartialEq>(value: T, owned: Option<T>) -> FieldTransfer {
-    const TABLE: &[u8; 3] = include_bytes!(concat!(env!("OUT_DIR"), "/field_transfers.bin"));
+    slot_transfer(value, owned, true)
+}
+
+pub fn push_transfer<T: PartialEq>(value: T, owned: Option<T>) -> FieldTransfer {
+    slot_transfer(value, owned, false)
+}
+
+fn slot_transfer<T: PartialEq>(value: T, owned: Option<T>, occupied: bool) -> FieldTransfer {
+    const TABLE: &[u8; 6] = include_bytes!(concat!(env!("OUT_DIR"), "/field_transfers.bin"));
     let facts = match owned {
         None => 0,
         Some(frame) if frame == value => 2,
         Some(_) => 1,
     };
-    let plan = TABLE[facts];
+    let plan = TABLE[facts + 3 * usize::from(occupied)];
     FieldTransfer { acquire: plan & 1 != 0, retire: plan & 2 != 0, discharge: plan & 4 != 0 }
+}
+
+#[test]
+fn slot_transfer_keeps_frame_ownership_separate_from_the_retiring_edge() {
+    for (owned, acquire, discharge) in [(None, true, false), (Some(7), false, false), (Some(9), true, true)] {
+        let push = push_transfer(7, owned);
+        let field = field_transfer(7, owned);
+        assert_eq!((push.acquire, push.discharge, push.retire), (acquire, discharge, false));
+        assert_eq!((field.acquire, field.discharge, field.retire), (acquire, discharge, true));
+    }
 }
 
 // Outside the u32 range used by normal coverage probes.
 pub const FIELD_ROUTE_CHECK: bool = cfg!(feature = "map-route-check");
 pub const FIELD_ROUTE_BASE: i64 = 1 << 32;
+pub const PUSH_ROUTE_CHECK: bool = cfg!(feature = "push-route-check");
+pub const PUSH_ROUTE_BASE: i64 = 1 << 35;
 
 /// `SetField` of slot `index` on an instance with slots; return `value`.
 /// Anything else: bail.
@@ -2725,6 +2749,11 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_probe(ctx: *mut NativeCtx, id: u64) -> u64 {
+    #[cfg(feature = "push-route-check")]
+    if id >= PUSH_ROUTE_BASE as u64 {
+        eprintln!("word-push coil inline {}", id - PUSH_ROUTE_BASE as u64);
+        return 0;
+    }
     #[cfg(feature = "map-put-route-check")]
     if id >= crate::map_table::PUT_ROUTE_BASE as u64 {
         let code = id - crate::map_table::PUT_ROUTE_BASE as u64;
@@ -2760,7 +2789,23 @@ pub unsafe extern "C" fn coil_native_array_push(ctx: *mut NativeCtx, addr: u64, 
     };
     gc.as_mut().push(common::Value::from(value));
     if heap.rc_counting() {
-        heap.rc_inc_word(common::Value::from(value), gc.as_ref().elem_kind());
+        let kind = gc.as_ref().elem_kind();
+        // The helper borrows its input. The caller still discharges the
+        // frame owner after success. Keep generic words on normal lookup.
+        if kind == common::WORD_POINTER {
+            let plan = push_transfer((), None);
+            if plan.acquire {
+                heap.rc_inc_word(common::Value::from(value), kind);
+            }
+            #[cfg(feature = "push-route-check")]
+            eprintln!("word-push coil helper {}", u8::from(plan.acquire));
+        } else {
+            #[cfg(feature = "push-route-check")]
+            if kind == common::WORD_UNKNOWN {
+                eprintln!("word-push rust generic");
+            }
+            heap.rc_inc_word(common::Value::from(value), kind);
+        }
     }
     heap.account_array(gc.as_mut());
     unsafe { note_alloc(ctx, heap) };

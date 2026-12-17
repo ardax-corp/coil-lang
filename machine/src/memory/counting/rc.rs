@@ -604,6 +604,8 @@ impl Heap {
             self.rc_after_lane(before);
             return true;
         };
+        #[cfg(feature = "push-route-check")]
+        eprintln!("tag-store coil {} {}", plan.acquire.is_some(), plan.retire.is_some());
         plan.publish(self, || array.as_mut().set_lanes(index, &words))
     }
 
