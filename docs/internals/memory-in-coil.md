@@ -229,10 +229,37 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      directory, heap ids, remote frees and orphans' lists, and the walks
      the runtime needs (`next_slot`, `young_spans`, `region_spans`) as
      Coil entries over the table.
-   - 9f. Engines without native code: compile-time code and wasm32 run
-     the strategy's entries from its MIR on the interpreter (the decision
-     of 2026-12-15; `--engine mir` and `coil debug` JIT them since 7c),
-     the Rust twins go, and `slab.rs` is deleted.
+   - 9f. The bootstrap fallback now runs Coil (#3392, #3393). The
+     build compiles the embedded slab bodies into target objects with
+     the same entry ABI on native and wasm32. A bare heap needs neither
+     a program archive nor a runtime JIT. When a compatible older program
+     lacks an individual hook, dispatch uses the linked Coil entry, not a
+     second Rust implementation. Interpreter paths can also use the
+     program's interpreted entries when supplied.
+   - Slab release (#3382). The host in `machine/src/memory/slab/`
+     walks the lists while it owns the pages and resolves slot membership.
+     Three helpers linked by `machine/build.rs` run on every heap. They
+     have no program hook IDs or archive entries.
+     - `count_free_slots` reduces bounded batches of chunk indices and
+       counts, then applies spare and already-released markers. The
+       existing `scan` hook selects chunks under the two budgets.
+     - `prune_nursery_chunks` unlinks selected records from used and
+       spare lists while the records are stable.
+     - `filter_free_slots` preserves survivor order and returns only
+       changed links. Old classes use bounded batches, carrying the
+       first survivor, tail and pending gap. Nursery classes reuse
+       their snapshot so no freed slot is read twice (#3291).
+     Rust commits links and cursor resets before publishing a chunk to
+     the stock or releasing pages. It retains directory membership,
+     allocation provenance, mapping and embedding callbacks, locking,
+     remote queue synchronization and heap transfer. Missing program
+     hooks for directory operations, class lookup, carve, allocation,
+     free, queue operations, publication, transfer splicing, scan and
+     page release already dispatch to linked Coil. A bare heap cannot
+     invoke a program-owned byte allocator. Direct platform calls from
+     Coil remain outside this step (#3378). Page discard via
+     `release_empty_chunks` is Unix-only. Stock retirement is separate.
+
 10. **Buffers.** `alloc_bytes` / `realloc_bytes` / `free_bytes`; `RawBuf`
     replaces `Vec<Value>`, `Vec<u8>`, `String` and the map table's storage
     in heap objects.

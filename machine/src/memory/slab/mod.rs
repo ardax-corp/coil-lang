@@ -482,7 +482,7 @@ impl FreeClass {
 
     fn next(addr: u64) -> u64 {
         debug_assert_ne!(addr, 0);
-        // SAFETY: only called on a slot in an old class's free list,
+        // SAFETY: only called on a slot in a class's free list,
         // before any of the pages holding that list are released.
         unsafe { ((addr + FREE_LINK) as *const u64).read_unaligned() }
     }
@@ -494,19 +494,56 @@ impl FreeClass {
         unsafe { ((addr + FREE_LINK) as *mut u64).write_unaligned(next) };
     }
 
-    fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+    // The host follows the original links and resolves membership before
+    // Coil writes a batch of edits. No page is returned until all classes
+    // have committed their edits, including the final tail cut.
+    fn prune(&mut self, empty: &[bool], position: impl Fn(u64) -> Option<usize>, rows: &mut Vec<[u64; 2]>) {
         let mut at = self.head;
-        let mut prev = 0;
+        let mut filter = SlotFilter::default();
         while at != 0 {
-            let next = Self::next(at);
-            if keep(at) {
-                prev = at;
-            } else if prev == 0 {
-                self.head = next;
-            } else {
-                Self::link(prev, next);
+            rows.push(slot_row(at, position(at)));
+            at = Self::next(at);
+            if at == 0 || rows.len() == ROW_BATCH {
+                filter.apply(rows, empty, at == 0);
+                rows.clear();
             }
-            at = next;
+        }
+        self.head = filter.first;
+    }
+}
+
+fn slot_row(addr: u64, index: Option<usize>) -> [u64; 2] {
+    [addr, index.map_or(u64::MAX, |i| i as u64)]
+}
+
+#[derive(Default)]
+struct SlotFilter {
+    first: u64,
+    tail: u64,
+    gap: u64,
+}
+
+impl SlotFilter {
+    fn apply(&mut self, rows: &mut [[u64; 2]], empty: &[bool], last: bool) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut request = [
+            rows.len() as u64, empty.as_ptr() as u64, self.first, self.tail, self.gap, last as u64,
+        ];
+        // SAFETY: indices come from this slab's directory or are the
+        // missing sentinel. Each edit replaces at least one consumed row.
+        // The carried tail is still owned and mapped, even across batches.
+        let edits = unsafe {
+            crate::native::bootstrap::filter_free_slots(
+                std::ptr::null(), rows.as_mut_ptr() as u64, request.as_mut_ptr() as u64,
+            )
+        };
+        self.first = request[2];
+        self.tail = request[3];
+        self.gap = request[4];
+        for &[slot, next] in &rows[..edits as usize] {
+            FreeClass::link(slot, next);
         }
     }
 }
@@ -656,26 +693,44 @@ fn list_indices(head: u64) -> Vec<usize> {
     out
 }
 
-/// Keep the chunks of the nursery list at `head` that `keep` takes (by
-/// index), in order.
-fn retain_list(head: &mut u64, mut keep: impl FnMut(usize) -> bool) {
-    let mut kept: Vec<u64> = Vec::new();
-    let mut c = *head;
-    while c != 0 {
-        // SAFETY: as in `list_indices`.
-        let r = unsafe { record(c) };
-        if keep(r.index as usize) {
-            kept.push(c);
+// Use fixed-width words even on wasm32. Bound scratch space independently
+// of the number of slots in old space.
+const ROW_BATCH: usize = 256;
+
+struct Occupancy<'a> {
+    free: &'a mut [u64],
+    rows: Vec<[u64; 2]>,
+}
+
+impl Occupancy<'_> {
+    fn push(&mut self, index: usize, count: u64) {
+        assert!(index < self.free.len());
+        self.rows.push([index as u64, count]);
+        if self.rows.len() == ROW_BATCH {
+            self.flush();
         }
-        c = r.link.load(Ordering::Relaxed);
     }
-    let mut next = 0;
-    for &c in kept.iter().rev() {
-        // SAFETY: as above.
-        unsafe { record(c) }.link.store(next, Ordering::Relaxed);
-        next = c;
+
+    fn flush(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let request = [self.rows.len() as u64, self.free.as_mut_ptr() as u64];
+        // SAFETY: push checked every index against this exclusive tally.
+        unsafe {
+            crate::native::bootstrap::count_free_slots(
+                std::ptr::null(), self.rows.as_ptr() as u64, request.as_ptr() as u64,
+            );
+        }
+        self.rows.clear();
     }
-    *head = next;
+}
+
+/// Keep the nursery chunks not selected for return, in list order.
+fn prune_nursery_chunks(head: u64, empty: &[bool]) -> u64 {
+    // SAFETY: the owner holds all linked records, and each record's
+    // table index is covered by the byte-per-chunk selection.
+    unsafe { crate::native::bootstrap::prune_nursery_chunks(std::ptr::null(), head, empty.as_ptr() as u64) }
 }
 
 /// Position of a walk over every slot of the resident chunks (sweep, heap
@@ -1077,25 +1132,11 @@ impl Slab {
         c.ptr as u64 + u64::from(c.meta.slots_end)
     }
 
-    /// End a promotion: `promoted` chunks join the old space with `free`
-    /// (their dead and never-used slots) on the free lists, and every other
-    /// chunk in use is reset for reuse (its slots must already be
-    /// poisoned). The current chunks restart empty.
-    pub fn finish_young(&mut self, promoted: &[usize], free: Vec<NonNull<u8>>) {
+    /// The caller promoted every used chunk. Only the pre-existing
+    /// spares stay in the nursery. Dead and unused slots join old space.
+    pub fn finish_young(&mut self, free: Vec<NonNull<u8>>) {
         for class in &self.young {
             let b = &mut self.bumps[class.cursor];
-            // Oldest first, as the spare list took them before.
-            let mut used = list_indices(b.used);
-            used.reverse();
-            b.used = 0;
-            for i in used {
-                if !promoted.contains(&i) {
-                    let at = std::ptr::from_ref(self.chunks.get(i).expect("young chunk")) as u64;
-                    // SAFETY: a record of this slab's table.
-                    unsafe { record(at) }.link.store(b.spare, Ordering::Relaxed);
-                    b.spare = at;
-                }
-            }
             *b = Bump { spare: b.spare, ..Bump::default() };
         }
         for p in free {
@@ -1372,10 +1413,11 @@ impl Slab {
             Some(i)
         };
         let chunks = &self.chunks;
+        let mut occupancy = Occupancy { free: &mut free, rows: Vec::new() };
         let mut tally = |addr: u64, k: usize| {
             let i = position(chunks, addr);
             if let Some(i) = i {
-                free[i] += k as u64;
+                occupancy.push(i, k as u64);
             }
             i
         };
@@ -1394,14 +1436,14 @@ impl Slab {
         // a relink below then reads no link again. The list runs through
         // memory in the order the slots were freed, so a walk of it misses
         // the cache on most slots (#3291).
-        let mut young_free: Vec<Vec<(u64, usize)>> = Vec::with_capacity(self.young.len());
+        let mut young_free: Vec<Vec<[u64; 2]>> = Vec::with_capacity(self.young.len());
         for class in &self.young {
             let b = self.bumps[class.cursor];
             let mut list = Vec::new();
             let mut p = b.free;
             while p != 0 {
                 let i = tally(p, 1);
-                list.push((p, i.unwrap_or(usize::MAX)));
+                list.push(slot_row(p, i));
                 // SAFETY: a freed nursery slot links the next at `FREE_LINK`.
                 p = unsafe { *((p + FREE_LINK) as *const u64) };
             }
@@ -1416,12 +1458,13 @@ impl Slab {
         let scan = self.hooks().scan.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::scan));
         for class in &self.young {
             for i in list_indices(self.bumps[class.cursor].spare) {
-                free[i] = u64::MAX;
+                occupancy.push(i, u64::MAX);
             }
         }
         for (i, released) in self.released_mask.iter().take(n).enumerate() {
-            if *released { free[i] = u64::MAX - 1; }
+            if *released { occupancy.push(i, u64::MAX - 1); }
         }
+        occupancy.flush();
         let mut start = 0;
         for seg in self.chunks.segments() {
             let mut request = [
@@ -1444,48 +1487,26 @@ impl Slab {
         // another heap's once it is in the stock).
         let chunks = &self.chunks;
         let gone = |addr: u64| position(chunks, addr).is_some_and(|i| empty[i]);
+        let mut rows = Vec::new();
         let mut group = self.old.as_deref_mut();
         while let Some(old) = group {
             for class in &mut old.classes[..old.len as usize] {
-                class.retain(|p| !gone(p));
+                class.prune(&empty, |p| position(chunks, p), &mut rows);
             }
             group = old.overflow.as_deref_mut();
         }
         for (k, class) in self.young.iter().enumerate() {
             let b = &mut self.bumps[class.cursor];
-            retain_list(&mut b.used, |i| !empty[i]);
-            retain_list(&mut b.spare, |i| !empty[i]);
+            b.used = prune_nursery_chunks(b.used, &empty);
+            b.spare = prune_nursery_chunks(b.spare, &empty);
             if b.next < b.end && gone(b.next) {
                 // Its bump chunk went: the next allocation refills.
                 b.next = 0;
                 b.end = 0;
             }
-            // Unlink the freed slots that go, keeping the others' order:
-            // only a kept slot whose next one went is written.
-            let list = &young_free[k];
-            let going = |&(_, i): &(u64, usize)| i != usize::MAX && empty[i];
-            if !list.iter().any(going) {
-                continue;
-            }
-            let mut prev: Option<usize> = None;
-            for j in 0..list.len() {
-                if going(&list[j]) {
-                    continue;
-                }
-                match prev {
-                    None => b.free = list[j].0,
-                    // SAFETY: a freed slot of this class, kept; no page
-                    // has gone yet.
-                    Some(q) if q + 1 != j => unsafe { *((list[q].0 + FREE_LINK) as *mut u64) = list[j].0 },
-                    Some(_) => {}
-                }
-                prev = Some(j);
-            }
-            match prev {
-                None => b.free = 0,
-                Some(q) if q + 1 != list.len() => unsafe { *((list[q].0 + FREE_LINK) as *mut u64) = 0 },
-                Some(_) => {}
-            }
+            let mut filter = SlotFilter::default();
+            filter.apply(&mut young_free[k], &empty, true);
+            b.free = filter.first;
         }
         for i in (0..n).filter(|&i| empty[i]) {
             if retiring[i] {
