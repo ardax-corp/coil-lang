@@ -1,0 +1,54 @@
+"""Check diagnostic WASI ownership only. Run from the repo with COIL RUNNER STDLIB."""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def check(coil, runner, std, mode, level, directory):
+    def trace(path):
+        wasm = str(Path(directory) / "owner.wasm")
+        subprocess.run(
+            [coil, "package", "--no-build-cache", "--memory", "gc", "--include-tests",
+             "--root", std, "--target", "wasm32-wasip1", "--runner", runner,
+             f"-O{level}", path, "-o", wasm],
+            env=dict(os.environ, COIL_WASM_CODEGEN=str(mode)), check=True,
+        )
+        result = subprocess.run(
+            ["node", "--no-warnings", "--no-turbo-fast-api-calls", "scripts/wasi_coil.mjs", wasm],
+            env=dict(os.environ, COIL_ROOT_PARITY="report"), stderr=subprocess.PIPE, text=True,
+        )
+        log = result.stderr
+        assert result.returncode == 0, log
+        # The generator is already blocked, but the task has not yet
+        # installed the outer activation. Every such observation must fail.
+        before = re.findall(r"below before task=\d+ owner=(.*)", log)
+        parked = re.findall(r"below parked task=\d+ owner=(.*)", log)
+        assert before and before == ["None"] * len(parked), log
+        assert "held=true" not in log and log.count("held=false") == len(parked), log
+        return log, parked, re.findall(r"below census task=\d+ owner=(.*)", log)
+
+    log, parked, census = trace("tests/mem/marksweep_task_wait.coil")
+    assert len(parked) == 2 and census == [parked[0]] * 3 + [parked[1]], log
+    ids = [int(i) for pair in parked for i in re.findall(r"\d+", pair)]
+    assert len(ids) == 4 and 0 < ids[0] < ids[1] < ids[2] < ids[3], log
+    assert log.count("gc incomplete") == 4 and "gc complete" not in log, log
+
+    log, parked, census = trace("scripts/wasm_wait_owner.coil")
+    assert len(parked) == 1 and parked[0] != "None" and census == [parked[0], "None"], log
+    assert log.count("gc incomplete") == 2 and "gc complete" not in log, log
+
+    log, parked, _ = trace("tests/tasks/wait_in_generator.coil")
+    # Two direct waits, two yield-from chains, no-yield, closure, cancellation.
+    assert [p != "None" for p in parked] == [True, True, False, False, False, True, True], log
+    assert log.count("cancel=true held=false") == 1, log
+    print(f"owner checks passed codegen={mode} O{level}")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        for mode in (0, 1):
+            for level in (0, 2):
+                check(*sys.argv[1:], mode, level, directory)
