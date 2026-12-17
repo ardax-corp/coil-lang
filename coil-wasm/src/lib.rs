@@ -214,6 +214,15 @@ fn env_of(r: &Runner, custom_strategy: bool) -> Result<emit::Env, String> {
         }
         helpers.insert(name, idx);
     }
+    // Optional packaged-runner export. Keep the standalone helper import
+    // list and runners without this operation usable as before.
+    if r.exports.contains_key(emit::WIDE_PUSH) {
+        let (idx, ty) = r.func(emit::WIDE_PUSH)?;
+        if ty.params != [enc::I32, enc::I64, enc::I32, enc::I64] || ty.results != [enc::I64] {
+            return Err(format!("the runner's `{}` has another type than this coil's (build the runner from the same sources)", emit::WIDE_PUSH));
+        }
+        helpers.insert(emit::WIDE_PUSH, idx);
+    }
     let abi_global = r.global("COIL_WASM_ABI")?;
     let abi_at = r.global_i32.get(abi_global as usize).copied().flatten().ok_or("the runner's `COIL_WASM_ABI` has no address")?;
     let abi = r.memory_at(abi_at as u32, 4 * machine::native::WASM_ABI.len())?;

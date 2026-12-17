@@ -1,0 +1,32 @@
+use io::sync::print;
+use string::format;
+
+class Child {
+    pub id: int,
+}
+
+#[inline(never)]
+fn other_mask(Child a) -> int {
+    let v: Vec<(Child, int, Child)> = [];
+    v.push((a, 1, a));
+    return v.len();
+}
+
+#[inline(never)]
+fn nested(Child a) -> int {
+    let v: Vec<((Child, Child), int)> = [];
+    v.push(((a, a), 1));
+    return v.len();
+}
+
+#[inline(never)]
+fn four(Child a) -> int {
+    let v: Vec<(Child, Child, int, int)> = [];
+    v.push((a, a, 1, 2));
+    return v.len();
+}
+
+fn main() {
+    let a = new Child(1);
+    let _ = print(format("%i", other_mask(a) + nested(a) + four(a)));
+}

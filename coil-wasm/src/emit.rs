@@ -20,6 +20,8 @@ use crate::module::FuncType;
 mod lanes;
 mod maps;
 
+pub const WIDE_PUSH: &str = "coil_native_lane_push_wide";
+
 /// The runner's helpers a body may call, by name, with their wasm types.
 pub const HELPERS: &[(&str, &[u8], &[u8])] = {
     use enc::{F64 as F, I32 as P, I64 as W};
@@ -244,7 +246,22 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
         MirInst::CallIndirect { args, .. } => {
             return (args.len() > 64).then(|| "an indirect call of more than 64 words".to_string());
         }
-        MirInst::LaneIndex { dest_more: more, .. } | MirInst::LaneStore { more, .. } | MirInst::LanePush { more, .. } => {
+        MirInst::LanePush { dest, array, lo, hi, more, shape } => {
+            if more.is_empty() {
+                return None;
+            }
+            // Only a flat (reference, reference, int) tuple. The mask is
+            // by lane, not by variant as it is for two-word elements.
+            if let [last] = more.as_slice()
+                && (shape.tag_mask, shape.payload_mask, shape.unit_mask) == (3, 0, 0)
+                && [dest, array, lo, hi].into_iter().all(|&v| ty_of(f, v) == MirTy::HeapRef)
+                && ty_of(f, *last) == MirTy::I64
+            {
+                return None;
+            }
+            return Some("unsupported wide lane push shape".to_string());
+        }
+        MirInst::LaneIndex { dest_more: more, .. } | MirInst::LaneStore { more, .. } => {
             return (!more.is_empty()).then(|| "a lane element of more than two words (not compiled yet)".to_string());
         }
         MirInst::Call { dest_more, .. } => {
@@ -252,7 +269,6 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
         }
         other => format!("{other:?}"),
     };
-    let _ = f;
     let op = name.split([' ', '{', '(']).next().unwrap_or("op").to_string();
     Some(format!("`{op}` (not compiled yet)"))
 }
@@ -2264,14 +2280,19 @@ impl<'a> Lower<'a> {
                 self.c.i64_const(1);
                 self.set(*dest);
             }
-            MirInst::LanePush { dest, array, lo, hi, shape, .. } => {
+            MirInst::LanePush { dest, array, lo, hi, more, shape } => {
                 let site = self.site(loc);
-                self.ctx();
-                for v in [array, lo, hi] {
-                    self.get(*v);
+                if more.is_empty() {
+                    self.ctx();
+                    for v in [array, lo, hi] {
+                        self.get(*v);
+                    }
+                    self.shape(shape);
+                    self.call_helper("coil_native_lane_push");
+                } else {
+                    let [last] = more.as_slice() else { return Err("unsupported wide lane push width".into()) };
+                    self.push_three(*array, [*lo, *hi, *last], shape, site)?;
                 }
-                self.shape(shape);
-                self.call_helper("coil_native_lane_push");
                 self.c.local_set(self.t0);
                 self.check(site);
                 self.c.local_get(self.t0);
@@ -2434,6 +2455,41 @@ impl<'a> Lower<'a> {
         self.c.local_get(self.t1).i64_const(site as i64);
         self.call_helper("coil_native_cow_note");
         self.c.drop_();
+    }
+
+    /// One synchronous helper call. The buffer holds three element words
+    /// and the three-word trailer that wide_lane_k writes for this shape.
+    fn push_three(&mut self, array: ValueId, values: [ValueId; 3], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
+        if !self.env.helpers.contains_key(WIDE_PUSH) {
+            return Err("runner has no wide push helper".into());
+        }
+        let mut trailer = [0; 3];
+        let k = machine::native::wide_lane_k(3, shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
+        let sp = self.env.sp;
+        const BYTES: i32 = 6 * 8;
+        // Check before moving the shadow stack. Compare the last byte's
+        // page so that a full wasm32 memory cannot wrap the upper bound.
+        self.c.global_get(sp).i32_const(BYTES).raw(enc::I32_LE_U);
+        self.c.global_get(sp).i32_const(15).raw(enc::I32_AND).raw(enc::I32_OR);
+        self.c.global_get(sp).i32_const(1).i32_sub().i32_const(16).raw(enc::I32_SHR_U);
+        self.c.memory_size().raw(enc::I32_GE_U).raw(enc::I32_OR).if_();
+        self.bail(machine::native::TRAP_STACK, site);
+        self.c.end();
+        if machine::native::PUSH_ROUTE_CHECK {
+            self.ctx();
+            self.c.i64_const(machine::native::THREE_PUSH_ROUTE);
+            self.call_helper("coil_native_probe");
+            self.c.drop_();
+        }
+        self.ctx();
+        self.get(array);
+        let bytes = self.words(&values.map(Some), &trailer);
+        debug_assert_eq!(bytes, BYTES as u32);
+        self.c.i64_const(k as i64);
+        self.call_helper(WIDE_PUSH);
+        // Restore even when the caller's subsequent bail check unwinds.
+        self.release(bytes);
+        Ok(())
     }
 
     fn shape(&mut self, shape: &compiler::native_mir::MirLaneShape) {

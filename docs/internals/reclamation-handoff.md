@@ -339,12 +339,24 @@ the borrowed ID would dispatch to the wrong parameter ownership and
 potentially the wrong cleanup pad. This rule does not assign entries
 to layout-changing `$words` wrappers, including the test harness.
 
-Separately, Wasm rejects lane operations with more than two words. To
-reuse the existing wide helpers, bound the element width by
-`PACKED_KIND_WORDS`, reserve aligned per-call linear memory for the
-element plus three shape words and check the wasm32 extent. Follow
-`wide_lane_k` for the width and WIDE_SHAPED bit. On push and store write
-the words in order, then the optional mask and two nesting words. For
-index, put the optional shape at the start of the output area. Bind the
-wide helpers in the runner and propagate traps before reading results.
-Keep the backing, nesting, pointer and allocation checks in the host.
+## Three-word vector append
+
+A WASI package can compile `LanePush` of two heap references followed
+by an integer. Its flat mask is 3 and both nesting words are zero. The
+emitter checks the MIR types and runner export signature. It checks
+the shadow stack alignment and linear memory extent before reserving
+48 bytes. The first three words hold the element, the next three hold
+the shape from `wide_lane_k`. The synchronous helper returns the array
+word. The emitter restores the stack before checking for a bail. Heap
+validation, allocation and counting stay in the existing host helper.
+
+Run `scripts/check_three_word_push.sh <standard-library-source-root>`.
+A compiled marker must precede each observed append. Two lanes naming
+one child add two owners to that child. Two distinct children gain one
+each. The test observes their finalizers and checks that an explicit
+panic after both appends runs the armed cleanup exactly once.
+
+Wide index and store, other masks, nested elements, larger elements,
+standalone modules and runners without the export retain the interpreter
+path for these wide operations. A wide result still requires separate
+call and return lowering.

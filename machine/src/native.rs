@@ -2039,7 +2039,19 @@ pub unsafe extern "C" fn coil_native_lane_push_wide(ctx: *mut NativeCtx, addr: u
     if gc.as_ref().lanes() == k {
         gc.as_mut().push_lanes(w);
         // The new element's heap words gain an owner.
+        #[cfg(feature = "push-route-check")]
+        let observed = if heap.rc_counting() && (k, mask, nest_lo, nest_hi) == (3, 3, 0, 0) && gc.as_ref().tag_mask() == mask {
+            heap.rc_object(w[0]).zip(heap.rc_object(w[1])).map(|(a, b)| (a, b, a.rc_count(), b.rc_count()))
+        } else {
+            None
+        };
         heap.rc_count_appended(gc.as_ref(), gc.as_ref().len().saturating_sub(1));
+        #[cfg(feature = "push-route-check")]
+        if let Some((a, b, x, y)) = observed {
+            let dx = i64::from(a.rc_count()) - i64::from(x);
+            let dy = i64::from(b.rc_count()) - i64::from(y);
+            eprintln!("three-push {} {dx} {dy} {}", a.addr() == b.addr(), w[2].bits());
+        }
     } else if gc.as_ref().lanes() == 1 {
         let Some(nest) = common::lane_nest_unpack(nest_lo, nest_hi, k) else {
             return unsafe { bail(ctx) };
@@ -2107,6 +2119,7 @@ pub const PUSH_ROUTE_CHECK: bool = cfg!(feature = "push-route-check");
 pub const PUSH_ROUTE_BASE: i64 = 1 << 35;
 pub const INDEX_ROUTE_BASE: i64 = 1 << 36;
 pub const TWIN_ROUTE_BASE: i64 = 1 << 37;
+pub const THREE_PUSH_ROUTE: i64 = 1 << 38;
 
 /// `SetField` of slot `index` on an instance with slots; return `value`.
 /// Anything else: bail.
@@ -2761,6 +2774,11 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_probe(ctx: *mut NativeCtx, id: u64) -> u64 {
+    #[cfg(feature = "push-route-check")]
+    if id == THREE_PUSH_ROUTE as u64 {
+        eprintln!("wasm-push three");
+        return 0;
+    }
     #[cfg(feature = "push-route-check")]
     if id >= TWIN_ROUTE_BASE as u64 {
         eprintln!("wasm-twin entry {}", id - TWIN_ROUTE_BASE as u64);
