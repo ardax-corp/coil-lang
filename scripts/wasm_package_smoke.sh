@@ -216,9 +216,17 @@ for mode in interp compiled; do
       actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
       [[ $actual == $'0 0\n0 0\n2756' ]]
       words=$(awk '/^coil roots: wasi interp chain frames=14 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
-      [[ $words -gt 512 ]]
-      [[ $(COIL_ROOT_SNAPSHOT_MAX=$words COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.fit") == "$actual" ]]
-      grep -q "^coil roots: wasi interp pressure frames=14 words=$words$" "$out.fit"
+      # Back edges can also own parallel-move scratch. At a budget that
+      # fits only the explicit snapshot, pressure must retain everything.
+      poll=$(awk '/^coil roots: wasi interp pressure frames=14 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
+      [[ $words -gt 512 && $poll -ge $words ]]
+      if [[ $poll -gt $words ]]; then
+        [[ $(COIL_ROOT_SNAPSHOT_MAX=$words COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.explicit") == $'21 22\n0 0\n2756' ]]
+        [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.explicit") == 1 ]]
+        [[ $(grep -c '^coil roots: wasi pressure header' "$out.explicit") == 0 ]]
+      fi
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=$poll COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.fit") == "$actual" ]]
+      grep -q "^coil roots: wasi interp pressure frames=14 words=$poll$" "$out.fit"
       grep -q '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.fit"
       [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.fit") -ge 2 ]]
       [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == $'21 22\n23 24\n2756' ]]
