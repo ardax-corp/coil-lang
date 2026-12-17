@@ -2801,7 +2801,7 @@ pub unsafe extern "C" fn coil_native_string(ctx: *mut NativeCtx, idx: u64) -> u6
     let s = heap.intern_str(data);
     // A program string is constant data: counts leave it to the program's
     // end, and so does a tracing collector (the cache below names it).
-    if heap.rc_counting() || heap.memory().traces() {
+    if heap.rc_counting() || crate::memory::capabilities(heap.memory()).traces {
         crate::memory::Object::String(s).rc_set_immortal();
     }
     let handle = common::Value::from(s.as_ptr() as *mut u8 as u64);

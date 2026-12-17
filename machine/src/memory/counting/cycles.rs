@@ -348,7 +348,7 @@ impl Heap {
         self.gc_next_threshold = self.next_threshold();
         // The `rc-check` build traces again after a little more allocation.
         #[cfg(feature = "rc-check")]
-        if self.memory.traces() {
+        if crate::memory::capabilities(self.memory).traces {
             self.gc_next_threshold = self.counts.alloc_bytes + super::super::RC_CHECK_TRACE_BYTES;
         }
     }

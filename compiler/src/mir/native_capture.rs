@@ -103,7 +103,8 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
     super::native_expand::apply_all(bodies.iter_mut().map(|b| &mut b.mir));
     // Frames own their words (reference counts plan step 4); a tail call
     // enters its callee's twin that owns its parameters.
-    if memory.counts() {
+    let policy = crate::bootstrap_memory_capabilities(memory);
+    if policy.counts {
         let owning = super::rc_insert::owning_tail_twins(&mut bodies);
         super::rc_insert::insert_rc_all(bodies.iter_mut().map(|b| (b.entry, &mut b.mir)), &owning);
     }
@@ -118,7 +119,7 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
     }
     // A dead enum's slot goes to the enum built next to its death, when
     // every object is counted (an arena reuses nothing).
-    for body in bodies.iter_mut().filter(|_| memory.counts_all()) {
+    for body in bodies.iter_mut().filter(|_| policy.counts_all) {
         super::rc_reuse::insert_reuse(&mut body.mir);
     }
     for body in &bodies {

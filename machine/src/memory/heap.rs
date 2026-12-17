@@ -1349,7 +1349,7 @@ impl Heap {
             // Under a strategy that frees nothing before its heap ends, the
             // job's garbage would come along: its result is copied out and
             // its heap goes.
-            && self.memory.frees()
+            && crate::memory::capabilities(self.memory).frees
             && self.xlive() == 0
             && !self.slab.remote_frees_due()
             && !self.slab.has_young_chunks()
@@ -1518,7 +1518,7 @@ impl Heap {
     pub fn cycles_due(&self) -> bool {
         // The strategy last: past the threshold is rare, so the check a
         // safepoint makes stays one compare.
-        (self.rc_check_due() || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && self.memory.collects()
+        (self.rc_check_due() || (self.auto_cycles && self.counts.alloc_bytes > self.gc_next_threshold)) && crate::memory::capabilities(self.memory).collects
     }
 
     /// The `rc-check` build collects at every safepoint, and the tracing
@@ -1530,7 +1530,7 @@ impl Heap {
     fn rc_check_due(&self) -> bool {
         #[cfg(feature = "rc-check")]
         {
-            if !self.memory.traces() {
+            if !crate::memory::capabilities(self.memory).traces {
                 return true;
             }
             let next = if self.counting.cycle_runs == 0 { RC_CHECK_TRACE_BYTES } else { self.gc_next_threshold };

@@ -174,7 +174,7 @@ impl Compiler {
             let name = &r.strategy;
             let text = match MemoryStrategy::from_type_name(name) {
                 Err(text) => Some(text),
-                Ok(m) if m == program || (m == MemoryStrategy::Arena && !program.frees()) => None,
+                Ok(m) if m == program || (m == MemoryStrategy::Arena && !crate::bootstrap_memory_capabilities(program).frees) => None,
                 Ok(MemoryStrategy::Arena) if program == MemoryStrategy::Counting => match r.exit {
                     Some((what, _)) => Some(format!("{what} cannot leave a `#[memory(Arena)]` region: a region ends at its `}}`, where what it made is given back")),
                     None => {

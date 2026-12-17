@@ -1,5 +1,15 @@
 //! The heap: allocation, collection, and the run-time switches for both.
 
+/// The archive strategy code is only an index into this build's sealed
+/// Coil capability results. No profile is reconstructed from host defaults.
+#[inline]
+pub(crate) fn capabilities(strategy: common::MemoryStrategy) -> common::MemoryCapabilities {
+    const TABLE: &[u8; 5 * common::MemoryStrategy::ALL.len()] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/strategy_caps.bin"));
+    let base = usize::from(strategy.code()) * 5;
+    common::MemoryCapabilities::from_values(std::array::from_fn(|i| TABLE[base+i] != 0))
+}
+
 mod addr_hash;
 mod heap;
 mod orphans;

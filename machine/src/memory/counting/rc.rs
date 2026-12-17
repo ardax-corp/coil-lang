@@ -278,15 +278,16 @@ impl Heap {
     /// from this one ([`Self::emptied`]) keeps it.
     pub fn set_memory(&mut self, memory: common::MemoryStrategy) {
         self.memory = memory;
-        self.counting.on = memory.counts();
+        let policy = crate::memory::capabilities(memory);
+        self.counting.on = policy.counts;
         // A last owner releases its object under every strategy that
         // counts: under the arena only resource objects have one.
-        self.counting.frees = memory.counts();
-        self.counting.resources_only = memory.counts() && !memory.counts_all();
-        if memory.traces() {
+        self.counting.frees = policy.counts;
+        self.counting.resources_only = policy.counts && !policy.counts_all;
+        if policy.traces {
             crate::conservative::turn_on();
         }
-        self.counting.born_header = if memory.traces() {
+        self.counting.born_header = if policy.traces {
             // The tracing collector's: immortal to every count change, and
             // its sweep's to free.
             super::super::traced_header_word()
@@ -318,7 +319,7 @@ impl Heap {
     pub(crate) fn born_in_arena(&self, obj: Object) {
         if self.born_uncounted(obj) {
             obj.rc_set_immortal();
-            if self.memory.traces() {
+            if crate::memory::capabilities(self.memory).traces {
                 obj.set_traced();
             }
         }

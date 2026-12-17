@@ -1700,7 +1700,7 @@ fn encode_root(heap: &Heap, v: Value, statics: bool) -> Result<PortableValue, Th
 fn share_root(heap: &Heap, v: Value) -> Option<SharedWord> {
     // A shared object's heap stays until the last other owner goes, which
     // only a strategy that counts sees: under one that does not, copy.
-    if !heap.shares_objects() || !heap.memory().counts() || is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
+    if !heap.shares_objects() || !crate::memory::capabilities(heap.memory()).counts || is_immediate_value(heap, v) || crate::frozen::contains(v.bits()) {
         return None;
     }
     let root = heap.find_object_by_addr(v.bits())?;

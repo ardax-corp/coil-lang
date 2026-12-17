@@ -2375,7 +2375,7 @@ impl Pipeline {
     /// that counts nothing turns them on at every level: a scope's end is
     /// then the only place a `drop` runs.
     fn early_free_setting(&self) -> Option<bool> {
-        self.early_free.or((!self.memory.counts()).then_some(true))
+        self.early_free.or((!crate::bootstrap_memory_capabilities(self.memory).counts).then_some(true))
     }
 
     /// The strategy [`Self::set_memory`] set (counting by default).

@@ -9,6 +9,7 @@ mod comptime_expr;
 mod const_fold;
 #[doc(hidden)]
 pub use const_fold::bootstrap_int_constant;
+pub use strategy::bootstrap_memory_capabilities;
 pub mod debug_vars;
 #[cfg(any(test, feature = "dissect"))]
 mod dissect;

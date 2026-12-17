@@ -250,10 +250,14 @@ pub(crate) fn for_each_root<H: GcHost + ?Sized>(h: &H, visit: &mut dyn FnMut(u64
 /// the tracing one's mark and sweep ([`trace`]); a strategy that collects
 /// nothing has none.
 fn strategy_collect<H: GcHost + ?Sized>(h: &mut H) {
-    match h.rt().heap.memory() {
-        common::MemoryStrategy::Counting => crate::memory::counting::collector::collect(h),
-        common::MemoryStrategy::MarkSweep => trace(h),
-        common::MemoryStrategy::NoFree | common::MemoryStrategy::Arena => {}
+    let policy = crate::memory::capabilities(h.rt().heap.memory());
+    if !policy.collects {
+        return;
+    }
+    if policy.traces {
+        trace(h);
+    } else {
+        crate::memory::counting::collector::collect(h);
     }
 }
 

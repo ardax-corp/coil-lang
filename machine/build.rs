@@ -25,6 +25,14 @@ fn main() {
         .expect("fold vector release lookahead");
     assert!((0..=1).contains(&lookahead));
     std::fs::write(out.join("container_limits.bin"), [load as u8, lookahead as u8]).unwrap();
+    // Fold the sealed methods with the same evaluator used by lowering.
+    // Refuse incompatible profiles before linking an archive consumer.
+    let mut values = Vec::new();
+    for strategy in common::MemoryStrategy::ALL {
+        assert_eq!(values.len(), usize::from(strategy.code()) * 5);
+        values.extend(compiler::bootstrap_memory_capabilities(strategy).values().map(u8::from));
+    }
+    std::fs::write(out.join("strategy_caps.bin"), values).unwrap();
     tagged_transfers();
     park_transfers();
     println!("cargo:rerun-if-changed=build.rs");

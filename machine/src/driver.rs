@@ -860,7 +860,7 @@ impl<'a> Driver<'a> {
         let mode = crate::memory::early_free_mode();
         // A strategy that frees nothing still runs the `drop`s a scope's
         // end owes, and gives no memory back.
-        let frees = self.rt.heap.memory().frees();
+        let frees = crate::memory::capabilities(self.rt.heap.memory()).frees;
         if !self.rt.finalizer_by_type.is_empty() && (mode == crate::memory::EarlyFreeMode::Free || !frees) {
             let Some(drops) = self.rt.heap.early_drops(v, deep, &|_| false) else {
                 return true;

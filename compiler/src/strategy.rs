@@ -1,6 +1,6 @@
 //! Resolve a program's ownership policy before lowering its bodies. Only
 //! capability combinations the runtime can implement are accepted.
-use common::MemoryStrategy;
+use common::{MemoryCapabilities, MemoryStrategy};
 use parser::ast::{Expression as E, Output, Visibility};
 
 const CAPABILITIES: [&str; 5] = ["counts", "counts_all", "frees", "collects", "traces"];
@@ -34,7 +34,9 @@ fn capability(method: &Output<'_>) -> Result<(&'static str, bool), String> {
     value.map(|v| (cap, v)).ok_or_else(|| format!("memory strategy capability `{cap}` must return a compile-time constant"))
 }
 
-fn policy(methods: &[Output<'_>]) -> Result<MemoryStrategy, String> {
+type Profile = (MemoryStrategy, MemoryCapabilities);
+
+fn policy(methods: &[Output<'_>]) -> Result<Profile, String> {
     let mut caps = std::collections::HashMap::new();
     for method in methods {
         let (cap, value) = capability(method)?;
@@ -48,14 +50,15 @@ fn policy(methods: &[Output<'_>]) -> Result<MemoryStrategy, String> {
         }
     }
     let bits = CAPABILITIES.map(|cap| caps[cap]);
-    MemoryStrategy::ALL.into_iter()
+    let identity = MemoryStrategy::ALL.into_iter()
         .find(|m| [m.counts(), m.counts_all(), m.frees(), m.collects(), m.traces()] == bits)
-        .ok_or_else(|| "the runtime cannot implement this combination of memory strategy capabilities".into())
+        .ok_or_else(|| "the runtime cannot implement this combination of memory strategy capabilities".to_owned())?;
+    Ok((identity, MemoryCapabilities::from_values(bits)))
 }
 
 /// User modules must import the language trait. The sealed module
 /// defines the trait itself and cannot import it from another module.
-fn selected(ast: &Output<'_>, name: &str, embedded: bool) -> Option<Result<MemoryStrategy, String>> {
+fn selected(ast: &Output<'_>, name: &str, embedded: bool) -> Option<Result<Profile, String>> {
     let E::Program(items) = ast.1.as_ref() else { return None };
     let binding = if embedded {
         "Strategy"
@@ -121,8 +124,8 @@ impl<'a> Config<'a> {
             }
             let slot = match name {
                 "capacity" => &mut self.options.capacity,
-                "gc_threshold" if policy.collects() => &mut self.options.gc_threshold,
-                "growth_factor" if policy.collects() => &mut self.options.growth_factor,
+                "gc_threshold" if bootstrap_memory_capabilities(policy).collects => &mut self.options.gc_threshold,
+                "growth_factor" if bootstrap_memory_capabilities(policy).collects => &mut self.options.growth_factor,
                 "max_depth" if policy == MemoryStrategy::Counting => &mut self.options.max_depth,
                 _ => return Err(format!("unknown allocator argument `{key}` for {}", policy.type_name())),
             };
@@ -165,6 +168,7 @@ pub(crate) struct Registration<'a> {
     pub key: &'a str,
     pub ty: &'a str,
     pub policy: MemoryStrategy,
+    capabilities: MemoryCapabilities,
 }
 
 /// Collect class registrations before tree shaking removes unused types.
@@ -187,8 +191,8 @@ fn registered<'a>(ast: &Output<'a>, embedded: bool) -> Vec<(parser::SimpleSpan, 
             let Some(key) = key.filter(|_| marks.next().is_none() && type_params.is_empty()) else {
                 return Err("expected one `#[memory_strategy(Name)]` on a concrete class".into());
             };
-            let policy = selected(ast, name, embedded).unwrap_or_else(|| Err(format!("allocator `{name}` needs an impl of `mem::Strategy` in its module")))?;
-            Ok(Registration { key, ty: name, policy })
+            let (policy, capabilities) = selected(ast, name, embedded).unwrap_or_else(|| Err(format!("allocator `{name}` needs an impl of `mem::Strategy` in its module")))?;
+            Ok(Registration { key, ty: name, policy, capabilities })
         })();
         out.push((*span, result));
     }
@@ -197,22 +201,23 @@ fn registered<'a>(ast: &Output<'a>, embedded: bool) -> Vec<(parser::SimpleSpan, 
 
 /// The sealed prelude defines Strategy itself. Only this path may use its
 /// unqualified impls without an import. Keep parser data off the hot path.
-fn builtin_profiles(source: &str) -> Result<Vec<MemoryStrategy>, String> {
+fn builtin_profiles(source: &str) -> Result<Vec<Profile>, String> {
     let ast = parser::Pratt::default().parse(source)
         .map_err(|_| "invalid embedded memory strategy module".to_string())?;
-    let mut profiles = Vec::new();
+    let mut profiles: Vec<Profile> = Vec::new();
     for (_, registration) in registered(&ast, true) {
-        let Registration { key, ty, policy } = registration?;
+        let Registration { key, ty, policy, capabilities } = registration?;
         // The evaluated capabilities choose the profile. A changed ABI
         // meaning is an error, never a silent change to existing archives.
-        if policy.name() != key || policy.type_name() != ty || profiles.contains(&policy) {
+        if policy.name() != key || policy.type_name() != ty || profiles.iter().any(|p| p.0 == policy) {
             return Err(format!("inconsistent embedded memory policy for {ty}"));
         }
-        profiles.push(policy);
+        profiles.push((policy, capabilities));
     }
     if profiles.len() != MemoryStrategy::ALL.len() {
         return Err("incomplete embedded memory strategy module".into());
     }
+    profiles.sort_by_key(|p| p.0.code());
     Ok(profiles)
 }
 
@@ -221,11 +226,21 @@ std::thread_local! {
     pub(crate) static BUILTIN_CHOICE: std::cell::Cell<Option<MemoryStrategy>> = const { std::cell::Cell::new(None) };
 }
 
+static PROFILES: std::sync::LazyLock<Result<Vec<Profile>, String>> =
+    std::sync::LazyLock::new(|| builtin_profiles(include_str!("prelude/mem.coil")));
+
+/// Shared by lowering and the machine build script, including builds
+/// that only execute archives and have no compiler at runtime.
+pub fn bootstrap_memory_capabilities(memory: MemoryStrategy) -> MemoryCapabilities {
+    let profiles = PROFILES.as_ref().expect("invalid sealed memory capabilities");
+    let (identity, values) = profiles[usize::from(memory.code())];
+    assert_eq!(identity, memory, "non-contiguous memory codes");
+    values
+}
+
 pub(crate) fn builtin(key: &str) -> Result<MemoryStrategy, String> {
-    static PROFILES: std::sync::LazyLock<Result<Vec<MemoryStrategy>, String>> =
-        std::sync::LazyLock::new(|| builtin_profiles(include_str!("prelude/mem.coil")));
     let profiles = PROFILES.as_ref().map_err(Clone::clone)?;
-    let selected = profiles.iter().copied().find(|m| m.name() == key).ok_or_else(|| {
+    let selected = profiles.iter().map(|p| p.0).find(|m| m.name() == key).ok_or_else(|| {
         let names: Vec<_> = MemoryStrategy::ALL.iter().map(|m| m.name()).collect();
         format!("invalid --memory `{key}` (expected {})", names.join("|"))
     })?;
@@ -499,7 +514,9 @@ mod tests {
     #[test]
     fn builtin_selection_uses_sealed_capabilities_and_rejects_drift() {
         let src = include_str!("prelude/mem.coil");
-        assert_eq!(builtin_profiles(src).unwrap(), MemoryStrategy::ALL);
+        let profiles = builtin_profiles(src).unwrap();
+        assert_eq!(profiles.iter().map(|p| p.0).collect::<Vec<_>>(), MemoryStrategy::ALL);
+        assert_eq!(bootstrap_memory_capabilities(MemoryStrategy::NoFree).values(), [false; 5]);
         for profile in MemoryStrategy::ALL {
             assert_eq!(builtin(profile.name()), Ok(profile));
         }
@@ -520,7 +537,7 @@ mod tests {
         let mut policies = Vec::new();
         for item in items {
             if let E::TypeClassImpl { class: "Strategy", args, methods, .. } = item.1.as_ref() {
-                let profile = policy(methods).unwrap();
+                let (profile, _) = policy(methods).unwrap();
                 assert_eq!(args[0].1.to_string(), profile.type_name());
                 policies.push(profile);
             }

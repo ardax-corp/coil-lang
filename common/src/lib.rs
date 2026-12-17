@@ -36,7 +36,7 @@ pub use ffi::*;
 pub use host::*;
 pub use interner::*;
 pub use lane::*;
-pub use memory::{MemoryOptions, MemoryStrategy, BOOTSTRAP_HOOKS, SLAB_HOOKS, SLAB_SYMBOLS, layout as memory_layout};
+pub use memory::{MemoryCapabilities, MemoryOptions, MemoryStrategy, BOOTSTRAP_HOOKS, SLAB_HOOKS, SLAB_SYMBOLS, layout as memory_layout};
 pub use package::*;
 pub use seekable_iter::*;
 pub use snapshot::*;

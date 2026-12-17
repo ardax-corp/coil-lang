@@ -42,6 +42,27 @@ pub enum MemoryStrategy {
     MarkSweep,
 }
 
+/// Constant results of the sealed Coil Strategy methods. This value is
+/// internal to a build. Existing archives still identify a profile by code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryCapabilities {
+    pub counts: bool,
+    pub counts_all: bool,
+    pub frees: bool,
+    pub collects: bool,
+    pub traces: bool,
+}
+
+impl MemoryCapabilities {
+    pub const fn from_values([counts, counts_all, frees, collects, traces]: [bool; 5]) -> Self {
+        Self { counts, counts_all, frees, collects, traces }
+    }
+
+    pub const fn values(self) -> [bool; 5] {
+        [self.counts, self.counts_all, self.frees, self.collects, self.traces]
+    }
+}
+
 impl MemoryStrategy {
     /// Every strategy, in the order of their archive codes.
     pub const ALL: [Self; 4] = [Self::Counting, Self::NoFree, Self::Arena, Self::MarkSweep];
@@ -98,6 +119,9 @@ impl MemoryStrategy {
         Self::ALL.into_iter().find(|m| m.code() == code)
     }
 
+    // Compatibility contract for existing images. Do not derive execution
+    // decisions from these predicates. The compiler checks Coil against
+    // them and passes the evaluated values to lowering and the runtime.
     /// Owners are counted: the compiler inserts count operations, and an
     /// object's last owner releases it (runs its `drop`, frees it).
     pub fn counts(self) -> bool {
