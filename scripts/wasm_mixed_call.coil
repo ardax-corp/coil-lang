@@ -1,0 +1,51 @@
+use gc::{collect, set_auto_collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+// A three-word return keeps its direct caller in MIR.
+#[inline(never)]
+fn split3(int n) -> (int, int, int) {
+    return (n, n + 1, n + 2);
+}
+
+#[inline(never)]
+fn probe(Item arg) -> int {
+    let kept = new Item(11, 2, 3, 4, 5);
+    let live = weak(kept);
+    let freed = if collect() > 0 { 1 } else { 0 };
+    let (x, y, z) = split3(arg.n);
+    let _ = println(format("%i %i %i %i", freed, kept.n, read(live), arg.n));
+    return arg.n + x + y + z;
+}
+
+#[allocator(MarkSweep)]
+fn main() {
+    let _ = set_auto_collect(false);
+    let owner = new Item(71, 2, 3, 4, 5);
+    let w = weak(owner);
+    let dead = expired(23);
+    let answer = probe(new Item(41, 2, 3, 4, 5));
+    let _ = println(format("%i %i %i %i", answer, read(w), owner.n, read(dead)));
+}
