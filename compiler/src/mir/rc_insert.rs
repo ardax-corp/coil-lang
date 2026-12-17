@@ -1159,10 +1159,10 @@ impl Pass {
         // An `int` word the frame only computes with is a number.
         let nums = used_as_numbers(func, returns_number);
         counted.retain(|v| !nums.contains(v));
-        // A word a number store writes is a number by its static type,
-        // wherever else the frame uses it, unless it merges an object word
-        // (a pair's low word: the Ok number one way, the error object
-        // another).
+        // A scalar store only proves its operand is numeric on that path.
+        // Keep a mixed pair payload counted both directly (MaybeObj)
+        // and through a phi: the Err arm can own an object even when the
+        // Ok arm stores a number.
         let stored: HashSet<ValueId> = func
             .blocks
             .iter()
@@ -1172,7 +1172,7 @@ impl Pass {
                 _ => None,
             })
             .collect();
-        counted.retain(|v| !stored.contains(v) || merges_object.contains(v));
+        counted.retain(|v| !stored.contains(v) || ty_of(func, *v) == MirTy::MaybeObj || merges_object.contains(v));
         // A barrier's dest is the object the op before it made, from the
         // safepoint on; a barrier with none names no object.
         let barriers = barrier_pairs(func);
