@@ -6211,3 +6211,20 @@ fn main() {{
         assert_eq!(reused != 0, !take_free.is_empty(), "{class} {engine}: {events:?}");
     }
 }
+
+/// The backend claims a finalizer at its call boundary. Keep both calls
+/// in the existing explicit-drop lifecycle case, even at high budgets.
+#[test]
+fn explicit_finalizer_calls_keep_their_claim_boundary() {
+    use compiler::OptLevel;
+    let src = include_str!("../../tests/memory/gc_finalizer_once_explicit_drop.coil");
+    for level in [OptLevel::None, OptLevel::Standard, OptLevel::Aggressive, OptLevel::Size, OptLevel::Basic] {
+        let mut pipeline = test_pipeline();
+        pipeline.set_opt_level(level);
+        let compiled = compile(&mut pipeline, src).expect("compile lifecycle case");
+        let drop = compiled.bodies.iter().find(|b| b.name.ends_with("Handle::drop"))
+            .and_then(|b| b.entry).expect("Handle::drop entry");
+        let calls = compiled.insts("main").filter(|i| matches!(i, MirInst::Call { target, .. } if *target == drop));
+        assert_eq!(calls.count(), 2, "{level:?}");
+    }
+}

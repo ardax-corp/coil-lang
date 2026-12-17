@@ -116,6 +116,11 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
     if !matches!(callee.kind, BodyKind::Function | BodyKind::Method | BodyKind::Lambda) {
         return Err("kind");
     }
+    // The call claims the finalizer before entering its body. A splice
+    // cannot perform that claim, including for a resolved method clone.
+    if callee.kind == BodyKind::Method && callee.params.len() == 1 && callee.name.ends_with("::drop") {
+        return Err("finalizer");
+    }
     // A Result-mode body's returns are explicit `Ok` / `Err` values.
     if callee.is_coro || callee.is_generic || !callee.captures.is_empty() || !callee.fn_key_sites.is_empty() {
         return Err("body");
@@ -1866,4 +1871,20 @@ fn exits_always(body: &HirBody, id: HirId) -> bool {
         HirKind::If { then, els: Some(els), .. } => exits_always(body, *then) && exits_always(body, *els),
         _ => false,
     }
+}
+
+#[test]
+fn lifecycle_methods_require_a_call_even_with_an_unlimited_budget() {
+    use crate::typechecking::infer::Checker;
+
+    // Compare equally small methods without executing a callback.
+    let ast = parser::Pratt::default().parse(
+        "class Item { pub id: int, } impl Item { fn drop() {} pub fn touch() {} }"
+    ).expect("parse");
+    let mut checker = Checker::new();
+    let _ = checker.check_program(&ast);
+    let module = super::build_module(&checker, &checker.typed_sidecar(), "", &ast);
+    let method = |name: &str| module.bodies.iter().find(|b| b.name == name).expect("method");
+    assert!(inlinable(method("Item::touch"), usize::MAX).is_ok());
+    assert_eq!(inlinable(method("Item::drop"), usize::MAX).unwrap_err(), "finalizer");
 }
