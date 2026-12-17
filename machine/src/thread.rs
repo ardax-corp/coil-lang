@@ -2113,6 +2113,86 @@ fn spawn_arg_from(heap: &Heap, v: Value, statics: bool) -> Result<SpawnArg, Thre
     Ok(SpawnArg::Value(encode_root(heap, v, statics)?))
 }
 
+/// Each eligible compiler fork argument can borrow its own transport count through
+/// decode and the entry call. Index by argument position, never address:
+/// aliases have independent tokens. Dropping the batch on an error or
+/// unwind releases each token through SharedWord, even if
+/// no argument has yet been retained. Other arguments follow the existing
+/// decode-all, then retain-all contract.
+#[derive(Default)]
+pub(crate) struct WorkerArgs {
+    values: Vec<Value>,
+    carried: [Option<SharedWord>; common::MAX_THREAD_SPAWN_ARGS],
+}
+
+impl WorkerArgs {
+    pub(crate) fn decode(heap: &mut Heap, args: Vec<SpawnArg>, fork: bool) -> Result<Self, ThreadErrorTag> {
+        let eligible = fork && args.len() <= common::MAX_THREAD_SPAWN_ARGS;
+        let mut batch = Self { values: Vec::with_capacity(args.len()), ..Self::default() };
+        for arg in args {
+            batch.push(heap, arg, eligible)?;
+        }
+        for (index, &value) in batch.values.iter().enumerate() {
+            if !batch.owns(index) {
+                heap.rc_retain(value);
+            }
+        }
+        Ok(batch)
+    }
+
+    fn push(&mut self, heap: &mut Heap, arg: SpawnArg, eligible: bool) -> Result<(), ThreadErrorTag> {
+        let value = match arg {
+            SpawnArg::Read(PortableValue::Shared(w)) if eligible && heap.carry_read_owner(w.0, true) => {
+                let value = Value::from(w.0);
+                self.carried[self.values.len()] = Some(w);
+                value
+            }
+            other => spawn_arg_to_value(heap, other)?,
+        };
+        self.values.push(value);
+        Ok(())
+    }
+
+    fn owns(&self, index: usize) -> bool {
+        self.carried.get(index).is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    // Consume the token once, at its position in ordinary release order.
+    // rc_drop still drains pending owners, including any repeated argument.
+    pub(crate) fn release(mut self, heap: &mut Heap) {
+        for (index, &value) in self.values.iter().enumerate() {
+            if let Some(word) = self.carried.get_mut(index).and_then(Option::take) {
+                heap.rc_drop(Value::from(word.into_raw()));
+            } else {
+                heap.rc_drop(value);
+            }
+        }
+    }
+}
+
+/// Install into a fresh worker static. Only a compiler fork's read
+/// argument names the very same object without a possible top copy.
+/// Consume the token at the store, with no fallible work in between.
+/// Otherwise keep the decode, deferred release and retain protocol.
+pub(crate) fn install_worker_static(heap: &mut Heap, slot: &mut Value, arg: SpawnArg) {
+    debug_assert_eq!(*slot, Value::default());
+    match arg {
+        SpawnArg::Read(PortableValue::Shared(w)) if heap.carry_read_owner(w.0, false) => {
+            *slot = Value::from(w.into_raw());
+        }
+        other => {
+            if let Ok(v) = spawn_arg_to_value(heap, other) {
+                heap.rc_retain(v);
+                *slot = v;
+            }
+        }
+    }
+}
+
 pub(crate) fn spawn_arg_to_value(heap: &mut Heap, arg: SpawnArg) -> Result<Value, ThreadErrorTag> {
     match arg {
         SpawnArg::Value(pv) => portable_to_arg(heap, pv),
@@ -3029,6 +3109,531 @@ mod tests {
     use super::*;
     use crate::memory::{Member, ObjFn};
     use std::time::Duration;
+
+    #[test]
+    fn fork_arguments_carry_each_alias_until_release_or_unwind() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let (s, _) = source.alloc(crate::memory::ObjString::from("read by chunks"), Object::String);
+        let value = Value::from(s.addr());
+        source.rc_retain(value);
+        let read = || SpawnArg::Read(value_to_portable(&source, value).unwrap());
+        let args = [read(), read(), read(), read(), read()];
+        let full = (0..common::MAX_THREAD_SPAWN_ARGS).map(|_| read()).collect();
+        source.rc_drop(value);
+        std::thread::spawn(move || {
+            let mut heap = Heap::default();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            let full = WorkerArgs::decode(&mut heap, full, true).unwrap();
+            assert!(full.carried.iter().all(Option::is_some));
+            let object = heap.rc_object(full.values()[0]).unwrap();
+            assert_eq!(object.rc_count(), (common::MAX_THREAD_SPAWN_ARGS + args.len()) as u32);
+            full.release(&mut heap);
+            assert_eq!(object.rc_count(), args.len() as u32);
+
+            let [cancel, unwind, first, second, last] = args;
+            let mut partial = WorkerArgs::default();
+            partial.push(&mut heap, cancel, true).unwrap();
+            assert!(partial.owns(0));
+            let string = heap.rc_object(partial.values()[0]).unwrap();
+            drop(partial); // cancelled before the remaining arguments arrived
+            assert_eq!(string.rc_count(), 4);
+
+            let batch = WorkerArgs::decode(&mut heap, vec![unwind], true).unwrap();
+            assert!(batch.owns(0));
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _batch = batch;
+                panic!("entry unwound");
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(string.rc_count(), 3);
+
+            // A repeated word still has one transport owner per position.
+            let scalar = SpawnArg::Value(PortableValue::Immediate(42));
+            let batch = WorkerArgs::decode(&mut heap, vec![scalar, first, second], true).unwrap();
+            assert!(!batch.owns(0) && batch.owns(1) && batch.owns(2));
+            assert_eq!(batch.values()[1], batch.values()[2]);
+            assert_eq!(string.rc_count(), 3, "neither alias acquired a duplicate count");
+            heap.rc_release_pending();
+            assert_eq!(string.rc_count(), 3);
+            batch.release(&mut heap);
+            assert_eq!(string.rc_count(), 1);
+
+            let batch = WorkerArgs::decode(&mut heap, vec![last], true).unwrap();
+            assert!(batch.owns(0), "the folded Coil plan carried the one eligible argument");
+            assert_eq!(string.rc_count(), 1, "no legacy retain");
+            heap.rc_release_pending();
+            assert_eq!(string.rc_count(), 1, "no legacy deferred release");
+            batch.release(&mut heap);
+        }).join().unwrap();
+        assert_eq!(source.live_object_count(), live + 1);
+        assert_eq!(source.drain_remote_frees(), 1);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
+    fn fork_strings_keep_distinct_tokens_through_admission_and_rollback() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let objects = ["left", "right"].map(|text| {
+            let (o, _) = source.alloc(crate::memory::ObjString::from(text), Object::String);
+            source.rc_retain(Value::from(o.addr()));
+            o
+        });
+        let pair = || objects.map(|o| SpawnArg::Read(value_to_portable(&source, Value::from(o.addr())).unwrap()));
+        let pairs = [pair(), pair(), pair(), pair()];
+        for o in objects {
+            source.rc_drop(Value::from(o.addr()));
+        }
+        std::thread::spawn(move || {
+            let mut heap = Heap::default();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            let [early, cancel, unwind, success] = pairs;
+            // Before destination publication the tokens use ordinary
+            // deferred decode. This control is outside the carry subset.
+            let batch = WorkerArgs::decode(&mut heap, early.into(), true).unwrap();
+            assert!(!batch.owns(0) && !batch.owns(1));
+            let left = heap.rc_object(batch.values()[0]).unwrap();
+            let right = heap.rc_object(batch.values()[1]).unwrap();
+            assert_ne!(left.addr(), right.addr());
+            let counts = || [left.rc_count(), right.rc_count()];
+            assert_eq!(counts(), [5, 5]);
+            batch.release(&mut heap);
+            assert_eq!(counts(), [3, 3]);
+
+            heap.publish_for_threads();
+            let mut partial = WorkerArgs::default();
+            for arg in cancel {
+                partial.push(&mut heap, arg, true).unwrap();
+            }
+            assert!(partial.owns(0) && partial.owns(1));
+            drop(partial);
+            assert_eq!(counts(), [2, 2]);
+
+            let batch = WorkerArgs::decode(&mut heap, unwind.into(), true).unwrap();
+            assert!(batch.owns(0) && batch.owns(1));
+            assert_eq!(counts(), [2, 2]);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _batch = batch;
+                panic!("fork unwound");
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(counts(), [1, 1]);
+
+            let batch = WorkerArgs::decode(&mut heap, success.into(), true).unwrap();
+            assert!(batch.owns(0) && batch.owns(1));
+            assert_eq!(counts(), [1, 1], "no legacy acquire");
+            heap.rc_release_pending();
+            assert_eq!(counts(), [1, 1], "no deferred transport owners");
+            batch.release(&mut heap);
+        }).join().unwrap();
+        assert_eq!(source.live_object_count(), live + 2);
+        assert_eq!(source.drain_remote_frees(), 2);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
+    fn fork_leaf_arrays_carry_each_count_and_retire_once() {
+        for data in [
+            ObjArray::from_bytes(vec![7, 9, 11]),
+            ObjArray::new(vec![Value::from(7i64), Value::from(9i64), Value::from(11i64)]).of_kind(common::WORD_SCALAR),
+        ] {
+            check_fork_leaf(data);
+        }
+    }
+
+    #[test]
+    fn fork_singles_carry_packed_floats_through_unwind_and_last_release() {
+        check_fork_leaf(ObjArray::from_singles(vec![7.5, -0.0, 11.25]));
+    }
+
+    fn check_fork_leaf(data: ObjArray) {
+        let singles = data.is_singles();
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let (leaf, _) = source.alloc(data, Object::Array);
+        let (words, _) = source.alloc(ObjArray::new(vec![Value::from(999i64)]), Object::Array);
+        let shared = Value::from(leaf.addr());
+        let plain = Value::from(words.addr());
+        source.rc_retain(shared);
+        source.rc_retain(plain);
+        let read = |v| SpawnArg::Read(value_to_portable(&source, v).unwrap());
+        let args = [read(shared), read(shared), read(shared), read(plain), read(shared)];
+        source.rc_drop(shared);
+        source.rc_drop(plain);
+        std::thread::spawn(move || {
+            let mut heap = Heap::default();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            let [cancel, unwind, first, control, second] = args;
+            let mut partial = WorkerArgs::default();
+            partial.push(&mut heap, cancel, true).unwrap();
+            assert!(partial.owns(0));
+            let object = heap.rc_object(partial.values()[0]).unwrap();
+            drop(partial);
+            assert_eq!(object.rc_count(), 3);
+            let entry = WorkerArgs::decode(&mut heap, vec![unwind], true).unwrap();
+            assert!(entry.owns(0));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _entry = entry;
+                panic!("fork unwound");
+            }));
+            assert!(result.is_err());
+            assert_eq!(object.rc_count(), 2);
+
+            let batch = WorkerArgs::decode(&mut heap, vec![first, control, second], true).unwrap();
+            assert!(batch.owns(0) && !batch.owns(1) && batch.owns(2));
+            let other = heap.rc_object(batch.values()[1]).unwrap();
+            assert_eq!((object.rc_count(), other.rc_count()), (2, 2));
+            heap.rc_release_pending();
+            assert_eq!((object.rc_count(), other.rc_count()), (2, 1));
+            let Object::Array(a) = heap.rc_object(batch.values()[2]).unwrap() else { unreachable!() };
+            if singles {
+                let values = a.as_ref().singles().unwrap();
+                assert_eq!([0, 1, 2].map(|i| values[i].to_bits()), [7.5f32, -0.0, 11.25].map(f32::to_bits));
+            } else {
+                assert_eq!([0, 1, 2].map(|i| a.as_ref().get(i).unwrap().as_int()), [7, 9, 11]);
+            }
+            batch.release(&mut heap);
+        }).join().unwrap();
+        assert_eq!(source.live_object_count(), live + 2);
+        assert_eq!(source.drain_remote_frees(), 2);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
+    fn fork_string_arrays_pin_repeated_edges_until_source_retirement() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let [s, t] = ["left", "right"].map(|text| {
+            let (o, _) = source.alloc(crate::memory::ObjString::from(text), Object::String);
+            Value::from(o.addr())
+        });
+        let [a, b] = [[s, s, t], [t, s, t]].map(|edges| {
+            let (o, _) = source.alloc(ObjArray::new(edges.into()).of_kind(common::WORD_POINTER), Object::Array);
+            let v = Value::from(o.addr());
+            source.rc_retain(v);
+            v
+        });
+        let pair = |v| [a, v].map(|x| SpawnArg::Read(value_to_portable(&source, x).unwrap()));
+        let jobs = [pair(b), pair(a), pair(b)];
+        source.rc_drop(a);
+        source.rc_drop(b);
+        let words = [a, b, s, t].map(|v| v.bits());
+        let result = std::thread::spawn(move || {
+            let mut heap = Heap::default();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            let counts = |h: &Heap| words.map(|v| h.rc_object(Value::from(v)).unwrap().rc_count());
+            let [cancel, unwind, success] = jobs;
+            let mut partial = WorkerArgs::default();
+            let [first, second] = cancel;
+            partial.push(&mut heap, first, true).unwrap();
+            assert!(partial.owns(0));
+            drop(partial);
+            drop(second);
+            assert_eq!(counts(&heap), [3, 1, 3, 3]);
+
+            let batch = WorkerArgs::decode(&mut heap, unwind.into(), true).unwrap();
+            assert!(batch.owns(0) && batch.owns(1));
+            assert_eq!(counts(&heap), [3, 1, 3, 3]);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _batch = batch;
+                panic!("fork unwound");
+            }));
+            assert!(unwound.is_err());
+            let batch = WorkerArgs::decode(&mut heap, success.into(), true).unwrap();
+            assert!(batch.owns(0) && batch.owns(1));
+            assert_eq!(counts(&heap), [1, 1, 3, 3]);
+            heap.rc_release_pending();
+            assert_eq!(counts(&heap), [1, 1, 3, 3]);
+            // Return a child independently of both argument tokens.
+            let Some(Object::Array(array)) = heap.rc_object(batch.values()[0]) else { unreachable!() };
+            let result = value_to_portable(&heap, array.as_ref().words().unwrap()[0]).unwrap();
+            assert_eq!(counts(&heap), [1, 1, 4, 3]);
+            batch.release(&mut heap);
+            result
+        }).join().unwrap();
+        assert_eq!(source.live_object_count(), live + 4);
+        assert_eq!(source.drain_remote_frees(), 3);
+        assert_eq!(source.drain_remote_frees(), 0);
+        let returned = portable_to_value(&mut source, result).unwrap();
+        assert_eq!(returned.bits(), s.bits());
+        source.rc_retain(returned);
+        source.rc_release_pending();
+        assert_eq!(source.rc_object(returned).unwrap().rc_count(), 1);
+        source.rc_drop(returned);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
+    fn fork_strings_from_two_heaps_keep_their_separate_retirement_routes() {
+        let mut origin = Heap::default();
+        origin.set_memory(common::MemoryStrategy::Counting);
+        origin.publish_for_threads();
+        let (foreign, _) = origin.alloc(crate::memory::ObjString::from("other heap"), Object::String);
+        let value = Value::from(foreign.addr());
+        origin.rc_retain(value);
+        let token = value_to_portable(&origin, value).unwrap();
+        origin.rc_drop(value);
+
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let (local, _) = source.alloc(crate::memory::ObjString::from("local"), Object::String);
+        let mut words = vec![Value::from(local.addr()); 7];
+        words.push(portable_to_value(&mut source, token).unwrap());
+        let (root, _) = source.alloc(ObjArray::new(words).of_kind(common::WORD_POINTER), Object::Array);
+        let v = Value::from(root.addr());
+        source.rc_retain(v);
+        source.rc_release_pending();
+        assert_eq!(foreign.rc_count(), 1);
+        let arg = SpawnArg::Read(value_to_portable(&source, v).unwrap());
+        source.rc_drop(v);
+        std::thread::spawn(move || {
+            let mut heap = Heap::default();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            let batch = WorkerArgs::decode(&mut heap, vec![arg], true).unwrap();
+            assert!(!batch.owns(0));
+            batch.release(&mut heap);
+        }).join().unwrap();
+        assert_eq!(origin.drain_remote_frees(), 0);
+        assert_eq!(source.drain_remote_frees(), 2);
+        assert_eq!(origin.drain_remote_frees(), 1);
+        assert_eq!(origin.drain_remote_frees(), 0);
+    }
+
+    #[test]
+    fn fork_string_admission_rechecks_the_last_slot_each_time() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let (s, _) = source.alloc(crate::memory::ObjString::from("shared"), Object::String);
+        let first = Value::from(s.addr());
+        let (array, _) = source.alloc(ObjArray::new(vec![first; 8]).of_kind(common::WORD_POINTER), Object::Array);
+        let v = Value::from(array.addr());
+        source.rc_retain(v);
+        let check = |source: &Heap, expected| {
+            let args = [v, v].map(|arg| SpawnArg::Read(value_to_portable(source, arg).unwrap()));
+            std::thread::spawn(move || {
+                let mut worker = Heap::default();
+                worker.set_memory(common::MemoryStrategy::Counting);
+                worker.publish_for_threads();
+                let batch = WorkerArgs::decode(&mut worker, args.into(), true).unwrap();
+                assert_eq!([batch.owns(0), batch.owns(1)], [expected; 2]);
+                batch.release(&mut worker);
+            }).join().unwrap();
+            assert_eq!(array.rc_count(), 1);
+        };
+        check(&source, true);
+        // A joined unique local can be written without a runtime Cow.
+        // Its old root mark is still set when the next job arrives.
+        let write = |source: &mut Heap, word| {
+            let before = source.rc_before(v);
+            source.array_at(v.bits()).unwrap().as_mut().set(7, word);
+            source.rc_after(before);
+            source.rc_release_pending();
+            assert!(array.is_xheap());
+        };
+        write(&mut source, Value::default());
+        check(&source, false);
+        assert_eq!(s.rc_count(), 7);
+        // A live string on the right heap still needs its own sharing
+        // evidence. Publishing that string separately changes admission.
+        let (other, _) = source.alloc(crate::memory::ObjString::from("new"), Object::String);
+        let next = Value::from(other.addr());
+        write(&mut source, next);
+        assert!(!other.is_xheap());
+        check(&source, false);
+        drop(share_root(&source, next).unwrap());
+        check(&source, true);
+        write(&mut source, first);
+        check(&source, true);
+        assert_eq!(s.rc_count(), 8);
+        source.rc_drop(v);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
+    fn fork_tagged_lanes_keep_their_decode_and_retain_contract() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let (child, _) = source.alloc(crate::memory::ObjString::from("shared payload"), Object::String);
+        let [a, b] = [3i64, 7].map(|n| {
+            let lanes = vec![Value::from(child.addr()), Value::from(1u64), Value::from(n), Value::from(0u64)];
+            let (root, _) = source.alloc(ObjArray::from_lanes(lanes, 2, 2), Object::Array);
+            let v = Value::from(root.addr());
+            source.rc_retain(v);
+            v
+        });
+        let args = [a, b, a].map(|v| SpawnArg::Read(value_to_portable(&source, v).unwrap()));
+        source.rc_drop(a);
+        source.rc_drop(b);
+        assert_eq!(child.rc_count(), 2);
+        std::thread::spawn(move || {
+            let mut heap = Heap::default();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            let batch = WorkerArgs::decode(&mut heap, args.into(), true).unwrap();
+            assert!(batch.carried.iter().all(Option::is_none));
+            let counts = |h: &Heap| batch.values().iter().map(|&v| h.rc_object(v).unwrap().rc_count()).collect::<Vec<_>>();
+            assert_eq!(counts(&heap), [4, 2, 4]);
+            heap.rc_release_pending();
+            assert_eq!(counts(&heap), [2, 1, 2]);
+            batch.release(&mut heap);
+        }).join().unwrap();
+        assert_eq!(source.drain_remote_frees(), 3);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
+    fn fork_words_decline_lanes_unknown_nested_and_long_arrays() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let (child, _) = source.alloc(crate::memory::ObjString::from("owned child"), Object::String);
+        let pointer = Value::from(child.addr());
+        let (inner, _) = source.alloc(ObjArray::new(vec![pointer]).of_kind(common::WORD_POINTER), Object::Array);
+        let arrays = [
+            ObjArray::new(vec![Value::from(3i64)]),
+            ObjArray::from_lanes(vec![Value::from(4i64), Value::from(5i64)], 2, 0),
+            ObjArray::from_lanes(vec![pointer, Value::from(1u64)], 2, 2),
+            ObjArray::new(vec![Value::from(inner.addr())]).of_kind(common::WORD_POINTER),
+            ObjArray::new(vec![pointer; 9]).of_kind(common::WORD_POINTER),
+            ObjArray::with_capacity(4),
+        ];
+        let args = arrays.map(|array| {
+            let (o, _) = source.alloc(array, Object::Array);
+            let value = Value::from(o.addr());
+            source.rc_retain(value);
+            let arg = SpawnArg::Read(value_to_portable(&source, value).unwrap());
+            source.rc_drop(value);
+            arg
+        });
+        assert_eq!(child.rc_count(), 11);
+        std::thread::spawn(move || {
+            let mut heap = Heap::default();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            let batch = WorkerArgs::decode(&mut heap, args.into(), true).unwrap();
+            assert!(batch.carried.iter().all(Option::is_none));
+            for &value in batch.values() {
+                assert_eq!(heap.rc_object(value).unwrap().rc_count(), 2);
+            }
+            batch.release(&mut heap);
+        }).join().unwrap();
+        assert_eq!(source.live_object_count(), live + 8);
+        assert_eq!(source.drain_remote_frees(), 8);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
+    fn fork_static_scalar_products_transfer_once_per_slot() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let values = [Value::from(7i64), Value::from(8i64), Value::from(9i64)];
+        let kinds = common::pack_word_kinds([common::WORD_SCALAR; 3]);
+        let (product, _) = source.alloc(ObjEnum::tuple(&values, kinds), Object::Enum);
+        let (unknown, _) = source.alloc(ObjEnum::tuple(&values, 0), Object::Enum);
+        let (variant, _) = source.alloc(ObjEnum::new(1, EnumPayload::from_slice(&values).with_kinds(kinds)), Object::Enum);
+        for o in [product, unknown, variant] {
+            source.rc_retain(Value::from(o.addr()));
+        }
+        let words = [product.addr(), product.addr(), unknown.addr(), variant.addr(), product.addr()];
+        let mut args = copy_statics_out(&source, &words, &[common::WORD_POINTER; 5], true);
+        drop(args.pop());
+        assert_eq!(product.rc_count(), 3);
+        for o in [product, unknown, variant] {
+            source.rc_drop(Value::from(o.addr()));
+        }
+        std::thread::spawn(move || {
+            let mut rt = crate::runtime::Runtime::new();
+            rt.statics = vec![Value::default(); 4];
+            let heap = rt.heap.owned_mut();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            for (slot, arg) in rt.statics.iter_mut().zip(args) {
+                install_worker_static(heap, slot, arg.unwrap());
+            }
+            let objects = std::array::from_fn::<_, 4, _>(|i| {
+                assert_eq!(rt.statics[i].bits(), words[i]);
+                heap.rc_object(rt.statics[i]).unwrap()
+            });
+            // Only the unknown tuple and ordinary variant defer a token.
+            assert_eq!(objects.map(|o| o.rc_count()), [2, 2, 2, 2]);
+            heap.rc_release_pending();
+            assert_eq!(objects.map(|o| o.rc_count()), [2, 2, 1, 1]);
+            let Object::Enum(gc) = objects[0] else { unreachable!() };
+            assert_eq!(gc.as_ref().elements(), &[Value::from(7i64), Value::from(8i64), Value::from(9i64)]);
+            rt.reset_isolate();
+        }).join().unwrap();
+        assert_eq!(source.drain_remote_frees(), 3);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
+    fn worker_statics_carry_each_read_string_and_retire_on_the_source_heap() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let (s, _) = source.alloc(crate::memory::ObjString::from("shared static"), Object::String);
+        let (a, _) = source.alloc(ObjArray::new(vec![Value::from(42i64)]), Object::Array);
+        source.rc_retain(Value::from(s.addr()));
+        source.rc_retain(Value::from(a.addr()));
+        let words = [s.addr(), s.addr(), a.addr(), s.addr()];
+        let mut args = copy_statics_out(&source, &words, &[common::WORD_POINTER; 4], true);
+        drop(args.pop()); // discarded before execution
+        assert_eq!(s.rc_count(), 3);
+        source.rc_drop(Value::from(s.addr()));
+        source.rc_drop(Value::from(a.addr()));
+        std::thread::spawn(move || {
+            let mut rt = crate::runtime::Runtime::new();
+            rt.statics = vec![Value::default(); 3];
+            let heap = rt.heap.owned_mut();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            for (slot, arg) in rt.statics.iter_mut().zip(args) {
+                install_worker_static(heap, slot, arg.unwrap());
+            }
+            assert_eq!(rt.statics[0].bits(), words[0]);
+            assert_eq!(rt.statics[1], rt.statics[0]);
+            assert_eq!(heap.rc_object(rt.statics[0]).unwrap().rc_count(), 2);
+            // The array still has a deferred transport owner.
+            let array = heap.rc_object(rt.statics[2]).unwrap();
+            assert_eq!(array.rc_count(), 2);
+            heap.rc_release_pending();
+            assert_eq!(array.rc_count(), 1);
+            assert_eq!(heap.rc_object(rt.statics[0]).unwrap().rc_count(), 2);
+            rt.reset_isolate();
+        }).join().unwrap();
+        assert_eq!(source.live_object_count(), live + 2);
+        assert_eq!(source.drain_remote_frees(), 2);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+    }
 
     /// A thread the program spawns has no cancel; a speculative job's
     /// cancel reaches the jobs it spawned, the ones it spawns after, and

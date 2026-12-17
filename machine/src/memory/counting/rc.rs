@@ -1938,6 +1938,77 @@ impl<'a> WordKinds<'a> {
 // The two low action bits acquire and retire. A carried owner needs neither.
 const TAGGED_TRANSFERS: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/tagged_transfers.bin"));
 
+impl Heap {
+    // The caller holds a SharedWord through installation. Check the
+    // destination's own resolution before allowing the transport owner
+    // to become the static or argument owner. Exclude handles and finalizers.
+    pub(crate) fn carry_read_owner(&self, word: u64, fork_argument: bool) -> bool {
+        if self.memory() != common::MemoryStrategy::Counting || !self.rc_frees() || !self.shares_objects() {
+            return false;
+        }
+        let Some(o) = self.rc_object(Value::from(word)) else {
+            return false;
+        };
+        if !o.is_xheap() || self.owns_slot(o.addr()) || !(1..COUNT_IMMORTAL - 1).contains(&o.rc_count()) {
+            return false;
+        }
+        match o {
+            Object::String(_) => {}
+            // Compiler forks also snapshot boxed static tuples. Their
+            // inline payload stays fixed while the incoming count is live.
+            Object::Enum(e) if !fork_argument && o.is_shared() && !o.is_pinned() => {
+                let tuple = e.as_ref();
+                let payload = &tuple.payload;
+                if !tuple.is_tuple() || tuple.type_id != 0 || !payload.is_inline()
+                    || !matches!(payload.len(), 3 | 4)
+                    || !(0..payload.len()).all(|i| common::packed_word_kind(payload.kinds(), i) == common::WORD_SCALAR)
+                {
+                    return false;
+                }
+            }
+            // A read-only compiler argument pins the array and its
+            // owned buffer. Check any child owners through that pin.
+            Object::Array(a) if fork_argument && o.is_shared() && !o.is_pinned() => {
+                let array = a.as_ref();
+                if !array.is_packed() && !array.is_singles() && !array.is_scalar_words()
+                    && !self.fork_string_edges(o.addr(), array)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        TaggedTransfer::steps(true, true, o.addr() == word) & 4 != 0
+    }
+
+    // The SharedWord pins the read-only argument during this check.
+    // A joined caller can write a unique local without a runtime Cow,
+    // so the root's old sharing mark says nothing about today's slots.
+    // Check every current edge before transferring the root count.
+    // The array itself continues to own each child occurrence.
+    fn fork_string_edges(&self, root: u64, array: &ObjArray) -> bool {
+        if array.elem_kind() != common::WORD_POINTER || array.holds_no_refs()
+            || array.lanes() != 1 || array.tag_mask() != 0
+        {
+            return false;
+        }
+        let Some(words) = array.words() else { return false };
+        // Bound directory lookups per argument, even on repeated reads.
+        if !(1..=8).contains(&words.len()) {
+            return false;
+        }
+        let Some(home) = crate::memory::published_owner(root) else { return false };
+        words.iter().all(|&word| {
+            if crate::memory::published_owner(word.bits()) != Some(home) {
+                return false;
+            }
+            matches!(self.rc_object(word), Some(child @ Object::String(_))
+                if child.addr() == word.bits() && child.is_xheap() && child.is_shared()
+                    && !child.is_pinned() && (1..COUNT_IMMORTAL - 1).contains(&child.rc_count()))
+        })
+    }
+}
+
 struct TaggedTransfer {
     acquire: Option<Object>,
     retire: Option<Object>,

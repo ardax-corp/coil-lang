@@ -1,0 +1,32 @@
+// A shared array owns every occurrence of its dynamic strings across fork and join.
+// @output 163840 327680 245760 81920
+use io::sync::print;
+use string::format;
+
+static let seed: int = 19;
+
+fn count_same([string; 4] left, [string; 4] right) -> int {
+    let sum = 0;
+    let i = 0;
+    while i < 327680 {
+        if left[i % 4] == right[i % 4] {
+            sum = sum + 1;
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let s = format("item %i", seed);
+    let t = format("other %i", seed);
+    let a = [s, s, t, t];
+    let b = [s, t, t, s];
+    let separate = count_same(a, b);
+    let repeated = count_same(a, a);
+    let saved = a;
+    a[0] = t;
+    let changed = count_same(a, saved);
+    let again = count_same(a, b);
+    let _ = print(format("%i %i %i %i", separate, repeated, changed, again));
+}

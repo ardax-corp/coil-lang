@@ -142,12 +142,8 @@ fn run_on(rt: &mut Runtime, job: Job) {
         // A job reads the spawner's statics, as on the runtime.
         rt.statics = vec![Value::default(); program.static_slot_count as usize];
         for (i, arg) in statics.into_iter().flatten().enumerate().take(rt.statics.len()) {
-            if let Some(arg) = arg
-                && let Ok(v) = crate::thread::spawn_arg_to_value(rt.heap.get_mut(), arg)
-            {
-                // The static owns its copy (reference counts).
-                rt.heap.get_mut().rc_retain(v);
-                rt.statics[i] = v;
+            if let Some(arg) = arg {
+                crate::thread::install_worker_static(rt.heap.get_mut(), &mut rt.statics[i], arg);
             }
         }
         let driver_program = DriverProgram {
@@ -184,20 +180,11 @@ fn run_on(rt: &mut Runtime, job: Job) {
                 }
                 return Ok(out);
             }
-            let mut child_args = Vec::with_capacity(args.len());
-            for a in args {
-                child_args.push(crate::thread::spawn_arg_to_value(d.rt.heap.get_mut(), a)?);
-            }
-            // Keep the job's arguments alive throughout the call.
-            for &a in &child_args {
-                d.rt.heap.get_mut().rc_retain(a);
-            }
-            let ret = d.call(entry as usize, &child_args).map_or_else(Value::default, |(lo, _)| Value::from(lo));
-            // The job's retains outlive the entry and its unwind pads.
-            // A Coil panic has no result, but still owes each argument.
-            for a in child_args {
-                d.rt.heap.get_mut().rc_drop(a);
-            }
+            let child_args = crate::thread::WorkerArgs::decode(d.rt.heap.get_mut(), args, speculative)?;
+            let ret = d.call(entry as usize, child_args.values()).map_or_else(Value::default, |(lo, _)| Value::from(lo));
+            // Release the job's counts after the call and all unwind pads,
+            // including on the language panic path.
+            child_args.release(d.rt.heap.get_mut());
             if d.panicked() {
                 panic_message = Some(d.take_panic_message());
                 return Err(ThreadErrorTag::Panicked);

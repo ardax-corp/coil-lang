@@ -4115,6 +4115,16 @@ impl ObjArray {
         }
     }
 
+    /// Positive proof of a fixed-width scalar word layout. A negative
+    /// reference hint alone would also admit empty or untyped storage.
+    #[inline]
+    pub(crate) fn is_scalar_words(&self) -> bool {
+        matches!(self.data, ArrayData::Words(_))
+            && self.stride == 1
+            && self.tag_mask == 0
+            && self.elem_kind == common::WORD_SCALAR
+    }
+
     /// True when elements are stored one byte each.
     #[inline]
     pub fn is_packed(&self) -> bool {

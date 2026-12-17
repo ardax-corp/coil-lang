@@ -295,6 +295,87 @@ each other's objects instead of copying them. In place so far:
   dropped heap gives its chunks and its directory levels back to a
   bounded stock the next heap takes from (`slab/reuse.rs`),
   instead of an unmap and a fresh map per job.
+- **Counting worker statics.** Each published `SharedWord` owns one
+  count, even when several slots name one object. A compiler fork can
+  install that count directly in a fresh read-only static. The worker
+  resolves the word on its published heap and checks for a counted
+  cross-heap string or an immutable boxed scalar tuple owned elsewhere.
+  For a tuple the published object must be shared and unpinned, have
+  the product tag and a zero finalizer key, and store three or four
+  words inline. Each word must carry an explicit `WORD_SCALAR` kind,
+  the same fact the slot visitor uses. No child owners or backing
+  buffers travel. Rebinding a static replaces its slot and leaves the
+  counted tuple intact. The ordinary two-int static uses two scalar
+  slots. A five-int tuple spills and keeps the decode and retain path.
+  A pure fork snapshots these statics even when its body never reads
+  them. This proof covers static installation only.
+  The build-folded Coil plan in
+  `machine/src/memory/counting/tagged_transfer.coil` chooses carry
+  when the incoming and installed owners name the same object. This
+  saves a retain and a deferred decrement per installed token. The
+  token stays live through lookup and is consumed at the store. A
+  cancelled job that never installs it drops the token as usual.
+  `Runtime::finish_isolate` releases each installed slot on teardown.
+  The last remote decrement still hands the slot to the owning heap
+  under the existing atomic and queue protocol. No raw address is
+  saved beyond its token's lifetime for later admission.
+  Other payloads and strategies keep their decode and retain rules.
+- **Counting fork arguments.** A compiler-generated speculative job
+  within the host argument limit may carry read-only strings, packed
+  bytes, packed single-precision arrays, scalar word arrays and
+  short arrays of counted string pointers with
+  one plan. Rust validates the slot and supplies the old and new owner
+  facts. Coil selects carry for the same object. Rust applies the
+  selected count operations. The job
+  queue transports an owning `SharedWord`. Its count keeps the slot
+  and its published heap alive through the directory lookup and
+  prevents reuse during the call.
+  This protocol has no separate numeric epoch. The receiving heap
+  resolves the exact slot, checks that it belongs elsewhere and
+  validates the marked object before borrowing it. An array must be
+  shared and unpinned. Packed bytes have `ArrayData::Bytes` storage.
+  Single-precision arrays require `ArrayData::Singles`, an owned
+  `RawBuf<f32>` with no pointer slots. The worker reads this storage
+  directly. It neither unpacks it nor transfers buffer ownership.
+  A scalar word array must have `ArrayData::Words` storage, stride one,
+  a zero tag mask and an explicit `WORD_SCALAR` stamp. This layout
+  occurs in both fixed arrays and vectors. An empty array or a hint
+  that no references have been seen cannot establish the stamp.
+  These three storage formats have no child references.
+  A fourth case admits one to eight plain `WORD_POINTER` words with
+  stride one, no tag mask and traced references. The limit bounds
+  repeated directory lookups per argument. Every word must resolve
+  exactly to a live, unsaturated, unpinned string marked shared and
+  cross-heap on the array's published heap. The compiler supplies the
+  read-only argument contract. The worker checks each current slot
+  under the argument token. A joined caller can write a unique local
+  without a runtime copy-on-write check, leaving its root marked.
+  That mark alone cannot certify the new children. Each slot
+  owns its child even when several slots name the same string. The
+  token keeps that immutable array alive after the sender drops its
+  frame. Only the root count travels. A last remote drop queues the
+  array at home, where retirement releases each child occurrence.
+  The worker borrows the counted array. It never takes a raw buffer
+  or changes the pool responsible for freeing it. A later caller write
+  follows ordinary copy-on-write rules.
+  `WorkerArgs` keeps one token per carried argument index and exposes
+  the values to the entry only after all decoding and retains succeed.
+  Cancellation before entry, partial decode and unwind drop each token.
+  Normal completion consumes each at its index in the release loop,
+  preserving pending-release drains. Aliased arguments each arrive
+  with their own count, so no token is deduplicated. Unpublished
+  destinations and unsupported shapes keep the existing decode and
+  retain protocol. Ordinary channel messages have no compiler fork
+  argument contract.
+
+  | Outside the fork policy | Missing transfer evidence or decision | Required host work |
+  | --- | --- | --- |
+  | Other pointer arrays | Unknown words, constants, mixed homes, deeper graphs and finalizers lack this direct leaf proof. Larger arrays exceed the scan budget. | Trace and count actual owned slots, route last releases home. |
+  | Tagged lanes | A tracer can identify active owners from the stride, mask and tag. Carry would also need proof that the exact layout remains stable through entry and all reads, including any conversion to boxed words. | Preserve lane selection and count changes during representation conversion. |
+  | Mutable spawns | Determine which owner survives after a possible top-level copy in `portable_to_arg`. | Enforce copy-on-write and keep the original alive across decoding. |
+  | Adopted results | `hand_over` chooses whole-heap adoption or sharing after checking eligibility. | Check heap isolation, take the completed heap once under lock, absorb it and account for the result. |
+  | Foreign callbacks | Callback statics lack the compiler's read-only fork guarantee. A carry needs an explicit lifetime through callback return and cancellation. | Preserve ABI, synchronized registration and callback lifetime. |
+
 - **Heaps that outlive their thread** (`machine/src/memory/orphans.rs`).
   Each heap id counts its marked objects that are alive. A job whose heap
   still has some when it ends leaves it as an orphan; what other threads
