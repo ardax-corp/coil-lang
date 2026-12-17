@@ -1002,6 +1002,40 @@ impl Heap {
         n
     }
 
+    /// The array has passed release_action. Combine decrements for a
+    /// uniform run of local pointer words, excluding the last owner.
+    #[inline(never)]
+    fn retire_vector_prefix(&self, array: Gc<ObjArray>) -> usize {
+        unsafe extern "C" {
+            fn coil_bootstrap_rc_vector_release(ctx: *const u64, owners: u64, edges: u64) -> u64;
+        }
+        let obj = Object::Array(array);
+        let a = array.as_ref();
+        let Some(words) = a.words() else { return 0 };
+        let n = words.len();
+        if a.elem_kind() != common::WORD_POINTER || n < 2 || !self.rc_frees()
+            || self.counting.resources_only || obj.rc_count() != 0
+            || obj.is_xheap() || obj.is_traced() || obj.is_pinned() || obj.is_weak_target()
+            || !self.slab.contains_slot(obj.addr()) || words[0] != words[n - 1]
+        {
+            return 0;
+        }
+        let Some(child) = TaggedTransfer::word_owner(self, words[0]) else { return 0 };
+        let owners = child.rc_count();
+        if n > owners as usize || !words[1..].iter().all(|&v| v == words[0]) {
+            return 0;
+        }
+        // SAFETY: the private no-alloc plan receives only scalar counts.
+        let take = unsafe { coil_bootstrap_rc_vector_release(std::ptr::null(), owners.into(), n as u64) };
+        if take == 0 || take > n as u64 || take >= u64::from(owners) {
+            return 0;
+        }
+        // No poll or callback between the snapshot and this local count
+        // update. The ordinary loop handles the entire remaining suffix.
+        child.rc_set_count(owners - take as u32);
+        take as usize
+    }
+
     /// Release the elements of array `obj`, which is being freed: an
     /// element that reaches zero and names nothing is freed on the spot,
     /// any other goes on `stack`. So a large array of leaves is released
@@ -1013,6 +1047,11 @@ impl Heap {
             return 0;
         }
         let Some(words) = a.as_ref().gc_words() else { return 0 };
+        let words = if kind == common::WORD_POINTER && words.len() >= 2 && words[0] == words[1] {
+            &words[self.retire_vector_prefix(a)..]
+        } else {
+            words
+        };
         let (ptr, len) = (words.as_ptr(), words.len());
         // Pointer words: a young inline string at its last owner frees
         // without the general tests.
@@ -2072,6 +2111,63 @@ mod tests {
         heap.rc_drop(dst);
         assert_eq!(s.rc_count(), 1);
         heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn vector_release_accounts_for_the_buffer_and_preserves_last_owner_cleanup() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        for held in [true, false] {
+            let before = heap.size();
+            let (child, _) = heap.alloc(ObjString::from("kept"), Object::String);
+            if held {
+                child.rc_inc();
+            }
+            let charge = heap.size();
+            let word = Value::from(child.addr() | 1);
+            let values = ObjArray::new(vec![word; 257]).of_kind(common::WORD_POINTER);
+            let (parent, _) = heap.alloc(values, Object::Array);
+            parent.rc_inc();
+            assert_eq!(child.rc_count(), 257 + u32::from(held));
+            assert_eq!(heap.rc_drop(Value::from(parent.addr())), if held { 1 } else { 2 });
+            if held {
+                assert_eq!(child.rc_count(), 1);
+                assert_eq!(heap.size(), charge);
+                heap.rc_drop(Value::from(child.addr()));
+            }
+            assert_eq!(heap.size(), before);
+            assert_eq!(heap.live_object_count(), 0);
+            assert!(heap.counting.stack.is_empty() && heap.counting.pending.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn vector_release_declines_mixed_and_shared_edges_without_touching_counts() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (left, _) = heap.alloc(ObjString::from("left"), Object::String);
+        let (right, _) = heap.alloc(ObjString::from("right"), Object::String);
+        left.rc_inc();
+        right.rc_inc();
+        for shared in [false, true] {
+            let mut words = vec![Value::from(left.addr()); 17];
+            if shared {
+                heap.publish_for_threads();
+                left.set_xheap();
+                heap.xlive_add(1);
+            } else {
+                words[8] = Value::from(right.addr());
+            }
+            let (parent, array) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_POINTER), Object::Array);
+            let counts = (left.rc_count(), right.rc_count());
+            assert_eq!(heap.retire_vector_prefix(array), 0);
+            assert_eq!((left.rc_count(), right.rc_count()), counts);
+            assert_eq!(heap.rc_release(parent), 1);
+            assert_eq!((left.rc_count(), right.rc_count()), (1, 1));
+        }
+        heap.rc_drop(Value::from(left.addr()));
+        heap.rc_drop(Value::from(right.addr()));
         assert_eq!(heap.live_object_count(), 0);
     }
 

@@ -9,6 +9,9 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
     common::SLAB_HOOKS.into_iter().chain(common::BOOTSTRAP_HOOKS)
 }
 
+// Shared by the native linker and the wasm function and symbol lists.
+const PRIVATE_PLANS: [&str; 2] = ["spill_plan", "vector_release"];
+
 fn main() {
     tagged_transfers();
     park_transfers();
@@ -23,7 +26,7 @@ fn main() {
         .spawn(|| {
             native_mir::start_native_capture();
             let mut pipeline = compiler::Pipeline::new();
-            // Keep both private spill planning and the shared slab helpers
+            // Keep both private release planning and the shared slab helpers
             // in the build-time capture. User programs do not carry them.
             pipeline.set_keep_fns_in(Some(std::sync::Arc::new(|path: &str| {
                 path == "<coil>/mem_slab.coil" || path.ends_with("<input>.coil")
@@ -47,18 +50,24 @@ fn main() {
             f
         })
         .collect();
-    let plan = bodies.iter().find(|b| b.name == "spill_plan" || b.name.ends_with("::spill_plan"))
-        .expect("missing Counting spill planner");
-    assert_eq!(plan.mir.params.len(), 2);
+    let plans = PRIVATE_PLANS.map(|name| {
+        let suffix = format!("::{name}");
+        let f = bodies.iter().find(|b| b.name == name || b.name.ends_with(&suffix))
+            .unwrap_or_else(|| panic!("missing Counting planner {name}"));
+        assert_eq!(f.mir.params.len(), 2);
+        &f.mir
+    });
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32" {
-        bootstrap_wasm::emit(&hooks, &plan.mir, &out);
+        bootstrap_wasm::emit(&hooks, &plans, &out);
     } else {
         let mut m = bootstrap_native::module(&std::env::var("TARGET").unwrap());
         for f in hooks {
             bootstrap_native::emit(&mut m, f, f.name.strip_prefix("mem_slab::").unwrap());
         }
-        bootstrap_native::emit(&mut m, &plan.mir, "rc_spill_plan");
+        for (name, plan) in PRIVATE_PLANS.into_iter().zip(plans) {
+            bootstrap_native::emit(&mut m, plan, &format!("rc_{name}"));
+        }
         bootstrap_native::finish(m, &out);
     }
 }
