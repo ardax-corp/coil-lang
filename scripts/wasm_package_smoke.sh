@@ -91,6 +91,13 @@ for mode in interp compiled; do
     [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm") == $'0 11 23\n0 11 42 27\n53 1 0 0' ]]
   fi
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "$retained" ]]
+  if [[ $mode == interp ]]; then
+    # At -O0 main releases the completed generator before collecting.
+    COIL_WASM_CODEGEN=0 "$coil" package --memory gc -O0 --fold-calls off \
+      --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+      -o "$out.unopt.wasm" "$root/scripts/wasm_yield_roots.coil"
+    [[ $(node_run "$out.unopt.wasm") == "$actual" ]]
+  fi
   echo "ok   yield ($mode)"
 
 

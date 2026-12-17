@@ -2441,10 +2441,8 @@ impl GcHost for Driver<'_> {
         {
             return None;
         }
-        // A cleanup registration is sticky. Permit it only for the
-        // single generator accounted for here. Never run a close to
-        // obtain a snapshot or treat a counted mask as a tracing map.
-        let mut registered = false;
+        // Never run a close to obtain a snapshot or treat a counted
+        // mask as a tracing map.
         let mut coros = rt.heap.objects().filter_map(|o| match o {
             crate::memory::Object::Coroutine(gc) => Some(gc),
             _ => None,
@@ -2456,7 +2454,7 @@ impl GcHost for Driver<'_> {
             {
                 return None;
             }
-            registered = c.closeable;
+            if c.closeable != rt.closeables { return None }
             match c.state {
                 crate::memory::CoroState::Suspended => {
                     let fiber = c.native.as_ref()?;
@@ -2467,8 +2465,13 @@ impl GcHost for Driver<'_> {
                 crate::memory::CoroState::Done if c.native.is_none() && c.frame == (0, 0) => {}
                 _ => return None,
             }
+        } else if rt.closeables && frames.is_none() {
+            // The flag records past registrations, even after the last
+            // coroutine was freed. Only a fully interpreted activation
+            // can use this empty census after a generator has run.
+            return None;
         }
-        (registered == rt.closeables).then_some(words)
+        Some(words)
     }
 
     /// The generators whose fibers run now; the Runtime's roots are the

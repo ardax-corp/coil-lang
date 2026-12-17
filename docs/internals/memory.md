@@ -254,7 +254,8 @@ requires the generator address in the active words and checks the entry,
 parked state and published home view. Both owners together must fit the
 eight-frame and 512-word bounds. The snapshot expires before resume, close
 or abandonment. A finished generator must have no continuation or home view.
-The counted cleanup registration can remain armed throughout.
+The runtime flags past cleanup registrations even after the generator has
+been released. The interpreter may then use a verified empty coroutine census.
 
 Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
 depth or word count, and missing publications retain everything. Automatic
