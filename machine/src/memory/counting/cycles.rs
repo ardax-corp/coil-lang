@@ -28,11 +28,27 @@ struct Row {
 }
 const _: () = assert!(size_of::<Row>() == 32);
 
+// cycle_pass outputs. A deferred seed (2) protects its descendants.
+// A cleanup candidate (4) enters the dead batch but prevents direct free.
+const CLEANUP: u64 = 4;
+
+impl Row {
+    fn retained(&self) -> bool {
+        matches!(self.live, 1 | 2)
+    }
+}
+
+pub(super) struct CycleBatch {
+    pub(super) garbage: Vec<Object>,
+    pub(super) cleanup_clear: bool,
+}
+
 // Only an exact initial Roots command opts into whole-set classification.
 const ROOTS: u64 = 5;
 
 #[derive(Default)]
 struct Candidates {
+    cleanup_clear: bool,
     index: HashMap<u64, usize>,
     objects: Vec<Object>,
     rows: Vec<Row>,
@@ -155,6 +171,77 @@ impl Candidates {
         }
     }
 
+    // The old pass reads the three span words, visits no rows and returns
+    // zero. Do not send a new row format to an old archive or cached body.
+    fn dispositions(pass: crate::native::SlabFn) -> bool {
+        let empty = [0u64; 3];
+        // SAFETY: count zero describes three empty spans.
+        unsafe { pass.call(std::ptr::null(), empty.as_ptr() as u64, 0) == 0x4359 }
+    }
+
+    // Retain host root/frontier facts across the call. Reuse the queue for
+    // an independent certificate check, including duplicate incoming edges.
+    fn classify_stock(&mut self, heap: &Heap, pass: crate::native::SlabFn, mut queue: Vec<u64>) {
+        let seeds: Vec<u8> = self.rows.iter().map(|r| r.live as u8).collect();
+        for (row, &o) in self.rows.iter_mut().zip(&self.objects) {
+            row.live |= (u64::from(o.kind()) << 8)
+                | (u64::from(o.is_pinned()) << 2)
+                | (u64::from(o.is_xheap()) << 3)
+                | (u64::from(Heap::cycle_closes(o)) << 4)
+                | (u64::from(heap.pending_drop(o)) << 5);
+        }
+        let graph = [self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
+        // SAFETY: discovery assigned all ranges and indices. Mark before
+        // enqueue bounds the queue by its reserved capacity. No callback
+        // or mutation of object storage intervenes in this stopped epoch.
+        let kept = unsafe { pass.call(std::ptr::null(), graph.as_ptr() as u64, self.rows.len() as u64) };
+        queue.resize(self.rows.len(), 0);
+        if !self.valid_partition(heap, &seeds, kept, &mut queue) {
+            self.retain_batch();
+            return;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut reference = self.rows.clone();
+            for ((row, &o), &seed) in reference.iter_mut().zip(&self.objects).zip(&seeds) {
+                row.trial = i64::from(o.rc_count());
+                row.live = u64::from(seed != 0 || !Heap::cycle_freeable(o));
+            }
+            Self::fallback(&mut reference, &self.edges);
+            for (expected, actual) in reference.iter().zip(&self.rows) {
+                assert_eq!(expected.live != 0, actual.retained());
+            }
+        }
+        self.cleanup_clear = !self.rows.iter().any(|row| row.live == CLEANUP);
+    }
+
+    fn valid_partition(&self, heap: &Heap, seeds: &[u8], kept: u64, incoming: &mut [u64]) -> bool {
+        let mut retained = 0;
+        for row in &self.rows {
+            if row.retained() {
+                retained += 1;
+            } else if !matches!(row.live, 0 | CLEANUP) {
+                return false;
+            }
+            for &child in &self.edges[row.first as usize..row.end as usize] {
+                let i = child as usize;
+                if row.retained() && !self.rows[i].retained() {
+                    return false;
+                }
+                incoming[i] += 1;
+            }
+        }
+        retained == kept && self.rows.iter().enumerate().all(|(i, row)| {
+            if row.retained() {
+                return true;
+            }
+            let o = self.objects[i];
+            seeds[i] == 0 && Heap::cycle_freeable(o) && heap.slab.contains_slot(o.addr())
+                && u64::from(o.rc_count()) == incoming[i]
+                && (row.live == CLEANUP) == (Heap::cycle_closes(o) || heap.pending_drop(o))
+        })
+    }
+
     fn classify(&mut self, heap: &Heap, work: Vec<[u64; 2]>) {
         let strategy = heap.slab_code().map(|code| code.strategy()).unwrap_or_default();
         let pass = strategy.cycle_pass
@@ -176,6 +263,14 @@ impl Candidates {
             // stock entry can return the reserved word -1.
             unsafe { keep.call(std::ptr::null(), 0, 0) != u64::MAX }
         });
+        if walk.is_none() && keep.is_none() && Self::dispositions(pass) {
+            self.classify_stock(heap, pass, queue);
+            return;
+        }
+        // Legacy archives and external classifiers require Boolean seeds.
+        for (row, &o) in self.rows.iter_mut().zip(&self.objects) {
+            row.live = u64::from(row.live != 0 || !Heap::cycle_freeable(o));
+        }
         if classify && strategy.cycle_incoming.is_none() {
             self.retain_batch();
             return;
@@ -365,9 +460,14 @@ impl Heap {
     /// `roots` are the addresses the runtime holds without a count; they
     /// and what they reach are live. Empty unless counts are kept and live
     /// and no collection is under way.
+    #[cfg(test)]
     pub(crate) fn cycle_garbage(&self, roots: &[u64]) -> Vec<Object> {
+        self.cycle_batch(roots).garbage
+    }
+
+    pub(super) fn cycle_batch(&self, roots: &[u64]) -> CycleBatch {
         if !self.rc_counts_live() || self.counting.cyclic_types.is_empty() {
-            return Vec::new();
+            return CycleBatch { garbage: Vec::new(), cleanup_clear: false };
         }
         let mut graph = Candidates::default();
         let (mut work, mut kids) = (Vec::new(), Vec::new());
@@ -384,7 +484,7 @@ impl Heap {
                 let i = index as usize;
                 let o = graph.objects[i];
                 let frontier = self.options.max_depth != 0 && depth >= self.options.max_depth;
-                graph.rows[i].live = u64::from(frontier || !Self::cycle_freeable(o));
+                graph.rows[i].live = u64::from(frontier) << 1;
                 if frontier {
                     // Its outgoing counts stay intact. Retain the targets
                     // explicitly too, including those discovered later.
@@ -413,13 +513,13 @@ impl Heap {
             }
         }
         if graph.rows.is_empty() {
-            return Vec::new();
+            return CycleBatch { garbage: Vec::new(), cleanup_clear: false };
         }
         // Uncounted roots can sit outside the candidate set. Seed their
         // immediate candidate children, just as for a truncated walk.
         for o in roots.iter().filter_map(|&addr| self.find_object_by_addr(addr)) {
             if let Some(&i) = graph.index.get(&o.addr()) {
-                graph.rows[i].live = 1;
+                graph.rows[i].live |= 1;
             } else {
                 boundary.push(o);
             }
@@ -429,7 +529,7 @@ impl Heap {
             self.rc_children(o, &mut kids);
             for k in &kids {
                 if let Some(&j) = graph.index.get(&k.addr()) {
-                    graph.rows[j].live = 1;
+                    graph.rows[j].live |= 1;
                 }
             }
         }
@@ -439,12 +539,12 @@ impl Heap {
         graph.index = HashMap::new();
         graph.classify(self, work);
         let mut garbage: Vec<Object> = graph.objects.into_iter().zip(graph.rows)
-            .filter_map(|(o, row)| (row.live == 0).then_some(o)).collect();
+            .filter_map(|(o, row)| (!row.retained()).then_some(o)).collect();
         garbage.sort_unstable_by_key(|o| o.addr());
-        garbage
+        CycleBatch { garbage, cleanup_clear: graph.cleanup_clear }
     }
 
-    /// Free `garbage` ([`Self::cycle_garbage`]): the words its objects hold
+    /// Free `garbage` ([`Self::cycle_batch`]): the words its objects hold
     /// on objects outside it are released, then they go. Returns how many
     /// objects that freed, cascades included.
     pub(crate) fn free_cycles(&mut self, garbage: &[Object]) -> usize {
@@ -527,5 +627,63 @@ mod classification_tests {
         assert_eq!(graph.rows[2].live, 0);
         assert!(graph.accept_closed_set(&[done, done, done]));
         assert_eq!(graph.rows[2].live, 1);
+    }
+
+    #[test]
+    fn stock_disposition_protects_published_pinned_and_rooted_graphs() {
+        use super::*;
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        heap.publish_for_threads();
+        heap.register_cyclic_type(5);
+        let index = common::type_kinds_index(5);
+        let mut kinds: Vec<Box<[u8]>> = vec![Box::new([]); index + 1];
+        kinds[index] = Box::new([common::WORD_POINTER]);
+        heap.set_class_word_kinds(std::sync::Arc::new(kinds));
+        let (a, first) = heap.alloc(ObjInstance::with_slots(5, vec![Value::default()]), Object::Instance);
+        let (b, _) = heap.alloc(ObjInstance::with_slots(5, vec![Value::from(a.addr())]), Object::Instance);
+        first.payload_mut().set_slot(0, Value::from(b.addr()));
+        b.rc_inc();
+        let pass = crate::native::SlabFn::Native(crate::native::bootstrap::cycle_pass);
+        assert!(Candidates::dispositions(pass));
+        assert!(heap.cycle_batch(&[a.addr()]).garbage.is_empty());
+        a.set_pinned(true);
+        assert!(heap.cycle_batch(&[]).garbage.is_empty());
+        a.set_pinned(false);
+        a.set_xheap();
+        heap.xlive_add(1);
+        assert!(heap.cycle_batch(&[]).garbage.is_empty());
+        a.clear_xheap();
+        heap.slab.xlive_sub();
+        let batch = heap.cycle_batch(&[]);
+        assert!(batch.cleanup_clear);
+        assert_eq!(batch.garbage.len(), 2);
+        heap.register_finalizer_type(5);
+        let pending = heap.cycle_batch(&[]);
+        assert!(!pending.cleanup_clear);
+        assert_eq!(pending.garbage.len(), 2);
+        assert!(a.claim_finalizer() && b.claim_finalizer());
+        let after = heap.cycle_batch(&[]);
+        assert!(after.cleanup_clear);
+        assert_eq!(heap.free_cycles(&after.garbage), 2);
+    }
+
+    #[test]
+    fn stock_partition_checks_all_owners_before_release() {
+        use super::*;
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (obj, _) = heap.alloc(ObjInstance::with_slots(7, vec![]), Object::Instance);
+        obj.rc_inc();
+        let mut graph = Candidates::default();
+        graph.insert(obj, 1);
+        // This frame owns the only count, so the proposal cannot release it.
+        assert!(!graph.valid_partition(&heap, &[0], 0, &mut [0]));
+        graph.rows[0].live = 1;
+        assert!(graph.valid_partition(&heap, &[1], 1, &mut [0]));
+        graph.rows[0].live = 3;
+        assert!(!graph.valid_partition(&heap, &[0], 0, &mut [0]));
+        assert_eq!(obj.rc_count(), 1);
+        assert_eq!(heap.rc_drop(Value::from(obj.addr())), 1);
     }
 }

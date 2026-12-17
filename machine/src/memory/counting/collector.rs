@@ -5,7 +5,7 @@
 use crate::collect::{GcHost, for_each_root};
 
 /// The counting strategy's collection: free the garbage cycles counts
-/// cannot ([`crate::memory::Heap::cycle_garbage`],
+/// cannot ([`crate::memory::Heap::cycle_batch`],
 /// reference-count plan step 9). Their `drop`s run first, the objects owned
 /// meanwhile; a cycle a `drop` let go of is then freed by its counts, and
 /// what is left by a second pass.
@@ -20,8 +20,13 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
     for pass in 0..2 {
         let mut roots = Vec::new();
         for_each_root(h, &mut |addr, _| roots.push(addr));
-        let garbage = h.rt().heap.cycle_garbage(&roots);
+        let batch = h.rt().heap.cycle_batch(&roots);
+        let garbage = batch.garbage;
         if garbage.is_empty() {
+            return;
+        }
+        if batch.cleanup_clear {
+            h.rt_mut().heap.free_cycles(&garbage);
             return;
         }
         // A zero action needs no cleanup, one closes a generator,
