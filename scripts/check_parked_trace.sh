@@ -46,3 +46,16 @@ grep -qx 'kept 0 0' "$tmp/out"
 grep -Eq '^coil roots: gc incomplete source=snapshot .* retain-all$' "$tmp/err"
 if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
 echo "blocked task traced and ready task retains all"
+args[0]=scripts/trace_parked_set.coil
+set_check() {
+    "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -Eq '^set [1-9][0-9]* 0 [1-9][0-9]* [1-9][0-9]* 0$' "$tmp/out"
+    test "$(grep -Ec '^coil roots: gc parked-mir frames=2 words=[1-9][0-9]*$' "$tmp/err")" = 3
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=2 .*parity=ok$' "$tmp/err")" = 3
+    test "$(grep -cx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err")" = 2
+}
+set_check "$coil" --mir "${args[@]}"
+set_check "$coil" --mir -O0 "${args[@]}"
+"$coil" compile "${args[@]}" -o "$tmp/set.ccoil"
+set_check "$coil" run --mir --no-build-cache "$tmp/set.ccoil"
+echo "two blocked tasks survive independent and shared-condition re-parking"
