@@ -908,6 +908,42 @@ fn cancel_pairs(func: &mut MirFunc, homes: &HashMap<ValueId, u16>) -> usize {
     removed
 }
 
+/// The compiler folds the embedded Coil policy once, before emitting count
+/// operations. The resulting program contains only the existing MIR ops.
+struct FrameTransfers {
+    carry: [bool; 8],
+}
+
+impl FrameTransfers {
+    fn get() -> &'static Self {
+        static TABLE: std::sync::OnceLock<FrameTransfers> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| Self {
+            carry: std::array::from_fn(|i| {
+                let owned = i as i64 & 1;
+                let last = (i >> 1) as i64 & 1;
+                let taken = (i >> 2) as i64;
+                let facts = [("OWNED", owned), ("LAST", last), ("TAKEN", taken)];
+                let plan = crate::bootstrap_int_constant(include_str!("frame_transfer.coil"), &facts, "PLAN")
+                    .expect("fold frame owner transition");
+                // Exactly one owner must arrive. Never move a borrow, a
+                // live source or an owner already sent through this edge.
+                assert!(matches!(plan, 1 | 2));
+                assert!(plan != 2 || (owned == 1 && last == 1 && taken == 0));
+                plan == 2
+            }),
+        })
+    }
+
+    /// For a word requiring one owner, return the root to move, or None
+    /// to acquire. The caller records a move only when committing the edge.
+    fn carried(&self, root: Option<ValueId>, last: impl FnOnce(ValueId) -> bool, moved: &HashSet<ValueId>) -> Option<ValueId> {
+        let key = usize::from(root.is_some())
+            | (usize::from(root.is_some_and(last)) << 1)
+            | (usize::from(root.is_some_and(|r| moved.contains(&r))) << 2);
+        root.filter(|_| self.carry[key])
+    }
+}
+
 struct Pass {
     /// Each counted value's root (itself for a root).
     base: HashMap<ValueId, ValueId>,
@@ -1465,6 +1501,7 @@ impl Pass {
         if self.base.is_empty() {
             return (0, HashMap::new());
         }
+        let transfers = FrameTransfers::get();
         let live_in = self.live_in(func);
         // `COIL_RC_UNWIND=0`: no homes (an unwound frame leaks what it owned).
     let homes = if unwinds && unwind_homes_on() { self.unwind_roots(func, &live_in) } else { HashMap::new() };
@@ -1571,9 +1608,11 @@ impl Pass {
                         if !mask.get(k).copied().unwrap_or(false) {
                             continue;
                         }
-                        match self.owned(a) {
-                            Some(r) if !live_after[ii].contains(&r) && moved.insert(r) => {}
-                            _ => {
+                        match transfers.carried(self.owned(a), |r| !live_after[ii].contains(&r), &moved) {
+                            Some(r) => {
+                                moved.insert(r);
+                            }
+                            None => {
                                 before[bi].entry(ii).or_default().push(MirInst::RcInc { dest: tok(&mut new_types), src: a, guard: None });
                                 inserted += 1;
                             }
@@ -1617,15 +1656,18 @@ impl Pass {
                     // A call may pass fewer words than the body takes (the
                     // ones it never reads): the twin would release those.
                     && mask.iter().skip(args.len()).all(|&m| !m)
-                    && args.iter().enumerate().any(|(k, &a)| mask.get(k).copied().unwrap_or(false) && self.owned(a).is_some_and(dying))
+                    && args.iter().enumerate().any(|(k, &a)| {
+                        mask.get(k).copied().unwrap_or(false) && transfers.carried(self.owned(a), dying, &moved).is_some()
+                    })
                 {
                     retarget.push((bi, ii, twin));
                     for (k, &a) in args.iter().enumerate() {
                         if !mask.get(k).copied().unwrap_or(false) {
                             continue;
                         }
-                        match self.owned(a) {
-                            Some(r) if dying(r) && moved.insert(r) => {
+                        match transfers.carried(self.owned(a), dying, &moved) {
+                            Some(r) => {
+                                moved.insert(r);
                                 // Its frees after the call would read what
                                 // the callee owns now: they go.
                                 if let Some(frees) = only_frees_after(ii, r) {
@@ -1643,7 +1685,7 @@ impl Pass {
                                     inserted += 2;
                                 }
                             }
-                            _ => {
+                            None => {
                                 before[bi].entry(ii).or_default().push(MirInst::RcInc { dest: tok(&mut new_types), src: a, guard: None });
                                 inserted += 1;
                             }
@@ -1711,16 +1753,14 @@ impl Pass {
                     let mut moved: HashSet<ValueId> = HashSet::new();
                     let tail = block.insts.last().is_some_and(|i| is_tail_call_inst(func, block, i));
                     for v in [*lo, *hi].into_iter().flatten().chain(more.iter().copied()) {
-                        match self.owned(v) {
-                            Some(r) if end.contains(&r) && moved.insert(r) => {}
-                            _ if tail => {}
-                            Some(_) => before_term[bi].push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None }),
-                            None => {
-                                let counted = self.root(v).is_some();
-                                if counted || self.maybe_object(func, v) {
-                                    before_term[bi].push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None });
-                                }
-                            }
+                        // A tail callee publishes the result directly.
+                        if tail || (self.root(v).is_none() && !self.maybe_object(func, v)) {
+                            continue;
+                        }
+                        if let Some(r) = transfers.carried(self.owned(v), |r| end.contains(&r), &moved) {
+                            moved.insert(r);
+                        } else {
+                            before_term[bi].push(MirInst::RcInc { dest: tok(&mut new_types), src: v, guard: None });
                         }
                     }
                     // Anything else live at the end dies here (a root the
@@ -2036,6 +2076,31 @@ fn reverse_postorder(func: &MirFunc) -> Vec<BlockId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_transfer_moves_a_dying_root_once_per_edge() {
+        let transfers = FrameTransfers::get();
+        let root = ValueId(4);
+        let mut moved = HashSet::new();
+        assert_eq!(transfers.carried(None, |_| true, &moved), None);
+        assert_eq!(transfers.carried(Some(root), |_| false, &moved), None);
+        assert_eq!(transfers.carried(Some(root), |_| true, &moved), Some(root));
+        moved.insert(root);
+        assert_eq!(transfers.carried(Some(root), |_| true, &moved), None);
+        let other = ValueId(5);
+        assert_eq!(transfers.carried(Some(other), |_| true, &moved), Some(other));
+    }
+
+    #[test]
+    fn frame_transfer_preserves_borrowed_and_owned_returns() {
+        let source = "func @id(v0: heapref) -> heapref {\nbb0:\n    return v0\n}\n";
+        let mut borrowed = crate::mir::parse_func(source).expect(source);
+        let mut owned = borrowed.clone();
+        let twins = HashMap::from([(Label(1), Label(2))]);
+        insert_rc_all([(Some(Label(1)), &mut borrowed), (Some(Label(2)), &mut owned)], &twins);
+        assert!(matches!(rc_ops(&borrowed).as_slice(), [MirInst::RcInc { src: ValueId(0), .. }]), "{borrowed}");
+        assert!(rc_ops(&owned).is_empty(), "{owned}");
+    }
 
     fn rc_ops(f: &MirFunc) -> Vec<&MirInst> {
         f.blocks[0].insts.iter().filter(|i| matches!(i, MirInst::RcInc { .. } | MirInst::RcDec { .. })).collect()
