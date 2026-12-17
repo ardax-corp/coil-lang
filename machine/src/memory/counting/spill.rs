@@ -5,14 +5,18 @@ unsafe extern "C" {
     fn coil_bootstrap_rc_spill_plan(ctx: *const u64, width: u64, kinds: u64) -> u64;
 }
 
-fn schedule(width: usize, kinds: common::PackedKinds) -> u64 {
+fn schedule(shape: usize, kinds: common::PackedKinds) -> u64 {
     // SAFETY: spill.coil is a scalar function and never uses the context.
-    unsafe { coil_bootstrap_rc_spill_plan(std::ptr::null(), width as u64, kinds.into()) }
+    unsafe { coil_bootstrap_rc_spill_plan(std::ptr::null(), shape as u64, kinds.into()) }
 }
 
 // Check every owner, including repeats, and the terminal actions before
 // the first decrement. A rejected plan has no effect on normal release.
-fn accepts(mut plan: u64, width: usize, kinds: common::PackedKinds) -> bool {
+fn accepts(plan: u64, width: usize, kinds: common::PackedKinds) -> bool {
+    accepts_storage(plan, width, kinds, width <= INSTANCE_INLINE_FIELDS)
+}
+
+fn accepts_storage(mut plan: u64, width: usize, kinds: common::PackedKinds, in_slot: bool) -> bool {
     if !(1..=13).contains(&width) || kinds >> (2 * width) != 0 {
         return false;
     }
@@ -23,11 +27,7 @@ fn accepts(mut plan: u64, width: usize, kinds: common::PackedKinds) -> bool {
             _ => return false,
         }
     }
-    plan == if width <= INSTANCE_INLINE_FIELDS {
-        0xe
-    } else {
-        0xef
-    }
+    plan == if in_slot { 0xe } else { 0xef }
 }
 
 impl Heap {
@@ -38,7 +38,7 @@ impl Heap {
         if index == 0
             || !index.is_multiple_of(2)
             || index / 2 >= common::RECORD_TYPE_ID_BASE as usize
-            || !matches!(row.len(), 1..=INSTANCE_INLINE_FIELDS | 9..=13)
+            || !(1..=13).contains(&row.len())
             || !row.contains(&common::WORD_POINTER)
             || !row.iter().all(|&k| {
                 matches!(
@@ -50,8 +50,12 @@ impl Heap {
             return 0;
         }
         let kinds = common::pack_word_kinds(row.iter().copied());
-        let plan = schedule(row.len(), kinds);
-        if accepts(plan, row.len(), kinds) {
+        // Shape bit 4 belongs only to the private Coil planner. Check
+        // the resulting terminal against the actual storage before use.
+        let trailing = row.len() > INSTANCE_INLINE_FIELDS && row.len() <= INSTANCE_WIDE_FIELDS;
+        let shape = row.len() | (usize::from(trailing) << 4);
+        let plan = schedule(shape, kinds);
+        if accepts_storage(plan, row.len(), kinds, row.len() <= INSTANCE_WIDE_FIELDS) {
             plan
         } else {
             0
@@ -63,12 +67,20 @@ impl Heap {
     // before decrementing any child and keep the normal LIFO worklist.
     // The caller executes E with rc_free, including weak and allocator hooks.
     #[inline]
-    pub(super) fn retire_inline_children(&self, obj: Object, stack: &mut Vec<Object>) -> bool {
+    pub(super) fn retire_slot_children(&self, obj: Object, stack: &mut Vec<Object>) -> bool {
         let Object::Instance(gc) = obj else {
             return false;
         };
         let i = gc.as_ref();
-        if !i.storage.is_inline() || self.memory != common::MemoryStrategy::Counting {
+        if self.memory != common::MemoryStrategy::Counting {
+            return false;
+        }
+        let width = i.slot_len();
+        if width <= INSTANCE_INLINE_FIELDS {
+            if !i.slots_are_inline() {
+                return false;
+            }
+        } else if width > INSTANCE_WIDE_FIELDS || !i.slots_trail() {
             return false;
         }
         let Some(layout) = self.class_layout.get(common::type_kinds_index(i.type_id)) else {
@@ -132,7 +144,7 @@ impl Heap {
                 let Some(layout) = self.class_layout.get(index) else {
                     return false;
                 };
-                if i.slot_len() <= INSTANCE_INLINE_FIELDS {
+                if i.slot_len() <= INSTANCE_WIDE_FIELDS {
                     return false;
                 }
                 let plan = layout.disposal_plan(i.slot_len());
@@ -358,7 +370,7 @@ mod tests {
         );
         let mut stack = vec![held];
         assert_eq!((a.rc_count(), b.rc_count(), held.rc_count()), (2, 1, 2));
-        assert!(heap.retire_inline_children(obj, &mut stack));
+        assert!(heap.retire_slot_children(obj, &mut stack));
         assert_eq!((a.rc_count(), b.rc_count(), held.rc_count()), (0, 0, 1));
         assert!(
             stack
@@ -390,6 +402,56 @@ mod tests {
         assert_eq!(layout.disposal_plan(2), 0xe2);
         assert_eq!(layout.scalar_prefix(), 1);
         assert!(!accepts(0xef2, 2, pack_word_kinds([S, P])));
+    }
+
+    #[test]
+    fn trailing_rows_and_enum_buffers_have_distinct_terminals() {
+        for width in 5..=8 {
+            for mask in 1..1usize << width {
+                let row: Vec<_> = (0..width)
+                    .map(|i| if mask & (1 << i) == 0 { S } else { P })
+                    .collect();
+                let layout = ClassLayout::new(2, &row);
+                let plan = layout.disposal_plan(width);
+                let kinds = pack_word_kinds(row);
+                assert!(accepts_storage(plan, width, kinds, true));
+                assert!(!accepts(plan, width, kinds));
+                assert!(accepts(schedule(width, kinds), width, kinds));
+                assert!(!accepts_storage(schedule(width, kinds), width, kinds, true));
+                assert_eq!(layout.disposal_plan(width - 1), 0);
+            }
+        }
+        assert_eq!(schedule(16 | 4, pack_word_kinds([P; 4])), 0);
+        assert_eq!(schedule(16 | 9, pack_word_kinds([P; 9])), 0);
+        assert_eq!(
+            Heap::instance_disposal_plan(2, &[P, S, common::WORD_UNKNOWN, P, P]),
+            0
+        );
+        assert_eq!(
+            Heap::instance_disposal_plan(2, &[P, S, common::WORD_TAGGED, P, P]),
+            0
+        );
+    }
+
+    #[test]
+    fn trailing_release_keeps_a_retained_child_and_reclaims_the_slot() {
+        for width in 5..=8 {
+            let mut heap = instance_heap(&vec![P; width]);
+            let (held, _) = heap.alloc(ObjString::from("held"), Object::String);
+            held.rc_inc();
+            let before = heap.size();
+            let (other, _) = heap.alloc(ObjString::from("other"), Object::String);
+            let mut words = vec![Value::from(held.addr()); width];
+            words[0] = Value::from(other.addr());
+            words[width - 1] = Value::from(other.addr() | 1);
+            let (obj, gc) = heap.alloc(ObjInstance::with_slots(1, words), Object::Instance);
+            assert!(gc.as_ref().slots_trail());
+            assert_eq!(other.rc_count(), 2);
+            assert_eq!(held.rc_count() as usize, width - 1);
+            assert_eq!(heap.rc_release(obj), 2);
+            assert_eq!(held.rc_count(), 1);
+            assert_eq!(heap.size(), before);
+        }
     }
 
     #[test]

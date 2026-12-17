@@ -1127,7 +1127,7 @@ impl Heap {
                 && !a.as_ref().holds_no_refs()
             {
                 n += self.rc_release_elements(obj, &mut stack);
-            } else if !self.rc_leaf(obj) && !self.retire_inline_children(obj, &mut stack) {
+            } else if !self.rc_leaf(obj) && !self.retire_slot_children(obj, &mut stack) {
                 self.rc_dec_children(obj, &mut stack);
             }
             n += 1;

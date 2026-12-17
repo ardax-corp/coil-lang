@@ -2,15 +2,22 @@
 use prelude::num::{wrapping_add, wrapping_sub};
 
 #[no_alloc]
-fn spill_plan(int width, int kinds) -> int {
+fn spill_plan(int shape, int kinds) -> int {
+    // Bit 4 marks a class whose words trail its header in the same slot.
+    // An enum of the same width owns a separate buffer.
+    let trailing = (shape & 16) != 0;
+    let width = shape & 15;
+    if (shape >> 5) != 0 || (trailing && (width < 5 || width > 8)) {
+        return 0;
+    }
     if width < 1 || width > 13 || (kinds >> (width << 1)) != 0 {
         return 0;
     }
     // Lanes 1 through D fit before the two terminal opcodes.
-    // Pop low nibble first. Inline rows have only the slot (E).
+    // Pop low nibble first. Inline and trailing rows have only the slot (E).
     // A spill also releases the backing buffer (F) before the slot.
     let plan = 0xe;
-    if width > 4 {
+    if width > 4 && !trailing {
         plan = 0xef;
     }
     let i = width;
