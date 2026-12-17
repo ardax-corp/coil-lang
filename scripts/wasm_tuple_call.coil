@@ -46,6 +46,9 @@ fn main() {
     let owner = new Child(71);
     let w = expired();
     exercise_tuple();
-    let read = match upgrade(w) { Some(v) => v.id, None => 0, };
+    let read = match upgrade(w) {
+        Some(v) => v.id,
+        None => 0,
+    };
     let _ = println(format("%i %i", read, owner.id));
 }
