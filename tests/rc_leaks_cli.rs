@@ -50,6 +50,19 @@ fn a_macro_expansion_frees_its_input_and_output() {
     assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
 }
 
+/// A generic Result may carry an object on the error path. Its scalar
+/// success value must survive MIR return without an object count operation.
+#[test]
+fn scalar_thread_results_return_through_mir() {
+    for (name, source) in [
+        ("blocking_arg", include_str!("tasks/blocking_with_boxed_arg.coil")),
+        ("thread_float", include_str!("tasks/thread_float_values.coil")),
+    ] {
+        let stderr = run_with_leak_report_flags(name, &[("main.coil", source)], &["test", "--engine", "mir"], &[]);
+        assert!(!stderr.contains("coil rc-leaks"), "{name}: {stderr}");
+    }
+}
+
 /// A fork-join auto-par makes on the interpreter runs its arms in a steal
 /// epoch, which logs counts: an object born there whose logged changes
 /// sum to nothing (a spawn's result, read and dropped) is freed at the
