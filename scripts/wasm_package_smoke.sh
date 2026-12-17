@@ -68,7 +68,7 @@ for mode in interp compiled; do
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11 0 31' ]]
   echo "ok   caller ($mode)"
   # The direct MIR yield publishes a fresh snapshot on each park.
-  # Compiled park records remain opaque, including at the final call.
+  # The compiled route must publish the actual completed park record.
   out="yield.$mode"
   COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
     --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
@@ -79,17 +79,15 @@ for mode in interp compiled; do
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
   if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
-    [[ $actual == "$retained" ]]
     [[ $(grep -c '^coil roots: wasi compiled main words=' "$out.trace") == 3 ]]
-    [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
-  else
-    [[ $actual == $'1 11 0\n1 11 42 0\n53 1 0 0' ]]
-    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 3 ]]
-    [[ $(awk '/^coil roots: wasi yield / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
-    # Only the active frame fits. Both parks must retain everything.
-    total=$(awk '/^coil roots: wasi yield / {split($7,a,"="); print a[2]; exit}' "$out.trace")
-    [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm") == $'0 11 23\n0 11 42 27\n53 1 0 0' ]]
+    [[ $(grep -c '^coil roots: wasi compiled park yield ' "$out.trace") == 2 ]]
   fi
+  [[ $actual == $'1 11 0\n1 11 42 0\n53 1 0 0' ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 3 ]]
+  [[ $(awk '/^coil roots: wasi yield / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
+  # Only the active frame fits. Both parks must retain everything.
+  total=$(awk '/^coil roots: wasi yield / {split($7,a,"="); print a[2]; exit}' "$out.trace")
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm") == $'0 11 23\n0 11 42 27\n53 1 0 0' ]]
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "$retained" ]]
   if [[ $mode == interp ]]; then
     # At -O0 main releases the completed generator before collecting.
@@ -137,17 +135,15 @@ for mode in interp compiled; do
     }
   retained=$'0 23 0\n0 27 0\n0 31 84\n22 274 0'
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
-  if [[ $mode == interp ]]; then
-    [[ $actual == $'1 0 0\n0 27 0\n1 0 84\n22 274 0' ]]
-    [[ $(awk '/^coil roots: wasi wait / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
-    [[ $(grep -c '^coil roots: gc complete .*task=1 .*parity=ok' "$out.trace") == 2 ]]
-    total=$(awk '/^coil roots: wasi wait / {split($7,a,"="); print a[2]; exit}' "$out.trace")
-    [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm") == "$retained" ]]
-  else
+  if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
-    [[ $actual == "$retained" ]]
-    [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
+    [[ $(grep -c '^coil roots: wasi compiled park wait ' "$out.trace") == 2 ]]
   fi
+  [[ $actual == $'1 0 0\n0 27 0\n1 0 84\n22 274 0' ]]
+  [[ $(awk '/^coil roots: wasi wait / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
+  [[ $(grep -c '^coil roots: gc complete .*task=1 .*parity=ok' "$out.trace") == 2 ]]
+  total=$(awk '/^coil roots: wasi wait / {split($7,a,"="); print a[2]; exit}' "$out.trace")
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm") == "$retained" ]]
   echo "ok   wait ($mode)"
 
   # Only allocation pressure can collect in this loop. The explicit
