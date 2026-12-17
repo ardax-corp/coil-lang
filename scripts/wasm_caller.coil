@@ -75,6 +75,7 @@ fn main() {
     let dead = expired(31);
     let ninth = if down(7) > 0 { 1 } else { 0 };
     let after = read(dead);
+    let next = expired(32);
     let recovered = if down(6) > 0 { 1 } else { 0 };
-    let _ = println(format("%i %i %i %i %i %i %i %i", first, second, read(live), kept.n, ninth, after, recovered, read(dead)));
+    let _ = println(format("%i %i %i %i %i %i %i %i %i", first, second, read(live), kept.n, ninth, after, recovered, read(dead), read(next)));
 }

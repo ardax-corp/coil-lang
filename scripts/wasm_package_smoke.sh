@@ -60,10 +60,10 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
   fi
-  expected='100 100 11 11 0 31 1 0'
+  expected='100 100 11 11 0 31 1 0 0'
   ninth=0
   if [[ $mode == interp ]]; then
-    expected='100 100 11 11 1 0 1 0'
+    expected='100 100 11 11 1 0 1 0 0'
     ninth=1
   fi
   [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == "$expected" ]]
@@ -72,7 +72,7 @@ for mode in interp compiled; do
     [[ $(grep -c "^coil roots: wasi $mode chain frames=$frames " "$out.trace") == 1 ]]
   done
   [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == $((3+ninth)) ]]
-  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11 0 31 0 31' ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11 0 31 0 31 32' ]]
   echo "ok   caller ($mode)"
   # The direct MIR yield publishes a fresh snapshot on each park.
   # The compiled route must publish the actual completed park record.
