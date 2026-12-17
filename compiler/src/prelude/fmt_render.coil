@@ -41,21 +41,30 @@ fn walk(string fmt, int at, Vec<byte> out) -> int {
     let n = fmt.len();
     let i = at;
     while i < n {
-        let c = fmt[i];
-        if c != 37 as byte {
+        // Keep the literal run separate so MIR can scan to the next
+        // percent and copy the whole run into the buffer at once.
+        while i < fmt.len() {
+            let c = fmt[i];
+            if c == 37 as byte {
+                break;
+            }
             out.push(c);
             i = i + 1;
-        } else if i + 1 == n {
-            out.push(c);
+        }
+        if i == n {
+            return n;
+        }
+        if i + 1 == n {
+            out.push(37 as byte);
             return n;
         } else if fmt[i + 1] == 37 as byte {
-            out.push(c);
+            out.push(37 as byte);
             i = i + 2;
         } else if takes_argument(fmt[i + 1]) {
             return i + 1;
         } else {
             // The letter after it is text again (`%q`, `%é`).
-            out.push(c);
+            out.push(37 as byte);
             i = i + 1;
         }
     }
@@ -80,14 +89,25 @@ fn push_text(Vec<byte> out, string s) {
 /// Append the decimal digits of `-v`, for `v <= 0` (so `int`'s least value
 /// has digits too).
 fn push_neg_digits(Vec<byte> out, int v) {
+    // Work in pairs. Only the leading pair may omit its tens digit.
+    // Keep the remainder negative so int's least value never overflows.
+    let leading = v;
     let scale = 1;
-    while v / scale <= -10 {
-        scale = scale * 10;
+    while leading <= -100 {
+        leading = leading / 100;
+        scale = scale * 100;
     }
-    while scale > 0 {
-        let q = v / scale;
-        out.push((48 - (q - (q / 10) * 10)) as byte);
-        scale = scale / 10;
+    if leading <= -10 {
+        out.push((48 - leading / 10) as byte);
+    }
+    out.push((48 - leading % 10) as byte);
+    let rest = v - leading * scale;
+    while scale > 1 {
+        scale = scale / 100;
+        let pair = rest / scale;
+        rest = rest - pair * scale;
+        out.push((48 - pair / 10) as byte);
+        out.push((48 - pair % 10) as byte);
     }
 }
 
