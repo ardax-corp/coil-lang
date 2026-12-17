@@ -107,6 +107,7 @@ pub(crate) enum Wake {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitQueue {
     Condition(CondId),
+    Join(TaskId),
     Notified,
 }
 
@@ -1213,6 +1214,40 @@ mod tests {
     /// A child task record with no coroutine, as `add_task` makes one.
     fn add_bare_task(s: &mut Scheduler, scope: ScopeId) -> TaskId {
         s.add_record(TaskRec::new(None, scope))
+    }
+
+    #[test]
+    fn joined_task_completion_never_reuses_a_parked_receipt() {
+        for cancel in [false, true] {
+            let mut rt = crate::runtime::Runtime::new();
+            let s = rt.sched.insert(Box::new(Scheduler::new()));
+            let scope = s.open_scope();
+            let target = add_bare_task(s, scope);
+            let id = add_bare_task(s, scope);
+            s.tasks.get_mut(&target).unwrap().joiners.push(id);
+            let rec = s.tasks.get_mut(&id).unwrap();
+            rec.started = true;
+            rec.state = TaskState::Blocked;
+            rec.block = Some(Block::Join(target));
+            rec.mir_wait = Some(MirWait {
+                task: id, queue: WaitQueue::Join(target), coroutine: 0, generation: std::num::NonZeroUsize::MIN,
+            });
+            if cancel {
+                rt.task_request_cancel(id);
+                let s = rt.sched.as_ref().unwrap();
+                assert!(s.tasks[&id].mir_wait.is_none());
+                assert_eq!(s.tasks[&target].joiners, [id]);
+            }
+            let s = rt.sched.as_mut().unwrap();
+            s.finalize(target, TaskState::Done);
+            assert!(s.tasks[&id].mir_wait.is_none());
+            assert_eq!(s.run_queue.iter().copied().collect::<Vec<_>>(), [id]);
+            if cancel {
+                assert!(matches!(s.tasks[&id].wake, Some(Wake::Unit)));
+            } else {
+                assert!(matches!(s.tasks[&id].wake, Some(Wake::Status(STATUS_OK))));
+            }
+        }
     }
 
     #[test]

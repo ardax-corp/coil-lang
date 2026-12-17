@@ -1949,12 +1949,14 @@ impl Driver<'_> {
                 && let Some(generation) = call.wait_key().and_then(crate::conservative::parked_generation)
                 && let Some(rec) = self.rt.sched.as_mut().and_then(|s| s.tasks.get_mut(&id))
                 && rec.state == crate::task::TaskState::Blocked
-                && let Some(crate::task::Block::Cond(condition)) = rec.block
+                && rec.wake.is_none()
             {
-                rec.mir_wait = Some(crate::task::MirWait {
-                    task: id, queue: crate::task::WaitQueue::Condition(condition),
-                    coroutine: coro.as_ptr() as u64, generation,
-                });
+                use crate::task::{Block, MirWait, WaitQueue};
+                rec.mir_wait = match rec.block {
+                    Some(Block::Cond(key)) => Some(WaitQueue::Condition(key)),
+                    Some(Block::Join(target)) => Some(WaitQueue::Join(target)),
+                    _ => None,
+                }.map(|queue| MirWait { task: id, queue, coroutine: coro.as_ptr() as u64, generation });
             }
             self.parked_tasks.insert(id, ParkedTask { call, retry: self.park_retry });
             if certified {
@@ -2275,7 +2277,7 @@ impl Driver<'_> {
 
 impl Driver<'_> {
     /// The running root owns the driver exclusively. Every non-root
-    /// record must occur once across condition and ready queues, own a distinct
+    /// record must occur once across condition, join and ready queues, own a distinct
     /// coroutine and match the publication of its current parked call.
     fn waiting_mir_words(&self, words: &mut Vec<u64>) -> Result<std::collections::HashSet<u64>, &'static str> {
         use crate::task::{Block, Cancel, ROOT, STATUS_OK, TaskState, WaitQueue, Wake};
@@ -2305,7 +2307,12 @@ impl Driver<'_> {
             queue.iter().map(move |&id| (id, WaitQueue::Condition(condition)))
         });
         let notified = s.run_queue.iter().map(|&id| (id, WaitQueue::Notified));
-        for (id, queue) in blocked.chain(notified) {
+        // The target holds only ids. A cancelled joiner can still occur
+        // in its former target's list. Require the reverse edge too.
+        let joining = s.tasks.iter().flat_map(|(&target, rec)| {
+            rec.joiners.iter().map(move |&id| (id, WaitQueue::Join(target)))
+        });
+        for (id, queue) in blocked.chain(notified).chain(joining) {
             if id == ROOT || ids.len() == n || !ids.insert(id) {
                 return Err(missing);
             }
@@ -2314,6 +2321,13 @@ impl Driver<'_> {
             let consistent = match queue {
                 WaitQueue::Condition(key) => rec.state == TaskState::Blocked
                     && rec.block == Some(Block::Cond(key)) && rec.wake.is_none(),
+                WaitQueue::Join(target) => target != ROOT && target != id
+                    && rec.state == TaskState::Blocked && rec.block == Some(Block::Join(target))
+                    && rec.wake.is_none()
+                    // Admit only a direct join on a condition waiter.
+                    // Its own queue and publication must also pass this census.
+                    && s.tasks.get(&target).and_then(|t| t.mir_wait).is_some_and(|w|
+                        matches!(w.queue, WaitQueue::Condition(_) | WaitQueue::Notified)),
                 WaitQueue::Notified => rec.state == TaskState::Ready && rec.block.is_none()
                     && matches!(rec.wake, Some(Wake::Status(STATUS_OK))),
             };

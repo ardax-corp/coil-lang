@@ -249,12 +249,13 @@ host visits all suspended generators, including those whose reachability
 has yet to be decided. Their words go through the existing conservative
 interior lookup and Coil trace. Stale words can keep objects alive longer.
 
-While the root runs, each child must be blocked directly on a condition
-or ready from a direct notification of that wait. Each must appear once
-across the condition queues and run queue, with a distinct live
-coroutine and a driver-owned parked call. At suspension the scheduler
-receipt binds the task, condition and coroutine to a fresh publication
-generation. The driver checks the entire set under exclusive
+While the root runs, a child may wait directly on a condition, be ready
+from direct notification, or be blocked joining a task in one of those
+two states. Each must appear once across condition queues, the run
+queue and task joiner lists, with a distinct live coroutine and a
+driver-owned parked call. At suspension the scheduler receipt binds
+the task, wait target and coroutine to a fresh publication generation.
+The driver checks the entire set under exclusive
 scheduler access. It validates every box and generation under one
 registry lock before copying any wait words. Missing, duplicate or
 stale records inhibit collection. Generations never wrap.
@@ -269,6 +270,12 @@ resume a call. It removes the call before the interpreter withdraws
 its publication and changes the activation. A later wait publishes a fresh copy even
 when its box reuses an address. Abandonment drops the publication.
 The counted wait mask alone cannot cover temporary values.
+
+A joiner has no result until the target finishes. Its id must appear
+on that target's list and its own block record must name that target.
+Cancellation can leave a stale list entry, so the list alone never
+authorizes collection. Completion wakes the joiner without carrying
+the receipt. Join chains and ready join results remain unsupported.
 
 Other live scheduler shapes, mixed execution, debugger frames, external
 homes, a missing publication or an active generator inhibit collection.
