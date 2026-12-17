@@ -601,7 +601,7 @@ pub mod wasi {
     /// As for publish_chain, with the matching MIR entry and its copied
     /// argument also validated. Never certify parked owners on this path.
     pub unsafe fn publish_mixed(ctx: *mut NativeCtx, main: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
-        let _clear = install(ctx, main, regs, &[], None, None, true);
+        let _clear = install(ctx, main, regs, &[], None, None, Source::ExplicitCompiledChain);
         invoke()
     }
 

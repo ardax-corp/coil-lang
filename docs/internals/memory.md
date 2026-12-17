@@ -251,6 +251,14 @@ only a fresh copy made at the explicit host call. Caller links alone never
 enable collection. The existing `coil_wasi_collect_pair_v1` path remains for
 older runners supporting just a direct `return gc_collect()` leaf.
 
+With the optional `coil_wasi_call_mir_v1` export, a compiled main can
+lend a single spill to a direct interpreted child taking one heap reference
+and returning one integer. Only the first explicit collection in a checked
+entry-block prefix can consume it. The runner checks the argument, call
+record and generation against the suspended main, then copies both frames
+within the compiled word budget. The handoff cannot authorize a parked
+census or a pressure poll. Older runners retain the previous behavior.
+
 An interpreted program can also have multiple generators parked at direct
 yields. Each must own its sole frame's homes. At park the interpreter copies
 registers, homes and scratch into the call that owns the continuation.
