@@ -494,6 +494,38 @@ impl Heap {
         }
     }
 
+    /// Append copies of one live pointer into already reserved word slots.
+    /// None leaves the counts, storage and length untouched for host_vec_fill.
+    pub(crate) fn rc_fill_reserved_words(&self, mut array: Gc<ObjArray>, value: Value, n: usize) -> Option<()> {
+        let arr = array.as_ref();
+        if n == 0 || arr.elem_kind() != common::WORD_POINTER || !self.rc_frees() || self.counting.resources_only {
+            return None;
+        }
+        let end = arr.words()?.len().checked_add(n)?;
+        let holder = Object::Array(array);
+        if end > arr.capacity() || !TaggedTransfer::local(self, holder) {
+            return None;
+        }
+        let owner = TaggedTransfer::word_owner(self, value)?;
+        if owner.addr() == holder.addr() {
+            return None;
+        }
+        // The suffix starts empty. Even a copy of the last element needs
+        // a new edge in each slot. Consult Coil once for the whole run.
+        let incoming = TaggedTransfer::plan(self, None, Some(owner)).acquire?;
+        let count = incoming.rc_count().checked_add(u32::try_from(n).ok()?)?;
+        if count >= COUNT_IMMORTAL - 1 {
+            return None;
+        }
+
+        // No poll or shared owner. Capacity and representation are fixed,
+        // Value is Copy, and resize publishes the length after filling.
+        let words = array.as_mut().words_mut();
+        incoming.rc_set_count(count);
+        words.resize(end, value);
+        Some(())
+    }
+
     /// Shared two-word LaneStore. A rejected snapshot has no side effects.
     /// The frame keeps the incoming word alive until publication finishes.
     pub(crate) fn rc_store_tagged_element(&self, mut array: Gc<ObjArray>, index: usize, words: [Value; 2], mask: u64) -> bool {
@@ -1578,15 +1610,17 @@ impl TaggedTransfer {
         if !Self::local(heap, Object::Array(array)) {
             return None;
         }
-        let owner = |word: Value| {
-            if !heap.slab.contains_slot(word.heap_addr() & !1) {
-                return None;
-            }
-            heap.rc_object_of_kind(word, common::WORD_POINTER).filter(|&o| Self::live(o))
-        };
-        let outgoing = owner(old)?;
-        let incoming = if old == next { outgoing } else { owner(next)? };
+        let outgoing = Self::word_owner(heap, old)?;
+        let incoming = if old == next { outgoing } else { Self::word_owner(heap, next)? };
         Some(Self::plan(heap, Some(outgoing), Some(incoming)))
+    }
+
+    #[inline]
+    fn word_owner(heap: &Heap, word: Value) -> Option<Object> {
+        if !heap.slab.contains_slot(word.heap_addr() & !1) {
+            return None;
+        }
+        heap.rc_object_of_kind(word, common::WORD_POINTER).filter(|&o| Self::live(o))
     }
 
     #[inline]
@@ -1903,6 +1937,79 @@ mod tests {
         // A count at zero stays there.
         assert!(!a.rc_dec());
         assert_eq!(a.rc_count(), 0);
+    }
+
+    #[test]
+    fn reserved_fill_counts_each_copy_without_recounting_the_prefix() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("row"), Object::String);
+        s.rc_inc();
+        let word = Value::from(s.addr());
+        let tagged = Value::from(s.addr() | 1);
+        let mut rows = ObjArray::with_capacity(65).of_kind(common::WORD_POINTER);
+        rows.push(word);
+        let (holder, array) = heap.alloc(rows, Object::Array);
+        holder.rc_inc();
+        let dst = Value::from(holder.addr());
+        let ptr = array.as_ref().words().unwrap().as_ptr();
+        assert_eq!(s.rc_count(), 2);
+        assert_eq!(heap.rc_fill_reserved_words(array, tagged, 32), Some(()));
+        assert_eq!(s.rc_count(), 34);
+        crate::vec_ops::host_vec_fill(&mut heap, &[dst, tagged, Value::from(32i64)]);
+        let words = array.as_ref().words().unwrap();
+        assert_eq!(words.as_ptr(), ptr);
+        assert_eq!(words[0], word);
+        assert_eq!(words[1..], [tagged; 64]);
+        assert_eq!(s.rc_count(), 66);
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_drop(dst);
+        assert_eq!(s.rc_count(), 1);
+        heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn reserved_fill_declines_without_touching_storage_or_owners() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("row"), Object::String);
+        s.rc_inc();
+        let word = Value::from(s.addr());
+        let mut rows = ObjArray::with_capacity(4).of_kind(common::WORD_POINTER);
+        rows.push(word);
+        let (holder, array) = heap.alloc(rows, Object::Array);
+        holder.rc_inc();
+        let dst = Value::from(holder.addr());
+        let capacity = array.as_ref().capacity();
+        let ptr = array.as_ref().words().unwrap().as_ptr();
+        for n in [0, capacity, usize::MAX] {
+            assert_eq!(heap.rc_fill_reserved_words(array, word, n), None);
+        }
+        assert_eq!(s.rc_count(), 2);
+        s.rc_set_count(COUNT_IMMORTAL - 3);
+        assert_eq!(heap.rc_fill_reserved_words(array, word, 3), None);
+        assert_eq!(s.rc_count(), COUNT_IMMORTAL - 3);
+        s.rc_set_count(2);
+        heap.set_rc_frees(false);
+        assert_eq!(heap.rc_fill_reserved_words(array, word, 2), None);
+        heap.set_rc_frees(true);
+        heap.publish_for_threads();
+        s.set_xheap();
+        heap.xlive_add(1);
+        assert_eq!(heap.rc_fill_reserved_words(array, word, 2), None);
+        assert_eq!(array.as_ref().words().unwrap(), &[word]);
+        assert_eq!(array.as_ref().capacity(), capacity);
+        assert_eq!(array.as_ref().words().unwrap().as_ptr(), ptr);
+        assert_eq!(s.rc_count(), 2);
+        assert!(heap.counting.pending.borrow().is_empty());
+        crate::vec_ops::host_vec_fill(&mut heap, &[dst, word, Value::from(2i64)]);
+        assert_eq!(s.rc_count(), 4);
+        assert_eq!(array.as_ref().words().unwrap(), &[word; 3]);
+        heap.rc_drop(dst);
+        assert_eq!(s.rc_count(), 1);
+        heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
     }
 
     #[test]
