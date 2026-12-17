@@ -14,6 +14,7 @@ const PRIVATE_PLANS: [&str; 4] = ["spill_plan", "vector_release", "string_growth
 
 fn main() {
     string_classes();
+    string_intern();
     string_release();
     tagged_transfers();
     park_transfers();
@@ -187,4 +188,40 @@ fn string_release() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("string_release.bin"), rows).unwrap();
     std::fs::write(out.join("string_direct.bin"), direct).unwrap();
+}
+
+fn string_intern() {
+    println!("cargo:rerun-if-changed=src/memory/string_intern.coil");
+    let src = include_str!("src/memory/string_intern.coil");
+    let fold = |i: usize, name| {
+        let bit = |k: usize| ((i >> k) & 1) as i64;
+        let facts = [
+            ("HIT", bit(0)), ("MANAGED", bit(1)), ("YOUNG", bit(2)), ("FOREIGN", bit(3)),
+            ("COUNTED", bit(4)), ("TRACED", bit(5)),
+        ];
+        compiler::bootstrap_int_constant(src, &facts, name).expect("fold Coil intern policy")
+    };
+    let mut plans = [0u8; 16];
+    let mut pins = [0u8; 4];
+    for i in 0..64 {
+        let plan = fold(i, "PLAN");
+        let pin = fold(i, "PIN");
+        let request = i & 15;
+        let mode = i >> 4;
+        // Never replace a live identity or link foreign/nursery storage.
+        assert!(match plan {
+            1 => request & 1 != 0,
+            2 => request & 1 == 0,
+            3 => request == 2,
+            _ => false,
+        });
+        assert!(pin == 1 || (pin == 0 && mode == 0));
+        if mode == 0 { plans[request] = plan as u8; }
+        if request == 0 { pins[mode] = pin as u8; }
+        assert_eq!(plans[request], plan as u8);
+        assert_eq!(pins[mode], pin as u8);
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("string_intern.bin"), plans).unwrap();
+    std::fs::write(out.join("string_pin.bin"), pins).unwrap();
 }
