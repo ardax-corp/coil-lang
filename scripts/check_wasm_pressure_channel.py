@@ -7,18 +7,23 @@ import sys
 import tempfile
 
 
-def check(coil, runner, std, directory, level):
+def check(coil, runner, std, directory, level, mode):
     wasm = directory / "channel.wasm"
     source = Path("scripts/wasm_pressure_channel.coil").read_text()
 
     def package(text):
         path = directory / "main.coil"
         path.write_text(text)
-        subprocess.run(
+        build = subprocess.run(
             [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
              "--target", "wasm32-wasip1", "--runner", runner, f"-O{level}", path, "-o", wasm],
-            env=dict(os.environ, COIL_WASM_CODEGEN="0"), check=True,
+            env=dict(os.environ, COIL_WASM_CODEGEN=str(mode), COIL_WASM_REFUSALS="1"),
+            check=True, text=True, capture_output=True,
         )
+
+        if mode:
+            assert re.search(r"compiled [1-9]\d* bodies", build.stderr), build.stderr
+            assert "main::<lambda" in build.stderr, build.stderr
 
     def run(expected, report=True, limit=None):
         env = os.environ.copy()
@@ -70,9 +75,14 @@ def check(coil, runner, std, directory, level):
     assert "gc incomplete" in run(retained, limit=min(widths) - 1)
     # The resumed task has one more scratch word. A fit before wake
     # must never authorize a truncated copy after repark.
-    assert widths[-1] == widths[0] + 1
-    short = run((0, 25), limit=widths[0])
-    assert short.count("gc complete") == swept.count(parked[0])
+    if mode:
+        offers = [int(g) for g in re.findall(r"resolved-mir-pressure generation=(\d+)", log)]
+        assert len(offers) > len(swept) and offers == sorted(set(offers))
+    else:
+        assert widths[-1] == widths[0] + 1
+    if widths[-1] > widths[0]:
+        short = run((0, 25), limit=widths[0])
+        assert short.count("gc complete") == swept.count(parked[0])
     run(swept_both, limit=max(widths))
     package(source.replace("gc_threshold = 8192", "gc_threshold = 8388608"))
     assert "gc incomplete" not in run(retained)
@@ -89,10 +99,11 @@ def check(coil, runner, std, directory, level):
         if start != 43 || end != 43 { panic "extra"; }
         match t.join()"""))
     assert 'Err("foreign")' in run(retained)
-    print(f"O{level} passed with {len(swept)} sweeps, words {min(widths)}..{max(widths)}")
+    print(f"mode={mode} O{level} passed with {len(swept)} sweeps, words {min(widths)}..{max(widths)}")
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         for opt in (0, 2):
-            check(*sys.argv[1:], Path(tmp), opt)
+            for codegen in (0, 1):
+                check(*sys.argv[1:], Path(tmp), opt, codegen)
