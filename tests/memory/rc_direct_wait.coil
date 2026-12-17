@@ -1,0 +1,63 @@
+// @skip memory-arena Checks Counting finalizer timing.
+// @skip memory-gc Checks Counting finalizer timing.
+// Direct entry without the closure or generator frames of Scope::spawn.
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cancel, task_cond_new, task_cond_wait, task_cond_notify};
+use gc::collect;
+use tests::assert;
+
+static let drops: int = 0;
+
+static let value: int = 0;
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        drops += self.id;
+    }
+}
+
+gen fn direct_wait(int key) -> coroutine<unit, unit, int> {
+    let token = new Token(11);
+    let _ = task_cond_wait(key);
+    value = token.id;
+    return 0;
+}
+
+fn exercise(bool cancel) -> bool {
+    drops = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let id = task_spawn(s, direct_wait(key));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    if cancel {
+        task_cancel(id);
+    } else {
+        task_cond_notify(key);
+    }
+    collect();
+    let queued = drops == 0 && value == 0;
+    let status = task_join(id);
+    let _ = task_scope_close(s);
+    collect();
+    collect();
+    let finished = if cancel {
+        status == 2 && value == 0
+    } else {
+        status == 0 && value == 11
+    };
+    return blocked && queued && finished && drops == 11;
+}
+
+test("direct wait keeps the owner across a signal") {
+    assert!(exercise(false));
+}
+
+test("direct wait cancellation releases the owner once") {
+    assert!(exercise(true));
+}
