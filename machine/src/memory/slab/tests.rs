@@ -313,3 +313,20 @@ fn region_refill_finds_a_transferred_release_after_many_classes() {
     assert_eq!(slab.alloc_young(layout), expected);
     slab.free(held);
 }
+
+#[test]
+fn a_limited_return_retires_in_table_order_and_keeps_free_order() {
+    let mut slab = Slab::new();
+    let layout = Layout::from_size_align(CHUNK, 8).unwrap();
+    let slots = std::array::from_fn::<_, 5, _>(|_| slab.alloc(layout));
+    for i in [3, 0, 4, 1] {
+        slab.free(slots[i]);
+    }
+    assert_eq!(slab.drop_empty_chunks(0, 2), 2 * CHUNK);
+    for (i, p) in slots.iter().enumerate() {
+        assert_eq!(slab.contains_slot(p.as_ptr() as u64), i >= 2);
+    }
+    assert_eq!(slab.alloc(layout), slots[4]);
+    assert_eq!(slab.alloc(layout), slots[3]);
+    assert_eq!(slab.drop_empty_chunks(0, 2), 0);
+}
