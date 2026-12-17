@@ -1,0 +1,90 @@
+// @skip memory-arena Checks Counting finalizer timing.
+// @skip memory-gc Checks Counting finalizer timing.
+use gc::collect;
+use tests::assert;
+
+class Ticket {
+    pub id: int,
+}
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+impl Ticket {
+    fn drop() {
+        drops += 1;
+        total += self.id;
+    }
+}
+
+enum Slot {
+    Full(Ticket, Ticket),
+    Empty,
+}
+
+enum Envelope {
+    Present(Slot, int),
+    Absent,
+}
+
+#[inline(never)]
+fn wrap(int i) -> Envelope {
+    if i % 4 == 0 {
+        return Envelope::Absent;
+    }
+    if i % 2 == 0 {
+        return Envelope::Present(Slot::Empty, i);
+    }
+    let item = new Ticket(i);
+    return Envelope::Present(Slot::Full(item, item), i);
+}
+
+#[inline(never)]
+fn read(Slot s, Ticket fallback) -> Ticket {
+    return match s {
+        Slot::Full(a, b) => {
+            collect();
+            if a.id == b.id {
+                return a;
+            }
+            return b;
+        },
+        Slot::Empty => fallback,
+    };
+}
+
+#[inline(never)]
+fn walk(int n) -> int {
+    let saved = new Ticket(100);
+    let current = saved;
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        current = match wrap(i) {
+            Envelope::Present(slot, k) => {
+                let a = read(slot, saved);
+                let b = read(slot, saved);
+                if a.id != b.id || k != i {
+                    panic "payload changed";
+                }
+                b
+            },
+            Envelope::Absent => saved,
+        };
+        collect();
+        sum += current.id;
+        i += 1;
+    }
+    return sum;
+}
+
+test("repeated nested matches keep payloads across a loop join") {
+    drops = 0;
+    total = 0;
+    assert!(walk(12) == 636);
+    collect();
+    collect();
+    assert!(drops == 7);
+    assert!(total == 136);
+}
