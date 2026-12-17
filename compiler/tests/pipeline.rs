@@ -649,18 +649,28 @@ fn compile_src_with_tests(src: &str) -> (Pipeline, Compiled) {
 fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
     let src = include_str!("../../tests/memory/rc_direct_wait.coil");
     let (pipeline, compiled) = compile_src_with_tests(src);
-    let f = compiled.body("direct_wait");
-    let (site, owner, home) = f.wait_owner.unwrap_or_else(|| panic!("no certified wait in {f}"));
-    let insts = &f.blocks[0].insts;
-    let at = insts.iter().position(|i| matches!(i, MirInst::HostInvoke {
-        native_id: common::TASK_COND_WAIT_ID, dest, ..
-    } if *dest == site)).unwrap();
-    assert!(insts[..at].iter().any(|i| matches!(i, MirInst::HomeStore { home: h, .. } if *h == home)));
-    assert!(insts[at + 1..].iter().any(|i| matches!(i, MirInst::RcDec { src, .. } if *src == owner)));
-    assert_ne!(f.counted_homes().unwrap() & (1 << home), 0);
+    let check = |f: &MirFunc, n: usize| {
+        let proof = f.wait_owners.as_ref().unwrap_or_else(|| panic!("no certified wait in {f}"));
+        let insts = &f.blocks[0].insts;
+        let at = insts.iter().position(|i| matches!(i, MirInst::HostInvoke {
+            native_id: common::TASK_COND_WAIT_ID, dest, ..
+        } if *dest == proof.site)).unwrap();
+        assert_eq!(proof.slots.len(), n);
+        let mut mask = 0u64;
+        for &(owner, home) in &proof.slots {
+            let bit = 1u64 << home;
+            assert_eq!(mask & bit, 0);
+            mask |= bit;
+            assert!(insts[..at].iter().any(|i| matches!(i, MirInst::HomeStore { home: h, .. } if *h == home)));
+            assert!(insts[at + 1..].iter().any(|i| matches!(i, MirInst::RcDec { src, .. } if *src == owner)));
+        }
+        assert_eq!(f.counted_homes().unwrap() & mask, mask);
+    };
+    check(compiled.body("direct_wait"), 1);
+    check(compiled.body("grouped_wait"), 3);
     let bytes = compiler::native_mir::archive::encode(&compiled.bodies, &body_ids(&pipeline), &[]);
     let (decoded, _) = compiler::native_mir::archive::decode(&bytes).unwrap();
-    assert!(decoded.iter().all(|b| b.mir.wait_owner.is_none()));
+    assert!(decoded.iter().all(|b| b.mir.wait_owners.is_none()));
 
     // The interpreter's raw entry retains the safepoint barrier alias.
     let mut raw = test_pipeline();
@@ -669,10 +679,24 @@ fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
     compiler::native_mir::start_raw_capture();
     raw.compile_src(src).expect("direct wait in raw MIR");
     let bodies = compiler::native_mir::take_native_capture();
-    assert!(bodies.iter().any(|b| b.name == "direct_wait" && b.mir.wait_owner.is_some()));
+    for (name, n) in [("direct_wait", 1), ("grouped_wait", 3)] {
+        check(&bodies.iter().find(|b| b.name == name).unwrap().mir, n);
+    }
 
     let (_, nested) = compile_src_with_tests(include_str!("../../tests/memory/rc_wait_owners.coil"));
-    assert!(nested.bodies.iter().all(|b| b.mir.wait_owner.is_none()));
+    assert!(nested.bodies.iter().all(|b| b.mir.wait_owners.is_none()));
+
+    // Every local stays live across this wait. No partial certificate
+    // when the full set no longer fits the counted-home mask.
+    let locals = (0..65).map(|i| format!("let x{i} = new Token({});", if i == 0 { 11 } else { 0 })).collect::<String>();
+    let sum = (0..65).map(|i| format!("x{i}.id")).collect::<Vec<_>>().join(" + ");
+    let wide = src.replace("let token = new Token(11);", &locals)
+        .replace("value = token.id;", &format!("value = {sum};"))
+        .replace("released == 1;", "released == 65;");
+    let (_, compiled) = compile_src_with_tests(&wide);
+    let wide_body = compiled.body("direct_wait");
+    assert!(wide_body.homes.len() >= 65);
+    assert!(wide_body.wait_owners.is_none());
 }
 
 fn run_harness_src(src: &str) -> String {

@@ -113,39 +113,66 @@ after signal or cancellation, before join. The caller and callee own
 distinct guards. Both must survive until cleanup, run their defers in
 stack order and finalize exactly once.
 
-### First supported wait
+### Direct condition waits
 
 Fresh MIR may prove one direct condition wait in a single straight-line
-task body. The count pass supplies the wait destination, one live local
-object and its unwind home. The only parameter is the scalar condition
-key. The host returns a scalar status into a separate register. There is
-no caller frame in the activation. The home must still hold the same
-owner on that return edge and on entry to the cancellation pad.
+task body. Its only parameter is the scalar condition key. The host
+returns a scalar status into a separate register. There is no caller
+frame in the activation.
 
-The certificate is compiler-local. Archives deliberately omit it and
-their decoded bodies remain opaque. A heap-parked interpreter activation
-can lend a single stable slot to its scheduler. The parked state identity
-must match the outermost call. Only Counting reads this slot as a root,
-while the task remains blocked on that condition. No generator close
-obligation is created. A wake or cancellation revokes the loan before
-dispatch. The task continues to own the count throughout.
+The count pass lists the locally allocated objects in definition order.
+Only initialization with scalar fields is allowed before the wait.
+The set must be nonempty and equal to the SSA owners live across the
+return edge. Each owner must have a distinct home representable in the
+existing 64-bit mask, a normal decrement after the wait and a decrement
+in the cancellation pad. The pad may cover later acquisitions too. If
+its own mask cannot be represented, the entire wait stays opaque.
 
 At interpreter exit the call must have one frame, no caller or compiled
-callee, a matching entry and wait operation, and a home equal to the
-object register. Its register buffer stays allocated until the call is
-consumed. A wait has no yielded word, so the interpreter uses that field
-to identify the exact boxed activation that attests to the slot. The
-machine checks this against the final parked state and clears the field.
-A wrapper cannot reuse its callee's proof.
+callee, and the exact entry and wait operation. The interpreter validates
+every index, cleanup bit and nonzero home against its object register
+before publishing anything. The borrowed mask covers only the wait's
+owners. For example, three locals in homes 0 through 2 produce mask 7
+even if the returned value will later occupy home 3. The register
+buffer stays fixed until the parked call is consumed.
 
-The folded policy returns a separate task permission. The driver visits
-the borrowed home as a pinned host root only with that permission. A task
-record stores one flag, with no copied words and no per-owner callback
-at suspension. With heap parking enabled, the collector checks the
-parked task table for published slots during a root walk.
+The interpreter uses the otherwise empty yielded word of a wait to
+identify the exact boxed activation attesting to the set. The machine
+checks this against the final parked state and clears the word. A
+wrapper cannot reuse its callee's proof.
+
+The folded Coil policy grants one task permission for the whole set.
+The single-threaded scheduler owns that flag. A Counting root walk
+visits the marked slots as pinned host roots only while the task is
+blocked with permission. Withdrawal clears the flag before any
+continuation or cleanup runs. The task owns its counts throughout.
+There are no copied root words, per-slot policy calls or changes to
+generator close eligibility.
 
 The direct cases in `tests/memory/rc_direct_wait.coil` use the scheduler
 primitives that implement task conditions. They exercise fresh MIR with
 `COIL_NO_FIBERS=1`. Add `COIL_MIR_ARCHIVE_CHECK=1` to run the same
-lifecycle without the certificate. The usual child closure in
-`Scope::spawn` requires caller coverage and stays opaque.
+lifecycle without a certificate. The multi-owner cases collect between
+signal and dispatch, cancel a second task, and test sibling failure
+during scope teardown.
+
+### Extending coverage
+
+- **Native code** needs a map keyed to the actual stop or return address
+  after register allocation. Each owner must be in a stable stack slot
+  or an explicitly saved register with known stack bounds. A whole
+  fiber chain must be accounted for before lending any view. Cached
+  code images without compatible maps must continue to refuse it.
+- **MIR archives** currently omit this compiler-local evidence. A future
+  encoding must bind the wait site, owner definitions and home indices
+  to the exact body, validate the complete set against normal and unwind
+  edges, and version the section with an explicit old-reader policy.
+  A cleanup mask by itself cannot distinguish older uncertified bodies.
+  This implementation keeps the archive and MIR formats unchanged.
+- **Scope::spawn** adds a wrapper and closure call. Each caller needs
+  ownership facts for the precise pending return, including captures,
+  arguments retained for retry and any result still awaiting publication.
+  The engine must bind every map to the stopped chain and distinguish
+  a proven empty frame from a missing map. Publish and withdraw the
+  chain together. An uncovered caller, mixed-engine callee or foreign
+  transition keeps the whole chain opaque.

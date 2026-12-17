@@ -270,8 +270,8 @@ fn through_archive(bodies: Vec<NativeBody>, body_ids: &HashMap<String, u32>) -> 
     assert_eq!(back.len(), bodies.len(), "bodies through the archive format");
     for (mut a, b) in bodies.into_iter().zip(&back) {
         // A decoded body must never inherit an in-memory wait proof.
-        assert!(b.mir.wait_owner.is_none());
-        a.mir.wait_owner = None;
+        assert!(b.mir.wait_owners.is_none());
+        a.mir.wait_owners = None;
         assert_eq!(a.name, b.name);
         assert_eq!(a.entry, b.entry, "{}", a.name);
         assert!(a.mir == b.mir, "{} changed through the archive format", a.name);

@@ -25,6 +25,14 @@ impl MirBlock {
     }
 }
 
+/// Compiler-local evidence for one direct condition wait. Each pair
+/// names an owned SSA definition and its distinct unwind home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitOwners {
+    pub site: ValueId,
+    pub slots: Vec<(ValueId, u16)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirFunc {
     pub name: String,
@@ -123,10 +131,9 @@ pub struct MirFunc {
     /// lowered and read once, by the count insertion, which clears it: it
     /// is not in the archive.
     pub scalar_words: HashSet<ValueId>,
-    /// Fresh count insertion only. The direct condition wait's scalar
-    /// result, sole owned object live across it and its unwind home.
-    /// Never serialized. Decoding starts opaque, even with a cleanup pad.
-    pub wait_owner: Option<(ValueId, ValueId, u16)>,
+    /// Only fresh count insertion can supply a complete set. An archive
+    /// decodes with no certificate even if the body has a cleanup pad.
+    pub wait_owners: Option<Box<WaitOwners>>,
     /// Words whose source type is `string`: a store that keeps one past the
     /// body goes through `string_keep` ([`super::string_keep`]), which copies a
     /// view that pins a much larger buffer. Filled as HIR is lowered and read
@@ -364,7 +371,7 @@ impl MirFunc {
             bound_words: HashSet::new(),
             local_binds: Vec::new(),
             scalar_words: HashSet::new(),
-            wait_owner: None,
+            wait_owners: None,
             string_words: HashSet::new(),
             pair_twin: None,
         }
