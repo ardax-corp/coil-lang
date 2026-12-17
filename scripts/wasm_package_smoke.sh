@@ -32,6 +32,25 @@ cd "$work"
 for mode in interp compiled; do
   codegen=0
   [[ $mode == compiled ]] && codegen=1
+  # The nested call always retains. Only the sole interpreted main
+  # publishes its words. A truncated publication must retain both items.
+  out="roots.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_roots.coil" 2> "$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  retained='1 0 11 23 11 37'
+  if [[ $mode == compiled ]]; then
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+    [[ $(node_run "$out.wasm") == "$retained" ]]
+  else
+    [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == '1 1 11 0 11 37' ]]
+    grep -q '^coil roots: gc complete .*static=1 .*parity=ok' "$out.trace"
+    [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "$retained" ]]
+  fi
+  echo "ok   roots ($mode)"
+
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
   for strategy in bump recycle; do

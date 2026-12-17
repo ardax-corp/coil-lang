@@ -1,0 +1,46 @@
+// The five-field shape uses the allocation helper in both engines.
+// Print nested collect + 1, direct sweep progress, two weak upgrades,
+// a live local and a static reachable only through the runtime snapshot.
+use gc::{collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+static let saved: Option<Item> = None;
+
+#[inline(never)]
+fn nested() -> int {
+    saved = Some(new Item(37, 2, 3, 4, 5));
+    return collect() + 1;
+}
+
+fn main() {
+    let kept = new Item(11, 2, 3, 4, 5);
+    let live = weak(kept);
+    let dead = expired(23);
+    let first = nested();
+    let freed = if collect() > 0 { 1 } else { 0 };
+    let held = match saved { Some(v) => v.n, None => 0, };
+    let _ = println(format("%i %i %i %i %i %i", first, freed, read(live), read(dead), kept.n, held));
+}
