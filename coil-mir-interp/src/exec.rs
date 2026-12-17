@@ -1032,10 +1032,18 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                     // Copy even the parallel-move scratch before polling.
                     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
                     let _header = if e.back && !DEBUG && machine::conservative::on()
-                        && (*ctx).has_finalizers == 0 && (*act).complete_frames(&*ctx, body)
+                        && (*ctx).has_finalizers == 0
                     {
-                        machine::conservative::wasi::header(ctx, (*ctx).entry_data as usize,
-                            &(*act).regs, &(*act).scratch, (*act).frames.len(), machine::conservative::wasi::Pressure::Interpreter)
+                        use machine::conservative::wasi::{Pressure, header};
+                        let trigger = if (*act).complete_frames(&*ctx, body) {
+                            Some(Pressure::Interpreter)
+                        } else if (*act).applied_frames(&*ctx, body) && (*act).transparent_apply() {
+                            Some(Pressure::Applied)
+                        } else {
+                            None
+                        };
+                        trigger.and_then(|poll| header(ctx, (*ctx).entry_data as usize,
+                            &(*act).regs, &(*act).scratch, (*act).frames.len(), poll))
                     } else {
                         None
                     };
@@ -1578,10 +1586,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     }
                     // The active depth is not a parked census. Only the
                     // separately validated task/generator pair can use it.
-                    if (*act).frames.iter().all(|f| {
-                        let b = &*f.body;
-                        !b.refused && !b.is_drop && !b.mir.opaque_words && b.mir.home_base.is_none()
-                    }) {
+                    if (*act).transparent_apply() {
                         machine::conservative::wasi::publish_applied(ctx, (*ctx).entry_data as usize,
                             &(*act).regs, (*act).frames.len(), invoke)
                     } else {

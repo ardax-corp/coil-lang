@@ -2928,6 +2928,11 @@ impl GcHost for Driver<'_> {
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());
         }
+        if snapshot.trigger == Some(crate::conservative::wasi::Pressure::Applied)
+            && let Some(n) = snapshot.apply_depth && crate::roots::reporting()
+        {
+            eprintln!("coil roots: wasi interp apply pressure frames={n} words={}", words.len());
+        }
         if snapshot.trigger == Some(crate::conservative::wasi::Pressure::Interpreter)
             && let Some(n) = frames && n > 1 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report")
         {

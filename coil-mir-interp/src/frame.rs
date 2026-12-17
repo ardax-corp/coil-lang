@@ -130,11 +130,22 @@ impl Activation {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    /// Explicit collection only. Do not extend the parked, pressure or
-    /// mixed proofs to indirect callers.
+    /// A resolved, all-interpreted active chain. Its depth never proves
+    /// coverage of a separate task or suspended generator.
     pub(crate) unsafe fn applied_frames(&self, ctx: &NativeCtx, body: &Body) -> bool {
         self.frames.iter().any(|frame| frame.applied.is_some())
             && unsafe { self.validate_frames(ctx, body, true) && (&*body.program).bodies.iter().all(|b| b.native.is_none()) }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    /// # Safety
+    /// Call only after applied_frames checked this live activation.
+    pub(crate) unsafe fn transparent_apply(&self) -> bool {
+        self.frames.iter().all(|f| {
+            // SAFETY: the validated frame belongs to the current program.
+            let b = unsafe { &*f.body };
+            !b.refused && !b.is_drop && !b.mir.opaque_words && b.mir.home_base.is_none()
+        })
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]

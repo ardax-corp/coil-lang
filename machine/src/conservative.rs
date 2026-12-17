@@ -503,6 +503,7 @@ pub mod wasi {
     #[derive(Clone, Copy, PartialEq)]
     pub enum Pressure {
         Interpreter,
+        Applied,
         Compiled,
     }
 
@@ -819,7 +820,8 @@ pub mod wasi {
         if ACTIVE.take().is_some() || census_frames == Some(0) { return None }
         let limit = match (source, census_frames, trigger) {
             (Source::Interpreter, None, _) => return None,
-            (Source::Interpreter, Some(_), _) | (Source::Applied, Some(_), None) | (Source::ExplicitCompiledChain, _, None)
+            (Source::Interpreter, Some(_), _) | (Source::Applied, Some(_), None | Some(Pressure::Applied))
+            | (Source::ExplicitCompiledChain, _, None)
             | (Source::Compiled, Some(1), None)
             | (Source::Compiled, Some(_), Some(Pressure::Compiled)) => active_limit(),
             _ => {
@@ -918,6 +920,18 @@ pub mod wasi {
         let source = match trigger {
             Pressure::Interpreter => Source::Interpreter,
             Pressure::Compiled => Source::Compiled,
+            Pressure::Applied => {
+                // SAFETY: the running interpreter owns this context and heap.
+                // Never lend the caller across a pending cleanup. Scheduler
+                // releases are separately checked by host_collect.
+                let heap = unsafe { ctx.as_ref()?.heap.as_ref()? };
+                if heap.drops_due() || heap.slab_remote_frees_due() || crate::memory::orphans_due() {
+                    return None;
+                }
+                // install keeps only apply_depth. No census_frames means
+                // even a single coroutine in the heap prevents this sweep.
+                Source::Applied
+            }
         };
         install(ctx, body, regs, scratch, Some(frames), Some(trigger), source)
     }
