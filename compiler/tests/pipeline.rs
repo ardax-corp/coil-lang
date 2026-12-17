@@ -645,12 +645,14 @@ fn compile_src_with_tests(src: &str) -> (Pipeline, Compiled) {
     (pipeline, compiled)
 }
 
+fn wait_bytes(program: &common::ArchivedProgram) -> rkyv::util::AlignedVec {
+    rkyv::to_bytes::<rkyv::rancor::Error>(program).unwrap()
+}
+
 fn wait_archive(pipeline: &Pipeline, compiled: &Compiled) -> common::ArchivedProgram {
-    let program = pipeline.archive(compiled.constants.clone(), |debug| {
+    pipeline.archive(compiled.constants.clone(), |debug| {
         compiler::native_mir::archive::encode(&compiled.bodies, &body_ids(pipeline), &debug.inline_scopes)
-    });
-    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&program).unwrap();
-    common::decode_archived_program(&bytes).unwrap()
+    })
 }
 
 #[test]
@@ -670,12 +672,12 @@ fn direct_wait_manifest_checks_the_decoded_body_before_restoring_owners() {
         };
         let ids = body_ids(&pipeline);
         let loaded = wait_archive(&pipeline, &compiled);
-        let (capture, manifest) = Capture::issue(&compiled.bodies, &ids, &loaded)
+        let (capture, manifest) = Capture::issue(&compiled.bodies, &ids, &wait_bytes(&loaded))
             .unwrap_or_else(|| panic!("missing direct wait, raw={raw}"));
         drop(compiled);
         let Manifest::Direct { section_digest, records } = &manifest else { panic!("unknown schema") };
         let [record] = records.as_slice() else { panic!("unexpected records {records:?}") };
-        let restored = capture.decode(Some(&manifest)).unwrap();
+        let restored = capture.admit(Some(&manifest));
         assert_eq!(restored[record.ordinal].name, "direct_wait");
         let proof = restored[record.ordinal].mir.wait_owners.as_ref().unwrap();
         assert!(proof.task_entry);
@@ -683,7 +685,7 @@ fn direct_wait_manifest_checks_the_decoded_body_before_restoring_owners() {
         assert_eq!(proof.slots, [(record.owner, record.home)]);
         assert_eq!(restored.iter().filter(|b| b.mir.wait_owners.is_some()).count(), 1);
         let opaque = |candidate: Option<&Manifest>| {
-            assert!(capture.decode(candidate).unwrap().iter().all(|b| b.mir.wait_owners.is_none()));
+            assert!(capture.admit(candidate).iter().all(|b| b.mir.wait_owners.is_none()));
         };
         opaque(None);
         opaque(Some(&Manifest::Unsupported));
@@ -707,8 +709,8 @@ fn direct_wait_manifest_checks_the_decoded_body_before_restoring_owners() {
             opaque(Some(&directory(vec![changed])));
         }
         // Re-encoding a decoded legacy section cannot mint fresh evidence.
-        let legacy = capture.decode(None).unwrap();
-        assert!(Capture::issue(&legacy, &ids, &loaded).is_none());
+        let legacy = capture.admit(None);
+        assert!(Capture::issue(&legacy, &ids, &wait_bytes(&loaded)).is_none());
 
         let cases = pipeline.test_cases();
         let direct: Vec<_> = cases.iter().filter(|(name, _)| name.starts_with("direct wait ")).cloned().collect();
@@ -723,6 +725,44 @@ fn direct_wait_manifest_checks_the_decoded_body_before_restoring_owners() {
 }
 
 #[test]
+fn direct_wait_manifest_requires_the_entire_program_before_admission() {
+    use compiler::native_mir::archive::{self, wait::Capture};
+    let (pipeline, compiled) = compile_src_with_tests(include_str!("../../tests/memory/rc_direct_wait.coil"));
+    let program = wait_archive(&pipeline, &compiled);
+    let ids = body_ids(&pipeline);
+    assert!(Capture::issue(&compiled.bodies, &ids, &wait_bytes(&program)).is_some());
+
+    // A valid wait elsewhere cannot compensate for missing program facts.
+    // These incomplete internal inputs are only passed to the verifier.
+    let mut missing = program.clone();
+    missing.fn_symbols.pop();
+    assert!(Capture::issue(&compiled.bodies, &ids, &wait_bytes(&missing)).is_none());
+    let mut startup = program.clone();
+    startup.startup.push(common::StartupOp::Init { entry: ids["exercise"], slot: startup.static_slot_count });
+    assert!(Capture::issue(&compiled.bodies, &ids, &wait_bytes(&startup)).is_none());
+
+    // A different task's cleanup must also pass ordinary MIR verification.
+    let mut bodies = compiled.bodies.clone();
+    let other = bodies.iter().position(|b| b.name == "grouped_wait").unwrap();
+    let pad = bodies[other].mir.cleanup.as_deref_mut().unwrap();
+    pad.ret_ty = Some(compiler::native_mir::MirTy::F64);
+    assert!(pad.verify().is_err());
+    let mut incomplete = program.clone();
+    incomplete.native_mir = archive::encode(&bodies, &ids, &[]);
+    assert!(Capture::issue(&bodies, &ids, &wait_bytes(&incomplete)).is_none());
+
+    // Remove the other task and its entry metadata together. Its caller
+    // still names it, so the linker's closure check must refuse the set.
+    let removed = bodies.remove(other);
+    assert!(bodies.iter().any(|b| b.mir.code_targets().contains(&removed.entry.unwrap())));
+    let mut ids = ids;
+    ids.remove(&removed.name);
+    incomplete.fn_symbols.retain(|s| s.name != removed.name);
+    incomplete.native_mir = archive::encode(&bodies, &ids, &[]);
+    assert!(Capture::issue(&bodies, &ids, &wait_bytes(&incomplete)).is_none());
+}
+
+#[test]
 fn direct_wait_manifest_needs_scalar_layouts_and_an_exclusive_entry() {
     use compiler::native_mir::archive::wait::Capture;
     let fixture = include_str!("../../tests/memory/rc_direct_wait.coil");
@@ -730,7 +770,7 @@ fn direct_wait_manifest_needs_scalar_layouts_and_an_exclusive_entry() {
     let (pipeline, compiled) = compile_src_with_tests(src);
     let ids = body_ids(&pipeline);
     let program = wait_archive(&pipeline, &compiled);
-    let issue = |archive: &common::ArchivedProgram| Capture::issue(&compiled.bodies, &ids, archive).is_some();
+    let issue = |archive: &common::ArchivedProgram| Capture::issue(&compiled.bodies, &ids, &wait_bytes(archive)).is_some();
     assert!(issue(&program));
     // Metadata validation only. Do not execute an incomplete program.
     let mut missing = program.clone();
@@ -752,7 +792,7 @@ fn direct_wait_manifest_needs_scalar_layouts_and_an_exclusive_entry() {
     let (pipeline, compiled) = compile_src_with_tests(&src);
     let loaded = wait_archive(&pipeline, &compiled);
     assert!(compiled.body("direct_wait").wait_owners.is_some());
-    assert!(Capture::issue(&compiled.bodies, &body_ids(&pipeline), &loaded).is_none());
+    assert!(Capture::issue(&compiled.bodies, &body_ids(&pipeline), &wait_bytes(&loaded)).is_none());
     let (bodies, _) = compiler::native_mir::archive::decode(&loaded.native_mir).unwrap();
     let legacy = Compiled { constants: loaded.constants, bodies };
     for (name, passed) in run_each_case(legacy, &pipeline, pipeline.test_cases()) {
@@ -771,14 +811,14 @@ fn direct_wait_manifest_is_atomic_and_needs_fresh_exit_evidence() {
     let (pipeline, mut compiled) = compile_src_with_tests(&format!("{prefix}gen fn second_wait{second}"));
     let ids = body_ids(&pipeline);
     let loaded = wait_archive(&pipeline, &compiled);
-    let (capture, manifest) = Capture::issue(&compiled.bodies, &ids, &loaded).unwrap();
-    let restored = capture.decode(Some(&manifest)).unwrap();
+    let (capture, manifest) = Capture::issue(&compiled.bodies, &ids, &wait_bytes(&loaded)).unwrap();
+    let restored = capture.admit(Some(&manifest));
     assert_eq!(restored.iter().filter(|b| b.mir.wait_owners.is_some()).count(), 2);
     let Manifest::Direct { section_digest, mut records } = manifest else { panic!("no directory") };
     let ordinal = records[1].ordinal;
     let opaque = |records| {
         let changed = Manifest::Direct { section_digest, records };
-        assert!(capture.decode(Some(&changed)).unwrap().iter().all(|b| b.mir.wait_owners.is_none()));
+        assert!(capture.admit(Some(&changed)).iter().all(|b| b.mir.wait_owners.is_none()));
     };
     opaque(records[..1].to_vec());
     opaque(records.iter().rev().cloned().collect());
@@ -795,7 +835,7 @@ fn direct_wait_manifest_is_atomic_and_needs_fresh_exit_evidence() {
         let release = insts.iter().position(|i| matches!(i, MirInst::RcDec { .. })).unwrap();
         insts.remove(release);
         let incomplete = wait_archive(&pipeline, &compiled);
-        let Some((_, Manifest::Direct { records, .. })) = Capture::issue(&compiled.bodies, &ids, &incomplete) else {
+        let Some((_, Manifest::Direct { records, .. })) = Capture::issue(&compiled.bodies, &ids, &wait_bytes(&incomplete)) else {
             panic!("unrelated certificate lost");
         };
         assert_eq!(records.len(), 1);

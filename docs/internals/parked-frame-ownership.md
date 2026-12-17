@@ -271,16 +271,37 @@ continue to rely on ordinary Counting ownership.
 ### In-memory direct-wait manifest
 
 `compiler::native_mir::archive::wait::Capture::issue` is an explicit
-compiler harness operation. It checks the exact section against fresh
-MIR and checks the proposed direct records against ownership insertion.
-The capture retains only an immutable reference to the ordinary decoded
-program. The optional manifest travels separately. Neither the archive
-nor the native image gains any bytes or version numbers.
+compiler harness operation. The optional manifest travels separately.
+Neither the archive nor the native image gains bytes or version numbers.
 
-`Capture::decode` uses the unchanged section reader. With no metadata,
-it returns opaque bodies. For the direct schema it enumerates eligible
-bodies independently of the directory. It reconstructs the following
-facts from the decoded program.
+The harness enforces the following ordering.
+
+1. Decode the ordinary outer archive through `common::decode_archived_program`.
+   Limit this experiment to the current Counting format without exports.
+   Require the section to match the fresh compiler capture byte for byte,
+   including inline scopes, before invoking the existing MIR reader.
+2. Construct a private `VerifiedProgram` from the entire decoded set.
+   Link names and labels must be unique. Initializer and test display
+   names can differ from their link names. The compiler entry table,
+   archive symbols and decoded entry map must agree, including unique
+   pcs. Helpers may have a label without a pc. Check startup and main
+   references, static slot bounds and snapshot references through the
+   existing heap snapshot decoder.
+3. Run the compiler linker's unresolved-target check on every body.
+   Run `MirFunc::verify` and `verify_dominance` on every body and
+   cleanup pad, including those unrelated to a wait. Reject refused
+   bodies. A failure anywhere prevents issuance. This conservative
+   subset can exclude valid expanded functions whose definition order
+   only satisfies the later dominance check.
+4. Only now derive direct records and compare them with ownership
+   insertion. Keep the verified program with no compiler witnesses.
+   `Capture::admit` reconstructs the complete directory independently
+   from that program. It attaches proofs to a separate copy only after
+   full agreement. A subsequent admission with absent or inconsistent
+   metadata returns opaque bodies even after success. The runtime still
+   validates the stopped activation and controls publication.
+
+The direct schema requires the following facts.
 
 - The program uses Counting, has no exports and has a unique pc and
   entry label for the candidate. The entry is neither main nor startup.
@@ -306,14 +327,14 @@ entire set opaque. Tests round-trip the outer archive, drop the original
 MIR, then verify and run signal and cancellation with collection while
 blocked. Legacy decoding of the same section also runs both cases.
 
-This proof assumes a complete compiler-produced program with validated
-layout tables. It covers references in that program, not arbitrary
-external invocation or a pruned set of bodies. Before persistence,
-coordinate archive versions, validate the source tables and whole-program
-entry coverage at the loader boundary, and bind cache hits to the verified
-program before installing native code. Index entry references once before
-using this prototype on large programs. There is no change to production
-archive admission, cached code or runtime publication checks.
+The harness relies on exact fresh compiler provenance for the section
+and program tables. Closure over recorded references cannot prove that
+an external producer retained every body or that an arbitrary external
+invocation is safe. A persisted reader must establish equivalent source
+and layout authority before admission, including entry coverage before
+pruning. Bind cache hits to that verified program before installing
+native code. Index references once before scaling to large programs.
+The ordinary decoder, cached code and runtime publication are unchanged.
 
 ### Proposed archive extension for single-frame waits
 
