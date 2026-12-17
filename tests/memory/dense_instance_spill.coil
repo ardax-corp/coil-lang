@@ -1,0 +1,71 @@
+// @skip memory-arena Regions can defer finalization.
+// @skip memory-gc Conservative roots can defer finalization.
+use gc::collect;
+use tests::assert;
+
+static let trace: int = 0;
+
+class Owner {
+    pub id: int,
+}
+
+impl Owner {
+    fn drop() {
+        trace = trace * 10 + self.id;
+        collect();
+    }
+}
+
+class Dense {
+    pub a: Owner,
+    pub b: Owner,
+    pub c: Owner,
+    pub d: Owner,
+    pub e: Owner,
+    pub f: Owner,
+    pub g: Owner,
+    pub h: Owner,
+    pub i: Owner,
+    pub j: Owner,
+    pub k: Owner,
+    pub l: Owner,
+    pub m: Owner,
+}
+
+#[inline(never)]
+fn make(Owner held) -> Dense {
+    let a = new Owner(1);
+    let b = new Owner(2);
+    let c = new Owner(3);
+    return new Dense(a, held, b, c, a, held, b, a, held, b, c, b, a);
+}
+
+#[inline(never)]
+fn read(Dense row) -> int {
+    return row.a.id + row.f.id + row.k.id + row.l.id + row.m.id;
+}
+
+test("dense field disposal keeps the last edge order and a retained child") {
+    trace = 0;
+    let held = new Owner(4);
+    let total = read(make(held));
+    collect();
+    assert!(total == 11 && held.id == 4);
+    assert!(trace == 123);
+}
+
+#[inline(never)]
+fn repeated(Owner a) -> Dense {
+    return new Dense(a, a, a, a, a, a, a, a, a, a, a, a, a);
+}
+
+test("a uniform dense row returns every edge and queues just one last owner") {
+    trace = 0;
+    let held = new Owner(5);
+    let first = read(repeated(held));
+    collect();
+    assert!(first == 25 && trace == 0 && held.id == 5);
+    let last = read(repeated(new Owner(6)));
+    collect();
+    assert!(last == 30 && trace == 6 && held.id == 5);
+}

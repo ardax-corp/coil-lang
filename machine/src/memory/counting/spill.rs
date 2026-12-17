@@ -29,8 +29,8 @@ fn accepts(mut plan: u64, width: usize, kinds: common::PackedKinds) -> bool {
 impl Heap {
     // A complete nominal class row overrides construction hints in
     // ClassSlotKinds. Tagged trailers, generic slots and records stay on
-    // the dynamic walk. The compact cache fits six edges plus F and E.
-    pub(in crate::memory::heap) fn instance_spill_plan(index: usize, row: &[u8]) -> u32 {
+    // the dynamic walk. The cache fits thirteen edges plus F and E.
+    pub(in crate::memory::heap) fn instance_spill_plan(index: usize, row: &[u8]) -> u64 {
         if index == 0
             || !index.is_multiple_of(2)
             || index / 2 >= common::RECORD_TYPE_ID_BASE as usize
@@ -48,7 +48,7 @@ impl Heap {
         let kinds = common::pack_word_kinds(row.iter().copied());
         let plan = schedule(row.len(), kinds);
         if accepts(plan, row.len(), kinds) {
-            u32::try_from(plan).unwrap_or(0)
+            plan
         } else {
             0
         }
@@ -58,6 +58,7 @@ impl Heap {
     /// safepoint or child disposal intervenes between validation and reuse.
     #[inline(never)]
     pub(super) fn release_owned_spill(&mut self, obj: Object, stack: &mut Vec<Object>) -> bool {
+        let mut copies = 1;
         let (payload, plan) = match &obj {
             Object::Enum(gc) => {
                 let e = gc.as_ref();
@@ -81,15 +82,32 @@ impl Heap {
                 let Some(layout) = self.class_layout.get(index) else {
                     return false;
                 };
-                // Recheck identity and finalizer registration at use time.
-                if layout.spill_plan == 0
-                    || i.slot_len() != self.class_kinds[index].len()
-                    || self.never_copied(i.type_id)
-                    || self.memory != common::MemoryStrategy::Counting
-                {
+                let plan = layout.spill_plan(i.slot_len());
+                if plan == 0 {
                     return false;
                 }
-                (&i.storage, u64::from(layout.spill_plan))
+                // With seven or more fields to retire, only reuse a single
+                // owner proof. Mixed rows are cheaper on the dynamic walk.
+                if plan > u64::from(u32::MAX) {
+                    let words = i.storage.as_slice();
+                    let addr = words[(plan & 15) as usize - 1].heap_addr() & !1;
+                    if addr == 0 {
+                        return false;
+                    }
+                    let mut rest = plan >> 4;
+                    while rest & 15 != 15 {
+                        if words[(rest & 15) as usize - 1].heap_addr() & !1 != addr {
+                            return false;
+                        }
+                        rest >>= 4;
+                        copies += 1;
+                    }
+                }
+                // Recheck identity and finalizer registration at use time.
+                if self.never_copied(i.type_id) || self.memory != common::MemoryStrategy::Counting {
+                    return false;
+                }
+                (&i.storage, plan)
             }
             _ => return false,
         };
@@ -111,9 +129,8 @@ impl Heap {
             return false;
         }
         let words = payload.as_slice();
-        // A dense enum has at most eight pointers. Instance schedules
-        // contain at most six pointers, possibly at higher field indices.
-        let mut owners: [Option<Object>; 8] = [None; 8];
+        // A complete instance schedule has at most thirteen owners.
+        let mut owners: [Option<Object>; 13] = [None; 13];
         let mut slots = 0;
         let mut n = 0;
         let mut pending = plan;
@@ -149,6 +166,14 @@ impl Heap {
                             >= count as usize))
             {
                 return false;
+            }
+            if copies > 1 {
+                if (count as usize) < copies {
+                    return false;
+                }
+                owners[..copies].fill(Some(child));
+                n = copies;
+                break;
             }
             owners[slots] = Some(child);
             slots += 1;
@@ -229,6 +254,124 @@ mod tests {
     }
 
     #[test]
+    fn dense_spill_cache_preserves_every_field_and_scalar_prefix() {
+        assert_eq!(std::mem::size_of::<ClassLayout>(), 8);
+        for width in 9..=13 {
+            for mask in 0..1usize << width {
+                let row: Vec<_> = (0..width)
+                    .map(|i| if mask & (1 << i) == 0 { S } else { P })
+                    .collect();
+                let layout = ClassLayout::new(2, &row);
+                let plan = layout.spill_plan(width);
+                assert_eq!(layout.spill_plan(width - 1), 0);
+                assert_eq!(
+                    layout.scalar_prefix(),
+                    row.iter().position(|&k| k == P).unwrap_or(width)
+                );
+                if mask == 0 {
+                    assert_eq!(plan, 0);
+                } else {
+                    assert!(accepts(plan, width, pack_word_kinds(row)));
+                }
+            }
+        }
+        let wide = ClassLayout::new(2, &[S; 512]);
+        assert_eq!((wide.scalar_prefix(), wide.spill_plan(512)), (512, 0));
+        assert_eq!(ClassLayout::new(2, &[P; 14]).spill_plan(14), 0);
+    }
+
+    #[test]
+    fn dense_spill_declines_mixed_or_null_fields_before_any_decrement() {
+        let mut heap = instance_heap(&[P; 13]);
+        let (held, _) = heap.alloc(ObjString::from("held"), Object::String);
+        held.rc_inc();
+        let before = heap.size();
+        let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
+        let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
+        let (c, _) = heap.alloc(ObjString::from("c"), Object::String);
+        let fields = [
+            a.addr(),
+            a.addr() | 1,
+            b.addr(),
+            0,
+            c.addr(),
+            held.addr(),
+            b.addr(),
+            a.addr(),
+            held.addr(),
+            c.addr(),
+            b.addr(),
+            a.addr(),
+            a.addr() | 1,
+        ];
+        let (obj, _) = heap.alloc(
+            ObjInstance::with_slots(1, fields.map(Value::from).to_vec()),
+            Object::Instance,
+        );
+        let mut stack = Vec::new();
+        assert_eq!(
+            (a.rc_count(), b.rc_count(), c.rc_count(), held.rc_count()),
+            (5, 3, 2, 3)
+        );
+        let charge = heap.size();
+        assert!(!heap.release_owned_spill(obj, &mut stack));
+        assert!(stack.is_empty());
+        assert_eq!(heap.size(), charge);
+        assert_eq!(
+            (a.rc_count(), b.rc_count(), c.rc_count(), held.rc_count()),
+            (5, 3, 2, 3)
+        );
+        assert_eq!(heap.rc_release(obj), 4);
+        assert_eq!(held.rc_count(), 1);
+        assert_eq!(heap.size(), before);
+        for null in [0, 12] {
+            let mut fields = vec![Value::from(held.addr()); 13];
+            fields[null] = Value::default();
+            let (obj, _) = heap.alloc(ObjInstance::with_slots(1, fields), Object::Instance);
+            assert!(!heap.release_owned_spill(obj, &mut stack));
+            assert_eq!(held.rc_count(), 13);
+            assert!(stack.is_empty());
+            assert_eq!(heap.rc_release(obj), 1);
+            assert_eq!(held.rc_count(), 1);
+            assert_eq!(heap.size(), before);
+        }
+        assert_eq!(heap.rc_drop(Value::from(held.addr())), 1);
+    }
+
+    #[test]
+    fn dense_spill_replays_all_owners_before_recycling() {
+        for edges in 7..=13 {
+            let mut row = [S; 13];
+            row[13 - edges..].fill(P);
+            let mut heap = instance_heap(&row);
+            let (child, _) = heap.alloc(ObjString::from("dense"), Object::String);
+            child.rc_inc();
+            let before = heap.size();
+            for retained in [true, false] {
+                let mut fields = Vec::with_capacity(20);
+                fields.resize(13 - edges, Value::default());
+                fields.extend((0..edges).map(|i| Value::from(child.addr() | (i as u64 & 1))));
+                let (obj, _) = heap.alloc(ObjInstance::with_slots(1, fields), Object::Instance);
+                if !retained {
+                    assert!(!child.rc_dec());
+                }
+                assert_eq!(child.rc_count() as usize, edges + usize::from(retained));
+                let mut stack = Vec::new();
+                assert!(heap.release_owned_spill(obj, &mut stack));
+                assert_eq!(heap.size(), before);
+                assert_eq!(child.rc_count() as usize, usize::from(retained));
+                if retained {
+                    assert!(stack.is_empty());
+                } else {
+                    assert_eq!(stack.len(), 1);
+                    assert_eq!(stack[0].addr(), child.addr());
+                    assert_eq!(heap.rc_release(stack[0]), 1);
+                    assert_eq!(heap.live_object_count(), 0);
+                }
+            }
+        }
+    }
+    #[test]
     fn instance_spill_returns_high_lanes_and_the_exact_backing_charge() {
         for width in 9..=13 {
             let mut kinds = vec![S; width];
@@ -300,7 +443,10 @@ mod tests {
         let row = [P, S, S, S, S, S, S, S, P];
         assert_eq!(Heap::instance_spill_plan(2, &row), 0xef91);
         assert_eq!(Heap::instance_spill_plan(3, &row), 0);
-        assert_eq!(Heap::instance_spill_plan(2, &[P; 13]), 0);
+        assert_eq!(
+            Heap::instance_spill_plan(2, &[P; 13]),
+            0x0efd_cba9_8765_4321
+        );
         for unknown in [common::WORD_UNKNOWN, common::WORD_TAGGED] {
             let mut partial = row;
             partial[4] = unknown;

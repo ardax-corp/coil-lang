@@ -167,9 +167,37 @@ pub const UNIT_ENUM_FAST: usize = 64;
 
 // Host-only metadata. Neither of the native inline / tail tables
 // may authorize recycling an independently allocated field buffer.
-struct ClassLayout {
-    scalar_prefix: u32,
-    spill_plan: u32,
+struct ClassLayout(u64);
+
+impl ClassLayout {
+    // Thirteen field operations and both terminal actions occupy at
+    // most 60 bits. A checked plan starts with the first pointer's
+    // one-based field number, so it already encodes the scalar prefix.
+    // The high nibble stores the exact validated width, or zero on
+    // prefix-only entries. Class lengths fit in u32.
+    const WIDTH_SHIFT: u32 = 60;
+
+    fn new(index: usize, row: &[u8]) -> Self {
+        let plan = Heap::instance_spill_plan(index, row);
+        if plan != 0 {
+            debug_assert_eq!(plan >> 60, 0);
+            Self(((row.len() as u64) << Self::WIDTH_SHIFT) | plan)
+        } else {
+            Self(row.iter().take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE)).count() as u64)
+        }
+    }
+
+    fn scalar_prefix(&self) -> usize {
+        if self.0 >> Self::WIDTH_SHIFT != 0 { (self.0 as usize & 15) - 1 } else { self.0 as usize }
+    }
+
+    fn spill_plan(&self, width: usize) -> u64 {
+        if width != 0 && self.0 >> Self::WIDTH_SHIFT == width as u64 {
+            self.0 & ((1 << Self::WIDTH_SHIFT) - 1)
+        } else {
+            0
+        }
+    }
 }
 
 /// Managed heap. Objects are linked in an intrusive list for traversal.
@@ -1804,10 +1832,7 @@ impl Heap {
         self.class_layout = table
             .iter()
             .enumerate()
-            .map(|(index, row)| ClassLayout {
-                scalar_prefix: row.iter().take_while(|&&k| matches!(k, common::WORD_SCALAR | common::WORD_BYTE)).count() as u32,
-                spill_plan: Self::instance_spill_plan(index, row),
-            })
+            .map(|(index, row)| ClassLayout::new(index, row))
             .collect();
         self.class_kinds = table;
         self.sync_class_plain();
@@ -1852,7 +1877,7 @@ impl Heap {
     /// True when an instance of `type_id` with `n` slots holds numbers only.
     #[inline]
     pub fn class_leaf(&self, type_id: u32, n: usize) -> bool {
-        self.class_layout.get(common::type_kinds_index(type_id)).is_some_and(|layout| n <= layout.scalar_prefix as usize)
+        self.class_layout.get(common::type_kinds_index(type_id)).is_some_and(|layout| n <= layout.scalar_prefix())
     }
 
     /// True when `type_id`'s row has a tagged slot ([`common::WORD_TAGGED`]).

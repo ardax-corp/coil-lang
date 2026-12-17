@@ -151,12 +151,21 @@ planner has no entry in the program strategy table.
 ## Independently allocated nominal instance buffers
 
 Counting uses the same Coil schedule for a complete class row of 9–13
-words with one to six pointer fields and otherwise only scalar or byte
-fields. The host checks the entire plan when installing class kinds and
-caches it alongside the scalar prefix, adding four bytes per row. Each
-pointer uses a one-based field number through D. Six such operations
-and F and E fit in 32 bits. Denser or wider layouts need a larger
-validated schedule. Tagged or incomplete rows need a concrete active
+words with pointer fields and otherwise only scalar or byte fields. The
+host validates the entire plan when installing class kinds. Each field
+uses a one-based number through D. Thirteen such operations and F and E
+fit in 60 bits. The existing eight-byte host cache entry holds either a
+scalar prefix length or a plan with the exact width in its high nibble.
+The first field operation
+prefix. No plan is serialized.
+
+Rows with up to six pointers may name distinct children. For seven to
+thirteen pointers the host first checks that every scheduled field names
+one non-null owner, ignoring niche bits. This permits a single local slot
+and count check covering all copies. Each edge still receives its own
+decrement in order. A dense row with mixed owners or nulls stays on the
+dynamic walk to avoid a more expensive per-owner preflight. Wider layouts
+need more field opcodes. Tagged or incomplete rows need a concrete active
 layout before a static plan can identify every owned edge.
 
 After the ordinary last-owner decision the host rechecks the current
