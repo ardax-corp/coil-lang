@@ -1772,7 +1772,7 @@ impl Heap {
 
     /// The hook maps header and payload facts to keep, free or defer.
     fn release_action(&self, obj: Object) -> u64 {
-        let flags = u64::from(self.pending_drop(obj))
+        let flags = u64::from(self.release_pending(obj))
             | (u64::from(Self::close_owed(obj)) << 1)
             | (u64::from(matches!(obj, Object::Enum(e) if e.as_ref().payload.is_empty())) << 2)
             | (u64::from(matches!(obj, Object::Root(r) if r.as_ref().payload.is_some())) << 3)
@@ -2025,6 +2025,48 @@ mod tests {
         assert!(heap.rc_store_wide_element(array, 0, &next, 5));
         assert_eq!(array.as_ref().get_lanes(0), Some(next.as_slice()));
         assert_eq!(a.rc_count(), 1);
+    }
+
+    #[test]
+    fn release_admission_preserves_registered_hook_inputs() {
+        use crate::native::NativeCode;
+        use std::sync::Arc;
+
+        // The test interpreter observes the exact legacy argument words.
+        // Return keep even on a pending drop to distinguish the bootstrap.
+        thread_local! {
+            static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        unsafe fn run(body: usize, ctx: *const u64, count: u64, flags: u64) -> u64 {
+            assert_eq!(body, 17);
+            assert!(ctx.is_null());
+            let expected = [(0, 0), (0, 1), (1, 1), (1, 0), (1, 0)];
+            assert_eq!((count, flags), expected[CALLS.get()]);
+            CALLS.set(CALLS.get() + 1);
+            0
+        }
+        // SAFETY: the only resolved body is the test interpreter's static
+        // release_action operation. It consumes only scalar words.
+        let code = unsafe {
+            NativeCode::new(vec![], vec![]).with_interpreted_strategy(run, |name| {
+                (name == "mem_slab::release_action").then_some(17)
+            })
+        };
+        let mut heap = Heap::default();
+        heap.set_rc_counting(false);
+        heap.set_strategy(&Arc::new(code));
+        let (obj, _) = heap.alloc(ObjInstance::with_type_id_and_fields(7, 1), Object::Instance);
+        assert_eq!(heap.release_action(obj), 0);
+        heap.register_finalizer_type(7);
+        assert_eq!(heap.release_action(obj), 0);
+        obj.rc_inc();
+        assert_eq!(heap.release_action(obj), 0);
+        assert!(obj.claim_finalizer());
+        assert!(!obj.claim_finalizer());
+        assert_eq!(heap.release_action(obj), 0);
+        heap.clear_finalizer_types();
+        assert_eq!(heap.release_action(obj), 0);
+        assert_eq!(CALLS.take(), 5);
     }
 
     #[test]

@@ -1344,6 +1344,14 @@ impl Heap {
         !self.finalizer_types.is_empty() && Self::finalizer_type_of(obj).is_some_and(|t| self.has_finalizer(t))
     }
 
+    /// Match the build-folded Coil key lazily. Ordinary objects need
+    /// no extra header load. Only release_action consumes this fact.
+    #[inline(always)]
+    pub(super) fn release_pending(&self, obj: Object) -> bool {
+        let [registered, claimed] = *include_bytes!(concat!(env!("OUT_DIR"), "/release_pending.bin"));
+        u8::from(self.finalizer_object(obj)) == registered && u8::from(obj.is_finalized()) == claimed
+    }
+
     /// Whether `obj` has a `drop` that has not run yet.
     pub(super) fn pending_drop(&self, obj: Object) -> bool {
         self.finalizer_object(obj)

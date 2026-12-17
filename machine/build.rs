@@ -36,6 +36,7 @@ fn main() {
     string_classes();
     string_intern();
     string_release();
+    release_pending();
     tagged_transfers();
     field_transfers();
     map_transfers();
@@ -100,6 +101,27 @@ fn main() {
         }
         bootstrap_native::finish(m, &out);
     }
+}
+
+// Lower the private Coil adapter to one matching fact pair. Verify
+// compatibility with release_action before emitting it for any target.
+fn release_pending() {
+    println!("cargo:rerun-if-changed=src/memory/counting/release_pending.coil");
+    let source = include_str!("src/memory/counting/release_pending.coil");
+    let mut key = None;
+    for registered in 0..=1 {
+        for claimed in 0..=1 {
+            let facts = [("REGISTERED", registered), ("CLAIMED", claimed)];
+            let pending = compiler::bootstrap_int_constant(source, &facts, "PENDING")
+                .expect("fold release pending fact");
+            assert_eq!(pending, registered * (1 - claimed), "release_action bit zero");
+            if pending == 1 {
+                assert!(key.replace([registered as u8, claimed as u8]).is_none());
+            }
+        }
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("release_pending.bin"), key.unwrap()).unwrap();
 }
 
 // Compile each scalar row once on the build host, including cross builds.

@@ -507,7 +507,13 @@ If more actions are due on this second pass, Coil defers reclamation
 until the next collection. Otherwise `mem_slab::release_edges` selects
 every outgoing count to return before any dead slot is destroyed.
 `mem_slab::release_action` selects keep, release or defer for zero-count
-work. `mem_slab::cleanup_due` checks the pending queue before adding
+work. For bit zero, the machine build folds the private Coil adapter
+`memory/counting/release_pending.coil` over registration and claim
+facts and verifies all four inputs against the existing flag contract.
+Each release matches the resulting pair against current heap facts
+before calling the original program hook or its bootstrap equivalent.
+No program entry or archive data is added.
+`mem_slab::cleanup_due` checks the pending queue before adding
 a deferred callback, preserving first-in order across temporary retains.
 At Counting scope exit, the same hook checks deferred entries against
 the parent-first scope batch. An object in both gets its turn in the
