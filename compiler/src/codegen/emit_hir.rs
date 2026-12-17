@@ -1924,6 +1924,37 @@ impl Compiler {
         lowered
     }
 
+    // A discarded named call can still have a fresh result variable on
+    // its HIR node after the callee's signature has settled on unit.
+    // Resolve direct statements and a unit body's final unit call
+    // only when the full arity and ABI agree.
+    // Otherwise one such node would mark every I64 in the body opaque.
+    fn hir_unit_statements(&self, hir: &HirBody, emit: &HirEmit, reach: &[HirId]) -> Option<HirBody> {
+        if hir.is_generic { return None }
+        let mut resolved = None;
+        for &block in reach {
+            let HirKind::Block { stmts, tail } = &hir.expr(block).kind else { continue };
+            let unit_tail = tail.filter(|_| hir.root == Some(block) && hir.ret.as_ref().is_some_and(crate::layout::is_unit));
+            for id in stmts.iter().copied().chain(unit_tail) {
+                let expr = hir.expr(id);
+                let HirKind::Call { callee: Callee::Named { name, overload: None, .. }, args } = &expr.kind else { continue };
+                if !matches!(expr.ty, Some(Ty::Var(_))) { continue }
+                let Some(call) = emit.plan.calls.get(&id.0) else { continue };
+                if &call.key != name || call.method || call.mono || call.generic.is_some() || call.instance.is_some()
+                    || call.builtin.is_some() || call.pair.is_some() || call.ret != ValueLayout::Boxed
+                    || self.checker.is_overloaded(name) || self.checker.has_receiver(name)
+                    || self.checker.fn_param_names(name).map(<[String]>::len) != Some(args.len())
+                {
+                    continue;
+                }
+                if let Some(ty) = self.checker.fn_declared_return_ty(name).filter(crate::layout::is_unit) {
+                    resolved.get_or_insert_with(|| hir.clone()).exprs[id.0 as usize].ty = Some(ty);
+                }
+            }
+        }
+        resolved
+    }
+
     /// [`Self::hir_lower_mir`], with the body's dictionary parameters known
     /// (`dict_params`: the frame's dictionaries are parameters of its MIR).
     fn hir_lower_mir_in(&mut self, hir: &HirBody, emit: &HirEmit, dict_params: bool) -> Option<crate::mir::MirFunc> {
@@ -1931,6 +1962,8 @@ impl Compiler {
         // it packs, the residue lint, and whether it reads a dictionary.
         self.hir_no_alloc = hir.no_alloc.then(|| self.loc_from_span(SimpleSpan::from(hir.span.0..hir.span.1)));
         let reach = self.hir_mir_reach(hir, emit);
+        let resolved = self.hir_unit_statements(hir, emit, &reach);
+        let hir = resolved.as_ref().unwrap_or(hir);
         let mut packs = self.hir_mir_packs(hir, emit, &reach);
         packs.unit_fns = self.hir_mir_unit_fns(hir, &reach);
         // A shared generic body's dictionaries are trailing parameters
