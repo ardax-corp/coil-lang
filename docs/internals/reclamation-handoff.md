@@ -121,3 +121,21 @@ Larger spills, unknown kinds, resources and unsupported representations
 still use Rust. The interpreter retains its runtime release path.
 This adds no strategy capability. See [ownership transitions](ownership-transitions.md)
 for the separate explicit frame boundary and the remaining barriers.
+
+## Owned enum buffers on the Counting worklist
+
+After the host accepts a zero-count release, a private target-compiled
+Coil function may schedule the destruction of a young five to eight word
+enum with an owned buffer. Only width and packed kinds cross the boundary.
+The low nibble runs first. One-based pointer lanes return owners in field
+order, F releases the owned buffer and E retires the empty slot. Rust must
+validate the entire sequence against the typed payload before executing
+any part. No callback or safepoint may intervene. Children reaching zero
+stay on the ordinary worklist until both releases finish.
+
+The typed buffer remains the sole allocator token. A positive capacity
+distinguishes it from slot tails. Taking that token replaces the payload
+with an empty inline value, so recycling cannot drop the buffer again.
+Finalizable, weak-target and nonlocal parents, ambiguous layouts and
+unsupported edges keep the existing release path. This private bootstrap
+function needs no image or MIR schema changes. Wasm retains host release.
