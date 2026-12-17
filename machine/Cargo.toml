@@ -10,6 +10,8 @@ default = []
 rc-check = []
 # Diagnostic builds only. One event per string decision or backing transition.
 string-audit = []
+# Report the alternating-row fixture's last-owner destination for scripts/check_dense_pair.sh.
+spill-route-check = []
 
 [dependencies]
 allocator-api2 = "0.2.21"

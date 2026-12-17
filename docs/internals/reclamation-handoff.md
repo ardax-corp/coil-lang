@@ -156,15 +156,20 @@ host validates the entire plan when installing class kinds. Each field
 uses a one-based number through D. Thirteen such operations and F and E
 fit in 60 bits. The existing eight-byte host cache entry holds either a
 scalar prefix length or a plan with the exact width in its high nibble.
-The first field operation
+The first field operation also identifies the scalar
 prefix. No plan is serialized.
 
 Rows with up to six pointers may name distinct children. For seven to
-thirteen pointers the host first checks that every scheduled field names
-one non-null owner, ignoring niche bits. This permits a single local slot
-and count check covering all copies. Each edge still receives its own
-decrement in order. A dense row with mixed owners or nulls stays on the
-dynamic walk to avoid a more expensive per-owner preflight. Wider layouts
+thirteen pointers the host verifies one or two non-null local identities,
+ignoring niche bits. A bit per scheduled edge records the second identity.
+Both multiplicities must fit the live counts before any decrement. Each
+edge still executes separately in Coil schedule order. A third identity
+or null keeps the dynamic walk. Run `bash scripts/check_dense_pair.sh
+<standard-library-source-root>` to count alternating rows at last-owner
+release and fail on a missing or dynamic route. This probe covers only
+the test fixture's alternating rows.
+
+Wider layouts
 need more field opcodes. Tagged or incomplete rows need a concrete active
 layout before a static plan can identify every owned edge.
 

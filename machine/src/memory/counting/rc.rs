@@ -1012,7 +1012,21 @@ impl Heap {
                 Object::Instance(gc) => (9..=13).contains(&gc.as_ref().slot_len()),
                 _ => false,
             };
-            if spilled && self.release_owned_spill(obj, &mut stack) {
+            // Identify the test shape independently of the plan and before recycling.
+            #[cfg(feature = "spill-route-check")]
+            let alternating = match obj {
+                Object::Instance(gc) if gc.as_ref().slot_len() == 13 => {
+                    let row = gc.as_ref().slots();
+                    row[0] != row[1] && row.iter().enumerate().all(|(i, &v)| v == row[i & 1])
+                }
+                _ => false,
+            };
+            let scheduled = spilled && self.release_owned_spill(obj, &mut stack);
+            #[cfg(feature = "spill-route-check")]
+            if alternating {
+                eprintln!("dense-pair-route {}", if scheduled { "coil" } else { "dynamic" });
+            }
+            if scheduled {
                 n += 1;
                 continue;
             }

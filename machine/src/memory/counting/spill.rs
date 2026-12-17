@@ -59,6 +59,8 @@ impl Heap {
     #[inline(never)]
     pub(super) fn release_owned_spill(&mut self, obj: Object, stack: &mut Vec<Object>) -> bool {
         let mut copies = 1;
+        let mut second = 0;
+        let mut second_slots = 0u16;
         let (payload, plan) = match &obj {
             Object::Enum(gc) => {
                 let e = gc.as_ref();
@@ -86,8 +88,8 @@ impl Heap {
                 if plan == 0 {
                     return false;
                 }
-                // With seven or more fields to retire, only reuse a single
-                // owner proof. Mixed rows are cheaper on the dynamic walk.
+                // Record positions in schedule order, not storage order. Two
+                // identities need at most two local proofs, even across niches.
                 if plan > u64::from(u32::MAX) {
                     let words = i.storage.as_slice();
                     let addr = words[(plan & 15) as usize - 1].heap_addr() & !1;
@@ -96,8 +98,13 @@ impl Heap {
                     }
                     let mut rest = plan >> 4;
                     while rest & 15 != 15 {
-                        if words[(rest & 15) as usize - 1].heap_addr() & !1 != addr {
-                            return false;
+                        let next = words[(rest & 15) as usize - 1].heap_addr() & !1;
+                        if next != addr {
+                            if next == 0 || (second != 0 && second != next) {
+                                return false;
+                            }
+                            second = next;
+                            second_slots |= 1 << copies;
                         }
                         rest >>= 4;
                         copies += 1;
@@ -133,6 +140,7 @@ impl Heap {
         let mut owners: [Option<Object>; 13] = [None; 13];
         let mut slots = 0;
         let mut n = 0;
+        let mut replay = plan;
         let mut pending = plan;
         while pending & 15 != 15 {
             let lane = (pending & 15) as usize - 1;
@@ -168,11 +176,43 @@ impl Heap {
                 return false;
             }
             if copies > 1 {
-                if (count as usize) < copies {
+                let repeats = second_slots.count_ones() as usize;
+                if (count as usize) < copies - repeats {
                     return false;
                 }
-                owners[..copies].fill(Some(child));
-                n = copies;
+                let other = if repeats != 0 {
+                    if !self.slab.contains_slot(second) {
+                        return false;
+                    }
+                    let Some(other) =
+                        self.rc_object_of_kind(Value::from(second), common::WORD_POINTER)
+                    else {
+                        return false;
+                    };
+                    let count = other.rc_count();
+                    if other.is_xheap()
+                        || other.is_traced()
+                        || count >= COUNT_IMMORTAL - 1
+                        || (count as usize) < repeats
+                    {
+                        return false;
+                    }
+                    other
+                } else {
+                    child
+                };
+                // The position mask is the validated Coil edge sequence.
+                // Only two children can reach zero. Leave the buffer and
+                // slot opcodes for the common interpreter below.
+                stack.reserve(2);
+                for _ in 0..copies {
+                    let current = if second_slots & 1 == 0 { child } else { other };
+                    if self.rc_dec_obj(current) {
+                        stack.push(current);
+                    }
+                    second_slots >>= 1;
+                    replay >>= 4;
+                }
                 break;
             }
             owners[slots] = Some(child);
@@ -181,7 +221,7 @@ impl Heap {
         }
         stack.reserve(n);
         // Replay only the validated schedule. No fallback after this point.
-        let mut pending = plan;
+        let mut pending = replay;
         let mut cursor = 0;
         loop {
             let op = pending & 15;
@@ -281,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_spill_declines_mixed_or_null_fields_before_any_decrement() {
+    fn dense_spill_declines_third_owner_or_null_fields_before_any_decrement() {
         let mut heap = instance_heap(&[P; 13]);
         let (held, _) = heap.alloc(ObjString::from("held"), Object::String);
         held.rc_inc();
@@ -293,7 +333,7 @@ mod tests {
             a.addr(),
             a.addr() | 1,
             b.addr(),
-            0,
+            a.addr(),
             c.addr(),
             held.addr(),
             b.addr(),
@@ -311,7 +351,7 @@ mod tests {
         let mut stack = Vec::new();
         assert_eq!(
             (a.rc_count(), b.rc_count(), c.rc_count(), held.rc_count()),
-            (5, 3, 2, 3)
+            (6, 3, 2, 3)
         );
         let charge = heap.size();
         assert!(!heap.release_owned_spill(obj, &mut stack));
@@ -319,7 +359,7 @@ mod tests {
         assert_eq!(heap.size(), charge);
         assert_eq!(
             (a.rc_count(), b.rc_count(), c.rc_count(), held.rc_count()),
-            (5, 3, 2, 3)
+            (6, 3, 2, 3)
         );
         assert_eq!(heap.rc_release(obj), 4);
         assert_eq!(held.rc_count(), 1);
@@ -336,6 +376,49 @@ mod tests {
             assert_eq!(heap.size(), before);
         }
         assert_eq!(heap.rc_drop(Value::from(held.addr())), 1);
+    }
+
+    #[test]
+    fn dense_spill_queues_two_identities_on_their_last_scheduled_edges() {
+        for edges in 7..=13 {
+            for held in [false, true] {
+                let mut row = [S; 13];
+                row[13 - edges..].fill(P);
+                let mut heap = instance_heap(&row);
+                let (a, _) = heap.alloc(ObjString::from("first"), Object::String);
+                let (b, _) = heap.alloc(ObjString::from("second"), Object::String);
+                if held {
+                    a.rc_inc();
+                }
+                let before = heap.size();
+                let mut fields = Vec::with_capacity(20);
+                fields.resize(13 - edges, Value::default());
+                fields.extend(
+                    (0..edges)
+                        .map(|i| Value::from([a.addr(), b.addr()][i & 1] | ((i >> 1) & 1) as u64)),
+                );
+                let (obj, _) = heap.alloc(ObjInstance::with_slots(1, fields), Object::Instance);
+                let mut stack = Vec::new();
+                assert!(heap.release_owned_spill(obj, &mut stack));
+                assert_eq!(heap.size(), before);
+                assert_eq!((a.rc_count(), b.rc_count()), (held.into(), 0));
+                let mut expected = vec![a.addr(), b.addr()];
+                if edges % 2 == 1 {
+                    expected.reverse();
+                }
+                if held {
+                    expected.retain(|&addr| addr != a.addr());
+                }
+                assert_eq!(stack.iter().map(|o| o.addr()).collect::<Vec<_>>(), expected);
+                for child in stack {
+                    assert_eq!(heap.rc_release(child), 1);
+                }
+                if held {
+                    assert_eq!(heap.rc_drop(Value::from(a.addr())), 1);
+                }
+                assert_eq!(heap.live_object_count(), 0);
+            }
+        }
     }
 
     #[test]
