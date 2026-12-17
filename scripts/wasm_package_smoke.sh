@@ -48,6 +48,21 @@ for mode in interp compiled; do
     [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) node_run "$out.wasm") == 't7:10,t7:11,t7:12,' ]]
     [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == 't7:10,t7:11,t7:12,' ]]
   done
+  if [[ $mode == compiled ]]; then
+    for level in 0 2; do
+      out="mixed_closure.$level"
+      COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=1 "$coil" package --memory gc -O"$level" --include-tests \
+        --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+        -o "$out.wasm" "$root/scripts/wasm_mixed_closure.coil" 2>"$out.package.log"
+      grep -q '^note: `main` runs on the interpreter:' "$out.package.log"
+      [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == 'held73t7:0,t7:1,t7:2,' ]]
+      [[ $(grep -c '^coil roots: wasi mixed-apply frames=4 ' "$out.trace") == 3 ]]
+      [[ $(grep -c 'gc complete source=snapshot' "$out.trace") == 3 ]]
+      words=$(awk '/mixed-apply frames=4 / {split($6,a,"=");print a[2];exit}' "$out.trace")
+      [[ $words -gt 0 ]]
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) node_run "$out.wasm") == 'held73t7:10,t7:11,t7:12,' ]]
+    done
+  fi
   # Recursive main retains. A direct callee and main can each collect.
   out="roots.$mode"
   COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
