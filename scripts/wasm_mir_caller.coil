@@ -35,6 +35,9 @@ fn probe(Item arg) -> int {
     let kept = new Item(11, 2, 3, 4, 5);
     let live = weak(kept);
     let freed = if collect() > 0 { 1 } else { 0 };
+    let next = expired(29);
+    let second = if collect() > 0 { 1 } else { 0 };
+    let _ = println(format("second %i %i", second, read(next)));
     let _ = println(format("%i %i %i %i", freed, kept.n, read(live), arg.n));
     return arg.n * 4 + 3;
 }
