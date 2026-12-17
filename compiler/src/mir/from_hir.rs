@@ -1111,6 +1111,8 @@ pub struct HirSite {
     /// A `format` call with only word arguments, or string `+` (as
     /// `"%s%s"`): the format string's index.
     pub format: Option<u32>,
+    /// A single `%s` after Show lowering has no tails to append.
+    pub format_identity: bool,
     /// Per argument of such a `format` call: how a `%v` argument is first
     /// shown (its string then formats as `%s`).
     pub format_shows: Option<Vec<Option<HirShow>>>,
@@ -8539,6 +8541,14 @@ impl Lower<'_> {
                 None => v,
             };
             words.push(v);
+        }
+        // For a single string the append sink has no work. Use the
+        // value itself so it stays live through the caller's normal uses.
+        if self.site(id).format_identity
+            && let [word] = words.as_slice()
+            && self.b.value_ty(*word) == MirTy::HeapRef
+        {
+            return Ok(Val::V(*word));
         }
         let out = self.b.ins_format(fmt, words).map_err(mir)?;
         Ok(Val::V(self.b.ins_gc_barrier(MirGcKind::Safepoint, out).map_err(mir)?))

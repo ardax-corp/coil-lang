@@ -2398,8 +2398,11 @@ impl Compiler {
             }
         }
         if shows_ok {
-            let idx = self.intern_string(unescape_coil_string(&fmt));
-            t.format = Some(idx);
+            let text = unescape_coil_string(&fmt);
+            // A single string is already the entire result. As for a
+            // longer chain of string operands, evaluate any Show first.
+            t.format_identity = text == "%s" && shows.len() == 1;
+            t.format = Some(self.intern_string(text));
             if specs.contains(&'v') {
                 t.format_shows = Some(shows);
             }
