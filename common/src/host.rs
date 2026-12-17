@@ -613,6 +613,11 @@ host_natives! {
     /// the Windows waitable `HANDLE` (an event, a change notification) is
     /// signalled; on Unix a descriptor, as `io::wait_fd`.
     268 "io_wait_handle" (2) SUSPEND, NO_CAP => IO_WAIT_HANDLE_ID, IO_WAIT_HANDLE_NATIVE;
+    /// `string_concat(a, b)` (archive 8.60): `a + b`, `string`'s `Add`.
+    /// Appends `b` in place when `a` ends at its shared buffer's tail, so a
+    /// `s = s + x` loop is linear. Never named in source: the compiler
+    /// lowers string `+` to it.
+    269 "string_concat" (2) TEXT, NO_CAP, LEAF => STRING_CONCAT_ID, STRING_CONCAT_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -756,7 +761,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 269);
+    assert!(HOST_NATIVES.len() == 270);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
@@ -787,6 +792,7 @@ pub const DIRECT_HOST_NATIVES: &[&str] = &[
     "string_rfind",
     "string_match_at",
     STRING_KEEP_NATIVE,
+    STRING_CONCAT_NATIVE,
     HASH_COMBINE_NATIVE,
     "vec_with_capacity",
     "vec_capacity",

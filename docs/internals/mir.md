@@ -67,7 +67,7 @@ such values or a φ counting up from one), `x >=u n` is `false` and `x <u n`
 `true`, so `for i in 0..b.len() { b.get(i) }` keeps only its loop test. Lane code has no unsigned compare: the vectorizers and the byte scan
 refuse a loop that needs one.
 
-**Allocation and collection.** `Alloc`, `ArrayPush`, `Format`, `Stringify` and
+**Allocation and collection.** `Alloc`, `ArrayPush`, `Stringify` and
 `Cow` are the ops that make or grow objects. A `GcBarrier` follows each as its
 safepoint and names the word that op made (`GcBarrier.object`, which also keeps
 the op alive through dead-code elimination). Frames are no roots under reference

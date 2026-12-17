@@ -430,13 +430,6 @@ fn write_inst(f: &mut std::fmt::Formatter<'_>, func: &MirFunc, inst: &MirInst) -
         MirInst::FreeEarly { dest, value, deep } => write!(f, "{dest} = free{} {value}", if *deep { ".deep" } else { "" }),
         MirInst::Panic { dest, msg, explicit: true } => write!(f, "{dest} = panic {msg}"),
         MirInst::Panic { dest, msg, explicit: false } => write!(f, "{dest} = panic.check {msg}"),
-        MirInst::Format { dest, fmt, args } => {
-            write!(f, "{dest} = format {fmt}")?;
-            for a in args {
-                write!(f, ", {a}")?;
-            }
-            Ok(())
-        }
         MirInst::Stringify { dest, src, tag: None } => write!(f, "{dest} = stringify {src}"),
         MirInst::Stringify { dest, src, tag: Some(tag) } => write!(f, "{dest} = stringify.typed {tag}, {src}"),
         MirInst::Cow { dest, src, unique, field: None } => write!(f, "{dest} = cow.{} {src}", if *unique { "unique" } else { "share" }),
@@ -1156,15 +1149,6 @@ impl<'a> Parser<'a> {
             let msg = self.value()?;
             ensure_ty(types, dest, MirTy::Bool);
             return Ok(MirInst::Panic { dest, msg, explicit: op == "panic" });
-        }
-        if op == "format" {
-            let fmt = self.value()?;
-            let mut args = Vec::new();
-            while self.eat(',') {
-                args.push(self.value()?);
-            }
-            ensure_ty(types, dest, MirTy::HeapRef);
-            return Ok(MirInst::Format { dest, fmt, args });
         }
         if op == "cow.share" || op == "cow.unique" {
             let src = self.value()?;

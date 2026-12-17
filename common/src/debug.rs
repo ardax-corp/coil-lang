@@ -417,6 +417,12 @@ pub const MIR_SECTION_PANIC_CHECK_FORMAT: u8 = 30;
 /// six signed ones. A reader refuses format 30, which has none.
 pub const MIR_SECTION_UNSIGNED_CMP_FORMAT: u8 = 31;
 
+/// The first MIR section format without the `Format` instruction
+/// (archive 8.60): `format` renders in Coil and string `+` is
+/// `string_concat`, so tag 23 is reserved. A reader refuses format 31,
+/// whose bodies may hold it.
+pub const MIR_SECTION_NO_FORMAT_OP_FORMAT: u8 = 32;
+
 /// Append `scopes` as a MIR section stores them: a count, then per scope
 /// the callee's name (length, UTF-8), the call's file, start, end and
 /// scope and an `at_call` byte; little-endian `u32`s.

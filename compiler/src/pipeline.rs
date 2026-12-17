@@ -952,6 +952,13 @@ impl Pipeline {
         }
         self.record_module_dep(from, &core);
         self.enqueue_file(core);
+        // The `FORMAT` renderer a `format` lowers to calls of, which only
+        // needs `core`.
+        let fmt_render = crate::macros::fmt_render_module_path();
+        if from != fmt_render {
+            self.record_module_dep(from, &fmt_render);
+            self.enqueue_file(fmt_render);
+        }
     }
 
     /// [`Self::record_module_dep`] of a `use` / `mod` at `range` in `from`.
@@ -1180,6 +1187,8 @@ impl Pipeline {
         // The embedded core prelude is `core` wherever the roots are.
         let ns = if file == crate::macros::core_module_path() {
             Some(crate::macros::CORE_MODULE.to_string())
+        } else if file == crate::macros::fmt_render_module_path() {
+            Some(crate::macros::FMT_RENDER_MODULE.to_string())
         } else {
             namespace_of_in_roots(&self.roots, &self.project_root, &file)
         };

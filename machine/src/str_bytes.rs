@@ -133,6 +133,35 @@ pub fn string_keep(heap: &mut Heap, args: &[Value]) -> Value {
     Value::from(copy.addr())
 }
 
+/// `string_concat(a, b) -> string`: `a + b`, `string`'s `Add`
+/// ([`crate::memory::StrData::concat`]). `b` goes in place after `a` when
+/// `a` ends at its shared buffer's tail, so building a string with
+/// `s = s + x` is linear; otherwise both are copied into a new buffer with
+/// room to grow. Both arguments are borrowed; the result is a new string.
+pub fn string_concat(heap: &mut Heap, args: &[Value]) -> Value {
+    use crate::memory::{ObjString, Object};
+    // A string word may name a literal or another heap's string, which
+    // `Heap::str_at` does not find: read the object's own header.
+    let string = |v: Value| match v.bits() {
+        0 => None,
+        // SAFETY: both arguments are `string` words, live for this call.
+        addr => match unsafe { Object::from_header(addr) } {
+            Some(Object::String(g)) => Some(g),
+            _ => None,
+        },
+    };
+    // SAFETY: a live string argument outlives this call.
+    let tail = string(args[1]).map_or("", |t| unsafe { &*std::ptr::from_ref(t.as_ref().data.as_str()) });
+    let joined = match string(args[0]) {
+        Some(head) => head.as_ref().concat(tail),
+        None => ObjString::new(tail.to_owned()),
+    };
+    Value::from(heap.alloc(joined, Object::String).0.addr())
+}
+
+/// [`string_concat`], wired after `io::wait_fd` / `io::wait_handle` (archive 8.60).
+pub const STRING_CONCAT_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::STRING_CONCAT_NATIVE, 2, string_concat)];
+
 /// [`string_keep`], wired after the thread buffers (archive 8.36).
 pub const STRING_KEEP_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::STRING_KEEP_NATIVE, 1, string_keep)];
 

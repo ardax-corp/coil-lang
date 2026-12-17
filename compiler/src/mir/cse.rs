@@ -602,7 +602,6 @@ fn expr_key(inst: &MirInst) -> Option<ExprKey> {
         | MirInst::Print { .. }
         | MirInst::FreeEarly { .. }
         | MirInst::Panic { .. }
-        | MirInst::Format { .. }
         | MirInst::Stringify { .. }
         | MirInst::Cow { .. }
         | MirInst::CowIndex { .. }

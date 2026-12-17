@@ -1,0 +1,52 @@
+// `string` implements `Add`: `a + b` concatenates, a `T: Add` body takes
+// strings, and a `s = s + x` loop builds its text in place.
+use tests::assert;
+use string::format;
+
+fn twice<T: Add>(T x) -> T {
+    return x + x;
+}
+
+fn sum_all<T: Add>(Vec<T> xs, T zero) -> T {
+    let out = zero;
+    for x in xs {
+        out = out + x;
+    }
+    return out;
+}
+
+test("string + concatenates") {
+    assert!("ab" + "cd" == "abcd");
+    assert!("" + "x" == "x");
+    assert!("x" + "" == "x");
+    assert!("é" + "ü" + "ß" == "éüß");
+}
+
+test("a T: Add body takes strings") {
+    assert!(twice("ab") == "abab");
+    assert!(twice(21) == 42);
+    let parts: Vec<string> = ["a", "b", "c"];
+    assert!(sum_all(parts, "") == "abc");
+}
+
+test("a growing string keeps every earlier value") {
+    let s = "start";
+    let kept = s;
+    let i = 0;
+    while i < 1000 {
+        s = s + "-" + format("%i", i);
+        i = i + 1;
+    }
+    assert!(kept == "start");
+    assert!(s.len() == 5 + 1000 + 2890);
+    let t = kept + "!";
+    assert!(t == "start!");
+    let u = format("%s|%i", s, 7);
+    assert!(u.len() == s.len() + 2);
+    // Two appends to one string: the second never sees the first's bytes.
+    let a = s + "x";
+    let b = s + "y";
+    assert!(a.len() == b.len());
+    assert!(a != b);
+    assert!(b == s + "y");
+}

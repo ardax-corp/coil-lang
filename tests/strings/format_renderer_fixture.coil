@@ -1,0 +1,81 @@
+// Every `format` specifier through the embedded Coil renderer
+// (`compiler/src/prelude/fmt_render.coil`) and string `+`: the output is what
+// the runtime's `FORMAT` renderer printed before it moved, byte for byte:
+// integer limits, UTF-8 text, `%%`, an unknown or trailing `%`, a leading
+// `%s` head, `%v` and floats.
+// @output i=0 u=0 x=0 b=0 p=00000000 z=false\nhead|0|\ni=1 u=1 x=1 b=1 p=00000001 z=true\nhead|1|\ni=7 u=7 x=7 b=111 p=00000007 z=true\nhead|7|\ni=-7 u=18446744073709551609 x=fffffffffffffff9 b=1111111111111111111111111111111111111111111111111111111111111001 p=fffffffffffffff9 z=true\nhead|-7|\ni=9 u=9 x=9 b=1001 p=00000009 z=true\nhead|9|\ni=10 u=10 x=a b=1010 p=0000000a z=true\nhead|10|\ni=-10 u=18446744073709551606 x=fffffffffffffff6 b=1111111111111111111111111111111111111111111111111111111111110110 p=fffffffffffffff6 z=true\nhead|-10|\ni=42 u=42 x=2a b=101010 p=0000002a z=true\nhead|42|\ni=99 u=99 x=63 b=1100011 p=00000063 z=true\nhead|99|\ni=100 u=100 x=64 b=1100100 p=00000064 z=true\nhead|100|\ni=4999 u=4999 x=1387 b=1001110000111 p=00001387 z=true\nhead|4999|\ni=-1000000 u=18446744073708551616 x=fffffffffff0bdc0 b=1111111111111111111111111111111111111111111100001011110111000000 p=fffffffffff0bdc0 z=true\nhead|-1000000|\ni=1099511627776 u=1099511627776 x=10000000000 b=10000000000000000000000000000000000000000 p=10000000000 z=true\nhead|1099511627776|\ni=9223372036854775807 u=9223372036854775807 x=7fffffffffffffff b=111111111111111111111111111111111111111111111111111111111111111 p=7fffffffffffffff z=true\nhead|9223372036854775807|\ni=-9223372036854775808 u=9223372036854775808 x=8000000000000000 b=1000000000000000000000000000000000000000000000000000000000000000 p=8000000000000000 z=true\nhead|-9223372036854775808|\ni=-1 u=18446744073709551615 x=ffffffffffffffff b=1111111111111111111111111111111111111111111111111111111111111111 p=ffffffffffffffff z=true\nhead|-1|\ni=255 u=255 x=ff b=11111111 p=000000ff z=true\nhead|255|\ni=256 u=256 x=100 b=100000000 p=00000100 z=true\nhead|256|\ni=-256 u=18446744073709551360 x=ffffffffffffff00 b=1111111111111111111111111111111111111111111111111111111100000000 p=ffffffffffffff00 z=true\nhead|-256|\nbyte 200 c8 11001000 200\ntrue false\nf=0.0;\nf=-0.0;\nf=1.5;\nf=2.0;\nf=-0.25;\nf=0.30000000000000004;\nf=1e21;\nf=1e-7;\nf=123456789.0;\nutf8: é3ü 日本x語 ✓%\npercent: 100% %% 50% [%]\n100%\n%%\nplain text, no specifiers\ntrailing 1 %\ntail%\nonly\nabc\nk: v and 2\n(1, a) and Color::Green and Color::Red\n[]\n0,1,2,3,4,5,6,7,8,9,10,11,\nab3\n
+use string::{format, to_bytes};
+use io::{stdout, write};
+
+#[derive(Show)]
+enum Color {
+    Red,
+    Green,
+}
+
+fn line(string s) {
+    let _ = write(stdout(), to_bytes(s + "\n"));
+}
+
+fn main() {
+    let ints: Vec<int> = [
+        0,
+        1,
+        7,
+        -7,
+        9,
+        10,
+        -10,
+        42,
+        99,
+        100,
+        4999,
+        -1000000,
+        1 << 40,
+        9223372036854775807,
+        -9223372036854775807 - 1,
+        -1,
+        255,
+        256,
+        -256,
+    ];
+    for v in ints {
+        line(format("i=%i u=%u x=%x b=%b p=%p z=%z", v, v, v, v, v, v != 0));
+        line(format("%s|%i|", "head", v));
+    }
+    let small: byte = 200 as byte;
+    line(format("byte %i %x %b %u", small, small, small, small));
+    line(format("%z %z", true, false));
+    let floats: Vec<float> = [
+        0.0,
+        -0.0,
+        1.5,
+        2.0,
+        -0.25,
+        0.1 + 0.2,
+        1000000000000000000000.0,
+        0.0000001,
+        123456789.0,
+    ];
+    for f in floats {
+        line(format("f=%f;", f));
+    }
+    line(format("utf8: é%iü 日本%s語 ✓%%", 3, "x"));
+    line(format("percent: 100%% %%%% %i%% [%%]", 50));
+    line(format("100%%"));
+    line(format("%%%%"));
+    line(format("plain text, no specifiers"));
+    line(format("trailing %i %", 1));
+    line(format("%s%%", "tail"));
+    line(format("%s", "only"));
+    line(format("%s%s%s", "a", "b", "c"));
+    line(format("%s: %s and %i", "k", "v", 2));
+    line(format("%v and %v and %v", (1, "a"), Color::Green, Color::Red));
+    line(format("[%s]", ""));
+    let acc = "";
+    for i in 0..12 {
+        acc = format("%s%i,", acc, i);
+    }
+    line(acc);
+    line("a" + "b" + format("%i", 3));
+}
