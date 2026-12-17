@@ -471,7 +471,7 @@ fn probe_string_alloc() -> StringAlloc {
         image: words(&img),
         len_at: (data + off(&obj, len)) as u32,
         bytes_at: (data + off(&obj, bytes)) as u32,
-        max: bytes.len() as u32,
+        max: crate::memory::strbuf::INLINE_LIMIT as u32,
     }
 }
 

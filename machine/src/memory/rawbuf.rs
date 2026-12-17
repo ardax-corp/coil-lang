@@ -138,6 +138,16 @@ fn padded(layout: Layout) -> Result<(Layout, usize), AllocError> {
 type Owner = Option<Arc<Pool>>;
 const _: () = assert!(size_of::<Owner>() <= PREFIX && align_of::<Owner>() <= PREFIX);
 
+/// Read-only provenance probe for live string backing in audit builds.
+/// SAFETY: callers pass the start of a nonempty ByteAllocator allocation
+/// with alignment at most PREFIX. Its owner stays live during this read.
+#[cfg(feature = "string-audit")]
+pub(super) unsafe fn audit_string(ptr: *const u8, event: &str) {
+    let pooled = unsafe { (&*ptr.sub(PREFIX).cast::<Owner>()).is_some() };
+    let route = if pooled { "strategy" } else { "global" };
+    eprintln!("str-policy backing {event} {route}");
+}
+
 fn slice(p: NonNull<u8>, len: usize) -> NonNull<[u8]> {
     NonNull::slice_from_raw_parts(p, len)
 }
