@@ -1917,9 +1917,8 @@ impl GcHost for Driver<'_> {
         if !self.parked_tasks.is_empty() && let Some(s) = self.rt.sched.as_ref() {
             for (id, parked) in &self.parked_tasks {
                 if s.tasks.get(id).is_some_and(|r| r.wait_published && r.state == crate::task::TaskState::Blocked)
-                    && let Some(addr) = parked.call.wait_root()
                 {
-                    visit(HostRoot(addr, RootKind::Pinned));
+                    parked.call.visit_wait_roots(|addr| visit(HostRoot(addr, RootKind::Pinned)));
                 }
             }
         }

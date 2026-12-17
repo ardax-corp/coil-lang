@@ -120,7 +120,7 @@ pub(crate) struct TaskRec {
     pub panic: Option<String>,
     /// It has run at least once (a task that never ran has nothing to unwind).
     pub started: bool,
-    /// The driver may read the counted home of this blocked task's
+    /// The driver may read the counted homes of this blocked task's
     /// parked call. No ownership or continuation pointer lives here.
     pub(crate) wait_published: bool,
     pub cancel: Cancel,

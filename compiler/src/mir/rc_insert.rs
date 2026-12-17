@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use crate::bodies::Label;
 
 use super::frame_words::{barrier_pairs, heap_word, maybe_obj_words, opaque_words, pointer_words, ty_of};
-use super::func::{MirBlock, MirFunc, is_tail_call_inst};
+use super::func::{MirBlock, MirFunc, WaitOwners, is_tail_call_inst};
 use super::inst::{BlockId, MirBinOp, MirCastKind, MirInst, Terminator, ValueId};
 use super::ty::MirTy;
 
@@ -658,7 +658,7 @@ fn insert_rc_in(func: &mut MirFunc, pad: bool, facts: &Facts, own: Option<Label>
     // did before).
     let twin = own.is_some_and(|l| facts.owned_params.contains_key(&l))
         && func.blocks.iter().any(|b| b.insts.last().is_some_and(|i| is_tail_call_inst(func, b, i)));
-    func.wait_owner = None;
+    func.wait_owners = None;
     let (ops, homes) = pass.run(func, !pad && !twin, coro && !twin && !pad);
     n += ops;
     if let Some(p) = func.cleanup.as_deref_mut() {
@@ -666,13 +666,20 @@ fn insert_rc_in(func: &mut MirFunc, pad: bool, facts: &Facts, own: Option<Label>
     }
     n -= cancel_pairs(func, &homes);
     n += unwind_homes(func, &homes);
-    // Both exits must release the same acquisition. A body without a
-    // generated pad (including a refused pad) cannot lend a wait root.
-    if let Some((_, owner, home)) = func.wait_owner
-        && (func.counted_homes().is_none_or(|mask| mask & (1 << home) == 0)
-            || !func.blocks[0].insts.iter().any(|i| matches!(i, MirInst::RcDec { src, guard: None, .. } if *src == owner)))
-    {
-        func.wait_owner = None;
+    // Require both exits for every acquisition. The pad must release
+    // its home and the normal continuation must release the SSA owner.
+    if let Some(proof) = &func.wait_owners {
+        let counted = func.counted_homes().unwrap_or_default();
+        let insts = &func.blocks[0].insts;
+        let valid = insts.iter().position(|i| i.dest() == proof.site).is_some_and(|at| {
+            proof.slots.iter().all(|&(owner, home)| {
+                counted & (1 << home) != 0 && insts[at + 1..].iter()
+                    .any(|i| matches!(i, MirInst::RcDec { src, guard: None, .. } if *src == owner))
+            })
+        });
+        if !valid {
+            func.wait_owners = None;
+        }
     }
     n
 }
@@ -1530,33 +1537,45 @@ impl Pass {
     }
 
     /// A direct task entry with no other frame-owned storage. Before
-    /// the wait allow only construction of one local object with scalar
+    /// the wait allow only construction of local objects with scalar
     /// fields. In particular no transfer, call, phi or external owner
     /// can hide behind the wait's argument or its scalar return word.
-    fn wait_owner(&self, f: &MirFunc, live_after: &[HashSet<ValueId>], homes: &HashMap<ValueId, u16>) -> Option<(ValueId, ValueId, u16)> {
+    fn wait_owners(&self, f: &MirFunc, live_after: &[HashSet<ValueId>], homes: &HashMap<ValueId, u16>) -> Option<Box<WaitOwners>> {
         let [key] = f.params.as_slice() else { return None };
         if self.root(*key).is_some() || ty_of(f, *key) != MirTy::I64 || f.opaque_words
             || !f.homes.is_empty() || f.cleanup.is_some() || f.home_base.is_some()
         {
             return None;
         }
-        let mut local = None;
+        let mut slots = Vec::new();
+        let mut mask = 0u64;
         for (i, inst) in f.blocks[0].insts.iter().enumerate() {
             match inst {
                 MirInst::Const { .. } => {}
-                MirInst::GcBarrier { object, .. } if Some(*object) == local => {}
-                MirInst::Alloc { dest, kind: super::inst::MirAllocKind::Object { .. }, .. }
-                    if local.is_none() && !f.region_allocs.contains(dest) => local = Some(*dest),
+                MirInst::GcBarrier { object, .. } if slots.last().is_some_and(|(v, _)| v == object) => {}
+                MirInst::Alloc { dest, kind: super::inst::MirAllocKind::Object { .. }, .. } => {
+                    let home = *homes.get(dest)?;
+                    let bit = 1u64.checked_shl(u32::from(home))?;
+                    if mask & bit != 0 || f.region_allocs.contains(dest)
+                        || ty_of(f, *dest) != MirTy::HeapRef || self.owned(*dest) != Some(*dest)
+                    {
+                        return None;
+                    }
+                    mask |= bit;
+                    slots.push((*dest, home));
+                }
                 // Raw MIR stores through the barrier's alias of the allocation.
                 MirInst::HeapFieldStore { object, scalar: true, owned: None, .. }
-                    if local.is_some() && self.owned(*object) == local => {}
+                    if slots.last().is_some_and(|&(v, _)| self.owned(*object) == Some(v)) => {}
                 MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, dest, dest_hi: None, args, .. }
                     if args.as_slice() == [*key] && self.root(*dest).is_none() => {
-                    let owner = local?;
-                    let home = *homes.get(&owner)?;
-                    return (home < 64 && live_after[i].len() == 1 && live_after[i].contains(&owner)
-                        && ty_of(f, owner) == MirTy::HeapRef && self.owned(owner) == Some(owner))
-                        .then_some((*dest, owner, home));
+                    // SSA definitions are unique. Require exact equality
+                    // with the owners live across the scalar return edge.
+                    let live = &live_after[i];
+                    if slots.is_empty() || live.len() != slots.len() || slots.iter().any(|(v, _)| !live.contains(v)) {
+                        return None;
+                    }
+                    return Some(Box::new(WaitOwners { site: *dest, slots }));
                 }
                 _ => return None,
             }
@@ -1618,7 +1637,7 @@ impl Pass {
                 }
             }
             if task_entry && n == 1 && !homes.is_empty() && matches!(term, Terminator::Return { .. }) {
-                func.wait_owner = self.wait_owner(func, &live_after, &homes);
+                func.wait_owners = self.wait_owners(func, &live_after, &homes);
             }
             // Roots this block moves into an owning twin, past which it
             // neither releases nor frees them.

@@ -92,7 +92,7 @@ pub struct NativeCtx {
     /// [`ParkedCall`].
     pub park: u64,
     /// The word a parking call yields. For PARK_WAIT only, the exact
-    /// parked state lending a certified home, or zero for an opaque wait.
+    /// parked state lending certified homes, or zero for an opaque wait.
     pub park_word: u64,
     /// Why the call parked (`PARK_*`), once it did.
     pub park_kind: u64,
@@ -107,7 +107,7 @@ pub struct NativeCtx {
     /// enter a plain function value's body on this context (null: through
     /// the runtime).
     pub code: *const NativeCode,
-    /// A direct MIR wait may name a single stable slot here with mask 1
+    /// A direct MIR wait may name a stable home array here with its mask
     /// and the matching parked state in park_word. This grants no close.
     /// A generator body about to yield names its frame's homes here, and
     /// in [`Self::gen_mask`] the ones that own a count (`0`: unknown, so
@@ -1244,19 +1244,24 @@ impl GenFiber {
 }
 
 impl ParkedCall {
-    /// Only the outermost MIR condition wait can attest to a live slot.
+    /// Only the outermost MIR condition wait can attest to a live set.
     pub(crate) fn certifies_wait(&self) -> bool {
-        self.kind == PARK_WAIT && self.homes.base > GEN_FRAME_EMPTY && self.homes.mask == 1
+        self.kind == PARK_WAIT && self.homes.base > GEN_FRAME_EMPTY && self.homes.mask != 0
     }
 
-    pub(crate) fn wait_root(&self) -> Option<u64> {
+    pub(crate) fn visit_wait_roots(&self, mut visit: impl FnMut(u64)) {
         if !self.certifies_wait() {
-            return None;
+            return;
         }
-        // SAFETY: run_call accepted this slot from this parked state.
-        // It is in the immutable MIR register buffer. Resume and drop
-        // both consume the call before the buffer can move or disappear.
-        Some(unsafe { *(self.homes.base as *const u64) })
+        let mut mask = self.homes.mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            // SAFETY: run_call accepted this parked state's mask. MIR
+            // checked every named index against its stable home buffer.
+            // Resume and drop consume the call before the buffer moves.
+            visit(unsafe { *(self.homes.base as *const u64).add(i) });
+        }
     }
 
     /// Whether its body has `defer`s, which a close must run.
