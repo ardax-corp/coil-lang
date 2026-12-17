@@ -133,7 +133,22 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
-            env.chain = Some(emit::Chain { enter, leave, collect, poll, mixed, reverse });
+            // v1 still covers singleton calls with an older runner.
+            let arrays = if mixed.is_some() && reverse.is_some()
+                && r.exports.contains_key(emit::CALL_MIR_ARGS) && r.exports.contains_key(emit::MIR_ENTER_ARGS)
+            {
+                let (call, a) = r.func(emit::CALL_MIR_ARGS)?;
+                let (start, b) = r.func(emit::MIR_ENTER_ARGS)?;
+                if a.params != [P, W, P, W, W, P, P] || a.results != [W]
+                    || b.params != [P, P, P, P, P] || b.results != [W]
+                {
+                    return Err("the runner has a different mixed argument protocol".into());
+                }
+                Some((call, start))
+            } else {
+                None
+            };
+            env.chain = Some(emit::Chain { enter, leave, collect, poll, mixed, reverse, arrays });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))

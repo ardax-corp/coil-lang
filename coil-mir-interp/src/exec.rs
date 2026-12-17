@@ -1052,7 +1052,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     let mut words = held.to_vec();
                     words.resize(cf.params.len().max(words.len()), 0);
                     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-                    let offer = if args.len() == 1 && dest_hi.is_none() && dest_more.is_empty()
+                    let offer = if !args.is_empty() && args.len() == cf.params.len() && dest_hi.is_none() && dest_more.is_empty()
                         && machine::conservative::on()
                     {
                         crate::wasi_chain::lend(&*act, body, callee, &words)

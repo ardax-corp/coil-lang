@@ -21,6 +21,8 @@ mod lanes;
 mod maps;
 
 pub const POLL_CHAIN: &str = "coil_wasi_poll_chain_v1";
+pub const CALL_MIR_ARGS: &str = "coil_wasi_call_mir_v2";
+pub const MIR_ENTER_ARGS: &str = "coil_wasi_mir_enter_v2";
 pub const MIR_ENTER: &str = "coil_wasi_mir_enter_v1";
 pub const MIR_COLLECT: &str = "coil_wasi_mir_collect_v1";
 pub const MIR_CANCEL: &str = "coil_wasi_mir_cancel_v1";
@@ -36,6 +38,7 @@ pub struct Chain {
     pub collect: u32,
     pub poll: Option<u32>,
     pub mixed: Option<u32>,
+    pub arrays: Option<(u32, u32)>,
     pub reverse: Option<(u32, u32, u32)>,
 }
 
@@ -634,8 +637,11 @@ impl<'a> Lower<'a> {
             site_of,
             routes,
         });
-        let reverse = env.chain.and_then(|c| c.reverse).and_then(|(start, finish, cancel)| {
-            (park.is_some() && f.params.len() == 1 && ty_of(f, f.params[0]) == MirTy::HeapRef
+        let reverse = env.chain.and_then(|chain| {
+            let (single, finish, cancel) = chain.reverse?;
+            let start = if f.params.len() == 1 { single } else { chain.arrays?.1 };
+            (park.is_some() && (1..=512).contains(&f.params.len())
+                && f.params.iter().all(|&p| ty_of(f, p) == MirTy::HeapRef)
                 && f.ret_ty == Some(MirTy::I64) && ret_words(f) == 1 && f.home_base.is_none()
                 && !f.opaque_words && f.types.len() + f.homes.len() <= 512
                 && callees.iter().any(|c| c.func.is_none()) && explicit_collect(f))
@@ -1279,7 +1285,18 @@ impl<'a> Lower<'a> {
             self.c.global_get(d).i32_const(crate::STACK_BUDGET - cost).raw(enc::I32_EQ).if_();
             self.ctx();
             self.c.i32_const(pc as i32).local_get(record);
-            self.get(self.f.params[0]);
+            if self.f.params.len() == 1 {
+                self.get(self.f.params[0]);
+            } else {
+                // Publish every parameter local in order, including aliases.
+                let at = self.env.data_at as i32;
+                for (i, &p) in self.f.params.iter().enumerate() {
+                    self.c.i32_const(at);
+                    self.get(p);
+                    self.c.i64_store((8 * i) as u32);
+                }
+                self.c.i32_const(at).i32_const(self.f.params.len() as i32);
+            }
             self.c.call(start).local_set(token).end();
         }
         let entry = self.pos_of[self.f.entry.0 as usize];
@@ -1574,11 +1591,11 @@ impl<'a> Lower<'a> {
         Some(chain)
     }
 
-    // Only a direct, single managed argument from main. A receiver
+    // Only direct managed arguments from main. A receiver
     // without the optional helper keeps the ordinary call_pc path.
-    fn mixed_enter(&mut self, child: u32) -> Option<u32> {
+    fn mixed_enter(&mut self, child: u32, n: usize) -> Option<u32> {
         let chain = self.env.chain?;
-        let helper = chain.mixed?;
+        let helper = if n == 1 { chain.mixed? } else { chain.arrays?.0 };
         let (main, _) = self.env.collect_main?;
         self.park_site?;
         if self.pc != Some(main) || child == main || self.f.opaque_words
@@ -3147,13 +3164,25 @@ impl<'a> Lower<'a> {
                 }
                 self.c.local_get(self.spt).i64_const(n as i64);
                 self.push_call(site);
-                if site != NO_SITE && callee.mixed_call && callee.params == 1 && callee.words == 1
-                    && dest_hi.is_none() && let [Word::Value(v)] = args && ty_of(self.f, *v) == MirTy::HeapRef
-                    && let Some(helper) = self.mixed_enter(pc)
+                if site != NO_SITE && callee.mixed_call && callee.params == args.len() && (1..=512).contains(&n)
+                    && callee.words == 1 && dest_hi.is_none()
+                    && args.iter().all(|w| matches!(w, Word::Value(v) if ty_of(self.f, *v) == MirTy::HeapRef))
+                    && let Some(helper) = self.mixed_enter(pc, n)
                 {
-                    // The wrapper removes this generation from the chain
-                    // before running any callee instructions, even on refusal.
-                    self.c.local_get(self.t1).i32_const(v.index() as i32).call(helper);
+                    self.c.local_get(self.t1);
+                    if let [Word::Value(v)] = args {
+                        self.c.i32_const(v.index() as i32);
+                    } else {
+                        // enter copied the caller. Reuse its scratch for
+                        // the ordered MIR source slots, never a deduped set.
+                        let at = self.env.data_at as i32;
+                        for (i, word) in args.iter().enumerate() {
+                            let Word::Value(v) = word else { unreachable!() };
+                            self.c.i32_const(at).i32_const(v.index() as i32).i32_store((4 * i) as u32);
+                        }
+                        self.c.i32_const(at).i32_const(n as i32);
+                    }
+                    self.c.call(helper);
                 } else {
                     self.call_helper("coil_native_call_pc");
                 }
