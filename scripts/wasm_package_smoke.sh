@@ -286,6 +286,29 @@ for mode in interp compiled; do
   [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   echo "ok   pressure_join ($mode)"
 
+  # A complete active chain can lend its depth to the parked census.
+  # The second call follows target completion and has no such proof.
+  out="nested_join.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_nested_join.coil" 2>"$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  if [[ $mode == compiled ]]; then
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+  fi
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  [[ $actual == $'1 11 0 11\n82\n0 11 23 11\n142 188 0' ]]
+  [[ $(grep -c "^coil roots: wasi $mode chain frames=2 " "$out.trace") == 2 ]]
+  [[ $(grep -c '^coil roots: wasi blocked join ' "$out.trace") == 1 ]]
+  [[ $(grep -c '^coil roots: gc complete .*task=2 .*parity=ok' "$out.trace") == 1 ]]
+  total=$(awk '/^coil roots: wasi wait / {split($7,a,"="); n=a[2]} END{print n}' "$out.trace")
+  [[ -n $total ]]
+  retained=$'0 11 23 11\n82\n0 11 23 11\n142 188 0'
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
+  [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
+  echo "ok   nested_join ($mode)"
+
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
   for strategy in bump recycle; do
