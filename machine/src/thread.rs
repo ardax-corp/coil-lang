@@ -3417,6 +3417,38 @@ mod tests {
     }
 
     #[test]
+    fn fork_array_with_frozen_strings_retires_only_its_counted_edges() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let literal = crate::frozen::program_string("literal");
+        let frozen = Value::from(literal.addr());
+        let (s, _) = source.alloc(crate::memory::ObjString::from("dynamic"), Object::String);
+        let local = Value::from(s.addr());
+        let edges = vec![local, frozen, local, frozen];
+        let (a, _) = source.alloc(ObjArray::new(edges).of_kind(common::WORD_POINTER), Object::Array);
+        let root = Value::from(a.addr());
+        source.rc_retain(root);
+        let args = [root, root].map(|v| SpawnArg::Read(value_to_portable(&source, v).unwrap()));
+        source.rc_drop(root);
+        assert_eq!(s.rc_count(), 2);
+        std::thread::spawn(move || {
+            let mut heap = Heap::default();
+            heap.set_memory(common::MemoryStrategy::Counting);
+            heap.publish_for_threads();
+            let batch = WorkerArgs::decode(&mut heap, args.into(), true).unwrap();
+            assert!(batch.owns(0) && batch.owns(1));
+            assert_eq!(heap.rc_object(batch.values()[0]).unwrap().rc_count(), 2);
+            batch.release(&mut heap);
+        }).join().unwrap();
+        assert_eq!(source.drain_remote_frees(), 2);
+        assert_eq!(source.drain_remote_frees(), 0);
+        assert_eq!(source.live_object_count(), live);
+        assert_eq!(literal.rc_count(), crate::memory::COUNT_IMMORTAL);
+    }
+
+    #[test]
     fn fork_string_admission_rechecks_the_last_slot_each_time() {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
@@ -3449,6 +3481,12 @@ mod tests {
             source.rc_release_pending();
             assert!(array.is_xheap());
         };
+        // The frozen arena also contains non-strings. Recheck identity,
+        // kind and lifetime at the next handoff even on this marked root.
+        write(&mut source, Value::from(crate::frozen::program_string("literal").addr()));
+        check(&source, true);
+        write(&mut source, Value::from(crate::frozen::unit_enum(0).addr()));
+        check(&source, false);
         write(&mut source, Value::default());
         check(&source, false);
         assert_eq!(s.rc_count(), 7);
