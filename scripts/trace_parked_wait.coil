@@ -1,8 +1,24 @@
-// The scheduler can hold activations outside the generator census.
+// Only a blocked condition wait has a complete publication here.
 use gc::collect;
 use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
 use io::sync::println;
 use string::format;
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+// Rings of two nodes, each pointing at the other, dropped on return.
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+        let b = new Ring(Vec::from([i]), Option::Some(a));
+        a.next = Option::Some(b);
+        i += 1;
+    }
+}
 
 static let seen: int = 0;
 
@@ -18,9 +34,11 @@ fn main() {
     let key = task_cond_new();
     let id = task_spawn(scope, reader(key));
     task_yield();
+    garbage();
     let blocked = collect();
     if seen != 0 { panic "premature wake"; }
     task_cond_notify(key);
+    garbage();
     let ready = collect();
     if task_join(id) != 0 || seen != 93 { panic "task root"; }
     let _ = task_scope_close(scope);

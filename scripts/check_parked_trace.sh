@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native MIR only. A task wait still lacks a complete tracing contract.
+# Native MIR only. Only a direct blocked condition wait qualifies.
 set -euo pipefail
 coil=${CARGO_TARGET_DIR:-target}/release/coil
 export COIL_NO_FIBERS=1 COIL_ROOT_PARITY=report
@@ -30,8 +30,15 @@ sed -n 's/^coil roots: gc parked-mir frames=\([0-9]*\) words=.*/\1/p' "$tmp/err"
 printf '2\n1\n0\n' | diff -u - "$tmp/got"
 echo "native parked MIR retains suspended words and sweeps garbage"
 args[0]=scripts/trace_parked_wait.coil
-"$coil" --mir "${args[@]}" >"$tmp/out" 2>"$tmp/err"
-grep -qx 'kept 0 0' "$tmp/out"
-test "$(grep -cx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err")" = 2
-if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
-echo "blocked and ready tasks retain all"
+wait_check() {
+    "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -Eq '^kept [1-9][0-9]* 0$' "$tmp/out"
+    grep -Eq '^coil roots: gc parked-mir frames=1 words=[1-9][0-9]*$' "$tmp/err"
+    grep -Eq '^coil roots: gc complete source=snapshot .*task=1 .*parity=ok$' "$tmp/err"
+    grep -qx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err"
+}
+wait_check "$coil" --mir "${args[@]}"
+wait_check "$coil" --mir -O0 "${args[@]}"
+"$coil" compile "${args[@]}" -o "$tmp/wait.ccoil"
+wait_check "$coil" run --mir --no-build-cache "$tmp/wait.ccoil"
+echo "blocked task traced and ready task retains all"
