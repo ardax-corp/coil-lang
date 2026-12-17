@@ -60,18 +60,17 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
   fi
-  expected='100 100 11 11 0 31 1 0 0'
-  ninth=0
-  if [[ $mode == interp ]]; then
-    expected='100 100 11 11 1 0 1 0 0'
-    ninth=1
-  fi
+  expected='100 100 11 11 1 0 1 0 0'
   [[ $(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace") == "$expected" ]]
-  [[ $(grep -c "^coil roots: wasi $mode chain frames=9 " "$out.trace") == "$ninth" ]]
-  for frames in 3 2 8; do
+  for frames in 3 2 9 8; do
     [[ $(grep -c "^coil roots: wasi $mode chain frames=$frames " "$out.trace") == 1 ]]
   done
-  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == $((3+ninth)) ]]
+  [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
+  # An incomplete indirect edge cannot authorize a suffix. A refused
+  # nine-frame snapshot must not poison the next eight-frame call.
+  eight=$(awk -v mode="$mode" '$4 == mode && $6 == "frames=8" {split($7,a,"=");print a[2]}' "$out.trace")
+  [[ $eight -gt 0 ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$eight COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.eight") == '100 100 11 11 0 31 1 0 0' ]]
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11 0 31 0 31 32' ]]
   echo "ok   caller ($mode)"
   # The direct MIR yield publishes a fresh snapshot on each park.
@@ -202,38 +201,38 @@ for mode in interp compiled; do
   [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   echo "ok   pressure_chain ($mode)"
 
-  # No parked table or compiled spill is needed for an interpreted
-  # activation. Every recursive caller keeps its own owner across both
-  # a pressure poll and a later explicit collection.
-  if [[ $mode == interp ]]; then
-    for level in 0 2; do
-      out="active_census.$level"
-      COIL_WASM_CODEGEN=0 "$coil" package -O"$level" --fold-calls off \
-        --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
-        -o "$out.wasm" "$root/scripts/wasm_active_census.coil" 2>"$out.package.log" || {
-          cat "$out.package.log" >&2; exit 1
-        }
-      actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
-      [[ $actual == $'0 0\n0 0\n2756' ]]
-      words=$(awk '/^coil roots: wasi interp chain frames=14 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
-      # Back edges can also own parallel-move scratch. At a budget that
-      # fits only the explicit snapshot, pressure must retain everything.
-      poll=$(awk '/^coil roots: wasi interp pressure frames=14 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
-      [[ $words -gt 512 && $poll -ge $words ]]
-      if [[ $poll -gt $words ]]; then
-        [[ $(COIL_ROOT_SNAPSHOT_MAX=$words COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.explicit") == $'21 22\n0 0\n2756' ]]
-        [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.explicit") == 1 ]]
-        [[ $(grep -c '^coil roots: wasi pressure header' "$out.explicit") == 0 ]]
-      fi
-      [[ $(COIL_ROOT_SNAPSHOT_MAX=$poll COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.fit") == "$actual" ]]
-      grep -q "^coil roots: wasi interp pressure frames=14 words=$poll$" "$out.fit"
-      grep -q '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.fit"
-      [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.fit") -ge 2 ]]
-      [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == $'21 22\n23 24\n2756' ]]
-      [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
-      echo "ok   active_census (interp, O$level)"
-    done
-  fi
+  # Each caller owns a live object across a pressure poll and a later
+  # explicit collection. The combined spill exceeds the v1 frame scratch.
+  for level in 0 2; do
+    out="active_census.$mode.$level"
+    COIL_WASM_CODEGEN=$codegen "$coil" package -O"$level" --fold-calls off \
+      --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+      -o "$out.wasm" "$root/scripts/wasm_active_census.coil" 2>"$out.package.log" || {
+        cat "$out.package.log" >&2; exit 1
+      }
+    if [[ $mode == compiled ]]; then
+      grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+    fi
+    actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+    [[ $actual == $'0 0\n0 0\n2756' ]]
+    words=$(awk -v mode="$mode" '$4 == mode && /^coil roots: wasi [a-z]+ chain frames=14 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
+    # Back edges can also own parallel-move scratch. At a budget that
+    # fits only the explicit snapshot, pressure must retain everything.
+    poll=$(awk -v mode="$mode" '$4 == mode && /^coil roots: wasi [a-z]+ pressure frames=14 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
+    [[ $words -gt 512 && $poll -ge $words ]]
+    if [[ $poll -gt $words ]]; then
+      [[ $(COIL_ROOT_SNAPSHOT_MAX=$words COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.explicit") == $'21 22\n0 0\n2756' ]]
+      [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.explicit") == 1 ]]
+      [[ $(grep -c '^coil roots: wasi pressure header' "$out.explicit") == 0 ]]
+    fi
+    [[ $(COIL_ROOT_SNAPSHOT_MAX=$poll COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.fit") == "$actual" ]]
+    grep -q "^coil roots: wasi $mode pressure frames=14 words=$poll$" "$out.fit"
+    grep -q '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.fit"
+    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.fit") -ge 2 ]]
+    [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == $'21 22\n23 24\n2756' ]]
+    [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
+    echo "ok   active_census ($mode, O$level)"
+  done
 
   # Two successive direct yields across allocation pressure in a callee.
   out="pressure_yield.$mode"
