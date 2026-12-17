@@ -1550,16 +1550,23 @@ pub unsafe extern "C" fn coil_native_store_index(ctx: *mut NativeCtx, addr: u64,
     let Some(crate::memory::Object::Array(mut gc)) = object(addr) else {
         return unsafe { bail(ctx) };
     };
+    let counting = unsafe { heap(ctx) }.filter(|h| h.rc_counting());
+    let next = common::Value::from(value);
+    if let Some(stored) = counting.as_ref().and_then(|h| h.rc_store_word_element(gc, index, next)) {
+        if !stored {
+            unsafe { (*ctx).trap = TRAP_OUT_OF_BOUNDS };
+            return unsafe { bail(ctx) };
+        }
+        return value;
+    }
     let Some(old) = gc.as_ref().read_indexed(index, false) else {
         unsafe { (*ctx).trap = TRAP_OUT_OF_BOUNDS };
         return unsafe { bail(ctx) };
     };
-    gc.as_mut().store_indexed(index, common::Value::from(value), false);
-    if let Some(heap) = unsafe { heap(ctx) }
-        && heap.rc_counting()
-    {
+    gc.as_mut().store_indexed(index, next, false);
+    if let Some(heap) = counting {
         let kind = gc.as_ref().elem_kind();
-        heap.rc_inc_word(common::Value::from(value), kind);
+        heap.rc_inc_word(next, kind);
         heap.rc_dec_word(old, kind);
     }
     value

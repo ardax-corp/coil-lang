@@ -509,20 +509,15 @@ impl Heap {
             self.rc_after_lane(before);
             return true;
         };
-        if let Some(incoming) = plan.acquire {
-            self.rc_inc_obj(incoming);
-        }
-        // No poll, callback or allocation between acquisition and retire.
-        if !array.as_mut().set_lanes(index, &words) {
-            if let Some(incoming) = plan.acquire {
-                self.rc_dec_obj(incoming);
-            }
-            return false;
-        }
-        if let Some(outgoing) = plan.retire {
-            self.rc_dec_pending(outgoing);
-        }
-        true
+        plan.publish(self, || array.as_mut().set_lanes(index, &words))
+    }
+
+    /// Store an existing local pointer edge. None leaves the ordinary
+    /// StoreIndex path untouched, including any representation changes.
+    #[inline]
+    pub(crate) fn rc_store_word_element(&self, mut array: Gc<ObjArray>, index: i64, next: Value) -> Option<bool> {
+        let plan = TaggedTransfer::prepare_word(self, array, index, next)?;
+        Some(plan.publish(self, || array.as_mut().store_indexed(index, next, false)))
     }
 
     /// [`Self::rc_before`] of element `index` of a lane array only (a
@@ -1559,26 +1554,79 @@ struct TaggedTransfer {
 }
 
 impl TaggedTransfer {
+    #[inline]
+    fn local(heap: &Heap, o: Object) -> bool {
+        heap.slab.contains_slot(o.addr()) && Self::live(o)
+    }
+
+    #[inline]
+    fn live(o: Object) -> bool {
+        !o.is_xheap() && !o.is_traced() && (1..COUNT_IMMORTAL - 1).contains(&o.rc_count())
+    }
+
+    // Both words are live through publication: the slot owns the old
+    // edge and the caller holds the incoming one. Preserve niche bits in
+    // the store even when the two words name the same object.
+    #[inline]
+    fn prepare_word(heap: &Heap, array: Gc<ObjArray>, index: i64, next: Value) -> Option<Self> {
+        let arr = array.as_ref();
+        if arr.elem_kind() != common::WORD_POINTER || !heap.rc_frees() || heap.counting.resources_only {
+            return None;
+        }
+        let old = *arr.words()?.get(usize::try_from(index).ok()?)?;
+        if !Self::local(heap, Object::Array(array)) {
+            return None;
+        }
+        let owner = |word: Value| {
+            if !heap.slab.contains_slot(word.heap_addr() & !1) {
+                return None;
+            }
+            heap.rc_object_of_kind(word, common::WORD_POINTER).filter(|&o| Self::live(o))
+        };
+        let outgoing = owner(old)?;
+        let incoming = if old == next { outgoing } else { owner(next)? };
+        Some(Self::plan(heap, Some(outgoing), Some(incoming)))
+    }
+
+    #[inline]
+    fn publish(self, heap: &Heap, publish: impl FnOnce() -> bool) -> bool {
+        if let Some(incoming) = self.acquire {
+            heap.rc_inc_obj(incoming);
+        }
+        // No poll, callback or allocation between acquisition and retire.
+        if !publish() {
+            if let Some(incoming) = self.acquire {
+                heap.rc_dec_obj(incoming);
+            }
+            return false;
+        }
+        if let Some(outgoing) = self.retire {
+            heap.rc_dec_pending(outgoing);
+        }
+        true
+    }
+
     fn prepare(heap: &Heap, array: Gc<ObjArray>, index: usize, next: &[Value; 2], mask: u64) -> Option<Self> {
         let arr = array.as_ref();
         if !heap.rc_frees() || heap.counting.resources_only || mask == 0 || mask != arr.tag_mask() {
             return None;
         }
-        let local = |o: Object| {
-            heap.slab.contains_slot(o.addr()) && !o.is_xheap() && !o.is_traced()
-                && (1..COUNT_IMMORTAL - 1).contains(&o.rc_count())
-        };
-        if !local(Object::Array(array)) {
+        if !Self::local(heap, Object::Array(array)) {
             return None;
         }
         let owner = |words: &[Value]| -> Option<Option<Object>> {
             if !ObjArray::lane_pointer(words, 2, mask, 0) || words[0].heap_addr() & !1 == 0 {
                 return Some(None);
             }
-            heap.rc_object(words[0]).filter(|&o| local(o)).map(Some)
+            heap.rc_object(words[0]).filter(|&o| Self::local(heap, o)).map(Some)
         };
         let old = owner(arr.get_lanes(index)?)?;
         let new = owner(next)?;
+        Some(Self::plan(heap, old, new))
+    }
+
+    #[inline]
+    fn plan(heap: &Heap, old: Option<Object>, new: Option<Object>) -> Self {
         let same = old.as_ref().map(Object::addr) == new.as_ref().map(Object::addr);
         let key = usize::from(old.is_some()) | (usize::from(new.is_some()) << 1) | (usize::from(same) << 2);
         let actions = TAGGED_TRANSFERS[key];
@@ -1587,7 +1635,7 @@ impl TaggedTransfer {
         if retire.is_some_and(|o| o.rc_count() == 1) {
             heap.counting.pending.borrow_mut().reserve(1);
         }
-        Some(Self { acquire, retire })
+        Self { acquire, retire }
     }
 }
 
@@ -1854,6 +1902,94 @@ mod tests {
         // A count at zero stays there.
         assert!(!a.rc_dec());
         assert_eq!(a.rc_count(), 0);
+    }
+
+    #[test]
+    fn indexed_word_acquires_before_publish_and_reverses_a_declined_store() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
+        let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
+        b.rc_inc();
+        let old = Value::from(a.addr());
+        let next = Value::from(b.addr());
+        let (holder, array) = heap.alloc(ObjArray::new(vec![old]).of_kind(common::WORD_POINTER), Object::Array);
+        holder.rc_inc();
+        let plan = TaggedTransfer::prepare_word(&heap, array, 0, next).unwrap();
+        assert!(heap.counting.pending.borrow().capacity() >= 1);
+        assert!(!plan.publish(&heap, || {
+            assert_eq!((a.rc_count(), b.rc_count()), (1, 2));
+            assert_eq!(array.as_ref().words().unwrap()[0], old);
+            false
+        }));
+        assert_eq!((a.rc_count(), b.rc_count()), (1, 1));
+        assert!(heap.counting.pending.borrow().is_empty());
+
+        // A niche change publishes the new bits but carries the same edge.
+        let tagged = Value::from(a.addr() | 1);
+        let carry = TaggedTransfer::prepare_word(&heap, array, 0, tagged).unwrap();
+        assert!(carry.acquire.is_none() && carry.retire.is_none());
+        assert_eq!(heap.rc_store_word_element(array, 0, tagged), Some(true));
+        assert_eq!(array.as_ref().words().unwrap()[0], tagged);
+        assert_eq!(a.rc_count(), 1);
+        assert_eq!(heap.rc_store_word_element(array, 0, next), Some(true));
+        assert_eq!(heap.rc_store_word_element(array, 0, next), Some(true));
+        assert_eq!((a.rc_count(), b.rc_count()), (0, 2));
+        assert_eq!(*heap.counting.pending.borrow(), [a.addr()]);
+        assert_eq!(heap.rc_release_pending(), 1);
+        heap.rc_drop(next);
+        heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn indexed_word_declines_unsupported_stores_before_any_effect() {
+        use crate::native::{NativeCtx, coil_native_store_index};
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
+        let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
+        let old = Value::from(a.addr());
+        let next = Value::from(b.addr());
+        let (holder, array) = heap.alloc(ObjArray::new(vec![old, old]).of_kind(common::WORD_POINTER), Object::Array);
+        holder.rc_inc();
+        assert_eq!(heap.rc_store_word_element(array, 0, next), None);
+        b.rc_inc();
+        for i in [-1, 2] {
+            assert_eq!(heap.rc_store_word_element(array, i, next), None);
+            // SAFETY: the array and incoming string remain live in this heap.
+            unsafe {
+                let mut ctx = NativeCtx::with_heap(0, &mut heap);
+                coil_native_store_index(&mut ctx, holder.addr(), i, b.addr());
+                assert_eq!(ctx.bail, 1);
+            }
+        }
+        b.rc_set_count(COUNT_IMMORTAL - 1);
+        assert_eq!(heap.rc_store_word_element(array, 0, next), None);
+        assert_eq!(b.rc_count(), COUNT_IMMORTAL - 1);
+        b.rc_set_count(1);
+        heap.set_rc_frees(false);
+        assert_eq!(heap.rc_store_word_element(array, 0, next), None);
+        heap.set_rc_frees(true);
+        heap.publish_for_threads();
+        b.set_xheap();
+        heap.xlive_add(1);
+        assert_eq!(heap.rc_store_word_element(array, 0, next), None);
+        assert_eq!(array.as_ref().words().unwrap(), &[old, old]);
+        assert_eq!((a.rc_count(), b.rc_count()), (2, 1));
+        // SAFETY: both incoming and holder have live owners. The shared
+        // incoming edge must still be counted by the fallback.
+        unsafe {
+            let mut ctx = NativeCtx::with_heap(0, &mut heap);
+            assert_eq!(coil_native_store_index(&mut ctx, holder.addr(), 1, b.addr()), b.addr());
+            assert_eq!(ctx.bail, 0);
+        }
+        assert_eq!(array.as_ref().words().unwrap(), &[old, next]);
+        assert_eq!((a.rc_count(), b.rc_count()), (1, 2));
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_drop(next);
+        heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(heap.live_object_count(), 0);
     }
 
     #[test]

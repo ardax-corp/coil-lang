@@ -85,3 +85,28 @@ traced and other widths on their existing paths. There is no wire or
 strategy ABI change. The barrier is internal to the host. Independent
 ownership still needs durable identities, a verified policy interface
 and coverage of all other store and lifetime operations above.
+
+## Indexed owning words
+
+Native helper calls, interpreted MIR and emitted Wasm share
+`coil_native_store_index`. Direct native array views can count inline
+and do not enter this helper.
+For an existing word-backed pointer slot, the array owns the old edge
+and the caller keeps the incoming edge live through the call. Counting
+with reclamation enabled checks the array and both owners for local slab
+membership, live counts with increment headroom, and absence of shared
+or traced state. Unsupported cases take the existing store path before
+any count changes.
+
+The same Coil table as a two-word tagged store chooses whether to carry
+the owner or acquire and retire. Compare identities without the niche
+bit, but publish the exact new word. Reserve a pending slot for a last
+release before acquiring. The checked word write cannot grow or convert
+the array. A declined write reverses the acquisition. A successful write
+retires only the displaced edge, leaving other aliases counted.
+
+Bulk growth first needs a capacity and representation guarantee for the
+entire destination, plus headroom and rollback for repeated owners.
+A newly boxed child needs proof of fresh versus immortal provenance and
+a way to release nested edges exactly once if publication fails. Neither
+path uses this existing-owner transition.
