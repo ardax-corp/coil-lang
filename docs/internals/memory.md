@@ -259,6 +259,14 @@ record and generation against the suspended main, then copies both frames
 within the compiled word budget. The handoff cannot authorize a parked
 census or a pressure poll. Older runners retain the previous behavior.
 
+In the other direction, an interpreted main can lend its registers,
+homes and scratch to one direct compiled child with the same signature.
+The runner needs all three optional exports `coil_wasi_mir_enter_v1`,
+`coil_wasi_mir_collect_v1` and `coil_wasi_mir_cancel_v1`. The child
+consumes its generation at the first collection. A second collection
+cannot reuse that snapshot. Return or cancellation withdraws any
+outstanding loan.
+
 An interpreted program can also have multiple generators parked at direct
 yields. Each must own its sole frame's homes. At park the interpreter copies
 registers, homes and scratch into the call that owns the continuation.

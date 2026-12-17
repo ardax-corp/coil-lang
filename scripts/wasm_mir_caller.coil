@@ -34,9 +34,17 @@ fn split3(int n) -> (int, int, int) {
 fn probe(Item arg) -> int {
     let kept = new Item(11, 2, 3, 4, 5);
     let live = weak(kept);
-    let freed = if collect() > 0 { 1 } else { 0 };
+    let freed = if collect() > 0 {
+        1
+    } else {
+        0
+    };
     let next = expired(29);
-    let second = if collect() > 0 { 1 } else { 0 };
+    let second = if collect() > 0 {
+        1
+    } else {
+        0
+    };
     let _ = println(format("second %i %i", second, read(next)));
     let _ = println(format("%i %i %i %i", freed, kept.n, read(live), arg.n));
     return arg.n * 4 + 3;
@@ -52,7 +60,9 @@ fn main() {
     while i < 2 {
         let dead = expired(23 + i);
         let answer = probe(new Item(41 + i, 2, 3, 4, 5));
-        let _ = println(format("%i %i %i %i", answer + x + y + z - 216, read(w), owner.n, read(dead)));
+        let _ = println(
+            format("%i %i %i %i", answer + x + y + z - 216, read(w), owner.n, read(dead)),
+        );
         i += 1;
     }
 }

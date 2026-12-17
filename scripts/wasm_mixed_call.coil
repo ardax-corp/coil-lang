@@ -34,7 +34,11 @@ fn split3(int n) -> (int, int, int) {
 fn probe(Item arg) -> int {
     let kept = new Item(11, 2, 3, 4, 5);
     let live = weak(kept);
-    let freed = if collect() > 0 { 1 } else { 0 };
+    let freed = if collect() > 0 {
+        1
+    } else {
+        0
+    };
     let (x, y, z) = split3(arg.n);
     let _ = println(format("%i %i %i %i", freed, kept.n, read(live), arg.n));
     return arg.n + x + y + z;
