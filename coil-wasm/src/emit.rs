@@ -37,7 +37,6 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
         ("coil_native_string", &[P, W], &[W]),
         ("coil_native_stringify", &[P, W, W], &[W]),
         ("coil_native_eq", &[P, W, W], &[W]),
-        ("coil_native_format", &[P, W, P, W], &[W]),
         ("coil_native_host", &[P, W, W, P, W], &[W]),
         ("coil_native_product_load", &[P, W, W], &[W]),
         ("coil_native_enum_tag", &[W], &[W]),
@@ -210,7 +209,6 @@ fn inst_refusal(f: &MirFunc, i: &MirInst) -> Option<String> {
         | MirInst::String { .. }
         | MirInst::Stringify { .. }
         | MirInst::StrEq { .. }
-        | MirInst::Format { .. }
         | MirInst::HostInvoke { .. }
         | MirInst::ProductLoad { .. }
         | MirInst::MatchPayload { .. }
@@ -1676,18 +1674,6 @@ impl<'a> Lower<'a> {
                     self.c.i64_const(1).raw(enc::I64_XOR);
                 }
                 self.set(*dest);
-                self.check(site);
-            }
-            MirInst::Format { dest, fmt, args } => {
-                let site = self.site(loc);
-                let ws: Vec<_> = args.iter().map(|a| Some(*a)).collect();
-                self.ctx();
-                self.get(*fmt);
-                let bytes = self.words(&ws, &[]);
-                self.c.i64_const(args.len() as i64);
-                self.call_helper("coil_native_format");
-                self.set_word(*dest);
-                self.release(bytes);
                 self.check(site);
             }
             MirInst::HostInvoke { dest, native_id, .. } if *native_id == common::UNWIND_RESUME_ID => self.zero(*dest),

@@ -35,7 +35,7 @@ const MAGIC: &[u8; 5] = common::MIR_SECTION_MAGIC;
 /// takes this format only: older sections' `kinds` words have one bit per
 /// type parameter. The older formats remain for tests of what their
 /// sections hold.
-const FORMAT: u8 = common::MIR_SECTION_UNSIGNED_CMP_FORMAT;
+const FORMAT: u8 = common::MIR_SECTION_NO_FORMAT_OP_FORMAT;
 /// The format before two-bit `kinds` words (archive 8.4): `ExternCall`
 /// signatures carry struct layouts from it on.
 const FORMAT_STRUCTS: u8 = common::MIR_SECTION_EXTERN_STRUCT_FORMAT;
@@ -190,7 +190,8 @@ const I_STRING: u8 = 19;
 const I_CLEAR_WORD: u8 = 20;
 const I_STR_EQ: u8 = 21;
 const I_STRINGIFY: u8 = 22;
-const I_FORMAT: u8 = 23;
+// Tag 23 was `Format` (the runtime's `FORMAT`), gone in MIR section
+// format 32 (archive 8.60): reserved.
 const I_FREE_EARLY: u8 = 24;
 const I_LOAD_STATIC: u8 = 25;
 const I_STORE_STATIC: u8 = 26;
@@ -798,12 +799,6 @@ fn inst(w: &mut Writer, inst: &MirInst) {
             w.v(*value);
             w.u8(*deep as u8);
         }
-        MirInst::Format { dest, fmt, args } => {
-            w.u8(I_FORMAT);
-            w.v(*dest);
-            w.v(*fmt);
-            w.vs(args);
-        }
         MirInst::Stringify { dest, src, tag } => {
             w.u8(I_STRINGIFY);
             w.v(*dest);
@@ -1332,7 +1327,6 @@ fn read_inst(r: &mut Reader) -> Result<MirInst, String> {
             args: r.vs()?,
         },
         I_FREE_EARLY => MirInst::FreeEarly { dest: r.v()?, value: r.v()?, deep: r.u8()? != 0 },
-        I_FORMAT => MirInst::Format { dest: r.v()?, fmt: r.v()?, args: r.vs()? },
         I_STRINGIFY => MirInst::Stringify { dest: r.v()?, src: r.v()?, tag: Some(r.u32()?).filter(|&t| t != u32::MAX) },
         I_STR_EQ => {
             let (dest, lhs, rhs, bits) = (r.v()?, r.v()?, r.v()?, r.u8()?);

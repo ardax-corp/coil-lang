@@ -1329,30 +1329,6 @@ impl MirBuilder {
         Ok(dest)
     }
 
-    /// `FORMAT n` (I4 / Q9 R1). `fmt` is the format-string heap word.
-    pub fn ins_format(&mut self, fmt: ValueId, args: Vec<ValueId>) -> Result<ValueId, MirError> {
-        let ft = self.resolve_ty(fmt);
-        if ft != MirTy::HeapRef && ft != MirTy::Value {
-            return Err(MirError::msg(format!("Format fmt is {ft}")));
-        }
-        let args: Vec<ValueId> = args.into_iter().map(|v| self.resolve(v)).collect();
-        for (i, &a) in args.iter().enumerate() {
-            if !self.resolve_ty(a).is_specialized() {
-                return Err(MirError::msg(format!(
-                    "Format arg {i} is {}",
-                    self.resolve_ty(a)
-                )));
-            }
-        }
-        let dest = self.alloc(MirTy::HeapRef);
-        self.push(MirInst::Format {
-            dest,
-            fmt: self.resolve(fmt),
-            args,
-        })?;
-        Ok(dest)
-    }
-
     /// `STRINGIFY` of `src` ([`MirInst::Stringify`]): a new string.
     /// Copy-on-write share (`unique: false`) or unique of `src`'s object:
     /// the same word, or a copy's for unique. Pair with a GC barrier.

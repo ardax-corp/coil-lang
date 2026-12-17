@@ -3382,13 +3382,6 @@ fn eligible_in(f: &MirFunc, by_label: &HashMap<Label, usize>, pad: bool) -> Resu
                             None => return Err(format!("host call {native_id} outside the standard table")),
                         }
                     }
-                    MirInst::Format { dest, fmt, args } => {
-                        need(dest)?;
-                        need(fmt)?;
-                        for a in args {
-                            need(a)?;
-                        }
-                    }
                     MirInst::Stringify { dest, src, .. } => {
                         need(dest)?;
                         need(src)?;
@@ -3515,8 +3508,6 @@ struct Ids {
     str_eq: FuncId,
     /// `STRINGIFY`.
     stringify: FuncId,
-    /// `FORMAT`.
-    format: FuncId,
     /// `FreeEarly` (queued for the runtime).
     free_early: FuncId,
     /// Bails and native panics (`coil_native_unwind`).
@@ -4441,7 +4432,6 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let lane_push_wide = module.declare_function("coil_native_lane_push_wide", Linkage::Import, &s4).map_err(e)?;
     let probe = module.declare_function("coil_native_probe", Linkage::Import, &s2).map_err(e)?;
     let free_early = module.declare_function("coil_native_free_early", Linkage::Import, &s3).map_err(e)?;
-    let format = module.declare_function("coil_native_format", Linkage::Import, &s4).map_err(e)?;
     let stringify = module.declare_function("coil_native_stringify", Linkage::Import, &s3).map_err(e)?;
     let eq = module.declare_function("coil_native_eq", Linkage::Import, &s3).map_err(e)?;
     let str_eq = module.declare_function("coil_native_str_eq", Linkage::Import, &s3).map_err(e)?;
@@ -4525,7 +4515,6 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         eq,
         str_eq,
         stringify,
-        format,
         free_early,
         unwind,
         print,
@@ -4555,7 +4544,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         // register each time costs more than the spills it saves.
         quietable: [
             len, str_view, cow, cow_field, cow_index, array_reserve, string, host,
-            panic, index, store_index, set_field, view, format, stringify, eq, str_eq, collect, enum_tag, probe,
+            panic, index, store_index, set_field, view, stringify, eq, str_eq, collect, enum_tag, probe,
             free_early, rc_reuse, rc_take, offer_slot, map_str_eq,
         ]
         .into_iter()
@@ -5175,7 +5164,6 @@ struct Lower<'a> {
     /// `coil_native_str_eq`: `==` of two words of static type `string`.
     str_eq: FuncRef,
     stringify: FuncRef,
-    format: FuncRef,
     free_early: FuncRef,
     unwind: FuncRef,
     print: FuncRef,
@@ -5448,7 +5436,6 @@ impl<'a> Lower<'a> {
         let eq = module.declare_func_in_func(ids.eq, func);
         let str_eq = module.declare_func_in_func(ids.str_eq, func);
         let stringify = module.declare_func_in_func(ids.stringify, func);
-        let format = module.declare_func_in_func(ids.format, func);
         let free_early = module.declare_func_in_func(ids.free_early, func);
         let unwind = module.declare_func_in_func(ids.unwind, func);
         let print = module.declare_func_in_func(ids.print, func);
@@ -5565,7 +5552,6 @@ impl<'a> Lower<'a> {
             eq,
             str_eq,
             stringify,
-            format,
             free_early,
             unwind,
             print,
@@ -9971,15 +9957,6 @@ impl<'a> Lower<'a> {
                     let zero = self.b.ins().iconst(types::I64, 0);
                     self.set(f, *dest, zero);
                 }
-            }
-            MirInst::Format { dest, fmt, args } => {
-                let p = self.words_slot(f, args);
-                let fw = self.get(f, *fmt);
-                let n = self.b.ins().iconst(types::I64, args.len() as i64);
-                let cx = self.cx();
-                let call = self.call_checked(self.format, &[cx, fw, p, n]);
-                let w = self.b.inst_results(call)[0];
-                self.set(f, *dest, w);
             }
             MirInst::Stringify { dest, src, tag } => {
                 let v = self.get(f, *src);
