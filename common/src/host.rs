@@ -321,7 +321,7 @@ host_natives! {
     /// [`TASK_COND_NOTIFY_ID`] (archive minor 34). `HostOp::Task`: a wait
     /// suspends the task until a notify (`task::channel`).
     156 "task_cond_new" (0) SUSPEND, NO_CAP => TASK_COND_NEW_ID;
-    157 "task_cond_wait" (1) SUSPEND, NO_CAP;
+    157 "task_cond_wait" (1) SUSPEND, NO_CAP => TASK_COND_WAIT_ID;
     /// Last wait-condition native (`task_cond_notify`).
     158 "task_cond_notify" (1) SUSPEND, NO_CAP => TASK_COND_NOTIFY_ID;
     /// A failed `requires` (archive minor 35). `HostOp::Task`: panics with the

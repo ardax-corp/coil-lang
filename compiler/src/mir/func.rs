@@ -123,6 +123,10 @@ pub struct MirFunc {
     /// lowered and read once, by the count insertion, which clears it: it
     /// is not in the archive.
     pub scalar_words: HashSet<ValueId>,
+    /// Fresh count insertion only. The direct condition wait's scalar
+    /// result, sole owned object live across it and its unwind home.
+    /// Never serialized. Decoding starts opaque, even with a cleanup pad.
+    pub wait_owner: Option<(ValueId, ValueId, u16)>,
     /// Words whose source type is `string`: a store that keeps one past the
     /// body goes through `string_keep` ([`super::string_keep`]), which copies a
     /// view that pins a much larger buffer. Filled as HIR is lowered and read
@@ -360,6 +364,7 @@ impl MirFunc {
             bound_words: HashSet::new(),
             local_binds: Vec::new(),
             scalar_words: HashSet::new(),
+            wait_owner: None,
             string_words: HashSet::new(),
             pair_twin: None,
         }
