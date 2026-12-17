@@ -1192,6 +1192,10 @@ impl Pass {
             for inst in &func.block(b).insts {
                 let dest = inst.dest();
                 let src = match inst {
+                    // A Result's low word may hold an object on another edge.
+                    // Extracting its float or bool payload ends that alias.
+                    MirInst::Cast { kind: MirCastKind::Word, to: MirTy::F64 | MirTy::Bool, src, .. }
+                        if ty_of(func, *src) == MirTy::MaybeObj => None,
                     MirInst::GcBarrier { dest, .. } => barriers.get(dest).copied(),
                     _ => {
                         let base = &base;
