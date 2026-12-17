@@ -105,6 +105,22 @@ release before acquiring. The checked word write cannot grow or convert
 the array. A declined write reverses the acquisition. A successful write
 retires only the displaced edge, leaving other aliases counted.
 
+## Uniform pointer ranges
+
+A counted copy loop can call `vec_extend_range` to append a subrange.
+For two distinct local Counting vectors with pointer-word buffers, a
+range of at least two identical words reduces to one repeated fill.
+The source owns its buffer throughout the check. Compare every word,
+including niche bits, and carry just the value and length into the fill.
+The incoming owner must be distinct from both vectors. No old edge is
+overwritten, even if the destination already holds the same owner.
+
+The fill below acquires all suffix edges before publication. The host
+accounts for the new capacity and skips the usual appended-word count.
+A self-copy still returns the starting index for the scalar loop.
+Mixed ranges, shared objects, conversion and other refusals keep the
+original append and count path.
+
 ## Repeated fills in word storage
 
 A counted loop that pushes one invariant word can become a single
@@ -131,7 +147,7 @@ scan and keep the host's capacity accounting after publication.
 
 A refused preparation returns to the original fill, including its normal
 allocation and failure handling. Representation changes need a separate
-conversion contract. Copying a range would also need validated source
+conversion contract. Copying a mixed range would also need validated source
 lifetimes and headroom for each distinct owner. A newly boxed child
 still needs proof of fresh versus immortal provenance and a way to release
 nested edges exactly once if publication fails.

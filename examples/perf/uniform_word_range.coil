@@ -1,0 +1,38 @@
+// Copy a uniform subrange of live aliases into a nonempty vector.
+// Include release of all copies. Run with --fold-calls off.
+use io::sync::print;
+use string::format;
+
+shared class Row {
+    pub id: int,
+}
+
+#[inline(never)]
+fn batch(Vec<Row> src, int n, int k) -> int {
+    let out: Vec<Row> = Vec::with_capacity(n + 1);
+    out.push(src[0]);
+    let i = 1;
+    while i <= n {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out.len() + out[0].id + out[k].id;
+}
+
+fn main() {
+    let s = new Row(6);
+    let t = new Row(7);
+    let src: Vec<Row> = [t];
+    let i = 0;
+    while i < 4096 {
+        src.push(s);
+        i = i + 1;
+    }
+    let total = 0;
+    let j = 0;
+    while j < 4096 {
+        total += batch(src, 4096, j % 4096 + 1);
+        j = j + 1;
+    }
+    let _ = print(format("%i", total));
+}
