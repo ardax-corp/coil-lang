@@ -169,8 +169,11 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
+            // A loop in an indirect target needs the same resolved link as
+            // an explicit collection. A mixed package still needs the latter.
+            let explicit_apply = bodies.iter().any(|b| emit::explicit_collect(&b.mir));
             let apply = if active_chain && r.exports.contains_key(emit::APPLY)
-                && bodies.iter().any(|b| emit::explicit_collect(&b.mir))
+                && (explicit_apply || poll.is_some())
             {
                 let (helper, ty) = r.func(emit::APPLY)?;
                 if ty.params != [P, W, P, W, W, W] || ty.results != [W] {
@@ -178,7 +181,7 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
                 }
                 Some(helper)
             } else { None };
-            env.chain = Some(emit::Chain { apply, wide, enter, leave, collect, active_chain, poll, mixed, empty, reverse, arrays });
+            env.chain = Some(emit::Chain { apply, explicit_apply, wide, enter, leave, collect, active_chain, poll, mixed, empty, reverse, arrays });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
@@ -242,7 +245,7 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
                 // An indirect target can resolve to MIR. Spill the
                 // direct prefix too, leaving validation to the resolver.
                 let apply = chain.apply.is_some() && (compiled
-                    || (chain.active_chain && !b.mir.opaque_words && b.mir.home_base.is_none()));
+                    || (chain.explicit_apply && chain.active_chain && !b.mir.opaque_words && b.mir.home_base.is_none()));
                 c.collects = emit::explicit_collect(&b.mir) || (poll && emit::has_loop(&b.mir))
                     || (apply && b.mir.blocks.iter().flat_map(|b| &b.insts).any(|op|
                         matches!(op, compiler::native_mir::MirInst::CallIndirect { dicts: 0, pair: None, .. })));

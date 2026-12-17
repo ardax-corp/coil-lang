@@ -14,6 +14,7 @@ struct Link {
     entry: u64,
     record: u64,
     site: u64,
+    caller: u32,
     child: u32,
     // Only for a resolved function value. The ordinary child remains
     // invalid so a pressure poll or another edge cannot use this link.
@@ -57,6 +58,40 @@ impl Chain {
         if !self.follows(c, prev, pc) { return false }
         // SAFETY: prev is the current live predecessor.
         unsafe { self.records(c, prev, c.entry_data) }
+    }
+
+    // SAFETY: this is the currently executing compiled body and its
+    // linked NativeCtx. call_pc temporarily replaced the main entry.
+    unsafe fn applied_poll(&self, c: &NativeCtx, body: &Body, token: u64) -> Option<usize> {
+        let top = self.links.last()?;
+        let transparent = |b: &Body| b.native.is_some() && !b.refused && !b.is_drop
+            && !b.mir.opaque_words && b.mir.home_base.is_none();
+        if self.ancestor.is_some() || self.generation != token || top.generation != token
+            || top.child != u32::MAX || top.applied != Some((body.pc, c.entry_data))
+            || c.entry_data != std::ptr::from_ref(body) as u64 || !transparent(body)
+            || !unsafe { self.records(c, c.calls, top.entry) }
+        {
+            return None;
+        }
+        // Reconcile every copied caller slice with its compiled body.
+        // The resolver appended exactly the argument vector (captures
+        // included) after the last caller. The loop spill is separate.
+        let program = unsafe { &*body.program };
+        let mut end = 0usize;
+        for (i, link) in self.links.iter().enumerate() {
+            let caller = program.body_at_pc(link.caller as usize)?;
+            if link.base != end || link.site == rt::NO_SITE || !transparent(caller) { return None }
+            if i == 0 {
+                if std::ptr::from_ref(caller) as u64 != top.entry || !caller.mir.params.is_empty() {
+                    return None;
+                }
+            } else {
+                let prev = &self.links[i - 1];
+                if prev.child != link.caller || prev.applied.is_some() { return None }
+            }
+            end = end.checked_add(caller.mir.types.len())?.checked_add(caller.mir.homes.len())?;
+        }
+        (end.checked_add(body.mir.params.len())? == self.words.len()).then_some(top.entry as usize)
     }
 
     // SAFETY: as for complete. Only the current compiled apply body
@@ -266,7 +301,7 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
                 }
                 s.generation = generation;
                 s.links.push(Link { ctx: a.ctx, entry: 0, record: record as u64,
-                    site: *record.add(1), child, applied: None, base: 0, generation });
+                    site: *record.add(1), caller: pc, child, applied: None, base: 0, generation });
                 return generation;
             }
             // A package with interpreted bodies needs the checked
@@ -313,7 +348,7 @@ pub unsafe extern "C" fn coil_wasi_roots_enter_v1(
             }
             s.generation = generation;
             s.links.push(Link { ctx: ctx as usize, entry: (*ctx).entry_data, record: record as u64,
-                site: *record.add(1), child, applied: None, base: s.words.len(), generation });
+                site: *record.add(1), caller: pc, child, applied: None, base: s.words.len(), generation });
             s.words.extend_from_slice(std::slice::from_raw_parts(spill, n));
             generation
         })
@@ -492,7 +527,7 @@ pub unsafe extern "C" fn coil_wasi_poll_chain_v1(
 unsafe fn poll(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize, token: Option<u64>) {
     // SAFETY: the entry and context are those of this mixed-program run.
     // Release all borrows, including CALLERS, before entering the driver.
-    let (guard, frames, total) = unsafe {
+    let (guard, frames, total, applied) = unsafe {
         let c = &*ctx;
         if !take_spill(ctx, pc, words, n) || n == 0 || c.gc_due == 0
             || c.bail != 0 || c.park != 0 || !c.parked.is_null() || !c.resume.is_null()
@@ -518,25 +553,29 @@ unsafe fn poll(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize, token:
             return;
         }
         let Some(snapshot) = CALLERS.with_borrow(|s| {
-            match token {
+            use machine::conservative::wasi::Pressure;
+            let (main, trigger) = match token {
                 None if c.calls == 0 && e.data as u64 == c.entry_data && body.mir.params.is_empty()
-                    && s.links.is_empty() && s.words.is_empty() => {}
-                Some(generation) if e.data as u64 != c.entry_data
-                    && s.links.last()?.generation == generation && s.complete(c, c.calls, body.pc) => {}
+                    && s.links.is_empty() && s.words.is_empty() => (c.entry_data as usize, Pressure::Compiled),
+                Some(generation) if e.data as u64 == c.entry_data =>
+                    (s.applied_poll(c, body, generation)?, Pressure::CompiledApply),
+                Some(generation) if s.links.last()?.generation == generation && s.complete(c, c.calls, body.pc) =>
+                    (c.entry_data as usize, Pressure::Compiled),
                 _ => return None,
-            }
+            };
             let total = s.words.len().checked_add(n)?;
             let current = std::slice::from_raw_parts(words, n);
             // Only the driver can enumerate the independently parked set.
             let frames = s.links.len().checked_add(1)?;
-            let guard = machine::conservative::wasi::header(ctx, c.entry_data as usize, &s.words,
-                current, frames, machine::conservative::wasi::Pressure::Compiled)?;
-            Some((guard, frames, total))
+            let guard = machine::conservative::wasi::header(ctx, main, &s.words, current, frames, trigger)?;
+            Some((guard, frames, total, trigger == Pressure::CompiledApply))
         }) else { return };
         snapshot
     };
     if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-        if frames == 1 {
+        if applied {
+            eprintln!("coil roots: wasi compiled apply pressure frames={frames} words={total}");
+        } else if frames == 1 {
             eprintln!("coil roots: wasi compiled poll words={n}");
         } else {
             eprintln!("coil roots: wasi compiled pressure frames={frames} words={total}");

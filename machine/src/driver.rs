@@ -1173,7 +1173,8 @@ impl<'a> Driver<'a> {
                 || d.rt.heap.get().slab_remote_frees_due() || crate::memory::orphans_due())
         {
             let poll = crate::conservative::wasi::withdraw_pressure(ctx);
-            if poll == Some(crate::conservative::wasi::Pressure::Compiled) {
+            use crate::conservative::wasi::Pressure;
+            if matches!(poll, Some(Pressure::Compiled | Pressure::CompiledApply)) {
                 // SAFETY: this is the live context supplied to host_collect.
                 unsafe { (*ctx).gc_due = 1 };
                 return;
