@@ -1,0 +1,29 @@
+// @memory none
+// @output early;main;late;
+// Keep both objects until exit. Only the second still owes a callback.
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+
+shared class Ticket {
+    pub name: string,
+}
+
+impl Ticket {
+    fn drop() {
+        let name = self.name;
+        defer use (name) {
+            let _ = write_all(stdout(), to_bytes(name));
+        }
+    }
+}
+
+static let held: Vec<Ticket> = [];
+
+fn main() {
+    let early = new Ticket("early;");
+    held.push(early);
+    held.push(new Ticket("late;"));
+    early.drop();
+    let _ = write_all(stdout(), to_bytes("main;"));
+}

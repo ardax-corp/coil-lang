@@ -922,8 +922,28 @@ impl<'a> Driver<'a> {
         }
     }
 
+    // NoFree never reclaims these objects during the walk. Lend only
+    // header and registry facts to the trusted shutdown pass of cycle_drops.
+    // Its output uses batch indices, never borrowed object pointers.
+    fn nofree_shutdown_facts(&self, obj: crate::memory::Object) -> [u64; 2] {
+        use crate::memory::{CoroState, Object};
+        let ty = match obj {
+            Object::Instance(gc) => gc.as_ref().type_id,
+            Object::Enum(gc) => gc.as_ref().type_id,
+            Object::Coroutine(gc) => {
+                let c = gc.as_ref();
+                let flags = (u64::from(c.closeable) << 33) | (u64::from(c.state == CoroState::Suspended) << 34);
+                return [flags, u64::MAX];
+            }
+            _ => unreachable!("only instances, enums and generators have shutdown records"),
+        };
+        let pc = self.rt.finalizer_by_type.get(&ty).copied().map_or(u64::MAX, u64::from);
+        [u64::from(ty) | (u64::from(obj.is_finalized()) << 32), pc]
+    }
+
     fn shutdown_cleanup_plan(&self) -> Vec<(Value, Option<u32>)> {
         const BATCH: usize = 64;
+        let nofree = self.rt.heap.memory() == common::MemoryStrategy::NoFree;
         let mut queue = Vec::new();
         let mut addresses = [0; BATCH];
         let mut actions = [[0; 2]; BATCH];
@@ -932,10 +952,9 @@ impl<'a> Driver<'a> {
             if actions.is_empty() {
                 return;
             }
-            // Reuse the trusted Coil FIFO compactor in its first-pass
-            // mode: zero skips, one closes a generator, pc + 2 drops.
-            // It sees only batch-local indices, never object addresses.
-            let frame = [0, actions.as_mut_ptr() as u64];
+            // Pass -1 selects from NoFree facts. Pass zero compacts
+            // already classified actions for the other policies.
+            let frame = [if nofree { u64::MAX } else { 0 }, actions.as_mut_ptr() as u64];
             // SAFETY: the bootstrap reads two frame words and compacts
             // at most actions.len() rows within this exclusive slice.
             let len = unsafe {
@@ -951,8 +970,12 @@ impl<'a> Driver<'a> {
                 continue;
             }
             addresses[used] = obj.addr();
-            let action = self.rt.pending_cleanup(obj).map_or(0, |pc| pc.map_or(1, |pc| u64::from(pc) + 2));
-            actions[used] = [used as u64, action];
+            actions[used] = if nofree {
+                self.nofree_shutdown_facts(obj)
+            } else {
+                let action = self.rt.pending_cleanup(obj).map_or(0, |pc| pc.map_or(1, |pc| u64::from(pc) + 2));
+                [used as u64, action]
+            };
             used += 1;
             if used == BATCH {
                 append(&addresses, &mut actions);
@@ -2215,4 +2238,38 @@ impl HostEnv for Driver<'_> {
         crate::conservative::from_here(|| self.rooted(ctx, crate::collect::collect));
         self.panicked
     }
+}
+
+#[test]
+fn nofree_shutdown_selects_pending_actions_in_coil() {
+    // (Type + header flags, registered PC or absent). Include PC zero,
+    // an untagged value, an explicit drop and both generator conditions.
+    let mut rows: [[u64; 2]; 9] = [
+        [1, 0],
+        [0, 7],
+        [1 | (1 << 32), 8],
+        [2, u64::MAX],
+        [1 << 33, u64::MAX],
+        [1 << 34, u64::MAX],
+        [3 << 33, u64::MAX],
+        [u32::MAX as u64, u32::MAX as u64],
+        [3, 12],
+    ];
+    let frame = [u64::MAX, rows.as_mut_ptr() as u64];
+    // SAFETY: exclusive two-word rows, compacted in place.
+    let n = unsafe {
+        crate::native::bootstrap::cycle_drops(std::ptr::null(), frame.as_ptr() as u64, rows.len() as u64)
+    };
+    assert_eq!(n, 4);
+    assert_eq!(&rows[..4], &[[0, 2], [6, 1], [7, u32::MAX as u64 + 2], [8, 14]]);
+
+    // Ordinary collector passes still carry precomputed actions.
+    let mut rows = [[42u64, 0], [55, 7]];
+    for (pass, expected) in [(1, u64::MAX), (0, 1)] {
+        let frame = [pass, rows.as_mut_ptr() as u64];
+        // SAFETY: the same two-word contract as above.
+        let n = unsafe { crate::native::bootstrap::cycle_drops(std::ptr::null(), frame.as_ptr() as u64, 2) };
+        assert_eq!(n, expected);
+    }
+    assert_eq!(rows[0], [55, 7]);
 }

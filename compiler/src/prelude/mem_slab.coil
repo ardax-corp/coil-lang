@@ -878,13 +878,28 @@ fn cycle_drops(int actions, int count) -> int {
     let n = 0;
     while i < count {
         let row = wrapping_add(rows, i << 4);
+        let index = load64(row);
         let action = load64(wrapping_add(row, 8));
-        if action != 0 {
-            if pass != 0 {
-                return -1;
+        // NoFree shutdown borrows raw facts instead of actions. Low 32
+        // bits hold the type, bit 32 the previous claim. A generator
+        // has only the closeable and suspended bits (33 and 34).
+        // The second word is the registered PC or -1 when absent.
+        if pass == -1 {
+            let facts = index;
+            index = i;
+            if facts == (3 << 33) {
+                action = 1;
+            } else if (facts & 4294967295) != 0 && (facts & (1 << 32)) == 0 && action != -1 {
+                action = wrapping_add(action, 2);
+            } else {
+                action = 0;
             }
+        } else if pass != 0 && action != 0 {
+            return -1;
+        }
+        if action != 0 {
             let dst = wrapping_add(rows, n << 4);
-            store64(dst, load64(row));
+            store64(dst, index);
             store64(wrapping_add(dst, 8), action);
             n = wrapping_add(n, 1);
         }
