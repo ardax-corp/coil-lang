@@ -2044,39 +2044,83 @@ impl Heap {
         TaggedTransfer::steps(true, true, o.addr() == word) & 4 != 0
     }
 
-    // Only the tuple count moves. Its read-only transport pins each
-    // array and its buffer, but an earlier sharing mark does not certify
-    // today's elements. Check exactly one array level, never recurse.
+    // Only the tuple count moves. The synchronous read-only fork keeps
+    // the tuple, each owned array and every buffer live until join. No
+    // activation, callback or heap mutation may intervene in this walk.
     fn fork_product_edge(&self, home: crate::memory::HeapId, word: Value) -> bool {
         if self.fork_string_edge(home, word) {
             return true;
         }
-        if crate::memory::published_owner(word.bits()) != Some(home) {
-            return false;
+        let Some(root) = self.fork_read_array(home, word) else { return false };
+        let Some(words) = Self::fork_pointer_words(root.as_ref()) else { return false };
+        // Keep the flat case allocation-free, including repeated strings.
+        if self.fork_string_edge(home, words[0]) {
+            return words[1..].iter().all(|&v| self.fork_string_edge(home, v));
         }
-        let Some(child @ Object::Array(a)) = self.rc_object(word) else { return false };
-        child.addr() == word.bits() && child.is_xheap() && child.is_shared()
-            && !child.is_pinned() && !child.is_traced() && (1..COUNT_IMMORTAL - 1).contains(&child.rc_count())
-            && self.fork_string_edges(child.addr(), a.as_ref())
+        self.fork_nested_arrays(home, word.bits(), root).is_some()
     }
 
-    // The SharedWord pins the read-only array during this check.
-    // A joined caller can write a unique local without a runtime Cow,
-    // so the root's old sharing mark says nothing about today's slots.
-    // Check every current edge before transferring the root count.
-    // The array itself continues to own each child occurrence.
-    fn fork_string_edges(&self, root: u64, array: &ObjArray) -> bool {
+    fn fork_read_array(&self, home: crate::memory::HeapId, word: Value) -> Option<Gc<ObjArray>> {
+        if crate::memory::published_owner(word.bits()) != Some(home) {
+            return None;
+        }
+        let child @ Object::Array(a) = self.rc_object(word)? else { return None };
+        (child.addr() == word.bits() && child.is_xheap() && child.is_shared()
+            && !child.is_pinned() && !child.is_traced() && (1..COUNT_IMMORTAL - 1).contains(&child.rc_count()))
+            .then_some(a)
+    }
+
+    // Acyclic arrays with a common string leaf depth. The stack borrows
+    // live handles only for this call. None in the map means active (a
+    // back edge), Some(depth) means we already checked this alias here.
+    // Refuse before moving any owner if either scratch allocation fails.
+    fn fork_nested_arrays(&self, home: crate::memory::HeapId, addr: u64, root: Gc<ObjArray>) -> Option<()> {
+        let mut seen = std::collections::HashMap::new();
+        let mut stack = Vec::new();
+        let mut leaves = None;
+        seen.try_reserve(1).ok()?;
+        stack.try_reserve(1).ok()?;
+        seen.insert(addr, None);
+        stack.push((addr, root, 0usize));
+        while let Some((key, array, next)) = stack.last_mut() {
+            let Some(&word) = Self::fork_pointer_words((*array).as_ref())?.get(*next) else {
+                let done = seen.get_mut(key)?;
+                *done = Some(stack.len());
+                stack.pop();
+                continue;
+            };
+            *next += 1;
+            if self.fork_string_edge(home, word) {
+                if *leaves.get_or_insert(stack.len()) != stack.len() { return None }
+                continue;
+            }
+            let child = self.fork_read_array(home, word)?;
+            let depth = stack.len().checked_add(1)?;
+            if let Some(done) = seen.get(&word.bits()) {
+                if *done != Some(depth) { return None }
+                continue;
+            }
+            seen.try_reserve(1).ok()?;
+            stack.try_reserve(1).ok()?;
+            seen.insert(word.bits(), None);
+            stack.push((word.bits(), child, 0));
+        }
+        leaves.map(|_| ())
+    }
+
+    // An old sharing mark says nothing about today's slots. A joined
+    // caller may have changed a unique local without a runtime Cow.
+    fn fork_pointer_words(array: &ObjArray) -> Option<&[Value]> {
         if array.elem_kind() != common::WORD_POINTER || array.holds_no_refs()
             || array.lanes() != 1 || array.tag_mask() != 0
         {
-            return false;
+            return None;
         }
-        let Some(words) = array.words() else { return false };
-        // No slots means no evidence of string elements. Otherwise stream
-        // the pinned slice in constant space, including every repeated edge.
-        if words.is_empty() {
-            return false;
-        }
+        array.words().filter(|words| !words.is_empty())
+    }
+
+    fn fork_string_edges(&self, root: u64, array: &ObjArray) -> bool {
+        let Some(words) = Self::fork_pointer_words(array) else { return false };
         let Some(home) = crate::memory::published_owner(root) else { return false };
         words.iter().all(|&word| self.fork_string_edge(home, word))
     }

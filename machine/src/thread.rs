@@ -3595,6 +3595,112 @@ mod tests {
     }
 
     #[test]
+    fn read_product_walks_shared_array_levels_without_moving_child_counts() {
+        for depth in [2, 65] {
+            let mut source = Heap::default();
+            source.set_memory(common::MemoryStrategy::Counting);
+            source.publish_for_threads();
+            let live = source.live_object_count();
+            let (leaf, _) = source.alloc(crate::memory::ObjString::from("leaf"), Object::String);
+            let mut edge = Value::from(leaf.addr());
+            let mut addresses = vec![leaf.addr()];
+            // A diamond at every level. Re-expanding aliases would walk
+            // exponentially many paths, despite there being only 65 arrays.
+            for _ in 0..depth {
+                let data = ObjArray::new(vec![edge; 2]).of_kind(common::WORD_POINTER);
+                let (node, _) = source.alloc(data, Object::Array);
+                addresses.push(node.addr());
+                edge = Value::from(node.addr());
+            }
+            let stamp = common::pack_word_kinds([common::WORD_POINTER, common::WORD_SCALAR, common::WORD_POINTER]);
+            let tuple = ObjEnum::tuple(&[edge, Value::from(7i64), edge], stamp);
+            let (root, _) = source.alloc(tuple, Object::Enum);
+            let v = Value::from(root.addr());
+            source.rc_retain(v);
+            let mut args = copy_statics_out(&source, &[v.bits(); 3], &[common::WORD_POINTER; 3], true);
+            drop(args.pop());
+            source.rc_drop(v);
+            addresses.push(root.addr());
+            let result = std::thread::spawn(move || {
+                let mut rt = crate::runtime::Runtime::new();
+                rt.statics = vec![Value::default(); 2];
+                let heap = rt.heap.owned_mut();
+                heap.set_memory(common::MemoryStrategy::Counting);
+                heap.publish_for_threads();
+                let check = |h: &Heap| {
+                    for &addr in &addresses {
+                        assert_eq!(h.rc_object(Value::from(addr)).unwrap().rc_count(), 2);
+                    }
+                };
+                for (slot, arg) in rt.statics.iter_mut().zip(args) {
+                    install_worker_static(heap, slot, arg.unwrap());
+                    check(heap);
+                }
+                heap.rc_release_pending();
+                check(heap);
+                let result = value_to_portable(heap, Value::from(addresses[0])).unwrap();
+                rt.reset_isolate();
+                result
+            }).join().unwrap();
+            assert_eq!(source.drain_remote_frees(), depth + 1); // tuple and every array
+            assert_eq!(source.live_object_count(), live + 1);
+            assert_eq!(leaf.rc_count(), 1);
+            drop(result);
+            source.drain_remote_frees();
+            assert_eq!(source.live_object_count(), live);
+        }
+    }
+
+    #[test]
+    fn read_product_rechecks_inner_edges_and_declines_cycles() {
+        let mut source = Heap::default();
+        source.set_memory(common::MemoryStrategy::Counting);
+        source.publish_for_threads();
+        let live = source.live_object_count();
+        let (s, _) = source.alloc(crate::memory::ObjString::from("live"), Object::String);
+        let text = Value::from(s.addr());
+        let (inner, _) = source.alloc(ObjArray::new(vec![text; 2]), Object::Array);
+        let item = Value::from(inner.addr());
+        let (outer, _) = source.alloc(ObjArray::new(vec![item; 2]).of_kind(common::WORD_POINTER), Object::Array);
+        let stamp = common::pack_word_kinds([common::WORD_POINTER, common::WORD_SCALAR, common::WORD_POINTER]);
+        let tuple = ObjEnum::tuple(&[text, Value::from(3i64), Value::from(outer.addr())], stamp);
+        let (root, _) = source.alloc(tuple, Object::Enum);
+        let v = Value::from(root.addr());
+        source.rc_retain(v);
+        let check = |source: &Heap, want| {
+            let args = copy_statics_out(source, &[v.bits()], &[common::WORD_POINTER], true);
+            let addr = v.bits();
+            std::thread::spawn(move || {
+                let mut worker = Heap::default();
+                worker.set_memory(common::MemoryStrategy::Counting);
+                worker.publish_for_threads();
+                assert!(matches!(args[0], Some(SpawnArg::Read(_))));
+                assert_eq!(worker.carry_read_owner(addr, false), want);
+                drop(args);
+            }).join().unwrap();
+        };
+        // Valid string addresses alone do not supply a missing stamp.
+        check(&source, false);
+        source.array_at(item.bits()).unwrap().as_mut().set_elem_kind(common::WORD_POINTER);
+        check(&source, true);
+        inner.set_pinned(true);
+        check(&source, false);
+        inner.set_pinned(false);
+        let write = |h: &mut Heap, value| {
+            let before = h.rc_before(item);
+            h.array_at(item.bits()).unwrap().as_mut().set(1, value);
+            h.rc_after(before);
+            h.rc_release_pending();
+        };
+        write(&mut source, Value::from(outer.addr()));
+        check(&source, false);
+        write(&mut source, text);
+        check(&source, true);
+        source.rc_drop(v);
+        assert_eq!(source.live_object_count(), live);
+    }
+
+    #[test]
     fn fork_product_keeps_nested_string_vector_owners_until_last_release() {
         for width in [3, 5, common::PACKED_KIND_WORDS] {
             let mut source = Heap::default();
