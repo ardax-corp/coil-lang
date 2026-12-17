@@ -188,20 +188,21 @@ fn run_on(rt: &mut Runtime, job: Job) {
             for a in args {
                 child_args.push(crate::thread::spawn_arg_to_value(d.rt.heap.get_mut(), a)?);
             }
-            // The job owns its arguments and the entry's result (reference
-            // counts): released once the result crosses out.
+            // Keep the job's arguments alive throughout the call.
             for &a in &child_args {
                 d.rt.heap.get_mut().rc_retain(a);
             }
             let ret = d.call(entry as usize, &child_args).map_or_else(Value::default, |(lo, _)| Value::from(lo));
+            // The job's retains outlive the entry and its unwind pads.
+            // A Coil panic has no result, but still owes each argument.
+            for a in child_args {
+                d.rt.heap.get_mut().rc_drop(a);
+            }
             if d.panicked() {
                 panic_message = Some(d.take_panic_message());
                 return Err(ThreadErrorTag::Panicked);
             }
             let heap = d.rt.heap.get_mut();
-            for a in child_args {
-                heap.rc_drop(a);
-            }
             // An object of the job's own: its heap may go to the joiner
             // with it, once the job is done (#2927).
             if adopt_candidate(heap, ret) {
