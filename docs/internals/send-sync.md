@@ -344,14 +344,17 @@ each other's objects instead of copying them. In place so far:
   These three storage formats have no child references.
   A fourth case admits one to eight plain `WORD_POINTER` words with
   stride one, no tag mask and traced references. The limit bounds
-  repeated directory lookups per argument. Every word must resolve
-  exactly to a live, unsaturated, unpinned string marked shared and
-  cross-heap on the array's published heap. The compiler supplies the
+  repeated directory lookups per argument. Each word must resolve to
+  an exact shared, unpinned string. A counted string must be live,
+  unsaturated and marked cross-heap on the array's published heap.
+  An immortal string must belong to the process-wide frozen arena and
+  be untraced. It needs no count and outlives every worker. An immortal
+  count on any other heap cannot establish this lifetime. The compiler supplies the
   read-only argument contract. The worker checks each current slot
   under the argument token. A joined caller can write a unique local
   without a runtime copy-on-write check, leaving its root marked.
   That mark alone cannot certify the new children. Each slot
-  owns its child even when several slots name the same string. The
+  owns its counted child even when several slots name the same string. The
   token keeps that immutable array alive after the sender drops its
   frame. Only the root count travels. A last remote drop queues the
   array at home, where retirement releases each child occurrence.
@@ -361,7 +364,7 @@ each other's objects instead of copying them. In place so far:
   `WorkerArgs` keeps one token per carried argument index and exposes
   the values to the entry only after all decoding and retains succeed.
   Cancellation before entry, partial decode and unwind drop each token.
-  Normal completion consumes each at its index in the release loop,
+  Normal completion and a Coil panic consume each at its index in the release loop,
   preserving pending-release drains. Aliased arguments each arrive
   with their own count, so no token is deduplicated. Unpublished
   destinations and unsupported shapes keep the existing decode and

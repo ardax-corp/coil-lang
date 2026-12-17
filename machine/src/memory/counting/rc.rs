@@ -2000,7 +2000,13 @@ impl Heap {
         let Some(home) = crate::memory::published_owner(root) else { return false };
         words.iter().all(|&word| {
             if crate::memory::published_owner(word.bits()) != Some(home) {
-                return false;
+                // A literal interned after publication lives in the process
+                // arena. Confirm provenance before reading its header. An
+                // immortal object on a worker heap lacks that lifetime.
+                return crate::frozen::contains(word.bits())
+                    && matches!(self.rc_object(word), Some(child @ Object::String(_))
+                        if child.addr() == word.bits() && child.rc_count() == COUNT_IMMORTAL
+                            && child.is_shared() && !child.is_pinned() && !child.is_traced());
             }
             matches!(self.rc_object(word), Some(child @ Object::String(_))
                 if child.addr() == word.bits() && child.is_xheap() && child.is_shared()
