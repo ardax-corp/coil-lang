@@ -55,22 +55,41 @@ def check(coil, runner, std, directory, level, mode):
     assert len(parked) == 2 and len(ids) == 4 and ids == sorted(set(ids)) and ids[0] > 0
     assert log.count("cancel=false held=false") == 2
     # Attribute each completed pressure pass to its independently observed pair.
-    owner = None
+    owner = pair = None
+    pending = reconciled = False
     widths = []
     swept = []
     refused = False
     for line in log.splitlines():
-        if "below census task=" in line:
+        if "below parked task=" in line:
             owner = line.split("owner=")[1]
-        if "gc incomplete" in line and owner == "None":
+            pending = False
+        if "below resume task=" in line:
+            owner = None
+        # Use the same census that authorized this sweep. Do not run
+        # another owner lookup just for diagnostics.
+        if match := re.search(r"parked pair (\d+)/(\d+) ", line):
+            assert not pending and pair is None
+            pair = f"Some(({match[1]}, {match[2]}))"
+            assert pair == owner
+        if "parked reconciliation Ok" in line:
+            assert pair is not None
+            reconciled = True
+        if 'parked reconciliation Err("scheduler")' in line:
+            assert owner == parked[0] and not reconciled
+            pending = True
+        if "gc incomplete" in line and pending:
             refused = True
         if "wasi applied wait pressure active=" in line:
             if mode:
                 assert "active=3 " in line
             widths.append(int(line.split("words=")[1]))
         if "wasi pressure header" in line:
+            assert reconciled and not pending and pair == owner
             assert owner in parked and int(line.split("reclaimed=")[1]) > 0
             swept.append(owner)
+            pair = None
+            reconciled = False
     assert refused and set(swept) == set(parked)
     assert swept == sorted(swept, key=parked.index)
     assert len(swept) == len(widths) == log.count("gc complete")
