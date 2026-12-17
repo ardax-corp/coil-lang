@@ -24,21 +24,21 @@ bash scripts/check_parked_trace.sh "${1:-.deps/coil-stdlib/src}"
 retained snapshot env COIL_ROOT_SNAPSHOT_MAX=0 "$coil" --mir "${args[@]}"
 for mode in 0 1; do
     COIL_WASM_CODEGEN=$mode "$coil" package "${args[@]}" --target wasm32-wasip1 \
-        --runner "$runner" -o "$tmp/gc.wasm"
+        --runner "$runner" -o "$tmp/gc.wasm" 2>"$tmp/package" || { cat "$tmp/package" >&2; exit 1; }
     run=(node --no-warnings --no-turbo-fast-api-calls scripts/wasi_coil.mjs "$tmp/gc.wasm")
-    if [[ $mode == 0 ]]; then
-        "${run[@]}" >"$tmp/out" 2>"$tmp/log"
-        grep -Eq '^kept [1-9][0-9]*$' "$tmp/out"
-        grep -q '^coil roots: wasi interp chain frames=2 ' "$tmp/log"
-        grep -q '^coil roots: wasi yield generation=1 words=[1-9]' "$tmp/log"
-        grep -q '^coil roots: gc complete .*static=[1-9].*parity=ok$' "$tmp/log"
-        echo "interpreted WASI caller and parked generator traced"
-        # Admit the active callers but leave the combined census one word short.
-        total=$(awk '/^coil roots: wasi yield / {split($7,a,"="); print a[2]; exit}' "$tmp/log")
-        retained wasm env COIL_ROOT_SNAPSHOT_MAX=$((total - 1)) "${run[@]}"
-        grep -q '^coil roots: wasi interp chain frames=2 ' "$tmp/log"
-    else
-        retained wasm "${run[@]}"
-        grep -q '^coil roots: wasi compiled chain frames=2 ' "$tmp/log"
+    route=interp
+    if [[ $mode == 1 ]]; then
+        route=compiled
+        grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$tmp/package"
     fi
+    "${run[@]}" >"$tmp/out" 2>"$tmp/log"
+    grep -Eq '^kept [1-9][0-9]*$' "$tmp/out"
+    grep -q "^coil roots: wasi $route chain frames=2 " "$tmp/log"
+    grep -q '^coil roots: wasi yield generation=1 words=[1-9]' "$tmp/log"
+    grep -q '^coil roots: gc complete .*static=[1-9].*parity=ok$' "$tmp/log"
+    echo "$route WASI caller and parked generator traced"
+    # Admit the active callers but leave the combined census one word short.
+    total=$(awk '/^coil roots: wasi yield / {split($7,a,"="); print a[2]; exit}' "$tmp/log")
+    retained wasm env COIL_ROOT_SNAPSHOT_MAX=$((total - 1)) "${run[@]}"
+    grep -q "^coil roots: wasi $route chain frames=2 " "$tmp/log"
 done
