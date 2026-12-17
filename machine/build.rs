@@ -83,6 +83,7 @@ fn main() {
     tagged_transfers();
     field_transfers();
     leaf_placement();
+    child_worklist();
     map_transfers();
     park_transfers();
     println!("cargo:rerun-if-changed=build.rs");
@@ -166,6 +167,30 @@ fn release_pending() {
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("release_pending.bin"), key.unwrap()).unwrap();
+}
+
+// Verify every batch, including tails padded with nonterminal lanes.
+// A plan may neither lose a local last owner nor revisit a foreign edge.
+fn child_worklist() {
+    println!("cargo:rerun-if-changed=src/memory/counting/child_worklist.coil");
+    let source = include_str!("src/memory/counting/child_worklist.coil");
+    let mut bytes = Vec::new();
+    for mask in 0..16i64 {
+        let facts = [("A", mask & 1), ("B", mask >> 1 & 1), ("C", mask >> 2 & 1), ("D", mask >> 3)];
+        let schedule = compiler::bootstrap_int_constant(source, &facts, "PLAN")
+            .expect("fold resolved child worklist");
+        let mut plan = u16::try_from(schedule).expect("bounded worklist plan");
+        bytes.extend_from_slice(&plan.to_le_bytes());
+        for lane in 0..4 {
+            if mask & (1 << lane) != 0 {
+                assert_eq!(plan & 15, lane + 1, "child worklist order");
+                plan >>= 4;
+            }
+        }
+        assert_eq!(plan, 0, "extra child worklist entry");
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("child_worklist.bin"), bytes).unwrap();
 }
 
 fn leaf_placement() {

@@ -14,6 +14,8 @@ string-audit = []
 spill-route-check = []
 # Trace non-string release placement at entry and vector zero crossings.
 leaf-route-check = []
+# Trace actual resolved child batches, including empty schedules.
+child-worklist-check = []
 # Report the mixed-key compaction fixture's field and lane destinations.
 map-route-check = []
 # Trace counted puts in scripts/check_map_put.sh only.

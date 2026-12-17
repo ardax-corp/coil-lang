@@ -1139,7 +1139,7 @@ impl Heap {
             {
                 n += self.rc_release_elements(obj, &mut stack);
             } else if !self.rc_leaf(obj) && !self.retire_slot_children(obj, &mut stack) {
-                self.rc_dec_children(obj, &mut stack);
+                self.rc_dec_children(obj, &mut stack, "worklist");
             }
             n += 1;
             // SAFETY: its count is zero: no counted word names it, and
@@ -1589,24 +1589,51 @@ impl Heap {
     /// coroutine's saved words are its frame's, which counted them itself;
     /// one that never started owns its arguments (its allocation counted
     /// them, and its body takes them over when it starts).
-    fn rc_dec_children(&self, obj: Object, stack: &mut Vec<Object>) {
+    fn rc_dec_children(&self, obj: Object, stack: &mut Vec<Object>, _destination: &str) {
         if matches!(obj, Object::Coroutine(c) if c.as_ref().started) {
             return;
         }
         let base = stack.len();
         self.rc_children(obj, stack);
+        #[cfg(feature = "child-worklist-check")]
+        if stack.len() != base {
+            let (kind, width, stride) = match obj {
+                Object::Instance(i) => ("instance", i.as_ref().slot_len(), 0),
+                Object::Enum(e) => ("enum", e.as_ref().payload.as_slice().len(), 0),
+                Object::Array(a) => ("array", a.as_ref().gc_words().map_or(0, |w| w.len()), a.as_ref().lanes()),
+                _ => ("other", 0, 0),
+            };
+            eprintln!("child-source {_destination} {kind} {width} {stride} {}", stack.len() - base);
+        }
         self.retire_resolved_children(stack, base);
     }
 
     #[inline]
     pub(super) fn retire_resolved_children(&self, stack: &mut Vec<Object>, base: usize) {
-        // Keep only the children that became unowned, in discovery order.
+        const PLANS: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/child_worklist.bin"));
         let mut next = base;
-        for i in base..stack.len() {
-            if self.rc_dec_obj(stack[i]) {
-                stack[next] = stack[i];
-                next += 1;
+        let mut start = base;
+        while start < stack.len() {
+            let width = (stack.len() - start).min(4);
+            let mut mask = 0usize;
+            for lane in 0..width {
+                // Decrement each occurrence exactly once. A completed remote
+                // handoff is false and its object must never be read again.
+                mask |= usize::from(self.rc_dec_obj(stack[start + lane])) << lane;
             }
+            let mut plan = u16::from_le_bytes([PLANS[2 * mask], PLANS[2 * mask + 1]]);
+            #[cfg(feature = "child-worklist-check")]
+            eprintln!("child-worklist coil {} {} {width} {mask} {plan}", stack.len() - base, start - base);
+            // The verified schedule visits only local last owners in order,
+            // so a write can never overwrite a later source. Pop still
+            // checks the live release hook. Unboxing clears its moved list.
+            while plan != 0 {
+                let lane = usize::from(plan & 15) - 1;
+                stack[next] = stack[start + lane];
+                next += 1;
+                plan >>= 4;
+            }
+            start += width;
         }
         stack.truncate(next);
     }
@@ -1743,7 +1770,7 @@ impl Heap {
         }
         // A payload that reaches zero is the caller's to count, not freed.
         let mut moved = std::mem::take(&mut self.counting.stack);
-        self.rc_dec_children(obj, &mut moved);
+        self.rc_dec_children(obj, &mut moved, "unbox");
         moved.clear();
         self.counting.stack = moved;
         // SAFETY: nothing names a fresh box but the call's result word.
@@ -2053,6 +2080,53 @@ mod tests {
             assert_eq!((old.rc_count(), new.rc_count()), (2, 1));
             assert!(heap.counting.pending.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn child_worklist_preserves_prefix_and_repeated_edges_across_batches() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let mut owner = || heap.alloc(ObjArray::new(vec![]), Object::Array).0;
+        let [prefix, a, b, c, held] = std::array::from_fn(|_| owner());
+        held.rc_inc();
+        let mut stack = vec![prefix];
+        for obj in [a, held, b, c, a, held, b, a, held, b, c, b, a] {
+            obj.rc_inc();
+            stack.push(obj);
+        }
+        heap.retire_resolved_children(&mut stack, 1);
+        assert_eq!(stack.iter().map(Object::addr).collect::<Vec<_>>(), [prefix, c, b, a].map(|o| o.addr()));
+        assert_eq!(held.rc_count(), 1);
+        b.rc_inc();
+        assert_eq!(heap.rc_release_worklist(stack), 3);
+        assert_eq!(heap.live_object_count(), 2);
+        heap.rc_drop(Value::from(b.addr()));
+        heap.rc_drop(Value::from(held.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn child_worklist_excludes_a_foreign_last_owner() {
+        let mut home = Heap::default();
+        home.set_memory(common::MemoryStrategy::Counting);
+        home.publish();
+        let (foreign, _) = home.alloc(ObjArray::new(vec![]), Object::Array);
+        foreign.rc_inc();
+        foreign.set_shared();
+        foreign.set_xheap();
+        home.xlive_add(1);
+        let mut local = Heap::default();
+        local.set_memory(common::MemoryStrategy::Counting);
+        let (child, _) = local.alloc(ObjArray::new(vec![]), Object::Array);
+        child.rc_inc();
+        let mut stack = vec![foreign, child];
+        local.retire_resolved_children(&mut stack, 0);
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].addr(), child.addr());
+        assert!(home.slab_remote_frees_due());
+        assert_eq!(local.rc_release_worklist(stack), 1);
+        home.drain_remote_frees();
+        assert_eq!(home.live_object_count(), 0);
     }
 
     #[test]
