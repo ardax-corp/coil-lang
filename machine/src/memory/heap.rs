@@ -993,7 +993,7 @@ impl Heap {
     pub(crate) fn intern_program_string(&mut self, data: &str) -> (Object, bool) {
         const CACHE: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/string_cache.bin"));
         let mode = self.rc_counting() as usize
-            | ((self.memory().traces() as usize) << 1)
+            | ((crate::memory::capabilities(self.memory()).traces as usize) << 1)
             | ((self.shares_objects() as usize) << 2);
         let target = CACHE[mode];
         #[cfg(feature = "string-audit")]
