@@ -2012,26 +2012,10 @@ impl Driver<'_> {
         Some((generation, edge.child.0))
     }
 
-    // Attribute only after checking the live owner. The leaf operands
-    // come from the interpreter, independently of the scheduler record.
-    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn report_inventory(&self, id: crate::task::TaskId, parked: &ParkedTask) {
-        let Some((outer, inner)) = self.below_owner(id) else { return };
-        let Some(edge) = self.rt.sched.as_ref().and_then(|s| s.tasks.get(&id)).and_then(|r| r.below.as_ref()) else { return };
-        let Some(crate::memory::Object::Coroutine(gc)) = self.rt.heap.find_object_by_addr(edge.handle) else { return };
-        let task = parked.call.inventory(edge.handle);
-        let generator = gc.as_ref().native.as_ref().and_then(|f| f.call.as_ref())
-            .and_then(|call| call.inventory(edge.key as u64));
-        let total = task.zip(generator).and_then(|((_, a), (_, b))| a.checked_add(b))
-            .filter(|&n| n <= crate::roots::limit());
-        eprintln!("coil roots: parked inventory generations={outer}/{inner} task={task:?} generator={generator:?} words={total:?}");
-    }
-
     // The single condition waiter has exactly two suspended calls.
     // Validate the complete set before borrowing either inventory.
-    // A counts-only inspection never authorizes a collection.
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn wait_pair(&self, active: Option<(usize, &mut Vec<u64>)>) -> Result<(usize, usize), &'static str> {
+    fn wait_pair(&self, depth: usize, out: &mut Vec<u64>) -> Result<(usize, usize), &'static str> {
         use crate::memory::{CoroState, Object};
         use crate::native::{PARK_BELOW, PARK_WAIT};
         use crate::task::{Block, Cancel, ROOT, TaskState};
@@ -2119,27 +2103,27 @@ impl Driver<'_> {
         {
             return Err("stale");
         }
-        let (nf, nw) = parked.call.inventory(edge.handle).ok_or("task-map")?;
-        let (mf, mw) = call.inventory(edge.key as u64).ok_or("generator-map")?;
-        let frames = nf.checked_add(mf).ok_or("depth")?;
-        let words = nw.checked_add(mw).filter(|&n| n <= crate::roots::limit()).ok_or("budget")?;
-        if let Some((depth, out)) = active {
-            // No counted edge may schedule a close as a side effect
-            // of sweeping an unreachable owner. Never run cleanup here.
-            self.wasi_no_close_edges().ok_or("close-edge")?;
-            let task = parked.call.inventory_words(edge.handle).ok_or("parent-copy")?;
-            let generator = call.inventory_words(edge.key as u64).ok_or("child-copy")?;
-            // The blocking ResumeCoro actually holds this suspended
-            // handle. Do not rely on a matching scalar elsewhere.
-            if !task.contains(&edge.handle) || depth == 0 || depth.checked_add(frames).is_none()
-                || out.len().checked_add(words).is_none_or(|n| n > crate::roots::limit())
-            {
-                return Err("coverage");
-            }
-            out.try_reserve_exact(words).map_err(|_| "reservation")?;
-            out.extend_from_slice(task);
-            out.extend_from_slice(generator);
+        let (nf, task) = parked.call.inventory(edge.handle).ok_or("task-map")?;
+        let (mf, generator) = call.inventory(edge.key as u64).ok_or("generator-map")?;
+        if crate::roots::reporting() {
+            eprintln!("coil roots: parked pair {generation}/{} task={nf}/{} generator={mf}/{}",
+                edge.child.0, task.len(), generator.len());
         }
+        let frames = nf.checked_add(mf).ok_or("depth")?;
+        let words = task.len().checked_add(generator.len()).filter(|&n| n <= crate::roots::limit()).ok_or("budget")?;
+        // No counted edge may schedule a close as a side effect
+        // of sweeping an unreachable owner. Never run cleanup here.
+        self.wasi_no_close_edges().ok_or("close-edge")?;
+        // The blocking ResumeCoro actually holds this suspended
+        // handle. Do not rely on a matching scalar elsewhere.
+        if !task.contains(&edge.handle) || depth == 0 || depth.checked_add(frames).is_none()
+            || out.len().checked_add(words).is_none_or(|n| n > crate::roots::limit())
+        {
+            return Err("coverage");
+        }
+        out.try_reserve_exact(words).map_err(|_| "reservation")?;
+        out.extend_from_slice(task);
+        out.extend_from_slice(generator);
         Ok((frames, words))
     }
 
@@ -2790,17 +2774,6 @@ impl GcHost for Driver<'_> {
         // callback work before trusting the engine's half of the proof.
         let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
         let entry = self.program.native.lookup(self.program.main? as usize)?;
-        if !self.parked_tasks.is_empty() && crate::roots::reporting() {
-            if self.parked_tasks.values().any(|p| p.call.kind == crate::native::PARK_BELOW) {
-                eprintln!("coil roots: parked reconciliation {:?}", self.wait_pair(None));
-            }
-            for (&id, parked) in &self.parked_tasks {
-                if parked.call.kind == crate::native::PARK_BELOW {
-                    eprintln!("coil roots: below census task={id} owner={:?}", self.below_owner(id));
-                    self.report_inventory(id, parked);
-                }
-            }
-        }
         let snapshot = crate::conservative::wasi::take(*ctx, entry.data, pressure)?;
         let mut words = snapshot.words;
         let frames = snapshot.census_frames;
@@ -2827,7 +2800,11 @@ impl GcHost for Driver<'_> {
                 {
                     return None;
                 }
-                let (parked, _) = self.wait_pair(Some((depth, &mut words))).ok()?;
+                let pair = self.wait_pair(depth, &mut words);
+                if crate::roots::reporting() {
+                    eprintln!("coil roots: parked reconciliation {pair:?}");
+                }
+                let (parked, _) = pair.ok()?;
                 if crate::roots::reporting() {
                     eprintln!("coil roots: wasi applied wait active={depth} parked={parked} words={}", words.len());
                 }

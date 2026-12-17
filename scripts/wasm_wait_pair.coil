@@ -56,12 +56,20 @@ fn main() {
         });
         task::yield_now();
         let d = expired(23);
-        let first = if collect() > 0 { 1 } else { 0 };
+        let first = if collect() > 0 {
+            1
+        } else {
+            0
+        };
         let _ = println(format("%i %i %i", first, read(d), read(live)));
         let _ = ch.send(2);
         task::yield_now();
         let e = expired(27);
-        let second = if collect() > 0 { 1 } else { 0 };
+        let second = if collect() > 0 {
+            1
+        } else {
+            0
+        };
         let _ = println(format("%i %i %i", second, read(e), active.n + read(live)));
         let _ = ch.send(3);
         match t.join() {

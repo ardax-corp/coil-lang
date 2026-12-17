@@ -597,14 +597,9 @@ pub mod wasi {
     }
 
     impl YieldRoots {
-        pub(crate) fn inventory(&self, kind: u64, operand: u64) -> Option<(usize, usize)> {
+        pub(crate) fn inventory(&self, kind: u64, operand: u64) -> Option<(usize, &[u64])> {
             let (k, value, frames) = self.inventory?;
-            (k == kind && value == operand).then_some((frames, self.words.len()))
-        }
-
-        pub(crate) fn inventory_words(&self) -> Option<&[u64]> {
-            self.inventory?;
-            Some(&self.words)
+            (k == kind && value == operand).then_some((frames, self.words.as_slice()))
         }
 
         pub(crate) fn identity(&self) -> (u64, usize) {

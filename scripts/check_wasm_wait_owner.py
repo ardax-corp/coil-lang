@@ -28,63 +28,50 @@ def check(coil, runner, std, mode, level, directory):
         parked = re.findall(r"below parked task=\d+ owner=(.*)", log)
         assert before and before == ["None"] * len(parked), log
         assert "held=true" not in log and log.count("held=false") == len(parked), log
-        return log, parked, re.findall(r"below census task=\d+ owner=(.*)", log)
+        return log, parked
 
-    log, parked, census = trace("tests/mem/marksweep_task_wait.coil")
-    assert len(parked) == 2 and census == [parked[0]] * 3 + [parked[1]], log
+    log, parked = trace("tests/mem/marksweep_task_wait.coil")
+    assert len(parked) == 2, log
     ids = [int(i) for pair in parked for i in re.findall(r"\d+", pair)]
     assert len(ids) == 4 and 0 < ids[0] < ids[1] < ids[2] < ids[3], log
     assert log.count("gc incomplete") == 4 * mode, log
     assert log.count("gc complete") == 4 * (1 - mode), log
     assert log.count("wasi applied wait active=4") == 4 * (1 - mode), log
 
-    rows = re.findall(r"parked inventory generations=(\d+)/(\d+) (.*)", log)
-    assert len(rows) == 4, log
+    # Inspect only the production decision. Without an active snapshot
+    # the runner must retain all before inspecting suspended frames.
+    rows = re.findall(r"parked pair (\d+)/(\d+) (.*)", log)
     checks = re.findall(r"parked reconciliation (.*)", log)
-    assert len(checks) == 4, log
     if mode:
-        assert checks == ['Err("task-map")'] * 4, log
-        assert all(row[2] == "task=None generator=None words=None" for row in rows), log
+        assert not rows and not checks and log.count("source=wasm retain-all") == 4, log
     else:
-        # Full conservative registers, homes and scratch. The second
-        # resume has another scratch word. Inlining removes __cond_wait.
+        assert len(rows) == len(checks) == 4 and log.count("parity=ok") >= 4, log
         frames, words = (4, 73) if level == 0 else (3, 62)
         for i, (task, gen, row) in enumerate(rows):
             which = int(i == 3)
             assert [int(task), int(gen)] == ids[2 * which:2 * which + 2], log
             n = 121 + which
             assert checks[i] == f"Ok(({frames + 2}, {n + words}))", log
-            assert row == (f"task=Some((2, {n})) generator=Some(({frames}, {words})) "
-                           f"words=Some({n + words})"), log
-        # Exactly enough for the first pair, one short on repark.
+            assert row == f"task=2/{n} generator={frames}/{words}", log
         for limit in (121 + words, 121):
-            limited, _, _ = trace("tests/mem/marksweep_task_wait.coil", COIL_ROOT_SNAPSHOT_MAX=str(limit))
-            pairs = [line for line in limited.splitlines() if "parked inventory" in line]
-            assert len(pairs) == 4 and limited.count("gc incomplete") == 4, limited
-            assert pairs[-1].endswith("words=None"), limited
-            errors = re.findall(r'parked reconciliation Err\("(.*)"\)', limited)
-            if limit == 121:
-                assert errors[-1] == "task-map", limited
-                assert "task=None generator=Some" in pairs[-1], limited
-            else:
-                assert errors == ["budget"], limited
-                assert all(line.endswith(f"words=Some({limit})") for line in pairs[:3]), limited
-                assert "task=Some" in pairs[-1] and "generator=Some" in pairs[-1], limited
+            limited, _ = trace("tests/mem/marksweep_task_wait.coil", COIL_ROOT_SNAPSHOT_MAX=str(limit))
+            assert limited.count("gc incomplete source=wasm retain-all") == 4, limited
+            assert "gc complete" not in limited and "wasi applied wait" not in limited, limited
 
-    log, parked, census = trace("scripts/wasm_wait_owner.coil")
-    assert len(parked) == 1 and parked[0] != "None" and census == [parked[0], "None"], log
+    log, parked = trace("scripts/wasm_wait_owner.coil")
+    assert len(parked) == 1 and parked[0] != "None", log
     assert log.count("gc incomplete") == 1 + mode, log
     assert log.count("gc complete") == 1 - mode, log
 
-    assert 'parked reconciliation Err("scheduler")' in log, log
     if not mode:
+        assert 'parked reconciliation Err("scheduler")' in log, log
         assert log.count("parked reconciliation Ok") == 1, log
-        log, _, _ = trace("scripts/wasm_wait_extra_owner.coil")
+        log, _ = trace("scripts/wasm_wait_extra_owner.coil")
         assert 'parked reconciliation Err("foreign")' in log, log
-        assert re.search(r"task=Some.*generator=Some.*words=Some", log), log
+        assert "wasi applied wait" not in log, log
         assert log.count("gc incomplete") == 1 and "gc complete" not in log, log
 
-    log, parked, _ = trace("tests/tasks/wait_in_generator.coil")
+    log, parked = trace("tests/tasks/wait_in_generator.coil")
     # Two direct waits, two yield-from chains, no-yield, closure, cancellation.
     assert [p != "None" for p in parked] == [True, True, False, False, False, True, True], log
     assert log.count("cancel=true held=false") == 1, log
