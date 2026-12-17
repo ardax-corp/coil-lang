@@ -912,6 +912,7 @@ fn cancel_pairs(func: &mut MirFunc, homes: &HashMap<ValueId, u16>) -> usize {
 /// operations. The resulting program contains only the existing MIR ops.
 struct FrameTransfers {
     carry: [bool; 8],
+    acquire_binding: [bool; 8],
 }
 
 impl FrameTransfers {
@@ -931,7 +932,28 @@ impl FrameTransfers {
                 assert!(plan != 2 || (owned == 1 && last == 1 && taken == 0));
                 plan == 2
             }),
+            acquire_binding: std::array::from_fn(|i| {
+                let borrowed = i as i64 & 1;
+                let live = (i >> 1) as i64 & 1;
+                let phi = (i >> 2) as i64;
+                let facts = [("BORROWED", borrowed), ("LIVE", live), ("PHI", phi)];
+                let acquire = crate::bootstrap_int_constant(include_str!("frame_binding.coil"), &facts, "ACQUIRE")
+                    .expect("fold match binding acquisition");
+                // Every used payload must be protected exactly once before
+                // the phi moves. Unused payloads have no later release.
+                assert!(matches!(acquire, 0 | 1));
+                if live != 0 || phi != 0 {
+                    assert_eq!(borrowed + acquire, 1);
+                } else {
+                    assert_eq!(acquire, 0);
+                }
+                acquire == 1
+            }),
         })
+    }
+
+    fn acquire_binding(&self, borrowed: bool, live: bool, phi: bool) -> bool {
+        self.acquire_binding[usize::from(borrowed) | (usize::from(live) << 1) | (usize::from(phi) << 2)]
     }
 
     /// For a word requiring one owner, return the root to move, or None
@@ -1626,8 +1648,9 @@ impl Pass {
                     && *native_id == common::STRING_KEEP_ID
                     && let [a] = args[..]
                 {
-                    match self.owned(a) {
-                        Some(r) if !live_after[ii].contains(&r) && moved_here.insert(r) => {
+                    match transfers.carried(self.owned(a), |r| !live_after[ii].contains(&r), &moved_here) {
+                        Some(r) => {
+                            moved_here.insert(r);
                             if let Some(&h) = homes.get(&r) {
                                 let zero = tok(&mut new_types);
                                 *new_types.last_mut().expect("the word's type") = MirTy::I64;
@@ -1637,7 +1660,7 @@ impl Pass {
                                 inserted += 2;
                             }
                         }
-                        _ => {
+                        None => {
                             before[bi].entry(ii).or_default().push(MirInst::RcInc { dest: tok(&mut new_types), src: a, guard: None });
                             inserted += 1;
                         }
@@ -1788,13 +1811,17 @@ impl Pass {
                         let phis: HashSet<ValueId> = sb.insts.iter().take_while(|i| i.is_phi()).map(MirInst::dest).collect();
                         let into: HashSet<ValueId> = live_in[s.index()].iter().filter(|v| !phis.contains(v)).copied().collect();
                         let mut ops = Vec::new();
-                        // The payloads bound on the taken edge are loads.
+                        let phi_args = phi_args_from(sb, b);
+                        // The taken edge acquires any required payload owner
+                        // before a phi can take it or the scrutinee can die.
                         if let Terminator::JumpIfMatch { taken, payloads, .. } = &term
                             && *taken == s
                         {
-                            let args: HashSet<ValueId> = phi_args_from(sb, b).into_iter().map(|(v, _)| v).collect();
+                            let args: HashSet<ValueId> = phi_args.iter().map(|&(v, _)| v).collect();
                             for &p in payloads {
-                                if self.root(p) == Some(p) && !self.borrowed.contains(&p) && (into.contains(&p) || args.contains(&p)) {
+                                if self.root(p) == Some(p)
+                                    && transfers.acquire_binding(self.borrowed.contains(&p), into.contains(&p), args.contains(&p))
+                                {
                                     ops.push(MirInst::RcInc { dest: tok(&mut new_types), src: p, guard: None });
                                     if let Some(&h) = homes.get(&p) {
                                         let w = if ty_of(func, p).is_int() {
@@ -1813,7 +1840,7 @@ impl Pass {
                         // Each successor gets a separate move set. A bound
                         // payload acquired above can supply one phi owner.
                         let mut moved: HashSet<ValueId> = HashSet::new();
-                        for (v, phi) in phi_args_from(sb, b) {
+                        for (v, phi) in phi_args {
                             if self.root(phi) != Some(phi) || (self.root(v).is_none() && !self.maybe_object(func, v)) {
                                 continue;
                             }
@@ -2128,6 +2155,34 @@ bb3:
                 assert!(!arm.insts.iter().any(|i| matches!(i, MirInst::RcDec { src: ValueId(2), .. })), "{f}");
             }
         }
+    }
+
+    #[test]
+    fn match_binding_acquires_once_before_repeated_phi_transfers() {
+        let source = r#"
+func @bind(v0: heapref) -> heapref {
+bb0:
+    v1 = call.heapref 9 v0
+    v2 = matchpayload v1, 0
+    jumpifmatch v1, 0, v2, bb1, bb2
+bb1:
+    v3 = phi.heapref [bb0: v2]
+    v4 = phi.heapref [bb0: v2]
+    v5 = call.heapref 10 v3, v4
+    return v5
+bb2:
+    return v0
+}
+"#;
+        let mut f = crate::mir::parse_func(source).expect("match with two phi consumers");
+        insert_rc_all([(None, &mut f)], &HashMap::new());
+        let increments = |b: &MirBlock| b.insts.iter().filter(|i| matches!(i, MirInst::RcInc { src: ValueId(2), .. })).count();
+        assert_eq!(increments(&f.blocks[0]), 0, "{f}");
+        assert_eq!(increments(&f.blocks[1]), 2, "{f}");
+        assert_eq!(increments(&f.blocks[2]), 0, "{f}");
+        let hit = &f.blocks[1].insts;
+        let release = hit.iter().position(|i| matches!(i, MirInst::RcDec { src: ValueId(1), .. })).expect("release scrutinee");
+        assert!(hit[..release].iter().any(|i| matches!(i, MirInst::RcInc { src: ValueId(2), .. })), "{f}");
     }
 
     fn rc_ops(f: &MirFunc) -> Vec<&MirInst> {
