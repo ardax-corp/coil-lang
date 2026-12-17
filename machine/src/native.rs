@@ -1287,8 +1287,8 @@ impl ParkedCall {
         self.kind == PARK_YIELD && crate::conservative::append_parked(self.state as usize, out)
     }
 
-    pub(crate) fn trace_wait_words(&self, out: &mut Vec<u64>) -> bool {
-        self.kind == PARK_WAIT && crate::conservative::append_parked(self.state as usize, out)
+    pub(crate) fn wait_key(&self) -> Option<usize> {
+        (self.kind == PARK_WAIT).then_some(self.state as usize)
     }
 
     /// Only the outermost MIR condition wait can attest to a live set.

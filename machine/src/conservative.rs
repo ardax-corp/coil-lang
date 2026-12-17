@@ -408,7 +408,18 @@ fn spill_registers() -> [u64; 12] {
 /// A parked activation has no stack to scan. Its immutable copy is
 /// keyed by the box identity, never by a dereferenceable borrowed view.
 /// No other thread can revoke or reuse that key while the host owns it.
-static PARKED: Mutex<Vec<(usize, Vec<u64>)>> = Mutex::new(Vec::new());
+struct Publication {
+    key: usize,
+    generation: std::num::NonZeroUsize,
+    words: Vec<u64>,
+}
+
+struct Registry {
+    last: usize,
+    entries: Vec<Publication>,
+}
+
+static PARKED: Mutex<Registry> = Mutex::new(Registry { last: 0, entries: Vec::new() });
 
 pub struct ParkedWords(usize);
 
@@ -429,29 +440,65 @@ impl ParkedWords {
         words.extend_from_slice(regs);
         words.extend_from_slice(scratch);
         words.extend(send);
-        let mut all = PARKED.lock();
-        all.try_reserve(1).ok()?;
-        assert!(!all.iter().any(|(id, _)| *id == key));
-        all.push((key, words));
+        let mut registry = PARKED.lock();
+        registry.entries.try_reserve(1).ok()?;
+        assert!(!registry.entries.iter().any(|p| p.key == key));
+        // Never reuse a generation, even if the allocator reuses a box.
+        // On exhaustion all future publications fail closed.
+        registry.last = registry.last.checked_add(1)?;
+        let generation = std::num::NonZeroUsize::new(registry.last)?;
+        registry.entries.push(Publication { key, generation, words });
         Some(Self(key))
     }
 }
 
 impl Drop for ParkedWords {
     fn drop(&mut self) {
-        let mut all = PARKED.lock();
-        let i = all.iter().position(|(id, _)| *id == self.0).expect("published activation");
+        let all = &mut PARKED.lock().entries;
+        let i = all.iter().position(|p| p.key == self.0).expect("published activation");
         all.swap_remove(i);
     }
 }
 
+pub(crate) fn parked_generation(key: usize) -> Option<std::num::NonZeroUsize> {
+    PARKED.lock().entries.iter().find(|p| p.key == key).map(|p| p.generation)
+}
+
 pub(crate) fn append_parked(key: usize, out: &mut Vec<u64>) -> bool {
-    let all = PARKED.lock();
-    let Some((_, words)) = all.iter().find(|(id, _)| *id == key) else { return false };
-    if out.try_reserve(words.len()).is_err() {
+    let all = &PARKED.lock().entries;
+    let Some(p) = all.iter().find(|p| p.key == key) else { return false };
+    if out.try_reserve(p.words.len()).is_err() {
         return false;
     }
-    out.extend_from_slice(words);
+    out.extend_from_slice(&p.words);
+    true
+}
+
+/// The driver holds every call exclusively. Check the whole batch under
+/// one registry lock before exposing even the first activation's words.
+pub(crate) fn append_waits(keys: &mut [(usize, std::num::NonZeroUsize)], out: &mut Vec<u64>) -> bool {
+    keys.sort_unstable_by_key(|k| k.0);
+    if keys.is_empty() || keys.windows(2).any(|w| w[0].0 == w[1].0) {
+        return false;
+    }
+    let mut copies = Vec::new();
+    if copies.try_reserve_exact(keys.len()).is_err() {
+        return false;
+    }
+    let all = &PARKED.lock().entries;
+    let mut len = 0usize;
+    for &(key, generation) in keys.iter() {
+        let Some(p) = all.iter().find(|p| p.key == key && p.generation == generation) else { return false };
+        let Some(total) = len.checked_add(p.words.len()) else { return false };
+        len = total;
+        copies.push(&p.words);
+    }
+    if out.try_reserve(len).is_err() {
+        return false;
+    }
+    for words in copies {
+        out.extend_from_slice(words);
+    }
     true
 }
 
@@ -547,6 +594,36 @@ mod tests {
             assert!(coverage().is_err());
             assert_eq!(thread_stack_base(), 0);
         }).join().unwrap();
+    }
+
+    #[test]
+    fn task_census_requires_every_current_publication_once() {
+        let a = Box::new([11u64]);
+        let b = Box::new([22u64]);
+        let ka = a.as_ptr() as usize;
+        let kb = b.as_ptr() as usize;
+        // SAFETY: both boxes live through every token. No overlapping
+        // publication for the same key, including on simulated re-park.
+        let first = unsafe { ParkedWords::publish(ka, &*a, &[], None) }.unwrap();
+        let second = unsafe { ParkedWords::publish(kb, &*b, &[], None) }.unwrap();
+        let x = (ka, parked_generation(ka).unwrap());
+        let y = (kb, parked_generation(kb).unwrap());
+        let mut out = vec![9];
+        assert!(!append_waits(&mut [x, x], &mut out));
+        assert!(!append_waits(&mut [(ka, y.1), (kb, x.1)], &mut out));
+        drop(first);
+        assert!(!append_waits(&mut [x, y], &mut out));
+        // SAFETY: the old publication was withdrawn and a is unchanged.
+        let fresh = unsafe { ParkedWords::publish(ka, &*a, &[], None) }.unwrap();
+        assert!(!append_waits(&mut [x, y], &mut out));
+        assert_eq!(out, [9]);
+        let current = (ka, parked_generation(ka).unwrap());
+        assert!(append_waits(&mut [current, y], &mut out));
+        out.sort_unstable();
+        assert_eq!(out, [9, 11, 22]);
+        drop((second, fresh));
+        assert!(!append_waits(&mut [current, y], &mut out));
+        assert_eq!(out, [9, 11, 22]);
     }
 
     #[test]

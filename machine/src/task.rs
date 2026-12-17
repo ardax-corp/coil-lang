@@ -104,7 +104,18 @@ pub(crate) enum Wake {
     Retry,
 }
 
+/// Non-owning facts installed by the driver only for a blocked MIR call.
+/// No activation pointer survives in the scheduler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MirWait {
+    pub task: TaskId,
+    pub condition: CondId,
+    pub coroutine: u64,
+    pub generation: std::num::NonZeroUsize,
+}
+
 pub(crate) struct TaskRec {
+    pub mir_wait: Option<MirWait>,
     /// `None` for [`ROOT`].
     pub coro: Option<RefCoroutine>,
     pub scope: ScopeId,
@@ -146,6 +157,7 @@ impl TaskRec {
     /// first. A cancellation may subsequently wait for children again.
     pub(crate) fn ready(&mut self) {
         self.notified_wait = None;
+        self.mir_wait = None;
         self.wait_published = false;
         self.state = TaskState::Ready;
     }
@@ -162,6 +174,7 @@ impl TaskRec {
             joiners: Vec::new(),
             panic: None,
             started: false,
+            mir_wait: None,
             wait_published: false,
             notified_wait: None,
             cancel: Cancel::None,
@@ -1083,6 +1096,7 @@ impl crate::runtime::Runtime {
             return;
         }
         rec.notified_wait = None;
+        rec.mir_wait = None;
         rec.wait_published = false;
         rec.cancel = Cancel::Requested;
         if rec.shield > 0 || id == current || rec.state != TaskState::Blocked {
@@ -1180,6 +1194,36 @@ mod tests {
     /// A child task record with no coroutine, as `add_task` makes one.
     fn add_bare_task(s: &mut Scheduler, scope: ScopeId) -> TaskId {
         s.add_record(TaskRec::new(None, scope))
+    }
+
+    #[test]
+    fn signal_and_cancellation_withdraw_one_mir_receipt() {
+        for cancel in [false, true] {
+            let mut rt = crate::runtime::Runtime::new();
+            let s = rt.sched.insert(Box::new(Scheduler::new()));
+            let scope = s.open_scope();
+            let a = add_bare_task(s, scope);
+            let b = add_bare_task(s, scope);
+            s.run_queue.clear();
+            for (id, key) in [(a, 1), (b, 2)] {
+                let rec = s.tasks.get_mut(&id).unwrap();
+                rec.started = true;
+                rec.state = TaskState::Blocked;
+                rec.block = Some(Block::Cond(key));
+                rec.mir_wait = Some(MirWait {
+                    task: id, condition: key, coroutine: 0, generation: std::num::NonZeroUsize::MIN,
+                });
+                s.cond_waits.insert(key, vec![id]);
+            }
+            if cancel {
+                rt.task_request_cancel(a);
+            } else {
+                s.notify_cond(1, |_| panic!("no native view"));
+            }
+            let s = rt.sched.as_ref().unwrap();
+            assert!(s.tasks[&a].mir_wait.is_none());
+            assert!(s.tasks[&b].mir_wait.is_some());
+        }
     }
 
     #[test]

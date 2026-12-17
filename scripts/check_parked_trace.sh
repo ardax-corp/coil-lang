@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native MIR only. Only a direct blocked condition wait qualifies.
+# Native MIR only. Only direct blocked condition waits qualify.
 set -euo pipefail
 coil=${CARGO_TARGET_DIR:-target}/release/coil
 export COIL_NO_FIBERS=1 COIL_ROOT_PARITY=report

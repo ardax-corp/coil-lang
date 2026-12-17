@@ -224,16 +224,22 @@ host visits all suspended generators, including those whose reachability
 has yet to be decided. Their words go through the existing conservative
 interior lookup and Coil trace. Stale words can keep objects alive longer.
 
-The same publication covers a direct MIR condition wait when the root
-is running and its only child is blocked. The scheduler roots the task
-coroutine and its saved arguments. The driver owns the suspended call.
-The collector matches its task id, condition queue and live coroutine
-before using the boxed activation's entire word copy. The counted wait
-mask alone cannot cover temporary values. The scheduler has no pending
-wake or result in this state. Only the driver can resume the call. It
-removes the call from the task table before the interpreter withdraws
-the copy and modifies the activation. Notification makes the record
-ineligible even if the copy still exists.
+When the root is running, all other tasks must be blocked directly on
+conditions. Each must appear exactly once across all condition queues,
+with a distinct live coroutine and a driver-owned parked call. Each
+scheduler receipt binds a task, condition and coroutine to a fresh
+publication generation. The driver checks the entire set under exclusive
+scheduler access. It validates every box and generation under one
+registry lock before copying any wait words. Missing, duplicate or
+stale records inhibit collection. Generations never wrap.
+
+The scheduler roots the coroutines and saved arguments. No wake word
+or pending result exists in the admitted state. Notification or
+cancellation withdraws the receipt. Only the driver can resume a call.
+It removes the call before the interpreter withdraws its publication
+and changes the activation. A later wait publishes a fresh copy even
+when its box reuses an address. Abandonment drops the publication.
+The counted wait mask alone cannot cover temporary values.
 
 Other live scheduler shapes, mixed execution, debugger frames, external
 homes, a missing publication or an active generator inhibit collection.
