@@ -1,4 +1,4 @@
-"""Check diagnostic WASI ownership only. Run from the repo with COIL RUNNER STDLIB."""
+"""Check WASI parked ownership and explicit collection. Run from the repo with COIL RUNNER STDLIB."""
 import os
 import re
 import subprocess
@@ -34,7 +34,9 @@ def check(coil, runner, std, mode, level, directory):
     assert len(parked) == 2 and census == [parked[0]] * 3 + [parked[1]], log
     ids = [int(i) for pair in parked for i in re.findall(r"\d+", pair)]
     assert len(ids) == 4 and 0 < ids[0] < ids[1] < ids[2] < ids[3], log
-    assert log.count("gc incomplete") == 4 and "gc complete" not in log, log
+    assert log.count("gc incomplete") == 4 * mode, log
+    assert log.count("gc complete") == 4 * (1 - mode), log
+    assert log.count("wasi applied wait active=4") == 4 * (1 - mode), log
 
     rows = re.findall(r"parked inventory generations=(\d+)/(\d+) (.*)", log)
     assert len(rows) == 4, log
@@ -71,7 +73,8 @@ def check(coil, runner, std, mode, level, directory):
 
     log, parked, census = trace("scripts/wasm_wait_owner.coil")
     assert len(parked) == 1 and parked[0] != "None" and census == [parked[0], "None"], log
-    assert log.count("gc incomplete") == 2 and "gc complete" not in log, log
+    assert log.count("gc incomplete") == 1 + mode, log
+    assert log.count("gc complete") == 1 - mode, log
 
     assert 'parked reconciliation Err("scheduler")' in log, log
     if not mode:
@@ -85,6 +88,45 @@ def check(coil, runner, std, mode, level, directory):
     # Two direct waits, two yield-from chains, no-yield, closure, cancellation.
     assert [p != "None" for p in parked] == [True, True, False, False, False, True, True], log
     assert log.count("cancel=true held=false") == 1, log
+    # Normal entry, including a run with no parity instrumentation.
+    wasm = str(Path(directory) / "pair.wasm")
+    subprocess.run(
+        [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
+         "--target", "wasm32-wasip1", "--runner", runner, f"-O{level}",
+         "scripts/wasm_wait_pair.coil", "-o", wasm],
+        env=dict(os.environ, COIL_WASM_CODEGEN=str(mode)), check=True,
+    )
+
+    def pair(expected, passes, report=True, limit=None):
+        env = os.environ.copy()
+        env.pop("COIL_ROOT_PARITY", None)
+        env.pop("COIL_ROOT_SNAPSHOT_MAX", None)
+        if report:
+            env["COIL_ROOT_PARITY"] = "report"
+        if limit is not None:
+            env["COIL_ROOT_SNAPSHOT_MAX"] = str(limit)
+        result = subprocess.run(
+            ["node", "--no-warnings", "--no-turbo-fast-api-calls", "scripts/wasi_coil.mjs", wasm],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        assert result.stdout.splitlines() == [*expected, "428360"], result
+        if report:
+            assert result.stderr.count("wasi applied wait active=3") == passes, result
+            assert result.stderr.count("gc complete") == passes, result
+            assert result.stderr.count("gc incomplete") == 2 - passes, result
+        return result.stderr
+
+    kept = ["0 23 11", "0 27 22"]
+    swept = ["1 0 11", "1 0 22"]
+    expected = kept if mode else swept
+    report = pair(expected, 2 * (1 - mode))
+    pair(expected, 2 * (1 - mode), report=False)
+    if not mode:
+        first, second = map(int, re.findall(r"wasi applied wait .* words=(\d+)", report))
+        assert second == first + 1, report
+        pair(kept, 0, limit=first - 1)
+        pair([swept[0], kept[1]], 1, limit=first)
+        pair(swept, 2, limit=second)
     print(f"owner checks passed codegen={mode} O{level}")
 
 
