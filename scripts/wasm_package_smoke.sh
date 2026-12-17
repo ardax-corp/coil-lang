@@ -472,6 +472,27 @@ for mode in interp compiled; do
   fi
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "${expected// 1 1 71 71/ 0 0 71 71}" ]]
   echo "ok   list_churn ($mode)"
+  # Explicit collections on a wholly compiled stack before and after
+  # a wide return. The active wide call itself lacks a checked handoff.
+  out="compiled_calls.$mode"
+  COIL_WASM_REFUSALS=1 COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_compiled_calls.coil" 2>"$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  if [[ $mode == compiled ]]; then
+    grep -q '^note: `wide` runs on the interpreter:' "$out.package.log"
+    [[ $actual == '11 29 19 0 71' ]]
+    [[ $(grep -c '^coil roots: wasi compiled chain frames=2 ' "$out.trace") == 2 ]]
+    [[ $(grep -c '^coil roots: wasi compiled main ' "$out.trace") == 1 ]]
+    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 3 ]]
+  else
+    [[ $actual == '11 6 19 0 71' ]]
+    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
+  fi
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '40 29 48 33 71' ]]
+  echo "ok   compiled_calls ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
