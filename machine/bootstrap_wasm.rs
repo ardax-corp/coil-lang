@@ -16,14 +16,18 @@ fn string(dst: &mut Vec<u8>, s: &str) {
     dst.extend(s.bytes());
 }
 
-fn symbol(name: &str) -> String {
-    format!(
-        "coil_bootstrap_{}",
-        name.strip_prefix("mem_slab::").unwrap()
-    )
+// The private spill planner shares the bootstrap calling convention but
+// has no program strategy index. Keep the object and archive in sync.
+fn bootstrap_symbols() -> impl Iterator<Item = String> {
+    common::SLAB_HOOKS
+        .into_iter()
+        .map(|name| format!("coil_bootstrap_{}", name.strip_prefix("mem_slab::").unwrap()))
+        .chain(["coil_bootstrap_rc_spill_plan".to_owned()])
 }
 
-pub fn emit(funcs: &[&MirFunc], out: &std::path::Path) {
+pub fn emit(hooks: &[&MirFunc; common::SLAB_HOOKS.len()], plan: &MirFunc, out: &std::path::Path) {
+    let funcs = hooks.iter().copied().chain([plan]);
+    let count = hooks.len() + 1;
     let mut obj = b"\0asm\x01\0\0\0".to_vec();
     // Import (ctx, id, a, b, c, atomic) and hook (ctx, a, b).
     section(
@@ -39,20 +43,20 @@ pub fn emit(funcs: &[&MirFunc], out: &std::path::Path) {
     imports.extend([0, 0]);
     section(&mut obj, 2, &imports);
     let mut declarations = Vec::new();
-    uleb(&mut declarations, funcs.len() as u64);
-    declarations.extend(std::iter::repeat_n(1, funcs.len()));
+    uleb(&mut declarations, count as u64);
+    declarations.extend(std::iter::repeat_n(1, count));
     section(&mut obj, 3, &declarations);
 
     let mut symbols = Vec::new();
-    uleb(&mut symbols, 1 + funcs.len() as u64);
+    uleb(&mut symbols, 1 + count as u64);
     symbols.extend([0, 0x10, 0]); // undefined function, import zero
     let mut bodies = Vec::new();
-    uleb(&mut bodies, funcs.len() as u64);
+    uleb(&mut bodies, count as u64);
     let mut calls = Vec::new();
-    for (i, f) in funcs.iter().enumerate() {
+    for (i, (f, name)) in funcs.zip(bootstrap_symbols()).enumerate() {
         symbols.extend([0, 0]); // defined function
         uleb(&mut symbols, i as u64 + 1);
-        string(&mut symbols, &symbol(&f.name));
+        string(&mut symbols, &name);
         let (body, offsets) = function(f);
         uleb(&mut bodies, body.len() as u64);
         calls.extend(offsets.into_iter().map(|pos| pos + bodies.len()));
@@ -78,8 +82,8 @@ pub fn emit(funcs: &[&MirFunc], out: &std::path::Path) {
     // Cross builds need no external wasm assembler or archiver.
     static READER: ObjectReader = ObjectReader {
         get_symbols: |_, visit| {
-            for name in common::SLAB_HOOKS {
-                visit(symbol(name).as_bytes())?;
+            for name in bootstrap_symbols() {
+                visit(name.as_bytes())?;
             }
             Ok(true)
         },

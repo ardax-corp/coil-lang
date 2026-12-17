@@ -138,4 +138,12 @@ distinguishes it from slot tails. Taking that token replaces the payload
 with an empty inline value, so recycling cannot drop the buffer again.
 Finalizable, weak-target and nonlocal parents, ambiguous layouts and
 unsupported edges keep the existing release path. This private bootstrap
-function needs no image or MIR schema changes. Wasm retains host release.
+function needs no image or MIR schema changes.
+
+The wasm32 bootstrap links the same private planner for interpreted and
+compiled WASI programs. Its context is an unused 32-bit pointer. Width,
+packed kinds and the result are 64-bit integers. Eight pointer lanes and
+both terminal operations need 40 bits, so the plan never passes through
+a pointer-sized integer. The host reads the target's typed payload and
+applies the same validation and fallback as on native targets. The
+planner has no entry in the program strategy table.
