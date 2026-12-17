@@ -1,0 +1,9 @@
+// One required owner crosses a call or return. Each input is one bit.
+// Only the first occurrence can take a dying source's existing owner.
+const AVAILABLE = TAKEN ^ 1;
+
+const CARRY = OWNED & LAST & AVAILABLE;
+
+const ACQUIRE = CARRY ^ 1;
+
+const PLAN = ACQUIRE + 2 * CARRY;
