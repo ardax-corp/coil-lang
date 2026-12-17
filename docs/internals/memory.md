@@ -638,8 +638,8 @@ and WASI can interpret the reserved Coil body. If an entry is missing, the runti
 the build-time version of that body.
 
 A dropped heap (a finished job's, or an orphan once it is reaped) gives its chunks and its chunk
-directory's levels back to a bounded process-wide stock (`slab/reuse.rs`: 256 chunks,
-32 levels), which the next heap takes from before it maps new ones. A heap that took job heaps
+directory's levels back to a bounded process-wide stock (256 chunks and
+32 levels, set by `mem_slab::stock_limits`), which the next heap takes from before it maps new ones. A heap that took job heaps
 over gives its empty chunks to the same stock (a retired chunk leaves its table's directories and
 slot walk for good). A job's heap lives only as
 long as the job, and an unmap stops every thread to flush its TLB.

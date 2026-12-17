@@ -238,8 +238,16 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      program's interpreted entries when supplied.
    - Slab release (#3382). The host in `machine/src/memory/slab/`
      walks the lists while it owns the pages and resolves slot membership.
-     Four helpers linked by `machine/build.rs` run on every heap. They
-     have no program hook IDs or archive entries.
+     The following helpers are linked by `machine/build.rs` and have
+     no program hook IDs or archive entries.
+     - `stock_limits` initializes retention once per process. Keep at
+       most 256 chunks and 32 directory levels. Check for returns after
+       adopting at least 64 chunks. The host owns the adoption counter.
+     - `stock_budget` bounds the scan by the requested chunk count and
+       the room in a locked snapshot. Inconsistent counts grant no room.
+       The snapshot reserves nothing. The existing `stock` hook rechecks
+       capacity on each push. Released lists transferred with a heap
+       remain local, retain their order and have no stock limit.
      - `refill_candidate` selects a nonempty released list with the
        requested size and alignment. Old, nursery and region refills
        share this slow path after local slots and any spares run out.

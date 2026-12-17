@@ -13,9 +13,28 @@ pub(super) enum Kind {
 pub(super) const LEVEL: usize = std::mem::size_of::<super::DirLeaf>();
 const _: () = assert!(std::mem::size_of::<[super::TablePtr<super::DirLeaf>; super::DIR_LEN]>() <= LEVEL);
 
-/// At most this many chunks (16 MiB) and levels wait.
-const CHUNKS: usize = 256;
-const LEVELS: usize = 32;
+struct Stocks {
+    pages: Stock,
+    directory: Stock,
+    interval: usize,
+}
+
+static STOCKS: std::sync::LazyLock<Stocks> = std::sync::LazyLock::new(|| {
+    let mut caps = [0u64; 2];
+    // SAFETY: the linked helper only writes two words and needs no heap.
+    let interval = unsafe {
+        crate::native::bootstrap::stock_limits(std::ptr::null(), caps.as_mut_ptr() as u64, 0)
+    };
+    Stocks {
+        pages: Stock::new(caps[0]),
+        directory: Stock::new(caps[1]),
+        interval: usize::try_from(interval).expect("stock return interval"),
+    }
+});
+
+pub(super) fn return_interval() -> usize {
+    STOCKS.interval
+}
 
 // mem_slab::stock and the non-native path share this lock. All
 // accesses to the links and count are inside the critical section.
@@ -28,14 +47,33 @@ struct Stock {
 }
 
 impl Stock {
-    const fn new(cap: usize) -> Self {
-        Self { lock: AtomicU64::new(0), head: AtomicU64::new(0), len: AtomicU64::new(0), cap: cap as u64 }
+    fn new(cap: u64) -> Self {
+        Self { lock: AtomicU64::new(0), head: AtomicU64::new(0), len: AtomicU64::new(0), cap }
     }
 
     fn acquire(&self) {
         while self.lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
             std::hint::spin_loop();
         }
+    }
+
+    fn budget(&self, requested: usize) -> usize {
+        self.acquire();
+        let len = self.len.load(Ordering::Relaxed);
+        let empty = self.head.load(Ordering::Relaxed) == 0;
+        self.lock.store(0, Ordering::Release);
+        if empty != (len == 0) {
+            return 0;
+        }
+        let snapshot = [self.cap, len];
+        // SAFETY: the linked helper reads only these two scalar words.
+        // It neither dereferences a list link nor reserves any blocks.
+        let count = unsafe {
+            crate::native::bootstrap::stock_budget(
+                std::ptr::null(), snapshot.as_ptr() as u64, requested as u64,
+            )
+        };
+        usize::try_from(count).unwrap_or(0)
     }
 
     fn exchange(&self, addr: u64, hook: Option<SlabFn>) -> u64 {
@@ -47,11 +85,9 @@ impl Stock {
 }
 
 fn stock(kind: Kind) -> &'static Stock {
-    static PAGES: Stock = Stock::new(CHUNKS);
-    static DIRECTORY: Stock = Stock::new(LEVELS);
     match kind {
-        Kind::Chunk => &PAGES,
-        Kind::Level => &DIRECTORY,
+        Kind::Chunk => &STOCKS.pages,
+        Kind::Level => &STOCKS.directory,
     }
 }
 
@@ -83,13 +119,9 @@ pub(super) fn give(kind: Kind, ptr: *mut u8, hook: Option<SlabFn>) {
     }
 }
 
-/// How many more blocks of `kind` the stock takes.
-pub(super) fn room(kind: Kind) -> usize {
-    let list = stock(kind);
-    list.acquire();
-    let room = list.cap.saturating_sub(list.len.load(Ordering::Relaxed)) as usize;
-    list.lock.store(0, Ordering::Release);
-    room
+/// Maximum number of empty chunks to offer from this scan.
+pub(super) fn return_budget(requested: usize) -> usize {
+    stock(Kind::Chunk).budget(requested)
 }
 
 /// A chunk: from the stock, else a new mapping.

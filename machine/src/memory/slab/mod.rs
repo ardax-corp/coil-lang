@@ -1410,13 +1410,17 @@ impl Slab {
         self.drop_empty_chunks(usize::MAX, 0)
     }
 
+    pub(super) fn return_interval() -> usize {
+        reuse::return_interval()
+    }
+
     /// Hand up to `max` chunks with no live slot to the process-wide stock
     /// ([`reuse`]), for the next heap a job makes to take: a heap that takes
     /// over job heaps ([`Self::absorb`]) would otherwise keep every chunk
     /// they mapped while new jobs map fresh ones (#2927). A chunk handed on
     /// leaves this slab for good ([`Self::retired`]). Returns how many went.
     pub fn give_back_empty_chunks(&mut self, max: usize) -> usize {
-        let room = reuse::room(reuse::Kind::Chunk).min(max);
+        let room = reuse::return_budget(max);
         if room == 0 {
             return 0;
         }
