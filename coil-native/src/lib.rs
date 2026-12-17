@@ -1300,6 +1300,21 @@ fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
     }
 }
 
+/// Per-worker scratch for the two parameter cleanup passes. CLIF block
+/// numbers are local to a function, so reset every active slot on reuse.
+#[derive(Default)]
+struct ParamScratch {
+    incoming: Vec<Incoming>,
+    work: Vec<Block>,
+}
+
+#[derive(Default)]
+struct Incoming {
+    seen: bool,
+    fixed: bool,
+    edges: Vec<(cranelift_codegen::ir::Inst, usize)>,
+}
+
 /// Remove each block parameter that every reachable edge into its block
 /// passes the same value (or the parameter itself), naming that value
 /// instead; to a fixed point. Lowering's variables (a view's pointer and
@@ -1309,51 +1324,69 @@ fn fold_constant_branches(func: &mut cranelift_codegen::ir::Function) {
 /// it every trip. Cranelift's `remove_constant_phis` keeps a parameter whose
 /// one value is itself a parameter (a view taken on two paths in front of
 /// the loop).
-fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
-    use cranelift_codegen::ir::{Block, BlockArg, Inst, InstructionData, Value};
+fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function, scratch: &mut ParamScratch) {
+    use cranelift_codegen::ir::{BlockArg, InstructionData, Value};
     let Some(entry) = func.layout.entry_block() else { return };
     // Reachable blocks, and the edges into each block: (branch, which
     // destination). A block any other kind of branch reaches keeps its
     // parameters.
-    let mut seen: HashSet<Block> = HashSet::from_iter([entry]);
-    let mut work = vec![entry];
-    let mut edges: HashMap<Block, Vec<(Inst, usize)>> = HashMap::default();
-    let mut fixed: HashSet<Block> = HashSet::from_iter([entry]);
+    let ParamScratch { incoming, work } = scratch;
+    let n = func.dfg.num_blocks();
+    if incoming.len() < n {
+        incoming.resize_with(n, Incoming::default);
+    }
+    let incoming = &mut incoming[..n];
+    for slot in incoming.iter_mut() {
+        slot.seen = false;
+        slot.fixed = false;
+        slot.edges.clear();
+    }
+    let start = &mut incoming[entry.as_u32() as usize];
+    start.fixed = true;
+    start.seen = true;
+    work.clear();
+    work.push(entry);
     while let Some(b) = work.pop() {
         let Some(inst) = func.layout.last_inst(b) else { continue };
         let simple = matches!(func.dfg.insts[inst], InstructionData::Jump { .. } | InstructionData::Brif { .. });
         for (ix, dest) in func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables).iter().enumerate() {
             let to = dest.block(&func.dfg.value_lists);
-            if simple {
-                edges.entry(to).or_default().push((inst, ix));
-            } else {
-                fixed.insert(to);
+            let slot = &mut incoming[to.as_u32() as usize];
+            if !simple {
+                slot.fixed = true;
+            } else if func.dfg.num_block_params(to) != 0 {
+                slot.edges.push((inst, ix));
             }
-            if seen.insert(to) {
+            if !slot.seen {
+                slot.seen = true;
                 work.push(to);
             }
         }
     }
     // Unreachable blocks go first: their branches would keep the
     // arguments of a removed parameter.
-    let dead: Vec<Block> = func.layout.blocks().filter(|b| !seen.contains(b)).collect();
-    for b in dead {
+    work.extend(func.layout.blocks().filter(|b| !incoming[b.as_u32() as usize].seen));
+    for b in work.drain(..) {
         while let Some(inst) = func.layout.first_inst(b) {
             func.layout.remove_inst(inst);
         }
         func.layout.remove_block(b);
     }
+    for (i, slot) in incoming.iter().enumerate() {
+        if !slot.fixed && !slot.edges.is_empty() {
+            work.push(Block::from_u32(i as u32));
+        }
+    }
     loop {
         let mut changed = false;
-        let mut blocks: Vec<Block> = edges.keys().copied().filter(|b| !fixed.contains(b)).collect();
-        blocks.sort_unstable();
-        for b in blocks {
+        for &b in work.iter() {
+            let edges = &incoming[b.as_u32() as usize].edges;
             let mut num = 0;
             while num < func.dfg.num_block_params(b) {
                 let param = func.dfg.block_params(b)[num];
                 let mut one: Option<Value> = None;
                 let mut trivial = true;
-                for &(inst, ix) in &edges[&b] {
+                for &(inst, ix) in edges {
                     let dest = func.dfg.insts[inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[ix];
                     match dest.args(&func.dfg.value_lists).nth(num) {
                         Some(BlockArg::Value(v)) => {
@@ -1376,7 +1409,7 @@ fn remove_trivial_params(func: &mut cranelift_codegen::ir::Function) {
                     num += 1;
                     continue;
                 };
-                for &(inst, ix) in &edges[&b] {
+                for &(inst, ix) in edges {
                     let mut call = match &func.dfg.insts[inst] {
                         InstructionData::Jump { destination, .. } => *destination,
                         InstructionData::Brif { blocks, .. } => blocks[ix],
@@ -1711,14 +1744,14 @@ fn rmw_segments(f: &MirFunc, blk: &compiler::native_mir::MirBlock, singles: &Sin
 /// A compiled function; or the body that did not compile.
 type Done = Result<image::Func, (usize, String)>;
 
-fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, job: Job) -> Done {
+fn compile_job(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelift_codegen::Context, scratch: &mut ParamScratch, job: Job) -> Done {
     ctx.clear();
     ctx.func = job.func;
     let mut plane = cranelift_codegen::control::ControlPlane::default();
     fold_constant_branches(&mut ctx.func);
-    remove_trivial_params(&mut ctx.func);
+    remove_trivial_params(&mut ctx.func, scratch);
     if rotate_loops(&mut ctx.func) {
-        remove_trivial_params(&mut ctx.func);
+        remove_trivial_params(&mut ctx.func, scratch);
     }
     if let Err(e) = ctx.compile(isa, &mut plane) {
         return Err((job.owner, format!("cranelift{}: {:?}", job.part, e.inner)));
@@ -1780,8 +1813,9 @@ fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize,
     use std::sync::{Mutex, PoisonError, mpsc};
     if threads == 1 {
         let mut ctx = cranelift_codegen::Context::new();
+        let mut scratch = ParamScratch::default();
         let mut done = Vec::new();
-        let out = produce(&mut |job| done.push(compile_job(isa, &mut ctx, job)));
+        let out = produce(&mut |job| done.push(compile_job(isa, &mut ctx, &mut scratch, job)));
         return (out, done);
     }
     let (tx, rx) = mpsc::channel::<(usize, Job)>();
@@ -1789,11 +1823,12 @@ fn compile_while<R>(isa: &dyn cranelift_codegen::isa::TargetIsa, threads: usize,
     let finished: Mutex<Vec<(usize, Done)>> = Mutex::new(Vec::new());
     let work = || {
         let mut ctx = cranelift_codegen::Context::new();
+        let mut scratch = ParamScratch::default();
         loop {
             // The lock is released before the job runs.
             let next = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
             let Ok((at, job)) = next else { return };
-            let out = compile_job(isa, &mut ctx, job);
+            let out = compile_job(isa, &mut ctx, &mut scratch, job);
             finished.lock().unwrap_or_else(PoisonError::into_inner).push((at, out));
         }
     };
@@ -5331,7 +5366,7 @@ struct Lower<'a> {
     /// The debug label of each value that binds a named local
     /// ([`value_labels`]).
     labels: HashMap<ValueId, u32>,
-    blocks: HashMap<BlockId, Block>,
+    blocks: Vec<Block>,
     /// The context parameter. Once the body set the pinned register from
     /// it ([`Self::cx`]), uses read the register instead.
     ctx: cranelift_codegen::ir::Value,
@@ -5606,7 +5641,7 @@ impl<'a> Lower<'a> {
             plan,
             vars: Vec::new(),
             labels: HashMap::default(),
-            blocks: HashMap::default(),
+            blocks: Vec::new(),
             ctx,
             pinned: false,
             saved_pin: None,
@@ -8084,10 +8119,8 @@ impl<'a> Lower<'a> {
             }
             self.pad_fn = self.body_index.and_then(|i| self.pad_refs.get(&i).copied());
         }
-        for blk in &f.blocks {
-            let cl = self.b.create_block();
-            self.blocks.insert(blk.id, cl);
-        }
+        // MIR block ids are dense and follow layout order.
+        self.blocks = f.blocks.iter().map(|_| self.b.create_block()).collect();
         // Trap before the stack runs out. No site of its own: the caller's
         // call names the frame.
         let sp = self.b.ins().get_stack_pointer(types::I64);
@@ -8115,7 +8148,7 @@ impl<'a> Lower<'a> {
         for s in fixed {
             self.str_bytes(f, s);
         }
-        let first = self.blocks[&f.entry];
+        let first = self.blocks[f.entry.index()];
         self.b.ins().jump(first, &[]);
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
@@ -8130,12 +8163,12 @@ impl<'a> Lower<'a> {
         // loop or its copy with no per-access checks.
         let guards = if machine::native::array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
-        let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[&g.header]).collect();
+        let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[g.header.index()]).collect();
         let cx_blocks = BlockCx { preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
         for blk in &f.blocks {
             for (k, g) in guards.iter().enumerate() {
                 let to = if g.body.contains(&blk.id) { slow_headers[k] } else { dispatch[k] };
-                self.blocks.insert(g.header, to);
+                self.blocks[g.header.index()] = to;
             }
             self.lower_block(f, blk, &cx_blocks, None)?;
         }
@@ -8144,15 +8177,16 @@ impl<'a> Lower<'a> {
             self.at(None);
             let dropped = dropped_in.get(&g.header).cloned().unwrap_or_default();
             let ok = self.guard_check(f, g, &dropped);
-            let fast: HashMap<BlockId, Block> = g.body.iter().map(|&b| (b, self.b.create_block())).collect();
-            self.b.ins().brif(ok, fast[&g.header], &[], slow_headers[k], &[]);
             let saved = self.blocks.clone();
             for (j, other) in guards.iter().enumerate() {
                 if j != k {
-                    self.blocks.insert(other.header, dispatch[j]);
+                    self.blocks[other.header.index()] = dispatch[j];
                 }
             }
-            self.blocks.extend(fast.iter().map(|(&b, &c)| (b, c)));
+            for &b in &g.body {
+                self.blocks[b.index()] = self.b.create_block();
+            }
+            self.b.ins().brif(ok, self.blocks[g.header.index()], &[], slow_headers[k], &[]);
             self.known_arms = g.checks.clone();
             let in_range = self.in_range.clone();
             self.in_range.extend(g.no_overflow.iter().copied());
@@ -8264,7 +8298,7 @@ impl<'a> Lower<'a> {
     /// ([`GuardLoop`]).
     fn lower_block(&mut self, f: &MirFunc, blk: &compiler::native_mir::MirBlock, cx: &BlockCx<'_>, covered: Option<&HashSet<(ValueId, ValueId)>>) -> Result<(), String> {
         let (headers, spins, dropped_in, viewed) = (cx.headers, cx.spins, cx.dropped_in, cx.viewed);
-        let cl = self.blocks[&blk.id];
+        let cl = self.blocks[blk.id.index()];
         self.b.switch_to_block(cl);
         self.in_loop = self.loop_blocks.contains(&blk.id);
         self.mir_block = Some(blk.id);
@@ -13788,7 +13822,7 @@ impl<'a> Lower<'a> {
                 self.b.def_var(var, s);
             }
         }
-        let to = self.blocks[&join];
+        let to = self.blocks[join.index()];
         self.b.ins().jump(to, &[]);
         Ok(())
     }
@@ -13797,7 +13831,7 @@ impl<'a> Lower<'a> {
         match t {
             Terminator::Jump { dest } => {
                 self.edge_phis(f, here, *dest)?;
-                let to = self.blocks[dest];
+                let to = self.blocks[dest.index()];
                 self.b.ins().jump(to, &[]);
             }
             Terminator::Br { cond, taken, not_taken } => {
@@ -13820,19 +13854,19 @@ impl<'a> Lower<'a> {
                     if dest != f.entry && preds[dest.index()] == [here] && !self.loop_refills.contains_key(&dest)
                         && !f.block(dest).insts.iter().any(MirInst::is_phi)
                     {
-                        self.blocks[&dest]
+                        self.blocks[dest.index()]
                     } else {
                         self.b.create_block()
                     }
                 });
                 self.b.ins().brif(c, et, &[], en, &[]);
                 for (edge, dest) in [(et, *taken), (en, *not_taken)] {
-                    if edge == self.blocks[&dest] {
+                    if edge == self.blocks[dest.index()] {
                         continue;
                     }
                     self.b.switch_to_block(edge);
                     self.edge_phis(f, here, dest)?;
-                    let to = self.blocks[&dest];
+                    let to = self.blocks[dest.index()];
                     self.b.ins().jump(to, &[]);
                 }
             }
@@ -13932,11 +13966,11 @@ impl<'a> Lower<'a> {
                     self.view_of(f, *p);
                 }
                 self.edge_phis(f, here, *taken)?;
-                let to = self.blocks[taken];
+                let to = self.blocks[taken.index()];
                 self.b.ins().jump(to, &[]);
                 self.b.switch_to_block(en);
                 self.edge_phis(f, here, *not_taken)?;
-                let to = self.blocks[not_taken];
+                let to = self.blocks[not_taken.index()];
                 self.b.ins().jump(to, &[]);
             }
         }
