@@ -155,3 +155,51 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
         machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, None, invoke)
     }
 }
+
+/// Optional package poll after all phi destinations on a back edge have
+/// been assigned. This never invokes the explicit gc_collect host op.
+///
+/// # Safety
+/// The package has verified the stack budget of its sole, unresumed
+/// compiled main. The spill is the full set of MIR locals and homes in
+/// dedicated package storage. No operand survives across this boundary.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_poll_main_v1(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize) {
+    // SAFETY: the entry and context are those of this mixed-program run.
+    // Release all borrows, including CALLERS, before entering the driver.
+    let guard = unsafe {
+        let c = &*ctx;
+        if words.is_null() || n == 0 || n > WORDS || c.gc_due == 0 || c.calls != 0
+            || c.bail != 0 || c.park != 0 || !c.parked.is_null() || !c.resume.is_null()
+            || c.gen_homes != 0 || c.has_finalizers != 0 || !c.pads.as_ref().is_some_and(Vec::is_empty)
+            || !crate::exec::native_ok() || crate::debug::active()
+            || !CALLERS.with_borrow(|s| s.links.is_empty() && s.words.is_empty())
+        {
+            return;
+        }
+        let Some(e) = rt::entry_of(ctx, pc) else { return };
+        if e.generator || e.data == 0 || e.data as u64 != c.entry_data { return }
+        let body = &*(e.data as *const Body);
+        if body.native.is_none() || body.pc as u64 != pc || !body.mir.params.is_empty()
+            || n != body.mir.types.len() + body.mir.homes.len()
+        {
+            return;
+        }
+        // The new poll must not dispatch unrelated drops, run scheduler
+        // cleanup or change the point at which a hard cap is enforced.
+        let Some(heap) = c.heap.as_ref() else { return };
+        if heap.memory() != common::MemoryStrategy::MarkSweep || !heap.auto_cycles()
+            || !heap.cycles_due() || heap.over_byte_cap() || heap.drops_due()
+            || heap.objects().any(|o| matches!(o, machine::Object::Coroutine(_)))
+        {
+            return;
+        }
+        machine::conservative::wasi::header(ctx, e.data, std::slice::from_raw_parts(words, n), &[], false)
+    };
+    if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+        eprintln!("coil roots: wasi compiled poll words={n}");
+    }
+    // SAFETY: the guard owns the publication until the synchronous poll returns.
+    unsafe { rt::coil_native_collect(ctx) };
+    drop(guard);
+}

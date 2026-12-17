@@ -2497,7 +2497,7 @@ impl GcHost for Driver<'_> {
         }
         // Automatic tracing accepts only an ordinary threshold poll.
         // Keep parked owners and cap enforcement on their existing paths.
-        if pressure && (frames != Some(1) || rt.heap.memory() != common::MemoryStrategy::MarkSweep
+        if pressure && (frames.is_some_and(|n| n != 1) || rt.heap.memory() != common::MemoryStrategy::MarkSweep
             || !rt.heap.auto_cycles() || !rt.heap.cycles_due() || rt.heap.over_byte_cap() || rt.closeables
             || rt.sched.is_some() || !self.parked_tasks.is_empty())
         {

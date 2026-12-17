@@ -283,9 +283,22 @@ and cap enforcement cannot use it. The pressure trace reports the count
 returned by the sweep. Additional frames, scheduled tasks, coroutines,
 and the entry and return polls have no automatic publication.
 
+A fully compiled WASI package can also poll on a back edge of the
+parameterless MarkSweep main. The compiler checks the optional export
+`coil_wasi_poll_main_v1` and spills after all phi assignments, only with
+`gc_due` set, the outermost stack budget, no previous caller and no
+restored park record. All main sites share one bounded spill area.
+The runner requires an empty direct-call chain and validates the entry,
+word count and pressure before calling `coil_native_collect`. It skips
+pending drops, coroutines and heaps over their cap. A compiled poll
+trace records an attempt. Only a pressure trace after sweep reports
+reclamation. This path relies on allocations that set `gc_due`. An
+inline bump alone does not request a poll. Older runners or emitters
+retain their existing return poll without the new back-edge publication.
+
 Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
 depth or word count, and missing publications retain everything. Compiled
-continuations and compiled automatic safepoints remain unsupported.
+continuations and nested automatic safepoints remain unsupported.
 No archive metadata or standalone browser imports change.
 
 Stack coverage also requires a supported register spill and a known OS

@@ -39,6 +39,7 @@ pub fn explicit_collect(f: &MirFunc) -> bool {
 }
 
 pub const COLLECT_PAIR: &str = "coil_wasi_collect_pair_v1";
+pub const POLL_MAIN: &str = "coil_wasi_poll_main_v1";
 pub const COLLECT_MAIN: &str = "coil_wasi_collect_main_v1";
 pub const WIDE_INDEX: &str = "coil_native_lane_index_wide";
 pub const WIDE_STORE: &str = "coil_native_lane_store_wide";
@@ -119,6 +120,7 @@ pub struct Env {
     pub custom_strategy: bool,
     /// Packaged program's main entry and optional runner helper.
     pub collect_main: Option<(u32, u32)>,
+    pub poll_main: Option<u32>,
     /// Total word count and optional runner helper for one direct caller.
     pub collect_pair: Option<(usize, u32)>,
     pub chain: Option<Chain>,
@@ -360,6 +362,8 @@ pub struct Lower<'a> {
     pub sites: &'a mut Vec<NativeSite>,
     /// The code table's data (`crate::TABLE_DATA`).
     data: &'a mut Vec<u64>,
+    /// One synchronous spill shared by the outer main's eligible sites.
+    main_scratch: Option<i32>,
     c: Code,
     /// The structured context: each open `block` / `loop` / `if`, innermost last.
     ctx: Vec<Frame>,
@@ -604,7 +608,7 @@ impl<'a> Lower<'a> {
             site_of,
             routes,
         });
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, sites, data, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
+        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -1457,6 +1461,11 @@ impl<'a> Lower<'a> {
             self.set(*d);
         }
         let back = self.cfg.rpo[to] <= self.cfg.rpo[from];
+        if back {
+            // All phi destinations now own their values. No operation
+            // scratch, call operand or temporary is live across this jump.
+            self.poll_main(from_id);
+        }
         if back || self.cfg.merge[to] {
             let want = if back { Frame::Loop(to) } else { Frame::BlockBefore(to) };
             let depth = self.ctx.iter().rev().position(|&fr| fr == want).ok_or("a branch with no enclosing label")?;
@@ -1563,30 +1572,59 @@ impl<'a> Lower<'a> {
         true
     }
 
-    /// Spill the same complete word set as a parked frame. At the start
-    /// of a zero-argument instruction no operand survives between ops.
-    /// Scratch and phi temporaries die within an op or edge. Cached views
-    /// are invalidated just as at an ordinary host call.
-    fn collect_main(&mut self, layout: u8, site: u64) -> bool {
-        let Some((pc, helper)) = self.env.collect_main else { return false };
+    /// Explicit main collection and automatic back edges use the same
+    /// words. Each runner copies them synchronously before calling out.
+    fn main_spill(&mut self) -> Option<(u32, u32, usize, i32)> {
+        let (pc, helper) = self.env.collect_main?;
         let n = self.park_words();
         if self.pc != Some(pc) || !self.f.params.is_empty() || n == 0 || n > 512
             || self.callees.iter().any(|c| c.func.is_none())
         {
-            return false;
+            return None;
         }
+        if let Some(at) = self.main_scratch { return Some((pc, helper, n, at)) }
         // Fixed, aligned scratch in this package's data, like an inline
         // image. No shadow stack growth. Nested calls never write it.
-        let Some(end) = self.data.len().checked_add(n).and_then(|i| u32::try_from(i).ok())
-            .and_then(|i| i.checked_mul(8)).and_then(|bytes| self.env.data_at.checked_add(bytes))
-        else { return false };
+        let end = self.data.len().checked_add(n).and_then(|i| u32::try_from(i).ok())
+            .and_then(|i| i.checked_mul(8)).and_then(|bytes| self.env.data_at.checked_add(bytes))?;
         let at = (end - n as u32 * 8) as i32;
         self.data.resize(self.data.len() + n, 0);
-        self.c.i32_const(0).local_set(self.u0);
+        self.main_scratch = Some(at);
+        Some((pc, helper, n, at))
+    }
+
+    fn outer_main(&mut self) {
         let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
         self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
         self.ctx();
-        self.c.i64_load(self.env.ctx_calls).i64_eqz().raw(enc::I32_AND).if_();
+        self.c.i64_load(self.env.ctx_calls).i64_eqz().raw(enc::I32_AND);
+    }
+
+    fn poll_main(&mut self, from: BlockId) {
+        let Some(poll) = self.env.poll_main else { return };
+        let Some((pc, _, n, at)) = self.main_spill() else { return };
+        self.ctx();
+        self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz().if_();
+        self.outer_main();
+        if let Some(p) = &self.park {
+            // A resumed frame may have skipped the stack budget check.
+            self.c.local_get(p.rec).i32_eqz().raw(enc::I32_AND);
+        }
+        self.c.if_();
+        self.spill_words(at);
+        self.ctx();
+        self.c.i64_const(i64::from(pc)).i32_const(at).i32_const(n as i32).call(poll);
+        self.drop_views();
+        let site = self.site(Some(self.f.term_loc(from)));
+        self.check(site);
+        self.c.end().end();
+    }
+
+    fn collect_main(&mut self, layout: u8, site: u64) -> bool {
+        let Some((pc, helper, n, at)) = self.main_spill() else { return false };
+        self.c.i32_const(0).local_set(self.u0);
+        self.outer_main();
+        self.c.if_();
         self.spill_words(at);
         self.c.i32_const(at).local_set(self.u0).end();
         self.push_call(site);

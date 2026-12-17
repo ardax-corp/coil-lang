@@ -58,7 +58,7 @@ pub fn compile(runner: &[u8], section: &[u8], custom_strategy: bool) -> Result<C
 }
 
 /// A packaged MarkSweep program may name its standalone main for
-/// explicit collection. Other callers have no such entry guarantee.
+/// root publication. Other callers have no such entry guarantee.
 pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, trace_main: Option<u32>) -> Result<Compiled, String> {
     let (mut bodies, pcs) = compiler::native_mir::archive::decode(section)?;
     // Native code's counting hooks (memory strategies, step 3), which no
@@ -72,6 +72,13 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             return Err("the runner has a different compiled main root protocol".into());
         }
         env.collect_main = Some((pc, idx));
+        if r.exports.contains_key(emit::POLL_MAIN) {
+            let (poll, ty) = r.func(emit::POLL_MAIN)?;
+            if ty.params != [enc::I32, enc::I64, enc::I32, enc::I32] || !ty.results.is_empty() {
+                return Err("the runner has a different compiled pressure protocol".into());
+            }
+            env.poll_main = Some(poll);
+        }
         if [emit::ROOTS_ENTER, emit::ROOTS_LEAVE, emit::COLLECT_CHAIN].iter().all(|name| r.exports.contains_key(*name))
             && env.data_at.checked_add(8 * 512).is_some()
             && bodies.iter().any(|b| emit::explicit_collect(&b.mir))
@@ -334,6 +341,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
     Ok(emit::Env {
         custom_strategy: g.custom_strategy,
         collect_main: None,
+        poll_main: None,
         collect_pair: None,
         chain: None,
         hash_seed: word(32),

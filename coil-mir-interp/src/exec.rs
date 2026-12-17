@@ -861,7 +861,7 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                         && (&*body.program).bodies.iter().all(|b| b.native.is_none())
                     {
                         Some(machine::conservative::wasi::header(ctx, (*ctx).entry_data as usize,
-                            &(*act).regs, &(*act).scratch))
+                            &(*act).regs, &(*act).scratch, true))
                     } else {
                         None
                     };

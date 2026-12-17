@@ -517,16 +517,16 @@ pub mod wasi {
     }
 
     /// # Safety
-    /// The only active frame must be the interpreted entry after the
+    /// The only active frame must be the given engine's entry after the
     /// back edge's last move. Keep the guard only for the immediately
     /// following native poll. No borrow survives into the driver.
-    pub unsafe fn header(ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64]) -> impl Drop + use<> {
+    pub unsafe fn header(ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], interpreted: bool) -> impl Drop + use<> {
         let n = regs.len().saturating_add(scratch.len());
         if ACTIVE.take().is_none() && n <= WORDS.min(crate::roots::limit()) {
             let mut words = Vec::with_capacity(n);
             words.extend_from_slice(regs);
             words.extend_from_slice(scratch);
-            ACTIVE.set(Some(Snapshot { ctx, body, interpreted_frames: Some(1), pressure: true, words }));
+            ACTIVE.set(Some(Snapshot { ctx, body, interpreted_frames: interpreted.then_some(1), pressure: true, words }));
         }
         Clear
     }
