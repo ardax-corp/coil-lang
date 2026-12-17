@@ -2428,21 +2428,47 @@ impl GcHost for Driver<'_> {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     fn wasi_words(&self) -> Option<Vec<u64>> {
         // Only the main call of a fresh program has no embedding-owned
-        // slots. Reject other contexts, parked owners and any possible
+        // slots. Reject other contexts, unknown owners and any possible
         // callback work before trusting the engine's half of the proof.
         let [(ctx, 1)] = self.rt.native_roots.as_slice() else { return None };
         let entry = self.program.native.lookup(self.program.main? as usize)?;
-        let words = crate::conservative::wasi::take(*ctx, entry.data)?;
+        let (mut words, frames) = crate::conservative::wasi::take(*ctx, entry.data)?;
         let rt = &self.rt;
         if !self.standalone || self.depth != 1 || self.panicked || self.pads_running != 0
             || rt.sched.is_some() || !self.parked_tasks.is_empty() || !self.gen_running.is_empty()
-            || rt.closeables || !rt.finalizer_by_type.is_empty() || !rt.heap.counting.due.is_empty()
+            || !rt.finalizer_by_type.is_empty() || !rt.heap.counting.due.is_empty()
             || !rt.ffi_arg_roots.is_empty() || !rt.ffi.closures.is_empty() || !rt.ffi.adopted.is_empty()
-            || rt.heap.objects().any(|o| matches!(o, crate::memory::Object::Coroutine(_)))
         {
             return None;
         }
-        Some(words)
+        // A cleanup registration is sticky. Permit it only for the
+        // single generator accounted for here. Never run a close to
+        // obtain a snapshot or treat a counted mask as a tracing map.
+        let mut registered = false;
+        let mut coros = rt.heap.objects().filter_map(|o| match o {
+            crate::memory::Object::Coroutine(gc) => Some(gc),
+            _ => None,
+        });
+        if let Some(gc) = coros.next() {
+            let c = gc.as_ref();
+            if coros.next().is_some() || frames? >= crate::conservative::wasi::FRAMES || !c.started || !c.saved_stack.is_empty()
+                || !words.contains(&(gc.as_ptr() as u64))
+            {
+                return None;
+            }
+            registered = c.closeable;
+            match c.state {
+                crate::memory::CoroState::Suspended => {
+                    let fiber = c.native.as_ref()?;
+                    let entry = self.program.native.lookup(c.resume_ip)?;
+                    if !entry.generator || fiber.cleanup != c.closeable { return None }
+                    fiber.call.as_ref()?.append_yield(&entry, c.frame, &mut words)?;
+                }
+                crate::memory::CoroState::Done if c.native.is_none() && c.frame == (0, 0) => {}
+                _ => return None,
+            }
+        }
+        (registered == rt.closeables).then_some(words)
     }
 
     /// The generators whose fibers run now; the Runtime's roots are the

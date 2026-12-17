@@ -212,7 +212,7 @@ On wasm32 WASI, a direct zero-argument `gc_collect` in the sole interpreted fram
 standalone `main` can publish its full register and home buffer. The interpreter checks the
 call chain, empty scratch, pad and resume state, and absence of compiled bodies. The driver
 checks the context and entry against the running main, excluding other owners such as tasks,
-coroutines, foreign callbacks and registered finalizers. This single-use copy supplies the
+unpublished coroutines, foreign callbacks and registered finalizers. This single-use copy supplies the
 conservative words to `discover_roots`. The explicit root snapshot must still succeed. The
 snapshot limit applies separately to both buffers. Missing or partial publication retains
 everything.
@@ -246,9 +246,19 @@ only a fresh copy made at the explicit host call. Caller links alone never
 enable collection. The existing `coil_wasi_collect_pair_v1` path remains for
 older runners supporting just a direct `return gc_collect()` leaf.
 
+An interpreted program may also have one generator parked at a direct
+yield. Its sole frame must own its homes. At park the interpreter copies
+its registers, homes and scratch into the call that owns the continuation.
+The handoff checks the invocation generation, context and body. The driver
+requires the generator address in the active words and checks the entry,
+parked state and published home view. Both owners together must fit the
+eight-frame and 512-word bounds. The snapshot expires before resume, close
+or abandonment. A finished generator must have no continuation or home view.
+The counted cleanup registration can remain armed throughout.
+
 Mixed packages, unaccounted caller links, recursive re-entry to main, excessive
 depth or word count, and missing publications retain everything. Automatic
-safepoints and parked continuations have no publication through this protocol.
+safepoints, compiled continuations and task waits have no publication through this protocol.
 No archive metadata or standalone browser imports change.
 
 Stack coverage also requires a supported register spill and a known OS

@@ -6,8 +6,7 @@ use crate::Body;
 use machine::native::{self as rt, NativeCtx};
 use std::cell::RefCell;
 
-pub(crate) const FRAMES: usize = 8;
-pub(crate) const WORDS: usize = 512;
+pub(crate) use machine::conservative::wasi::{FRAMES, WORDS};
 
 struct Link {
     ctx: usize,
@@ -153,6 +152,6 @@ pub unsafe extern "C" fn coil_wasi_collect_chain_v1(
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi compiled chain frames={frames} words={}", words.len());
         }
-        machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, invoke)
+        machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &words, None, invoke)
     }
 }

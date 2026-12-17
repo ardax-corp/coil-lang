@@ -181,6 +181,28 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
             }
             let parked = Box::into_raw(state);
             (*ctx).parked = parked.cast();
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            if (*ctx).park_kind == rt::PARK_YIELD && machine::conservative::on() {
+                let a = &(*parked).act;
+                if let [frame] = a.frames.as_slice()
+                    && (*ctx).calls == 0 && (*ctx).resume.is_null()
+                    && (*ctx).pads.as_ref().is_some_and(Vec::is_empty)
+                    && frame.body as u64 == (*ctx).entry_data && frame.base == 0 && frame.homes.is_null()
+                    && a.callee.is_none() && !a.rerun && !a.rerun_op && a.send.is_none()
+                    && a.locals.is_empty() && !crate::debug::active()
+                {
+                    let body = &*frame.body;
+                    let f = &body.mir;
+                    let op = f.blocks.get(frame.block as usize).and_then(|b| b.insts.get(frame.ip as usize));
+                    if matches!(op, Some(MirInst::Yield { from: false, .. }))
+                        && a.regs.len() == f.types.len() + f.homes.len()
+                        // The active collector checks the entire program.
+                        && body.native.is_none()
+                    {
+                        machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch);
+                    }
+                }
+            }
             if (*ctx).park_kind == rt::PARK_WAIT {
                 // A wait yields no word. Bind the view to this exact state
                 // so a wrapping activation cannot publish its callee's map.
@@ -384,7 +406,7 @@ unsafe fn collect_wasi(
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi compiled {route} words={n}");
         }
-        machine::conservative::wasi::publish(ctx, e.data, std::slice::from_raw_parts(words, n), invoke)
+        machine::conservative::wasi::publish(ctx, e.data, std::slice::from_raw_parts(words, n), None, invoke)
     }
 }
 
@@ -1303,7 +1325,7 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
                     // SAFETY: the activation owns all registers and homes.
                     // No arguments or external pads. Pair results have been
                     // stored in regs. The driver verifies the outer entry.
-                    machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &(*act).regs, invoke)
+                    machine::conservative::wasi::publish(ctx, (*ctx).entry_data as usize, &(*act).regs, Some((*act).frames.len()), invoke)
                 } else {
                     invoke()
                 };

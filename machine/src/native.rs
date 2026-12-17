@@ -1258,6 +1258,8 @@ pub(crate) const RESUME_MISSING: u64 = 5;
 /// an engine that keeps them there (the interpreter): what a fiber is where
 /// the stack can be switched.
 pub(crate) struct ParkedCall {
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    roots: Option<Box<crate::conservative::wasi::YieldRoots>>,
     entry: NativeEntry,
     /// Why it parked (`PARK_*`).
     pub(crate) kind: u64,
@@ -1291,6 +1293,16 @@ impl ParkedCall {
         (self.kind == PARK_WAIT).then_some(self.state as usize)
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn append_yield(&self, entry: &NativeEntry, view: (u64, u64), words: &mut Vec<u64>) -> Option<()> {
+        if self.kind != PARK_YIELD || !self.entry.generator || self.entry.pc != entry.pc
+            || self.entry.data != entry.data || view.0 == 0
+        {
+            return None;
+        }
+        self.roots.as_ref()?.append(entry.data, self.state as usize, view, words)
+    }
+
     /// Only the outermost MIR condition wait can attest to a live set.
     pub(crate) fn certifies_wait(&self) -> bool {
         self.kind == PARK_WAIT && self.homes.base > GEN_FRAME_EMPTY && self.homes.mask != 0
@@ -1319,6 +1331,8 @@ impl ParkedCall {
     /// Go on, in the way `how` says (`RESUME_*`) with `word`.
     pub(crate) fn resume(mut self, word: u64, how: u64, env: &NativeEnv) -> NativeOutcome {
         let entry = self.entry;
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        drop(self.roots.take());
         let state = std::mem::replace(&mut self.state, std::ptr::null_mut());
         run_call(&entry, &[], Some((state, word, how)), env)
     }
@@ -1326,6 +1340,8 @@ impl ParkedCall {
 
 impl Drop for ParkedCall {
     fn drop(&mut self) {
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        drop(self.roots.take());
         if !self.state.is_null() {
             // SAFETY: it never runs again.
             unsafe { (self.free)(self.state) };
@@ -1404,7 +1420,18 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
     let cancel = crate::thread::CallGuard::enter(&raw mut ctx.stack_limit);
     // SAFETY: the backend compiled `entry` for exactly `arity` argument
     // words, which `args` holds; `ctx` outlives the call.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     let out = unsafe { (entry.entry)(&mut ctx, args.as_ptr()) };
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    let (out, roots) = {
+        let ptr = &raw mut ctx;
+        let invoke = || unsafe { (entry.entry)(ptr, args.as_ptr()) };
+        if entry.generator && crate::conservative::on() {
+            crate::conservative::wasi::receive(ptr, entry.data, invoke)
+        } else {
+            (invoke(), None)
+        }
+    };
     drop(cancel);
     if !ctx.parked.is_null() {
         let Some(free) = ctx.park_free else {
@@ -1417,7 +1444,11 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
             }
             ctx.park_word = 0;
         }
-        let call = ParkedCall { entry: *entry, kind: ctx.park_kind, state: ctx.parked, free, homes };
+        let call = ParkedCall {
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            roots,
+            entry: *entry, kind: ctx.park_kind, state: ctx.parked, free, homes,
+        };
         return NativeOutcome::Parked(call, ctx.park_word);
     }
     match ctx.bail {

@@ -67,6 +67,32 @@ for mode in interp compiled; do
   [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 3 ]]
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == '23 23 11 11 0 31' ]]
   echo "ok   caller ($mode)"
+  # The direct MIR yield publishes a fresh snapshot on each park.
+  # Compiled park records remain opaque, including at the final call.
+  out="yield.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_yield_roots.coil" 2> "$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  retained=$'0 11 23\n0 11 42 27\n53 0 11 42'
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  if [[ $mode == compiled ]]; then
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+    [[ $actual == "$retained" ]]
+    [[ $(grep -c '^coil roots: wasi compiled main words=' "$out.trace") == 3 ]]
+    [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
+  else
+    [[ $actual == $'1 11 0\n1 11 42 0\n53 1 0 0' ]]
+    [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 3 ]]
+    [[ $(awk '/^coil roots: wasi yield / {print $5}' "$out.trace") == $'generation=1\ngeneration=2' ]]
+    # Only the active frame fits. Both parks must retain everything.
+    total=$(awk '/^coil roots: wasi yield / {split($7,a,"="); print a[2]; exit}' "$out.trace")
+    [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm") == $'0 11 23\n0 11 42 27\n53 1 0 0' ]]
+  fi
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == "$retained" ]]
+  echo "ok   yield ($mode)"
+
 
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.

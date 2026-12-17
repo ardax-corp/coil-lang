@@ -412,10 +412,76 @@ pub mod wasi {
     use crate::native::NativeCtx;
     use std::cell::Cell;
 
+    /// Shared limits for active chains and for an active chain plus a yield.
+    pub const FRAMES: usize = 8;
+    pub const WORDS: usize = 512;
+
     struct Snapshot {
         ctx: *mut NativeCtx,
         body: usize,
         words: Vec<u64>,
+        interpreted_frames: Option<usize>,
+    }
+
+    // A scoped handoff from the interpreter to run_call. The generation
+    // belongs to exactly one invocation, even when resume reuses addresses.
+    pub(crate) struct YieldRoots {
+        generation: u64,
+        ctx: usize,
+        body: usize,
+        state: usize,
+        homes: (u64, u64),
+        words: Vec<u64>,
+    }
+
+    thread_local! {
+        static NEXT: Cell<u64> = const { Cell::new(0) };
+        static OFFER: Cell<Option<YieldRoots>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn receive(ctx: *mut NativeCtx, body: usize, invoke: impl FnOnce() -> u64) -> (u64, Option<Box<YieldRoots>>) {
+        let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), None) };
+        NEXT.set(generation);
+        let outer = OFFER.replace(Some(YieldRoots {
+            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), words: Vec::new(),
+        }));
+        // Native entries cannot unwind through their extern C boundary.
+        let out = invoke();
+        let roots = OFFER.replace(outer).filter(|r| r.generation == generation && r.state != 0);
+        (out, roots.map(Box::new))
+    }
+
+    /// # Safety
+    /// Only the sole, direct interpreted yield may offer its complete
+    /// immutable state here, immediately before returning to run_call.
+    pub unsafe fn offer(ctx: &NativeCtx, regs: &[u64], scratch: &[u64]) {
+        let Some(mut r) = OFFER.take() else { return };
+        if r.ctx != std::ptr::from_ref(ctx) as usize || r.body != ctx.entry_data as usize
+            || r.state != 0 || regs.len().saturating_add(scratch.len()) > WORDS
+        {
+            return;
+        }
+        r.state = ctx.parked as usize;
+        r.homes = (ctx.gen_homes, ctx.gen_mask);
+        r.words.reserve_exact(regs.len() + scratch.len());
+        r.words.extend_from_slice(regs);
+        r.words.extend_from_slice(scratch);
+        OFFER.set(Some(r));
+    }
+
+    impl YieldRoots {
+        pub(crate) fn append(&self, body: usize, state: usize, view: (u64, u64), words: &mut Vec<u64>) -> Option<()> {
+            if self.body != body || self.state != state || state == 0 || self.homes != view
+                || words.len().checked_add(self.words.len())? > crate::roots::limit().min(WORDS)
+            {
+                return None;
+            }
+            words.extend_from_slice(&self.words);
+            if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                eprintln!("coil roots: wasi yield generation={} words={} total={}", self.generation, self.words.len(), words.len());
+            }
+            Some(())
+        }
     }
 
     thread_local! {
@@ -428,19 +494,20 @@ pub mod wasi {
     }
 
     /// # Safety
-    /// The sole activation must publish all registers and
-    /// homes of every frame. Invoke only the matching gc_collect here.
-    pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], invoke: impl FnOnce() -> u64) -> u64 {
+    /// Publish every active register and home. Only the interpreter may
+    /// supply a frame count, after proving the entire program interpreted.
+    /// Invoke only the matching gc_collect here.
+    pub unsafe fn publish(ctx: *mut NativeCtx, body: usize, regs: &[u64], interpreted_frames: Option<usize>, invoke: impl FnOnce() -> u64) -> u64 {
         let _clear = Clear;
         if ACTIVE.take().is_none() && regs.len() <= crate::roots::limit() {
-            ACTIVE.set(Some(Snapshot { ctx, body, words: regs.to_vec() }));
+            ACTIVE.set(Some(Snapshot { ctx, body, interpreted_frames, words: regs.to_vec() }));
         }
         invoke()
     }
 
-    pub(crate) fn take(ctx: *mut NativeCtx, body: usize) -> Option<Vec<u64>> {
+    pub(crate) fn take(ctx: *mut NativeCtx, body: usize) -> Option<(Vec<u64>, Option<usize>)> {
         let snap = ACTIVE.take()?;
-        (snap.ctx == ctx && snap.body == body).then_some(snap.words)
+        (snap.ctx == ctx && snap.body == body).then_some((snap.words, snap.interpreted_frames))
     }
 }
 
