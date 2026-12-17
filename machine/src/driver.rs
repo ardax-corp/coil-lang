@@ -1132,15 +1132,20 @@ impl<'a> Driver<'a> {
     unsafe fn host_collect(raw: *mut c_void, ctx: *mut NativeCtx) {
         // SAFETY: native code passes back the driver it was given.
         let d = unsafe { Self::from_raw(raw) };
-        // An extra compiled back-edge poll cannot service a task release
-        // before the root census. Leave the normal safepoint armed.
+        // A task release or pending drop can reenter before tracing.
+        // Discard the publication first. An extra compiled poll must
+        // leave that work armed for the existing ordinary safepoint.
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         if (d.rt.sched.is_some() || !d.parked_tasks.is_empty())
-            && crate::conservative::wasi::compiled_poll(ctx)
+            && (d.rt.task_coros_released() || d.rt.heap.drops_due()
+                || d.rt.heap.get().slab_remote_frees_due() || crate::memory::orphans_due())
         {
-            // SAFETY: this is the live context supplied to host_collect.
-            unsafe { (*ctx).gc_due = 1 };
-            return;
+            let poll = crate::conservative::wasi::withdraw_pressure(ctx);
+            if poll == Some(crate::conservative::wasi::Pressure::Compiled) {
+                // SAFETY: this is the live context supplied to host_collect.
+                unsafe { (*ctx).gc_due = 1 };
+                return;
+            }
         }
         crate::conservative::from_here(|| d.rooted(ctx, crate::collect::safepoint));
         // Native code charges no fuel, so a heap over its cap stops it here.
@@ -1910,6 +1915,27 @@ impl Driver<'_> {
         unreachable!("no fibers: a task parks")
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn wasi_no_close_edges(&self) -> Option<()> {
+        let rt = &self.rt;
+        // A sweep can decrement counted edges even when a conservative
+        // word keeps their target marked. Never let that schedule a
+        // generator close. Check the same ownership relation used by
+        // reclaim_batch, including indirect paths through other owners.
+        let mut children = Vec::new();
+        for o in rt.heap.objects() {
+            children.clear();
+            rt.heap.rc_children(o, &mut children);
+            if children.iter().any(|child| matches!(child, crate::memory::Object::Coroutine(_))) {
+                if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                    eprintln!("coil roots: wasi retained coroutine edge");
+                }
+                return None;
+            }
+        }
+        Some(())
+    }
+
     // The scheduler owns the task handle. The ordinary root snapshot
     // enumerates it separately. Match the sole blocked record against
     // its queue, parked activation and a complete heap coroutine census.
@@ -2506,15 +2532,22 @@ impl GcHost for Driver<'_> {
             return None;
         }
         // Automatic tracing accepts only an ordinary threshold poll.
-        // Exclude scheduler work and cap enforcement.
+        // Never conflate this with cap enforcement.
         if pressure && (rt.heap.memory() != common::MemoryStrategy::MarkSweep
             || !rt.heap.auto_cycles() || !rt.heap.cycles_due() || rt.heap.over_byte_cap()
-            || rt.sched.is_some() || !self.parked_tasks.is_empty())
+            || rt.gc_in_progress || rt.task_coros_released())
         {
             return None;
         }
         if rt.sched.is_some() || !self.parked_tasks.is_empty() {
-            self.wasi_condition(frames?, &mut words)?;
+            let active = frames?;
+            self.wasi_condition(active, &mut words)?;
+            if pressure {
+                self.wasi_no_close_edges()?;
+                if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+                    eprintln!("coil roots: wasi blocked pressure frames={active} total={}", words.len());
+                }
+            }
             return Some(words);
         }
         // Never run a close to obtain a snapshot or treat a counted
@@ -2550,22 +2583,8 @@ impl GcHost for Driver<'_> {
             return None;
         }
         if pressure && (rt.closeables || set.len != 0) {
-            // A sweep can decrement counted edges even when a conservative
-            // word keeps their target marked. Never let that schedule a
-            // generator close. Check the same ownership relation used by
-            // reclaim_batch, including indirect paths through other owners.
             if set.len == 0 { return None }
-            let mut children = Vec::new();
-            for o in rt.heap.objects() {
-                children.clear();
-                rt.heap.rc_children(o, &mut children);
-                if children.iter().any(|child| matches!(child, crate::memory::Object::Coroutine(_))) {
-                    if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
-                        eprintln!("coil roots: wasi retained coroutine edge");
-                    }
-                    return None;
-                }
-            }
+            self.wasi_no_close_edges()?;
         }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());

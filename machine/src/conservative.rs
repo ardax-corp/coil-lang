@@ -548,13 +548,13 @@ pub mod wasi {
         install(ctx, body, regs, scratch, Some(frames), Some(trigger))
     }
 
-    // Extra compiled polls must not run scheduler cleanup. Inspect only
-    // the trigger here. The driver still consumes the snapshot exactly once.
-    pub(crate) fn compiled_poll(ctx: *mut NativeCtx) -> bool {
-        let snap = ACTIVE.take();
-        let matched = snap.as_ref().is_some_and(|s| s.ctx == ctx && s.trigger == Some(Pressure::Compiled));
-        ACTIVE.set(snap);
-        matched
+    // A scheduled poll cannot span cleanup. Withdraw the matching
+    // publication before running an ordinary interpreter safepoint.
+    pub(crate) fn withdraw_pressure(ctx: *mut NativeCtx) -> Option<Pressure> {
+        let snap = ACTIVE.take()?;
+        if snap.ctx == ctx && snap.trigger.is_some() { return snap.trigger }
+        ACTIVE.set(Some(snap));
+        None
     }
 
     pub(crate) fn take(ctx: *mut NativeCtx, body: usize, pressure: bool) -> Option<(Vec<u64>, Option<usize>, Option<Pressure>)> {
