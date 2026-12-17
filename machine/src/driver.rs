@@ -78,7 +78,7 @@ enum TaskResume {
 }
 
 #[cfg(not(target_family = "wasm"))]
-type TaskCoro = corosensei::Coroutine<TaskResume, (), (), crate::stacks::FiberStack>;
+type TaskCoro = corosensei::Coroutine<TaskResume, u64, (), crate::stacks::FiberStack>;
 
 /// A child task's fiber.
 #[cfg(not(target_family = "wasm"))]
@@ -88,6 +88,9 @@ struct TaskFiber {
     /// Its stack's base (highest address), for the tracing collector's
     /// scan ([`crate::conservative`]).
     stack_base: usize,
+    /// Borrowed from the stopped JIT call. Only readable while the
+    /// scheduler grants permission. Never used for generator close.
+    wait: Option<WaitHomes>,
     /// The lowest address native code on it may use.
     stack_limit: usize,
     /// Its yielder, once it started.
@@ -99,6 +102,99 @@ struct TaskFiber {
     arg_roots: Vec<Value>,
     depth: usize,
     gen_running: Vec<Value>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct WaitHomes {
+    base: std::ptr::NonNull<u64>,
+    mask: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl TaskFiber {
+    /// Read only the linked record yielded by this task, after switching
+    /// away from its stack. A nested generator has a different stack.
+    ///
+    /// # Safety
+    /// A nonzero record must be the live NativeCtx::calls head of the
+    /// suspended host invocation. Its stack remains owned by this fiber.
+    unsafe fn wait_homes(&self, record: u64, code: &NativeCode, pc: usize) -> Option<WaitHomes> {
+        let fits = |base: u64, bytes: usize| {
+            let Ok(base) = usize::try_from(base) else { return false };
+            base.is_multiple_of(8) && base >= self.stack_limit
+                && base.checked_add(bytes).is_some_and(|end| end <= self.stack_base)
+        };
+        if !fits(record, 16) || self.depth != 0 || !self.gen_running.is_empty()
+            || !self.arg_roots.is_empty() || !matches!(self.native_roots.as_slice(), [(_, 0)])
+        {
+            return None;
+        }
+        let p = record as *const u64;
+        // SAFETY: all call records contain these two words.
+        let (prev, site) = unsafe { (*p, *p.add(1)) };
+        if prev != 0 || site & !u64::from(u32::MAX) != crate::native::WAIT_SITE_TAG
+            || !fits(record, 32) || code.site(site as u32)?.body_id as usize != pc
+        {
+            return None;
+        }
+        // SAFETY: only the JIT's tagged wait has these two extra words.
+        let (base, mask) = unsafe { (*p.add(2), *p.add(3)) };
+        let words = (u64::BITS - mask.leading_zeros()) as usize;
+        if words == 0 || !fits(base, words * 8) {
+            return None;
+        }
+        Some(WaitHomes { base: std::ptr::NonNull::new(base as *mut u64)?, mask })
+    }
+
+    fn visit_wait(&self, mut visit: impl FnMut(u64)) {
+        let Some(wait) = &self.wait else { return };
+        let mut mask = wait.mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            // SAFETY: the JIT checked each live home, wait_homes checked
+            // its range and the fiber cannot resume during a root walk.
+            visit(unsafe { *wait.base.as_ptr().add(i) });
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn direct_wait_record_preserves_the_site_and_bounds_the_borrow() {
+    let code = NativeCode::new(Vec::new(), vec![
+        crate::native::NativeSite { body_id: 12, loc: common::DebugLoc::unknown() },
+    ]);
+    let mut ctx = NativeCtx::new(0);
+    // One live call record followed by three homes. Only the outer
+    // two homes belong to the stopped operation.
+    let mut stack = [0u64, crate::native::WAIT_SITE_TAG, 0, 5, 11, 22, 33];
+    stack[2] = stack[4..].as_ptr() as u64;
+    let start = stack.as_ptr() as usize;
+    ctx.calls = start as u64;
+    assert_eq!(ctx.call_sites(), [0]);
+    let mut fiber = TaskFiber {
+        coro: None, wait: None, stack_base: start + std::mem::size_of_val(&stack), stack_limit: start,
+        yielder: std::ptr::null(), native_roots: vec![(&raw mut ctx, 0)],
+        arg_roots: vec![], depth: 0, gen_running: vec![],
+    };
+    // SAFETY: the call record and homes above remain live throughout.
+    let read = |f: &TaskFiber, ctx: &NativeCtx, pc| unsafe { f.wait_homes(ctx.calls, &code, pc) };
+    fiber.wait = read(&fiber, &ctx, 12);
+    let mut words = Vec::new();
+    fiber.visit_wait(|w| words.push(w));
+    assert_eq!(words, [11, 33]);
+    fiber.wait = None;
+    assert!(read(&fiber, &ctx, 13).is_none());
+    fiber.stack_base -= 8;
+    assert!(read(&fiber, &ctx, 12).is_none());
+    // A normal two-word call has the same backtrace but grants no view.
+    let legacy = [0u64, 0];
+    ctx.calls = legacy.as_ptr() as u64;
+    fiber.stack_limit = ctx.calls as usize;
+    fiber.stack_base = fiber.stack_limit + 16;
+    assert_eq!(ctx.call_sites(), [0]);
+    assert!(read(&fiber, &ctx, 12).is_none());
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1627,7 +1723,8 @@ impl Driver<'_> {
         let out = if current == ROOT || nested {
             Some(self.run_tasks(current))
         } else {
-            self.fiber_wait()
+            let direct = result_slot && matches!(block, Some(crate::task::Block::Cond(_)));
+            self.fiber_wait(direct.then_some(ctx))
         };
         self.rt.native_roots.pop();
         out
@@ -1635,13 +1732,13 @@ impl Driver<'_> {
 
     /// Switch from the running task's fiber to the root's; its wake.
     #[cfg(target_family = "wasm")]
-    fn fiber_wait(&mut self) -> Option<Value> {
+    fn fiber_wait(&mut self, _: Option<*mut NativeCtx>) -> Option<Value> {
         unreachable!("no fibers: a task parks")
     }
 
     /// Switch from the running task's fiber to the root's; its wake.
     #[cfg(not(target_family = "wasm"))]
-    fn fiber_wait(&mut self) -> Option<Value> {
+    fn fiber_wait(&mut self, condition: Option<*mut NativeCtx>) -> Option<Value> {
         {
             // The wait may be inside a generator's fiber, which stays
             // where it is: the stack bounds and yielder it runs with come
@@ -1649,11 +1746,23 @@ impl Driver<'_> {
             let limit = crate::stacks::FIBER_STACK_LIMIT.get();
             let gen_yielder = crate::native::GEN_YIELDER.get();
             let closing = crate::native::GEN_CLOSING.get();
-            let y = TASK_YIELDER.get().cast::<corosensei::Yielder<TaskResume, ()>>();
+            let y = TASK_YIELDER.get().cast::<corosensei::Yielder<TaskResume, u64>>();
+            // SAFETY: suspend is inside this context's live host call.
+            // Only a machine-code task entry can lend its own record.
+            let record = if let Some(ctx) = condition
+                && gen_yielder.is_null() && self.pads_running == 0
+                && self.rt.heap.memory() == common::MemoryStrategy::Counting
+                && let Some(c) = (unsafe { ctx.as_ref() })
+                && c.entry_data == 0 && std::ptr::eq(c.code, Arc::as_ptr(&self.program.native))
+            {
+                c.calls
+            } else {
+                0
+            };
             crate::stacks::fiber_switch_fence(std::ptr::from_mut(self));
             let inner = crate::conservative::suspend_task();
             // SAFETY: set by the running task fiber's body.
-            let resumed = unsafe { (*y).suspend(()) };
+            let resumed = unsafe { (*y).suspend(record) };
             crate::conservative::resume_task(inner);
             crate::stacks::FIBER_STACK_LIMIT.set(limit);
             crate::native::GEN_YIELDER.set(gen_yielder);
@@ -1852,7 +1961,7 @@ impl Driver<'_> {
             let out = crate::native::call(&entry, &words, &env);
             d.task_body_done(out);
         });
-        Some(Box::new(TaskFiber { coro: Some(coro), stack_limit, stack_base, yielder: std::ptr::null(), native_roots: Vec::new(), arg_roots: Vec::new(), depth: 0, gen_running: Vec::new() }))
+        Some(Box::new(TaskFiber { coro: Some(coro), stack_limit, stack_base, wait: None, yielder: std::ptr::null(), native_roots: Vec::new(), arg_roots: Vec::new(), depth: 0, gen_running: Vec::new() }))
     }
 
     /// A task body's outcome, on its fiber: what it frees, or its panic
@@ -1877,6 +1986,7 @@ impl Driver<'_> {
         // SAFETY: the box stays in the map while it runs; only this loop
         // removes fibers.
         let f = unsafe { &mut *f };
+        f.wait = None;
         self.swap_roots(f);
         let saved_limit = crate::stacks::FIBER_STACK_LIMIT.replace(f.stack_limit);
         let saved_gen = crate::native::GEN_YIELDER.get();
@@ -1891,7 +2001,26 @@ impl Driver<'_> {
         crate::stacks::FIBER_STACK_LIMIT.set(saved_limit);
         self.swap_roots(f);
         match out {
-            corosensei::CoroutineResult::Yield(()) => false,
+            corosensei::CoroutineResult::Yield(record) => {
+                if record != 0 && let Some(s) = self.rt.sched.as_mut()
+                    && let Some(rec) = s.tasks.get_mut(&id)
+                    && matches!(rec.block, Some(crate::task::Block::Cond(_)))
+                    && let Some(coro) = rec.coro
+                {
+                    // SAFETY: fiber_wait yielded its linked head. The fiber
+                    // is suspended until the next resume or teardown.
+                    f.wait = unsafe { f.wait_homes(record, &self.program.native, coro.as_ref().resume_ip) };
+                    if f.wait.is_some() {
+                        let mut local = true;
+                        f.visit_wait(|addr| local &= self.rt.heap.owns_slot(addr));
+                        rec.publish_wait(local);
+                        if !rec.wait_published {
+                            f.wait = None;
+                        }
+                    }
+                }
+                false
+            }
             corosensei::CoroutineResult::Return(()) => {
                 crate::conservative::forget(base);
                 let mut f = self.tasks.remove(&id).expect("a task fiber");
@@ -1918,9 +2047,12 @@ impl Driver<'_> {
 
 impl Drop for Driver<'_> {
     fn drop(&mut self) {
-        // Revoke before dropping any heap-parked activation on teardown.
-        if !self.parked_tasks.is_empty() && let Some(s) = self.rt.sched.as_mut() {
-            for id in self.parked_tasks.keys() {
+        // Revoke both kinds of borrowed view before releasing storage.
+        if let Some(s) = self.rt.sched.as_mut() {
+            let ids = self.parked_tasks.keys();
+            #[cfg(not(target_family = "wasm"))]
+            let ids = ids.chain(self.tasks.keys());
+            for id in ids {
                 if let Some(rec) = s.tasks.get_mut(id) {
                     rec.wait_published = false;
                 }
@@ -1964,7 +2096,12 @@ impl GcHost for Driver<'_> {
         // The task side not running: its argument roots. Frames, running
         // or parked, own counts for what they hold.
         #[cfg(not(target_family = "wasm"))]
-        for f in self.tasks.values() {
+        for (id, f) in &self.tasks {
+            if f.wait.is_some() && self.rt.sched.as_ref().and_then(|s| s.tasks.get(id))
+                .is_some_and(|r| r.wait_published && r.state == crate::task::TaskState::Blocked)
+            {
+                f.visit_wait(|addr| visit(HostRoot(addr, RootKind::Pinned)));
+            }
             for v in f.arg_roots.iter().chain(&f.gen_running) {
                 visit(HostRoot(v.heap_addr(), RootKind::Ambiguous));
             }
