@@ -420,7 +420,7 @@ impl Heap {
         // Map compaction publishes replacement vectors through ordinary
         // pointer fields. The instance and both words stay live through
         // this store. Only replace existing live local backing vectors.
-        // Initialization and unproven words keep the original path.
+        // Initialization and other shapes use the general word transfer.
         #[cfg(feature = "map-route-check")]
         let watch = inst.as_ref().slot_len() == 3 && slot > 0 && old.heap_addr() & !1 != 0;
         if kind == common::WORD_POINTER && old.heap_addr() & !1 != 0 && self.rc_frees() && !self.counting.resources_only
@@ -438,11 +438,10 @@ impl Heap {
         }
         #[cfg(feature = "map-route-check")]
         if watch {
-            eprintln!("map-field host {slot}");
+            eprintln!("map-field generic {slot}");
         }
         inst.as_mut().set_slot(slot, value);
-        self.rc_inc_word(value, kind);
-        self.rc_dec_word(old, kind);
+        self.rc_commit_word(Some(old), value, kind);
     }
 
     /// [`Self::rc_set_instance_slot`] for a class row with a tagged slot: a
@@ -883,19 +882,29 @@ impl Heap {
     /// its payload, which can alias the payload of another box.
     #[inline]
     pub(crate) fn rc_commit_element(&self, old: Option<Value>, new: Value, kind: u8) {
+        let _actions = self.rc_commit_word(old, new, kind);
+        #[cfg(feature = "push-route-check")]
+        eprintln!("index-owner coil committed {_actions}");
+    }
+
+    /// A committed field or element borrows its incoming word. No callback
+    /// or safepoint intervenes between publication and this accounting.
+    /// The host resolves kinds and certifies identity. Coil selects the
+    /// edge changes, including no change for a live local alias.
+    #[inline]
+    fn rc_commit_word(&self, old: Option<Value>, new: Value, kind: u8) -> u8 {
         let incoming = self.rc_object_of_kind(new, kind);
         let outgoing = old.and_then(|v| self.rc_object_of_kind(v, kind));
         let carry = matches!((outgoing, incoming), (Some(a), Some(b))
             if a.addr() == b.addr() && TaggedTransfer::local(self, a));
         let actions = TaggedTransfer::actions(outgoing, incoming, carry);
-        #[cfg(feature = "push-route-check")]
-        eprintln!("index-owner coil committed {actions}");
         if actions & 1 != 0 && let Some(o) = incoming {
             self.rc_inc_obj(o);
         }
         if actions & 2 != 0 && let Some(o) = outgoing {
             self.rc_dec_pending(o);
         }
+        actions
     }
 
     /// A heap word `v` of kind `kind` was overwritten or its holder died:
@@ -2682,6 +2691,41 @@ mod tests {
         heap.rc_drop(dst);
         assert_eq!(s.rc_count(), 1);
         heap.rc_drop(word);
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn ordinary_fields_keep_aliases_and_retire_only_the_last_edge() {
+        use common::{WORD_POINTER, WORD_SCALAR, WORD_UNKNOWN};
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let kinds = vec![WORD_POINTER, WORD_UNKNOWN, WORD_SCALAR];
+        heap.set_class_word_kinds(vec![Box::default(), Box::default(), kinds.into()].into());
+        let (holder, mut field) = heap.alloc(ObjInstance::with_slots(1, vec![Value::default(); 3]), Object::Instance);
+        holder.rc_inc();
+        let (a, _) = heap.alloc(ObjString::from("first"), Object::String);
+        let (b, _) = heap.alloc(ObjString::from("next"), Object::String);
+        let first = Value::from(a.addr());
+        let alias = Value::from(a.addr() | 1);
+        let next = Value::from(b.addr());
+        heap.rc_set_instance_slot(&mut field, 2, first);
+        assert_eq!(a.rc_count(), 0, "a scalar never acquires an edge");
+        heap.rc_set_instance_slot(&mut field, 0, first);
+        heap.rc_set_instance_slot(&mut field, 0, alias);
+        assert_eq!(field.as_ref().slots()[0], alias);
+        assert_eq!(a.rc_count(), 1);
+        heap.rc_set_instance_slot(&mut field, 1, alias);
+        assert_eq!(a.rc_count(), 2);
+        heap.rc_set_instance_slot(&mut field, 0, next);
+        assert_eq!((a.rc_count(), b.rc_count()), (1, 1));
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_set_instance_slot(&mut field, 1, Value::from(17u64));
+        assert_eq!(*heap.counting.pending.borrow(), [a.addr()]);
+        assert_eq!(heap.rc_release_pending(), 1);
+        heap.rc_set_instance_slot(&mut field, 0, Value::default());
+        assert_eq!(*heap.counting.pending.borrow(), [b.addr()]);
+        assert_eq!(heap.rc_release_pending(), 1);
+        heap.rc_drop(Value::from(holder.addr()));
         assert_eq!(heap.live_object_count(), 0);
     }
 

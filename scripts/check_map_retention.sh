@@ -26,7 +26,7 @@ check() {
             if ($0 == "map-field coil 1 true true" || $0 == "map-inline coil 1") keys++
             if ($0 == "map-field coil 2 true true" || $0 == "map-inline coil 2") vals++
             if ($1 == "map-inline") inlined++
-            if ($2 == "host") host++
+            if ($2 == "host" || ($1 == "map-field" && $2 == "generic")) host++
         }
         END {
             printf "%s removes=%d compact=%d held=%d plain=%d keys=%d vals=%d inline=%d host=%d\n",

@@ -279,6 +279,14 @@ edge before the caller discharges its own owner. Generic lookups, packed
 storage, allocation, tag checks and shared counts retain their existing
 host contracts.
 
+An ordinary instance field uses the same folded Coil transfer as a
+committed vector word. The field kind comes from the class or its packed
+slot metadata. Scalars have no edges. A live local owner can carry across
+a change to its niche bit. Otherwise the helper acquires the new edge
+before retiring the old one through the existing pending queue. It
+borrows the incoming word and never consumes a frame owner. The dedicated
+map compaction transfer and tag-dependent multi-slot walk remain separate.
+
 For a generic append, the helper checks storage after the write. A
 packed byte has no child. A write can widen that storage to words, so
 the helper resolves an untyped word through the live slot lookup before
