@@ -10,6 +10,8 @@ pub(crate) mod collector;
 pub(super) mod cycles;
 pub(super) mod rc;
 mod slots;
+#[cfg(not(target_arch = "wasm32"))]
+mod spill;
 
 use super::Object;
 

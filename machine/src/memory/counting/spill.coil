@@ -1,0 +1,25 @@
+// Private bootstrap entry. No addresses or owner handles cross this call.
+use prelude::num::{wrapping_add, wrapping_sub};
+
+#[no_alloc]
+fn spill_plan(int width, int kinds) -> int {
+    if width < 5 || width > 8 || (kinds >> (width << 1)) != 0 {
+        return 0;
+    }
+    // Pop low nibble first. Release the buffer (F), then its slot (E).
+    let plan = 0xef;
+    let i = width;
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        let kind = (kinds >> (i << 1)) & 3;
+        if kind == 0 {
+            return 0;
+        }
+        if kind == 2 {
+            plan = (plan << 4) | wrapping_add(i, 1);
+        }
+    }
+    return plan;
+}
+
+fn main() {}
