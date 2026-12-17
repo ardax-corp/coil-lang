@@ -169,3 +169,47 @@ test("a direct helper and its caller release both owners on return and cancellat
     assert!(blocked && queued && resumed && cancelling);
     assert!(cancelled == 2 && closed == 0 && drops == 22 && released == 4 && value == 0);
 }
+
+#[inline(never)]
+fn wait_middle(int key) -> int {
+    let middle = new Token(100);
+    let n = wait_inside(key);
+    return n + middle.id;
+}
+
+gen fn wait_chain(int key) -> coroutine<unit, unit, int> {
+    let left = new Token(1);
+    let right = new Token(1000);
+    let n = wait_middle(key);
+    value = n + left.id + right.id;
+    return 0;
+}
+
+test("three waiting frames keep four owners through wake and scope cancellation") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let a = task_cond_new();
+    let b = task_cond_new();
+    let first = task_spawn(s, wait_chain(a));
+    let second = task_spawn(s, wait_chain(b));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && released == 0 && value == 0;
+    task_cond_notify(a);
+    collect();
+    let queued = drops == 0 && released == 0 && value == 0;
+    let status = task_join(first);
+    collect();
+    let resumed = status == 0 && drops == 1111 && released == 4 && value == 1111;
+    value = 0;
+    task_cancel(second);
+    collect();
+    let cancelling = drops == 1111 && released == 4 && value == 0;
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && queued && resumed && cancelling);
+    assert!(closed == 0 && drops == 2222 && released == 8 && value == 0);
+}
