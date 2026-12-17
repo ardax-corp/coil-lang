@@ -362,6 +362,34 @@ mod tests {
     }
 
     #[test]
+    fn fresh_slots_count_aliases_once_per_occurrence() {
+        let mut heap = Heap::default();
+        heap.set_rc_counting(true);
+        let (item, _) = heap.alloc(crate::memory::ObjString::from("item"), Object::String);
+        let word = Value::from(item.addr());
+        let before = item.rc_count();
+        let mut array = |words| {
+            let mut a = ObjArray::new(words);
+            a.set_elem_kind(common::WORD_POINTER);
+            Value::from(heap.alloc(a, Object::Array).0.addr())
+        };
+        let src = array(vec![word, word, Value::from(0u64), word]);
+        let dst = array(vec![word]);
+        assert_eq!(item.rc_count(), before + 4);
+
+        let lo = Value::from(1i64);
+        let hi = Value::from(4i64);
+        assert_eq!(host_vec_extend_range(&mut heap, &[dst, src, lo, hi]), hi);
+        assert_eq!(item.rc_count(), before + 6);
+        // The caller resumes the scalar loop on self-copy. Neither that
+        // refusal nor an empty copy publishes another slot.
+        assert_eq!(host_vec_extend_range(&mut heap, &[dst, dst, lo, hi]), lo);
+        assert_eq!(host_vec_extend_range(&mut heap, &[dst, src, hi, hi]), hi);
+        assert_eq!(item.rc_count(), before + 6);
+        assert_eq!(heap.array_at(dst.bits()).unwrap().as_ref().len(), 4);
+    }
+
+    #[test]
     fn with_capacity_and_reserve_raise_capacity() {
         let mut heap = Heap::default();
         let v = host_vec_with_capacity(&mut heap, &[Value::from(8i64)]);
