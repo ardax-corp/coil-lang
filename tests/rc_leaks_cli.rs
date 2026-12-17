@@ -195,6 +195,19 @@ fn a_defer_home_releases_the_words_written_to_it() {
     assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
 }
 
+/// Even when the join reports a panic, the worker owes its own
+/// argument counts after the callback and deferred sends have unwound.
+#[test]
+fn panicking_workers_release_their_argument_handles() {
+    for (name, source) in [
+        ("panic_mutex", include_str!("tasks/lock_callbacks_release.coil")),
+        ("panic_sender", include_str!("tasks/thread_worker_panic_runs_defer.coil")),
+    ] {
+        let stderr = run_with_leak_report_flags(name, &[("main.coil", source)], &["test"], &[]);
+        assert!(!stderr.contains("coil rc-leaks"), "{name}: {stderr}");
+    }
+}
+
 /// A coroutine hands its resumer each word it yields, and the one it
 /// returns, with an owner: the resumer's.
 #[test]
