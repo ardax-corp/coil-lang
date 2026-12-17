@@ -6186,7 +6186,9 @@ fn main() {{
         i += 1;
     }}
     if values[0] != 42 || values[128] != 127 {{ panic("bad vector"); }}
-    if churn(128) + churn(129) != 16384 {{ panic("bad list"); }}
+    // Use runtime lengths so an installed comptime host cannot fold
+    // both pure calls away before the nursery hooks run.
+    if churn(values.len() - 1) + churn(values.len()) != 16384 {{ panic("bad list"); }}
 }}
 "#, machine::native::BUMP_FREE_LINK, events.as_mut_ptr() as usize);
     let mut pipeline = Pipeline::new();
