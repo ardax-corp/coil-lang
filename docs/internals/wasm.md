@@ -242,10 +242,10 @@ the interpreter;
   result word. A zero claim skips the call and returns zero. The caller
   retains its frame for panic cleanup, even in tail position. A call that
   could park stays on MIR because resuming it would repeat the claim.
-- **Three-word append.** A packaged runner exporting the typed wide push
-  helper can append a flat `(HeapRef, HeapRef, I64)` lane element. The
-  [handoff notes](reclamation-handoff.md#three-word-vector-append) cover
-  its scratch buffer and the checks for repeated owners.
+- **Three-word append and read.** Packaged runners with the respective
+  typed wide helpers can append or index a flat `(HeapRef, HeapRef, I64)`
+  lane element. The [handoff notes](reclamation-handoff.md#three-word-vector-append)
+  cover scratch buffers, borrowed reads and repeated owners.
 - **Not compiled yet** (they run on the interpreter): generators that
   return two words, results of more than two words, other wide lane
   operations, bodies with no entry id and their callers, and other explicit

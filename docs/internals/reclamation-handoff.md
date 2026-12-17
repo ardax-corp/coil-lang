@@ -356,7 +356,25 @@ one child add two owners to that child. Two distinct children gain one
 each. The test observes their finalizers and checks that an explicit
 panic after both appends runs the armed cleanup exactly once.
 
-Wide index and store, other masks, nested elements, larger elements,
+### Three-word indexed read
+
+The same flat shape can use the runner's typed
+`coil_native_lane_index_wide` export. The caller reserves 32 bytes on
+the 16-byte-aligned shadow stack after checking alignment, subtraction
+and the last byte against linear memory. The first 24 bytes initially
+hold the three masks (3, 0, 0). The helper validates the index and
+backing and writes three borrowed words. On success the caller copies
+them to MIR destinations before releasing scratch. On failure it
+releases scratch before unwinding without reading any result. Only
+explicit MIR operations acquire owners for the borrowed references.
+
+Run `scripts/check_three_word_index.sh <standard-library-source-root>`.
+The compiled fixture requires zero interpreted bodies and a compiled
+marker for each read. The helper observes unchanged owner counts
+for duplicate and distinct children. Reading at length or at −1 must
+run the deferred cleanup and report the bounds error at the read.
+
+Wide stores, other masks, nested elements, larger elements,
 standalone modules and runners without the export retain the interpreter
 path for these wide operations. A wide result still requires separate
 call and return lowering.

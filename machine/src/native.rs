@@ -1941,6 +1941,18 @@ pub unsafe extern "C" fn coil_native_lane_index_wide(ctx: *mut NativeCtx, addr: 
         return match usize::try_from(index).ok().and_then(|i| arr.get_lanes(i)) {
             Some(w) => {
                 write(&mut w.iter().map(|v| v.bits()));
+                // The counts here still belong to the backing and any
+                // other live owners. MIR handles subsequent frame retains.
+                // SAFETY: ctx is live for this helper and these lookups
+                // only read the heap when present.
+                #[cfg(feature = "push-route-check")]
+                if k == 3 && arr.tag_mask() == 3 && nest_lo == 0 && nest_hi == 0
+                    && let Some(heap) = unsafe { (*ctx).heap.as_ref() }
+                    && heap.rc_counting()
+                    && let Some((a, b)) = heap.rc_object(w[0]).zip(heap.rc_object(w[1]))
+                {
+                    eprintln!("three-index {index} {} {}", a.rc_count(), b.rc_count());
+                }
                 1
             }
             None => unsafe {
@@ -2120,6 +2132,7 @@ pub const PUSH_ROUTE_BASE: i64 = 1 << 35;
 pub const INDEX_ROUTE_BASE: i64 = 1 << 36;
 pub const TWIN_ROUTE_BASE: i64 = 1 << 37;
 pub const THREE_PUSH_ROUTE: i64 = 1 << 38;
+pub const THREE_INDEX_ROUTE: i64 = 1 << 39;
 
 /// `SetField` of slot `index` on an instance with slots; return `value`.
 /// Anything else: bail.
@@ -2774,6 +2787,11 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_probe(ctx: *mut NativeCtx, id: u64) -> u64 {
+    #[cfg(feature = "push-route-check")]
+    if id == THREE_INDEX_ROUTE as u64 {
+        eprintln!("wasm-index three");
+        return 0;
+    }
     #[cfg(feature = "push-route-check")]
     if id == THREE_PUSH_ROUTE as u64 {
         eprintln!("wasm-push three");
