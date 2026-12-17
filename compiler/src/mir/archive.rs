@@ -30,6 +30,8 @@ use crate::mir::{
     BlockId, LaneExpr, LaneVal, MirAllocKind, MirBinOp, MirBlock, MirCastKind, MirCmpOp, MirConst, MirCStruct, MirExternSig, MirFfiOp, MirFunc, MirGcKind, MirInst, MirLaneShape, MirTy, MirUnaryOp, NativeBody, Terminator, ValueId, VecExpr, VecLoopKind,
 };
 
+pub mod wait;
+
 const MAGIC: &[u8; 5] = common::MIR_SECTION_MAGIC;
 /// Bump when the layout or the meaning of a body's words changes. A reader
 /// takes this format only: older sections' `kinds` words have one bit per
