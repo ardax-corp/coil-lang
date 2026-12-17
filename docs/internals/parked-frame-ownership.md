@@ -268,6 +268,41 @@ continue to rely on ordinary Counting ownership.
   chain together. An uncovered caller, mixed-engine callee or foreign
   transition keeps the whole chain opaque.
 
+### In-memory direct-wait manifest
+
+`compiler::native_mir::archive::wait::Capture::issue` runs only when
+explicitly requested. It encodes the unchanged section, borrows fresh
+compiler ownership witnesses, and proposes a separate optional manifest.
+The direct variant has no wire discriminant. Its section digest catches
+stale pairings. It cannot authorize a claim. There is no constructor for
+a capture from external bytes.
+
+The first supported body is a single-block coroutine with one scalar
+condition key and a single freshly allocated object with one integer
+field. It reads the field after the wait, writes the scalar to a static
+and returns a scalar coroutine result. Check each observed coroutine
+construction for a key from the condition constructor. Replay the count
+acquisition, optional safepoint alias, cast and stable home store. Require
+a distinct result home after the wait, the original home cleared before
+normal decrement, and the correct unguarded decrements on unwind.
+
+`Capture::decode` decodes the section through the legacy reader, then
+rechecks SSA, dominance, entry label, body ordinal, pc, operation, SSA
+destination, owner and home against the retained witnesses and decoded
+operations. Only a complete match restores the selected proofs. An absent,
+unsupported, stale, partial or inconsistent directory restores none.
+Re-encoding a legacy body cannot manufacture a witness. Tests exercise
+both signal and cancellation with collection while stopped.
+
+Before persisting this proof, replace the borrowed witnesses with
+independently verified entry and ownership facts. These include the
+complete set of possible entry paths, the scalar key and result kinds,
+and source ownership and layout facts for the allocation and static
+store. Verifying a section digest or finding one coroutine constructor
+alone cannot establish these facts. Verify against the whole program
+before pruning bodies or installing cached code. The normal reader,
+native image path and runtime publication checks are unchanged.
+
 ### Proposed archive extension for single-frame waits
 
 This is a design only. The current `CNMIR` reader accepts exactly format
