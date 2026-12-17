@@ -14,6 +14,8 @@ string-audit = []
 spill-route-check = []
 # Report the mixed-key compaction fixture's field and lane destinations.
 map-route-check = []
+# Trace counted puts in scripts/check_map_put.sh only.
+map-put-route-check = []
 
 [dependencies]
 allocator-api2 = "0.2.21"

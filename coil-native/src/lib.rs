@@ -13244,9 +13244,17 @@ impl<'a> Lower<'a> {
                     let at = self.b.ins().iadd(vp, off);
                     let old = self.b.ins().load(types::I64, t, at, 0);
                     self.b.ins().store(t, v, at, 0);
-                    if object {
+                    let plan = machine::map_table::PutPlan::replace(object);
+                    if plan.take_value() {
                         self.emit_hook(RETAIN, v);
+                    }
+                    if plan.drop_value() {
                         self.emit_hook(RELEASE, old);
+                    }
+                    if machine::map_table::PUT_ROUTE_CHECK {
+                        let id = self.b.ins().iconst(types::I64, plan.probe());
+                        let cx = self.cx();
+                        self.b.ins().call(self.probe, &[cx, id]);
                     }
                 }
                 self.b.ins().jump(join, &[found.into()]);
@@ -13324,7 +13332,8 @@ impl<'a> Lower<'a> {
                     if let Some((vals, v, object, _, vp, vlen, _)) = put {
                         // The key and the value appended, as `ArrayPush`
                         // appends: each gains an owner when it may name one.
-                        for (a, ap, alen, w, counted) in [(keys, kp, klen, k, key != KeyCmp::Word), (vals, vp, vlen, v, object)] {
+                        let plan = machine::map_table::PutPlan::append(key != KeyCmp::Word, object);
+                        for (a, ap, alen, w, counted) in [(keys, kp, klen, k, plan.take_key()), (vals, vp, vlen, v, plan.take_value())] {
                             let off = self.b.ins().ishl_imm_u(alen, 3);
                             let at = self.b.ins().iadd(ap, off);
                             self.b.ins().store(t, w, at, 0);
@@ -13335,6 +13344,13 @@ impl<'a> Lower<'a> {
                             if counted {
                                 self.emit_hook(RETAIN, w);
                             }
+                        }
+                        if machine::map_table::PUT_ROUTE_CHECK {
+                            let fresh = self.b.ins().iconst(types::I64, plan.probe());
+                            let reused = self.b.ins().iconst(types::I64, plan.probe() + 8);
+                            let id = self.b.ins().select(reuse, reused, fresh);
+                            let cx = self.cx();
+                            self.b.ins().call(self.probe, &[cx, id]);
                         }
                     }
                     let res = self.b.ins().isub(none, n);

@@ -270,6 +270,10 @@ fn add(ix: &mut crate::RawBuf<Value>, cap: usize, h: i64) -> i64 {
             let s = ix.len() - (HEADER + cap);
             assert!(s < MAX_SLOTS, "map table: more than 2^32 - 2 slots");
             crate::memory::reserve_elements(ix, 1);
+            #[cfg(feature = "map-put-route-check")]
+            if c != 0 {
+                eprintln!("put reuse");
+            }
             ix[HEADER + i] = cell(t, s);
             if c == 0 {
                 ix[1] = Value::from(ix[1].as_int() + 1);
@@ -486,10 +490,42 @@ fn one_word(gc: &Gc<ObjArray>) -> bool {
     gc.as_ref().lanes() == 1
 }
 
-/// `v` appended to `gc`, which gains it as an owner.
-fn push_counted(heap: &mut Heap, mut gc: Gc<ObjArray>, v: Value) {
+/// A new slot owns the key and value independently. A hit only
+/// displaces a value. The host validates words and executes these actions.
+#[derive(Clone, Copy)]
+pub struct PutPlan(u8);
+
+impl PutPlan {
+    pub fn append(key: bool, value: bool) -> Self {
+        Self::lookup(key, value, true)
+    }
+
+    pub fn replace(value: bool) -> Self {
+        Self::lookup(false, value, false)
+    }
+
+    fn lookup(key: bool, value: bool, append: bool) -> Self {
+        const PLANS: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/map_transfers.bin"));
+        Self(PLANS[usize::from(key) | usize::from(value) << 1 | usize::from(append) << 2])
+    }
+
+    pub fn take_key(self) -> bool { self.0 & 1 != 0 }
+    pub fn take_value(self) -> bool { self.0 & 2 != 0 }
+    pub fn drop_value(self) -> bool { self.0 & 4 != 0 }
+
+    pub fn probe(self) -> i64 { PUT_ROUTE_BASE + i64::from(self.0) }
+}
+
+pub const PUT_ROUTE_CHECK: bool = cfg!(feature = "map-put-route-check");
+pub const PUT_ROUTE_BASE: i64 = 1 << 34;
+
+fn may_own(gc: Gc<ObjArray>) -> bool {
+    matches!(gc.as_ref().elem_kind(), common::WORD_POINTER | common::WORD_UNKNOWN)
+}
+
+fn append_word(heap: &mut Heap, mut gc: Gc<ObjArray>, v: Value, acquire: bool) {
     gc.as_mut().push(v);
-    if heap.rc_counting() {
+    if acquire {
         heap.rc_inc_word(v, gc.as_ref().elem_kind());
     }
     heap.account_array(gc.as_mut());
@@ -540,8 +576,14 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
             };
             vg.as_mut().store_indexed(found, v, false);
             if heap.rc_counting() {
-                let kind = vg.as_ref().elem_kind();
-                heap.rc_replace_element(old, v, kind);
+                let plan = PutPlan::replace(may_own(vg));
+                // The existing word transfer handles a certified local
+                // same-owner carry and the retain-before-retire pair.
+                if plan.take_value() && plan.drop_value() {
+                    heap.rc_replace_element(old, v, vg.as_ref().elem_kind());
+                }
+                #[cfg(feature = "map-put-route-check")]
+                eprintln!("put coil helper {}", plan.0);
             }
         }
         return Value::from(found);
@@ -559,8 +601,12 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
     };
     let s = add(ix, cap, h);
     heap.account_array(tg.as_mut());
-    push_counted(heap, kg, k);
-    push_counted(heap, vg, v);
+    let plan = PutPlan::append(may_own(kg), may_own(vg));
+    let counting = heap.rc_counting();
+    append_word(heap, kg, k, counting && plan.take_key());
+    append_word(heap, vg, v, counting && plan.take_value());
+    #[cfg(feature = "map-put-route-check")]
+    eprintln!("put coil helper {}", plan.0);
     Value::from(-1 - s)
 }
 

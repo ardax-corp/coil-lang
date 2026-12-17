@@ -2725,6 +2725,15 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
 /// `ctx` is the call's [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_probe(ctx: *mut NativeCtx, id: u64) -> u64 {
+    #[cfg(feature = "map-put-route-check")]
+    if id >= crate::map_table::PUT_ROUTE_BASE as u64 {
+        let code = id - crate::map_table::PUT_ROUTE_BASE as u64;
+        if code & 8 != 0 {
+            eprintln!("put reuse");
+        }
+        eprintln!("put coil inline {}", code & 7);
+        return 0;
+    }
     #[cfg(feature = "map-route-check")]
     if id >= FIELD_ROUTE_BASE as u64 {
         eprintln!("map-inline coil {}", id - FIELD_ROUTE_BASE as u64);

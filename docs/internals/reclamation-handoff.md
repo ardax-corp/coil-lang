@@ -237,3 +237,28 @@ native, MIR and both WASI modes. Use `PROFILE=release` to exercise native
 inline emission. The opt-in probe counts the four held and four scalar
 tagged lanes plus both field replacements between the tenth removal and
 renumbering. These counts describe only that interval in the fixture.
+
+## New map slots and value replacement
+
+For a one-word `map_put`, the table probe determines whether a slot
+exists. A hit on `or_insert` performs no store. Inserting a missing key
+appends two slots, one in each backing vector. Reusing a tombstone only
+reuses a numeric index cell. The old slots still own their entries.
+Replacing a hit leaves the original key in place.
+
+The build folds `map_transfer.coil` for each combination of key and
+value ownership kinds and append versus replacement. The host reads the
+installed element kinds after making the vectors unique. Inline native
+and Wasm stores specialize the same table using the compiler's word and
+key modes. A generic word still needs host object lookup. The helper's
+existing word transfer handles a certified same-owner carry. The backends
+retain their count primitives and the host retains validation, allocation,
+synchronization and table mutation.
+
+`scripts/check_map_put.sh` checks four writes in a preallocated map with
+string keys and object values. The expected sequence is an append, a
+replacement, a tombstone reused for an append, and another append.
+`PROFILE=release` also requires inline native routes. Compiled WASI must
+execute all four inline with no interpreted bodies. Multi-lane and custom
+equality keys can take the standard library's independent vector pushes
+and are outside this probe.

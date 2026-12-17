@@ -477,9 +477,18 @@ impl Lower<'_> {
             self.c.i64_load(0).local_set(m.old);
             self.word_at(m.vp, m.s);
             self.c.local_get(m.v).i64_store(0);
-            if object {
+            let plan = machine::map_table::PutPlan::replace(object);
+            if plan.take_value() {
                 self.rc_inline(m.v, false);
+            }
+            if plan.drop_value() {
                 self.rc_inline(m.old, true);
+            }
+            if machine::map_table::PUT_ROUTE_CHECK {
+                self.ctx();
+                self.c.i64_const(plan.probe());
+                self.call_helper("coil_native_probe");
+                self.c.drop_();
             }
         }
         self.c.local_get(m.s).local_set(m.res).br(3);
@@ -530,7 +539,8 @@ impl Lower<'_> {
         if let Some((object, _)) = put {
             // The key and the value appended, as `ArrayPush` appends: each
             // gains an owner when it may name one.
-            for (a, ap, alen, w, counted) in [(m.keys, m.kp, m.klen, m.k, string), (m.vals, m.vp, m.vlen, m.v, object)] {
+            let plan = machine::map_table::PutPlan::append(string, object);
+            for (a, ap, alen, w, counted) in [(m.keys, m.kp, m.klen, m.k, plan.take_key()), (m.vals, m.vp, m.vlen, m.v, plan.take_value())] {
                 self.word_at(ap, alen);
                 self.c.local_get(w).i64_store(0);
                 self.c.local_get(a).raw(enc::I32_WRAP_I64).local_tee(m.o).local_get(alen).raw(enc::I32_WRAP_I64).i32_const(1).i32_add().i32_store(l(lay::A_LEN_AT));
@@ -538,6 +548,13 @@ impl Lower<'_> {
                 if counted {
                     self.rc_inline(w, false);
                 }
+            }
+            if machine::map_table::PUT_ROUTE_CHECK {
+                self.ctx();
+                self.c.i64_const(plan.probe() + 8).i64_const(plan.probe());
+                self.c.local_get(m.tomb).i64_const(0).raw(enc::I64_GE_S).raw(enc::SELECT);
+                self.call_helper("coil_native_probe");
+                self.c.drop_();
             }
         }
         self.c.i64_const(-1).local_get(n).raw(enc::I64_SUB).local_set(m.res).br(4);

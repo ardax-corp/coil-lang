@@ -327,3 +327,15 @@ fn capacity_plan_preserves_the_spare_slot_and_reuses_tombstone_space() {
     }
     assert_eq!(cap_for(0, 0), 8);
 }
+
+#[test]
+fn put_plans_count_each_new_edge_and_never_retire_a_key() {
+    for key in [false, true] {
+        for value in [false, true] {
+            let add = PutPlan::append(key, value);
+            assert_eq!((add.take_key(), add.take_value(), add.drop_value()), (key, value, false));
+            let replace = PutPlan::replace(value);
+            assert_eq!((replace.take_key(), replace.take_value(), replace.drop_value()), (false, value, value));
+        }
+    }
+}

@@ -1,0 +1,10 @@
+// APPEND is also true when a tombstone cell receives a new slot.
+// The previous slot is still owned by its vectors until compaction.
+// On replacement the original key stays and only the value changes.
+const TAKE_KEY = KEY & APPEND;
+
+const REPLACE = APPEND ^ 1;
+
+const DROP_VALUE = VALUE & REPLACE;
+
+const PLAN = TAKE_KEY + 2 * VALUE + 4 * DROP_VALUE;

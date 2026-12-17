@@ -38,6 +38,7 @@ fn main() {
     string_release();
     tagged_transfers();
     field_transfers();
+    map_transfers();
     park_transfers();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
@@ -119,6 +120,27 @@ fn field_transfers() {
     });
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("field_transfers.bin"), table).unwrap();
+}
+
+fn map_transfers() {
+    println!("cargo:rerun-if-changed=src/memory/counting/map_transfer.coil");
+    let source = include_str!("src/memory/counting/map_transfer.coil");
+    let table: [u8; 8] = std::array::from_fn(|i| {
+        let key = i as i64 & 1;
+        let value = (i >> 1) as i64 & 1;
+        let append = (i >> 2) as i64;
+        let facts = [("KEY", key), ("VALUE", value), ("APPEND", append)];
+        let plan = compiler::bootstrap_int_constant(source, &facts, "PLAN")
+            .expect("fold map slot ownership");
+        // No key displacement. Only an append may add net owners.
+        assert!((0..8).contains(&plan));
+        assert_eq!(plan & 1, key * append);
+        assert_eq!((plan >> 1) & 1, value);
+        assert_eq!(((plan >> 1) & 1) - (plan >> 2), value * append);
+        plan as u8
+    });
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("map_transfers.bin"), table).unwrap();
 }
 
 fn tagged_transfers() {
