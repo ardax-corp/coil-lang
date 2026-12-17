@@ -38,7 +38,10 @@ def check(coil, runner, std, mode, level, directory):
 
     rows = re.findall(r"parked inventory generations=(\d+)/(\d+) (.*)", log)
     assert len(rows) == 4, log
+    checks = re.findall(r"parked reconciliation (.*)", log)
+    assert len(checks) == 4, log
     if mode:
+        assert checks == ['Err("task-map")'] * 4, log
         assert all(row[2] == "task=None generator=None words=None" for row in rows), log
     else:
         # Full conservative registers, homes and scratch. The second
@@ -48,6 +51,7 @@ def check(coil, runner, std, mode, level, directory):
             which = int(i == 3)
             assert [int(task), int(gen)] == ids[2 * which:2 * which + 2], log
             n = 121 + which
+            assert checks[i] == f"Ok(({frames + 2}, {n + words}))", log
             assert row == (f"task=Some((2, {n})) generator=Some(({frames}, {words})) "
                            f"words=Some({n + words})"), log
         # Exactly enough for the first pair, one short on repark.
@@ -56,15 +60,26 @@ def check(coil, runner, std, mode, level, directory):
             pairs = [line for line in limited.splitlines() if "parked inventory" in line]
             assert len(pairs) == 4 and limited.count("gc incomplete") == 4, limited
             assert pairs[-1].endswith("words=None"), limited
+            errors = re.findall(r'parked reconciliation Err\("(.*)"\)', limited)
             if limit == 121:
+                assert errors[-1] == "task-map", limited
                 assert "task=None generator=Some" in pairs[-1], limited
             else:
+                assert errors == ["budget"], limited
                 assert all(line.endswith(f"words=Some({limit})") for line in pairs[:3]), limited
                 assert "task=Some" in pairs[-1] and "generator=Some" in pairs[-1], limited
 
     log, parked, census = trace("scripts/wasm_wait_owner.coil")
     assert len(parked) == 1 and parked[0] != "None" and census == [parked[0], "None"], log
     assert log.count("gc incomplete") == 2 and "gc complete" not in log, log
+
+    assert 'parked reconciliation Err("scheduler")' in log, log
+    if not mode:
+        assert log.count("parked reconciliation Ok") == 1, log
+        log, _, _ = trace("scripts/wasm_wait_extra_owner.coil")
+        assert 'parked reconciliation Err("foreign")' in log, log
+        assert re.search(r"task=Some.*generator=Some.*words=Some", log), log
+        assert log.count("gc incomplete") == 1 and "gc complete" not in log, log
 
     log, parked, _ = trace("tests/tasks/wait_in_generator.coil")
     # Two direct waits, two yield-from chains, no-yield, closure, cancellation.
