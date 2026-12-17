@@ -1,7 +1,7 @@
 # String backing policy
 
 This slice covers representation, growth after concatenation and compaction of
-kept views, and counted string disposal. It is independent of the format parser and scalar renderer.
+kept views, intern promotion and counted string disposal. It is independent of the format parser and scalar renderer.
 The policy is private to the machine build. It changes neither the public
 string API nor the MIR archive or host native IDs.
 
@@ -53,9 +53,8 @@ interpret them as malloc counts.
 This is not a zero-fallback claim for all memory paths. Remaining surfaces
 include the following.
 
-- `Heap::intern_ref` chooses a copy for young or cross-heap strings.
-  `promote_young` ages nursery objects in place. Generic generation,
-  tracing, root handling and weak or intern table cleanup remain separate.
+- `promote_young` ages nursery objects in place. Generic generation,
+  tracing, root handling and frozen arena lifetime remain separate.
 - `compiler/src/mir/string_release.coil` computes an eight-row schedule for the
   counted string path. A live count selects no action. A terminal schedule
   clears weak targets, unlinks the interned key if its identity still
@@ -146,3 +145,35 @@ and completed nursery pushes separately. Compare against eligible inline
 owners received by the typed runtime helper. Disabling only the compiler
 projection should redirect all eligible inline owners to the helper
 with identical output and unchanged shared-view counts.
+
+## Interning and program constants
+
+The build folds `machine/src/memory/string_intern.coil` over hit status,
+candidate kind, youth and exposure, plus counting and tracing mode. It
+checks the two decisions are independent before projecting them into
+16 promotion rows and four cache rows. The host computes the content hash,
+looks up the live identity, checks slot provenance and executes the grant.
+
+- A hit reuses the existing atom. A miss for host arguments or a borrowed
+  literal creates an old local atom. Owned host text moves into the normal
+  string constructor. Borrowed text is copied only on a miss.
+- `intern_ref` can mark an old local object in place, preserving its owned
+  buffer or shared view. A young, exposed or foreign candidate supplies
+  only its text. The local copy has independent storage. Concatenation
+  preserves the original prefix. Ordinary map lookup compares content and
+  does not require promotion.
+- A local program cache pins the atom under counting or tracing. No-free
+  leaves the header alone. The frozen writer still serializes lookup and
+  publication and marks its arena copy immortal and shared. Ordinary
+  interned arguments remain eligible for identity-checked unlink on
+  counted final release.
+
+Run `machine/tests/strings/intern.coil` with call folding off, one worker
+and two identical arguments such as `é界-abcdefghijklmnopqrstuvwxyz-0123456789`.
+Expect the argument with a trailing check mark and then the unchanged
+argument. In a string-audit build, run
+`python3 machine/tests/strings/check_intern.py rc stderr.log` with the
+appropriate memory mode. The checker expects six owned requests, a local
+literal, all seven matching grants and completions, a cache decision and
+two interned frees in RC only. The managed-candidate tests separately
+check in-place identity and nonlocal copies.

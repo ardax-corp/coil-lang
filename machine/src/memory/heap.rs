@@ -200,6 +200,12 @@ impl ClassLayout {
     }
 }
 
+enum InternCandidate<'a> {
+    Owned(String),
+    Borrowed(&'a str),
+    Managed(RefString),
+}
+
 /// Managed heap. Objects are linked in an intrusive list for traversal.
 /// `Gc<T>` handles are copyable; the runtime controls when objects become unreachable.
 pub struct Heap {
@@ -956,16 +962,13 @@ impl Heap {
     /// Interns a string and returns its handle. The same reference is returned
     /// for two equal strings.
     pub fn intern(&mut self, data: String) -> RefString {
-        let hash = ObjString::hash(&data);
-        if let Some(s) = self.strings.find(&data, hash) {
-            return s;
-        }
-        self.intern_new(data, hash)
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy request owned");
+        self.intern_candidate(InternCandidate::Owned(data))
     }
 
-    /// Allocate a runtime string without interning it. Equality compares
-    /// content, and table keys are interned on use ([`Self::intern_ref`]),
-    /// so values built by concat / format / decoding skip the intern hash.
+    /// Allocate without interning. Content equality lets concat, format and
+    /// decoding skip the intern hash.
     pub fn alloc_string(&mut self, data: String) -> RefString {
         self.alloc(ObjString::new(data), Object::String).1
     }
@@ -980,30 +983,71 @@ impl Heap {
 
     /// Intern a borrowed string without allocating when it is already cached.
     pub fn intern_str(&mut self, data: &str) -> RefString {
-        let hash = ObjString::hash(data);
-        if let Some(s) = self.strings.find(data, hash) {
-            return s;
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy request borrowed");
+        self.intern_candidate(InternCandidate::Borrowed(data))
+    }
+
+    /// A local cache holds raw handles for the program lifetime.
+    pub(crate) fn intern_program_string(&mut self, data: &str) -> RefString {
+        const PINS: &[u8; 4] = include_bytes!(concat!(env!("OUT_DIR"), "/string_pin.bin"));
+        let s = self.intern_str(data);
+        let mode = self.rc_counting() as usize | ((self.memory().traces() as usize) << 1);
+        if PINS[mode] != 0 {
+            Object::String(s).rc_set_immortal();
         }
-        self.intern_new(data.to_owned(), hash)
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy pin {mode} {}", PINS[mode]);
+        s
     }
 
     /// Register an existing string object in the intern table when needed.
     pub fn intern_ref(&mut self, string: RefString) -> RefString {
-        let data = string.as_ref();
-        if let Some(s) = self.strings.find(&data.data, data.hash_code()) {
-            return s;
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy request managed");
+        self.intern_candidate(InternCandidate::Managed(string))
+    }
+
+    #[inline]
+    fn intern_candidate(&mut self, candidate: InternCandidate<'_>) -> RefString {
+        const PLANS: &[u8; 16] = include_bytes!(concat!(env!("OUT_DIR"), "/string_intern.bin"));
+        let (text, hash, flags) = match &candidate {
+            InternCandidate::Owned(s) => (s.as_str(), ObjString::hash(s), 0),
+            InternCandidate::Borrowed(s) => (*s, ObjString::hash(s), 0),
+            InternCandidate::Managed(s) => {
+                let data = s.as_ref();
+                let young = s.header.generation.get() & GEN_YOUNG != 0;
+                let foreign = s.header.flag(FLAG_XHEAP) || !self.owns_slot(Object::String(*s).addr());
+                (&*data.data, data.hash_code(), 2 | ((young as usize) << 2) | ((foreign as usize) << 3))
+            }
+        };
+        let existing = self.strings.find(text, hash);
+        let facts = flags | existing.is_some() as usize;
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy plan {facts} {}", PLANS[facts]);
+        match PLANS[facts] {
+            1 => {
+                #[cfg(feature = "string-audit")]
+                eprintln!("intern-policy reuse");
+                existing.expect("checked intern hit")
+            }
+            2 => {
+                let owned = match candidate {
+                    InternCandidate::Owned(s) => s,
+                    _ => text.to_owned(),
+                };
+                self.intern_new(owned, hash)
+            }
+            3 => {
+                let InternCandidate::Managed(s) = candidate else { unreachable!() };
+                s.as_ref().mark_interned();
+                self.strings.insert(s, ());
+                #[cfg(feature = "string-audit")]
+                eprintln!("intern-policy attach");
+                s
+            }
+            _ => unreachable!(),
         }
-        // A young string's slot goes back to its bump chunk's free list;
-        // the table keeps an old copy instead. So does one other threads'
-        // heaps may name: its own heap frees it, and the table must not
-        // outlive it (B2.3).
-        if string.header.generation.get() & GEN_YOUNG != 0 || string.header.flag(FLAG_XHEAP) {
-            let hash = data.hash_code();
-            return self.intern_new(data.data.to_string(), hash);
-        }
-        data.mark_interned();
-        self.strings.insert(string, ());
-        string
     }
 
     fn intern_new(&mut self, data: String, hash: u32) -> RefString {
@@ -1011,6 +1055,8 @@ impl Heap {
         let (_, s) = self.alloc_unlocked_in(obj_string, Object::String, false);
         s.as_ref().mark_interned();
         self.strings.insert(s, ());
+        #[cfg(feature = "string-audit")]
+        eprintln!("intern-policy create");
         s
     }
 
@@ -6711,6 +6757,62 @@ mod tests {
 
         assert_eq!(object.addr(), resolved.as_ptr() as u64);
         assert!(Gc::ptr_eq(resolved, found));
+    }
+
+    #[test]
+    fn intern_ref_copies_young_exposed_and_unmarked_foreign_strings() {
+        let mut heap = Heap::default();
+        let mut other = Heap::default();
+        let foreign = other.alloc_string("foreign".repeat(10));
+        let exposed = heap.alloc_string("exposed".repeat(10));
+        Object::String(exposed).set_xheap();
+        heap.set_nursery(true);
+        let young = heap.alloc_string("young".repeat(10));
+        assert_ne!(young.header.generation.get() & GEN_YOUNG, 0);
+        for candidate in [foreign, exposed, young] {
+            let atom = heap.intern_ref(candidate);
+            assert!(!Gc::ptr_eq(candidate, atom));
+            assert!(!candidate.as_ref().interned());
+            assert!(atom.as_ref().interned());
+            assert!(heap.owns_slot(Object::String(atom).addr()));
+            assert_eq!(atom.header.generation.get() & GEN_YOUNG, 0);
+            assert!(Gc::ptr_eq(atom, heap.intern_ref(candidate)));
+            assert!(Gc::ptr_eq(atom, heap.intern_str(&candidate.as_ref().data)));
+        }
+        Object::String(exposed).clear_xheap();
+    }
+
+    #[test]
+    fn intern_shared_view_keeps_its_identity_after_concat() {
+        let mut heap = Heap::default();
+        let prefix = "é".repeat(30);
+        let data = crate::StrData::copy_of(&prefix).concat("A");
+        let source = heap.alloc(ObjString::from_data(data), Object::String).1;
+        let view = heap.alloc_slice(source, 0, prefix.len()).unwrap();
+        let atom = heap.intern_ref(view);
+        assert!(Gc::ptr_eq(atom, view));
+        let joined = atom.as_ref().data.concat("B");
+        assert_eq!(&*joined, format!("{prefix}B"));
+        assert_eq!(&*source.as_ref().data, format!("{prefix}A"));
+        assert!(Gc::ptr_eq(heap.intern(prefix), atom));
+    }
+
+    #[test]
+    fn intern_program_string_pins_existing_atoms_when_collected() {
+        use common::MemoryStrategy::*;
+        for strategy in [Counting, NoFree, Arena, MarkSweep] {
+            let mut heap = Heap::default();
+            heap.set_memory(strategy);
+            let s = heap.intern("atom".to_owned());
+            let obj = Object::String(s);
+            let before = obj.rc_count();
+            assert!(Gc::ptr_eq(s, heap.intern_program_string("atom")));
+            if matches!(strategy, Counting | MarkSweep) {
+                assert_eq!(obj.rc_count(), crate::COUNT_IMMORTAL);
+            } else {
+                assert_eq!(obj.rc_count(), before);
+            }
+        }
     }
 
     #[test]
