@@ -82,6 +82,7 @@ fn main() {
     release_pending();
     tagged_transfers();
     field_transfers();
+    leaf_placement();
     map_transfers();
     park_transfers();
     println!("cargo:rerun-if-changed=build.rs");
@@ -165,6 +166,24 @@ fn release_pending() {
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("release_pending.bin"), key.unwrap()).unwrap();
+}
+
+fn leaf_placement() {
+    println!("cargo:rerun-if-changed=src/memory/counting/leaf_placement.coil");
+    let source = include_str!("src/memory/counting/leaf_placement.coil");
+    let table: [u8; 8] = std::array::from_fn(|i| {
+        let leaf = (i >> 2) as i64;
+        let action = (i & 3) as i64;
+        let immediate = compiler::bootstrap_int_constant(source, &[("LEAF", leaf), ("ACTION", action)], "IMMEDIATE")
+            .expect("fold leaf placement");
+        assert!(matches!(immediate, 0 | 1));
+        if immediate == 1 {
+            assert_eq!((leaf, action), (1, 1), "unsafe immediate release");
+        }
+        immediate as u8
+    });
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("leaf_placement.bin"), table).unwrap();
 }
 
 // Compile each scalar row once on the build host, including cross builds.

@@ -1071,8 +1071,7 @@ impl Heap {
         if let Object::String(s) = obj {
             return usize::from(self.release_counted_string(s));
         }
-        // A leaf names nothing: free it without the worklist.
-        if self.rc_leaf(obj) && self.rc_releasable(obj) {
+        if self.release_immediately(obj, "entry") {
             // SAFETY: as below.
             unsafe { self.rc_free(obj) };
             return 1;
@@ -1272,7 +1271,7 @@ impl Heap {
                 n += usize::from(self.release_counted_string(s));
                 continue;
             }
-            if self.rc_leaf(o) && self.rc_releasable(o) {
+            if self.release_immediately(o, "vector") {
                 n += 1;
                 // SAFETY: its count reached zero.
                 unsafe { self.rc_free(o) };
@@ -1819,6 +1818,23 @@ impl Heap {
         unsafe { decide.call(std::ptr::null(), u64::from(obj.rc_count()), flags) }
     }
 
+    /// Nonleaves first consult the release hook on pop. Never carry a
+    /// hook result into the worklist, even for a deferred leaf.
+    fn release_immediately(&self, obj: Object, _site: &str) -> bool {
+        let leaf = self.rc_leaf(obj);
+        let action = if leaf { self.release_action(obj) } else { 3 };
+        let immediate = Self::leaf_placement(leaf, action);
+        #[cfg(feature = "leaf-route-check")]
+        eprintln!("leaf-placement {_site} coil {} {action} {}", u8::from(leaf), u8::from(immediate));
+        immediate
+    }
+
+    fn leaf_placement(leaf: bool, action: u64) -> bool {
+        const TABLE: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/leaf_placement.bin"));
+        // Out-of-domain replies must never truncate into a free on wasm32.
+        TABLE[(usize::from(leaf) << 2) | action.min(3) as usize] == 1
+    }
+
     fn rc_releasable(&self, obj: Object) -> bool {
         self.release_action(obj) == 1
     }
@@ -2025,6 +2041,43 @@ mod tests {
             assert_eq!((old.rc_count(), new.rc_count()), (2, 1));
             assert!(heap.counting.pending.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn only_a_leaf_with_a_current_free_can_bypass_the_worklist() {
+        for reply in [0, 1, 2, 3, 4, (1u64 << 32) + 1, u64::MAX] {
+            assert!(!Heap::leaf_placement(false, reply));
+            assert_eq!(Heap::leaf_placement(true, reply), reply == 1);
+        }
+    }
+
+    #[test]
+    fn element_release_places_only_terminal_edges_and_rechecks_queued_owners() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let scalar = || ObjArray::new(vec![Value::from(9i64)]).of_kind(common::WORD_SCALAR);
+        let (leaf, _) = heap.alloc(scalar(), Object::Array);
+        let (held, _) = heap.alloc(scalar(), Object::Array);
+        held.rc_inc();
+        let parent = || ObjArray::new(vec![Value::from(held.addr())]).of_kind(common::WORD_POINTER);
+        let (a, _) = heap.alloc(parent(), Object::Array);
+        let (b, _) = heap.alloc(parent(), Object::Array);
+        let words = [a, leaf, b, a, held, leaf].map(|obj| {
+            obj.rc_inc();
+            Value::from(obj.addr())
+        });
+        let mut stack = Vec::new();
+        assert_eq!(heap.release_element_words(&words, common::WORD_POINTER, &mut stack), 1);
+        assert_eq!(stack.iter().map(|o| o.addr()).collect::<Vec<_>>(), [b.addr(), a.addr()]);
+        assert_eq!(held.rc_count(), 3);
+        // A new owner before the pop prevents reclamation of a.
+        a.rc_inc();
+        assert_eq!(heap.rc_release_worklist(stack), 1);
+        assert_eq!((a.rc_count(), held.rc_count()), (1, 2));
+        heap.rc_drop(Value::from(a.addr()));
+        assert_eq!(held.rc_count(), 1);
+        heap.rc_drop(Value::from(held.addr()));
+        assert_eq!(heap.live_object_count(), 0);
     }
 
     #[test]
