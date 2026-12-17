@@ -276,10 +276,13 @@ cannot reuse that snapshot. Return or cancellation withdraws any
 outstanding loan.
 
 With both `coil_wasi_call_mir_v2` and `coil_wasi_mir_enter_v2`, these
-direct calls can pass multiple heap references within the same 512-word
-combined budget. Each position must match the source register, argument
-word and child parameter, even when two positions alias. An incomplete
-list cannot authorize collection. The v1 helpers still handle one argument.
+direct calls can pass a list containing at least one heap reference
+within the same 512-word combined budget. Each position must match the
+source register, argument word and child parameter, even when two positions
+alias. The runner excludes only proven scalar positions from its copy.
+An integer needs a known numeric definition in the MIR. An incomplete
+list or ambiguous scalar copy cannot authorize collection. The v1 helpers
+still handle one managed argument.
 
 An interpreted program can also have multiple generators parked at direct
 yields. Each must own its sole frame's homes. At park the interpreter copies
