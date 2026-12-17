@@ -149,9 +149,9 @@ with identical output and unchanged shared-view counts.
 ## Interning and program constants
 
 The build folds `machine/src/memory/string_intern.coil` over hit status,
-candidate kind, youth and exposure, plus counting and tracing mode. It
-checks the two decisions are independent before projecting them into
-16 promotion rows and four cache rows. The host computes the content hash,
+candidate kind, youth and exposure, plus counting, tracing and publication
+mode. It checks the two decisions are independent before projecting the
+128 combinations into 16 promotion rows and eight cache rows. The host computes the content hash,
 looks up the live identity, checks slot provenance and executes the grant.
 
 - A hit reuses the existing atom. A miss for host arguments or a borrowed
@@ -162,11 +162,11 @@ looks up the live identity, checks slot provenance and executes the grant.
   only its text. The local copy has independent storage. Concatenation
   preserves the original prefix. Ordinary map lookup compares content and
   does not require promotion.
-- A local program cache pins the atom under counting or tracing. No-free
-  leaves the header alone. The frozen writer still serializes lookup and
-  publication and marks its arena copy immortal and shared. Ordinary
-  interned arguments remain eligible for identity-checked unlink on
-  counted final release.
+- On a literal cache miss, Coil selects a local atom, a pinned local
+  atom under counting or tracing, or a process-wide frozen atom if peers
+  can name this heap's objects. Only local misses charge the local heap.
+  No-free leaves a local header alone. Ordinary interned arguments remain
+  eligible for identity-checked unlink on counted final release.
 
 Run `machine/tests/strings/intern.coil` with call folding off, one worker
 and two identical arguments such as `é界-abcdefghijklmnopqrstuvwxyz-0123456789`.
@@ -177,3 +177,34 @@ appropriate memory mode. The checker expects six owned requests, a local
 literal, all seven matching grants and completions, a cache decision and
 two interned frees in RC only. The managed-candidate tests separately
 check in-place identity and nonlocal copies.
+
+## Frozen publication and validation boundaries
+
+`publish_for_threads` establishes the sharing fact. The build rejects a
+local cache grant for a published heap. The frozen writer serializes the
+lookup, promotes the arena and sets the immortal count and shared bit
+before publishing the word. Those invariants apply even to a cache miss
+that finds an existing frozen atom. A cache hit returns the same word.
+
+`Shared::new` freezes a graph separately. The host validates the incoming
+word, preserves immediate and already frozen values, and converts the
+remaining graph through the existing portable representation. String bytes
+copied into the arena use the ordinary storage planner. The graph walk
+marks the objects immortal and shared under the writer lock. This cache
+change does not migrate the general graph traversal or thread transport.
+
+Run `machine/tests/strings/frozen.coil` with call folding off. The first
+line adds a check mark to the second line's unchanged string. For a
+runtime-only audit trace, compile the archive separately or run a packaged
+binary. Run `python3 machine/tests/strings/check_cache.py rc frozen stderr.log`
+with the appropriate mode. The fixture joins its worker before loading
+the last literal. Both misses must reach publication. Use `intern` for
+the local control with the two repeated arguments described above.
+
+The startup `array-probe` event identifies a real byte array used to
+validate the tag, field displacement and pointer, length and capacity
+offsets. The same checked word layout informs owned string reads. The
+probe can precede pool binding. It stores only offsets and tags. The
+allocator prefix determines the matching deallocation. Compile-time
+isolate inputs may also precede pool binding. Count compiler-process
+string allocations separately from the program and from layout validation.

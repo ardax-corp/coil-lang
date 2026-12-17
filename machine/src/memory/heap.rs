@@ -988,17 +988,29 @@ impl Heap {
         self.intern_candidate(InternCandidate::Borrowed(data))
     }
 
-    /// A local cache holds raw handles for the program lifetime.
-    pub(crate) fn intern_program_string(&mut self, data: &str) -> RefString {
-        const PINS: &[u8; 4] = include_bytes!(concat!(env!("OUT_DIR"), "/string_pin.bin"));
-        let s = self.intern_str(data);
-        let mode = self.rc_counting() as usize | ((self.memory().traces() as usize) << 1);
-        if PINS[mode] != 0 {
-            Object::String(s).rc_set_immortal();
-        }
+    /// Resolve a literal cache miss. The second result tells the caller
+    /// whether to update allocation accounting on this heap.
+    pub(crate) fn intern_program_string(&mut self, data: &str) -> (Object, bool) {
+        const CACHE: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/string_cache.bin"));
+        let mode = self.rc_counting() as usize
+            | ((self.memory().traces() as usize) << 1)
+            | ((self.shares_objects() as usize) << 2);
+        let target = CACHE[mode];
         #[cfg(feature = "string-audit")]
-        eprintln!("intern-policy pin {mode} {}", PINS[mode]);
-        s
+        eprintln!("cache-policy plan {mode} {target}");
+        match target {
+            0 | 1 => {
+                let obj = Object::String(self.intern_str(data));
+                if target == 1 {
+                    obj.rc_set_immortal();
+                }
+                #[cfg(feature = "string-audit")]
+                eprintln!("intern-policy pin {mode} {target}");
+                (obj, true)
+            }
+            2 => (crate::frozen::program_string(data), false),
+            _ => unreachable!(),
+        }
     }
 
     /// Register an existing string object in the intern table when needed.
@@ -6806,12 +6818,35 @@ mod tests {
             let s = heap.intern("atom".to_owned());
             let obj = Object::String(s);
             let before = obj.rc_count();
-            assert!(Gc::ptr_eq(s, heap.intern_program_string("atom")));
+            let (cached, local) = heap.intern_program_string("atom");
+            assert!(local);
+            assert_eq!(obj.addr(), cached.addr());
             if matches!(strategy, Counting | MarkSweep) {
                 assert_eq!(obj.rc_count(), crate::COUNT_IMMORTAL);
             } else {
                 assert_eq!(obj.rc_count(), before);
             }
+        }
+    }
+
+    #[test]
+    fn intern_published_literals_share_one_frozen_identity_across_heaps() {
+        use common::MemoryStrategy::*;
+        let text = "constant across published heaps and their lifetimes";
+        let mut previous = None;
+        for strategy in [Counting, NoFree, Arena, MarkSweep] {
+            let mut heap = Heap::default();
+            heap.set_memory(strategy);
+            heap.publish_for_threads();
+            let before = heap.size();
+            let (obj, local) = heap.intern_program_string(text);
+            assert!(!local);
+            assert_eq!(before, heap.size());
+            assert!(!heap.owns_slot(obj.addr()));
+            assert!(crate::frozen::contains(obj.addr()));
+            assert_eq!(obj.rc_count(), crate::COUNT_IMMORTAL);
+            assert!(obj.is_shared());
+            assert_eq!(previous.get_or_insert(obj.addr()), &obj.addr());
         }
     }
 
