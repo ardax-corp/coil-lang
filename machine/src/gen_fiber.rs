@@ -11,7 +11,7 @@
 
 use common::Value;
 
-use crate::memory::{CoroState, ObjCoroutine, Object, RefCoroutine};
+use crate::memory::{CoroState, Object, RefCoroutine};
 use crate::runtime::Runtime;
 
 /// What a native generator's resume gave.
@@ -53,6 +53,55 @@ pub(crate) trait GenHost {
     }
 }
 
+/// The table grants only access to the exact continuation's home view
+/// and a single registration for its cleanup. No count changes on park.
+const PARK_TRANSFERS: &[u8; 16] = include_bytes!(concat!(env!("OUT_DIR"), "/park_transfers.bin"));
+
+fn on_stop(homes: crate::native::YieldHomes, yielded: bool, cleanup: bool, registered: bool) -> ((u64, u64), bool) {
+    // An empty map is known. A missing map never lends a view.
+    let complete = homes.base != 0 && (homes.base != crate::native::GEN_FRAME_EMPTY || homes.mask == 0);
+    let key = usize::from(yielded)
+        | (usize::from(complete) << 1)
+        | (usize::from(cleanup) << 2)
+        | (usize::from(registered) << 3);
+    let plan = PARK_TRANSFERS[key];
+    let view = if plan & 1 != 0 { (homes.base, homes.mask) } else { (0, 0) };
+    (view, plan & 2 != 0)
+}
+
+fn publish<H: GenHost + ?Sized>(
+    h: &mut H,
+    gc: RefCoroutine,
+    fiber: Box<crate::native::GenFiber>,
+    homes: crate::native::YieldHomes,
+    yielded: bool,
+) {
+    let c = gc.payload_mut();
+    debug_assert!(c.started && c.native.is_none() && c.frame == (0, 0));
+    let (view, arm) = on_stop(homes, yielded, fiber.cleanup, c.closeable);
+    // The body owns the arguments now. The driver cannot run a callback
+    // between installing the continuation and publishing its homes.
+    c.saved_stack.clear();
+    c.saved_live_mask = 0;
+    c.state = CoroState::Suspended;
+    c.native = Some(fiber);
+    c.frame = view;
+    if arm {
+        c.closeable = true;
+        let rt = h.rt();
+        rt.closeables = true;
+        rt.heap.note_closeable(Object::Coroutine(gc));
+    }
+}
+
+/// Resume and abandonment consume the same continuation. Revoke its
+/// collector view before any operation can run or free that frame.
+fn withdraw(gc: RefCoroutine) -> Option<Box<crate::native::GenFiber>> {
+    let c = gc.payload_mut();
+    c.frame = (0, 0);
+    c.native.take()
+}
+
 /// Mark `coro` done.
 pub(crate) fn finish(coro: RefCoroutine) {
     let c = coro.payload_mut();
@@ -60,12 +109,6 @@ pub(crate) fn finish(coro: RefCoroutine) {
     c.saved_stack.clear();
     c.frame = (0, 0);
 }
-
-fn with_mut(coro: RefCoroutine, f: impl FnOnce(&mut ObjCoroutine)) {
-    f(coro.payload_mut());
-}
-
-
 
 /// Run `fiber` on with `send` (a close when `closing`): the yield or the
 /// body's outcome.
@@ -76,7 +119,7 @@ fn run_fiber<H: GenHost + ?Sized>(
     fiber: &mut crate::native::GenFiber,
     send: Option<u64>,
     closing: bool,
-) -> corosensei::CoroutineResult<(u64, usize), crate::native::NativeOutcome> {
+) -> corosensei::CoroutineResult<(u64, crate::native::YieldHomes), crate::native::NativeOutcome> {
     h.gen_running().push(Value::from(gc.as_ptr() as u64));
     h.nest(true);
     let saved_limit = crate::stacks::FIBER_STACK_LIMIT.replace(fiber.stack_limit);
@@ -126,12 +169,8 @@ fn run_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, go: impl FnOnce(
 /// [`step`] where generators park: a resume runs the body until a yield
 /// leaves its frames on the heap.
 fn step_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Option<u64>) -> Option<GenStep> {
-    let parked = gc.payload_mut().native.take().and_then(|mut f| f.call.take());
-    if parked.is_some() {
-        gc.payload_mut().frame = (0, 0);
-    }
-    crate::native::GEN_FRAME.set((0, 0));
-    let (outcome, cleanup) = match parked {
+    let parked = withdraw(gc).and_then(|mut f| f.call.take());
+    let outcome = match parked {
         Some(call) => {
             let wake = h.pending_wake().and_then(|w| if call.kind == crate::native::PARK_WAIT { w.take() } else { *w });
             let (word, how) = match (call.kind, wake) {
@@ -144,8 +183,7 @@ fn step_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Option<u6
                     return None;
                 }
             };
-            let cleanup = call.cleanup();
-            (run_parked(h, gc, |env| call.resume(word, how, env)), cleanup)
+            run_parked(h, gc, |env| call.resume(word, how, env))
         }
         None => {
             let coro = gc.as_ref();
@@ -165,29 +203,15 @@ fn step_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Option<u6
                 *w = v.bits();
             }
             // The body owns its arguments from here on, as a fiber's does.
-            with_mut(gc, |c| c.started = true);
-            (run_parked(h, gc, |env| crate::native::call(&entry, &words, env)), entry.cleanup)
+            gc.payload_mut().started = true;
+            run_parked(h, gc, |env| crate::native::call(&entry, &words, env))
         }
     };
     match outcome {
-        crate::native::NativeOutcome::Parked(call, word) => {
+        crate::native::NativeOutcome::Parked(mut call, word) => {
             let waiting = call.kind != crate::native::PARK_YIELD;
-            let frame = crate::native::GEN_FRAME.take();
-            with_mut(gc, |c| {
-                // Its arguments are the body's now.
-                c.saved_stack.clear();
-                c.saved_live_mask = 0;
-                c.frame = if waiting { (0, 0) } else { frame };
-                c.state = CoroState::Suspended;
-                c.native = Some(Box::new(crate::native::GenFiber::parked(call)));
-            });
-            // Its `defer`s run when the collector closes it.
-            if cleanup && !gc.as_ref().closeable {
-                with_mut(gc, |c| c.closeable = true);
-                let rt = h.rt();
-                rt.closeables = true;
-                rt.heap.note_closeable(Object::Coroutine(gc));
-            }
+            let homes = std::mem::take(&mut call.homes);
+            publish(h, gc, Box::new(crate::native::GenFiber::parked(call)), homes, !waiting);
             Some(if waiting { GenStep::Waiting } else { GenStep::Yielded(Value::from(word)) })
         }
         crate::native::NativeOutcome::Done(r) => {
@@ -203,7 +227,7 @@ fn step_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Option<u6
 
 /// [`close`] where generators park.
 fn close_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Vec<crate::native::NativePad>> {
-    let parked = gc.payload_mut().native.take().and_then(|mut f| f.call.take());
+    let parked = withdraw(gc).and_then(|mut f| f.call.take());
     let Some(call) = parked else {
         finish(gc);
         return None;
@@ -222,36 +246,14 @@ fn close_parked<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Vec<
 
 #[cfg(not(target_family = "wasm"))]
 fn step_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine, send: Option<u64>) -> Option<GenStep> {
-    let mut fiber = match gc.payload_mut().native.take() {
+    let mut fiber = match withdraw(gc) {
         Some(f) => f,
         None => new_fiber(h, gc)?,
     };
-    with_mut(gc, |c| {
-        c.started = true;
-        c.frame = (0, 0);
-    });
-    crate::native::GEN_FRAME.set((0, 0));
+    gc.payload_mut().started = true;
     match run_fiber(h, gc, &mut fiber, send, false) {
-        corosensei::CoroutineResult::Yield((v, ctx)) => {
-            let ctx = ctx as *mut crate::native::NativeCtx;
-            fiber.parked = ctx;
-            let cleanup = fiber.cleanup;
-            let frame = crate::native::GEN_FRAME.take();
-            with_mut(gc, |c| {
-                // Its arguments are the body's now.
-                c.saved_stack.clear();
-                c.saved_live_mask = 0;
-                c.frame = frame;
-                c.state = CoroState::Suspended;
-                c.native = Some(fiber);
-            });
-            // Its `defer`s run when the collector closes it.
-            if cleanup && !gc.as_ref().closeable {
-                with_mut(gc, |c| c.closeable = true);
-                let rt = h.rt();
-                rt.closeables = true;
-                rt.heap.note_closeable(Object::Coroutine(gc));
-            }
+        corosensei::CoroutineResult::Yield((v, homes)) => {
+            publish(h, gc, fiber, homes, true);
             Some(GenStep::Yielded(Value::from(v)))
         }
         corosensei::CoroutineResult::Return(outcome) => {
@@ -309,7 +311,7 @@ fn new_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Box<cra
         crate::native::call(&entry, &words, &env)
     });
     let cleanup = entry.cleanup;
-    Some(Box::new(crate::native::GenFiber { coro: Some(coro), stack_limit, stack_base, yielder: std::ptr::null(), parked: std::ptr::null_mut(), call: None, cleanup }))
+    Some(Box::new(crate::native::GenFiber { coro: Some(coro), stack_limit, stack_base, yielder: std::ptr::null(), call: None, cleanup }))
 }
 
 /// Close suspended generator `gc`, whose body runs natively: resume its
@@ -317,8 +319,6 @@ fn new_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Box<cra
 /// collected are the host's to run (`None`: there are none). The
 /// generator is done either way.
 pub(crate) fn close<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Vec<crate::native::NativePad>> {
-    // Its frame unwinds from here: the collector no longer reads it.
-    gc.payload_mut().frame = (0, 0);
     if crate::native::parks() {
         return close_parked(h, gc);
     }
@@ -330,7 +330,7 @@ pub(crate) fn close<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<
 
 #[cfg(not(target_family = "wasm"))]
 fn close_fiber<H: GenHost + ?Sized>(h: &mut H, gc: RefCoroutine) -> Option<Vec<crate::native::NativePad>> {
-    let Some(mut fiber) = gc.payload_mut().native.take() else {
+    let Some(mut fiber) = withdraw(gc) else {
         finish(gc);
         return None;
     };
@@ -364,5 +364,32 @@ fn recycle<H: GenHost + ?Sized>(h: &mut H, fiber: &mut crate::native::GenFiber) 
         if stacks.len() < 8 {
             stacks.push(coro.into_stack());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::{GEN_FRAME_EMPTY, NativeCtx, YieldHomes};
+
+    #[test]
+    fn parked_homes_belong_to_one_stop_and_registration_is_independent() {
+        let slots = [0u64; 2];
+        let base = slots.as_ptr() as u64;
+        let mut ctx = NativeCtx::new(0);
+        ctx.gen_homes = base;
+        ctx.gen_mask = 3;
+        let first = YieldHomes::take(&mut ctx);
+        assert_eq!((ctx.gen_homes, ctx.gen_mask), (0, 0));
+        assert_eq!(on_stop(first, true, true, false), ((base, 3), true));
+        // A later suspension without a complete map cannot reuse it.
+        assert_eq!(on_stop(YieldHomes::take(&mut ctx), true, true, true), ((0, 0), false));
+        assert_eq!(on_stop(YieldHomes::default(), true, true, false), ((0, 0), true));
+        ctx.gen_homes = GEN_FRAME_EMPTY;
+        assert_eq!(on_stop(YieldHomes::take(&mut ctx), true, false, false), ((GEN_FRAME_EMPTY, 0), false));
+        // A task wait does not lend a generator frame to the collector.
+        ctx.gen_homes = base;
+        ctx.gen_mask = 1;
+        assert_eq!(on_stop(YieldHomes::take(&mut ctx), false, true, false), ((0, 0), true));
     }
 }

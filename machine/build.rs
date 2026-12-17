@@ -6,6 +6,7 @@ use compiler::native_mir::{self, MirConst, MirFunc, MirInst, MirUnaryOp, Termina
 
 fn main() {
     tagged_transfers();
+    park_transfers();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../compiler/src/prelude");
     println!("cargo:rerun-if-changed=bootstrap_native.rs");
@@ -64,4 +65,22 @@ fn tagged_transfers() {
     });
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("tagged_transfers.bin"), table).unwrap();
+}
+
+// Build a single action byte per stop, independent of frame size.
+fn park_transfers() {
+    println!("cargo:rerun-if-changed=src/memory/counting/park_transfer.coil");
+    let source = include_str!("src/memory/counting/park_transfer.coil");
+    let table: [u8; 16] = std::array::from_fn(|i| {
+        let bit = |k: usize| ((i >> k) & 1) as i64;
+        let facts = [("YIELDED", bit(0)), ("COMPLETE", bit(1)), ("CLEANUP", bit(2)), ("REGISTERED", bit(3))];
+        let plan = compiler::bootstrap_int_constant(source, &facts, "PLAN")
+            .expect("fold parked frame ownership");
+        assert!((0..4).contains(&plan));
+        assert_eq!(plan & 1, bit(0) * bit(1), "only complete yields publish");
+        assert_eq!(bit(3) + (plan >> 1), bit(2).max(bit(3)), "one close registration");
+        plan as u8
+    });
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("park_transfers.bin"), table).unwrap();
 }

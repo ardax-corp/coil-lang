@@ -109,7 +109,7 @@ pub struct NativeCtx {
     /// A generator body about to yield names its frame's homes here, and
     /// in [`Self::gen_mask`] the ones that own a count (`0`: unknown, so
     /// the cycle collector keeps the generator; [`GEN_FRAME_EMPTY`] when it
-    /// has no homes). [`coil_native_yield`] takes both.
+    /// has no homes). These travel with the yielding continuation.
     pub gen_homes: u64,
     pub gen_mask: u64,
     /// [`NativeCode::fast`] of [`Self::code`] when a function value may
@@ -1219,6 +1219,7 @@ pub(crate) struct ParkedCall {
     entry: NativeEntry,
     /// Why it parked (`PARK_*`).
     pub(crate) kind: u64,
+    pub(crate) homes: YieldHomes,
     state: *mut std::ffi::c_void,
     free: unsafe fn(*mut std::ffi::c_void),
 }
@@ -1233,7 +1234,6 @@ impl GenFiber {
             stack_limit: 0,
             stack_base: 0,
             yielder: std::ptr::null(),
-            parked: std::ptr::null_mut(),
             call: Some(call),
             cleanup,
         }
@@ -1340,7 +1340,8 @@ fn run_call(entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_
         let Some(free) = ctx.park_free else {
             unreachable!("a parked call names its engine's hooks");
         };
-        let call = ParkedCall { entry: *entry, kind: ctx.park_kind, state: ctx.parked, free };
+        let homes = YieldHomes::take(&mut ctx);
+        let call = ParkedCall { entry: *entry, kind: ctx.park_kind, state: ctx.parked, free, homes };
         return NativeOutcome::Parked(call, ctx.park_word);
     }
     match ctx.bail {
@@ -3652,26 +3653,35 @@ unsafe fn split_pair(ctx: *mut NativeCtx, word: u64) -> u64 {
     }
 }
 
-/// `Yield` in a generator's body: suspend its fiber with `value` (the
-/// resumer takes the frame's root words into the generator meanwhile and
-/// puts them back, forwarded, before it resumes); the word the resumer
-/// sends comes back.
+/// A single handoff from the yielding context. Never dereference the
+/// home base here. The engine owns the storage until resume or close.
+#[derive(Default)]
+pub(crate) struct YieldHomes {
+    pub(crate) base: u64,
+    pub(crate) mask: u64,
+}
+
+impl YieldHomes {
+    pub(crate) fn take(ctx: &mut NativeCtx) -> Self {
+        Self { base: std::mem::take(&mut ctx.gen_homes), mask: std::mem::take(&mut ctx.gen_mask) }
+    }
+}
+
+/// Suspend the body with `value`. A heap-parked call takes its homes
+/// when its engine returns. A fiber carries them in the yield itself.
 ///
 /// # Safety
-/// `ctx` is the call's [`NativeCtx`], on a generator's fiber.
+/// `ctx` is the yielding generator's live [`NativeCtx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_yield(ctx: *mut NativeCtx, value: u64) -> u64 {
-    {
-        let c = unsafe { &mut *ctx };
-        GEN_FRAME.set((std::mem::take(&mut c.gen_homes), std::mem::take(&mut c.gen_mask)));
-    }
     if parks() {
         let c = unsafe { &mut *ctx };
         c.park = PARK_YIELD;
         c.park_word = value;
         return unsafe { bail(ctx) };
     }
-    let send = gen_suspend(ctx, value);
+    let homes = YieldHomes::take(unsafe { &mut *ctx });
+    let send = gen_suspend(homes, value);
     let c = unsafe { &mut *ctx };
     // The words may have moved while it was away.
     c.gc_epoch += 1;
@@ -3688,23 +3698,19 @@ pub unsafe extern "C" fn coil_native_yield(ctx: *mut NativeCtx, value: u64) -> u
 thread_local! {
     /// The next generator resume is a close ([`coil_native_yield`]).
     pub(crate) static GEN_CLOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The frame of the generator that just yielded: its homes and the
-    /// counted ones ([`NativeCtx::gen_homes`]), for the resumer to keep on
-    /// the generator while it is suspended (`gen_fiber.rs`).
-    pub(crate) static GEN_FRAME: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn gen_suspend(ctx: *mut NativeCtx, value: u64) -> Option<u64> {
-    let y = GEN_YIELDER.get().cast::<corosensei::Yielder<Option<u64>, (u64, usize)>>();
+fn gen_suspend(homes: YieldHomes, value: u64) -> Option<u64> {
+    let y = GEN_YIELDER.get().cast::<corosensei::Yielder<Option<u64>, (u64, YieldHomes)>>();
     assert!(!y.is_null(), "a yield outside a generator's fiber");
     crate::conservative::note_suspend();
     // SAFETY: the running generator fiber set its yielder.
-    unsafe { (*y).suspend((value, ctx as usize)) }
+    unsafe { (*y).suspend((value, homes)) }
 }
 
 #[cfg(target_family = "wasm")]
-fn gen_suspend(_ctx: *mut NativeCtx, _value: u64) -> Option<u64> {
+fn gen_suspend(_homes: YieldHomes, _value: u64) -> Option<u64> {
     unreachable!("no generator fibers on wasm")
 }
 
@@ -3715,10 +3721,10 @@ thread_local! {
 }
 
 /// A generator's fiber, for a generator whose body is native code: resumes
-/// send it a word, a yield gives back the yielded word and the parked
-/// call's context, and it returns the body's outcome.
+/// send it a word, a yield gives back the yielded word and its homes,
+/// and it returns the body's outcome.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, usize), NativeOutcome, crate::stacks::FiberStack>;
+pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, YieldHomes), NativeOutcome, crate::stacks::FiberStack>;
 
 /// The native side of a generator whose body runs natively: owned by its
 /// `ObjCoroutine` while it is suspended (`gen_fiber.rs`).
@@ -3731,9 +3737,6 @@ pub struct GenFiber {
     /// scan ([`crate::conservative`]).
     pub(crate) stack_base: usize,
     pub(crate) yielder: *const (),
-    /// The context of the call suspended at a yield (its root words are
-    /// the generator's saved words meanwhile).
-    pub(crate) parked: *mut NativeCtx,
     /// The call, where it parks ([`parks`]) instead of holding a fiber.
     pub(crate) call: Option<ParkedCall>,
     /// Its body has `defer`s: a close resumes it to unwind them.
