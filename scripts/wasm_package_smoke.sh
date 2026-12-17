@@ -173,24 +173,26 @@ for mode in interp compiled; do
   out="pressure_chain.$mode"
   COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
     --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
-    -o "$out.wasm" "$root/scripts/wasm_pressure_chain.coil"
+    -o "$out.wasm" "$root/scripts/wasm_pressure_chain.coil" 2>"$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
   retained=$'11 23 11 499\n71 71'
   actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
-  if [[ $mode == interp ]]; then
-    [[ $actual == $'11 0 11 499\n71 71' ]]
-    # Formatting the final output can itself poll in a different chain
-    # after returning. Isolate the two-frame loop with its exact limit.
-    words=$(awk '/^coil roots: wasi interp pressure frames=2 / {split($7,a,"="); print a[2]; exit}' "$out.trace")
-    [[ -n $words ]]
-    [[ $(COIL_ROOT_SNAPSHOT_MAX=$words COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.fit") == "$actual" ]]
-    passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.fit")
-    [[ $passes -gt 0 && $(grep -c '^coil roots: wasi interp pressure frames=2 ' "$out.fit") == "$passes" ]]
-    [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
-    [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
-  else
-    [[ $actual == "$retained" ]]
-    [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
+  route=interp
+  if [[ $mode == compiled ]]; then
+    route=compiled
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
   fi
+  [[ $actual == $'11 0 11 499\n71 71' ]]
+  # Formatting the final output can itself poll in a different chain
+  # after returning. Isolate the two-frame loop with its exact limit.
+  words=$(awk -v route="$route" '$4 == route && $5 == "pressure" && $6 == "frames=2" {split($7,a,"="); print a[2]; exit}' "$out.trace")
+  [[ -n $words ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$words COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.fit") == "$actual" ]]
+  passes=$(grep -c '^coil roots: wasi pressure header .*reclaimed=[1-9]' "$out.fit")
+  [[ $passes -gt 0 && $(grep -c "^coil roots: wasi $route pressure frames=2 " "$out.fit") == "$passes" ]]
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$((words-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
+  [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   echo "ok   pressure_chain ($mode)"
 
   # Both classes use Counting. A hard-coded nursery bump produces the
