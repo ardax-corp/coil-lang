@@ -195,6 +195,27 @@ for mode in interp compiled; do
   [[ $(grep -c '^coil roots: gc complete' "$out.short") == 0 ]]
   echo "ok   pressure_chain ($mode)"
 
+  # Two successive direct yields across allocation pressure in a callee.
+  out="pressure_yield.$mode"
+  COIL_WASM_CODEGEN=$codegen "$coil" package -O2 --fold-calls off \
+    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+    -o "$out.wasm" "$root/scripts/wasm_pressure_yield.coil" 2>"$out.package.log" || {
+      cat "$out.package.log" >&2; exit 1
+    }
+  if [[ $mode == compiled ]]; then
+    grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+  fi
+  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+  [[ $actual == $'11 0 11 499\n11 0 11 499\n11 42 53\n71 71' ]]
+  [[ $(awk '/^coil roots: wasi yield / {print $5}' "$out.trace" | uniq) == $'generation=1\ngeneration=2' ]]
+  # A partial snapshot cannot clear even the dead weak reference.
+  total=$(awk '/^coil roots: wasi census parked=1 / {split($6,a,"="); if(!n || a[2]<n)n=a[2]} END{print n}' "$out.trace")
+  [[ -n $total ]]
+  retained=$'11 23 11 499\n11 23 11 499\n11 42 53\n71 71'
+  [[ $(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.short") == "$retained" ]]
+  [[ $(grep -c '^coil roots: wasi census ' "$out.short") == 0 ]]
+  echo "ok   pressure_yield ($mode)"
+
   # Both classes use Counting. A hard-coded nursery bump produces the
   # correct sum for Recycle but advances the cursor on the second list.
   for strategy in bump recycle; do
