@@ -3579,11 +3579,17 @@ pub struct StringSlots {
 #[must_use]
 pub fn string_slots() -> StringSlots {
     static SLOTS: std::sync::OnceLock<StringSlots> = std::sync::OnceLock::new();
+    if let Some(slots) = SLOTS.get() {
+        return *slots;
+    }
+    // Obtain the checked byte-vector offsets before entering the string
+    // initializer. No allocator or strategy callback runs inside it.
+    let bytes = byte_array_layout();
     *SLOTS.get_or_init(|| {
         let header = GcHeader::new();
         let kind_at = (header.kind.as_ptr() as usize - std::ptr::from_ref(&header) as usize) as u32;
         let d = (std::mem::offset_of!(GcData<ObjString>, data) + std::mem::offset_of!(ObjString, data)) as u32;
-        let v = super::strbuf::view_layout();
+        let v = super::strbuf::view_layout(bytes.words);
         StringSlots {
             kind_at,
             kind: KIND_STRING,
@@ -3625,6 +3631,39 @@ fn vec_slots<T>(base: *const u8, v: &RawBuf<T>) -> [u32; 3] {
     [ptr, len, cap].map(|i| at as u32 + i * std::mem::size_of::<usize>() as u32)
 }
 
+/// The byte array and OwnedText contain exactly the same RawBuf<u8>.
+/// Keep the vector-relative offsets, independent of the containing tag.
+#[derive(Clone, Copy)]
+struct ByteArrayLayout {
+    tag: u8,
+    field: u32,
+    words: [u32; 3],
+}
+
+fn byte_array_layout() -> ByteArrayLayout {
+    static LAYOUT: std::sync::OnceLock<ByteArrayLayout> = std::sync::OnceLock::new();
+    if let Some(layout) = LAYOUT.get() {
+        return *layout;
+    }
+    // Publish only the facts. Do not hold an initializer lock across the
+    // existing real array probe, which can call a bound byte allocator.
+    let mut bytes = Vec::with_capacity(5);
+    bytes.push(1u8);
+    let b = ObjArray::from_bytes(bytes);
+    let ArrayData::Bytes(bv) = &b.data else { unreachable!("an array from bytes holds bytes") };
+    let base = std::ptr::from_ref(bv).cast::<u8>();
+    let layout = ByteArrayLayout {
+        // SAFETY: ArrayData is repr(u8), with the tag at byte zero.
+        tag: unsafe { *std::ptr::from_ref(&b.data).cast::<u8>() },
+        field: (base as usize - std::ptr::from_ref(&b) as usize) as u32,
+        words: vec_slots(base, bv),
+    };
+    #[cfg(feature = "string-audit")]
+    // SAFETY: bv holds a nonempty byte allocation from ByteAllocator.
+    unsafe { rawbuf::audit_string(bv.as_ptr(), "array-probe") };
+    *LAYOUT.get_or_init(|| layout)
+}
+
 /// The [`ArraySlots`] of this build.
 #[must_use]
 pub fn array_slots() -> ArraySlots {
@@ -3638,11 +3677,8 @@ pub fn array_slots() -> ArraySlots {
     let base = std::ptr::from_ref(&a).cast::<u8>();
     let ArrayData::Words(v) = &a.data else { unreachable!("a new array holds words") };
     let [ptr_at, len_at, cap_at] = vec_slots(base, v).map(|o| data + o);
-    let mut bytes = Vec::with_capacity(5);
-    bytes.push(1u8);
-    let b = ObjArray::from_bytes(bytes);
-    let ArrayData::Bytes(bv) = &b.data else { unreachable!("an array from bytes holds bytes") };
-    let [bytes_ptr_at, bytes_len_at, bytes_cap_at] = vec_slots(std::ptr::from_ref(&b).cast(), bv).map(|o| data + o);
+    let bytes = byte_array_layout();
+    let [bytes_ptr_at, bytes_len_at, bytes_cap_at] = bytes.words.map(|o| data + bytes.field + o);
     let mut singles = Vec::with_capacity(5);
     singles.push(1.0f32);
     let s = ObjArray::from_singles(singles);
@@ -3656,7 +3692,7 @@ pub fn array_slots() -> ArraySlots {
         ptr_at,
         len_at,
         cap_at,
-        bytes_tag: tag_of(&b),
+        bytes_tag: bytes.tag,
         bytes_ptr_at,
         bytes_len_at,
         bytes_cap_at,

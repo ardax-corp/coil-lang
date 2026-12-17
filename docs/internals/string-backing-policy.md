@@ -81,8 +81,18 @@ include the following.
   accounts for the slot and pushes it on the nursery free list only
   after acquiring permission to dispose of the payload.
 - `rawbuf.rs` still supports global backing when a pool is unavailable.
-  Native layout probes construct real temporary strings before user code
-  starts. Include the startup counts in any migration report.
+  The layout of owned strings uses the existing checked byte-array probe.
+  Its real, nonempty `RawBuf<u8>` has distinct pointer, length and capacity
+  words. The array and string probes share only offsets, never a buffer or
+  an allocator binding. Either may run first. The probe runs outside the
+  initialization locks, so a concurrent cold start may repeat it. It can
+  allocate globally before strategy binding. This remains a separate
+  startup dependency, as do the word and float array layout probes.
+- The owned variant is located with an empty vector. Shared offsets come
+  from a real zero-length variant with a stack header. Its handle lives
+  only inside `ManuallyDrop` and never enters the backing release path.
+  These probes require no owned or shared string backing. AOT layout
+  fingerprint checks and the strategy allocator prefix are unchanged.
 - `compiler/src/mir/string_keep.rs` excludes generic T stores and host map
   key stores. Insertion and lookup of sliced strings in a real HashMap test
   byte semantics only. Key replacement, removal, resize and final table
@@ -97,8 +107,10 @@ the same feature for WASI. Run `machine/tests/strings/backing.coil` with
 run `python3 machine/tests/strings/check_audit.py rc <log>` with the actual
 mode in place of rc. Check successful exit and compare stdout against the
 checkpoint. The script requires live decode, view, claim, growth and
-retention events and rejects global backing inside the two markers.
-Count startup and shutdown separately. Disable auditing for timings.
+retention events and rejects global string backing in every phase. The
+`array-probe` event measures only the packed byte-array validation and
+reports its allocator separately. It is not a general allocator counter.
+Disable auditing for timings.
 
 For the counted last owner, run `machine/tests/strings/last_owner.coil` in
 RC mode. The weak upgrade prints `false` after the helper returns. The
