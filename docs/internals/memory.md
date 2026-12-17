@@ -293,6 +293,12 @@ An integer needs a known numeric definition in the MIR. An incomplete
 list or ambiguous scalar copy cannot authorize collection. The v1 helpers
 still handle one managed argument.
 
+After compiled helpers return, a mixed package can collect in its sole
+interpreted main. This requires a complete active frame within 512 words,
+empty scratch, no pending caller loan and no outstanding compiled links.
+The driver still checks the original main identity. This explicit
+publication cannot authorize a pressure poll or a parked census.
+
 An interpreted program can also have multiple generators parked at direct
 yields. Each must own its sole frame's homes. At park the interpreter copies
 registers, homes and scratch into the call that owns the continuation.

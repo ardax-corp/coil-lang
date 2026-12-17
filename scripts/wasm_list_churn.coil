@@ -33,10 +33,14 @@ fn stats(int n) -> (int, int, int) {
             Some(node) => {
                 count += 1;
                 sum += node.v;
-                if node.v > largest { largest = node.v; }
+                if node.v > largest {
+                    largest = node.v;
+                }
                 cur = node.next;
             },
-            None => { go = false; },
+            None => {
+                go = false;
+            },
         }
     }
     return (count, sum, largest);
@@ -62,10 +66,22 @@ fn main() {
     while r < 7 {
         let (count, sum, largest) = stats(100 + r);
         let dead = ephemeral_weak();
-        let freed = if collect() > 0 { 1 } else { 0 };
-        let expired = match upgrade(dead) { Some(_) => 0, None => 1, };
-        let read = match upgrade(w) { Some(node) => node.v, None => 0, };
-        let _ = print(format("%i %i %i %i %i %i %i\n", count, sum, largest, freed, expired, read, live.v));
+        let freed = if collect() > 0 {
+            1
+        } else {
+            0
+        };
+        let expired = match upgrade(dead) {
+            Some(_) => 0,
+            None => 1,
+        };
+        let read = match upgrade(w) {
+            Some(node) => node.v,
+            None => 0,
+        };
+        let _ = print(
+            format("%i %i %i %i %i %i %i\n", count, sum, largest, freed, expired, read, live.v),
+        );
         r += 1;
     }
 }
