@@ -441,6 +441,37 @@ impl Heap {
         }
     }
 
+    /// Shared two-word LaneStore. A rejected snapshot has no side effects.
+    /// The frame keeps the incoming word alive until publication finishes.
+    pub(crate) fn rc_store_tagged_element(&self, mut array: Gc<ObjArray>, index: usize, words: [Value; 2], mask: u64) -> bool {
+        let arr = array.as_ref();
+        if arr.lanes() != 2 || index >= arr.len() {
+            return false;
+        }
+        let Some(plan) = TaggedTransfer::prepare(self, array, index, &words, mask) else {
+            let before = self.rc_before_lane(Value::from(Object::Array(array).addr()), index);
+            if !array.as_mut().set_lanes(index, &words) {
+                return false;
+            }
+            self.rc_after_lane(before);
+            return true;
+        };
+        if let Some(incoming) = plan.acquire {
+            self.rc_inc_obj(incoming);
+        }
+        // No poll, callback or allocation between acquisition and retire.
+        if !array.as_mut().set_lanes(index, &words) {
+            if let Some(incoming) = plan.acquire {
+                self.rc_dec_obj(incoming);
+            }
+            return false;
+        }
+        if let Some(outgoing) = plan.retire {
+            self.rc_dec_pending(outgoing);
+        }
+        true
+    }
+
     /// [`Self::rc_before`] of element `index` of a lane array only (a
     /// `LaneStore`, which would otherwise diff the whole array).
     pub fn rc_before_lane(&self, v: Value, index: usize) -> Option<(Object, Vec<u64>, usize)> {
@@ -1412,6 +1443,48 @@ impl<'a> WordKinds<'a> {
     }
 }
 
+// Folded by the machine build, never dispatched through user strategy code.
+// The two low action bits acquire and retire. A carried owner needs neither.
+const TAGGED_TRANSFERS: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/tagged_transfers.bin"));
+
+struct TaggedTransfer {
+    acquire: Option<Object>,
+    retire: Option<Object>,
+}
+
+impl TaggedTransfer {
+    fn prepare(heap: &Heap, array: Gc<ObjArray>, index: usize, next: &[Value; 2], mask: u64) -> Option<Self> {
+        let arr = array.as_ref();
+        if !heap.rc_frees() || heap.counting.resources_only || mask == 0 || mask != arr.tag_mask() {
+            return None;
+        }
+        let local = |o: Object| {
+            heap.slab.contains_slot(o.addr()) && !o.is_xheap() && !o.is_traced()
+                && (1..COUNT_IMMORTAL - 1).contains(&o.rc_count())
+        };
+        if !local(Object::Array(array)) {
+            return None;
+        }
+        let owner = |words: &[Value]| -> Option<Option<Object>> {
+            if !ObjArray::lane_pointer(words, 2, mask, 0) || words[0].heap_addr() & !1 == 0 {
+                return Some(None);
+            }
+            heap.rc_object(words[0]).filter(|&o| local(o)).map(Some)
+        };
+        let old = owner(arr.get_lanes(index)?)?;
+        let new = owner(next)?;
+        let same = old.as_ref().map(Object::addr) == new.as_ref().map(Object::addr);
+        let key = usize::from(old.is_some()) | (usize::from(new.is_some()) << 1) | (usize::from(same) << 2);
+        let actions = TAGGED_TRANSFERS[key];
+        let acquire = new.filter(|_| actions & 1 != 0);
+        let retire = old.filter(|_| actions & 2 != 0);
+        if retire.is_some_and(|o| o.rc_count() == 1) {
+            heap.counting.pending.borrow_mut().reserve(1);
+        }
+        Some(Self { acquire, retire })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1593,6 +1666,66 @@ mod tests {
         // A count at zero stays there.
         assert!(!a.rc_dec());
         assert_eq!(a.rc_count(), 0);
+    }
+
+    #[test]
+    fn tagged_transfer_carries_the_only_owner_and_queues_only_displaced_owners() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
+        let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
+        b.rc_inc(); // incoming frame
+        let element = |o: Object, tag: u64| [Value::from(o.addr()), Value::from(tag)];
+        let (holder, array) = heap.alloc(ObjArray::from_lanes(element(a, 1).to_vec(), 2, 6), Object::Array);
+        holder.rc_inc();
+        assert_eq!(a.rc_count(), 1);
+        for tag in [1, 2] {
+            assert!(heap.rc_store_tagged_element(array, 0, element(a, tag), 6));
+            assert_eq!(a.rc_count(), 1);
+            assert!(heap.counting.pending.borrow().is_empty());
+        }
+        assert!(heap.rc_store_tagged_element(array, 0, element(b, 1), 6));
+        assert_eq!((a.rc_count(), b.rc_count()), (0, 2));
+        assert_eq!(*heap.counting.pending.borrow(), [a.addr()]);
+        // The same low word is scalar under tag zero.
+        assert!(heap.rc_store_tagged_element(array, 0, element(b, 0), 6));
+        assert_eq!(b.rc_count(), 1);
+        assert!(heap.rc_store_tagged_element(array, 0, element(b, 2), 6));
+        assert_eq!(b.rc_count(), 2);
+        assert_eq!(heap.rc_release_pending(), 1);
+        heap.rc_drop(Value::from(b.addr()));
+        heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn tagged_transfer_defers_published_owners_to_shared_counts() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (a, _) = heap.alloc(ObjString::from("shared"), Object::String);
+        a.rc_inc();
+        let owner = [Value::from(a.addr()), Value::from(1u64)];
+        let scalar = [Value::from(42i64), Value::default()];
+        let (holder, array) = heap.alloc(ObjArray::from_lanes(owner.to_vec(), 2, 2), Object::Array);
+        holder.rc_inc();
+        assert!(TaggedTransfer::prepare(&heap, array, 0, &scalar, 2).is_some());
+        assert!(TaggedTransfer::prepare(&heap, array, 0, &scalar, 1).is_none());
+        assert!(!heap.rc_store_tagged_element(array, 1, scalar, 2));
+        heap.publish_for_threads();
+        a.set_xheap();
+        heap.xlive_add(1);
+        assert!(TaggedTransfer::prepare(&heap, array, 0, &scalar, 2).is_none());
+        assert_eq!(array.as_ref().get_lanes(0), Some(owner.as_slice()));
+        assert_eq!(a.rc_count(), 2);
+        assert!(heap.rc_store_tagged_element(array, 0, scalar, 2));
+        assert_eq!(a.rc_count(), 1);
+        assert!(TaggedTransfer::prepare(&heap, array, 0, &owner, 2).is_none());
+        assert!(heap.rc_store_tagged_element(array, 0, owner, 2));
+        assert_eq!(a.rc_count(), 2);
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_drop(Value::from(a.addr()));
+        heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(heap.live_object_count(), 0);
     }
 }
 

@@ -1647,14 +1647,12 @@ pub unsafe extern "C" fn coil_native_lane_store(
         return unsafe { bail(ctx) };
     };
     if gc.as_ref().lanes() == 2 {
-        // One element's words: no diff of the whole array.
-        let before = usize::try_from(index).ok().and_then(|i| heap.rc_before_lane(common::Value::from(addr), i));
-        let stored = usize::try_from(index).is_ok_and(|i| gc.as_mut().set_lanes(i, &[common::Value::from(lo), common::Value::from(hi)]));
+        let words = [common::Value::from(lo), common::Value::from(hi)];
+        let stored = usize::try_from(index).is_ok_and(|i| heap.rc_store_tagged_element(gc, i, words, tag_mask));
         if !stored {
             unsafe { (*ctx).trap = TRAP_OUT_OF_BOUNDS };
             return unsafe { bail(ctx) };
         }
-        heap.rc_after_lane(before);
         return 1;
     }
     let old = gc.as_ref().read_indexed(index, false);
