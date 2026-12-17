@@ -1,0 +1,73 @@
+// @skip memory-arena Checks Counting owner transitions.
+// @skip memory-gc Checks Counting owner transitions.
+use gc::collect;
+use tests::assert;
+
+class Ticket {
+    pub id: int,
+}
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+impl Ticket {
+    fn drop() {
+        drops += 1;
+        total += self.id;
+    }
+}
+
+enum Entry {
+    First(Ticket),
+    Second(Ticket),
+    Number(int),
+}
+
+#[inline(never)]
+fn seed(Ticket a) -> Vec<Entry> {
+    let v: Vec<Entry> = [Entry::First(a)];
+    return v;
+}
+
+#[inline(never)]
+fn relay(Ticket a) -> Vec<Entry> {
+    return seed(a);
+}
+
+#[inline(never)]
+fn read(Vec<Entry> v) -> int {
+    return match v[0] {
+        Entry::First(a) => a.id,
+        Entry::Second(a) => 2 * a.id,
+        Entry::Number(n) => n,
+    };
+}
+
+#[inline(never)]
+fn replace() -> int {
+    let a = new Ticket(11);
+    let b = new Ticket(17);
+    let v = relay(a);
+    v[0] = v[0];
+    let sum = read(v);
+    v[0] = Entry::Second(a);
+    sum += read(v);
+    v[0] = Entry::First(b);
+    sum += read(v);
+    v[0] = Entry::Number(5);
+    sum += read(v);
+    v[0] = Entry::Second(b);
+    collect();
+    return sum + read(v);
+}
+
+test("tagged owners cross nested returns and replacement") {
+    drops = 0;
+    total = 0;
+    assert!(replace() == 89);
+    collect();
+    collect();
+    assert!(drops == 2);
+    assert!(total == 28);
+}
