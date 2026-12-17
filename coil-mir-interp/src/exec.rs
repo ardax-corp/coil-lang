@@ -1051,9 +1051,19 @@ unsafe fn step(act: *mut Activation, ctx: *mut NativeCtx, f: &MirFunc, body: &Bo
             {
                     let mut words = held.to_vec();
                     words.resize(cf.params.len().max(words.len()), 0);
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    let offer = if args.len() == 1 && dest_hi.is_none() && dest_more.is_empty()
+                        && machine::conservative::on()
+                    {
+                        crate::wasi_chain::lend(&*act, body, callee, &words)
+                    } else {
+                        None
+                    };
                     let saved = (*ctx).entry_data;
                     (*ctx).entry_data = 0;
                     let lo = entry(ctx, words.as_ptr());
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    drop(offer);
                     (*ctx).entry_data = saved;
                     if (*ctx).bail != 0 {
                         return Flow::Trap(TRAP_HELPER);

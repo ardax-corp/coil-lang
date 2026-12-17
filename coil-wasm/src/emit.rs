@@ -21,6 +21,9 @@ mod lanes;
 mod maps;
 
 pub const POLL_CHAIN: &str = "coil_wasi_poll_chain_v1";
+pub const MIR_ENTER: &str = "coil_wasi_mir_enter_v1";
+pub const MIR_COLLECT: &str = "coil_wasi_mir_collect_v1";
+pub const MIR_CANCEL: &str = "coil_wasi_mir_cancel_v1";
 pub const CALL_MIR: &str = "coil_wasi_call_mir_v1";
 pub const ROOTS_ENTER: &str = "coil_wasi_roots_enter_v1";
 pub const ROOTS_LEAVE: &str = "coil_wasi_roots_leave_v1";
@@ -33,6 +36,7 @@ pub struct Chain {
     pub collect: u32,
     pub poll: Option<u32>,
     pub mixed: Option<u32>,
+    pub reverse: Option<(u32, u32, u32)>,
 }
 
 fn positions(f: &MirFunc) -> Vec<usize> {
@@ -390,6 +394,9 @@ pub struct Lower<'a> {
     park: Option<Park>,
     /// The park site of the op being lowered: a bail there may be a park.
     park_site: Option<u32>,
+    // The token is local to a fresh compiled invocation. Never save it
+    // in a park record or restore it from shared spill storage.
+    reverse: Option<(u32, u32, u32, u32)>,
     /// Locals past the parameters, by type.
     locals: Vec<u8>,
     /// The in-place host ops' locals, once one needs them.
@@ -627,7 +634,14 @@ impl<'a> Lower<'a> {
             site_of,
             routes,
         });
-        Ok(Self { env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
+        let reverse = env.chain.and_then(|c| c.reverse).and_then(|(start, finish, cancel)| {
+            (park.is_some() && f.params.len() == 1 && ty_of(f, f.params[0]) == MirTy::HeapRef
+                && f.ret_ty == Some(MirTy::I64) && ret_words(f) == 1 && f.home_base.is_none()
+                && !f.opaque_words && f.types.len() + f.homes.len() <= 512
+                && callees.iter().any(|c| c.func.is_none()) && explicit_collect(f))
+                .then(|| (alloc(enc::I64, &mut locals), start, finish, cancel))
+        });
+        Ok(Self { reverse, env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -822,6 +836,7 @@ impl<'a> Lower<'a> {
     /// Leave through the bail exit: record `code` at `site`, give the
     /// frame's depth back and return zeros.
     fn bail(&mut self, code: u64, site: u64) {
+        self.cancel_reverse();
         self.ctx();
         self.c.i64_const(code as i64).i64_const(site as i64).call(self.env.helpers["coil_native_unwind"]);
         // The armed `defer`s run on the interpreter, from the homes.
@@ -1146,6 +1161,7 @@ impl<'a> Lower<'a> {
     /// into a park record that takes its callee's state, then out with the
     /// flag still set, so its caller parks too.
     fn park_exit(&mut self, pc: u32) {
+        self.cancel_reverse();
         let Some(p) = &self.park else { return };
         let (rec, ps, prec) = (p.rec, p.ps, p.prec);
         let words = self.park_words();
@@ -1258,6 +1274,13 @@ impl<'a> Lower<'a> {
         if let Some(cs) = self.park.as_ref().map(|p| p.calls) {
             let sp = self.env.sp;
             self.c.global_get(sp).i32_const(16).i32_sub().local_tee(cs).global_set(sp);
+        }
+        if let (Some((token, start, _, _)), Some(record)) = (self.reverse, self.park.as_ref().map(|p| p.calls)) {
+            self.c.global_get(d).i32_const(crate::STACK_BUDGET - cost).raw(enc::I32_EQ).if_();
+            self.ctx();
+            self.c.i32_const(pc as i32).local_get(record);
+            self.get(self.f.params[0]);
+            self.c.call(start).local_set(token).end();
         }
         let entry = self.pos_of[self.f.entry.0 as usize];
         if self.park.is_some() {
@@ -1580,6 +1603,31 @@ impl<'a> Lower<'a> {
         self.c.i32_const(pc as i32).i32_const(child as i32).local_get(record);
         self.c.i32_const(self.env.data_at as i32).i32_const(n).call(chain.enter).local_set(self.t1);
         if pc == main { self.c.end(); }
+    }
+
+    fn cancel_reverse(&mut self) {
+        if let Some((token, _, _, cancel)) = self.reverse {
+            self.c.local_get(token).i64_eqz().i32_eqz().if_();
+            self.ctx();
+            self.c.local_get(token).call(cancel).i64_const(0).local_set(token).end();
+        }
+    }
+
+    fn collect_reverse(&mut self, layout: u8, site: u64) -> bool {
+        let (Some((token, _, finish, _)), Some(p), Some(_), Some(pc)) =
+            (self.reverse, &self.park, self.park_site, self.pc) else { return false };
+        let record = p.calls;
+        self.spill_words(self.env.data_at as i32);
+        self.push_call(site);
+        self.ctx();
+        let n = self.park_words() as i32;
+        self.c.i32_const(pc as i32).i64_const(i64::from(layout)).local_get(record);
+        self.c.i32_const(self.env.data_at as i32).i32_const(n).local_get(token);
+        self.c.i64_const(0).local_set(token).call(finish).local_set(self.t0);
+        self.drop_views();
+        self.pop_call();
+        self.check(site);
+        true
     }
 
     fn collect_chain(&mut self, layout: u8, site: u64) -> bool {
@@ -2048,7 +2096,7 @@ impl<'a> Lower<'a> {
                 }
                 if !(args.is_empty() && dest_hi.is_none()
                     && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
-                    && (self.collect_main(*layout, site) || self.collect_chain(*layout, site) || self.collect_pair(*layout, site)))
+                    && (self.collect_main(*layout, site) || self.collect_chain(*layout, site) || self.collect_reverse(*layout, site) || self.collect_pair(*layout, site)))
                 {
                     self.host_call(*native_id, *layout, args, site);
                 }

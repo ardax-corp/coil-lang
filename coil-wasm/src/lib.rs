@@ -119,7 +119,21 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             } else {
                 None
             };
-            env.chain = Some(emit::Chain { enter, leave, collect, poll, mixed });
+            let reverse = if [emit::MIR_ENTER, emit::MIR_COLLECT, emit::MIR_CANCEL].iter().all(|name| r.exports.contains_key(*name)) {
+                let (start, a) = r.func(emit::MIR_ENTER)?;
+                let (finish, b) = r.func(emit::MIR_COLLECT)?;
+                let (cancel, c) = r.func(emit::MIR_CANCEL)?;
+                if a.params != [P, P, P, W] || a.results != [W]
+                    || b.params != [P, P, W, P, P, P, W] || b.results != [W]
+                    || c.params != [P, W] || !c.results.is_empty()
+                {
+                    return Err("the runner has a different MIR caller protocol".into());
+                }
+                Some((start, finish, cancel))
+            } else {
+                None
+            };
+            env.chain = Some(emit::Chain { enter, leave, collect, poll, mixed, reverse });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
