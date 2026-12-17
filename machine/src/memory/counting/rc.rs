@@ -691,6 +691,11 @@ impl Heap {
             return false;
         }
         let Some(plan) = TupleStore::prepare(self, array, index, words, mask) else {
+            if self.counting.resources_only
+                && let Some(stored) = self.rc_store_resource_tuple(array, index, words, mask)
+            {
+                return stored;
+            }
             #[cfg(feature = "push-route-check")]
             if words.len() == 3 && mask == 3 {
                 eprintln!("three-store fallback");
@@ -718,6 +723,43 @@ impl Heap {
             eprintln!("three-store coil {acquired} {retired}");
         }
         true
+    }
+
+    /// Arena and tracing arrays need not be counted even when their
+    /// elements are. Certify the holder by location and layout, and the
+    /// instance edges by their own live counts. Decline before publication.
+    fn rc_store_resource_tuple(&self, mut array: Gc<ObjArray>, index: usize, words: &[Value], mask: u64) -> Option<bool> {
+        let arr = array.as_ref();
+        let holder = Object::Array(array);
+        if !self.rc_counting() || words.len() != 3 || arr.lanes() != 3
+            || !(1..=7).contains(&mask) || arr.tag_mask() != mask
+            || !self.slab.contains_slot(holder.addr()) || holder.is_xheap()
+        {
+            return None;
+        }
+        let old = arr.get_lanes(index)?;
+        let instance = |word| {
+            let obj @ Object::Instance(_) = self.rc_object(word)? else { return None };
+            // Leave headroom for all three occurrences, including duplicates.
+            (TaggedTransfer::local(self, obj) && obj.rc_count() < COUNT_IMMORTAL - 3).then_some(obj)
+        };
+        let mut edges = [None; 3];
+        for lane in 0..3 {
+            if mask & (1 << lane) != 0 {
+                edges[lane] = Some((instance(old[lane])?, instance(words[lane])?));
+            }
+        }
+        // As in the general store, publish once, then account in lane order.
+        // The slot and frame own these words and there is no intervening poll.
+        if !array.as_mut().set_lanes(index, words) {
+            return Some(false);
+        }
+        for (before, after) in edges.into_iter().flatten() {
+            let _actions = self.rc_commit_owners(Some(before), Some(after));
+            #[cfg(feature = "push-route-check")]
+            eprintln!("three-resource coil {_actions}");
+        }
+        Some(true)
     }
 
     /// Store `lanes` as element `index` of wide lane array `arr` (`k` > 2
@@ -907,6 +949,11 @@ impl Heap {
     fn rc_commit_word(&self, old: Option<Value>, new: Value, kind: u8) -> u8 {
         let incoming = self.rc_object_of_kind(new, kind);
         let outgoing = old.and_then(|v| self.rc_object_of_kind(v, kind));
+        self.rc_commit_owners(outgoing, incoming)
+    }
+
+    #[inline]
+    fn rc_commit_owners(&self, outgoing: Option<Object>, incoming: Option<Object>) -> u8 {
         let carry = matches!((outgoing, incoming), (Some(a), Some(b))
             if a.addr() == b.addr() && TaggedTransfer::local(self, a));
         let actions = TaggedTransfer::actions(outgoing, incoming, carry);
@@ -2131,6 +2178,45 @@ impl TaggedTransfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_tuple_carries_both_aliases_and_counts_only_masked_lanes() {
+        for strategy in [common::MemoryStrategy::Arena, common::MemoryStrategy::MarkSweep] {
+            let mut heap = Heap::default();
+            heap.set_memory(strategy);
+            heap.register_finalizer_type(7);
+            let (a, _) = heap.alloc(ObjInstance::with_slots(7, vec![]), Object::Instance);
+            let (b, _) = heap.alloc(ObjInstance::with_slots(7, vec![]), Object::Instance);
+            a.rc_inc();
+            b.rc_inc();
+            let (x, y) = (Value::from(a.addr()), Value::from(b.addr()));
+            let (holder, array) = heap.alloc(ObjArray::from_lanes(vec![x, x, y], 3, 3), Object::Array);
+            assert_eq!(holder.rc_count(), COUNT_IMMORTAL);
+            assert_eq!((a.rc_count(), b.rc_count()), (3, 1));
+            // The scalar happens to have the bits of a live owner.
+            for (words, counts) in [
+                ([x, x, x], (3, 1)),
+                ([y, x, x], (2, 2)),
+                ([x, y, y], (2, 2)),
+                ([y, y, x], (1, 3)),
+            ] {
+                assert_eq!(heap.rc_store_resource_tuple(array, 0, &words, 3), Some(true));
+                assert_eq!(array.as_ref().get_lanes(0).unwrap(), words);
+                assert_eq!((a.rc_count(), b.rc_count()), counts);
+                assert!(heap.counting.pending.borrow().is_empty());
+            }
+            let next = [x, x, y];
+            assert_eq!(heap.rc_store_resource_tuple(array, 1, &next, 3), None);
+            assert_eq!(heap.rc_store_resource_tuple(array, 0, &next, 5), None);
+            let (plain, _) = heap.alloc(ObjInstance::with_slots(8, vec![]), Object::Instance);
+            assert_eq!(heap.rc_store_resource_tuple(array, 0, &[x, Value::from(plain.addr()), y], 3), None);
+            a.set_xheap();
+            assert_eq!(heap.rc_store_resource_tuple(array, 0, &next, 3), None);
+            assert_eq!(array.as_ref().get_lanes(0).unwrap(), [y, y, x]);
+            assert_eq!((a.rc_count(), b.rc_count()), (1, 3));
+            assert!(heap.counting.pending.borrow().is_empty());
+        }
+    }
 
     #[test]
     fn declined_tuple_store_preserves_the_backing_and_both_owner_counts() {
