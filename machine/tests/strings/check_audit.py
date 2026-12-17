@@ -81,11 +81,16 @@ def check(mode, path, fixture="backing"):
         storage = sum(s.startswith("str-policy storage ") for s in rows)
         retention = sum(s.startswith("str-policy retain ") for s in rows)
         global_buffers = sum(s.endswith(("owned global", "shared global")) for s in rows)
+        array_global = rows.count("str-policy backing array-probe global")
+        array_bound = rows.count("str-policy backing array-probe strategy")
         release = rows.count("str-policy backing release strategy")
         print(phase, "storage", storage, "retention", retention,
-              "global backing", global_buffers, "shared releases", release)
-        if phase == "program" and global_buffers:
-            raise SystemExit("global backing during workload")
+              "global strings", global_buffers, "shared releases", release,
+              "array probes global", array_global, "bound", array_bound)
+        if global_buffers or "str-policy backing release global" in rows:
+            raise SystemExit(f"global string backing during {phase}")
+        if phase == "program" and array_global:
+            raise SystemExit("global byte-array probe during workload")
 
 
 if __name__ == "__main__":
