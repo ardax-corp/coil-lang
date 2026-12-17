@@ -156,7 +156,11 @@ fn run_through_archive(compiled: Compiled, pipeline: &Pipeline) -> Run {
     let (bodies, pcs) = archive::decode(&loaded.native_mir).expect("decode the MIR section");
     let code = interpreted(bodies, &pcs);
     let start = coil_host::native_start(pipeline, &loaded.struct_layouts, None);
-    let program = ThreadProgram {
+    run_with_code(archived_thread_program(&loaded), code, start)
+}
+
+fn archived_thread_program(loaded: &common::ArchivedProgram) -> Arc<ThreadProgram> {
+    Arc::new(ThreadProgram {
         startup: Arc::new(loaded.startup.clone()),
         main: loaded.main,
         constants: Arc::new(loaded.constants.clone()),
@@ -167,8 +171,7 @@ fn run_through_archive(compiled: Compiled, pipeline: &Pipeline) -> Run {
         static_word_kinds: Arc::new(loaded.static_word_kinds.clone()),
         memory: common::MemoryStrategy::from_code(loaded.memory).expect("a known memory strategy"),
         memory_options: loaded.memory_options,
-    };
-    run_with_code(Arc::new(program), code, start)
+    })
 }
 
 /// Run `case` as `coil test` runs one: alone, on a runtime of its own, on this
@@ -653,6 +656,80 @@ fn wait_archive(pipeline: &Pipeline, compiled: &Compiled) -> common::ArchivedPro
     pipeline.archive(compiled.constants.clone(), |debug| {
         compiler::native_mir::archive::encode(&compiled.bodies, &body_ids(pipeline), &debug.inline_scopes)
     })
+}
+
+#[test]
+fn direct_wait_joint_archive_executes_with_transferred_layouts() {
+    use compiler::native_mir::archive::wait::experimental::{read, write};
+    let (pipeline, compiled) = compile_src_with_tests(include_str!("../../tests/memory/rc_direct_wait.coil"));
+    let program = wait_archive(&pipeline, &compiled);
+    let legacy = wait_bytes(&program);
+    let (bytes, receipt) = write(&pipeline, compiled.constants, &compiled.bodies).unwrap();
+    let receipt = receipt.as_ref().expect("fresh compiler receipt");
+    drop(compiled.bodies);
+    assert_eq!(bytes.len(), legacy.len() + 32 + 32 + 26);
+    assert!(read(&bytes, None).is_none());
+    assert!(read(&bytes[..bytes.len() - 1], Some(receipt)).is_none());
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(read(&changed, Some(receipt)).is_none());
+    for (input, certified) in [(&bytes, true), (&legacy, false)] {
+        let loaded = read(input, Some(receipt)).unwrap();
+        assert!(loaded.program == program);
+        assert_eq!(loaded.ids, body_ids(&pipeline));
+        let granted: Vec<_> = loaded.bodies.iter().filter(|b| b.mir.wait_owners.is_some()).map(|b| b.name.as_str()).collect();
+        assert_eq!(granted, if certified { vec!["direct_wait"] } else { vec![] });
+        if !certified {
+            let (plain, none) = write(&pipeline, program.constants.clone(), &loaded.bodies).unwrap();
+            assert!(none.is_none());
+            assert_eq!(plain.as_slice(), legacy.as_slice());
+        }
+        let code = interpreted(loaded.bodies, &loaded.ids);
+        let runtime = archived_thread_program(&loaded.program);
+        let reactor = Reactor::new(1);
+        for (name, entry) in pipeline.test_cases() {
+            let start = coil_host::native_start(&pipeline, &loaded.program.struct_layouts, None);
+            let context = machine::spawn_context(Arc::clone(&runtime), start, Arc::clone(&reactor), Some(Arc::clone(&code))).unwrap();
+            let print = Arc::new(Mutex::new(Vec::new()));
+            let report = reactor.run_test_here(context, test_case(*entry, true), Arc::clone(&print));
+            assert!(report.passed, "{name}, certified={certified}: {}", captured_output(&print));
+        }
+        reactor.shutdown();
+    }
+}
+
+#[test]
+#[ignore = "manual paired release timings"]
+fn direct_wait_joint_archive_timings() {
+    use compiler::native_mir::archive::wait::experimental::{read, write};
+    use std::time::Instant;
+    let compile = || compile_src_with_tests(include_str!("../../tests/memory/rc_direct_wait.coil"));
+    let (pipeline, compiled) = compile();
+    let ordinary = || wait_bytes(&wait_archive(&pipeline, &compiled));
+    let wrapped = || write(&pipeline, compiled.constants.clone(), &compiled.bodies).unwrap();
+    let legacy = ordinary();
+    let (bytes, receipt) = wrapped();
+    assert!(receipt.is_some());
+    eprintln!("bytes ordinary={} wrapped={}", legacy.len(), bytes.len());
+    let mut samples = [const { Vec::new() }; 5];
+    for round in 0..11 {
+        for index in 0..5 {
+            let i = if round % 2 == 0 { index } else { 4 - index };
+            let start = Instant::now();
+            match i {
+                0 => drop(std::hint::black_box(compile())),
+                1 => drop(std::hint::black_box(ordinary())),
+                2 => drop(std::hint::black_box(wrapped())),
+                3 => drop(std::hint::black_box(read(&legacy, None).unwrap())),
+                _ => drop(std::hint::black_box(read(&bytes, receipt.as_ref()).unwrap())),
+            }
+            samples[i].push(start.elapsed().as_micros());
+        }
+    }
+    for (name, mut times) in ["compile", "write", "wrapped write", "read", "wrapped read"].into_iter().zip(samples) {
+        times.sort_unstable();
+        eprintln!("{name} median {} us {times:?}", times[5]);
+    }
 }
 
 #[test]

@@ -385,3 +385,40 @@ homes, mismatched sites, omitted owners and missing exit coverage.
 Exercise the reader version matrix, round trips, cache and package
 execution, and wake and cancellation with real collector observations.
 Caller chains require a later schema that binds every pending call.
+
+### Joint experiment without format allocation
+
+Keep the integration harness separate from every loader. Use a local
+experimental envelope around unchanged archive 9.0 bytes (MIR 33).
+Its fixed prefix and little-endian archive length preserve alignment.
+The remaining bytes are the direct payload. With no eligible evidence
+write the ordinary archive unchanged. A normal archive always returns
+opaque bodies and retains the existing version checks.
+
+Only the trusted fresh compiler round trip can issue a process-local
+receipt for the whole envelope. Keep its digest outside the file. On
+read, refuse an envelope without its matching receipt before opening
+the archive. Decode the authenticated bytes anew and run the complete
+program checks again before comparing the reconstructed directory.
+Consume that decoded program for execution, including its layouts.
+This exercises the intended ordering without creating a public trust
+path for arbitrary external code. Production still needs independent
+provenance for complete entry and layout coverage or an authenticated
+compiler artifact, plus the version negotiation above.
+
+On this path Rust establishes the identity, coverage and stability of
+the homes. The same build-folded Counting `park_transfer.coil` table
+decides whether a complete blocked stop lends its view. There is no
+second runtime Rust decision to lend a view if the table declines it.
+The host keeps the synchronization, pin walk and withdrawal. Failure
+to establish evidence never chooses another liveness algorithm here.
+
+The experiment covers an unpruned compiler capture and interpreter
+execution. Cached native code still needs a mapping authenticated
+against both the verified program and the target image, including
+return offsets, code identity, stack locations and unwind coverage.
+Bind those facts to the exact lowered wait before permitting a cache
+hit to lend roots. Closure dispatch requires proof of the target,
+capture aliases and cleanup across all activations. Neither a foreign
+frame nor a separately owned heap gets an owner transfer from this
+directory. They require their own lifetime and synchronization rules.

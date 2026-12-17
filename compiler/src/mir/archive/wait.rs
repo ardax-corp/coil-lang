@@ -2,6 +2,8 @@
 //! accepts this evidence. Issuance requires fresh compiler evidence, but
 //! verification has access only to a decoded program and a proposed manifest.
 
+pub mod experimental;
+
 use std::collections::HashSet;
 
 use common::{ArchivedProgram, StartupOp, WORD_SCALAR};
@@ -115,9 +117,18 @@ impl VerifiedProgram {
     fn from_capture(source: &[NativeBody], source_ids: &HashMap<String, u32>, bytes: &[u8]) -> Option<Self> {
         let program = common::decode_archived_program(bytes).ok()?;
         let section = &program.native_mir;
+        if super::encode(source, source_ids, &common::section_inline_scopes(section)) != *section {
+            return None;
+        }
+        let verified = Self::verify(program)?;
+        (verified.ids == *source_ids).then_some(verified)
+    }
+
+    // Only after fresh section comparison or whole-envelope receipt validation.
+    fn verify(program: ArchivedProgram) -> Option<Self> {
+        let section = &program.native_mir;
         if program.version != common::ARCHIVE_VERSION || program.memory != common::MemoryStrategy::Counting.code()
             || !program.exports.is_empty() || program.static_word_kinds.len() != program.static_slot_count as usize
-            || super::encode(source, source_ids, &common::section_inline_scopes(section)) != *section
         {
             return None;
         }
@@ -134,7 +145,7 @@ impl VerifiedProgram {
         // Helpers may have labels without public entry ids. The visible
         // entry map must nevertheless close over all startup and main calls.
         let mut pcs = HashSet::new();
-        if ids != *source_ids || program.fn_symbols.len() != ids.len() || !program.fn_symbols.iter().all(|s| {
+        if program.fn_symbols.len() != ids.len() || !program.fn_symbols.iter().all(|s| {
             ids.get(&s.name) == Some(&s.body_id) && pcs.insert(s.body_id)
         }) || program.main.is_some_and(|pc| !pcs.contains(&pc)) {
             return None;
@@ -193,16 +204,24 @@ impl Capture {
     /// must remain opaque even after a successful first admission.
     pub fn admit(&self, payload: Option<&[u8]>) -> Vec<NativeBody> {
         let mut bodies = self.verified.bodies.clone();
-        let Some(claims) = payload.and_then(|bytes| Manifest::decode_direct(bytes, &self.verified)) else {
-            return bodies;
-        };
-        let verified = self.verified.records();
-        if verified == claims {
-            for record in verified {
-                bodies[record.ordinal].mir.wait_owners = Some(Box::new(record.proof()));
-            }
+        if let Some(records) = payload.and_then(|p| self.verified.check_records(p)) {
+            install(&mut bodies, records);
         }
         bodies
+    }
+}
+
+impl VerifiedProgram {
+    fn check_records(&self, payload: &[u8]) -> Option<Vec<Direct>> {
+        let claims = Manifest::decode_direct(payload, self)?;
+        let records = self.records();
+        (records == claims).then_some(records)
+    }
+}
+
+fn install(bodies: &mut [NativeBody], records: Vec<Direct>) {
+    for record in records {
+        bodies[record.ordinal].mir.wait_owners = Some(Box::new(record.proof()));
     }
 }
 
