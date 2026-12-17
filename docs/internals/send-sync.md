@@ -299,7 +299,12 @@ each other's objects instead of copying them. In place so far:
   count, even when several slots name one object. A compiler fork can
   install that count directly in a fresh read-only static. The worker
   resolves the word on its published heap and checks for a counted
-  cross-heap string or an immutable boxed scalar tuple owned elsewhere.
+  cross-heap string, scalar array or immutable boxed scalar tuple.
+  An array must be shared and unpinned, with packed bytes, single
+  precision floats or single scalar words with an explicit scalar
+  stamp and no pointer lanes. The count keeps its buffer alive.
+  Reference arrays in statics still use decode and retain. The
+  separate string edge check below applies only to fork arguments.
   For a tuple the published object must be shared and unpinned, have
   the product tag and a zero finalizer key, and store three to sixteen
   words. Each word needs an explicit `WORD_SCALAR` kind. The first

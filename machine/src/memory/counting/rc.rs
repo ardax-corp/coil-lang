@@ -2015,13 +2015,13 @@ impl Heap {
                     return false;
                 }
             }
-            // A read-only compiler argument pins the array and its
-            // owned buffer. Check any child owners through that pin.
-            Object::Array(a) if fork_argument && o.is_shared() && !o.is_pinned() => {
+            // The transport count pins a read-only array and its buffer.
+            // Scalar buffers have no child owners. Only argument slots
+            // have the separate proof for string edges.
+            Object::Array(a) if o.is_shared() && !o.is_pinned() => {
                 let array = a.as_ref();
-                if !array.is_packed() && !array.is_singles() && !array.is_scalar_words()
-                    && !self.fork_string_edges(o.addr(), array)
-                {
+                let leaf = array.is_packed() || array.is_singles() || array.is_scalar_words();
+                if !leaf && (!fork_argument || !self.fork_string_edges(o.addr(), array)) {
                     return false;
                 }
             }

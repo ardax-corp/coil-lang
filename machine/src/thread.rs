@@ -3646,11 +3646,29 @@ mod tests {
 
     #[test]
     fn worker_statics_carry_each_read_string_and_retire_on_the_source_heap() {
+        check_static_alias(None);
+    }
+
+    #[test]
+    fn worker_statics_carry_scalar_buffers_until_the_last_alias_leaves() {
+        for data in [
+            ObjArray::from_bytes(vec![7, 9, 11]),
+            ObjArray::from_singles(vec![7.5, -0.0, 11.25]),
+            ObjArray::new(vec![Value::from(300i64), Value::from(301i64)]).of_kind(common::WORD_SCALAR),
+        ] {
+            check_static_alias(Some(data));
+        }
+    }
+
+    fn check_static_alias(data: Option<ObjArray>) {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
         let live = source.live_object_count();
-        let (s, _) = source.alloc(crate::memory::ObjString::from("shared static"), Object::String);
+        let s = match data {
+            Some(a) => source.alloc(a, Object::Array).0,
+            None => source.alloc(crate::memory::ObjString::from("shared static"), Object::String).0,
+        };
         let (a, _) = source.alloc(ObjArray::new(vec![Value::from(42i64)]), Object::Array);
         source.rc_retain(Value::from(s.addr()));
         source.rc_retain(Value::from(a.addr()));
@@ -3672,7 +3690,7 @@ mod tests {
             assert_eq!(rt.statics[0].bits(), words[0]);
             assert_eq!(rt.statics[1], rt.statics[0]);
             assert_eq!(heap.rc_object(rt.statics[0]).unwrap().rc_count(), 2);
-            // The array still has a deferred transport owner.
+            // The untyped array still has a deferred transport owner.
             let array = heap.rc_object(rt.statics[2]).unwrap();
             assert_eq!(array.rc_count(), 2);
             heap.rc_release_pending();
