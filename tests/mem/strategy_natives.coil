@@ -29,8 +29,14 @@ test("the heap's counters and nursery cursors have addresses") {
 test("the layout names the runtime's offsets") {
     // The header count word is at 4, the flags byte at 1.
     assert!(layout(0) == 4 && layout(1) == 1);
+    // Archive 8.84 appends the wide-instance plan and spill layout.
+    let i = 62;
+    while i < 72 {
+        assert!(layout(i) != -1);
+        i += 1;
+    }
     // Unknown names are -1.
-    assert!(layout(62) == -1 && layout(-1) == -1);
+    assert!(layout(72) == -1 && layout(-1) == -1);
     let k = 4;
     assert!(layout(k) == layout(4));
 }
