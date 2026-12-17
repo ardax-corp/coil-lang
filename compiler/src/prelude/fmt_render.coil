@@ -1,4 +1,4 @@
-// The portable `FORMAT` renderer, in Coil. Embedded in the compiler as
+// The `format` renderer, in Coil. Embedded in the compiler as
 // module `fmt_render`; every program depends on it, as on `core`, so a
 // packaged binary carries it and needs no stdlib to run it.
 //
@@ -8,9 +8,9 @@
 // `float_arg` or `str_arg`, each of which walks the format string to its
 // next specifier and renders the argument by that letter, then `finish`.
 // A format of no arguments is `literal`. A leading `%s` and a format of
-// only `%s` stay the runtime's string append, and a float's text stays the
-// runtime's. The `FORMAT` op older archives hold keeps the runtime's
-// renderer (`machine/src/format.rs`); this one writes the same bytes.
+// only `%s` concatenate as string `+` does (`string_concat`), and a float's
+// text is the runtime's `STRINGIFY`. It writes the bytes the runtime's
+// `FORMAT` renderer wrote before it moved here.
 
 use prelude::num::{wrapping_mul, wrapping_sub};
 use string::from_bytes;

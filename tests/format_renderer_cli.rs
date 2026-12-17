@@ -1,7 +1,6 @@
 //! A `format` renders through the embedded Coil renderer
-//! (`compiler/src/prelude/fmt_render.coil`); the runtime's `FORMAT` only
-//! appends strings (string `+`, `join`, a leading `%s`) and runs archives
-//! compiled before the renderer moved. `tests/strings/format_renderer_fixture.coil`
+//! (`compiler/src/prelude/fmt_render.coil`) and string `+` is `string_concat`:
+//! MIR has no `Format` instruction. `tests/strings/format_renderer_fixture.coil`
 //! holds the runtime renderer's output, which the Coil one must match.
 
 use std::path::{Path, PathBuf};
@@ -37,6 +36,6 @@ fn format_lowers_to_the_coil_renderer() {
     let out = Command::new(&bin).args(["dissect", "--fn", "main"]).arg(&file).output().expect("coil dissect");
     let mir = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(mir.contains("call.i64") && !mir.contains(" format "), "{mir}");
+    assert!(mir.contains("call.i64"), "{mir}");
     let _ = std::fs::remove_dir_all(&dir);
 }
