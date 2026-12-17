@@ -65,8 +65,7 @@ fn via(fn(int) -> int f, int n) -> int {
 fn main() {
     let kept = new Item(11, 2, 3, 4, 5);
     let live = weak(kept);
-    // The interpreter can resolve this edge in the same activation.
-    // Compiled apply still lacks a complete caller spill.
+    // Both engines must resolve the actual indirect target.
     let indirect = via(inner, 61);
     let first = middle(41);
     let second = inner(51);
