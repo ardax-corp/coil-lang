@@ -2375,6 +2375,7 @@ fn loop_blocks(f: &MirFunc) -> HashSet<BlockId> {
 
 /// What [`Lower::lower_block`] reads of the body's lowering.
 struct BlockCx<'a> {
+    preds: &'a [Vec<BlockId>],
     headers: &'a HashSet<BlockId>,
     spins: &'a HashSet<BlockId>,
     dropped_in: &'a HashMap<BlockId, HashSet<ValueId>>,
@@ -8170,7 +8171,8 @@ impl<'a> Lower<'a> {
         self.loop_refills = loop_refills(f, &viewed, &self.lazy_views);
         self.loop_blocks = loop_blocks(f);
         self.def_blocks = f.blocks.iter().flat_map(|b| b.insts.iter().map(move |i| (i.dest(), b.id))).collect();
-        self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &f.preds()));
+        let preds = f.preds();
+        self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &preds));
         let dropped_in = views_dropped_in(f, &viewed, &self.lazy_views, &self.loop_refills);
 
         // Loops checked once on the way in ([`GuardLoop`]): an edge into
@@ -8179,7 +8181,7 @@ impl<'a> Lower<'a> {
         let guards = if machine::native::array_slots().inline_view { guard_loops(f, &viewed, &self.singles) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
         let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[&g.header]).collect();
-        let cx_blocks = BlockCx { headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
+        let cx_blocks = BlockCx { preds: &preds, headers: &headers, spins: &spins, dropped_in: &dropped_in, viewed: &viewed };
         for blk in &f.blocks {
             for (k, g) in guards.iter().enumerate() {
                 let to = if g.body.contains(&blk.id) { slow_headers[k] } else { dispatch[k] };
@@ -8415,8 +8417,8 @@ impl<'a> Lower<'a> {
         self.src_at(f.term_loc(blk.id));
         if !tail {
             match self.known_arms.get(&blk.id) {
-                Some(&dest) => self.term(f, blk.id, &Terminator::Jump { dest })?,
-                None => self.term(f, blk.id, blk.term.as_ref().ok_or("no terminator")?)?,
+                Some(&dest) => self.term(f, cx.preds, blk.id, &Terminator::Jump { dest })?,
+                None => self.term(f, cx.preds, blk.id, blk.term.as_ref().ok_or("no terminator")?)?,
             }
         }
         Ok(())
@@ -13710,14 +13712,13 @@ impl<'a> Lower<'a> {
     /// one of the two values the condition compares (a min or a max, as C
     /// compilers make one); an int or bool φ takes any (a `cmov`). Returns
     /// the join and its predecessor on the taken and on the other path.
-    fn pick(&self, f: &MirFunc, here: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
-        let block = |id: BlockId| f.blocks.iter().find(|b| b.id == id);
+    fn pick(&self, f: &MirFunc, preds: &[Vec<BlockId>], here: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
+        let block = |id: BlockId| f.blocks.get(id.index());
         // An empty block only `here` enters, and where it goes.
         let arm = |id: BlockId| {
             let b = block(id)?;
             let Some(Terminator::Jump { dest }) = b.term else { return None };
-            let only_here = f.blocks.iter().filter(|p| block_targets(p).contains(&id)).all(|p| p.id == here)
-                && block(here).is_some_and(|h| block_targets(h).iter().filter(|t| **t == id).count() == 1);
+            let only_here = preds[id.index()] == [here];
             (b.insts.is_empty() && only_here && dest != id).then_some(dest)
         };
         let (join, from_t, from_n) = match (arm(taken), arm(not_taken)) {
@@ -13754,7 +13755,7 @@ impl<'a> Lower<'a> {
     /// Assign the φs of `to` for the edge from `from`.
     fn edge_phis(&mut self, f: &MirFunc, from: BlockId, to: BlockId) -> Result<(), String> {
         self.edge_refills(f, from, to);
-        let blk = f.blocks.iter().find(|b| b.id == to).ok_or("missing block")?;
+        let blk = f.blocks.get(to.index()).ok_or("missing block")?;
         let mut moves = Vec::new();
         for inst in &blk.insts {
             if let MirInst::Phi { dest, args, .. } = inst {
@@ -13802,52 +13803,57 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn term(&mut self, f: &MirFunc, here: BlockId, t: &Terminator) -> Result<(), String> {
+    /// Emit the selects for a diamond recognized by `pick`.
+    fn emit_pick(&mut self, f: &MirFunc, cond: ValueId, (join, from_t, from_n): (BlockId, BlockId, BlockId)) -> Result<(), String> {
+        let c = self.get(f, cond);
+        let blk = f.block(join);
+        let mut moves = Vec::new();
+        for inst in &blk.insts {
+            if let MirInst::Phi { dest, args, .. } = inst {
+                let arg = |p: BlockId| args.iter().find(|(q, _)| *q == p).map(|(_, v)| *v).ok_or("φ without this edge");
+                moves.push((*dest, arg(from_t)?, arg(from_n)?));
+            }
+        }
+        // Read every source first: one φ may read another φ of the join.
+        let mut vals = Vec::new();
+        for &(dest, t, n) in &moves {
+            let x = if t == n {
+                self.get(f, t)
+            } else {
+                let (a, b) = (self.get(f, t), self.get(f, n));
+                self.b.ins().select(c, a, b)
+            };
+            let single = match self.single_var(dest) {
+                Some(var) => {
+                    let (a, b) = (self.single_of(f, t), self.single_of(f, n));
+                    Some((var, if t == n { a } else { self.b.ins().select(c, a, b) }))
+                }
+                None => None,
+            };
+            vals.push((dest, x, single));
+        }
+        for (dest, x, single) in vals {
+            self.set(f, dest, x);
+            if let Some((var, s)) = single {
+                self.b.def_var(var, s);
+            }
+        }
+        let to = self.blocks[&join];
+        self.b.ins().jump(to, &[]);
+        Ok(())
+    }
+
+    fn term(&mut self, f: &MirFunc, preds: &[Vec<BlockId>], here: BlockId, t: &Terminator) -> Result<(), String> {
         match t {
             Terminator::Jump { dest } => {
                 self.edge_phis(f, here, *dest)?;
                 let to = self.blocks[dest];
                 self.b.ins().jump(to, &[]);
             }
-            Terminator::Br { cond, taken, not_taken } if self.pick(f, here, *cond, *taken, *not_taken).is_some() => {
-                let (join, from_t, from_n) = self.pick(f, here, *cond, *taken, *not_taken).expect("pick");
-                let c = self.get(f, *cond);
-                let blk = f.blocks.iter().find(|b| b.id == join).ok_or("missing block")?;
-                let mut moves = Vec::new();
-                for inst in &blk.insts {
-                    if let MirInst::Phi { dest, args, .. } = inst {
-                        let arg = |p: BlockId| args.iter().find(|(q, _)| *q == p).map(|(_, v)| *v).ok_or("φ without this edge");
-                        moves.push((*dest, arg(from_t)?, arg(from_n)?));
-                    }
-                }
-                // Read every source first: one φ may read another φ of the join.
-                let mut vals = Vec::new();
-                for &(dest, t, n) in &moves {
-                    let x = if t == n {
-                        self.get(f, t)
-                    } else {
-                        let (a, b) = (self.get(f, t), self.get(f, n));
-                        self.b.ins().select(c, a, b)
-                    };
-                    let single = match self.single_var(dest) {
-                        Some(var) => {
-                            let (a, b) = (self.single_of(f, t), self.single_of(f, n));
-                            Some((var, if t == n { a } else { self.b.ins().select(c, a, b) }))
-                        }
-                        None => None,
-                    };
-                    vals.push((dest, x, single));
-                }
-                for (dest, x, single) in vals {
-                    self.set(f, dest, x);
-                    if let Some((var, s)) = single {
-                        self.b.def_var(var, s);
-                    }
-                }
-                let to = self.blocks[&join];
-                self.b.ins().jump(to, &[]);
-            }
             Terminator::Br { cond, taken, not_taken } => {
+                if let Some(pick) = self.pick(f, preds, here, *cond, *taken, *not_taken) {
+                    return self.emit_pick(f, *cond, pick);
+                }
                 let c = self.get(f, *cond);
                 // On x64 a branch on a spilled flag lowers to test r,r,
                 // reloading the same slot for each operand. Compare the
@@ -13857,12 +13863,23 @@ impl<'a> Lower<'a> {
                 } else {
                     c
                 };
-                // One block per edge, so a φ move on one edge never
-                // reaches the other successor.
-                let et = self.b.create_block();
-                let en = self.b.create_block();
+                // Branch directly to a plain arm. Keep a split edge for
+                // φ moves and view refills, and at joins where loop
+                // rotation needs a private target for header values.
+                let [et, en] = [*taken, *not_taken].map(|dest| {
+                    if preds[dest.index()] == [here] && !self.loop_refills.contains_key(&dest)
+                        && !f.block(dest).insts.iter().any(MirInst::is_phi)
+                    {
+                        self.blocks[&dest]
+                    } else {
+                        self.b.create_block()
+                    }
+                });
                 self.b.ins().brif(c, et, &[], en, &[]);
                 for (edge, dest) in [(et, *taken), (en, *not_taken)] {
+                    if edge == self.blocks[&dest] {
+                        continue;
+                    }
                     self.b.switch_to_block(edge);
                     self.edge_phis(f, here, dest)?;
                     let to = self.blocks[&dest];
