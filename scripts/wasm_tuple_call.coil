@@ -1,0 +1,50 @@
+use gc::{collect, weak, Weak, upgrade, set_auto_collect};
+use io::sync::println;
+use string::format;
+
+class Child {
+    pub id: int,
+}
+
+#[inline(never)]
+fn first<T>(Vec<T> xs) -> T {
+    return xs[0];
+}
+
+#[inline(never)]
+fn exercise_tuple() {
+    let kept = new Child(11);
+    let xs: Vec<(Child, (int, int))> = [];
+    xs.push((kept, (1, 2)));
+    xs.push((new Child(3), (4, 5)));
+    let saved = first(xs);
+    xs[0] = (new Child(6), (7, 8));
+    xs.insert(1, (kept, (9, 10)));
+    let _ = xs.remove(2);
+    collect();
+    check(saved[0].id == 11 && xs[0][0].id == 6 && xs[1][0].id == 11);
+    xs.clear();
+    check(saved[1][1] == 2 && kept.id == 11);
+}
+
+fn check(bool ok) {
+    if !ok {
+        panic "container mismatch";
+    }
+}
+
+#[inline(never)]
+fn expired() -> Weak<Child> {
+    let dead = new Child(23);
+    return weak(dead);
+}
+
+#[allocator(MarkSweep)]
+fn main() {
+    let _ = set_auto_collect(false);
+    let owner = new Child(71);
+    let w = expired();
+    exercise_tuple();
+    let read = match upgrade(w) { Some(v) => v.id, None => 0, };
+    let _ = println(format("%i %i", read, owner.id));
+}
