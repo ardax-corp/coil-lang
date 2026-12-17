@@ -115,13 +115,17 @@ stack order and finalize exactly once.
 
 ### Direct condition waits
 
-Fresh MIR may prove one direct condition wait in a task body or in a
-helper it calls directly. Each frame is straight-line and has only the
-scalar condition key as a parameter. The helper takes that key unchanged.
-Its caller awaits one scalar word, held separately from every live
-owner. The host also returns a scalar status into a separate register.
-The count pass distinguishes a task entry from a helper. A helper's
-evidence alone cannot authorize the task.
+Fresh MIR may prove a condition wait in a task body or at the end
+of a chain of direct calls in one activation. Each frame is straight-line
+and has only the scalar condition key as a parameter. Each call passes
+that key unchanged and awaits one scalar word, held separately from
+every live owner. The host returns a scalar status into a separate register.
+
+The compiler starts at condition waits and walks direct calls backwards
+to find candidate helpers. A recursive component with no such wait
+cannot seed this walk. Reachability grants no permission. The count
+pass distinguishes the task entry from its helpers and certifies each
+frame independently.
 
 The count pass lists the locally allocated objects in definition order.
 Only initialization with scalar fields is allowed before the wait.
@@ -131,26 +135,30 @@ existing 64-bit mask, a normal decrement after the wait and a decrement
 in the cancellation pad. The pad may cover later acquisitions too. If
 its own mask cannot be represented, the entire wait stays opaque.
 
-At interpreter exit the activation must start at the task entry. With
-two frames the first must be stopped at the certified call, its label
-must resolve to the actual second body and the second must be stopped
-at its certified wait. Both frames must have contiguous, disjoint ranges
-in the same register buffer. No retries, external homes or compiled
+At interpreter exit the activation must start at the task entry. Every
+caller must be stopped at its certified call and the label must resolve
+to the actual next body. The leaf must be stopped at its certified wait.
+All frames must occupy contiguous, disjoint ranges in the same register
+buffer. No retries, external homes or compiled
 callees are allowed. The interpreter validates every index, cleanup bit
 and nonzero home against its own frame before publishing anything.
-The borrowed mask covers only the wait's owners. For example, three locals in homes 0 through 2 produce mask 7
+The borrowed mask covers only the wait's owners. For example, three
+locals in homes 0 through 2 produce mask 7
 even if the returned value will later occupy home 3. The register
 buffer stays fixed until the parked call is consumed.
 
-Bit zero refers to the first frame's home base. For a helper, add the
-caller's home count and the helper's register count to each local home
-index. This skips intervening SSA words. Check each resulting index
-before shifting. If even one index exceeds 63, discard the entire view.
-The same rule applies when one frame lacks evidence, including a frame
-with no positively identified owners. The two-frame case in
-`tests/memory/rc_direct_wait.coil` keeps a caller object live for the
-addition after return and reads the helper object on wake. Cancellation
-must release both without executing the addition.
+Bit zero refers to the first frame's home base. For each later frame,
+advance by the previous frame's home count and the current frame's
+register count. The mask skips intervening SSA words. Each frame must
+contribute at least one bit, so more than 64 frames always fail. Even
+a shorter chain fails if any home lies beyond index 63. Check each
+index before shifting. Discard the whole view if any frame fails.
+
+The three-frame case in `tests/memory/rc_direct_wait.coil` keeps two
+objects in the task entry and one in each helper. All four owners
+survive the wait. Cancellation releases them without executing the
+pending additions. In the compiler test an extra call in the middle
+prevents certification of that frame even when both neighbors qualify.
 
 The interpreter uses the otherwise empty yielded word of a wait to
 identify the exact boxed activation attesting to the set. The machine
@@ -185,9 +193,14 @@ during scope teardown.
   edges, and version the section with an explicit old-reader policy.
   A cleanup mask by itself cannot distinguish older uncertified bodies.
   This implementation keeps the archive and MIR formats unchanged.
-- **Scope::spawn** adds a wrapper and closure call. Each caller needs
-  ownership facts for the precise pending return, including captures,
-  arguments retained for retry and any result still awaiting publication.
+- **Scope::spawn** passes a task handle and a function value to
+  `__task_body` in `compiler/src/prelude/task.coil`. That wrapper calls
+  the function and stores its result in the task. `CallIndirect` uses
+  `apply_value` to resolve the target and arguments at runtime. A direct
+  label alone cannot prove ownership of the task handle, closure,
+  possibly aliased captures and pending result. This needs a specialized
+  wrapper or a verified target and capture map covering unwind as well
+  as return, including any arguments retained for retry.
   The engine must bind every map to the stopped chain and distinguish
   a proven empty frame from a missing map. Publish and withdraw the
   chain together. An uncovered caller, mixed-engine callee or foreign
