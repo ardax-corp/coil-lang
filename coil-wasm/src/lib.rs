@@ -88,7 +88,8 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
         }
         if [emit::ROOTS_ENTER, emit::ROOTS_LEAVE, emit::COLLECT_CHAIN].iter().all(|name| r.exports.contains_key(*name))
             && env.data_at.checked_add(8 * 512).is_some()
-            && bodies.iter().any(|b| emit::explicit_collect(&b.mir))
+            && (bodies.iter().any(|b| emit::explicit_collect(&b.mir))
+                || (r.exports.contains_key(emit::POLL_CHAIN) && bodies.iter().any(|b| emit::has_loop(&b.mir))))
         {
             use enc::{I32 as P, I64 as W};
             let (enter, a) = r.func(emit::ROOTS_ENTER)?;
@@ -100,7 +101,16 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
             {
                 return Err("the runner has a different compiled root chain protocol".into());
             }
-            env.chain = Some(emit::Chain { enter, leave, collect });
+            let poll = if r.exports.contains_key(emit::POLL_CHAIN) && env.data_at.checked_add(8 * 513).is_some() {
+                let (poll, ty) = r.func(emit::POLL_CHAIN)?;
+                if ty.params != [P, P, P, P, W] || !ty.results.is_empty() {
+                    return Err("the runner has a different compiled chain pressure protocol".into());
+                }
+                Some(poll)
+            } else {
+                None
+            };
+            env.chain = Some(emit::Chain { enter, leave, collect, poll });
         } else if r.exports.contains_key(emit::COLLECT_PAIR)
             && bodies.iter().any(|b| b.mir.is_collect_leaf())
             && let Some(main) = bodies.iter().find(|b| pcs.get(&b.name) == Some(&pc))
@@ -141,14 +151,15 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
             is_drop: b.name.ends_with("::drop") && b.mir.params.len() == 1,
             may_park: false,
             collect_leaf: b.mir.is_collect_leaf(),
-            collects: env.chain.is_some() && emit::explicit_collect(&b.mir),
+            collects: env.chain.is_some_and(|chain| emit::explicit_collect(&b.mir)
+                || (chain.poll.is_some() && emit::has_loop(&b.mir))),
         })
         .collect();
     let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| b.entry.map(|l| (l, i))).collect();
     // Which bodies get code: those the emitter takes whole that have an
     // entry the runtime can name.
     let mut refused: Vec<Option<String>> = bodies.iter().zip(&callees).map(|(b, c)| if c.pc.is_none() { Some("no entry id".to_string()) } else { emit::refusal(&b.mir) }).collect();
-    // Spill only across direct edges that can reach an explicit collection.
+    // Spill only across direct edges that can reach a collection or loop.
     let mut callees = callees;
     if env.chain.is_some() {
         loop {
@@ -184,7 +195,12 @@ fn lower_all(env: &emit::Env, bodies: &[compiler::native_mir::NativeBody], pcs: 
         // record. It is visible only while linked into the active ctx.
         // The chain protocol instead shares a single synchronous spill
         // area. The runner copies it before entering any callee.
-        let reserve = if env.chain.is_some() { 512 } else { env.collect_pair.map_or(0, |(n, _)| n + 2) };
+        let reserve = if let Some(chain) = env.chain {
+            // The current generation sits outside the reusable spill.
+            512 + usize::from(chain.poll.is_some())
+        } else {
+            env.collect_pair.map_or(0, |(n, _)| n + 2)
+        };
         let mut data = vec![0; reserve];
         let mut funcs = Vec::new();
         let mut changed = false;

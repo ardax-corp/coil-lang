@@ -20,6 +20,7 @@ use crate::module::FuncType;
 mod lanes;
 mod maps;
 
+pub const POLL_CHAIN: &str = "coil_wasi_poll_chain_v1";
 pub const ROOTS_ENTER: &str = "coil_wasi_roots_enter_v1";
 pub const ROOTS_LEAVE: &str = "coil_wasi_roots_leave_v1";
 pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
@@ -29,6 +30,20 @@ pub struct Chain {
     pub enter: u32,
     pub leave: u32,
     pub collect: u32,
+    pub poll: Option<u32>,
+}
+
+fn positions(f: &MirFunc) -> Vec<usize> {
+    let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
+    let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
+    for (i, b) in f.blocks.iter().enumerate() {
+        pos_of[b.id.0 as usize] = i;
+    }
+    pos_of
+}
+
+pub fn has_loop(f: &MirFunc) -> bool {
+    cfg::analyze(f, &positions(f), &[]).is_ok_and(|cfg| cfg.loop_header.contains(&true))
 }
 
 pub fn explicit_collect(f: &MirFunc) -> bool {
@@ -428,6 +443,8 @@ struct Park {
     rec: u32,
     ps: u32,
     prec: u32,
+    // The incoming caller generation, never a managed word.
+    token: Option<u32>,
     /// An `i64` local: what `yield from` sends.
     send: u32,
     has_send: u32,
@@ -511,11 +528,7 @@ enum Frame {
 impl<'a> Lower<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(env: &'a Env, f: &'a MirFunc, park_sites: Option<&[BlockId]>, callees: &'a [Callee], by_label: &'a HashMap<Label, usize>, pc: Option<u32>, site_pc: Option<u32>, sites: &'a mut Vec<NativeSite>, data: &'a mut Vec<u64>) -> Result<Self, String> {
-        let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
-        let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
-        for (i, b) in f.blocks.iter().enumerate() {
-            pos_of[b.id.0 as usize] = i;
-        }
+        let pos_of = positions(f);
         let mut cfg = cfg::analyze(f, &pos_of, &[])?;
         // A resume's way to each park site: from the entry through the
         // header of each loop the site is in, outermost first, so each loop
@@ -603,6 +616,7 @@ impl<'a> Lower<'a> {
             rec: alloc(enc::I32, &mut locals),
             ps: alloc(enc::I32, &mut locals),
             prec: alloc(enc::I32, &mut locals),
+            token: env.chain.and_then(|c| c.poll).map(|_| alloc(enc::I64, &mut locals)),
             send: alloc(enc::I64, &mut locals),
             has_send: alloc(enc::I64, &mut locals),
             calls: alloc(enc::I32, &mut locals),
@@ -1244,6 +1258,9 @@ impl<'a> Lower<'a> {
         }
         let entry = self.pos_of[self.f.entry.0 as usize];
         if self.park.is_some() {
+            if let Some(token) = self.park.as_ref().and_then(|p| p.token) {
+                self.c.i32_const(self.env.data_at as i32).i64_load(512 * 8).local_set(token);
+            }
             self.restore();
             self.c.block();
             self.ctx.push(Frame::Park);
@@ -1486,6 +1503,7 @@ impl<'a> Lower<'a> {
             // All phi destinations now own their values. No operation
             // scratch, call operand or temporary is live across this jump.
             self.poll_main(from_id);
+            self.poll_chain(from_id);
         }
         if back || self.cfg.merge[to] {
             let want = if back { Frame::Loop(to) } else { Frame::BlockBefore(to) };
@@ -1534,6 +1552,10 @@ impl<'a> Lower<'a> {
         self.c.i32_const(pc as i32).i32_const(child as i32).local_get(record);
         self.c.i32_const(self.env.data_at as i32).i32_const(n).call(chain.enter).local_set(self.t1);
         if pc == main { self.c.end(); }
+        if chain.poll.is_some() {
+            // Publish zero on refusal, including a recursive main.
+            self.c.i32_const(self.env.data_at as i32).local_get(self.t1).i64_store(512 * 8);
+        }
         Some(chain)
     }
 
@@ -1619,6 +1641,29 @@ impl<'a> Lower<'a> {
         self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
         self.ctx();
         self.c.i64_load(self.env.ctx_calls).i64_eqz().raw(enc::I32_AND);
+    }
+
+    // Only frames with real linked incoming calls can participate.
+    // No synthetic host call record or live operand at this boundary.
+    fn poll_chain(&mut self, from: BlockId) {
+        let (Some(poll), Some((main, _)), Some(pc), Some(p)) =
+            (self.env.chain.and_then(|c| c.poll), self.env.collect_main, self.pc, &self.park) else { return };
+        let Some(token) = p.token else { return };
+        let n = self.park_words();
+        if pc == main || n == 0 || n > 512 || self.callees.iter().any(|c| c.func.is_none()) { return }
+        let at = self.env.data_at as i32;
+        let rec = p.rec;
+        self.ctx();
+        self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz();
+        self.c.local_get(rec).i32_eqz().raw(enc::I32_AND);
+        self.c.local_get(token).i64_eqz().i32_eqz().raw(enc::I32_AND).if_();
+        self.spill_words(at);
+        self.ctx();
+        self.c.i32_const(pc as i32).i32_const(at).i32_const(n as i32).local_get(token).call(poll);
+        self.drop_views();
+        let site = self.site(Some(self.f.term_loc(from)));
+        self.check(site);
+        self.c.end();
     }
 
     fn poll_main(&mut self, from: BlockId) {
@@ -2997,6 +3042,9 @@ impl<'a> Lower<'a> {
                     // exact generation before unlink, bail or park handling.
                     self.ctx();
                     self.c.local_get(self.t1).call(chain.leave);
+                    if let Some(token) = self.park.as_ref().and_then(|p| p.token) {
+                        self.c.i32_const(self.env.data_at as i32).local_get(token).i64_store(512 * 8);
+                    }
                 }
                 if record {
                     self.pop_call();

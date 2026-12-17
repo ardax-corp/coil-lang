@@ -535,8 +535,9 @@ pub mod wasi {
 
     /// # Safety
     /// After the back edge's last move, supply either a complete direct
-    /// interpreter chain with its actual depth or a sole compiled main
-    /// (None). Hold the guard only across the synchronous native poll.
+    /// interpreter chain with its actual depth or a complete compiled chain
+    /// without parked census authority (None). Hold the guard only across
+    /// the synchronous native poll.
     pub unsafe fn header(ctx: *mut NativeCtx, body: usize, regs: &[u64], scratch: &[u64], frames: Option<usize>) -> impl Drop + use<> {
         install(ctx, body, regs, scratch, frames, true)
     }
