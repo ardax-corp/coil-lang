@@ -1,11 +1,13 @@
 // @skip memory-arena Checks Counting finalizer timing.
 // @skip memory-gc Checks Counting finalizer timing.
 // Direct entry without the closure or generator frames of Scope::spawn.
-use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_join, task_yield, task_cancel, task_cond_new, task_cond_wait, task_cond_notify};
+use prelude::task::{task_scope_open, task_scope_close, task_scope_error, task_spawn, task_join, task_yield, task_cancel, task_cond_new, task_cond_wait, task_cond_notify};
 use gc::collect;
 use tests::assert;
 
 static let drops: int = 0;
+
+static let released: int = 0;
 
 static let value: int = 0;
 
@@ -16,6 +18,7 @@ class Token {
 impl Token {
     fn drop() {
         drops += self.id;
+        released += 1;
     }
 }
 
@@ -28,6 +31,7 @@ gen fn direct_wait(int key) -> coroutine<unit, unit, int> {
 
 fn exercise(bool cancel) -> bool {
     drops = 0;
+    released = 0;
     value = 0;
     let s = task_scope_open();
     let key = task_cond_new();
@@ -51,7 +55,7 @@ fn exercise(bool cancel) -> bool {
     } else {
         status == 0 && value == 11
     };
-    return blocked && queued && finished && drops == 11;
+    return blocked && queued && finished && drops == 11 && released == 1;
 }
 
 test("direct wait keeps the owner across a signal") {
@@ -60,4 +64,64 @@ test("direct wait keeps the owner across a signal") {
 
 test("direct wait cancellation releases the owner once") {
     assert!(exercise(true));
+}
+
+gen fn grouped_wait(int key) -> coroutine<unit, unit, int> {
+    let first = new Token(1);
+    let second = new Token(10);
+    let third = new Token(100);
+    let _ = task_cond_wait(key);
+    value = first.id + second.id + third.id;
+    return 0;
+}
+
+test("each blocked task lends and withdraws a complete set of local owners") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let a = task_cond_new();
+    let b = task_cond_new();
+    let first = task_spawn(s, grouped_wait(a));
+    let second = task_spawn(s, grouped_wait(b));
+    task_yield();
+    collect();
+    let blocked = drops == 0 && value == 0;
+    task_cond_notify(a);
+    collect();
+    let queued = drops == 0 && value == 0;
+    let status = task_join(first);
+    collect();
+    let resumed = status == 0 && drops == 111 && released == 3 && value == 111;
+    value = 0;
+    task_cancel(second);
+    collect();
+    let cancelling = drops == 111 && value == 0;
+    // Closing the scope waits for the cancelled child's cleanup.
+    let closed = task_scope_close(s);
+    collect();
+    collect();
+    assert!(blocked && queued && resumed && cancelling);
+    assert!(closed == 0 && drops == 222 && released == 6 && value == 0);
+}
+
+gen fn stop_scope() -> coroutine<unit, unit, int> {
+    collect();
+    panic "stop the scope";
+}
+
+test("scope failure unwinds all three owners of its blocked child") {
+    drops = 0;
+    released = 0;
+    value = 0;
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let _ = task_spawn(s, grouped_wait(key));
+    let _ = task_spawn(s, stop_scope());
+    let status = task_scope_close(s);
+    let message = task_scope_error(s);
+    collect();
+    collect();
+    assert!(status == 1 && message == "stop the scope");
+    assert!(released == 3 && drops == 111 && value == 0);
 }
