@@ -1319,6 +1319,8 @@ impl Slab {
         }
     }
 
+    // Callers read one hook. Inline the lookup so the full table need not be copied.
+    #[inline(always)]
     fn hooks(&self) -> crate::native::StrategyTable {
         self.chunks.code.as_ref().map_or_else(Default::default, |c| c.strategy())
     }
