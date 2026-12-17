@@ -1222,15 +1222,6 @@ fn external_arrays<'a>(f: &'a MirFunc, body: &'a HashSet<BlockId>) -> impl Itera
     })
 }
 
-/// The blocks `blk` may jump to.
-fn block_targets(blk: &compiler::native_mir::MirBlock) -> Vec<BlockId> {
-    match &blk.term {
-        Some(Terminator::Jump { dest }) => vec![*dest],
-        Some(Terminator::Br { taken, not_taken, .. }) | Some(Terminator::JumpIfMatch { taken, not_taken, .. }) => vec![*taken, *not_taken],
-        _ => Vec::new(),
-    }
-}
-
 /// The natural loop of the back edge `src` -> `header`: the blocks that
 /// reach `src` without passing `header`, and `header`.
 fn loop_body(preds: &[Vec<BlockId>], header: BlockId, src: BlockId) -> HashSet<BlockId> {
