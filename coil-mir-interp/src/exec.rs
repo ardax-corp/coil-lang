@@ -882,6 +882,8 @@ unsafe fn run<const DEBUG: bool>(act: *mut Activation) -> u64 {
                 let to = &exec.blocks[block];
                 ip = to.first as usize;
                 if to.header && (*ctx).gc_due != 0 {
+                    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                    { (*act).mixed = None; }
                     (*frame).ip = AT_BLOCK_START;
                     // Every edge move has committed. All call results
                     // are in registers, and no host argv is outstanding.

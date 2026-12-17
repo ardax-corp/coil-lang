@@ -636,7 +636,7 @@ fn wide_return(body: &Body, op: &compiler::native_mir::MirInst) -> Option<()> {
 // site. No outstanding operands, nested native frames, pads or back-edge
 // polls. A failing bounds check unwinds and revokes the offer.
 fn empty_prefix(body: &Body) -> Option<(u32, usize)> {
-    use compiler::native_mir::{MirAllocKind, MirCastKind, MirInst, Terminator};
+    use compiler::native_mir::{MirAllocKind, MirBinOp, MirCastKind, MirInst, MirTy, Terminator};
     let f = &body.mir;
     let exec = body.exec();
     let collect = common::host_native_id(common::GC_COLLECT_NATIVE)?;
@@ -647,12 +647,14 @@ fn empty_prefix(body: &Body) -> Option<(u32, usize)> {
         if std::mem::replace(seen.get_mut(index as usize)?, true) { continue }
         let b = f.blocks.get(index as usize)?;
         let e = exec.blocks.get(index as usize)?;
-        if e.header || e.tail { return None }
+        // A bounds failure may jump backwards to a shared trap block
+        // after releasing homes. No such edge can reach a publication.
+        if e.tail || (e.header && !matches!(b.term, Some(Terminator::Unreachable))) { return None }
         for (ip, inst) in b.insts.iter().enumerate() {
             match inst {
                 MirInst::HostInvoke { native_id, args, dest_hi: None, .. }
                     if usize::from(*native_id) == collect && args.is_empty() => {
-                        if site.replace((index, ip)).is_some() { return None }
+                        if e.header || site.replace((index, ip)).is_some() { return None }
                         continue 'path;
                     }
                 MirInst::HostInvoke { native_id: common::VEC_ROTATE_IN_ID | common::VEC_DRAIN_ID, dest_hi: None, .. } => {}
@@ -660,7 +662,12 @@ fn empty_prefix(body: &Body) -> Option<(u32, usize)> {
                     if matches!(b.term, Some(Terminator::Unreachable))
                         && usize::from(*native_id) == common::host_native_id("vec_insert")? => {}
                 MirInst::Call { .. } => wide_return(body, inst)?,
-                MirInst::Const { .. } | MirInst::Alloc { kind: MirAllocKind::Object { .. } | MirAllocKind::Lanes { .. }, .. }
+                // Unoptimized removal computes the end index and
+                // materializes the removed product. Keep its registers
+                // in the spill even after the temporary owners release.
+                MirInst::Bin { op: MirBinOp::Add, ty: MirTy::I64, .. }
+                | MirInst::Alloc { kind: MirAllocKind::TUPLE, .. }
+                | MirInst::Const { .. } | MirInst::Alloc { kind: MirAllocKind::Object { .. } | MirAllocKind::Lanes { .. }, .. }
                 | MirInst::Cast { kind: MirCastKind::Word, .. } | MirInst::HomeStore { .. }
                 | MirInst::HeapFieldStore { scalar: true, owned: None, .. }
                 | MirInst::KeepAlive { .. } | MirInst::ClearWord { .. } | MirInst::GcBarrier { .. }
@@ -674,7 +681,7 @@ fn empty_prefix(body: &Body) -> Option<(u32, usize)> {
             return None;
         }
         for edge in e.edges.iter().flatten() {
-            if edge.back { return None }
+            if edge.back && !matches!(f.blocks.get(edge.to as usize)?.term, Some(Terminator::Unreachable)) { return None }
             pending.push(edge.to);
         }
     }
