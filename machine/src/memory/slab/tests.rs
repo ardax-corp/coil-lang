@@ -330,3 +330,32 @@ fn a_limited_return_retires_in_table_order_and_keeps_free_order() {
     assert_eq!(slab.alloc(layout), slots[3]);
     assert_eq!(slab.drop_empty_chunks(0, 2), 0);
 }
+
+#[test]
+fn byte_classes_reuse_only_the_current_tables_coil_tags() {
+    let mut pools = [Slab::new(), Slab::new()];
+    for (pool, sizes) in pools.iter_mut().zip([[32, 128, 256, 512], [256, 128, 32, 512]]) {
+        for size in sizes {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            let first = pool.alloc_buffer(layout);
+            let second = pool.alloc_buffer(layout);
+            assert_ne!(first, second);
+            pool.free_buffer(layout, first);
+            pool.free_buffer(layout, second);
+            assert_eq!(pool.alloc_buffer(layout), second);
+            assert_eq!(pool.alloc_buffer(layout), first);
+            pool.free_buffer(layout, first);
+            pool.free_buffer(layout, second);
+        }
+    }
+    for (pool, expected) in pools.iter_mut().zip([1, 3]) {
+        let old = pool.old.as_ref().unwrap();
+        assert_eq!(old.small[32 / 8], expected);
+        assert_eq!(old.len, 4);
+        for size in [32, 128, 256, 512] {
+            let key = (size, 8);
+            let via_tag = std::ptr::from_mut(pool.lookup_class::<true>(key));
+            assert_eq!(via_tag, std::ptr::from_mut(pool.class_mut(key)));
+        }
+    }
+}

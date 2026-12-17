@@ -97,10 +97,10 @@ unsafe extern "C" fn provide(id: u64, a: u64, b: u64, arg: u64) -> u64 {
         let layout = Layout::from_size_align(len.next_power_of_two(), 8).expect("buffer class");
         let mut slab = pool.slab.lock();
         if map {
-            return slab.alloc(layout).as_ptr() as u64;
+            return slab.alloc_buffer(layout).as_ptr() as u64;
         }
-        slab.free_in_class(
-            Slab::class_of(layout),
+        slab.free_buffer(
+            layout,
             NonNull::new(a as *mut u8).expect("live buffer"),
         );
     } else if len <= WITH_OWNER && !crate::os_pages::host_allocator() {

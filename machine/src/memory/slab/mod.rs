@@ -1332,11 +1332,37 @@ impl Slab {
         self.old.get_or_insert_with(|| Box::new(OldSpace::new())).class(key, lookup)
     }
 
+    // Consume the one-based tag installed by mem_slab::old_class in
+    // this locked pool only. No pointer survives a provider operation.
+    #[inline(always)]
+    fn lookup_class<const BYTE_POOL: bool>(&mut self, key: (u32, u32)) -> &mut FreeClass {
+        if BYTE_POOL && let Some(i) = small_index(key)
+            && let Some(index) = self.old.as_ref().and_then(|old| old.small[i].checked_sub(1))
+        {
+            let old = self.old.as_mut().expect("tag belongs to this table");
+            assert!(key.0 as usize >= FREE_LINK as usize + 8 && u64::from(index) < old.len);
+            let class = &mut old.classes[usize::from(index)];
+            assert_eq!(class.unpack(), key);
+            return class;
+        }
+        self.class_mut(key)
+    }
+
     #[inline]
     pub fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
+        self.alloc_slot::<false>(layout)
+    }
+
+    #[inline]
+    pub(super) fn alloc_buffer(&mut self, layout: Layout) -> NonNull<u8> {
+        self.alloc_slot::<true>(layout)
+    }
+
+    #[inline]
+    fn alloc_slot<const BYTE_POOL: bool>(&mut self, layout: Layout) -> NonNull<u8> {
         let (size, align) = slot_dims(layout);
         let hook = self.hooks().alloc_old;
-        let class = self.class_mut((size as u32, align as u32));
+        let class = self.lookup_class::<BYTE_POOL>((size as u32, align as u32));
         let pop = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::alloc_old));
         // SAFETY: the class owns the linked slots until the pop.
         let p = unsafe { pop.call(std::ptr::null(), std::ptr::from_mut(class) as u64, 0) };
@@ -1367,9 +1393,19 @@ impl Slab {
     /// its object's layout's) on that class's list: no chunk lookup.
     #[inline]
     pub fn free_in_class(&mut self, key: (u32, u32), ptr: NonNull<u8>) {
+        self.free_slot::<false>(key, ptr);
+    }
+
+    #[inline]
+    pub(super) fn free_buffer(&mut self, layout: Layout, ptr: NonNull<u8>) {
+        self.free_slot::<true>(Self::class_of(layout), ptr);
+    }
+
+    #[inline]
+    fn free_slot<const BYTE_POOL: bool>(&mut self, key: (u32, u32), ptr: NonNull<u8>) {
         self.debug_check_class(key, ptr);
         let hook = self.hooks().free;
-        let class = self.class_mut(key);
+        let class = self.lookup_class::<BYTE_POOL>(key);
         let addr = ptr.as_ptr() as u64;
         let push = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::free));
         // SAFETY: a poisoned slot whose payload is no longer live.
