@@ -270,38 +270,50 @@ continue to rely on ordinary Counting ownership.
 
 ### In-memory direct-wait manifest
 
-`compiler::native_mir::archive::wait::Capture::issue` runs only when
-explicitly requested. It encodes the unchanged section, borrows fresh
-compiler ownership witnesses, and proposes a separate optional manifest.
-The direct variant has no wire discriminant. Its section digest catches
-stale pairings. It cannot authorize a claim. There is no constructor for
-a capture from external bytes.
+`compiler::native_mir::archive::wait::Capture::issue` is an explicit
+compiler harness operation. It checks the exact section against fresh
+MIR and checks the proposed direct records against ownership insertion.
+The capture retains only an immutable reference to the ordinary decoded
+program. The optional manifest travels separately. Neither the archive
+nor the native image gains any bytes or version numbers.
 
-The first supported body is a single-block coroutine with one scalar
-condition key and a single freshly allocated object with one integer
-field. It reads the field after the wait, writes the scalar to a static
-and returns a scalar coroutine result. Check each observed coroutine
-construction for a key from the condition constructor. Replay the count
-acquisition, optional safepoint alias, cast and stable home store. Require
-a distinct result home after the wait, the original home cleared before
-normal decrement, and the correct unguarded decrements on unwind.
+`Capture::decode` uses the unchanged section reader. With no metadata,
+it returns opaque bodies. For the direct schema it enumerates eligible
+bodies independently of the directory. It reconstructs the following
+facts from the decoded program.
 
-`Capture::decode` decodes the section through the legacy reader, then
-rechecks SSA, dominance, entry label, body ordinal, pc, operation, SSA
-destination, owner and home against the retained witnesses and decoded
-operations. Only a complete match restores the selected proofs. An absent,
-unsupported, stale, partial or inconsistent directory restores none.
-Re-encoding a legacy body cannot manufacture a witness. Tests exercise
-both signal and cancellation with collection while stopped.
+- The program uses Counting, has no exports and has a unique pc and
+  entry label for the candidate. The entry is neither main nor startup.
+  Every recorded reference to its label constructs a one-key coroutine
+  with a same-block condition key. The handle passes directly to task
+  spawn in an opened scope, with matching count, home and release.
+  An additional use, indirect target, helper or capture is outside this
+  contract.
+- The body is a single block. SSA and dominance checks cover the caller,
+  task and cleanup pad. A local single-field allocation carries a scalar
+  kind matching its unique class row. Replay the acquisition, optional
+  barrier alias, home store and initialization. The wait uses the entry
+  key and returns one scalar status. A later field read stores only to
+  a declared scalar static. The scalar coroutine result gets a distinct
+  home after the wait.
+- The original home clears before the normal unguarded decrement. The
+  pad loads and decrements the matching homes before resuming unwind.
 
-Before persisting this proof, replace the borrowed witnesses with
-independently verified entry and ownership facts. These include the
-complete set of possible entry paths, the scalar key and result kinds,
-and source ownership and layout facts for the allocation and static
-store. Verifying a section digest or finding one coroutine constructor
-alone cannot establish these facts. Verify against the whole program
-before pruning bodies or installing cached code. The normal reader,
-native image path and runtime publication checks are unchanged.
+The digest detects stale sections. Only exact ordered agreement on every
+body ordinal, entry, pc, operation, destination, owner and home installs
+the reconstructed proofs. Missing, extra or inconsistent rows leave the
+entire set opaque. Tests round-trip the outer archive, drop the original
+MIR, then verify and run signal and cancellation with collection while
+blocked. Legacy decoding of the same section also runs both cases.
+
+This proof assumes a complete compiler-produced program with validated
+layout tables. It covers references in that program, not arbitrary
+external invocation or a pruned set of bodies. Before persistence,
+coordinate archive versions, validate the source tables and whole-program
+entry coverage at the loader boundary, and bind cache hits to the verified
+program before installing native code. Index entry references once before
+using this prototype on large programs. There is no change to production
+archive admission, cached code or runtime publication checks.
 
 ### Proposed archive extension for single-frame waits
 
