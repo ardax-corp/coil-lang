@@ -372,6 +372,7 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     grep -q '^note: `probe` runs on the interpreter:' "$out.package.log"
     [[ $(awk '/^coil roots: wasi mixed / {print $5}' "$out.trace") == $'generation=1\ngeneration=2\ngeneration=3\ngeneration=4' ]]
+    [[ $(awk '/^coil roots: wasi mixed .* args=2 / {print $NF}' "$out.trace") == $'aliases=false\naliases=true' ]]
   fi
   [[ $(COIL_ROOT_SNAPSHOT_MAX=0 node_run "$out.wasm") == $'0 11 11 41\n167 71 71 23\n0 11 11 42\n171 71 71 24'"$pair_retained" ]]
   echo "ok   mixed_call ($mode)"
@@ -387,6 +388,7 @@ for mode in interp compiled; do
   if [[ $mode == compiled ]]; then
     grep -q '^note: `main` runs on the interpreter:' "$out.package.log"
     [[ $(awk '/^coil roots: wasi reverse / {print $5}' "$out.trace") == $'generation=1\ngeneration=2\ngeneration=3\ngeneration=4' ]]
+    [[ $(awk '/^coil roots: wasi reverse .* args=2 / {print $NF}' "$out.trace") == $'aliases=false\naliases=true' ]]
     # The same child cannot reuse the ticket for its second collection.
     [[ $actual == $'second 0 29\n1 11 11 41\n167 71 71 0\nsecond 0 29\n1 11 11 42\n171 71 71 0'"$pair_ok" ]]
     [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
