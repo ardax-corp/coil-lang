@@ -285,7 +285,10 @@ calls the optional `coil_wasi_offer_park_v1` only after writing the completed
 park record. The runtime checks the current call, site, record size and
 kind before copying the words. A wait requires the single integer parameter
 as its key. The same generation, scheduler and census checks still apply.
-A compiled caller chain cannot certify parked owners.
+For a fully compiled direct caller chain, the verified depth can also
+authorize a parked census at an explicit collection. The driver checks
+the parked owners separately and rejects pending cleanup, an invalid
+generation or a partial chain. Mixed packages cannot use this authority.
 
 Allocation pressure uses a single-use snapshot at the existing loop poll
 in a standalone, fully interpreted MarkSweep program. A bounded direct
