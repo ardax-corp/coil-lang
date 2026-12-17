@@ -1,0 +1,37 @@
+use tests::assert;
+use string::format;
+
+fn repeated(string s, int n, bool reserve) -> Vec<string> {
+    let capacity = if reserve {
+        n + 1
+    } else {
+        1
+    };
+    let rows: Vec<string> = Vec::with_capacity(capacity);
+    rows.push(s);
+    let i = 0;
+    while i < n {
+        rows.push(s);
+        i = i + 1;
+    }
+    return rows;
+}
+
+test("reserved fills and growing fills keep every repeated owner") {
+    for n in [0, 1, 17, 257] {
+        let reserved = repeated(format("row-%i", n), n, true);
+        let growing = repeated(format("row-%i", n), n, false);
+        assert!(reserved.len() == n + 1 && growing.len() == n + 1);
+        let expected = format("row-%i", n);
+        let i = 0;
+        while i <= n {
+            assert!(reserved[i] == expected && growing[i] == expected);
+            i += 1;
+        }
+        reserved[0] = "changed";
+        if n > 0 {
+            assert!(reserved[n] == expected);
+        }
+        assert!(growing[0] == expected);
+    }
+}
