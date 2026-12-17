@@ -132,6 +132,29 @@ scan and keep the host's capacity accounting after publication.
 A refused preparation returns to the original fill, including its normal
 allocation and failure handling. Representation changes need a separate
 conversion contract. Copying a range would also need validated source
-lifetimes and headroom for each distinct owner. A newly boxed child
-still needs proof of fresh versus immortal provenance and a way to release
-nested edges exactly once if publication fails.
+lifetimes and headroom for each distinct owner.
+
+## Fresh variants in boxed lane stores
+
+A two-word lane store can target an existing vector of boxed values
+after a generic read. A unit variant uses its shared address. Other
+variants and tuples supply unallocated construction data. The only
+freshness proof is allocation of that data inside the transition.
+An existing pointer or a zero reference count cannot provide that proof.
+
+The supported destination is an existing local Counting pointer slot.
+Both the old and incoming variants must have one typed payload, no
+finalizer key and either a scalar or a live local pointer with count
+headroom. The caller keeps the incoming payload alive. Shared or immortal
+values, unit payloads, tuples, unknown kinds, wide stores and changes of
+backing stay on their existing paths. Pushes and whole-vector boxing
+still use the ordinary allocator.
+
+Reserve the pending release and rollback worklist space first. Allocation
+counts the payload edge once. The Coil transfer table selects actions for
+the distinct old and fresh identities, even if both contain the same
+child. Acquire the new outer owner before publishing the word and retire
+the old one only on success. If the write declines, reverse the outer
+acquisition and dispose of the unpublished box through the ordinary
+release worklist. This returns its child edge without draining unrelated
+pending work. Only a refusal before allocation can use the legacy boxer.

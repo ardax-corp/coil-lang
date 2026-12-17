@@ -534,6 +534,49 @@ impl Heap {
         Some(())
     }
 
+    /// Err returns the untouched construction data to the legacy boxer.
+    /// Once staged, a declined write is rolled back and must not be retried.
+    #[inline]
+    pub(crate) fn rc_store_fresh_lane(&mut self, mut array: Gc<ObjArray>, index: i64, data: ObjEnum) -> Result<bool, ObjEnum> {
+        let Some(old) = TaggedTransfer::boxed_target(self, array, index, &data) else {
+            return Err(data);
+        };
+        Ok(self.publish_fresh_lane(old, data, |word| array.as_mut().store_indexed(index, word, false)))
+    }
+
+    #[inline]
+    fn publish_fresh_lane(&mut self, old: Object, data: ObjEnum, publish: impl FnOnce(Value) -> bool) -> bool {
+        // Both edges are present and the new allocation cannot alias old.
+        // Reserve for either outcome before allocation counts the child.
+        let actions = TAGGED_TRANSFERS[0b011];
+        if actions & 2 != 0 && old.rc_count() == 1 {
+            self.counting.pending.get_mut().reserve(1);
+        }
+        // Freshness comes from this allocation, never from a zero count
+        // observed on a borrowed word. A proven scalar has no child edge
+        // to count, so skip the generic allocation's slot walk.
+        let (fresh, _) = if common::packed_word_kind(data.payload.kinds(), 0) == common::WORD_SCALAR {
+            self.alloc_unlocked(data, Object::Enum)
+        } else {
+            self.counting.stack.reserve(1);
+            self.alloc(data, Object::Enum)
+        };
+        if actions & 1 != 0 {
+            fresh.rc_set_count(1);
+        }
+        if !publish(Value::from(fresh.addr())) {
+            // Undo only the staged edge and dispose of its payload without
+            // draining any unrelated pending releases.
+            fresh.rc_set_count(0);
+            self.rc_release(fresh);
+            return false;
+        }
+        if actions & 2 != 0 {
+            self.rc_dec_pending(old);
+        }
+        true
+    }
+
     /// Shared two-word LaneStore. A rejected snapshot has no side effects.
     /// The frame keeps the incoming word alive until publication finishes.
     pub(crate) fn rc_store_tagged_element(&self, mut array: Gc<ObjArray>, index: usize, words: [Value; 2], mask: u64) -> bool {
@@ -1632,6 +1675,31 @@ impl TaggedTransfer {
     }
 
     #[inline]
+    fn boxed_target(heap: &Heap, array: Gc<ObjArray>, index: i64, data: &ObjEnum) -> Option<Object> {
+        let arr = array.as_ref();
+        if !heap.rc_frees() || heap.counting.resources_only || arr.elem_kind() != common::WORD_POINTER
+            || !Self::local(heap, Object::Array(array))
+        {
+            return None;
+        }
+        let old = Self::word_owner(heap, *arr.words()?.get(usize::try_from(index).ok()?)?)?;
+        let Object::Enum(previous) = old else { return None };
+        for variant in [previous.as_ref(), data] {
+            if variant.type_id != 0 || variant.is_tuple() || variant.payload.len() != 1 {
+                return None;
+            }
+            match common::packed_word_kind(variant.payload.kinds(), 0) {
+                common::WORD_SCALAR => {}
+                common::WORD_POINTER => {
+                    Self::word_owner(heap, variant.payload[0])?;
+                }
+                _ => return None,
+            }
+        }
+        Some(old)
+    }
+
+    #[inline]
     fn publish(self, heap: &Heap, publish: impl FnOnce() -> bool) -> bool {
         if let Some(incoming) = self.acquire {
             heap.rc_inc_obj(incoming);
@@ -1945,6 +2013,109 @@ mod tests {
         // A count at zero stays there.
         assert!(!a.rc_dec());
         assert_eq!(a.rc_count(), 0);
+    }
+
+    fn boxed_child(child: Object) -> ObjEnum {
+        let kinds = common::pack_word_kinds([common::WORD_POINTER]);
+        ObjEnum::new(1, EnumPayload::one(Value::from(child.addr())).with_kinds(kinds))
+    }
+
+    #[test]
+    fn fresh_lane_rolls_back_only_the_unpublished_variant_and_its_child() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("held"), Object::String);
+        s.rc_inc();
+        let (old, _) = heap.alloc(boxed_child(s), Object::Enum);
+        let rows = ObjArray::new(vec![Value::from(old.addr())]).of_kind(common::WORD_POINTER);
+        let (holder, array) = heap.alloc(rows, Object::Array);
+        holder.rc_inc();
+        let (pending, _) = heap.alloc(ObjString::from("waiting"), Object::String);
+        pending.rc_inc();
+        heap.rc_dec_pending(pending);
+        let before = heap.live_object_count();
+        let data = boxed_child(s);
+        let target = TaggedTransfer::boxed_target(&heap, array, 0, &data).unwrap();
+        assert!(!heap.publish_fresh_lane(target, data, |word| {
+            assert_ne!(word.bits(), old.addr());
+            assert_eq!(s.rc_count(), 3);
+            assert_eq!(old.rc_count(), 1);
+            false
+        }));
+        assert_eq!(array.as_ref().words().unwrap()[0].bits(), old.addr());
+        assert_eq!(s.rc_count(), 2);
+        assert_eq!(old.rc_count(), 1);
+        assert_eq!(heap.live_object_count(), before);
+        assert_eq!(*heap.counting.pending.borrow(), [pending.addr()]);
+        assert_eq!(heap.rc_release_pending(), 1);
+        assert!(matches!(heap.rc_store_fresh_lane(array, 0, boxed_child(s)), Ok(true)));
+        let fresh = heap.rc_object(array.as_ref().words().unwrap()[0]).unwrap();
+        assert_ne!(fresh.addr(), old.addr());
+        assert_eq!((fresh.rc_count(), old.rc_count(), s.rc_count()), (1, 0, 3));
+        assert_eq!(*heap.counting.pending.borrow(), [old.addr()]);
+        assert_eq!(heap.rc_release_pending(), 1);
+        assert_eq!(s.rc_count(), 2);
+        heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(s.rc_count(), 1);
+        heap.rc_drop(Value::from(s.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn fresh_lane_scalar_publication_keeps_the_original_box_for_an_alias() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let scalar = |v: i64| {
+            let payload = EnumPayload::one(Value::from(v)).with_kinds(common::pack_word_kinds([common::WORD_SCALAR]));
+            ObjEnum::new(1, payload)
+        };
+        let (old, _) = heap.alloc(scalar(2), Object::Enum);
+        let rows = ObjArray::new(vec![Value::from(old.addr()); 2]).of_kind(common::WORD_POINTER);
+        let (holder, array) = heap.alloc(rows, Object::Array);
+        holder.rc_inc();
+        let before = heap.live_object_count();
+        assert!(!heap.publish_fresh_lane(old, scalar(3), |_| false));
+        assert_eq!(heap.live_object_count(), before);
+        assert_eq!(old.rc_count(), 2);
+        assert!(matches!(heap.rc_store_fresh_lane(array, 1, scalar(4)), Ok(true)));
+        let words = array.as_ref().words().unwrap();
+        assert_eq!(words[0].bits(), old.addr());
+        let Object::Enum(fresh) = heap.rc_object(words[1]).unwrap() else { unreachable!() };
+        assert_eq!(fresh.as_ref().payload[0].as_int(), 4);
+        assert_eq!((old.rc_count(), Object::Enum(fresh).rc_count()), (1, 1));
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_drop(Value::from(holder.addr()));
+        assert_eq!(heap.live_object_count(), 0);
+    }
+
+    #[test]
+    fn fresh_lane_declines_shared_children_units_and_invalid_indices_before_allocation() {
+        let mut heap = Heap::default();
+        heap.set_memory(common::MemoryStrategy::Counting);
+        let (s, _) = heap.alloc(ObjString::from("held"), Object::String);
+        s.rc_inc();
+        let (old, _) = heap.alloc(boxed_child(s), Object::Enum);
+        let unit = heap.immortal_unit_enum(0);
+        let rows = ObjArray::new(vec![Value::from(old.addr()), Value::from(unit.addr())]).of_kind(common::WORD_POINTER);
+        let (holder, array) = heap.alloc(rows, Object::Array);
+        holder.rc_inc();
+        let before = heap.live_object_count();
+        for i in [-1, 1, 2] {
+            assert!(heap.rc_store_fresh_lane(array, i, boxed_child(s)).is_err());
+        }
+        let (other, _) = heap.alloc(ObjString::from("shared"), Object::String);
+        other.rc_inc();
+        heap.publish_for_threads();
+        other.set_xheap();
+        heap.xlive_add(1);
+        assert!(heap.rc_store_fresh_lane(array, 0, boxed_child(other)).is_err());
+        assert_eq!(heap.live_object_count(), before + 1);
+        assert_eq!(array.as_ref().words().unwrap()[0].bits(), old.addr());
+        assert_eq!((old.rc_count(), s.rc_count(), other.rc_count()), (1, 2, 1));
+        assert!(heap.counting.pending.borrow().is_empty());
+        heap.rc_drop(Value::from(other.addr()));
+        heap.rc_drop(Value::from(holder.addr()));
+        heap.rc_drop(Value::from(s.addr()));
     }
 
     #[test]
