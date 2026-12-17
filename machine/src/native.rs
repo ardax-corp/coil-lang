@@ -1296,18 +1296,18 @@ impl ParkedCall {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    pub(crate) fn condition_key(&self) -> Option<i64> {
+    pub(crate) fn wait_arg(&self) -> Option<i64> {
         if self.kind != PARK_WAIT { return None }
-        self.roots.as_ref()?.condition
+        self.roots.as_ref()?.wait_arg
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn append_park(
-        &self, entry: &NativeEntry, view: (u64, u64), condition: Option<i64>, active: usize,
+        &self, entry: &NativeEntry, view: (u64, u64), wait_arg: Option<i64>, active: usize,
         set: &mut crate::conservative::yields::YieldSet, words: &mut Vec<u64>,
     ) -> Option<()> {
-        let kind_matches = match condition {
-            Some(key) => self.condition_key() == Some(key),
+        let kind_matches = match wait_arg {
+            Some(key) => self.wait_arg() == Some(key),
             None => self.kind == PARK_YIELD && self.entry.generator && view.0 != 0,
         };
         if !kind_matches || self.entry.pc != entry.pc || self.entry.data != entry.data {

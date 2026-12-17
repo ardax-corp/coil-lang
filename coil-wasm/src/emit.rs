@@ -1168,7 +1168,7 @@ impl<'a> Lower<'a> {
                 let Some(&site) = p.site_of.get(&i) else { continue };
                 let kind = match b.insts.first() {
                     Some(MirInst::Yield { from: false, .. }) => machine::native::PARK_YIELD,
-                    Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, .. })
+                    Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, .. })
                         if self.f.params.len() == 1 && args.as_slice() == self.f.params.as_slice()
                             && ty_of(self.f, self.f.params[0]) == MirTy::I64 && !self.f.opaque_words => machine::native::PARK_WAIT,
                     _ => continue,

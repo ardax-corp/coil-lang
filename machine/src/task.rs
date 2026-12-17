@@ -138,7 +138,7 @@ pub(crate) struct TaskRec {
     pub panic: Option<String>,
     /// It has run at least once (a task that never ran has nothing to unwind).
     pub started: bool,
-    /// Lends this blocked task's counted homes or the WASI interpreter's
+    /// Lends this blocked task's counted homes or the WASI engine's
     /// tracing snapshot. No ownership or continuation pointer lives here.
     pub(crate) wait_published: bool,
     /// A direct condition signal withdrew a native view from this
@@ -154,7 +154,25 @@ pub(crate) struct TaskRec {
 
 impl TaskRec {
     pub(crate) fn publish_wait(&mut self, complete: bool) {
-        let blocked = self.state == TaskState::Blocked && matches!(self.block, Some(Block::Cond(_)))
+        self.lend_blocked(complete, matches!(self.block, Some(Block::Cond(_))));
+    }
+
+    // Counting still requires a condition home proof. Only WASI tracing
+    // can also lend an entire suspended direct join activation.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn publish_traced_wait(&mut self, arg: i64) -> Option<Block> {
+        let block = self.block?;
+        match block {
+            Block::Cond(key) if key == arg => {}
+            Block::Join(target) if i64::try_from(target).ok()? == arg => {}
+            _ => return None,
+        }
+        self.lend_blocked(true, true);
+        self.wait_published.then_some(block)
+    }
+
+    fn lend_blocked(&mut self, complete: bool, direct: bool) {
+        let blocked = direct && self.state == TaskState::Blocked
             && self.started && self.cancel == Cancel::None && self.shield == 0;
         self.notified_wait = None;
         self.wait_published = crate::gen_fiber::lend_wait(complete, blocked);

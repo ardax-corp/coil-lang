@@ -66,6 +66,10 @@ pub(crate) fn link_restore() {
 
 /// A child task parked at a wait ([`crate::native::parks`]).
 struct ParkedTask {
+    // Bind the immutable activation to the actual scheduler operation,
+    // even if a condition and a task happen to have the same number.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    wait: Option<crate::task::Block>,
     call: crate::native::ParkedCall,
     /// Its op runs again on the wake, instead of taking it as its result.
     retry: bool,
@@ -1940,7 +1944,7 @@ impl Driver<'_> {
     // enumerates it separately. Match every blocked record against its
     // queue, parked activation and a complete heap coroutine census.
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    fn wasi_condition(&self, active: usize, words: &mut Vec<u64>) -> Option<()> {
+    fn wasi_blocked(&self, active: usize, words: &mut Vec<u64>) -> Option<()> {
         use crate::task::{Block, Cancel, ROOT, TaskState};
         use crate::memory::{CoroState, Object};
         let s = self.rt.sched.as_ref()?;
@@ -1952,7 +1956,7 @@ impl Driver<'_> {
             || !s.released.is_empty() || s.stop_cancelled || !s.run_queue.is_empty()
             || !s.timers.is_empty() || !s.io_waits.is_empty() || !s.thread_waits.is_empty()
             || root.state != TaskState::Running || root.block.is_some() || root.wake.is_some()
-            || root.coro.is_some() || !root.inner.is_empty() || root.cancel != Cancel::None || root.shield != 0
+            || root.coro.is_some() || !root.joiners.is_empty() || !root.inner.is_empty() || root.cancel != Cancel::None || root.shield != 0
             || self.pending_wake.is_some() || self.task_base != 0
             || self.rt.closeables || self.rt.heap.memory() != common::MemoryStrategy::MarkSweep
         {
@@ -1962,27 +1966,43 @@ impl Driver<'_> {
         if scope.owner != ROOT || scope.closed || scope.failed.is_some()
             || scope.unfinished != n || scope.children.len() != n || s.cond_waits.len() > n
             || s.cond_waits.values().any(|q| q.is_empty())
-            || s.cond_waits.values().map(Vec::len).sum::<usize>() != n
         {
             return None;
         }
         // Each distinct child must occur on its own queue. Equal totals
         // exclude duplicate and foreign queue entries, even on shared keys.
         let mut expected = [None; FRAMES];
+        let mut join = None;
+        let mut listed = s.cond_waits.values().map(Vec::len).sum::<usize>();
         for (i, &id) in scope.children.iter().enumerate() {
             let parked = self.parked_tasks.get(&id)?;
             let rec = s.tasks.get(&id)?;
-            let Some(Block::Cond(key)) = rec.block else { return None };
             if id == ROOT || scope.children[..i].contains(&id) || rec.scope != scope_id
-                || !s.cond_waits.get(&key)?.contains(&id)
+                || parked.wait != rec.block
                 || parked.retry || !rec.started || !rec.wait_published || rec.notified_wait.is_some()
                 || rec.state != TaskState::Blocked || rec.wake.is_some() || rec.cancel != Cancel::None
-                || rec.shield != 0 || !rec.inner.is_empty() || !rec.joiners.is_empty() || rec.timer_seq.is_some()
+                || rec.shield != 0 || !rec.inner.is_empty() || rec.timer_seq.is_some()
             {
                 return None;
             }
+            listed = listed.checked_add(rec.joiners.len())?;
+            let key = match rec.block? {
+                Block::Cond(key) if s.cond_waits.get(&key)?.contains(&id) => key,
+                // A cancelled join can leave a stale target list. Require
+                // both directions and a separately certified, blocked peer.
+                Block::Join(target) if n == 2 && id != target && target != ROOT => {
+                    let peer = s.tasks.get(&target)?;
+                    if peer.joiners.as_slice() != [id] || !matches!(peer.block, Some(Block::Cond(_))) {
+                        return None;
+                    }
+                    join = Some((id, target));
+                    i64::try_from(target).ok()?
+                }
+                _ => return None,
+            };
             expected[i] = Some((rec.coro?.as_ptr(), key, parked));
         }
+        if listed != n { return None }
         // One heap walk regardless of waiter count. Consume identities
         // exactly once, borrowing only from independently enumerated slots.
         let mut set = YieldSet::default();
@@ -2000,7 +2020,11 @@ impl Driver<'_> {
             }
             parked.call.append_park(&entry, (0, 0), Some(key), active, &mut set, words)?;
         }
-        (set.len == n).then_some(())
+        if set.len != n { return None }
+        if let Some((id, target)) = join && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+            eprintln!("coil roots: wasi blocked join task={id} target={target}");
+        }
+        Some(())
     }
 
     /// [`Self::run_task`] where tasks park.
@@ -2063,10 +2087,16 @@ impl Driver<'_> {
                 }.map(|queue| MirWait { task: id, queue, coroutine: coro.as_ptr() as u64, generation });
             }
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-            let certified = certified || (!self.park_retry && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep
-                && call.condition_key().is_some_and(|key| self.rt.sched.as_ref()
-                    .and_then(|s| s.tasks.get(&id)).is_some_and(|r| r.block == Some(crate::task::Block::Cond(key)))));
-            self.parked_tasks.insert(id, ParkedTask { call, retry: self.park_retry });
+            let wait = if !self.park_retry && self.rt.heap.memory() == common::MemoryStrategy::MarkSweep {
+                call.wait_arg().and_then(|arg| self.rt.sched.as_mut()?.tasks.get_mut(&id)?.publish_traced_wait(arg))
+            } else {
+                None
+            };
+            self.parked_tasks.insert(id, ParkedTask {
+                call, retry: self.park_retry,
+                #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+                wait,
+            });
             if certified {
                 let scheduler = self.rt.sched.as_mut().expect("scheduler");
                 scheduler.tasks.get_mut(&id).expect("parked task").publish_wait(true);
@@ -2559,7 +2589,7 @@ impl GcHost for Driver<'_> {
         }
         if rt.sched.is_some() || !self.parked_tasks.is_empty() {
             let active = frames?;
-            self.wasi_condition(active, &mut words)?;
+            self.wasi_blocked(active, &mut words)?;
             if pressure {
                 self.wasi_no_close_edges()?;
                 if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {

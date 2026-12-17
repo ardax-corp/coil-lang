@@ -302,7 +302,7 @@ host_natives! {
     145 "task_scope_close" (1) SUSPEND, NO_CAP;
     146 "task_scope_error" (1) SUSPEND, NO_CAP;
     147 "task_spawn" (2) SUSPEND, NO_CAP;
-    148 "task_join" (1) SUSPEND, NO_CAP;
+    148 "task_join" (1) SUSPEND, NO_CAP => TASK_JOIN_ID;
     149 "task_error" (1) SUSPEND, NO_CAP;
     150 "task_sleep" (1) SUSPEND, NO_CAP;
     /// Last task-scheduler native (`task_yield`).

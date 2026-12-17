@@ -205,7 +205,7 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
                                 machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch, None);
                             }
                             (rt::PARK_WAIT, Some(MirInst::HostInvoke {
-                                native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, ..
+                                native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, ..
                             }), [key]) if f.params.len() == 1 && args.as_slice() == f.params.as_slice()
                                 && ty_of(f, f.params[0]) == MirTy::I64 && !f.opaque_words
                                 && a.regs.get(reg(f.params[0])) == Some(key) => {

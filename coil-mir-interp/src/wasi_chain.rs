@@ -248,7 +248,7 @@ unsafe fn poll(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize, token:
 /// # Safety
 /// The package just filled this coil_native_park_frame record, including
 /// all value words and homes. The emitter certifies the exact direct site
-/// and, for a condition wait, its sole integer parameter as the argument.
+/// and, for a condition wait or sibling join, its sole integer parameter as the argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_wasi_offer_park_v1(
     ctx: *mut NativeCtx, rec: *const u64, pc: u32, site: u32, kind: u32,
