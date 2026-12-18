@@ -1342,8 +1342,8 @@ impl ParkedCall {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    pub(crate) fn compiled_yield(&self) -> bool {
-        self.roots.as_ref().is_some_and(|r| r.compiled_yield)
+    pub(crate) fn mixed_yield(&self) -> bool {
+        self.roots.as_ref().is_some_and(|r| r.mixed_yield)
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]

@@ -3229,7 +3229,7 @@ impl GcHost for Driver<'_> {
                     let entry = self.program.native.lookup(c.resume_ip)?;
                     if !entry.generator || fiber.cleanup != c.closeable { return None }
                     let call = fiber.call.as_ref()?;
-                    if snapshot.mixed_main && !call.compiled_yield() { return None }
+                    if snapshot.mixed_main && !call.mixed_yield() { return None }
                     call.append_park(&entry, c.frame, None, active, &mut set, &mut words)?;
                 }
                 crate::memory::CoroState::Done if c.native.is_none() && c.frame == (0, 0) => {}

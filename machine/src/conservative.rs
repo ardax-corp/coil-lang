@@ -575,7 +575,7 @@ pub mod wasi {
         state: usize,
         homes: (u64, u64),
         pub(crate) wait_arg: Option<i64>,
-        pub(crate) compiled_yield: bool,
+        pub(crate) mixed_yield: bool,
         // Separate from direct yield and direct wait publications.
         inventory: Option<(u64, u64, usize)>,
         // An incomplete chain is never returned by receive (state = 0).
@@ -601,7 +601,7 @@ pub mod wasi {
         let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);
         let outer = OFFER.replace(Some(YieldRoots {
-            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, compiled_yield: false, inventory: None, partial: None, words: Vec::new(),
+            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, mixed_yield: false, inventory: None, partial: None, words: Vec::new(),
         }));
         // Native entries cannot unwind through their extern C boundary.
         let out = invoke();
@@ -623,14 +623,21 @@ pub mod wasi {
         offer_direct(ctx, words, &[], None, true);
     }
 
-    fn offer_direct(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>, compiled: bool) {
+    /// # Safety
+    /// As for offer, after verifying a single direct MIR yield with
+    /// inline homes, no retained caller and no external child state.
+    pub unsafe fn offer_mir_yield(ctx: &NativeCtx, regs: &[u64], scratch: &[u64]) {
+        offer_direct(ctx, regs, scratch, None, true);
+    }
+
+    fn offer_direct(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>, mixed_yield: bool) {
         let Some(mut r) = OFFER.take() else { return };
         if r.ctx != std::ptr::from_ref(ctx) as usize || r.body != ctx.entry_data as usize
             || r.partial.is_some() || r.state != 0 || regs.len().saturating_add(scratch.len()) > WORDS
         {
             return;
         }
-        r.compiled_yield = compiled;
+        r.mixed_yield = mixed_yield;
         r.wait_arg = wait_arg;
         r.state = ctx.parked as usize;
         r.homes = (ctx.gen_homes, ctx.gen_mask);

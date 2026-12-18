@@ -248,8 +248,11 @@ the interpreter;
   explicitly collect after an interpreted helper returns. The runner checks
   the main spill, call records and absence of live interpreter buffers.
   With no scheduler owners, the driver checks each heap coroutine against
-  the active handles. Each suspension needs its own direct compiled yield
-  record with matching entry, generation, state and homes. Finished handles
+  the active handles. Each suspension needs its own direct yield record
+  with matching entry, generation, state and homes. The interpreter must
+  publish its entire single frame and scratch buffer, with no child call,
+  pending send or mixed caller state. Compiled generators supply their
+  complete register and home spills independently. Finished handles
   must have no remaining frame. Missing records or an insufficient snapshot
   budget defer collection. This does not authorize pressure polls or waits.
 - **Explicit finalizer calls** use the same `coil_native_claim` as MIR before

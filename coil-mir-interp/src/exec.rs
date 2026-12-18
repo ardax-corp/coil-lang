@@ -336,14 +336,25 @@ unsafe fn finish(mut act: Activation, ctx: *mut NativeCtx) {
                     let f = &body.mir;
                     let op = f.blocks.get(frame.block as usize).and_then(|b| b.insts.get(frame.ip as usize));
                     if a.regs.len() == f.types.len() + f.homes.len()
-                        // The active collector checks the entire program.
+                        // Never interpret a compiled park record as an activation.
                         && body.native.is_none()
                     {
                         // An archive has no counted wait proof. For tracing,
                         // copy every word at the actual blocking instruction.
                         match ((*ctx).park_kind, op, a.scratch.as_slice()) {
                             (rt::PARK_YIELD, Some(MirInst::Yield { from: false, .. }), _) => {
-                                machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch, None);
+                                // A mixed main needs a self-contained park. Check the
+                                // actual home span, never infer roots from the count mask.
+                                let homes = if f.homes.is_empty() { rt::GEN_FRAME_EMPTY }
+                                    else { a.regs[f.types.len()..].as_ptr() as u64 };
+                                if a.mixed.is_none() && frame.applied.is_none() && frame.parked_apply.is_none()
+                                    && !body.refused && !body.is_drop && body.pc != u32::MAX
+                                    && (*ctx).gen_homes == homes && body.exec().counted_homes == Some((*ctx).gen_mask)
+                                {
+                                    machine::conservative::wasi::offer_mir_yield(&*ctx, &a.regs, &a.scratch);
+                                } else {
+                                    machine::conservative::wasi::offer(&*ctx, &a.regs, &a.scratch, None);
+                                }
                             }
                             (rt::PARK_WAIT, Some(MirInst::HostInvoke {
                                 native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, ..
