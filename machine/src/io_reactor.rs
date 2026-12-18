@@ -55,11 +55,40 @@ struct AsyncWait {
     done: bool,
 }
 
+/// The OS readiness call behind [`IoReactor::poll_once`]: given the armed
+/// waits and a timeout in milliseconds (0 = just look), the indices of the
+/// ready ones. A seam so tests can script readiness without descriptors.
+pub(crate) trait Poller: Send + Sync {
+    fn poll(&self, set: &[(WaitToken, WaitHandle, Interest)], timeout_ms: i32) -> Vec<usize>;
+}
+
+/// `poll` / `WSAPoll` / `WaitForSingleObject` ([`poll_many`]).
+struct OsPoller;
+
+impl Poller for OsPoller {
+    fn poll(&self, set: &[(WaitToken, WaitHandle, Interest)], timeout_ms: i32) -> Vec<usize> {
+        poll_many(set, timeout_ms)
+    }
+}
+
 struct Inner {
     next_token: AtomicU64,
     waits: Mutex<HashMap<WaitToken, AsyncWait, AddrHashBuilder>>,
     ready: Mutex<Vec<WaitToken>>,
     cvar: Condvar,
+    poller: Box<dyn Poller>,
+}
+
+impl Inner {
+    fn new(poller: Box<dyn Poller>) -> Self {
+        Self {
+            next_token: AtomicU64::new(1),
+            waits: Mutex::new(HashMap::default()),
+            ready: Mutex::new(Vec::new()),
+            cvar: Condvar::new(),
+            poller,
+        }
+    }
 }
 
 /// Per-root runtime IO readiness reactor.
@@ -69,14 +98,13 @@ pub struct IoReactor {
 
 impl IoReactor {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: Inner {
-                next_token: AtomicU64::new(1),
-                waits: Mutex::new(HashMap::default()),
-                ready: Mutex::new(Vec::new()),
-                cvar: Condvar::new(),
-            },
-        })
+        Arc::new(Self::default())
+    }
+
+    /// A reactor whose readiness comes from `poller` (deterministic tests).
+    #[cfg(test)]
+    pub(crate) fn with_poller(poller: Box<dyn Poller>) -> Arc<Self> {
+        Arc::new(Self { inner: Inner::new(poller) })
     }
 
     /// Block until `handle` is ready for `interest`, or `timeout` elapses.
@@ -280,7 +308,7 @@ impl IoReactor {
             Some(d) if d.is_zero() => 0,
             Some(d) => d.as_millis().min(i32::MAX as u128) as i32,
         };
-        let ready_idx = poll_many(&snapshot, timeout_ms);
+        let ready_idx = self.inner.poller.poll(&snapshot, timeout_ms);
         if ready_idx.is_empty() {
             return 0;
         }
@@ -371,14 +399,7 @@ impl IoReactor {
 impl Default for IoReactor {
     fn default() -> Self {
         // Prefer Arc::new via IoReactor::new for sharing; Default for tests.
-        Self {
-            inner: Inner {
-                next_token: AtomicU64::new(1),
-                waits: Mutex::new(HashMap::default()),
-                ready: Mutex::new(Vec::new()),
-                cvar: Condvar::new(),
-            },
-        }
+        Self { inner: Inner::new(Box::new(OsPoller)) }
     }
 }
 
@@ -877,3 +898,4 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
