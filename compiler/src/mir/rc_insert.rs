@@ -1845,6 +1845,10 @@ impl Pass {
                     // A call may pass fewer words than the body takes (the
                     // ones it never reads): the twin would release those.
                     && mask.iter().skip(args.len()).all(|&m| !m)
+                    // A shared generic parameter may own a word even when
+                    // the actual argument is a float or bool. Keep the
+                    // borrowing entry if the twin would count a scalar.
+                    && !args.iter().zip(mask).any(|(&a, &owns)| owns && matches!(ty_of(func, a), MirTy::F64 | MirTy::Bool))
                     && args.iter().enumerate().any(|(k, &a)| {
                         mask.get(k).copied().unwrap_or(false) && transfers.carried(self.owned(a), dying, &moved).is_some()
                     })
