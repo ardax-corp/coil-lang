@@ -137,32 +137,36 @@ for mode in interp compiled; do
   fi
   echo "ok   yield ($mode)"
   # Two frames may alias a managed object. Only continuation identities
-  # must be unique. Abandon one generator while another remains parked.
-  out="census.$mode"
-  COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc -O2 --fold-calls off \
-    --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
-    -o "$out.wasm" "$root/scripts/wasm_yield_census.coil" 2> "$out.package.log" || {
-      cat "$out.package.log" >&2; exit 1
-    }
-  actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
-  if [[ $mode == interp ]]; then
-    [[ $actual == $'1 11 42 0\n1 0 42 0\n1 77 42 0\nclosed 77\n1 0 42 0\n111 142' ]]
-    [[ $(awk '/^coil roots: wasi census / {print $5}' "$out.trace") == $'parked=2\nparked=1\nparked=2\nparked=1' ]]
+  # must be unique. At O0 the abandoned generator closes before check.
+  for opt in 0 2; do
+    out="census.$mode.O$opt"
+    COIL_WASM_CODEGEN=$codegen "$coil" package --memory gc "-O$opt" --fold-calls off \
+      --root "$stdlib" --target wasm32-wasip1 --runner "$runner" \
+      -o "$out.wasm" "$root/scripts/wasm_yield_census.coil" 2> "$out.package.log" || {
+        cat "$out.package.log" >&2; exit 1
+      }
+    if [[ $mode == compiled ]]; then
+      grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.package.log"
+    fi
+    actual=$(COIL_ROOT_PARITY=report node_run "$out.wasm" 2>"$out.trace")
+    parked=$(awk '/^coil roots: wasi census / {print $5}' "$out.trace")
+    if [[ $opt == 0 ]]; then
+      [[ $actual == $'1 11 42 0\n1 0 42 0\nclosed 77\n1 0 42 0\n1 0 42 0\n111 142' ]]
+      [[ $parked == $'parked=2\nparked=1\nparked=1\nparked=1' ]]
+    else
+      [[ $actual == $'1 11 42 0\n1 0 42 0\n1 77 42 0\nclosed 77\n1 0 42 0\n111 142' ]]
+      [[ $parked == $'parked=2\nparked=1\nparked=2\nparked=1' ]]
+    fi
     [[ $(grep -c '^coil roots: gc complete .*parity=ok' "$out.trace") == 4 ]]
     # The first view fits. Missing the second must reject the entire pass.
     total=$(awk '/^coil roots: wasi census / {split($6,a,"="); print a[2]; exit}' "$out.trace")
     limited=$(COIL_ROOT_SNAPSHOT_MAX=$((total-1)) node_run "$out.wasm")
     [[ ${limited%%$'\n'*} == '0 11 42 23' ]]
-    echo "ok   census (interp)"
-  else
-    # Mixed packages still cannot certify parked continuations.
-    grep -Eq '^compiled [1-9][0-9]* bodies to wasm;' "$out.package.log"
-    [[ $actual == $'0 11 42 23\n0 11 42 23\n0 77 42 23\nclosed 77\n0 77 42 23\n111 142' ]]
-    [[ $(grep -c '^coil roots: gc complete' "$out.trace") == 0 ]]
-    echo "ok   census (codegen enabled, retain all)"
-  fi
-
-
+    COIL_ROOT_SNAPSHOT_MAX=0 COIL_ROOT_PARITY=report node_run "$out.wasm" >"$out.zero" 2>"$out.zero.trace"
+    [[ $(grep -c '^coil roots: gc incomplete .*retain-all' "$out.zero.trace") == 4 ]]
+    [[ $(grep -c '^closed 77$' "$out.zero") == 1 && $(tail -1 "$out.zero") == '111 142' ]]
+    echo "ok   census ($mode O$opt)"
+  done
 
   # A direct condition wait may publish only while the task is blocked.
   # After notification it is queued, even though the same call is parked.
