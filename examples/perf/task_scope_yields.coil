@@ -1,0 +1,24 @@
+// Each worker holds an open scope while yielding. An ordinary switch-in
+// should cost the same regardless of how many other scopes are open.
+use task::{scope, Scope};
+use io::sync::println;
+
+static let DONE: int = 0;
+
+fn worker() {
+    let _ = scope(fn (Scope inner) {
+        for i in 0..1000 {
+            task::yield_now();
+        }
+        DONE = DONE + 1;
+    });
+}
+
+fn main() {
+    let _ = scope(fn (Scope s) {
+        for i in 0..256 {
+            let _ = s.spawn(worker);
+        }
+    });
+    let _ = println(DONE.show());
+}
