@@ -10,8 +10,7 @@
 // the ready order, `capacity` tokens. A row's state is 0 free, 1 armed
 // (polled), 2 ready (reported, not yet delivered). Token 0 is never
 // issued. Words are 8 bytes, rows 32.
-use mem::raw::load64;
-use mem::raw::store64;
+use mem::raw::{load64, store64};
 use prelude::num::{wrapping_add, wrapping_sub};
 
 // Arm a new wait. `request` is [handle key, interest]. A fresh token for
