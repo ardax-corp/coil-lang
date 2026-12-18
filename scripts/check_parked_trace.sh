@@ -224,3 +224,20 @@ for opt in -O0 -O2; do
     generic_check "$coil" run --mir --no-build-cache "$tmp/generic.ccoil"
 done
 echo "inferred generic delegation traces the active instantiation"
+
+# The module resolves leaf by its qualified name, but its clone plan
+# uses the source name. Neither call may fall back to the erased body.
+sed '/^fn main()/,$d' scripts/trace_generic_delegation.coil >"$tmp/generic_leaf.coil"
+echo 'fn count() -> int { return released; }' >>"$tmp/generic_leaf.coil"
+{
+    echo 'use generic_leaf::{numbers, texts, count};'
+    sed -n '/^use /p' scripts/trace_generic_delegation.coil
+    sed -n '/^fn main()/,$p' scripts/trace_generic_delegation.coil | sed 's/, released/, count()/'
+} >"$tmp/import_generic.coil"
+args[0]="$tmp/import_generic.coil"
+for opt in -O0 -O2; do
+    generic_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/import_generic.ccoil"
+    generic_check "$coil" run --mir --no-build-cache "$tmp/import_generic.ccoil"
+done
+echo "imported generic delegation traces the active instantiation"

@@ -5947,6 +5947,20 @@ impl Compiler {
         for &arg in args {
             arg_tys.push(apply_ty_prune(self.checker.subst(), Self::hir_ty(hir, arg)?));
         }
+        // The plan indexes a module's own free functions by source name,
+        // while a resolved generator call carries the qualified name.
+        // Match both the namespace and the definition before considering
+        // the local clones. Never take a same-named import's specialization.
+        let key = if self.coroutine_fns.contains(key)
+            && let Some((module, name)) = key.rsplit_once("::")
+            && module == self.namespace
+            && let Some(def) = self.checker.interned_def(module, name)
+            && self.mono_plan.specializations_for_fn(name).all(|s| s.key.def_id == def)
+        {
+            name
+        } else {
+            key
+        };
         if !self.checker.fn_has_rest(lookup)
             && let Some(n) = self.mono_plan.specializations_for_fn(key).next().map(|spec| spec.key.subst.len())
             && let Some(vars) = self.checker.fn_type_param_vars(lookup, n)
