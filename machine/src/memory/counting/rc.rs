@@ -2021,7 +2021,7 @@ impl Heap {
                         common::WORD_SCALAR => continue,
                         common::WORD_POINTER => {
                             let owner = home.get_or_insert_with(|| crate::memory::published_owner(o.addr()));
-                            if !owner.is_some_and(|id| self.fork_static_edge(id, value)) {
+                            if !owner.is_some_and(|id| self.fork_read_edge(id, value)) {
                                 return false;
                             }
                         }
@@ -2031,18 +2031,15 @@ impl Heap {
             }
             // The transport count pins a read-only array and its buffer.
             // Both arguments and static slots carry only the root.
-            // Only static snapshots admit nested arrays. Arguments keep
-            // their flat string proof and their own release protocol.
+            // A speculative argument and a read-only static both hold
+            // a SharedWord until installation. Validate the same current
+            // edges before either destination takes that root count.
             Object::Array(a) if o.is_shared() && !o.is_pinned() => {
                 let array = a.as_ref();
                 let leaf = array.is_packed() || array.is_singles() || array.is_scalar_words();
                 if !leaf {
-                    let valid = if fork_argument {
-                        self.fork_string_edges(o.addr(), array)
-                    } else {
-                        crate::memory::published_owner(word)
-                            .is_some_and(|home| self.fork_static_edge(home, Value::from(word)))
-                    };
+                    let valid = crate::memory::published_owner(word)
+                        .is_some_and(|home| self.fork_read_edge(home, Value::from(word)));
                     if !valid { return false }
                 }
             }
@@ -2051,10 +2048,10 @@ impl Heap {
         TaggedTransfer::steps(true, true, o.addr() == word) & 4 != 0
     }
 
-    // Only the static root count moves. The synchronous read-only fork
+    // Only the transport root count moves. The synchronous read-only fork
     // keeps each owned array and every buffer live until join. No
     // activation, callback or heap mutation may intervene in this walk.
-    fn fork_static_edge(&self, home: crate::memory::HeapId, word: Value) -> bool {
+    fn fork_read_edge(&self, home: crate::memory::HeapId, word: Value) -> bool {
         if self.fork_string_edge(home, word) {
             return true;
         }
@@ -2124,12 +2121,6 @@ impl Heap {
             return None;
         }
         array.words().filter(|words| !words.is_empty())
-    }
-
-    fn fork_string_edges(&self, root: u64, array: &ObjArray) -> bool {
-        let Some(words) = Self::fork_pointer_words(array) else { return false };
-        let Some(home) = crate::memory::published_owner(root) else { return false };
-        words.iter().all(|&word| self.fork_string_edge(home, word))
     }
 
     fn fork_string_edge(&self, home: crate::memory::HeapId, word: Value) -> bool {

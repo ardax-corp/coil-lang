@@ -3543,7 +3543,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_arguments_decline_nested_arrays_and_statics_require_typed_homogeneous_edges() {
+    fn fork_arguments_and_statics_require_typed_homogeneous_edges() {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
         source.publish_for_threads();
@@ -3574,12 +3574,13 @@ mod tests {
             heap.set_memory(common::MemoryStrategy::Counting);
             heap.publish_for_threads();
             let batch = WorkerArgs::decode(&mut heap, args.into(), true).unwrap();
-            assert!(batch.carried.iter().all(Option::is_none));
+            assert_eq!(batch.carried.iter().flatten().count(), 1);
             for (i, &value) in batch.values().iter().enumerate() {
                 // Only the fourth case is a fully typed string array tree.
-                assert!(!heap.carry_read_owner(value.bits(), true));
+                assert_eq!(batch.owns(i), i == 3);
+                assert_eq!(heap.carry_read_owner(value.bits(), true), i == 3);
                 assert_eq!(heap.carry_read_owner(value.bits(), false), i == 3);
-                assert_eq!(heap.rc_object(value).unwrap().rc_count(), 2);
+                assert_eq!(heap.rc_object(value).unwrap().rc_count(), if i == 3 { 1 } else { 2 });
             }
             batch.release(&mut heap);
         }).join().unwrap();
@@ -3688,7 +3689,7 @@ mod tests {
                 assert!(matches!(args[1], Some(SpawnArg::Read(_))));
                 assert_eq!(worker.carry_read_owner(addr, false), want);
                 assert_eq!(worker.carry_read_owner(direct, false), want);
-                assert!(!worker.carry_read_owner(direct, true));
+                assert_eq!(worker.carry_read_owner(direct, true), want);
                 drop(args);
             }).join().unwrap();
         };
