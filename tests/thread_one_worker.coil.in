@@ -1,0 +1,106 @@
+// The public spawn/join contract through `coil FILE` on one worker
+// (tests/thread_one_worker_cli.rs): values, a panic, a second join, a
+// detached handle, a nested join, a `recv` whose sender is a queued job,
+// and a thread `main` never joins, which still finishes before the exit.
+use thread::{channel, detach, join, recv, send, spawn, ThreadError};
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn seven() -> int {
+    return 7;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn boom() -> int {
+    panic "one boom";
+}
+
+fn spawn_and_join() -> int {
+    return match spawn(double, 21) {
+        Result::Ok(t) => match join(t) {
+            Result::Ok(v) => v,
+            Result::Err(_) => -2,
+        },
+        Result::Err(_) => -1,
+    };
+}
+
+fn produce(Sender tx) -> int {
+    let _ = send(tx, 9);
+    return 0;
+}
+
+fn received() -> int {
+    let ends = match channel() {
+        Result::Ok(e) => e,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    let t = match spawn(produce, ends[0]) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    let v = match recv(ends[1]) {
+        Result::Ok(v) => v,
+        Result::Err(_) => -3,
+    };
+    let _ = join(t);
+    return v;
+}
+
+fn late(Receiver rx) -> int {
+    let _ = recv(rx);
+    let _ = write(stdout(), to_bytes("late\n"));
+    return 0;
+}
+
+fn say(string what, int v) {
+    let _ = write(stdout(), to_bytes(format("%s %i\n", what, v)));
+}
+
+fn main() {
+    let t = spawn(seven)?;
+    say("value", join(t)?);
+    let a = spawn(double, 1)?;
+    let b = spawn(double, 2)?;
+    let vb = join(b)?;
+    say("out_of_order", vb * 10 + join(a)?);
+    let p = spawn(boom)?;
+    let panicked = match join(p) {
+        Result::Err(ThreadError::Panicked(m)) => if m == "one boom" { 1 } else { -3 },
+        default => 0,
+    };
+    say("panicked", panicked);
+    let twice = spawn(seven)?;
+    let first = join(twice)?;
+    let second = match join(twice) {
+        Result::Err(ThreadError::JoinFailed) => 1,
+        default => 0,
+    };
+    say("joined_twice", first * 10 + second);
+    let d = spawn(seven)?;
+    detach(d)?;
+    let detached = match join(d) {
+        Result::Err(ThreadError::JoinFailed) => 1,
+        default => 0,
+    };
+    say("detached", detached);
+    let n = spawn(spawn_and_join)?;
+    say("nested", join(n)?);
+    say("received", received());
+    let ends = match channel() {
+        Result::Ok(e) => e,
+        Result::Err(_) => {
+            return;
+        },
+    };
+    let _ = spawn(late, ends[1])?;
+    say("main_done", 1);
+    let _ = send(ends[0], 1);
+}
