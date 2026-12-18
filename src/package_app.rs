@@ -51,7 +51,9 @@ fn add_native_mir(pipeline: &mut Pipeline, program: &mut ArchivedProgram, bodies
     match coil_native::jit(bodies, &pcs) {
         Ok(jitted) if jitted.refused.is_empty() => {
             if wasm_codegen {
-                crate::package_wasm::owning_entries(bodies, &mut pcs);
+                let trace = program.main.is_some() && pipeline.memory() == common::MemoryStrategy::MarkSweep
+                    && pipeline.registered_strategy().is_none();
+                crate::package_wasm::twin_entries(bodies, &mut pcs, trace);
             }
             program.native_mir = coil_native::section::encode(bodies, &pcs, &scopes);
         }

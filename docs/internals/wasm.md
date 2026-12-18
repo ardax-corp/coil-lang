@@ -237,6 +237,13 @@ the interpreter;
   the file, or `COIL_WASM_CODEGEN=0`, interprets. The website's
   `run-coil.mjs` is such a host; it compiles the module synchronously,
   which browsers allow in a Web Worker.
+- **Managed pair returns.** In standalone MarkSweep packages a zero-argument
+  function returning a boxed pair may have a direct-call `$words` twin.
+  It receives a distinct package dispatch ID only when the original entry
+  is unambiguous, every return supplies two heap references and every use
+  directly receives both typed words. Source sites still use the original
+  function ID. This lets ordinary compiled callers use the existing parked
+  generator census. Mixed and incomplete chains retain their usual checks.
 - **Explicit finalizer calls** use the same `coil_native_claim` as MIR before
   calling a compiled, non-suspending `drop` with one receiver and a single
   result word. A zero claim skips the call and returns zero. The caller

@@ -315,7 +315,8 @@ pub const OWN_TWIN_SUFFIX: &str = "$own";
 /// `$words` or `$own` twin (or a `$words$own` one) reports its function's
 /// source lines, even when a Wasm package gives it a private execution id.
 pub fn site_body_id(body_ids: &std::collections::HashMap<String, u32>, name: &str) -> Option<u32> {
-    let mut name = name.strip_suffix(OWN_TWIN_SUFFIX).filter(|base| body_ids.contains_key(*base)).unwrap_or(name);
+    let name = name.strip_suffix(OWN_TWIN_SUFFIX).filter(|base| body_ids.contains_key(*base)).unwrap_or(name);
+    let mut name = name.strip_suffix(WORDS_TWIN_SUFFIX).filter(|base| body_ids.contains_key(*base)).unwrap_or(name);
     loop {
         if let Some(&id) = body_ids.get(name) {
             return Some(id);
