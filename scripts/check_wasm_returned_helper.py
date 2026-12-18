@@ -58,10 +58,21 @@ def check(coil, runner, std, directory, level, mode):
             diagnostic = package(case).stderr
             assert f"note: `{owner}` runs on the interpreter" in diagnostic, diagnostic
             paused = run()
-            assert paused.stdout.splitlines()[1:3] == ["0 11 23", "0 11 42 27"], paused
-            assert re.findall(r"gc (complete|incomplete)", paused.stderr)[1:3] == ["incomplete"] * 2, paused
-            if owner == "keep":
-                assert paused.stdout.splitlines()[-1] == "53 1 0 0 0", paused
+            if owner == "main":
+                assert paused.stdout.splitlines()[1:3] == ["0 11 23", "0 11 42 27"], paused
+                assert re.findall(r"gc (complete|incomplete)", paused.stderr)[1:3] == ["incomplete"] * 2, paused
+                continue
+            assert paused.stdout == result.stdout, paused
+            assert paused.stderr.count("wasi compiled main") == 4, paused
+            assert paused.stderr.count("parity=ok") == 4, paused
+            assert "compiled park yield" not in paused.stderr, paused
+            generations = re.findall(r"wasi yield generation=(\d+)", paused.stderr)
+            assert len(set(generations)) == 2, paused
+            sizes = re.findall(r"wasi census parked=1 total=(\d+)", paused.stderr)
+            assert len(sizes) == 2, paused
+            short = run(min(map(int, sizes)) - 1)
+            assert short.stderr.count("retain-all") >= 2, short
+            assert short.stdout.splitlines()[1:3] == ["0 11 23", "0 11 42 27"], short
     print(f"returned helper passed codegen={mode} O{level}")
 
 
