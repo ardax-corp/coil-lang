@@ -1384,7 +1384,7 @@ impl Heap {
     }
 
     /// Match the build-folded Coil key lazily. Ordinary objects need
-    /// no extra header load. Only release_action consumes this fact.
+    /// no extra header load. Both release_action and cycle admission use it.
     #[inline(always)]
     pub(super) fn release_pending(&self, obj: Object) -> bool {
         let [registered, claimed] = *include_bytes!(concat!(env!("OUT_DIR"), "/release_pending.bin"));

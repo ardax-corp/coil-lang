@@ -49,7 +49,9 @@ impl Row {
 
 pub(super) struct CycleBatch {
     pub(super) garbage: Vec<Object>,
-    pub(super) cleanup_clear: bool,
+    /// Ordered addresses selected by the validated stock disposition.
+    /// Boolean classifiers do not supply a cleanup column.
+    pub(super) cleanup: Option<Vec<u64>>,
 }
 
 // Only an exact initial Roots command opts into whole-set classification.
@@ -57,7 +59,7 @@ const ROOTS: u64 = 5;
 
 #[derive(Default)]
 struct Candidates {
-    cleanup_clear: bool,
+    cleanup: Option<Vec<u64>>,
     index: HashMap<u64, usize>,
     objects: Vec<Object>,
     rows: Vec<Row>,
@@ -197,7 +199,7 @@ impl Candidates {
                 | (u64::from(o.is_pinned()) << 2)
                 | (u64::from(o.is_xheap()) << 3)
                 | (u64::from(Heap::cycle_closes(o)) << 4)
-                | (u64::from(heap.pending_drop(o)) << 5);
+                | (u64::from(heap.release_pending(o)) << 5);
         }
         let graph = [self.rows.as_mut_ptr() as u64, self.edges.as_ptr() as u64, queue.as_mut_ptr() as u64];
         // SAFETY: discovery assigned all ranges and indices. Mark before
@@ -221,7 +223,13 @@ impl Candidates {
                 assert_eq!(expected.live != 0, actual.retained());
             }
         }
-        self.cleanup_clear = !self.rows.iter().any(|row| row.live == CLEANUP);
+        // Preserve the exact subset through the independent address sort
+        // below. No callback or heap mutation occurs between these sorts.
+        let mut cleanup: Vec<u64> = self.rows.iter().zip(&self.objects)
+            .filter_map(|(row, obj)| (row.live == CLEANUP).then_some(obj.addr()))
+            .collect();
+        cleanup.sort_unstable();
+        self.cleanup = Some(cleanup);
     }
 
     fn valid_partition(&self, heap: &Heap, seeds: &[u8], kept: u64, incoming: &mut [u64]) -> bool {
@@ -498,7 +506,7 @@ impl Heap {
 
     pub(super) fn cycle_batch(&self, roots: &[Object]) -> CycleBatch {
         if !self.rc_counts_live() || self.counting.cyclic_types.is_empty() {
-            return CycleBatch { garbage: Vec::new(), cleanup_clear: false };
+            return CycleBatch { garbage: Vec::new(), cleanup: None };
         }
         let mut graph = Candidates::default();
         let (mut work, mut kids) = (Vec::new(), Vec::new());
@@ -544,7 +552,7 @@ impl Heap {
             }
         }
         if graph.rows.is_empty() {
-            return CycleBatch { garbage: Vec::new(), cleanup_clear: false };
+            return CycleBatch { garbage: Vec::new(), cleanup: None };
         }
         // Uncounted roots can sit outside the candidate set. Seed their
         // immediate candidate children, just as for a truncated walk.
@@ -572,7 +580,7 @@ impl Heap {
         let mut garbage: Vec<Object> = graph.objects.into_iter().zip(graph.rows)
             .filter_map(|(o, row)| (!row.retained()).then_some(o)).collect();
         garbage.sort_unstable_by_key(|o| o.addr());
-        CycleBatch { garbage, cleanup_clear: graph.cleanup_clear }
+        CycleBatch { garbage, cleanup: graph.cleanup }
     }
 
     /// Free `garbage` ([`Self::cycle_batch`]): the words its objects hold
@@ -692,15 +700,21 @@ mod classification_tests {
         a.clear_xheap();
         heap.slab.xlive_sub();
         let batch = heap.cycle_batch(&[]);
-        assert!(batch.cleanup_clear);
+        assert_eq!(batch.cleanup.as_deref(), Some(&[][..]));
         assert_eq!(batch.garbage.len(), 2);
         heap.register_finalizer_type(5);
         let pending = heap.cycle_batch(&[]);
-        assert!(!pending.cleanup_clear);
+        let mut selected = [a.addr(), b.addr()];
+        selected.sort_unstable();
+        assert_eq!(pending.cleanup.as_deref(), Some(selected.as_slice()));
         assert_eq!(pending.garbage.len(), 2);
-        assert!(a.claim_finalizer() && b.claim_finalizer());
+        assert!(a.claim_finalizer());
+        let one = heap.cycle_batch(&[]);
+        assert_eq!(one.garbage.len(), 2);
+        assert_eq!(one.cleanup.as_deref(), Some(&[b.addr()][..]));
+        assert!(b.claim_finalizer());
         let after = heap.cycle_batch(&[]);
-        assert!(after.cleanup_clear);
+        assert_eq!(after.cleanup.as_deref(), Some(&[][..]));
         assert_eq!(heap.free_cycles(&after.garbage), 2);
     }
 

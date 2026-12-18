@@ -28,16 +28,38 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
         if garbage.is_empty() {
             return;
         }
-        if batch.cleanup_clear {
+        if matches!(batch.cleanup.as_deref(), Some([])) {
             h.rt_mut().heap.free_cycles(&garbage);
             return;
         }
         // A zero action needs no cleanup, one closes a generator,
         // and a drop PC is biased by two so PC zero remains valid.
-        let mut drops: Vec<[u64; 2]> = garbage.iter().map(|&o| {
-            let action = if crate::memory::Heap::cycle_closes(o) { 1 } else { h.rt().pending_finalizer(o).map_or(0, |pc| u64::from(pc) + 2) };
-            [o.addr(), action]
-        }).collect();
+        // Merge the certified subset with the address-ordered garbage.
+        // Keep zero rows for the existing cycle_drops hook ABI. Only
+        // Boolean classifiers lack a disposition, so use the folded Coil
+        // release key and the observed suspended-frame fact for them.
+        let mut selected = batch.cleanup.as_deref().map(|rows| rows.iter().copied().peekable());
+        let mut drops = Vec::with_capacity(garbage.len());
+        for &o in &garbage {
+            let due = match &mut selected {
+                Some(rows) => rows.next_if_eq(&o.addr()).is_some(),
+                None => crate::memory::Heap::cycle_closes(o) || h.rt().heap.release_pending(o),
+            };
+            let action = if !due {
+                0
+            } else if crate::memory::Heap::cycle_closes(o) {
+                1
+            } else {
+                // Registration and claim must still agree. A missing
+                // binding invalidates the batch before any mutation.
+                let Some(pc) = h.rt().pending_finalizer(o) else { return };
+                u64::from(pc) + 2
+            };
+            drops.push([o.addr(), action]);
+        }
+        if selected.is_some_and(|mut rows| rows.next().is_some()) {
+            return;
+        }
         let schedule = h.rt().heap.slab_code().and_then(|code| code.strategy().cycle_drops)
             .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_drops));
         let frame = [pass, drops.as_mut_ptr() as u64];

@@ -807,6 +807,11 @@ seeded rows using a queue bounded by the candidate count. The live walk
 has no depth cutoff. An unmarked row is garbage. The pass uses scratch
 space linear in candidates and counted edges. No object header changes.
 
+The stock pass uses the folded Coil release key for registered, unclaimed
+drops. The host independently validates each disposition and carries the
+selected addresses through sorting. It resolves callback entries for that
+subset and keeps zero actions for other garbage. Boolean classifiers omit
+the disposition and use the same folded key plus suspended-frame facts.
 `mem_slab::cycle_drops` compacts pending actions in address order.
 For both cycles and last-owner releases, `mem_slab::cleanup_step`
 directs a batch through retain, enter callback scope, invoke, leave
