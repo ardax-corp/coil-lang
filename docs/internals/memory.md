@@ -71,7 +71,7 @@ module granted memory access may supply these methods.
 | `refill(class, slot)` | Move a spare chunk into use and return its first slot. |
 | `free_young(head, addr)` | Link a poisoned nursery slot to its class. Return zero. |
 | `alloc_old(table, unused)`, `free(table, addr)` | Pop or link a slot of one size class. A zero allocation requests a new page. Release returns zero. |
-| `next_slot(record, out)`, `scan(segment, request)` | Start a chunk walk or classify empty pages within the supplied budgets. Preserve the output layouts in `mem_slab.coil`. |
+| `next_slot(record, out)`, `scan(segment, request)` | Start a chunk walk or classify empty pages within the supplied budgets. Preserve the output layouts in `mem/slab.coil`. |
 | `alloc_bytes(size, align)`, `realloc_bytes(addr, sizes)`, `free_bytes(addr, size)` | Implement all three. Sizes include the ownership prefix. Resize receives the old and new sizes in adjacent words. Return zero on allocation failure and keep the original live on failed resize. Release returns zero. |
 | `stack(size)`, `free_stack(addr, size)` | Implement both for native stacks. Include the low guard page, keep it inaccessible, and release the entire mapping. |
 
@@ -189,10 +189,10 @@ right after (`memory/tracing.rs`). Each heap collects its own chunks only.
 The runtime assigns each local object an index. It snapshots its traced,
 shared and pinned flags and a range of child indices. Edges into
 other heaps stay outside this table. The runtime sorts live slot ranges
-by address. `mem_slab::discover_roots` searches these half-open ranges
+by address. `mem::slab::discover_roots` searches these half-open ranges
 for each candidate word. A tagged exact root must resolve to a slot
 start after clearing the low bit. A stack word may name any byte of
-a live slot. Gaps and end addresses outside the next slot are ignored. `mem_slab::trace_pass` marks roots
+a live slot. Gaps and end addresses outside the next slot are ignored. `mem::slab::trace_pass` marks roots
 before enqueueing them, follows each marked row once, then reuses the
 queue to return unreachable indices in slab order. The snapshot requires
 scratch space linear in local objects and edges. The runtime discards
@@ -636,7 +636,7 @@ shared *and* its count is above one (`Heap::cow_is_shared`). The count alone is 
 - `gc::collect()` runs the due drops and then the cycle collector.
 
 At shutdown the driver walks live slots in slab order for every strategy.
-It lends the trusted Coil `mem_slab::cycle_drops` shutdown pass up to 64
+It lends the trusted Coil `mem::slab::cycle_drops` shutdown pass up to 64
 rows of copied header and registry facts at a time. Coil selects pending
 drops and suspended generator closes by row index. The driver builds the
 whole queue before invoking user code, then checks claims and runs callbacks.
@@ -697,9 +697,9 @@ compiler registers those classes (`Heap::register_cyclic_type`).
 
 Counting uses synchronous trial deletion (Bacon and Rajan). At a safepoint
 the runtime reads live instance types and atomic counts in batches of up
-to 256. `mem_slab::cycle_seeds` checks the compiler's cyclic type bitmap
+to 256. `mem::slab::cycle_seeds` checks the compiler's cyclic type bitmap
 and selects mortal, nonzero candidates in slab order. The runtime lends the word storage for each
-object to `mem_slab::owned_slots`. Coil reads class rows and packed kinds,
+object to `mem::slab::owned_slots`. Coil reads class rows and packed kinds,
 checks discriminants against tag masks and walks array lanes, closure
 captures and saved generator words. The result preserves the slot order
 and distinguishes precise pointers from ambiguous words. The runtime
@@ -722,7 +722,7 @@ raw loads, stores, host services and calls other than wrapping arithmetic.
 This is a retention policy for Counting. It cannot change ownership
 lowering, run finalizers, force reclamation or request a tracing pass.
 
-When the optional predicate is present, `mem_slab::cycle_incoming`
+When the optional predicate is present, `mem::slab::cycle_incoming`
 initializes a counter per candidate in the borrowed mark queue and counts
 every edge, including duplicates. The host supplies the exact edge length
 because a depth-first walk may emit the last row's edges before other
@@ -742,7 +742,7 @@ the same acyclic scalar restrictions to
 `#[no_alloc] pub static fn cycle_walk(int previous, int reply) -> int`.
 Starting with (0, 0), each call returns zero to stop or a command. The
 next call sees that command verbatim and the cursor's scalar reply.
-Only the low three command bits reach the trusted `mem_slab::cycle_cursor`.
+Only the low three command bits reach the trusted `mem::slab::cycle_cursor`.
 The other bits are private strategy state.
 
 | Low bits | Cursor operation |
@@ -801,7 +801,7 @@ safepoints, callbacks and physical reclamation are unchanged.
 
 ### Default propagation
 
-`mem_slab::cycle_pass` subtracts each internal edge. A remaining positive
+`mem::slab::cycle_pass` subtracts each internal edge. A remaining positive
 count means an outside owner. The hook traces from these owners and the
 seeded rows using a queue bounded by the candidate count. The live walk
 has no depth cutoff. An unmarked row is garbage. The pass uses scratch
@@ -812,30 +812,30 @@ drops. The host independently validates each disposition and carries the
 selected addresses through sorting. It resolves callback entries for that
 subset and keeps zero actions for other garbage. Boolean classifiers omit
 the disposition and use the same folded key plus suspended-frame facts.
-`mem_slab::cycle_drops` compacts pending actions in address order.
-For both cycles and last-owner releases, `mem_slab::cleanup_step`
+`mem::slab::cycle_drops` compacts pending actions in address order.
+For both cycles and last-owner releases, `mem::slab::cleanup_step`
 directs a batch through retain, enter callback scope, invoke, leave
 scope and release. A separate cursor for each invocation lets callbacks
 release more objects. The driver invokes Coil drops and generator closes
 through the current execution engine. It takes
 a fresh snapshot after user code runs so a resurrected cycle survives.
 If more actions are due on this second pass, Coil defers reclamation
-until the next collection. Otherwise `mem_slab::release_edges` selects
+until the next collection. Otherwise `mem::slab::release_edges` selects
 every outgoing count to return before any dead slot is destroyed.
-`mem_slab::release_action` selects keep, release or defer for zero-count
+`mem::slab::release_action` selects keep, release or defer for zero-count
 work. For bit zero, the machine build folds the private Coil adapter
 `memory/counting/release_pending.coil` over registration and claim
 facts and verifies all four inputs against the existing flag contract.
 Each release matches the resulting pair against current heap facts
 before calling the original program hook or its bootstrap equivalent.
 No program entry or archive data is added.
-`mem_slab::cleanup_due` checks the pending queue before adding
+`mem::slab::cleanup_due` checks the pending queue before adding
 a deferred callback, preserving first-in order across temporary retains.
 At Counting scope exit the host validates the root count and follows
 single-owner edges breadth first. The private Coil rule `scope_candidate.coil`
 selects registered, unclaimed callbacks from those visits. Skipping a parent
 leaves the walk intact. Each callback still needs a fresh claim at invocation.
-`mem_slab::cleanup_due` checks deferred entries against
+`mem::slab::cleanup_due` checks deferred entries against
 the parent-first scope batch. An object in both gets its turn in the
 scope batch only. Other deferred entries keep their relative order.
 This check finishes before any callback can collect. Storing a new
@@ -848,7 +848,7 @@ without program hooks use the build-time Coil entries. Debug builds compare tria
 and live propagation with the reference pass row by row.
 
 Counting uses explicit roots and frame ownership information.
-`mem_slab::root_slots` selects static slots and in-flight FFI arguments,
+`mem::slab::root_slots` selects static slots and in-flight FFI arguments,
 skipping scalars and nulls. The runtime validates heap membership and
 supplies scheduler, library and engine roots from its own data structures.
 
@@ -867,7 +867,7 @@ a detail byte (a static's word kind, a host root's kind) and the id. No
 address reaches Coil. The snapshot holds at most 2^20 records
 (`COIL_ROOT_SNAPSHOT_MAX` for tests); past that it is incomplete.
 
-`mem_slab::root_set` classifies each record (a scalar static is no root;
+`mem::slab::root_set` classifies each record (a scalar static is no root;
 a pointer static and a task coroutine are precise; a library and an FFI
 argument are pinned; the rest ambiguous), skips unresolved ids and
 returns each root once in first-seen order with its merged kind bits. An
@@ -911,7 +911,7 @@ MarkSweep's conservative words go through `stack_words` and
 
 MarkSweep additionally scans registers and stacks. Rust spills registers,
 locates stack bounds and holds suspended fibers still while the native
-`mem_slab::stack_words` hook copies complete aligned words outside the
+`mem::slab::stack_words` hook copies complete aligned words outside the
 runtime's own address range. The host appends register snapshots and
 registered word buffers. Without a program hook the Cranelift bootstrap
 entry performs the same scan. If it cannot account for every stack, including on WASI, MarkSweep skips collection.
@@ -936,7 +936,7 @@ After either collector runs (the cycle pass here, the tracing collector's mark a
 next one waits until the live bytes pass a threshold: the live bytes times the growth factor (the
 `growth_factor` option, at least two; 2 by default), saturating at the largest word, at least the
 floor (the `gc_threshold` option; 1 MiB by default), at most the heap's byte cap, so a cap below
-the floor wins. `mem_slab::next_threshold` computes it in Coil from five scalar words and the live
+the floor wins. `mem::slab::next_threshold` computes it in Coil from five scalar words and the live
 bytes (`Heap::next_threshold`, called by `Heap::cycles_ran`). It is a build-time-only entry
 (`common::BOOTSTRAP_HOOKS`): the runtime runs it from the object `machine/build.rs` compiles, never
 from a program's strategy table, so no program or archive carries it and a user strategy cannot
@@ -951,7 +951,7 @@ through `machine/src/collect.rs`).
 ## The allocator
 
 The first heap can exist before a program is loaded. `machine/build.rs`
-compiles the embedded `mem_slab.coil` using the host compiler.
+compiles the embedded `mem/slab.coil` using the host compiler.
 `machine/bootstrap_native.rs` lowers restricted MIR directly to a
 Cranelift object for x86-64 and AArch64. `machine/bootstrap_wasm.rs`
 uses the WebAssembly encoder to produce a relocatable wasm32 object.
@@ -972,7 +972,7 @@ moves the young chunks to the old space where nothing may allocate young (the fr
 
 A young class's chunks in use and its spare chunks are lists linked through the chunk table's
 records, headed in the class's cursor (`Bump::used`, `Bump::spare`). When a class's chunk and freed
-slots are spent, the runtime calls the slab's `refill`, written in Coil (`mem_slab.coil`, compiled
+slots are spent, the runtime calls the slab's `refill`, written in Coil (`mem/slab.coil`, compiled
 as the strategy entry `coil_strategy_refill`): it moves the next spare chunk to the used list and
 points the cursor at it. With none spare the runtime adds one first. Compile-time evaluation
 and WASI can interpret the reserved Coil body. If an entry is missing, the runtime uses
@@ -980,12 +980,12 @@ the build-time version of that body.
 
 A dropped heap (a finished job's, or an orphan once it is reaped) gives its chunks and its chunk
 directory's levels back to a bounded process-wide stock (256 chunks and
-32 levels, set by `mem_slab::stock_limits`), which the next heap takes from before it maps new ones. A heap that took job heaps
+32 levels, set by `mem::slab::stock_limits`), which the next heap takes from before it maps new ones. A heap that took job heaps
 over gives its empty chunks to the same stock (a retired chunk leaves its table's directories and
 slot walk for good). A job's heap lives only as
 long as the job, and an unmap stops every thread to flush its TLB.
 
-Chunks stay mapped. Freed slots are reused. `mem_slab::release_due` checks current
+Chunks stay mapped. Freed slots are reused. `mem::slab::release_due` checks current
 and previous resident and live sizes. Once the slab's resident bytes run more than
 `RELEASE_SLACK` (32 MiB) past twice the live bytes, `Heap::release_chunks_if_due` gives the pages
 of every empty chunk back to the OS (`Slab::release_empty_chunks`, `madvise(MADV_DONTNEED)`, unix
@@ -1037,7 +1037,7 @@ same allocator. The compiler probes the three buffer words for native access.
 The word immediately before the data keeps the allocating pool alive, so a
 receiver can grow or release a buffer even after its original driver exits.
 
-The built-in strategies share `mem_slab::alloc_bytes`, `realloc_bytes` and
+The built-in strategies share `mem::slab::alloc_bytes`, `realloc_bytes` and
 `free_bytes`. An embedding can provide
 [host allocation, resize and free callbacks](embedding.md#supplying-byte-storage-from-c)
 for these hooks. Otherwise the driver supplies a private, locked slab for requests up to

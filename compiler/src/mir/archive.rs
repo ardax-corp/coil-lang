@@ -30,6 +30,19 @@ use crate::mir::{
     BlockId, LaneExpr, LaneVal, MirAllocKind, MirBinOp, MirBlock, MirCastKind, MirCmpOp, MirConst, MirCStruct, MirExternSig, MirFfiOp, MirFunc, MirGcKind, MirInst, MirLaneShape, MirTy, MirUnaryOp, NativeBody, Terminator, ValueId, VecExpr, VecLoopKind,
 };
 
+// Slab entries are reserved hooks, never ordinary callable bodies. Keep
+// their original names on the wire (both NativeBody and MirFunc), even
+// for overrides. Do not translate arbitrary names or build-only hooks.
+macro_rules! slab_wire_names {
+    ($($name:ident),*) => {
+        const SLAB_NAMES: &[(&str, &str)] = &[
+            ("mem::slab::refill", "mem_slab::refill"),
+            $((concat!("mem::slab::", stringify!($name)), concat!("mem_slab::", stringify!($name)))),*
+        ];
+    };
+}
+common::slab_entries!(slab_wire_names);
+
 const MAGIC: &[u8; 5] = common::MIR_SECTION_MAGIC;
 /// Bump when the layout or the meaning of a body's words changes. A reader
 /// takes this format only: older sections' `kinds` words have one bit per
@@ -70,10 +83,18 @@ fn encode_as(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, scopes: &[c
     }
     w.u32(bodies.len() as u32);
     for body in bodies {
-        w.str(&body.name);
-        w.u32(body_ids.get(&body.name).copied().unwrap_or(NO_PC));
+        let pc = body_ids.get(&body.name).copied().unwrap_or(NO_PC);
+        let (name, function) = if pc == NO_PC && body.name == body.mir.name && body.name.starts_with("mem::slab::")
+            && let Some(&(_, wire)) = SLAB_NAMES.iter().find(|&&(source, _)| source == body.name)
+        {
+            (wire, wire)
+        } else {
+            (body.name.as_str(), body.mir.name.as_str())
+        };
+        w.str(name);
+        w.u32(pc);
         w.u32(body.entry.map_or(u32::MAX, |l| l.0));
-        func(&mut w, &body.mir);
+        func(&mut w, &body.mir, function);
     }
     w.0
 }
@@ -100,10 +121,16 @@ pub fn decode(bytes: &[u8]) -> Result<(Vec<NativeBody>, HashMap<String, u32>), S
     let mut bodies = Vec::new();
     let mut pcs = HashMap::new();
     for _ in 0..n {
-        let name = r.str()?;
+        let mut name = r.str()?;
         let pc = r.u32()?;
         let label = r.u32()?;
-        let mir = read_func(&mut r)?;
+        let mut mir = read_func(&mut r)?;
+        if pc == NO_PC && name == mir.name && name.starts_with("mem_slab::")
+            && let Some(&(source, _)) = SLAB_NAMES.iter().find(|&&(_, wire)| wire == name)
+        {
+            name = source.to_owned();
+            mir.name = name.clone();
+        }
         if pc != NO_PC {
             pcs.insert(name.clone(), pc);
         }
@@ -399,8 +426,8 @@ impl Writer {
     }
 }
 
-fn func(w: &mut Writer, f: &MirFunc) {
-    w.str(&f.name);
+fn func(w: &mut Writer, f: &MirFunc, name: &str) {
+    w.str(name);
     w.u32(f.entry.0);
     w.u32(f.types.len() as u32);
     for &t in &f.types {
@@ -496,7 +523,7 @@ fn func(w: &mut Writer, f: &MirFunc) {
     match f.cleanup.as_deref() {
         Some(pad) => {
             w.u8(1);
-            func(w, pad);
+            func(w, pad, &pad.name);
         }
         None => w.u8(0),
     }
@@ -1567,6 +1594,26 @@ mod tests {
 
     fn scopes() -> Vec<common::InlineScope> {
         vec![common::InlineScope { callee: "g".into(), call: DebugLoc { file: 1, start_byte: 8, end_byte: 9, scope: 0 }, at_call: false }]
+    }
+
+    #[test]
+    fn slab_hooks_keep_their_wire_names() {
+        let mut b = body();
+        b.name = "mem::slab::alloc_bytes".into();
+        b.mir.name = b.name.clone();
+        let data = encode(std::slice::from_ref(&b), &HashMap::new(), &[]);
+        let wire = b"mem_slab::alloc_bytes";
+        assert_eq!(data.windows(wire.len()).filter(|w| *w == wire).count(), 2);
+        let (decoded, ids) = decode(&data).unwrap();
+        assert!(ids.is_empty());
+        assert_eq!(decoded[0].name, b.name);
+        assert_eq!(decoded[0].mir.name, b.name);
+
+        b.name = "mem_slab::alloc_bytes".into();
+        b.mir.name = b.name.clone();
+        let (ordinary, ids) = decode(&bytes(&b)).unwrap();
+        assert_eq!(ordinary[0].name, b.name);
+        assert_eq!(ids[&b.name], 42);
     }
 
     #[test]

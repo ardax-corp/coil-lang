@@ -132,7 +132,7 @@ pub const MEM_REGION_ALLOC: &str = "mem_region::alloc";
 /// Module path of the slab written in Coil
 /// (`docs/internals/memory-in-coil.md`, step 9): bodies native code
 /// compiles as the strategy's entries the runtime calls.
-pub const MEM_SLAB_MODULE: &str = "mem_slab";
+pub const MEM_SLAB_MODULE: &str = "mem::slab";
 
 pub use common::SLAB_HOOKS;
 
@@ -240,13 +240,13 @@ pub fn mem_region_module_path() -> PathBuf {
 
 /// Source of the embedded [`MEM_SLAB_MODULE`] ([`with_layout`]).
 pub fn mem_slab_source() -> &'static str {
-    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem_slab.coil")));
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem/slab.coil")));
     SOURCE.as_str()
 }
 
 /// Pseudo path of the embedded [`MEM_SLAB_MODULE`].
 pub fn mem_slab_module_path() -> PathBuf {
-    PathBuf::from("<coil>/mem_slab.coil")
+    PathBuf::from("<coil>/mem/slab.coil")
 }
 
 /// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
@@ -559,6 +559,11 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     if head == FFI_BUFFERS_MODULE {
         return Some((ffi_buffers_module_path(), FFI_BUFFERS_MODULE));
     }
+    if matches!(path, [parent, child] if parent == MEM_MODULE && child == "slab")
+        || matches!(path, [parent] if parent == MEM_MODULE && name == "slab")
+    {
+        return Some((mem_slab_module_path(), MEM_SLAB_MODULE));
+    }
     if head == MEM_MODULE && path.len() <= 1 {
         return Some((mem_module_path(), MEM_MODULE));
     }
@@ -573,9 +578,6 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == MEM_REGION_MODULE {
         return Some((mem_region_module_path(), MEM_REGION_MODULE));
-    }
-    if head == MEM_SLAB_MODULE {
-        return Some((mem_slab_module_path(), MEM_SLAB_MODULE));
     }
     (head == DERIVE_MODULE).then(|| (derive_module_path(), DERIVE_MODULE))
 }
@@ -1128,6 +1130,18 @@ pub fn strip_compile_time_items(ast: &mut parser::ast::Output<'_>, source: &str,
 
 #[cfg(test)]
 mod mem_rc_tests {
+    #[test]
+    fn slab_is_an_exact_child_of_mem() {
+        use super::*;
+        let slab = Some((mem_slab_module_path(), MEM_SLAB_MODULE));
+        assert_eq!(embedded_use(&["mem".into()], "slab"), slab);
+        assert_eq!(embedded_use(&["mem".into(), "slab".into()], "refill"), slab);
+        assert_eq!(embedded_use(&["mem".into()], "Strategy"), Some((mem_module_path(), MEM_MODULE)));
+        assert_eq!(embedded_use(&["mem".into(), "raw".into()], "load64"), None);
+        assert_eq!(embedded_use(&["mem".into(), "slab".into(), "other".into()], "x"), None);
+        assert_eq!(embedded_use(&["mem_slab".into()], "refill"), None);
+    }
+
     /// Every layout mark of the counting hooks' source is written in.
     #[test]
     fn hooks_carry_the_layout() {

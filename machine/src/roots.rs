@@ -1,7 +1,7 @@
 //! Root snapshots (docs/internals/memory.md, "Root snapshots"): the
 //! trusted side captures every precise root source into a bounded table
 //! and validates each word to an opaque object id; Coil
-//! (`mem_slab::root_set`) classifies, merges and deduplicates the records.
+//! (`mem::slab::root_set`) classifies, merges and deduplicates the records.
 //! No address crosses that boundary, and an incomplete snapshot keeps
 //! every object.
 //!
@@ -44,7 +44,7 @@ const SOURCES: [Source; 6] = [Source::Host, Source::Static, Source::Task, Source
 /// The id of a word that names no object of this heap.
 const MISS: u64 = u64::MAX;
 
-/// Kind bits in `mem_slab::root_set`'s output.
+/// Kind bits in `mem::slab::root_set`'s output.
 const PRECISE: u8 = 1;
 const AMBIGUOUS: u8 = 2;
 const PINNED: u8 = 4;
@@ -155,7 +155,7 @@ pub(crate) enum RetainAll {
     Protocol,
 }
 
-/// What `mem_slab::root_set` made of a snapshot.
+/// What `mem::slab::root_set` made of a snapshot.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RootSet {
     /// Each root once, first-seen order: its id and kind bits.

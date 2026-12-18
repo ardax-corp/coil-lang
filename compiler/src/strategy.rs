@@ -272,8 +272,8 @@ pub(crate) fn imported<'a>(ast: &'a Output<'_>, name: &str) -> Option<(&'a [Stri
 // methods are optional. The capability trait remains policy-only.
 fn entry(policy: MemoryStrategy, method: &str) -> Option<(&'static str, usize)> {
     match method {
-        "cycle_walk" => Some(("mem_slab::cycle_walk", 2)),
-        "cycle_keep" => Some(("mem_slab::cycle_keep", 2)),
+        "cycle_walk" => Some(("mem::slab::cycle_walk", 2)),
+        "cycle_keep" => Some(("mem::slab::cycle_keep", 2)),
         "alloc" => Some((crate::macros::memory_hooks(policy)[2], 4)),
         "stack" => Some(("mem_rc::stack", 1)),
         "free_stack" => Some(("mem_rc::free_stack", 2)),
@@ -409,7 +409,7 @@ pub(crate) fn overrides(
 // interpreter before allowing a user body into a trusted strategy slot.
 pub(crate) fn check_hook(f: &crate::mir::MirFunc, target: &str) -> Result<(), String> {
     use crate::mir::{MirBinOp, MirConst, MirInst as I, MirUnaryOp, Terminator};
-    let collector = matches!(target, "mem_slab::cycle_keep" | "mem_slab::cycle_walk");
+    let collector = matches!(target, "mem::slab::cycle_keep" | "mem::slab::cycle_walk");
     if collector {
         // A stopped heap cannot yield. Reject cycles even in branches
         // reached only on later steps of a traversal.

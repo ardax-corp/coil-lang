@@ -451,7 +451,7 @@ mod tests {
     }
 
     /// Each collecting strategy's collection leaves the threshold Coil
-    /// computes (`mem_slab::next_threshold`), equal to the one Rust did,
+    /// computes (`mem::slab::next_threshold`), equal to the one Rust did,
     /// near overflow and with a cap below the floor too.
     // The `rc-check` build traces again after a fixed step instead.
     #[cfg(not(feature = "rc-check"))]

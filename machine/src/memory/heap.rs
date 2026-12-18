@@ -1718,7 +1718,7 @@ impl Heap {
         self.gc_next_threshold
     }
 
-    /// What `cycles_ran` computed in Rust before `mem_slab::next_threshold`
+    /// What `cycles_ran` computed in Rust before `mem::slab::next_threshold`
     /// took it over: the oracle the parity tests hold the Coil hook to.
     #[cfg(test)]
     pub(crate) fn rust_threshold_for_test(alloc_bytes: usize, options: common::MemoryOptions, byte_cap: usize) -> usize {
@@ -6269,7 +6269,7 @@ mod tests {
         assert_eq!(empty.byte_cap(), 9000);
     }
 
-    /// Words at the edges of what `mem_slab::next_threshold` computes with:
+    /// Words at the edges of what `mem::slab::next_threshold` computes with:
     /// 32-bit halves, the sign bit Coil compares by, and saturation.
     const THRESHOLD_EDGES: [u64; 16] = [
         0, 1, 2, 3, 4096, 1 << 20, (1 << 31) + 7, (1 << 32) - 1, 1 << 32, (1 << 32) + 1,

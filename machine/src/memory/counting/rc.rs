@@ -2506,7 +2506,7 @@ mod tests {
         // release_action operation. It consumes only scalar words.
         let code = unsafe {
             NativeCode::new(vec![], vec![]).with_interpreted_strategy(run, |name| {
-                (name == "mem_slab::release_action").then_some(17)
+                (name == "mem::slab::release_action").then_some(17)
             })
         };
         let mut heap = Heap::default();
