@@ -15,11 +15,11 @@
 // A token is its sequence number above its row: (sequence << 20) | row.
 // Sequences only grow, so a token is never issued twice, and its row is
 // found at once; the row must still hold that token.
-use mem::raw::load64;
-use mem::raw::store64;
+use mem::raw::{load64, store64};
 use prelude::num::{wrapping_add, wrapping_sub};
 
 const ROW_BITS: int = 20;
+
 const ROW_MASK: int = 1048575;
 
 // Arm a new wait. `request` is [handle key, interest]. Reuses a freed row
@@ -93,8 +93,9 @@ fn observe(int table, int fired) -> int {
         let index = token & ROW_MASK;
         if index < used {
             let row = wrapping_add(wrapping_add(table, 48), index << 5);
-            if load64(row) == token && load64(wrapping_add(row, 24)) == 1
-                && load64(wrapping_add(row, 8)) == load64(wrapping_add(report, 8)) {
+            if load64(row) == token &&
+               load64(wrapping_add(row, 24)) == 1 &&
+               load64(wrapping_add(row, 8)) == load64(wrapping_add(report, 8)) {
                 store64(wrapping_add(row, 24), 2);
                 let ready = load64(wrapping_add(table, 16));
                 store64(wrapping_add(order, ready << 3), token);
