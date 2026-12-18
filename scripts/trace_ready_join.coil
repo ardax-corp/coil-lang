@@ -1,0 +1,82 @@
+use gc::{collect, set_auto_collect, Weak, weak, upgrade};
+use prelude::task::{task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use task::{scope, Scope, Task};
+use io::sync::println;
+use string::format;
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+// Rings of two nodes, each pointing at the other, dropped on return.
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+        let b = new Ring(Vec::from([i]), Option::Some(a));
+        a.next = Option::Some(b);
+        i += 1;
+    }
+}
+
+static let observed: Option<Weak<Vec<int>>> = Option::None;
+
+// Only the joiner takes the target handle out of this call.
+fn start(Scope s, int key) -> Task<int> {
+    let target = s.spawn(fn () use (key) {
+        let _ = task_cond_wait(key);
+        let result = Vec::from([41, 42]);
+        observed = Option::Some(weak(result));
+        return result;
+    });
+    return s.spawn(fn () use (target) {
+        let held = Vec::from([53, 54]);
+        let value = target.join().unwrap_or(Vec::from([0, 0]));
+        return held[1] + value[1];
+    });
+}
+
+fn run(bool cancel) {
+    let result = scope(fn (Scope s) use (cancel) {
+        let key = task_cond_new();
+        let joiner = start(s, key);
+        task_yield();
+        task_cond_notify(key);
+        task_yield();
+        // Completion queued the joiner behind this root. Its scalar
+        // success wake is pending until dispatch, unless cancelled.
+        if cancel {
+            joiner.cancel();
+        }
+        garbage();
+        let freed = collect();
+        match observed {
+            Option::Some(w) => match upgrade(w) {
+                Option::Some(v) => {
+                    if v[0] != 41 {
+                        panic "wrong result";
+                    }
+                },
+                Option::None => panic "lost target result",
+            },
+            Option::None => panic "target not done",
+        }
+        let got = joiner.join().unwrap_or(0);
+        let _ = println(format("result %i %i", got, freed));
+        return got;
+    });
+    if result.unwrap_or(-1) != (if cancel {
+        0
+    } else {
+        96
+    }) {
+        panic "wrong join";
+    }
+}
+
+fn main() {
+    let _ = set_auto_collect(false);
+    run(false);
+    run(true);
+}

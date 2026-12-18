@@ -72,3 +72,22 @@ join_check "$coil" --mir -O0 "${args[@]}"
 "$coil" compile "${args[@]}" -o "$tmp/join.ccoil"
 join_check "$coil" run --mir --no-build-cache "$tmp/join.ccoil"
 echo "blocked sibling join traced, cancelled join retains all"
+args[0]=scripts/trace_ready_join.coil
+ready_join_check() {
+    "$@" >"$tmp/out" 2>"$tmp/err"
+    grep -Eq '^result 96 [1-9][0-9]*$' "$tmp/out"
+    grep -qx 'result 0 0' "$tmp/out"
+    test "$(grep -Ec '^coil roots: gc parked-mir frames=1 words=[1-9][0-9]*$' "$tmp/err")" = 1
+    test "$(grep -Ec '^coil roots: gc complete source=snapshot .*task=2 .*parity=ok$' "$tmp/err")" = 1
+    test "$(grep -cx 'coil roots: gc incomplete source=parked-frames retain-all' "$tmp/err")" = 1
+}
+for opt in -O0 -O2; do
+    ready_join_check "$coil" --mir "$opt" "${args[@]}"
+    "$coil" compile "$opt" "${args[@]}" -o "$tmp/ready.ccoil"
+    ready_join_check "$coil" run --mir --no-build-cache "$tmp/ready.ccoil"
+done
+COIL_ROOT_SNAPSHOT_MAX=0 "$coil" --mir "${args[@]}" >"$tmp/out" 2>"$tmp/err"
+printf 'result 96 0\nresult 0 0\n' | diff -u - "$tmp/out"
+grep -Eq '^coil roots: gc incomplete source=snapshot .* retain-all$' "$tmp/err"
+if grep -q '^coil roots: gc complete ' "$tmp/err"; then exit 1; fi
+echo "successful sibling join retains the managed result, cancellation revokes the receipt"
