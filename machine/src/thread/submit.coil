@@ -1,0 +1,16 @@
+// Whether a job submitted now would find a worker free, which decides
+// whether a compiler-made fork-join hands an arm to the pool or runs it
+// itself (`thread::par_room`). `machine/build.rs` folds ROOM into a table
+// for every input (thread_handle.rs); the counts stay the host's.
+//
+// Inputs, each 0 or 1:
+//   POOL     the runtime has worker threads (thread/wait_policy.coil)
+//   STARTED  the pool has its workers (before the first submit it has
+//            them all to come)
+//   FREE     fewer jobs are in flight than the pool has workers
+
+const WAITING = STARTED ^ 1;
+
+const ROOM_NOW = WAITING + FREE * STARTED;
+
+const ROOM = POOL & ROOM_NOW;

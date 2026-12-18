@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use crate::thread_policy::{After, Help};
+use crate::thread_handle::{Event, Life, Reply};
 use crate::thread_startup::{WorkerFacts, WorkerPlan};
 
 use parking_lot::lock_api::RawMutex as RawMutexOps;
@@ -136,10 +137,7 @@ pub fn join_undetached_threads(registry: &LiveThreadRegistry) {
             break;
         }
         for state in threads {
-            if state.detached.load(Ordering::SeqCst) {
-                continue;
-            }
-            if state.joined.swap(true, Ordering::SeqCst) {
+            if state.life.step(Event::Claim, || false) == Reply::Skip {
                 continue;
             }
             let _ = state.wait_result();
@@ -520,8 +518,8 @@ pub struct JoinState {
     inner: Mutex<JoinStateInner>,
     finished: Condvar,
     join_handle: Mutex<Option<thread::JoinHandle<()>>>,
-    detached: AtomicBool,
-    joined: AtomicBool,
+    /// Open, joined or detached ([`crate::thread_handle`]).
+    life: Life,
     /// Set once the result was stored and never cleared, so a watcher can
     /// tell a finished job from one still running after the result was
     /// taken ([`Self::is_done`]).
@@ -853,8 +851,7 @@ impl JoinState {
             inner: Mutex::new(JoinStateInner { result: None, panic_message: None }),
             finished: Condvar::new(),
             join_handle: Mutex::new(None),
-            detached: AtomicBool::new(false),
-            joined: AtomicBool::new(false),
+            life: Life::new(),
             done: AtomicBool::new(false),
             waiters: ThreadWaiters::default(),
             cancel: None,
@@ -910,7 +907,7 @@ impl JoinState {
             let Some(at) = jobs.iter().position(|s| std::ptr::eq(Arc::as_ptr(s), self)) else { return };
             // The spawner may not be done spawning this fork-join's arms.
             self.failed.store(true, Ordering::SeqCst);
-            jobs[at + 1..].iter().filter(|s| !s.joined.load(Ordering::SeqCst)).cloned().collect()
+            jobs[at + 1..].iter().filter(|s| !s.life.joined()).cloned().collect()
         };
         for job in later {
             job.cancel();
@@ -1282,7 +1279,7 @@ impl HostStateGuard {
         let out = &unsafe { Self::driver(raw) }.rt.speculative_out;
         let _ = state.spawned_in.set(Arc::downgrade(out));
         let mut jobs = out.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.retain(|s| !s.joined.load(Ordering::SeqCst));
+        jobs.retain(|s| !s.life.joined());
         // A job ahead of it failed and is not joined yet: this one is part
         // of that failed fork-join's attempt ([`JoinState::cancel_later`]).
         let doomed = jobs.iter().any(|s| s.failed.load(Ordering::SeqCst));
@@ -1358,7 +1355,7 @@ fn host_speculative_out(job: &Arc<JoinState>) {
 /// fork-join's own `join` of it, should it still run (another task's),
 /// fails, and that fork reruns sequentially.
 pub(crate) fn join_abandoned<H: crate::collect::GcHost + ?Sized>(h: &mut H, state: &JoinState) {
-    if state.detached.load(Ordering::SeqCst) || state.joined.swap(true, Ordering::SeqCst) {
+    if state.life.step(Event::Claim, || false) == Reply::Skip {
         return;
     }
     let reactor = Arc::clone(&h.rt().reactor);
@@ -2449,15 +2446,11 @@ fn try_host_join(heap: &mut Heap, handle: Value) -> Result<Value, ThreadErrorTag
         return Err(ThreadErrorTag::JoinFailed);
     };
     let state = Arc::clone(&gc.as_ref().state);
-    if state.joined.load(Ordering::SeqCst) || state.detached.load(Ordering::SeqCst) {
-        return Err(ThreadErrorTag::JoinFailed);
-    }
-    if state.park_task_until_done() {
+    match state.life.step(Event::Join, || state.park_task_until_done()) {
+        Reply::Wait => {}
         // The task runs `join` again once the thread finished.
-        return Err(ThreadErrorTag::WouldBlock);
-    }
-    if state.joined.swap(true, Ordering::SeqCst) {
-        return Err(ThreadErrorTag::JoinFailed);
+        Reply::WouldBlock => return Err(ThreadErrorTag::WouldBlock),
+        _ => return Err(ThreadErrorTag::JoinFailed),
     }
     let joined = match host_spawn_context() {
         Ok(ctx) => ctx.reactor.wait_join(&state),
@@ -2502,10 +2495,9 @@ fn try_host_detach(heap: &mut Heap, handle: Value) -> Result<(), ThreadErrorTag>
         return Err(ThreadErrorTag::JoinFailed);
     };
     let state = &gc.as_ref().state;
-    if state.joined.load(Ordering::SeqCst) {
+    if state.life.step(Event::Detach, || false) != Reply::Done {
         return Err(ThreadErrorTag::JoinFailed);
     }
-    state.detached.store(true, Ordering::SeqCst);
     if let Some(h) = state.join_handle.lock().unwrap().take() {
         std::mem::forget(h);
     }
@@ -4211,7 +4203,7 @@ mod tests {
         );
         // Avoid leaving a JoinState that never finishes: mark detached so a
         // later join skips waiting.
-        sentinel.detached.store(true, Ordering::SeqCst);
+        assert_eq!(sentinel.life.step(Event::Detach, || false), Reply::Done);
         join_undetached_threads(&r2.live_threads);
     }
 
@@ -4254,8 +4246,8 @@ mod tests {
             registry.lock().unwrap().is_empty(),
             "nested registration during join must be drained"
         );
-        assert!(first.joined.load(Ordering::SeqCst));
-        assert!(nested.joined.load(Ordering::SeqCst));
+        assert!(first.life.joined());
+        assert!(nested.life.joined());
     }
 
     fn enum_tag(heap: &Heap, v: Value) -> Option<u32> {
