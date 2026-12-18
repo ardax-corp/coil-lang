@@ -108,6 +108,8 @@ fn run_on(rt: &mut Runtime, job: Job) {
         // The job's own heap (#2908): values cross to and from it by
         // pointer (B2.3).
         rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+        rt.heap.owned_mut().set_memory(program.memory);
+        rt.heap.owned_mut().set_memory_options(program.memory_options);
         rt.heap.owned_mut().publish_for_threads();
         rt.live_threads = Arc::clone(&live_threads);
         rt.reactor = Arc::clone(&reactor);
@@ -135,16 +137,13 @@ fn run_on(rt: &mut Runtime, job: Job) {
         rt.program_string_cache.clear();
         rt.program_string_cache.resize(program.strings.len(), Value::default());
         let native = native.expect("runs_natively checked the native code");
+        rt.heap.owned_mut().set_strategy(&native);
         rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
         // A job reads the spawner's statics, as on the runtime.
         rt.statics = vec![Value::default(); program.static_slot_count as usize];
         for (i, arg) in statics.into_iter().flatten().enumerate().take(rt.statics.len()) {
-            if let Some(arg) = arg
-                && let Ok(v) = crate::thread::spawn_arg_to_value(rt.heap.get_mut(), arg)
-            {
-                // The static owns its copy (reference counts).
-                rt.heap.get_mut().rc_retain(v);
-                rt.statics[i] = v;
+            if let Some(arg) = arg {
+                crate::thread::install_worker_static(rt.heap.get_mut(), &mut rt.statics[i], arg);
             }
         }
         let driver_program = DriverProgram {
@@ -181,24 +180,16 @@ fn run_on(rt: &mut Runtime, job: Job) {
                 }
                 return Ok(out);
             }
-            let mut child_args = Vec::with_capacity(args.len());
-            for a in args {
-                child_args.push(crate::thread::spawn_arg_to_value(d.rt.heap.get_mut(), a)?);
-            }
-            // The job owns its arguments and the entry's result (reference
-            // counts): released once the result crosses out.
-            for &a in &child_args {
-                d.rt.heap.get_mut().rc_retain(a);
-            }
-            let ret = d.call(entry as usize, &child_args).map_or_else(Value::default, |(lo, _)| Value::from(lo));
+            let child_args = crate::thread::WorkerArgs::decode(d.rt.heap.get_mut(), args, speculative)?;
+            let ret = d.call(entry as usize, child_args.values()).map_or_else(Value::default, |(lo, _)| Value::from(lo));
+            // Release the job's counts after the call and all unwind pads,
+            // including on the language panic path.
+            child_args.release(d.rt.heap.get_mut());
             if d.panicked() {
                 panic_message = Some(d.take_panic_message());
                 return Err(ThreadErrorTag::Panicked);
             }
             let heap = d.rt.heap.get_mut();
-            for a in child_args {
-                heap.rc_drop(a);
-            }
             // An object of the job's own: its heap may go to the joiner
             // with it, once the job is done (#2927).
             if adopt_candidate(heap, ret) {

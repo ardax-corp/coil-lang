@@ -1,0 +1,47 @@
+// Release thirteen fields that all name the same retained child.
+// Run with --fold-calls off.
+use io::sync::print;
+use string::format;
+
+class Child {
+    pub value: int,
+}
+
+class Row {
+    pub first: Child,
+    pub slot1: Child,
+    pub slot2: Child,
+    pub slot3: Child,
+    pub slot4: Child,
+    pub slot5: Child,
+    pub slot6: Child,
+    pub slot7: Child,
+    pub slot8: Child,
+    pub slot9: Child,
+    pub slot10: Child,
+    pub slot11: Child,
+    pub last: Child,
+}
+
+#[inline(never)]
+fn read(Row row) -> int {
+    return row.first.value + row.last.value;
+}
+
+#[inline(never)]
+fn visit(Child a, int i) -> int {
+    let row = new Row(a, a, a, a, a, a, a, a, a, a, a, a, a);
+    return read(row) + i;
+}
+
+fn main() {
+    let a = new Child(3);
+    let b = new Child(5);
+    let total = 0;
+    let i = 0;
+    while i < 500000 {
+        total += visit(a, i);
+        i += 1;
+    }
+    let _ = print(format("%i", total + a.value + b.value));
+}

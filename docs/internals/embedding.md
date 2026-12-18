@@ -25,6 +25,18 @@ args, task and job hooks), the `thread::Shared` frozen arena (never freed),
 the process-wide chunk directory and heap ids 1..=254, and `exit` / `abort`
 on some runtime paths.
 
+### Memory strategy for a library without `main`
+
+The compiler captures one family of native count hooks after applying
+registered overrides. Counting and NoFree share the RC family. Arena and
+MarkSweep each have their own. The linked package carries data only, so
+the packager checks the selected family before emitting native code.
+
+Recompile libraries and archives built without `main` if their compiler
+captured competing count families. Relink static hosts as well. Replacing
+the runtime alone cannot change the headers emitted by native code.
+This change leaves the archive format and host ABI unchanged.
+
 ## Phase 1: exports and the runtime lifecycle
 
 ```coil
@@ -212,6 +224,14 @@ coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: loo
   function key, `ExportSig` word, struct layout ids), which `coil compile`
   writes from `Pipeline::exports`. A program without `main` compiles as a
   library does.
+- **Memory strategy.** Executable MIR must contain one complete family of
+  memory hooks matching the archive's resolved policy. Counting and NoFree
+  share the RC family. A custom allocator keeps the reserved names of its
+  policy when it overrides a hook. The loader checks both native and
+  interpreted names and signatures before installing code. Recompile
+  archives that carry multiple families. This check assumes trusted
+  compiler output. Linked AOT packages carry data only and use the hooks
+  compiled into the linked object.
 - **Code.** `coil_native::jit_loaded` JITs the archive's native MIR with
   `jit_with(.., exports, ..)`: as `aot` does for a library, every extern call
   goes through the callback trampolines (`Plan::ffi_callbacks`) and
@@ -255,12 +275,14 @@ coil_stats s;
 coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects, collections, handles */
 ```
 
-- **Allocator.** `machine::set_chunk_allocator` (`memory/slab.rs`) maps
+- **Allocator.** `machine::set_chunk_allocator` (`machine/src/os_pages.rs`) maps
   and unmaps the slab heap's chunks through the host's two functions
   instead of `mmap` / `VirtualAlloc`. It is process-wide and refused once a
-  chunk was mapped (`CHUNK_MAPPED`): a chunk goes back to the allocator
+  mapping was requested (`MAPPED`): a chunk goes back to the allocator
   that made it. `map` returns zeroed bytes aligned to 4096. Releasing a chunk's free pages (`release_pages`) zero-fills them when
-  the host maps, since only the OS can drop pages it gave.
+  the host maps, since only the OS can drop pages it gave. The same
+  callbacks serve `mem::os` and large strategy buffers. Guarded stacks
+  still use OS pages because host chunks may lack page protection.
 - **Collection.** `Heap::set_auto_cycles(false)` stops the allocation
   threshold from running the cycle collector (`cycles_due`);
   `Embedded::collect` runs a collection when no call is on the runtime
@@ -287,6 +309,63 @@ coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects
   own directory) still come from the runtime library's global allocator,
   which the host cannot replace yet; `process` output readers still use
   `std::thread`.
+
+### Supplying byte storage from C
+
+Register all three callbacks together before loading a runtime or making
+an allocation. The generated header declares `coil_set_buffer_allocator`.
+The following example delegates to the C allocator on hosts where
+`malloc` provides at least eight-byte alignment.
+
+```c
+#include <stdlib.h>
+#include "game.h"
+
+static void *take(size_t n, void *user) {
+    (void)user;
+    return malloc(n);
+}
+
+static void *change(void *p, size_t old, size_t n, void *user) {
+    (void)old;
+    (void)user;
+    return realloc(p, n);
+}
+
+static void give(void *p, size_t n, void *user) {
+    (void)n;
+    (void)user;
+    free(p);
+}
+
+int install_buffers(void) {
+    return coil_set_buffer_allocator(take, change, give, NULL);
+}
+```
+
+A return value of one means installation succeeded. Zero means a missing
+callback or a provider already selected. Calls can arrive on any thread
+and after the originating driver exits. Keep the functions and `user` valid
+for the process lifetime. Never re-enter Coil, unwind or throw across this
+boundary. Callback sizes are positive byte counts. A strategy buffer's
+size includes its private owner word. Treat the entire block as opaque.
+A successful resize preserves the smaller of the two lengths and consumes
+the input. A failed allocation or resize returns null. On resize failure,
+the caller still owns the unchanged input.
+
+Coil strategies use `mem::host::alloc(n)`, `resize(addr, old, n)` and
+`free(addr, n)` under `--allow-memory`. They accept only a live address
+from this provider and its exact current size for resize and free.
+`available()` tests whether the embedding installed callbacks. Without
+callbacks, direct calls use the system allocator and built-in strategies
+keep their slab and page paths for managed buffers. These calls are valid
+inside `#[no_alloc]` because they never allocate a Coil object. Arbitrary
+dynamic FFI still cannot run there.
+
+This interface covers bytes owned by arrays, strings, maps and wide
+payloads. Use `coil_set_chunk_allocator` separately for object heap pages.
+Guarded stacks require OS protection. Neither interface replaces the
+collectors or the compiler's ownership rules.
 
 ## Phase 6: building for a host, and native debuggers
 

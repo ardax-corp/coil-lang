@@ -1,0 +1,77 @@
+use env::args;
+use gc::collect;
+use io::sync::print;
+use string::format;
+
+static let drops: int = 0;
+
+class Child {
+    pub id: int,
+}
+
+impl Child {
+    fn drop() {
+        drops += self.id;
+    }
+}
+
+#[inline(never)]
+fn build() -> Vec<(Child, Child, int)> {
+    let v: Vec<(Child, Child, int)> = [];
+    let a = new Child(1);
+    v.push((a, a, 7));
+    return v;
+}
+
+#[inline(never)]
+fn inspect(Vec<(Child, Child, int)> v) -> int {
+    let (x, y, n) = v[0];
+    return x.id * 100 + y.id + n;
+}
+
+#[inline(never)]
+fn replace(Vec<(Child, Child, int)> v, int i, Child x, Child y, int n) {
+    defer {
+        let _ = print(".");
+    }
+    v[i] = (x, y, n);
+    let _ = print(format("%i", inspect(v)));
+}
+
+#[inline(never)]
+fn aliases(Vec<(Child, Child, int)> v, Child b) {
+    let (x, y, n) = v[0];
+    replace(v, 0, x, y, -n);
+    replace(v, 0, b, y, 2);
+    replace(v, 0, x, b, 3);
+}
+
+#[inline(never)]
+fn exercise(int i) -> int {
+    let v = build();
+    let b = new Child(10);
+    let c = new Child(100);
+    aliases(v, b);
+    collect();
+    let before = drops;
+    replace(v, 0, b, b, 4);
+    collect();
+    let after = drops;
+    replace(v, i, c, c, 5);
+    collect();
+    return inspect(v) + 100000 * before + 10000 * after;
+}
+
+fn main() {
+    let i = match args() {
+        Result::Ok(a) => if a.len() == 3 {
+            -1
+        } else {
+            a.len() - 1
+        },
+        Result::Err(_) => 0,
+    };
+    let n = exercise(i);
+    collect();
+    let _ = print(format("%i %i", n, drops));
+}

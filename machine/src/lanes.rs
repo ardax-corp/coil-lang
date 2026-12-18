@@ -555,6 +555,7 @@ impl VloopWide {
                     if let Some(bytes) = arr.bytes_mut()
                         && lanes.iter().all(|&l| l <= u64::from(u8::MAX))
                     {
+                        crate::memory::reserve_elements(bytes, lanes.len());
                         bytes.extend(lanes.iter().map(|&l| l as u8));
                     } else {
                         arr.reserve(n);

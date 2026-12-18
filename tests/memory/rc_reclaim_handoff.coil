@@ -1,0 +1,61 @@
+// @skip memory-arena Counting owns this cycle pass.
+// @skip memory-gc Conservative roots do not promise that this cycle is reclaimed immediately.
+use gc::{collect, root, unroot, upgrade, weak, Root, Weak};
+use tests::assert;
+
+class Link {
+    pub id: int,
+    pub next: Option<Link>,
+    pub first: Option<Link>,
+    pub second: Option<Link>,
+}
+
+fn ring(Link survivor) -> (Root<Link>, Weak<Link>) {
+    let a = new Link(1, Option::None, Option::Some(survivor), Option::Some(survivor));
+    let b = new Link(2, Option::Some(a), Option::None, Option::None);
+    a.next = Option::Some(b);
+    return (root(a), weak(b));
+}
+
+fn alive(Weak<Link> value) -> bool {
+    return match upgrade(value) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+}
+
+fn release(Root<Link> pin) {
+    unroot(pin);
+}
+
+test("precise roots hold a cycle; reclaim releases duplicate outgoing owners") {
+    let survivor = new Link(3, Option::None, Option::None, Option::None);
+    let watch = weak(survivor);
+    let pair = ring(survivor);
+    let pin = pair[0];
+    let member = pair[1];
+
+    collect();
+    assert!(alive(member));
+    release(pin);
+    collect();
+    assert!(!alive(member));
+    assert!(alive(watch));
+    assert!(survivor.id == 3);
+    return;
+}
+
+fn make_unrooted_ring() -> Weak<Link> {
+    let survivor = new Link(4, Option::None, Option::None, Option::None);
+    let watch = weak(survivor);
+    let pair = ring(survivor);
+    release(pair[0]);
+    return watch;
+}
+
+test("reclaim returns both outgoing owners when the surviving value has no other owner") {
+    let watch = make_unrooted_ring();
+    collect();
+    assert!(!alive(watch));
+    return;
+}

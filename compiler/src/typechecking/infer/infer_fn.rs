@@ -53,6 +53,16 @@ pub(super) fn decl_contracts<'a>(node: &'a Output<'a>) -> &'a [Contract<'a>] {
 }
 
 impl Checker {
+    // Unification keeps the older variable. A wrapper's own yield or send
+    // variable can therefore still be the representative even after it was
+    // unified with a later generic delegate. Leave that slot for the body
+    // of the delegate to resolve instead of defaulting it to unit.
+    fn pending_generator_slot(&self, ty: &Ty, index: usize) -> bool {
+        self.forward_generators.values().any(|pending| pending.uses.iter().any(|call|
+            apply_ty_prune(&self.subst, &Ty::Var(call.slots[index])) == *ty
+        ))
+    }
+
     #[inline(never)]
     pub(super) fn infer_function_expr(&mut self, args: InferFunctionExprArgs<'_>) -> Ty {
         let InferFunctionExprArgs {
@@ -656,6 +666,8 @@ impl Checker {
             self.async_depth += 1;
         }
 
+        let mut forward_generator = None;
+        let mut forward_uses = None;
         if let Some(owner) = method_owner {
             let fqn = format!("{}::{}", owner, name);
             self.env.insert_top(fqn, Scheme::mono(Ty::Var(alpha)));
@@ -676,6 +688,21 @@ impl Checker {
             // A forward call instantiated the stub's parameters (#1670).
             if let Some(stub) = self.forward_free_fn_schemes.remove(name) {
                 self.param_reqs.alias(&stub.bounds, &param_vars);
+                if is_coro && returns.is_none() && is_generic && stub.bounds.len() == param_vars.len() {
+                    forward_uses = self.forward_generators.remove(&stub.bounds[0]);
+                }
+                if is_coro && returns.is_none() && !is_generic && stub.bounds.is_empty()
+                {
+                    // The prepass registers the same monomorphic signature
+                    // under both names. Only bind a module's bare stub when
+                    // the qualified entry has the very same type variables.
+                    let key = self.qualify_module_name(name);
+                    if !self.is_overloaded(&key) && (self.current_module.is_empty()
+                        || self.forward_free_fn_schemes.get(&key).is_some_and(|q| q.bounds.is_empty() && q.ty == stub.ty))
+                    {
+                        forward_generator = Some(stub.ty);
+                    }
+                }
             }
             let own = self.own_call_scheme(alpha, declared.as_ref(), &param_vars, &param_kinds, &param_constraints, &fn_assoc_projections);
             self.env.insert_top(name.to_string(), own);
@@ -790,10 +817,14 @@ impl Checker {
             if let (Some(yield_ty), Some(send_ty)) =
                 (self.current_yield_ty.take(), self.current_send_ty.take())
             {
-                if !declared_send_ty && apply_ty_prune(&self.subst, &yield_ty) == yield_ty { self.unify(&yield_ty, &unit_ty(), range, "unused generator yield type"); }
+                if !declared_send_ty && apply_ty_prune(&self.subst, &yield_ty) == yield_ty
+                    && !self.pending_generator_slot(&yield_ty, 0)
+                {
+                    self.unify(&yield_ty, &unit_ty(), range, "unused generator yield type");
+                }
                 let resolved_yield = apply_ty_prune(&self.subst, &yield_ty);
                 let mut resolved_send = apply_ty_prune(&self.subst, &send_ty);
-                if !self.yield_receives_used && resolved_send == send_ty {
+                if !self.yield_receives_used && resolved_send == send_ty && !self.pending_generator_slot(&send_ty, 1) {
                     self.unify(&resolved_send, &unit_ty(), range, "coroutine send type");
                     resolved_send = unit_ty();
                 }
@@ -850,6 +881,12 @@ impl Checker {
         self.in_test_case = prev_in_test;
         fun_ty = Self::seal_nullary_fun_ty(fun_ty, arg_tys.len(), self_ty.is_some());
         self.unify(&Ty::Var(alpha), &fun_ty, range, "function type");
+        // Earlier callers retain the monomorphic stub's yield, send and
+        // completion variables. Bind them only after the body has inferred
+        // its own slots and defaulted unused sends, as for a later call.
+        if let Some(stub) = forward_generator {
+            self.unify(&stub, &fun_ty, range, "forward generator signature");
+        }
 
         if !is_generic {
             let resolved = apply_ty_prune(&self.subst, &fun_ty);
@@ -917,6 +954,16 @@ impl Checker {
                 fn_assoc_projections,
                 apply_ty_prune(&self.subst, &fun_ty),
             );
+            // Rerooting has made the final scheme refer to its own bounds.
+            // Instantiate with each original call's variables, including
+            // any constraints learned by that caller before this definition.
+            if let Some(pending) = forward_uses {
+                for call in pending.uses {
+                    let mapping = scheme.bounds.iter().copied().zip(call.args).collect();
+                    let actual = crate::typechecking::env::substitute_vars(&scheme.ty, &mapping);
+                    self.unify(&call.signature, &actual, range, "forward generic generator signature");
+                }
+            }
             // Non-entry modules also register under `module::name` so later
             // files can `use` the real poly scheme (not a dummy Var).
             let fqn = if self.current_module.is_empty() {

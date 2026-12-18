@@ -35,6 +35,8 @@ pub const HEADER: usize = 4;
 /// own seed, so it reads back what it was filled with.
 pub const SEED: usize = 3;
 const MIN_CAP: usize = 8;
+/// Coil's growth threshold, also inlined by both code generators.
+pub const LOAD_SHIFT: u8 = include_bytes!(concat!(env!("OUT_DIR"), "/container_limits.bin"))[0];
 /// The most cells a table holds: a cell's home is its tag's low bits.
 pub const MAX_CAP: u64 = 1 << 32;
 /// A slot word once its slot is removed.
@@ -77,15 +79,29 @@ fn seed_of(ix: &[Value]) -> u64 {
     ix[SEED].as_int() as u64
 }
 
-/// The smallest cell count (a power of two, at least [`MIN_CAP`]) that
-/// keeps `n` entries at most half full.
-fn cap_for(n: usize) -> usize {
-    let mut cap = MIN_CAP;
-    while (n + 1) * 2 > cap {
-        cap *= 2;
-    }
-    assert!(cap as u64 <= MAX_CAP, "map table: more than 2^31 entries");
+/// The private Coil planner chooses a fresh or rebuilt table's size.
+/// Only bounded scalar facts cross the call. The host checks the table
+/// invariants and target width before allocating any backing storage.
+fn cap_for(n: usize, current: usize) -> usize {
+    assert!((n as u64) < MAX_CAP / 2, "map table: more than 2^31 entries");
+    let cap = planned_capacity(n, current);
+    assert!(cap as u64 <= MAX_CAP);
     cap
+}
+
+/// Legacy indexes have no packed 32-bit slot number. Both layouts use
+/// the same growth policy and must fit the target's physical word array.
+pub(crate) fn planned_capacity(n: usize, current: usize) -> usize {
+    unsafe extern "C" {
+        fn coil_bootstrap_rc_map_capacity(ctx: *const u64, entries: u64, current: u64) -> u64;
+    }
+    assert!((n as u64) < (1 << 60), "map capacity overflow");
+    // SAFETY: n is bounded, current is zero or a validated power of two,
+    // and the private planner does not read the context.
+    let cap = unsafe { coil_bootstrap_rc_map_capacity(std::ptr::null(), n as u64, current as u64) };
+    assert!(cap.is_power_of_two() && cap >= current as u64);
+    assert!(cap >= MIN_CAP as u64 && cap / 2 > n as u64);
+    usize::try_from(cap).expect("map table capacity exceeds target width")
 }
 
 /// A well-formed table's cell count: `mask + 1` a power of two and the
@@ -108,22 +124,18 @@ fn array(heap: &Heap, v: Value) -> Option<Gc<ObjArray>> {
 }
 
 /// The words of a well-formed table, for writing, and its cell count.
-fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut Vec<Value>, usize)> {
+fn table_mut(gc: &Gc<ObjArray>) -> Option<(&mut crate::RawBuf<Value>, usize)> {
     let cap = table_cap(gc.as_ref().words()?)?;
     Some((gc.payload_mut().words_mut(), cap))
 }
 
 /// A fresh table with `cap` cells and room for `room` slots before its
-/// storage grows, seeded with `seed`. Its words come zeroed from the
-/// allocator (large ones as fresh pages), so the empty cells cost no stores.
-fn fresh(cap: usize, room: usize, seed: u64) -> Vec<Value> {
+/// storage grows, seeded with `seed`. A recycled small buffer may still
+/// contain old bytes. Initialize only the header and cells, leaving the slot room spare.
+fn fresh(cap: usize, room: usize, seed: u64) -> crate::RawBuf<Value> {
     let len = HEADER + cap;
-    let mut words = vec![0u64; len + room];
-    words.truncate(len);
-    let mut words = std::mem::ManuallyDrop::new(words);
-    // SAFETY: `Value` is `repr(transparent)` over a `u64` word and `0` is
-    // the number `0`: same size, alignment and allocation.
-    let mut ix = unsafe { Vec::from_raw_parts(words.as_mut_ptr().cast::<Value>(), words.len(), words.capacity()) };
+    let mut ix = crate::memory::rawbuf::with_capacity(len + room);
+    ix.resize(len, Value::from(0u64));
     ix[0] = Value::from((cap - 1) as i64);
     ix[SEED] = Value::from(seed as i64);
     ix
@@ -134,8 +146,8 @@ fn fresh(cap: usize, room: usize, seed: u64) -> Vec<Value> {
 pub fn host_map_table(heap: &mut Heap, args: &[Value]) -> Value {
     // As `key_index::table`: no presize past 2^28 entries (wasm32).
     let n = arg(args, 0).as_int().clamp(0, 1 << 28) as usize;
-    let words = fresh(cap_for(n), n, crate::hash_seed::seed());
-    let (obj, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_SCALAR), Object::Array);
+    let words = fresh(cap_for(n, 0), n, crate::hash_seed::seed());
+    let (obj, _) = heap.alloc(ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR), Object::Array);
     Value::from(obj.addr())
 }
 
@@ -199,11 +211,11 @@ pub fn host_map_find(heap: &mut Heap, args: &[Value]) -> Value {
 /// Rebuild the cells of `ix` at `cap` cells over the live slots. With
 /// `renumber`, the removed slots are dropped and the live ones numbered
 /// from `0` in order; otherwise every slot keeps its number.
-fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
+fn rebuild(ix: &mut crate::RawBuf<Value>, old_cap: usize, cap: usize, renumber: bool) {
     let tail = HEADER + old_cap;
     let slots = ix.len() - tail;
     // Room for the slots the new cells take before they grow again.
-    let room = (cap / 2).max(slots + 1);
+    let room = (cap >> LOAD_SHIFT).max(slots + 1);
     let seed = seed_of(ix);
     let mut out = fresh(cap, room, seed);
     let mask = cap - 1;
@@ -239,11 +251,11 @@ fn rebuild(ix: &mut Vec<Value>, old_cap: usize, cap: usize, renumber: bool) {
 /// Register a new slot with hash `h` (the caller has checked its key is
 /// absent): grow when the cells would pass half full, take the first empty
 /// or tombstone cell of its probe sequence. Returns the slot.
-fn add(ix: &mut Vec<Value>, cap: usize, h: i64) -> i64 {
+fn add(ix: &mut crate::RawBuf<Value>, cap: usize, h: i64) -> i64 {
     let used = ix[1].as_int().max(0) as usize;
-    let cap = if (used + 1) * 2 > cap {
+    let cap = if (used + 1) << LOAD_SHIFT > cap {
         let live = ix[2].as_int().max(0) as usize;
-        let new_cap = cap_for(live + 1).max(cap);
+        let new_cap = cap_for(live + 1, cap);
         rebuild(ix, cap, new_cap, false);
         new_cap
     } else {
@@ -257,6 +269,11 @@ fn add(ix: &mut Vec<Value>, cap: usize, h: i64) -> i64 {
         if c == 0 || c & TOMB_REF == TOMB_REF {
             let s = ix.len() - (HEADER + cap);
             assert!(s < MAX_SLOTS, "map table: more than 2^32 - 2 slots");
+            crate::memory::reserve_elements(ix, 1);
+            #[cfg(feature = "map-put-route-check")]
+            if c != 0 {
+                eprintln!("put reuse");
+            }
             ix[HEADER + i] = cell(t, s);
             if c == 0 {
                 ix[1] = Value::from(ix[1].as_int() + 1);
@@ -398,6 +415,8 @@ pub fn host_map_remove(heap: &mut Heap, args: &[Value]) -> Value {
     let Some((ix, _)) = table_mut(&tg) else {
         return Value::from(false);
     };
+    #[cfg(feature = "map-route-check")]
+    eprintln!("map-index remove");
     ix[HEADER + c] = Value::from(TOMB_CELL as i64);
     ix[HEADER + cap + s as usize] = Value::from(TOMB);
     ix[2] = Value::from(ix[2].as_int() - 1);
@@ -414,6 +433,8 @@ pub fn host_map_compact(heap: &mut Heap, args: &[Value]) -> Value {
     let Some((ix, cap)) = table_mut(&tg) else {
         return Value::from(-1i64);
     };
+    #[cfg(feature = "map-route-check")]
+    eprintln!("map-index compact {}", ix[2].as_int());
     rebuild(ix, cap, cap, true);
     let n = ix[2].as_int();
     heap.account_array(tg.as_mut());
@@ -469,10 +490,42 @@ fn one_word(gc: &Gc<ObjArray>) -> bool {
     gc.as_ref().lanes() == 1
 }
 
-/// `v` appended to `gc`, which gains it as an owner.
-fn push_counted(heap: &mut Heap, mut gc: Gc<ObjArray>, v: Value) {
+/// A new slot owns the key and value independently. A hit only
+/// displaces a value. The host validates words and executes these actions.
+#[derive(Clone, Copy)]
+pub struct PutPlan(u8);
+
+impl PutPlan {
+    pub fn append(key: bool, value: bool) -> Self {
+        Self::lookup(key, value, true)
+    }
+
+    pub fn replace(value: bool) -> Self {
+        Self::lookup(false, value, false)
+    }
+
+    fn lookup(key: bool, value: bool, append: bool) -> Self {
+        const PLANS: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/map_transfers.bin"));
+        Self(PLANS[usize::from(key) | usize::from(value) << 1 | usize::from(append) << 2])
+    }
+
+    pub fn take_key(self) -> bool { self.0 & 1 != 0 }
+    pub fn take_value(self) -> bool { self.0 & 2 != 0 }
+    pub fn drop_value(self) -> bool { self.0 & 4 != 0 }
+
+    pub fn probe(self) -> i64 { PUT_ROUTE_BASE + i64::from(self.0) }
+}
+
+pub const PUT_ROUTE_CHECK: bool = cfg!(feature = "map-put-route-check");
+pub const PUT_ROUTE_BASE: i64 = 1 << 34;
+
+fn may_own(gc: Gc<ObjArray>) -> bool {
+    matches!(gc.as_ref().elem_kind(), common::WORD_POINTER | common::WORD_UNKNOWN)
+}
+
+fn append_word(heap: &mut Heap, mut gc: Gc<ObjArray>, v: Value, acquire: bool) {
     gc.as_mut().push(v);
-    if heap.rc_counting() {
+    if acquire {
         heap.rc_inc_word(v, gc.as_ref().elem_kind());
     }
     heap.account_array(gc.as_mut());
@@ -523,9 +576,14 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
             };
             vg.as_mut().store_indexed(found, v, false);
             if heap.rc_counting() {
-                let kind = vg.as_ref().elem_kind();
-                heap.rc_inc_word(v, kind);
-                heap.rc_dec_word(old, kind);
+                let plan = PutPlan::replace(may_own(vg));
+                // The existing word transfer handles a certified local
+                // same-owner carry and the retain-before-retire pair.
+                if plan.take_value() && plan.drop_value() {
+                    heap.rc_replace_element(old, v, vg.as_ref().elem_kind());
+                }
+                #[cfg(feature = "map-put-route-check")]
+                eprintln!("put coil helper {}", plan.0);
             }
         }
         return Value::from(found);
@@ -543,8 +601,12 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
     };
     let s = add(ix, cap, h);
     heap.account_array(tg.as_mut());
-    push_counted(heap, kg, k);
-    push_counted(heap, vg, v);
+    let plan = PutPlan::append(may_own(kg), may_own(vg));
+    let counting = heap.rc_counting();
+    append_word(heap, kg, k, counting && plan.take_key());
+    append_word(heap, vg, v, counting && plan.take_value());
+    #[cfg(feature = "map-put-route-check")]
+    eprintln!("put coil helper {}", plan.0);
     Value::from(-1 - s)
 }
 

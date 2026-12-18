@@ -1,0 +1,30 @@
+use io::sync::{println, eprintln};
+use gc::{weak, upgrade, Weak};
+
+#[inline(never)]
+fn temporary(int n) -> int {
+    let short = "hé" + n.show();
+    let prefix = "abcdefghijklmnopqrstuvwxyz012345" + short;
+    let both = prefix + "界";
+    return short.len() + prefix.len() + both.len();
+}
+
+#[inline(never)]
+fn observed(int n) -> Weak<string> {
+    let short = "held" + n.show();
+    let handle = weak(short);
+    let _ = println(short);
+    return handle;
+}
+
+fn main() {
+    let _ = eprintln("begin-string-test");
+    let total = 0;
+    for i in 0..64 {
+        total = total + temporary(i);
+    }
+    let handle = observed(total);
+    let _ = println(upgrade(handle).is_some().show());
+    let _ = println(total.show());
+    let _ = eprintln("end-string-test");
+}

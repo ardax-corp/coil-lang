@@ -1,0 +1,32 @@
+use collections::map::HashMap;
+use io::sync::print;
+use string::format;
+
+class Item {
+    pub id: int,
+}
+
+fn main() {
+    let m: HashMap<string, Item> = HashMap::with_capacity(16);
+    let a = new Item(7);
+    let b = new Item(13);
+    let score = 0;
+    if m.insert("alpha", a) {
+        score += 1;
+    }
+    if !m.insert("alpha", b) {
+        score += 2;
+    }
+    score += m.vals[0].id;
+    if m.remove("alpha") {
+        score += 4;
+    }
+    if m.insert("alpha", a) {
+        score += a.id;
+    }
+    if m.insert("beta", a) {
+        score += 8;
+    }
+    score += m.len() + a.id + b.id;
+    let _ = print(format("%i", score));
+}

@@ -4,10 +4,11 @@ name: CI extended
 # pull request and every push to main runs; this file adds:
 #
 #   extended   Linux: rc-check (the cycle collector and a check of every
-#              count at each safepoint, `Heap::rc_check`), auto-par, mir-opt,
-#              mir-verify, mir-parked, clone-budget-0, and the debug O0 and
-#              leak-smoke cells. Windows: the corpus-wide tests (HIR and the
-#              `coil fmt` round trip). macOS: rc-check (only with `macos`).
+#              count at each safepoint, `Heap::rc_check`; rc-check-gc and
+#              rc-check-arena under those strategies), auto-par, mir-opt,
+#              mir-verify, mir-parked, clone-budget-0, memory-arena, memory-gc, and the
+#              debug O0 and leak-smoke cells. Windows: the corpus-wide tests
+#              (HIR and the `coil fmt` round trip). macOS: rc-check (only with `macos`).
 #   macos      macOS (aarch64): the workspace suite with the corpus-wide
 #              tests, and the default harness cell in debug and release.
 #
@@ -119,9 +120,13 @@ jobs:
           - { mode: release, variant: mir-parked }
           - { mode: release, variant: mir-verify }
           - { mode: release, variant: clone-budget-0 }
+          - { mode: release, variant: memory-arena }
+          - { mode: release, variant: memory-gc }
           - { mode: release, variant: auto-par }
           # The rc-check build's coil-test (harness-bin/rc-check/).
           - { mode: rc-check, variant: rc-check }
+          - { mode: rc-check, variant: rc-check-gc }
+          - { mode: rc-check, variant: rc-check-arena }
     env: &harness-env
       MODE: ${{ matrix.mode }}
       RUST_BACKTRACE: "1"
@@ -231,7 +236,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.macos) ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:macos'))
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - *pick-stdlib

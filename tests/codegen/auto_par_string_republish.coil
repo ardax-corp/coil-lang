@@ -1,0 +1,31 @@
+// A joined local can change its string owners before another fork.
+// @output 16384 32768 32768 8192
+use io::sync::print;
+use string::format;
+
+static let seed: int = 19;
+
+fn count_same([string; 4] left, [string; 4] right) -> int {
+    let sum = 0;
+    let i = 0;
+    while i < 32768 {
+        if left[i % 4] == right[i % 4] {
+            sum = sum + 1;
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let s = format("item %i", seed);
+    let t = format("other %i", seed);
+    let a = [s, s, t, t];
+    let b = [s, t, t, s];
+    let separate = count_same(a, b);
+    let repeated = count_same(a, a);
+    a[0] = "literal";
+    let changed = count_same(a, a);
+    let again = count_same(a, b);
+    let _ = print(format("%i %i %i %i", separate, repeated, changed, again));
+}

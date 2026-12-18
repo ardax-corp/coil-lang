@@ -1,0 +1,23 @@
+// Doc stubs for the builtin `mem::region` module (hover docs; never
+// compiled).
+//
+// The runtime side of a `#[memory(Arena)] region { }` in a counting
+// program (docs/internals/memory-strategy.md, step 4c). The compiler calls
+// `enter` and `exit` around the region's body, and the region's allocation
+// hook (`mem_region::alloc`) calls `refill`. A module that names
+// `mem::region` needs `--allow-memory`.
+
+/// Open a region: from here the objects the region makes are bumped into
+/// chunks of its own. A region inside a region keeps the outer one's
+/// cursors until it ends.
+fn enter() {}
+
+/// Close the open region: what its objects hold of the heap's counted
+/// objects is released, their payloads are dropped and its chunks go back
+/// to the heap.
+fn exit() {}
+
+/// A slot of size class `class` in a fresh chunk of the open region,
+/// counted as `size` bytes and one object: its address, or `0` when no
+/// region is open (the object is then allocated in the heap).
+fn refill(int class, int size) -> int {}

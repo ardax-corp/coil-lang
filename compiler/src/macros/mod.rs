@@ -83,6 +83,172 @@ pub const THREAD_LOCKS_SOURCE: &str = include_str!("../prelude/thread_locks.coil
 /// of one is a `use thread_locks::x` ([`forward_thread_uses`]).
 pub const THREAD_LOCKS_FNS: &[&str] = &["with_lock", "with_read", "with_write", "try_read", "try_write", "Shared", "Atomic", "SharedBuffer", "BufferElement"];
 
+/// Public memory strategy contract, alongside the mem::raw and mem::os natives.
+pub const MEM_MODULE: &str = "mem";
+
+pub fn mem_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem.coil")
+}
+
+/// Module path of the counting strategy's inline hooks
+/// (`docs/internals/memory-strategy.md`, step 3a): `retain` and `release`,
+/// which native code emits in place of each count change.
+pub const MEM_RC_MODULE: &str = "mem_rc";
+
+/// The bodies of [`MEM_RC_MODULE`] native code emits: an increment's hook,
+/// a decrement's, then a young object's allocation, and the last owner's
+/// release and its young enum tree's, which native code calls out of
+/// line.
+pub const MEM_RC_HOOKS: [&str; 5] = ["mem_rc::retain", "mem_rc::release", "mem_rc::alloc", "mem_rc::last", "mem_rc::tree"];
+
+/// Stack hooks shared by all built-in strategies.
+pub const STACK_HOOKS: [&str; 2] = ["mem_rc::stack", "mem_rc::free_stack"];
+
+/// Module path of the arena strategy's inline hooks (step 4a): the
+/// counting strategy's `retain` and `release`, and an `alloc` that only
+/// bumps.
+pub const MEM_ARENA_MODULE: &str = "mem_arena";
+
+/// The bodies of [`MEM_ARENA_MODULE`] native code emits, as
+/// [`MEM_RC_HOOKS`].
+pub const MEM_ARENA_HOOKS: [&str; 5] = ["mem_arena::retain", "mem_arena::release", "mem_arena::alloc", "mem_arena::last", "mem_arena::tree"];
+
+/// Module path of the tracing collector's inline hooks (step 5a): the
+/// arena's, under a name of their own, so native code that emits them
+/// knows the objects it makes are the collector's.
+pub const MEM_GC_MODULE: &str = "mem_gc";
+
+/// The bodies of [`MEM_GC_MODULE`] native code emits, as [`MEM_RC_HOOKS`].
+pub const MEM_GC_HOOKS: [&str; 5] = ["mem_gc::retain", "mem_gc::release", "mem_gc::alloc", "mem_gc::last", "mem_gc::tree"];
+
+/// Module path of a region's allocation hook (step 4c): native code emits
+/// its `alloc` for the body of a `#[memory(Arena)] region { }` in a
+/// counting program.
+pub const MEM_REGION_MODULE: &str = "mem_region";
+
+/// The region's `alloc` hook ([`MEM_REGION_MODULE`]).
+pub const MEM_REGION_ALLOC: &str = "mem_region::alloc";
+
+/// Module path of the slab written in Coil
+/// (`docs/internals/memory-in-coil.md`, step 9): bodies native code
+/// compiles as the strategy's entries the runtime calls.
+pub const MEM_SLAB_MODULE: &str = "mem_slab";
+
+pub use common::SLAB_HOOKS;
+
+/// The hooks native code emits for a program under `memory`: the
+/// counting strategy's but under the arena. A strategy that counts
+/// nothing emits no count change and allocates through the counting
+/// strategy's `alloc`.
+pub fn memory_hooks(memory: common::MemoryStrategy) -> [&'static str; 5] {
+    match memory {
+        common::MemoryStrategy::Arena => MEM_ARENA_HOOKS,
+        common::MemoryStrategy::MarkSweep => MEM_GC_HOOKS,
+        common::MemoryStrategy::Counting | common::MemoryStrategy::NoFree => MEM_RC_HOOKS,
+    }
+}
+
+/// Count hooks compete for the same native entries. Slab, region and
+/// stack hooks are independent of this choice.
+pub fn is_count_hook(name: &str) -> bool {
+    MEM_RC_HOOKS.contains(&name) || MEM_ARENA_HOOKS.contains(&name) || MEM_GC_HOOKS.contains(&name)
+}
+
+/// Whether `name` is a strategy's hook: a body native code emits in place
+/// and no body calls.
+pub fn is_memory_hook(name: &str) -> bool {
+    STACK_HOOKS.contains(&name) || is_count_hook(name) || name == MEM_REGION_ALLOC || SLAB_HOOKS.contains(&name)
+}
+
+/// `src` with each `LAYOUT_<name>` written as `layout(index)`
+/// (`common::memory_layout`), so the hooks read the layout of the runtime
+/// that runs them.
+fn with_layout(src: &str) -> String {
+    use common::memory_layout as l;
+    let mut src = src.to_string();
+    // Longest names first, so none is cut short by another it starts with.
+    let mut names: Vec<(usize, &str)> = l::NAMES.iter().copied().enumerate().collect();
+    names.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
+    for (k, name) in names {
+        src = src.replace(&format!("LAYOUT_{name}"), &format!("layout({k})"));
+    }
+    src
+}
+
+/// Shared with the machine build's nursery and counted release tables.
+#[doc(hidden)]
+pub const STRING_RELEASE_SOURCE: &str = include_str!("../mir/string_release.coil");
+
+/// Compile the no-links, last-owner inline row once when preparing the
+/// embedded hook. The selected operand is a layout query, so cached MIR
+/// still gets its actual tag from the executing machine. A deferred row
+/// uses an impossible byte tag, leaving the shared-view path intact.
+fn counting_source(policy: &str) -> String {
+    let facts = [("LIVE", 0), ("WEAK", 0), ("INTERNED", 0), ("INLINE", 1)];
+    let tag = match crate::bootstrap_int_constant(policy, &facts, "DIRECT") {
+        Some(3) => "LAYOUT_STRING_INLINE_TAG",
+        Some(0) => "256",
+        _ => panic!("invalid direct string release"),
+    };
+    with_layout(&include_str!("../prelude/mem_rc.coil").replace("DIRECT_INLINE_TAG", tag))
+}
+
+/// Source of the embedded [`MEM_RC_MODULE`]: Coil over `mem::raw`
+/// ([`with_layout`]).
+pub fn mem_rc_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| counting_source(STRING_RELEASE_SOURCE));
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`MEM_RC_MODULE`].
+pub fn mem_rc_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem_rc.coil")
+}
+
+/// Source of the embedded [`MEM_ARENA_MODULE`] ([`with_layout`]).
+pub fn mem_arena_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem_arena.coil")));
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`MEM_ARENA_MODULE`].
+pub fn mem_arena_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem_arena.coil")
+}
+
+/// Source of the embedded [`MEM_GC_MODULE`] ([`with_layout`]).
+pub fn mem_gc_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem_gc.coil")));
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`MEM_GC_MODULE`].
+pub fn mem_gc_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem_gc.coil")
+}
+
+/// Source of the embedded [`MEM_REGION_MODULE`] ([`with_layout`]).
+pub fn mem_region_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem_region.coil")));
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`MEM_REGION_MODULE`].
+pub fn mem_region_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem_region.coil")
+}
+
+/// Source of the embedded [`MEM_SLAB_MODULE`] ([`with_layout`]).
+pub fn mem_slab_source() -> &'static str {
+    static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| with_layout(include_str!("../prelude/mem_slab.coil")));
+    SOURCE.as_str()
+}
+
+/// Pseudo path of the embedded [`MEM_SLAB_MODULE`].
+pub fn mem_slab_module_path() -> PathBuf {
+    PathBuf::from("<coil>/mem_slab.coil")
+}
+
 /// Module path of the embedded `ffi::types::Float32Buf`, in Coil over the
 /// `prelude::ffi` float-bit natives.
 pub const FFI_BUFFERS_MODULE: &str = "ffi_buffers";
@@ -285,6 +451,18 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
         Some(STREAM_IO_SOURCE)
     } else if path == ffi_buffers_module_path() {
         Some(FFI_BUFFERS_SOURCE)
+    } else if path == mem_module_path() {
+        Some(include_str!("../prelude/mem.coil"))
+    } else if path == mem_rc_module_path() {
+        Some(mem_rc_source())
+    } else if path == mem_arena_module_path() {
+        Some(mem_arena_source())
+    } else if path == mem_gc_module_path() {
+        Some(mem_gc_source())
+    } else if path == mem_region_module_path() {
+        Some(mem_region_source())
+    } else if path == mem_slab_module_path() {
+        Some(mem_slab_source())
     } else if path == fmt_render_module_path() {
         Some(FMT_RENDER_SOURCE)
     } else {
@@ -293,7 +471,8 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
 }
 
 /// The modules the compiler embeds (`compiler/src/prelude/*.coil`).
-pub const EMBEDDED_MODULES: [&str; 11] = [
+pub const EMBEDDED_MODULES: [&str; 17] = [
+    MEM_MODULE,
     MACRO_MODULE,
     DERIVE_MODULE,
     TASK_MODULE,
@@ -304,6 +483,11 @@ pub const EMBEDDED_MODULES: [&str; 11] = [
     THREAD_LOCKS_MODULE,
     STREAM_IO_MODULE,
     FFI_BUFFERS_MODULE,
+    MEM_RC_MODULE,
+    MEM_ARENA_MODULE,
+    MEM_GC_MODULE,
+    MEM_REGION_MODULE,
+    MEM_SLAB_MODULE,
     FMT_RENDER_MODULE,
 ];
 
@@ -329,6 +513,18 @@ pub fn embedded_module(path: &Path) -> Option<&'static str> {
         Some(STREAM_IO_MODULE)
     } else if path == ffi_buffers_module_path() {
         Some(FFI_BUFFERS_MODULE)
+    } else if path == mem_module_path() {
+        Some(MEM_MODULE)
+    } else if path == mem_rc_module_path() {
+        Some(MEM_RC_MODULE)
+    } else if path == mem_arena_module_path() {
+        Some(MEM_ARENA_MODULE)
+    } else if path == mem_gc_module_path() {
+        Some(MEM_GC_MODULE)
+    } else if path == mem_region_module_path() {
+        Some(MEM_REGION_MODULE)
+    } else if path == mem_slab_module_path() {
+        Some(MEM_SLAB_MODULE)
     } else if path == fmt_render_module_path() {
         Some(FMT_RENDER_MODULE)
     } else {
@@ -362,6 +558,24 @@ pub fn embedded_use(path: &[String], name: &str) -> Option<(PathBuf, &'static st
     }
     if head == FFI_BUFFERS_MODULE {
         return Some((ffi_buffers_module_path(), FFI_BUFFERS_MODULE));
+    }
+    if head == MEM_MODULE && path.len() <= 1 {
+        return Some((mem_module_path(), MEM_MODULE));
+    }
+    if head == MEM_RC_MODULE {
+        return Some((mem_rc_module_path(), MEM_RC_MODULE));
+    }
+    if head == MEM_ARENA_MODULE {
+        return Some((mem_arena_module_path(), MEM_ARENA_MODULE));
+    }
+    if head == MEM_GC_MODULE {
+        return Some((mem_gc_module_path(), MEM_GC_MODULE));
+    }
+    if head == MEM_REGION_MODULE {
+        return Some((mem_region_module_path(), MEM_REGION_MODULE));
+    }
+    if head == MEM_SLAB_MODULE {
+        return Some((mem_slab_module_path(), MEM_SLAB_MODULE));
     }
     (head == DERIVE_MODULE).then(|| (derive_module_path(), DERIVE_MODULE))
 }
@@ -910,4 +1124,20 @@ pub fn strip_compile_time_items(ast: &mut parser::ast::Output<'_>, source: &str,
         }
     }
     drop_macro_uses(children);
+}
+
+#[cfg(test)]
+mod mem_rc_tests {
+    /// Every layout mark of the counting hooks' source is written in.
+    #[test]
+    fn hooks_carry_the_layout() {
+        for src in [super::mem_rc_source(), super::mem_arena_source(), super::mem_gc_source()] {
+            assert!(!src.contains("LAYOUT_"), "a layout name is left in a hooks module:\n{src}");
+            assert!(src.contains("fn retain(int s)") && src.contains("fn release(int s)") && src.contains("fn alloc(int class"));
+        }
+        let region = super::mem_region_source();
+        assert!(!region.contains("LAYOUT_") && region.contains("fn alloc(int class"));
+        let slab = super::mem_slab_source();
+        assert!(!slab.contains("LAYOUT_") && slab.contains("fn refill(int class, int slot)"));
+    }
 }

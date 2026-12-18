@@ -1,0 +1,64 @@
+// @skip memory-arena Regions can defer finalization.
+// @skip memory-gc Conservative roots can defer finalization.
+use gc::collect;
+use tests::assert;
+
+static let trace: int = 0;
+
+class Owner {
+    pub id: int,
+}
+
+impl Owner {
+    fn drop() {
+        trace = trace * 10 + self.id;
+        collect();
+    }
+}
+
+class Dense {
+    pub a: Owner,
+    pub b: Owner,
+    pub c: Owner,
+    pub d: Owner,
+    pub e: Owner,
+    pub f: Owner,
+    pub g: Owner,
+    pub h: Owner,
+    pub i: Owner,
+    pub j: Owner,
+    pub k: Owner,
+    pub l: Owner,
+    pub m: Owner,
+}
+
+#[inline(never)]
+fn pair(Owner a, Owner b) -> Dense {
+    return new Dense(a, b, a, b, a, b, a, b, a, b, a, b, a);
+}
+
+#[inline(never)]
+fn read(Dense row) -> int {
+    return row.a.id + row.b.id + row.l.id + row.m.id;
+}
+
+#[inline(never)]
+fn last_pair() -> int {
+    return read(pair(new Owner(1), new Owner(2)));
+}
+
+test("two dense owners reach zero at their last field in stack order") {
+    trace = 0;
+    let total = last_pair();
+    collect();
+    assert!(total == 6);
+    assert!(trace == 12);
+}
+
+test("a retained dense owner keeps its remaining reference") {
+    trace = 0;
+    let held = new Owner(3);
+    let total = read(pair(held, new Owner(4)));
+    collect();
+    assert!(total == 14 && trace == 4 && held.id == 3);
+}

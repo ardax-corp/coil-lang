@@ -233,6 +233,7 @@ fn cache_options(cli: &CliArgs) -> Option<String> {
             cli.fold_calls,
             cli.early_free.map(compiler::EarlyFree::compiles),
             cli.auto_par,
+            &cli.memory,
             &cli.host_grants,
             &cli.module_roots,
             (cli.log_json, cli.log_lsp),
@@ -399,10 +400,11 @@ fn cmd_build_and_run(
     }
     if let Some(cache) = &cache
         && let Some((report, loaded)) = cache.load().and_then(|hit| Some((hit.report, load_archive_bytes(&hit.archive).ok()?)))
+        && let Ok(decoded) = compiler::native_mir::archive::decode_executable(&loaded.native_mir, loaded.memory)
     {
         end_compile_progress();
         repeat_report(&report);
-        install_section(filename, &loaded.native_mir);
+        install_section(&loaded, decoded);
         run_cached(pipeline, filename, &loaded);
         return;
     }
@@ -417,6 +419,9 @@ fn cmd_build_and_run(
     };
     print_opt_stats(opt_stats, opt_stats_json);
     let bodies = compiler::native_mir::take_native_capture();
+    if let Err(why) = compiler::native_mir::archive::validate_memory_hooks(&bodies, pipeline.memory()) {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot install compiled code ({why})"));
+    }
     if let Some(cache) = &cache {
         let bytes = archive_bytes(pipeline, constants.clone(), &bodies);
         cache.store(pipeline, filename, &bytes);
@@ -437,7 +442,7 @@ fn cmd_build_and_run(
     }
 
     maybe_warn_stale_default_out(pipeline, filename, &full);
-    install_native(bodies, &full);
+    install_native(bodies, &full, pipeline.registered_strategy().is_some());
     let entry = ffi_entry_path(Path::new(filename));
     let panicked = execute_pipeline(ExecutePipelineArgs {
         pipeline,
@@ -468,7 +473,7 @@ fn interprets() -> bool {
 }
 
 /// Hand the captured MIR to the engine that runs it for the coming run.
-fn install_native(bodies: Vec<compiler::native_mir::NativeBody>, debug: &common::ProgramDebug) {
+fn install_native(bodies: Vec<compiler::native_mir::NativeBody>, debug: &common::ProgramDebug, custom_strategy: bool) {
     let pcs = body_ids(debug);
     #[cfg(not(target_family = "wasm"))]
     // The same bytes as the archive's section (`archive_bytes`), inline
@@ -479,7 +484,7 @@ fn install_native(bodies: Vec<compiler::native_mir::NativeBody>, debug: &common:
     #[cfg(target_family = "wasm")]
     let key: Option<String> = None;
     if !install_cached_code(key.as_deref()) {
-        install_bodies(bodies, &pcs, key.as_deref());
+        install_bodies(bodies, &pcs, key.as_deref(), custom_strategy);
     }
 }
 
@@ -526,7 +531,7 @@ fn install_cached_code(key: Option<&str>) -> bool {
 
 /// Hand `bodies` to the engine that runs them, keeping the code under `key`.
 /// The interpreter runs what native code refuses.
-fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::collections::HashMap<String, u32>, key: Option<&str>) {
+fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::collections::HashMap<String, u32>, key: Option<&str>, _custom_strategy: bool) {
     #[cfg(not(target_family = "wasm"))]
     if !interprets() && install_native_bodies(&bodies, pcs, key) {
         return;
@@ -535,7 +540,7 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
     let _ = key;
     #[cfg(target_family = "wasm")]
     if !RUN_ON_MIR.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, pcs)
+        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, pcs, _custom_strategy)
     {
         let program = coil_mir_interp::prepare_mixed(bodies, pcs, &entries, sites);
         // A body the interpreter refuses runs compiled, if it is.
@@ -544,40 +549,38 @@ fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::coll
             eprintln!("error: `{name}` cannot run: {why}");
             complete = false;
         }
-        std::mem::forget(program.keep);
-        machine::native::install_for_next_run(program.entries, program.sites, complete);
+        // SAFETY: the compiler binds the reserved memory entries before capture.
+        let code = unsafe { program.into_code(complete) };
+        machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
         return;
     }
-    let program = coil_mir_interp::prepare(bodies, pcs);
+    // The strategy's hooks run compiled under the interpreter too.
+    #[cfg(not(target_family = "wasm"))]
+    let strategy = coil_native::strategy_entries(&bodies);
+    #[allow(unused_mut)]
+    let mut program = coil_mir_interp::prepare(bodies, pcs);
+    #[cfg(not(target_family = "wasm"))]
+    program.entries.extend(strategy);
     for (name, why) in &program.refused {
         eprintln!("error: `{name}` cannot run: {why}");
     }
     let complete = program.refused.is_empty();
-    // Its entries point into it for the rest of the process.
-    std::mem::forget(program.keep);
-    machine::native::install_for_next_run(program.entries, program.sites, complete);
+    // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+    let code = unsafe { program.into_code(complete) };
+    machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
 }
 
-/// Install an archive's MIR for the coming run. `name` is what the error
-/// says.
-fn install_section(name: &str, section: &[u8]) {
-    if section.is_empty() {
-        return;
-    }
+/// Check the binding before looking up an image, including on build cache hits.
+fn install_section(loaded: &LoadedArchive, (bodies, pcs): (Vec<compiler::native_mir::NativeBody>, std::collections::HashMap<String, u32>)) {
+    let custom_strategy = loaded.strategy_type.strip_prefix("mem::") != Some(loaded.memory.type_name());
     #[cfg(not(target_family = "wasm"))]
-    let key = code_cache_on().then(|| code_cache::key(section)).flatten();
+    let key = code_cache_on().then(|| code_cache::key(&loaded.native_mir)).flatten();
     #[cfg(target_family = "wasm")]
     let key: Option<String> = None;
     if install_cached_code(key.as_deref()) {
         return;
     }
-    match compiler::native_mir::archive::decode(section) {
-        Ok((bodies, pcs)) => install_bodies(bodies, &pcs, key.as_deref()),
-        Err(e) => {
-            eprintln!("error: `{name}`: {e}");
-            exit(1);
-        }
-    }
+    install_bodies(bodies, &pcs, key.as_deref(), custom_strategy);
 }
 
 /// Function name to body entry.
@@ -661,6 +664,8 @@ fn run_cached(pipeline: &mut Pipeline, filename: &str, loaded: &LoadedArchive) {
             struct_layouts: &loaded.struct_layouts,
             class_word_kinds: loaded.class_word_kinds.clone(),
             static_word_kinds: loaded.static_word_kinds.clone(),
+            memory: loaded.memory,
+            memory_options: loaded.memory_options,
         },
         Some(entry.as_path()),
     );
@@ -713,6 +718,11 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str) {
             ErrorCode::IoError,
             format!("archive `{archive}` is corrupt or from an older coil: rebuild it"),
         ),
+        Err(LoadErr::Memory(code)) => fail_and_exit(
+            pipeline,
+            ErrorCode::ArchiveVersionMismatch,
+            format!("archive `{archive}` was compiled for a memory strategy (code {code}) this runtime does not know: rebuild it"),
+        ),
         Err(LoadErr::Version(v)) => fail_and_exit(
             pipeline,
             ErrorCode::ArchiveVersionMismatch,
@@ -734,7 +744,11 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str) {
         let _ = pipeline.finish_reporting();
     }
 
-    install_section(archive, &loaded.native_mir);
+    let decoded = compiler::native_mir::archive::decode_executable(&loaded.native_mir, loaded.memory).unwrap_or_else(|e| {
+        eprintln!("error: `{archive}`: {e}");
+        exit(1);
+    });
+    install_section(&loaded, decoded);
 
     // Weak base_dir: archive parent, for relative FFI dload paths.
     // Allow flags are compile-time only; the artifact is the grant.
@@ -943,6 +957,9 @@ fn main() {
             }
             if let Some(on) = cli.auto_par {
                 pipeline.set_auto_par(on);
+            }
+            if let Some(memory) = cli.memory.as_deref() {
+                pipeline.set_memory_name(memory);
             }
             if cli.opt_stats || cli.opt_stats_json {
                 pipeline.set_collect_opt_stats(true);

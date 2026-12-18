@@ -1,0 +1,49 @@
+// A fork snapshots each alias. A later write must leave the other slot intact.
+// @output 229376 344064 301 300 65 17 5
+use io::sync::print;
+use string::{format, to_bytes};
+
+static let seed: int = 300;
+
+static let first: Vec<int> = [];
+
+static let second: Vec<int> = [];
+
+static let bytes: Vec<byte> = [];
+
+static let singles: Vec<float32> = [];
+
+static let names: Vec<string> = [];
+
+fn score(int n) -> int {
+    let i = 0;
+    let sum = 0;
+    while i < 32768 {
+        sum = sum + (i % 8) * n;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    first = [seed, seed + 1, seed + 2];
+    second = first;
+    bytes = to_bytes("ABC");
+    singles = [17.5 as float32, 12 as float32];
+    names = ["alpha", "beta"];
+    let a = score(2);
+    first[0] = seed + 1;
+    let b = score(3);
+    let _ = print(
+        format(
+            "%i %i %i %i %i %i %i",
+            a,
+            b,
+            first[0],
+            second[0],
+            bytes[0] as int,
+            singles[0] as int,
+            names[0].len(),
+        ),
+    );
+}

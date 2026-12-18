@@ -1,0 +1,68 @@
+use mem::Strategy;
+
+const NEXT: int = 1;
+
+const ENTER: int = 2;
+
+const LEAVE: int = 3;
+
+const ROOTS: int = 5;
+
+#[memory_strategy(root_dfs)]
+class RootDfs {}
+
+impl Strategy for RootDfs {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+impl RootDfs {
+    // Visit only mandatory starts and their descendants. Finishing
+    // a vertex proposes that it stay live. The host checks closure.
+    #[no_alloc]
+    pub static fn cycle_walk(int previous, int reply) -> int {
+        if previous == 0 {
+            return ROOTS;
+        }
+        if previous == ROOTS {
+            if reply == -2 {
+                return 0;
+            }
+            return ENTER;
+        }
+        if previous == NEXT {
+            if reply == -2 {
+                return LEAVE;
+            }
+            if reply == 0 {
+                return ENTER;
+            }
+        }
+        if previous == LEAVE && reply == 0 {
+            return ROOTS;
+        }
+        return NEXT;
+    }
+}

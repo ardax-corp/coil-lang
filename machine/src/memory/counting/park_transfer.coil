@@ -1,0 +1,16 @@
+// A stop carries the frame's counts without retaining individual slots.
+// Only a complete generator yield can grant a closeable frame view.
+const GENERATOR = WAIT ^ 1;
+
+const PUBLISH = GENERATOR & YIELDED & COMPLETE;
+
+const UNREGISTERED = REGISTERED ^ 1;
+
+const ARM = GENERATOR & CLEANUP & UNREGISTERED;
+
+// A task lends a root only while blocked. It never grants a close.
+const NOT_YIELDED = YIELDED ^ 1;
+
+const LEND = WAIT & COMPLETE & NOT_YIELDED;
+
+const PLAN = PUBLISH + 2 * ARM + 4 * LEND;

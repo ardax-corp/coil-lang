@@ -1,0 +1,72 @@
+// @skip memory-arena Region owners outlive a tuple replacement.
+// @skip memory-gc Conservative roots can delay finalizers.
+use tests::assert;
+use gc::collect;
+
+// One nibble per ticket. Finalizers may run at different polls in each engine.
+static let trace: int = 0;
+
+class Ticket {
+    pub id: int,
+}
+
+impl Ticket {
+    fn drop() {
+        trace += 1 << (4 * self.id);
+    }
+}
+
+#[inline(never)]
+fn initial() -> Vec<(Ticket, int, Ticket)> {
+    let a = new Ticket(1);
+    let b = new Ticket(2);
+    let v: Vec<(Ticket, int, Ticket)> = [];
+    v.push((a, 7, b));
+    return v;
+}
+
+#[inline(never)]
+fn duplicate() -> Vec<(Ticket, int, Ticket)> {
+    let v = initial();
+    v[0] = (v[0][2], 8, v[0][0]);
+    if v[0][0].id != 2 || v[0][1] != 8 || v[0][2].id != 1 {
+        panic "wrong permutation";
+    }
+    v[0] = (v[0][0], -1, v[0][0]);
+    v[0] = v[0];
+    return v;
+}
+
+#[inline(never)]
+fn replace() -> Vec<(Ticket, int, Ticket)> {
+    let v = duplicate();
+    collect();
+    if trace >= 0x100 || v[0][1] != -1 {
+        panic "duplicate lost its owner or scalar";
+    }
+    let c = new Ticket(3);
+    v[0] = (c, 9, v[0][2]);
+    collect();
+    if trace >= 0x100 || v[0][2].id != 2 {
+        panic "the duplicate still has a live owner";
+    }
+    v[0] = (c, 10, c);
+    return v;
+}
+
+#[inline(never)]
+fn observe() -> int {
+    let v = replace();
+    collect();
+    if trace >= 0x1000 || v[0][0].id != 3 || v[0][2].id != 3 {
+        panic "the replacement must own both lanes";
+    }
+    return v[0][1];
+}
+
+test("tuple stores preserve scalar values and duplicate owners across replacement") {
+    assert!(observe() == 10);
+    collect();
+    collect();
+    assert!(trace == 0x1110);
+}

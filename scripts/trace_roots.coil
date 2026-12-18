@@ -1,0 +1,50 @@
+use gc::{collect, root, get, unroot};
+use io::sync::println;
+use string::format;
+
+static let pinned: Vec<int> = [31, 32, 33];
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+// Rings of two nodes, each pointing at the other, dropped on return.
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+        let b = new Ring(Vec::from([i]), Option::Some(a));
+        a.next = Option::Some(b);
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn probe(int seed) -> int {
+    let local = [seed, seed + 1];
+    let token = root([seed + 2, seed + 3]);
+    garbage();
+    let bytes = collect();
+    if pinned[2] != 33 || local[1] != seed + 1 { panic "active root"; }
+    let stored = match get(token) {
+        Option::Some(value) => value[0],
+        Option::None => panic "missing root",
+    };
+    if stored != seed + 2 { panic "root target"; }
+    let _ = unroot(token);
+    return bytes;
+}
+
+gen fn hold(int seed) {
+    let live = [seed, seed + 11];
+    yield live[0];
+    return live[1];
+}
+fn main() {
+    let g = hold(40);
+    if (resume g).expect_yield() != 40 { panic "yield"; }
+    let bytes = probe(40);
+    if (resume g).expect_return() != 51 { panic "suspended root"; }
+    let _ = println(format("kept %i", bytes));
+}

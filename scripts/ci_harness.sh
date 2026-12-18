@@ -55,6 +55,14 @@ cell() {
       $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --cell rc-check $FLAGS
       # And the frames parked on the heap, as on wasm.
       COIL_NO_FIBERS=1 $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --cell rc-check $FLAGS ;;
+    # The count check under the other strategies that count resource
+    # objects: after each tracing sweep (the collector runs after every 64 KiB
+    # allocated) and at each region's exit, no object names one they freed.
+    # Both cells' `// @skip` and `// @xfail` lines apply.
+    rc-check-gc)
+      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory gc --cell rc-check,memory-gc $FLAGS ;;
+    rc-check-arena)
+      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory arena --cell rc-check,memory-arena $FLAGS ;;
     # Every corpus on native code (`docs/internals/native.md`). Each
     # run also records the bodies native code refused
     # (`scripts/native_inventory.py`, next step). Every program goes
@@ -100,6 +108,24 @@ cell() {
     # program whose output depends on time or scheduling, and
     # `// @xfail auto-par #issue` lists a known difference.
     auto-par) python3 scripts/auto_par_diff.py --bin harness-bin -- $FLAGS ;;
+    # Every corpus in a program of the `Arena` strategy
+    # (`docs/internals/memory-strategy.md`): only resource objects are
+    # counted and the rest goes at heap end. A file about counting
+    # (weaks, frees, the cycle collector) says why on its
+    # `// @skip memory-arena <why>` line.
+    memory-arena)
+      for engine in native mir; do
+        $run -- --engine $engine --memory arena --cell memory-arena $FLAGS
+      done ;;
+    # Every corpus in a program of the `MarkSweep` strategy: only resource
+    # objects are counted, and the tracing collector frees the rest, reading
+    # stacks conservatively. A file about counting (weaks that clear at a
+    # given collect, memory given back at once, the cycle collector) says
+    # why on its `// @skip memory-gc <why>` line.
+    memory-gc)
+      for engine in native mir; do
+        $run -- --engine $engine --memory gc --cell memory-gc $FLAGS
+      done ;;
     clone-budget-0)
       for engine in native mir; do
         $run -- --engine $engine --clone-budget 0 --cell clone-budget-0 $FLAGS

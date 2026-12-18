@@ -1,0 +1,98 @@
+// @skip memory-arena Region lifetimes differ from Counting.
+// @skip memory-gc Conservative roots can retain values across collections.
+use gc::collect;
+use tests::assert;
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+static let observed: int = 0;
+
+class Ticket {
+    pub id: int,
+}
+
+impl Ticket {
+    fn drop() {
+        drops = drops + 1;
+        total = total + self.id;
+    }
+}
+
+enum Row {
+    Full(Ticket, int, int, int, Ticket),
+    Empty,
+}
+
+enum Guard {
+    Pair(Ticket, int, int, int, Ticket),
+    Empty,
+}
+
+impl Guard {
+    fn drop() {
+        if drops != 257 {
+            panic "guard lost its payload owner before cleanup";
+        }
+        observed = observed + match self {
+            Guard::Pair(
+                a,
+                _,
+                _,
+                _,
+                b,
+            ) => a.id + b.id,
+            default => 0,
+        };
+    }
+}
+
+#[inline(never)]
+fn build(Ticket t, int i) -> Row {
+    return Row::Full(t, i, 2, 3, t);
+}
+
+#[inline(never)]
+fn read(Row row) -> int {
+    return match row {
+        Row::Full(
+            a,
+            i,
+            _,
+            _,
+            b,
+        ) => a.id + b.id + i,
+        default => 0,
+    };
+}
+
+fn churn() -> int {
+    let kept = new Ticket(7);
+    let i = 0;
+    while i < 256 {
+        if read(build(new Ticket(i), i)) != 3 * i || read(build(kept, i)) != 14 + i {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return kept.id;
+}
+
+fn guard() {
+    let t = new Ticket(13);
+    Guard::Pair(t, 1, 2, 3, t);
+}
+
+test("owned enum buffers return duplicate owners and preserve finalizer payloads") {
+    assert!(churn() == 7);
+    collect();
+    assert!(drops == 257);
+    assert!(total == 32647);
+    guard();
+    collect();
+    collect();
+    assert!(observed == 26);
+    assert!(drops == 258);
+    assert!(total == 32660);
+}

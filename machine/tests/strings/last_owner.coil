@@ -1,0 +1,23 @@
+use gc::{weak, upgrade, Weak};
+use io::sync::{println, eprintln};
+
+#[inline(never)]
+fn make(int x) -> Weak<string> {
+    let a = "abcdefghijklmnopqrstuvwxyz0123456789" + x.show();
+    let b = weak(a);
+    let _ = println(a);
+    return b;
+}
+
+fn main() {
+    let _ = eprintln("begin-string-test");
+    let w = make(23);
+    let _ = println(upgrade(w).is_some().show());
+    let words: Vec<string> = Vec::new();
+    for i in 0..16 {
+        words.push("abc" + i.show());
+    }
+    let _ = println(words[3]);
+    words.clear();
+    let _ = eprintln("end-string-test");
+}

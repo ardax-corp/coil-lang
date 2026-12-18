@@ -1,0 +1,69 @@
+// @skip memory-arena Checks Counting's frame ownership.
+// @skip memory-gc Checks Counting's frame ownership.
+use gc::collect;
+use tests::assert;
+
+class Ticket {
+    pub id: int,
+}
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+impl Ticket {
+    fn drop() {
+        drops += 1;
+        total += self.id;
+    }
+}
+
+#[inline(never)]
+fn select(Ticket a, Ticket b, int n) -> Ticket {
+    if n == 0 {
+        return a;
+    }
+    return select(b, a, n - 1);
+}
+
+#[inline(never)]
+fn identity(Ticket a) -> Ticket {
+    return a;
+}
+
+#[inline(never)]
+fn duplicate(Ticket a) -> (Ticket, Ticket) {
+    let held = identity(a);
+    return (held, held);
+}
+
+#[inline(never)]
+fn nested(int id) -> Ticket {
+    let a = new Ticket(id);
+    let b = select(a, a, 3);
+    let pair = duplicate(b);
+    collect();
+    return select(pair[0], pair[1], 2);
+}
+
+#[inline(never)]
+fn replace() -> int {
+    let current = nested(11);
+    let keep = identity(current);
+    current = nested(17);
+    let discarded = nested(23);
+    let n = discarded.id;
+    let _unused = nested(29);
+    collect();
+    return keep.id + current.id + n;
+}
+
+test("a returned owner survives replacement and duplicate arguments") {
+    drops = 0;
+    total = 0;
+    assert!(replace() == 51);
+    collect();
+    collect();
+    assert!(drops == 4);
+    assert!(total == 80);
+}

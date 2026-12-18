@@ -1,0 +1,34 @@
+// @output 0
+// @skip memory-arena This uses Counting's trial-deletion limit.
+// @skip memory-gc This uses Counting's trial-deletion limit.
+// At depth one, the option payload is a frontier. Its edge back into
+// the candidate set must keep the ring alive even after repeated passes.
+use gc::collect;
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+static let dropped: int = 0;
+
+class Ring {
+    pub next: Option<Ring>,
+}
+
+impl Ring {
+    fn drop() {
+        dropped += 1;
+    }
+}
+
+fn discard() {
+    let a = new Ring(Option::None);
+    let b = new Ring(Option::Some(a));
+    a.next = Option::Some(b);
+}
+
+#[allocator(Counting, max_depth = 1)]
+fn main() {
+    discard();
+    collect();
+    collect();
+    let _ = write(stdout(), to_bytes(format("%i", dropped)));
+}

@@ -242,6 +242,10 @@ pub fn host_vec_extend_range(heap: &mut Heap, args: &[Value]) -> Value {
         if lo > hi || hi > inp.as_ref().len() {
             return Value::from(from);
         }
+        if heap.rc_copy_uniform_words(out, inp, lo, hi).is_some() {
+            heap.account_array(out.as_mut());
+            return Value::from(to);
+        }
         out.as_mut().extend_from(inp.as_ref(), lo, hi);
     } else if let Some(s) = heap.str_at(src) {
         match s.as_ref().data.as_bytes().get(lo..hi) {
@@ -263,10 +267,12 @@ pub fn host_vec_fill(heap: &mut Heap, args: &[Value]) -> Value {
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::from(0i64));
     let n = usize::try_from(arg(2).as_int()).unwrap_or(0);
     if let Some(mut out) = heap.array_at(arg(0).bits()) {
-        let had = out.as_ref().len();
-        out.as_mut().fill_push(arg(1), n);
-        // A leaf: counts the copies it appended itself.
-        heap.rc_count_appended(out.as_ref(), had);
+        let value = arg(1);
+        if heap.rc_fill_words(out, value, n).is_none() {
+            let had = out.as_ref().len();
+            out.as_mut().fill_push(value, n);
+            heap.rc_count_appended(out.as_ref(), had);
+        }
         heap.account_array(out.as_mut());
     }
     Value::from(0i64)
@@ -353,6 +359,34 @@ mod tests {
         assert_eq!(after, vec![0, 1, 1], "a word already there gains nothing");
         host_vec_fill(&mut heap, &[dst, words[2], Value::from(2i64)]);
         assert_eq!(strs[2].rc_count(), before[2] + 3);
+    }
+
+    #[test]
+    fn fresh_slots_count_aliases_once_per_occurrence() {
+        let mut heap = Heap::default();
+        heap.set_rc_counting(true);
+        let (item, _) = heap.alloc(crate::memory::ObjString::from("item"), Object::String);
+        let word = Value::from(item.addr());
+        let before = item.rc_count();
+        let mut array = |words| {
+            let mut a = ObjArray::new(words);
+            a.set_elem_kind(common::WORD_POINTER);
+            Value::from(heap.alloc(a, Object::Array).0.addr())
+        };
+        let src = array(vec![word, word, Value::from(0u64), word]);
+        let dst = array(vec![word]);
+        assert_eq!(item.rc_count(), before + 4);
+
+        let lo = Value::from(1i64);
+        let hi = Value::from(4i64);
+        assert_eq!(host_vec_extend_range(&mut heap, &[dst, src, lo, hi]), hi);
+        assert_eq!(item.rc_count(), before + 6);
+        // The caller resumes the scalar loop on self-copy. Neither that
+        // refusal nor an empty copy publishes another slot.
+        assert_eq!(host_vec_extend_range(&mut heap, &[dst, dst, lo, hi]), lo);
+        assert_eq!(host_vec_extend_range(&mut heap, &[dst, src, hi, hi]), hi);
+        assert_eq!(item.rc_count(), before + 6);
+        assert_eq!(heap.array_at(dst.bits()).unwrap().as_ref().len(), 4);
     }
 
     #[test]

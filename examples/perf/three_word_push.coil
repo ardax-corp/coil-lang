@@ -1,0 +1,30 @@
+use io::sync::print;
+use string::format;
+
+class Child {
+    pub id: int,
+}
+
+#[inline(never)]
+fn round(Child a, Child b, int n) -> int {
+    let v: Vec<(Child, Child, int)> = [];
+    let i = 0;
+    while i < n {
+        v.push((a, a, i));
+        v.push((a, b, i + 1));
+        i += 1;
+    }
+    return v.len();
+}
+
+fn main() {
+    let a = new Child(1);
+    let b = new Child(2);
+    let i = 0;
+    let count = 0;
+    while i < 2000 {
+        count += round(a, b, 128);
+        i += 1;
+    }
+    let _ = print(format("%i", count));
+}

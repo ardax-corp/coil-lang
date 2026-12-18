@@ -33,12 +33,12 @@ if [ "$small" = 0 ]; then
   case "$host" in
     *-windows-gnu*)
       if [ "${COIL_RT_PLAIN:-0}" != 1 ]; then
-        # Its own target dir: other flags would rebuild every crate of the
-        # workspace build.
+        # Keep section flags off host tools, including the compiler
+        # linked into the slab build script (MinGW relocation limits).
         RUSTC_BOOTSTRAP=1 RUSTFLAGS="${RUSTFLAGS:-} -Zfunction-sections=yes" \
-          cargo build --release -p coil-rt --target-dir "$target_dir/rt-sections"
+          cargo build --release -p coil-rt --target "$host" --target-dir "$target_dir/rt-sections"
         mkdir -p "$target_dir/release"
-        cp "$target_dir/rt-sections/release/libcoil.a" "$target_dir/release/libcoil.a"
+        cp "$target_dir/rt-sections/$host/release/libcoil.a" "$target_dir/release/libcoil.a"
         echo "built $target_dir/release/libcoil.a (a section per function)"
         exit 0
       fi

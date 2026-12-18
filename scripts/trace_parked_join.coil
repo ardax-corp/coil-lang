@@ -1,0 +1,76 @@
+// A condition waiter and a sibling that re-parks to join it.
+use gc::{collect, Weak, weak, upgrade};
+use prelude::task::{task_scope_open, task_scope_close, task_spawn, task_cancel, task_join, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use io::sync::println;
+use string::format;
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+// Rings of two nodes, each pointing at the other, dropped on return.
+fn garbage() {
+    let i = 0;
+    while i < 200 {
+        let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+        let b = new Ring(Vec::from([i]), Option::Some(a));
+        a.next = Option::Some(b);
+        i += 1;
+    }
+}
+
+static let observed: Option<Weak<Vec<int>>> = Option::None;
+static let completed: int = 0;
+
+gen fn target(int key) -> coroutine<unit, unit, int> {
+    let live = Vec::from([key, key + 1]);
+    let _ = task_cond_wait(key);
+    if live[1] != key + 1 { panic "lost target"; }
+    return 0;
+}
+
+gen fn joiner(int start, int id) -> coroutine<unit, unit, int> {
+    let _ = task_cond_wait(start);
+    let held = Vec::from([id, id + 2]);
+    observed = Option::Some(weak(held));
+    if task_join(id) != 0 { panic "failed join"; }
+    if held[1] != id + 2 { panic "lost joiner"; }
+    completed += 1;
+    return 0;
+}
+
+fn run(bool cancel) {
+    let scope = task_scope_open();
+    let key = task_cond_new();
+    let start = task_cond_new();
+    let id = task_spawn(scope, target(key));
+    let child = task_spawn(scope, joiner(start, id));
+    task_yield();
+    task_cond_notify(start);
+    task_yield();
+    garbage();
+    let waiting = collect();
+    match observed {
+        Option::Some(w) => match upgrade(w) {
+            Option::Some(v) => { if v[0] != id { panic "wrong generation"; } },
+            Option::None => panic "missing join owner",
+        },
+        Option::None => panic "did not join",
+    };
+    if cancel { task_cancel(child); }
+    task_cond_notify(key);
+    garbage();
+    let signalled = collect();
+    let result = task_join(child);
+    if result != (if cancel { 2 } else { 0 }) { panic "wrong status"; }
+    if task_join(id) != 0 { panic "target"; }
+    let _ = task_scope_close(scope);
+    let _ = println(format("joined %i %i", waiting, signalled));
+}
+
+fn main() {
+    run(false);
+    run(true);
+    if completed != 1 { panic "cancelled join resumed"; }
+}

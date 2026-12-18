@@ -18,7 +18,7 @@ use reporting::{ErrorCode, Message};
 
 use crate::macros::{CallPosition, MacroDecl, MacroKind, PendingMacro};
 
-const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "doc"];
+const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "memory", "allocator", "memory_strategy", "doc"];
 
 /// Optimizer hints: speed only, never behaviour (`docs/internals/opt-hints.md`).
 const OPT_HINTS: &[&str] = &["inline", "cold", "hot"];
@@ -32,6 +32,24 @@ pub struct ExpandResult {
     /// Uses of derives / attributes that are not built in: user macros the
     /// pipeline resolves through `use`, or errors if nothing provides them.
     pub pending: Vec<PendingMacro>,
+    /// Each `#[memory(Strategy)] region { … }`. The region itself is now
+    /// a block; the compile checks these against the program's strategy
+    /// and the grants ([`crate::codegen::Compiler::apply_expand_result`]).
+    pub regions: Vec<RegionAttr>,
+}
+
+/// A `#[memory(Strategy)] region { … }` as attribute expansion found it.
+#[derive(Clone, Debug)]
+pub struct RegionAttr {
+    /// The strategy it names.
+    pub strategy: String,
+    /// The region's span.
+    pub span: SimpleSpan,
+    /// The span of the block it became.
+    pub body: SimpleSpan,
+    /// The first way out of the region other than its end (`return`,
+    /// `break` past it, `?`, `yield`, `defer`, …): what it is and where.
+    pub exit: Option<(&'static str, SimpleSpan)>,
 }
 
 /// Expand every supported attribute on a program AST.
@@ -50,10 +68,15 @@ pub fn expand_program_in(ast: &mut Output<'_>, module: &str) -> ExpandResult {
     let mut pending = Vec::new();
     messages.extend(expand_decls(children, &mut pending));
     record_macro_calls(children, &mut pending);
+    let mut regions = Vec::new();
+    for child in children.iter_mut() {
+        lower_regions(child, &mut regions, &mut messages);
+    }
     ExpandResult {
         messages,
         macro_decls: lowered.decls,
         pending,
+        regions,
     }
 }
 
@@ -368,16 +391,32 @@ fn validate_attrs<'x, 'a>(
                 span.into_range(),
             ));
         }
-        if attr.name == "realtime" && target != "function" {
+        let single = matches!(&attr.args, AttrArgs::Idents(names) if names.len() == 1);
+        if attr.name == "memory_strategy" && (target != "class" || !single) {
+            messages.push(Message::error(ErrorCode::MemoryStrategy,
+                "`#[memory_strategy(Name)]` registers one name on a class".to_string(), span.into_range()));
+        }
+        if attr.name == "allocator" && (target != "function" || !(single || matches!(&attr.args, AttrArgs::Named(..)))) {
+            messages.push(Message::error(ErrorCode::MemoryStrategy,
+                "`#[allocator(Strategy)]` selects a strategy on `fn main` with optional constant arguments".to_string(), span.into_range()));
+        }
+        if attr.name == "memory" && !single {
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
-                format!("`#[realtime]` applies to a function or method, not a {}", target),
+                "`#[memory(Strategy)]` names one memory strategy".to_string(),
                 span.into_range(),
             ));
-        } else if attr.name == "realtime" && attr.args != AttrArgs::Empty {
+        }
+        if matches!(attr.name, "realtime" | "no_alloc") && target != "function" {
             messages.push(Message::error(
                 ErrorCode::GenericTypeError,
-                "`#[realtime]` takes no arguments".to_string(),
+                format!("`#[{}]` applies to a function or method, not a {}", attr.name, target),
+                span.into_range(),
+            ));
+        } else if matches!(attr.name, "realtime" | "no_alloc") && attr.args != AttrArgs::Empty {
+            messages.push(Message::error(
+                ErrorCode::GenericTypeError,
+                format!("`#[{}]` takes no arguments", attr.name),
                 span.into_range(),
             ));
         }
@@ -519,6 +558,84 @@ fn disc_lit_kind(expr: &Expression<'_>) -> Option<&'static str> {
 
 /// The lang item an enum declares with `#[lang(name)]` (`option`,
 /// `result`): the core prelude's hook for the enums the compiler builds on.
+/// Turn each `region { … }` under `node` into its block, keeping the
+/// strategy a `#[memory(Strategy)]` on it names in `regions`. A region takes
+/// no other attribute.
+fn lower_regions(node: &mut Output<'_>, regions: &mut Vec<RegionAttr>, messages: &mut Vec<Message>) {
+    common::deep_stack(|| {
+        if let Expression::Region { attrs, body } = node.1.as_mut() {
+            for attr in attrs.iter() {
+                match (attr.name, &attr.args) {
+                    ("memory", AttrArgs::Idents(names)) if names.len() == 1 => regions.push(RegionAttr {
+                        strategy: names[0].to_string(),
+                        span: node.0,
+                        body: body.0,
+                        exit: region_exit(body, false),
+                    }),
+                    ("memory", _) => messages.push(Message::error(
+                        ErrorCode::GenericTypeError,
+                        "`#[memory(Strategy)]` names one memory strategy".to_string(),
+                        node.0.into_range(),
+                    )),
+                    (other, _) => messages.push(Message::error(
+                        ErrorCode::GenericTypeError,
+                        format!("`#[{other}]` does not apply to a `region`; only `#[memory(Strategy)]` does"),
+                        node.0.into_range(),
+                    )),
+                }
+            }
+            let body = std::mem::replace(body, (node.0, Box::new(Expression::Block(Vec::new()))));
+            *node = body;
+        }
+        node.1.for_each_child_mut(&mut |child| lower_regions(child, regions, messages));
+    })
+}
+
+/// The first way out of a region's body `node` other than its end: a
+/// `return`, `raise`, `?`, `yield` or `defer` anywhere in it, or a `break`
+/// or `continue` outside a loop of its own (`in_loop`). A function or a
+/// lambda in it is code of its own.
+fn region_exit(node: &Output<'_>, in_loop: bool) -> Option<(&'static str, SimpleSpan)> {
+    common::deep_stack(|| {
+        let what = match node.1.as_ref() {
+            Expression::Function { .. } | Expression::Lambda { .. } => return None,
+            Expression::Return(_) | Expression::ImplicitReturn(_) => Some("`return`"),
+            Expression::Raise(_) => Some("`raise`"),
+            Expression::Try(_) => Some("`?`"),
+            Expression::Yield(_) | Expression::YieldFrom(_) => Some("`yield`"),
+            Expression::Defer { .. } => Some("`defer`"),
+            Expression::Break if !in_loop => Some("`break`"),
+            Expression::Continue if !in_loop => Some("`continue`"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            return Some((what, node.0));
+        }
+        let in_loop = in_loop || matches!(node.1.as_ref(), Expression::Loop { .. } | Expression::WhileLet { .. });
+        let mut found = None;
+        node.1.for_each_child(&mut |child| {
+            if found.is_none() {
+                found = region_exit(child, in_loop);
+            }
+        });
+        found
+    })
+}
+
+/// The strategy `#[memory(Strategy)]` on a program's top-level `fn main`
+/// names, with the function's span.
+pub fn program_memory<'a, 'b>(ast: &'b Output<'a>) -> Option<(&'a str, SimpleSpan, &'b AttrArgs<'a>)> {
+    let Expression::Program(children) = ast.1.as_ref() else { return None };
+    children.iter().find_map(|d| match d.1.as_ref() {
+        Expression::Function { name: "main", attrs, .. } => attrs.iter().find(|a| matches!(a.name, "memory" | "allocator")).and_then(|a| match &a.args {
+            AttrArgs::Idents(names) => names.first().map(|n| (*n, d.0, &a.args)),
+            AttrArgs::Named(name, _) => Some((*name, d.0, &a.args)),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
 pub(crate) fn lang_item<'a>(attrs: &[Attribute<'a>]) -> Option<&'a str> {
     attrs.iter().find_map(|attr| match &attr.args {
         AttrArgs::Idents(ids) if attr.name == "lang" && ids.len() == 1 => Some(ids[0]),
@@ -583,12 +700,24 @@ fn expand_decls<'a>(decls: &mut Vec<Output<'a>>, pending: &mut Vec<PendingMacro>
         // Attribute macros expand outermost first: only an item's first one
         // runs now; the rest stay on the item it is given and expand in the
         // next round (in the macro's output).
-        if let Expression::Function { attrs, body, is_coro, .. } = decls[i].1.as_mut() {
+        if let Expression::Function { attrs, body, is_coro, name, .. } = decls[i].1.as_mut() {
             let is_ffi_sig = body.is_none();
-            if *is_coro && attrs.iter().any(|a| a.name == "realtime") {
+            let selections = attrs.iter().filter(|a| matches!(a.name, "memory" | "allocator")).count();
+            if selections > 1 {
+                messages.push(Message::error(ErrorCode::MemoryStrategy,
+                    "choose the program allocator only once".to_string(), span.into_range()));
+            }
+            if *name != "main" && selections != 0 {
+                messages.push(Message::error(
+                    ErrorCode::MemoryStrategy,
+                    "`#[allocator(...)]` or `#[memory(...)]` on a function chooses the program's memory strategy: it goes on the entry module's `fn main`".to_string(),
+                    span.into_range(),
+                ));
+            }
+            if *is_coro && let Some(a) = attrs.iter().find(|a| matches!(a.name, "realtime" | "no_alloc")) {
                 messages.push(Message::error(
                     ErrorCode::GenericTypeError,
-                    "`#[realtime]` applies to a function, not a generator".to_string(),
+                    format!("`#[{}]` applies to a function, not a generator", a.name),
                     span.into_range(),
                 ));
             }

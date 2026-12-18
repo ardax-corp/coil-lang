@@ -1,0 +1,91 @@
+use collections::map::HashMap;
+use gc::collect;
+use io::sync::print;
+use string::format;
+
+static let calls: int = 0;
+
+class Key {
+    pub code: int,
+    pub serial: int,
+}
+
+impl Eq for Key {
+    pub fn eq(Key a, Key b) -> bool {
+        calls = calls * 10 + a.serial;
+        return a.code == b.code;
+    }
+
+    pub fn ne(Key a, Key b) -> bool {
+        return !a.eq(b);
+    }
+}
+
+impl Hash for Key {
+    pub fn hash(Key k) -> int {
+        return 1;
+    }
+}
+
+class Item {
+    pub id: int,
+}
+
+enum Entry {
+    Plain(int),
+    Held(Item),
+    Both(Item, Item),
+}
+
+static let drops: int = 0;
+
+impl Item {
+    fn drop() {
+        drops = drops * 10 + self.id;
+    }
+}
+
+#[inline(never)]
+fn exercise() -> int {
+    let m: HashMap<Key, Entry> = HashMap::with_capacity(16);
+    let a = new Key(42, 1);
+    let b = new Key(73, 2);
+    let equal = new Key(42, 3);
+    let owner = new Item(2);
+    let score = 0;
+    if m.insert(a, Entry::Both(owner, owner)) {
+        score += 1;
+    }
+    if m.insert(b, Entry::Held(new Item(1))) {
+        score += 2;
+    }
+    if !m.insert(equal, m.vals[0]) {
+        score += 16;
+    }
+    let held = m.vals[0];
+    if !m.insert(equal, Entry::Plain(5)) {
+        score += 4;
+    }
+    if !m.insert(b, held) {
+        score += 8;
+    }
+    collect();
+    let first = match m.vals[0] {
+        Entry::Plain(n) => n,
+        Entry::Held(item) => item.id,
+        Entry::Both(x, y) => x.id + y.id,
+    };
+    let second = match m.vals[1] {
+        Entry::Plain(n) => n,
+        Entry::Held(item) => item.id,
+        Entry::Both(x, y) => x.id + y.id,
+    };
+    let _ = print(format("%i %i %i %i %i ", score, calls, m.keys[0].serial, first, second));
+    return drops;
+}
+
+fn main() {
+    let during = exercise();
+    collect();
+    let _ = print(format("%i %i", during, drops));
+}

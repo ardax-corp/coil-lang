@@ -1,0 +1,67 @@
+// The vector keeps both pairs alive across the first collection.
+// Only the last Ticket edge runs its drop, between the two Waiters.
+use gc::{Weak, collect, upgrade, weak};
+use io::sync::println;
+use string::format;
+
+static let tickets: int = 0;
+static let waiters: int = 0;
+static let score: int = 0;
+static let watched: Vec<Weak<Ticket>> = [];
+
+static let peers: Vec<Weak<Waiter>> = [];
+shared class Ticket { pub id: int, }
+shared class Waiter { pub id: int, }
+
+#[inline(never)]
+fn double() { score += score; }
+impl Ticket {
+    fn drop() { double(); tickets += 1; }
+}
+impl Waiter {
+    fn drop() { double(); score += 1; waiters += 1; }
+}
+
+#[inline(never)]
+fn make() {
+    let a = new Ticket(37);
+    watched.push(weak(a));
+    let links: Vec<(Ticket, Waiter)> = [];
+    links.push((a, new Waiter(19)));
+    links.push((a, new Waiter(17)));
+
+    collect();
+    if tickets != 0 || waiters != 0 { panic "premature"; }
+    let (left, first) = links[0];
+    let (right, second) = links[1];
+    peers.push(weak(first));
+    peers.push(weak(second));
+    if links.len() != 2 || left.id != 37 || right.id != 37 || first.id != 19 || second.id != 17 { panic "lost"; }
+}
+
+fn main() {
+    make();
+    collect();
+    report();
+    collect();
+    report();
+}
+
+#[inline(never)]
+fn report() {
+    let live = 0;
+    match upgrade(watched[0]) {
+        Some(t) => { live = t.id; },
+        None => {},
+    }
+    let mask = 0;
+    match upgrade(peers[0]) {
+        Some(w) => { if w.id != 19 { panic "first"; } mask += 1; },
+        None => {},
+    }
+    match upgrade(peers[1]) {
+        Some(w) => { if w.id != 17 { panic "second"; } mask += 2; },
+        None => {},
+    }
+    let _ = println(format("%i %i %i %i %i", tickets, waiters, score, live, mask));
+}

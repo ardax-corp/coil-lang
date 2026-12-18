@@ -165,6 +165,8 @@ fn run_through_archive(compiled: Compiled, pipeline: &Pipeline) -> Run {
         debug: loaded.debug_bundle(),
         class_word_kinds: machine::class_kind_table(&loaded.class_word_kinds),
         static_word_kinds: Arc::new(loaded.static_word_kinds.clone()),
+        memory: common::MemoryStrategy::from_code(loaded.memory).expect("a known memory strategy"),
+        memory_options: loaded.memory_options,
     };
     run_with_code(Arc::new(program), code, start)
 }
@@ -641,6 +643,102 @@ fn compile_src_with_tests(src: &str) -> (Pipeline, Compiled) {
     pipeline.set_include_tests(true);
     let compiled = compile(&mut pipeline, src).expect("source with tests should compile");
     (pipeline, compiled)
+}
+
+#[test]
+fn direct_wait_owner_is_site_specific_and_absent_from_archives() {
+    let src = include_str!("../../tests/memory/rc_direct_wait.coil");
+    let (pipeline, compiled) = compile_src_with_tests(src);
+    // Name, number of owners, task entry, stopped at a direct call.
+    let cases = [
+        ("direct_wait", 1, true, false),
+        ("grouped_wait", 3, true, false),
+        ("wait_outside", 1, true, true),
+        ("repeat_helper", 1, true, true),
+        ("wait_inside", 1, false, false),
+        ("wait_middle", 1, false, true),
+        ("wait_chain", 2, true, true),
+    ];
+    let check = |f: &MirFunc| {
+        let &(_, n, entry, calling) = cases.iter().find(|&&(name, ..)| name == f.name).unwrap();
+        let proof = f.wait_owners.as_ref().unwrap_or_else(|| panic!("no certified wait in {f}"));
+        let insts = &f.blocks[0].insts;
+        let at = insts.iter().position(|i| matches!(i, MirInst::HostInvoke {
+            native_id: common::TASK_COND_WAIT_ID, dest, ..
+        } | MirInst::Call { dest, .. } if *dest == proof.site)).unwrap();
+        assert_eq!(proof.task_entry, entry);
+        assert_eq!(matches!(insts[at], MirInst::Call { .. }), calling);
+        assert_eq!(proof.slots.len(), n);
+        let mut mask = 0u64;
+        for &(owner, home) in &proof.slots {
+            let bit = 1u64 << home;
+            assert_eq!(mask & bit, 0);
+            mask |= bit;
+            assert!(insts[..at].iter().any(|i| matches!(i, MirInst::HomeStore { home: h, .. } if *h == home)));
+            assert!(insts[at + 1..].iter().any(|i| matches!(i, MirInst::RcDec { src, .. } if *src == owner)));
+        }
+        assert_eq!(f.counted_homes().unwrap() & mask, mask);
+    };
+    for (name, ..) in cases {
+        check(compiled.body(name));
+    }
+    // An earlier yield leaves the caller opaque even when its callee
+    // also runs under certified task entries. Repeated calls to one
+    // helper must select the first call's destination only.
+    assert!(compiled.body("unproved_caller").wait_owners.is_none());
+    let repeat = compiled.body("repeat_helper");
+    let calls = repeat.blocks[0].insts.iter().filter_map(|i| match i {
+        MirInst::Call { dest, .. } => Some(*dest),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(repeat.wait_owners.as_ref().unwrap().site, calls[0]);
+    let bytes = compiler::native_mir::archive::encode(&compiled.bodies, &body_ids(&pipeline), &[]);
+    let (decoded, _) = compiler::native_mir::archive::decode(&bytes).unwrap();
+    assert!(decoded.iter().all(|b| b.mir.wait_owners.is_none()));
+
+    // The interpreter's raw entry retains the safepoint barrier alias.
+    let mut raw = test_pipeline();
+    raw.set_include_tests(true);
+    raw.set_opt_level(compiler::OptLevel::None);
+    compiler::native_mir::start_raw_capture();
+    raw.compile_src(src).expect("direct wait in raw MIR");
+    let bodies = compiler::native_mir::take_native_capture();
+    for (name, ..) in cases {
+        check(&bodies.iter().find(|b| b.name == name).unwrap().mir);
+    }
+
+    let (_, nested) = compile_src_with_tests(include_str!("../../tests/memory/rc_wait_owners.coil"));
+    assert!(nested.bodies.iter().all(|b| b.mir.wait_owners.is_none()));
+
+    // The frame proofs are independent. An earlier call disqualifies
+    // that frame even when its partner still has a valid local proof.
+    for (local, refused, eligible) in [
+        ("outer", "wait_outside", "wait_inside"),
+        ("inner", "wait_inside", "wait_outside"),
+        ("middle", "wait_middle", "wait_chain"),
+    ] {
+        let decl = format!("let {local} = new Token");
+        let partial = src.replace(&decl, &format!("collect(); {decl}"));
+        let (_, compiled) = compile_src_with_tests(&partial);
+        assert!(compiled.body(refused).wait_owners.is_none());
+        check(compiled.body(eligible));
+        if refused == "wait_middle" {
+            check(compiled.body("wait_inside"));
+        }
+    }
+
+    // Every local stays live across this wait. No partial certificate
+    // when the full set no longer fits the counted-home mask.
+    let locals = (0..65).map(|i| format!("let x{i} = new Token({});", if i == 0 { 11 } else { 0 })).collect::<String>();
+    let sum = (0..65).map(|i| format!("x{i}.id")).collect::<Vec<_>>().join(" + ");
+    let wide = src.replace("let token = new Token(11);", &locals)
+        .replace("value = token.id;", &format!("value = {sum};"))
+        .replace("released == 1;", "released == 65;");
+    let (_, compiled) = compile_src_with_tests(&wide);
+    let wide_body = compiled.body("direct_wait");
+    assert!(wide_body.homes.len() >= 65);
+    assert!(wide_body.wait_owners.is_none());
 }
 
 fn run_harness_src(src: &str) -> String {
@@ -5963,5 +6061,184 @@ fn generator_protocol_removes_step_wrappers_for_delegation_and_objects() {
                 "unexpected generator wrapper in {name}"
             );
         }
+    }
+}
+
+#[test]
+fn nursery_hooks_own_both_sides_of_managed_list_churn() {
+    run_list_strategy("Bump", "");
+    // A second class with identical policy prefers a previously released
+    // slot of this size to extending the bump pointer.
+    let reuse = format!(r#"
+        let head = wrapping_add(cursor, {});
+        let ptr = load64(head);
+        if ptr != 0 {{
+            store64(head, load64(wrapping_add(ptr, {})));
+            let reused = wrapping_add(Recycle::events, 16);
+            store64(reused, wrapping_add(load64(reused), 1));
+            return ptr;
+        }}"#, machine::native::BUMP_FREE, machine::native::BUMP_FREE_LINK);
+    run_list_strategy("Recycle", &reuse);
+}
+
+fn run_list_strategy(class: &str, take_free: &str) {
+    // All runs are synchronous and single-threaded. The eight aligned words
+    // outlive every heap and hook that receives their address.
+    let mut events = [0u64; 8];
+    let src = format!(r#"
+use mem::Strategy;
+use mem::host::{{alloc, resize, free}};
+use mem::os::{{page_size, map, unmap, protect}};
+use mem::raw::{{load64, store64}};
+use prelude::num::wrapping_add;
+#[memory_strategy(list_policy)]
+class {class} {{ pub static events: int = 0, }}
+impl Strategy for {class} {{
+    #[no_alloc] pub static fn counts() -> bool {{ return true; }}
+    #[no_alloc] pub static fn counts_all() -> bool {{ return true; }}
+    #[no_alloc] pub static fn frees() -> bool {{ return true; }}
+    #[no_alloc] pub static fn collects() -> bool {{ return true; }}
+    #[no_alloc] pub static fn traces() -> bool {{ return false; }}
+}}
+impl {class} {{
+    #[no_alloc]
+    pub static fn alloc_bytes(int size, int align) -> int {{
+        let p = alloc(size);
+        if p != 0 {{
+            let calls = wrapping_add({class}::events, 40);
+            store64(calls, wrapping_add(load64(calls), 1));
+        }}
+        return p;
+    }}
+    #[no_alloc]
+    pub static fn realloc_bytes(int addr, int sizes) -> int {{
+        let calls = wrapping_add({class}::events, 48);
+        store64(calls, wrapping_add(load64(calls), 1));
+        return resize(addr, load64(sizes), load64(wrapping_add(sizes, 8)));
+    }}
+    #[no_alloc]
+    pub static fn free_bytes(int addr, int size) -> int {{
+        free(addr, size);
+        let calls = wrapping_add({class}::events, 56);
+        store64(calls, wrapping_add(load64(calls), 1));
+        return 0;
+    }}
+    #[no_alloc]
+    pub static fn stack(int size) -> int {{
+        let page = page_size();
+        let len = wrapping_add(size, page);
+        let addr = map(len);
+        if addr == 0 {{ return 0; }}
+        if !protect(addr, page, 0) {{
+            unmap(addr, len);
+            return 0;
+        }}
+        let stacks = wrapping_add({class}::events, 24);
+        store64(stacks, wrapping_add(load64(stacks), 1));
+        return addr;
+    }}
+    #[no_alloc]
+    pub static fn free_stack(int addr, int size) {{
+        unmap(addr, wrapping_add(size, page_size()));
+        let unmapped = wrapping_add({class}::events, 32);
+        store64(unmapped, wrapping_add(load64(unmapped), 1));
+    }}
+    #[no_alloc]
+    pub static fn take_young(int cursor, int slot) -> int {{
+        {take_free}
+        let at = load64(cursor);
+        let after = wrapping_add(at, slot);
+        if after > load64(wrapping_add(cursor, 8)) {{ return 0; }}
+        store64(cursor, after);
+        store64({class}::events, wrapping_add(load64({class}::events), 1));
+        return at;
+    }}
+    #[no_alloc]
+    pub static fn free_young(int head, int addr) -> int {{
+        let frees = wrapping_add({class}::events, 8);
+        store64(frees, wrapping_add(load64(frees), 1));
+        store64(wrapping_add(addr, {}), load64(head));
+        store64(head, addr);
+        return 0;
+    }}
+}}
+class Node {{ pub value: int, pub next: Option<Node>, }}
+fn churn(int n) -> int {{
+    let head: Option<Node> = Option::None;
+    let i = 0;
+    while i < n {{
+        head = Option::Some(new Node(i, head));
+        i += 1;
+    }}
+    let total = 0;
+    while let Option::Some(node) = head {{
+        total += node.value;
+        head = node.next;
+    }}
+    return total;
+}}
+#[allocator({class}, events = {})]
+fn main() {{
+    let values = Vec::from([42]);
+    let i = 0;
+    while i < 128 {{
+        values.push(i);
+        i += 1;
+    }}
+    if values[0] != 42 || values[128] != 127 {{ panic("bad vector"); }}
+    // Use runtime lengths so an installed comptime host cannot fold
+    // both pure calls away before the nursery hooks run.
+    if churn(values.len() - 1) + churn(values.len()) != 16384 {{ panic("bad list"); }}
+}}
+"#, machine::native::BUMP_FREE_LINK, events.as_mut_ptr() as usize);
+    let mut pipeline = Pipeline::new();
+    let mut grants = compiler::HostGrants::deny_all();
+    grants.allow_memory.push(String::new());
+    pipeline.set_host_grants(grants);
+    let compiled = compile(&mut pipeline, &src).expect("list program");
+    let pcs = body_ids(&pipeline);
+    let program = thread_program(&compiled.constants, &pipeline);
+    for engine in ["native", "mir", "interpreted hooks"] {
+        events.fill(0);
+        let code = if engine == "native" {
+            let p = coil_native::jit(&compiled.bodies, &pcs).unwrap();
+            assert!(p.refused.is_empty(), "{:?}", p.refused);
+            NativeCode::new(p.entries, p.sites).with_keep(p.keep)
+        } else {
+            let mut p = coil_mir_interp::prepare(compiled.bodies.clone(), &pcs);
+            assert!(p.refused.is_empty(), "{:?}", p.refused);
+            if engine == "mir" {
+                p.entries.extend(coil_native::strategy_entries(&compiled.bodies));
+            }
+            // SAFETY: the compiler validated the hooks above. The JIT
+            // entries, when present, live for the rest of the process.
+            unsafe { p.into_code(true) }
+        };
+        let start = coil_host::native_start(&pipeline, &pipeline.archived_struct_layouts(), None);
+        let run = run_with_code(program.clone(), Arc::new(code), start);
+        assert!(!run.panicked, "{engine}: {}", run.output);
+        // Refill supplies the first node. Runtime setup may allocate too.
+        let [bumped, freed, reused, stacks, unmapped, buffers, resized, released] = events;
+        assert!(buffers > 0 && resized > 0 && buffers == released, "{class} {engine}: {events:?}");
+        assert!(stacks > 0 && stacks == unmapped, "{class} {engine}: {events:?}");
+        assert!(bumped + reused >= 256 && freed >= 257, "{class} {engine}: {events:?}");
+        assert_eq!(reused != 0, !take_free.is_empty(), "{class} {engine}: {events:?}");
+    }
+}
+
+/// The backend claims a finalizer at its call boundary. Keep both calls
+/// in the existing explicit-drop lifecycle case, even at high budgets.
+#[test]
+fn explicit_finalizer_calls_keep_their_claim_boundary() {
+    use compiler::OptLevel;
+    let src = include_str!("../../tests/memory/gc_finalizer_once_explicit_drop.coil");
+    for level in [OptLevel::None, OptLevel::Standard, OptLevel::Aggressive, OptLevel::Size, OptLevel::Basic] {
+        let mut pipeline = test_pipeline();
+        pipeline.set_opt_level(level);
+        let compiled = compile(&mut pipeline, src).expect("compile lifecycle case");
+        let drop = compiled.bodies.iter().find(|b| b.name.ends_with("Handle::drop"))
+            .and_then(|b| b.entry).expect("Handle::drop entry");
+        let calls = compiled.insts("main").filter(|i| matches!(i, MirInst::Call { target, .. } if *target == drop));
+        assert_eq!(calls.count(), 2, "{level:?}");
     }
 }

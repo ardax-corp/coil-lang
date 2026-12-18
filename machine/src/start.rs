@@ -58,11 +58,19 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
     let (mut rt, driver_program) = prepare(program, start)?;
     let mut driver = Driver::new(&mut rt, driver_program);
     let guard = crate::thread::HostStateGuard::enter_driver(&mut driver);
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    { driver.standalone = true; }
     driver.run_program();
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    { driver.standalone = false; }
     driver.run_remaining_finalizers();
     driver.print_cow_report();
     drop(guard);
     let panicked = driver.panicked();
+    #[cfg(not(target_family = "wasm"))]
+    if panicked {
+        driver.retire_stopped_main_child();
+    }
     drop(driver);
     if std::env::var_os("COIL_NATIVE_STATS").is_some() {
         eprintln!("native: the driver ran the program");
@@ -98,6 +106,7 @@ pub(crate) fn prepare(program: Arc<ThreadProgram>, start: NativeStart) -> Option
     let mut rt = runtime_for(&program, start);
     // The main heap: it outlives the threads `finish` joins.
     rt.heap.get_mut().set_lives_for_program();
+    rt.heap.get_mut().set_strategy(&native);
     rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
     let driver_program = DriverProgram {
         startup: Arc::clone(&program.startup),
@@ -145,6 +154,8 @@ fn runtime_for(program: &ThreadProgram, start: NativeStart) -> Runtime {
     }
     Arc::make_mut(&mut rt.ffi.struct_layouts).extend(start.struct_layouts);
     rt.heap.set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+    rt.heap.set_memory(program.memory);
+    rt.heap.set_memory_options(program.memory_options);
     crate::collect::STATIC_KINDS.with_borrow_mut(|k| *k = Arc::clone(&program.static_word_kinds));
     rt.statics = vec![Value::default(); program.static_slot_count as usize];
     rt.program_strings = Arc::clone(&program.strings);

@@ -1,0 +1,10 @@
+// @expected E0416 — `#[memory(...)]` on a function chooses the program's
+// strategy, so it goes on `fn main` only.
+#[memory(NoFree)]
+fn helper() -> int {
+    return 1;
+}
+
+fn main() {
+    let _ = helper();
+}

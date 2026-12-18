@@ -1,0 +1,47 @@
+// Count each last edge, including two references to the same Ticket.
+// Releasing in first-seen order would give score 1 instead of 2.
+use gc::{Weak, collect, upgrade, weak};
+use io::sync::println;
+use string::format;
+
+static let tickets: int = 0;
+static let waiters: int = 0;
+static let score: int = 0;
+static let watched: Vec<Weak<Ticket>> = [];
+
+shared class Ticket { pub id: int, }
+shared class Waiter { pub id: int, }
+
+#[inline(never)]
+fn double() { score += score; }
+impl Ticket {
+    fn drop() { double(); tickets += 1; }
+}
+impl Waiter {
+    fn drop() { double(); score += 1; waiters += 1; }
+}
+
+#[inline(never)]
+fn make() {
+    let a = new Ticket(37);
+    watched.push(weak(a));
+    let first: Vec<Ticket> = [];
+    let middle: Vec<Waiter> = [];
+    let last: Vec<Ticket> = [];
+    first.push(a);
+    middle.push(new Waiter(19));
+    last.push(a);
+    if last[0].id != 37 { panic "alias"; }
+}
+
+fn main() {
+    make();
+    collect();
+    collect();
+    let live = 0;
+    match upgrade(watched[0]) {
+        Some(t) => { live = t.id; },
+        None => {},
+    }
+    let _ = println(format("%i %i %i %i", tickets, waiters, score, live));
+}

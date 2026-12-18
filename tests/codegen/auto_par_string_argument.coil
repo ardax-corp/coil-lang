@@ -1,0 +1,33 @@
+// A compiler fork reads the same string from several worker heaps.
+// The caller still owns it for the next round and the final read.
+// @output 65536 327680
+use io::sync::print;
+use string::format;
+
+fn count_matches(string s, int round) -> int {
+    let acc = 0;
+    let i = 0;
+    while i < 327680 {
+        if s[i] == s[round] {
+            acc = acc + 1;
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let s = "abcdefghij";
+    let k = 0;
+    while k < 15 {
+        s = s + s;
+        k = k + 1;
+    }
+    let sum = 0;
+    let round = 0;
+    while round < 2 {
+        sum = sum + count_matches(s, round);
+        round = round + 1;
+    }
+    let _ = print(format("%i %i", sum, s.len()));
+}

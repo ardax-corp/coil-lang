@@ -224,6 +224,8 @@ pub enum AttrArgs<'expr> {
     Empty,
     /// `#[derive(Show, Eq)]` — comma-separated identifiers.
     Idents(Vec<&'expr str>),
+    /// A leading identifier followed by named literal options.
+    Named(&'expr str, Vec<(&'expr str, AttrLit<'expr>)>),
     /// `#[ffi(lib = "c", name = "sym")]` — key/value pairs. In a mix with
     /// positional literals (`#[retry(3, times = 2)]`), each positional one
     /// has an empty key, in the order written.
@@ -464,6 +466,14 @@ pub enum Expression<'expr> {
     Defer {
         captures: Vec<&'expr str>,
         borrows: Vec<&'expr str>,
+        body: Output<'expr>,
+    },
+
+    /// `#[memory(Strategy)] region { … }`: a block whose allocations a
+    /// strategy of its own makes (`docs/internals/memory-strategy.md`).
+    /// Without an attribute it uses the program's strategy and is a scope.
+    Region {
+        attrs: Vec<Attribute<'expr>>,
         body: Output<'expr>,
     },
 
@@ -899,6 +909,7 @@ impl Clone for Expression<'_> {
                 borrows: Clone::clone(borrows),
                 body: Clone::clone(body),
             },
+            E::Region { attrs, body } => E::Region { attrs: Clone::clone(attrs), body: Clone::clone(body) },
             E::Assignment(a0, a1) => E::Assignment(Clone::clone(a0), Clone::clone(a1)),
             E::Tuple(a0) => E::Tuple(Clone::clone(a0)),
             E::Dict(a0) => E::Dict(Clone::clone(a0)),
@@ -1271,6 +1282,13 @@ impl<'a> Display for Attribute<'a> {
             AttrArgs::Empty => {}
             AttrArgs::Idents(idents) => {
                 write!(f, "({})", idents.join(", "))?;
+            }
+            AttrArgs::Named(name, pairs) => {
+                write!(f, "({name}")?;
+                for (key, value) in pairs {
+                    write!(f, ", {key} = {}", fmt_attr_lit(value))?;
+                }
+                write!(f, ")")?;
             }
             AttrArgs::KeyValues(kvs) => {
                 let parts: Vec<String> = kvs
@@ -1674,6 +1692,7 @@ impl<'a> Display for Expression<'a> {
                 }
                 write!(f, " {}", body.1)
             }
+            Self::Region { attrs, body } => write!(f, "{}region {}", fmt_attrs(attrs), body.1),
             Self::TestCase { name, body } => {
                 write!(f, "test({}) {{\n{}}}", name.1, body.1)
             }
@@ -2422,7 +2441,7 @@ impl<'expr> Expression<'expr> {
             | E::Tuple(items)
             | E::If(items)
             | E::ComptimeIf(items) => items.iter().for_each(f),
-            E::Defer { body, .. } => f(body),
+            E::Defer { body, .. } | E::Region { body, .. } => f(body),
             E::Dict(fields) => fields.iter().for_each(|field| f(&field.value)),
             E::StaticDecl { ty, init, .. } => {
                 if let Some(ty) = ty {
@@ -2666,7 +2685,7 @@ impl<'expr> Expression<'expr> {
             | E::Tuple(items)
             | E::If(items)
             | E::ComptimeIf(items) => items.iter_mut().for_each(f),
-            E::Defer { body, .. } => f(body),
+            E::Defer { body, .. } | E::Region { body, .. } => f(body),
             E::Dict(fields) => fields.iter_mut().for_each(|field| f(&mut field.value)),
             E::StaticDecl { ty, init, .. } => {
                 if let Some(ty) = ty {
@@ -2916,6 +2935,7 @@ impl Expression<'_> {
             | E::Block(..)
             | E::Program(..)
             | E::Defer { .. }
+            | E::Region { .. }
             | E::Assignment(..)
             | E::Tuple(..)
             | E::Dict(..)

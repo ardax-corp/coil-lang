@@ -7,10 +7,10 @@ use io::close;
 use io::read;
 use io::wait_fd;
 use io::write;
-use io::net::tcp::accept;
 use io::net::tcp::connect;
 use io::net::tcp::listen;
 use io::net::tcp::local_addr;
+use io::sync::accept_wait;
 use string::to_bytes;
 use task::{scope, Scope, sleep};
 
@@ -18,7 +18,8 @@ fn connected_pair() -> Result<(Stream, Stream, Stream), IoError> {
     let listener = listen("127.0.0.1", 0)?;
     let addr = local_addr(listener)?;
     let client = connect("127.0.0.1", addr[1])?;
-    let server = accept(listener)?;
+    // The client can connect before the listener has a pending connection.
+    let server = accept_wait(listener)?;
     return Result::Ok((client, server, listener));
 }
 

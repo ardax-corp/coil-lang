@@ -1,0 +1,45 @@
+use mem::Strategy;
+
+#[memory_strategy(fan_in)]
+class FanIn {
+    pub static minimum: int = 3,
+}
+
+impl Strategy for FanIn {
+    #[no_alloc]
+    pub static fn counts() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn counts_all() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn frees() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn collects() -> bool {
+        return true;
+    }
+
+    #[no_alloc]
+    pub static fn traces() -> bool {
+        return false;
+    }
+}
+
+impl FanIn {
+    // Defer closed groups containing a multiply owned node. A later
+    // collection can reclaim them once the duplicate link goes away.
+    #[no_alloc]
+    pub static fn cycle_keep(int owners, int incoming) -> bool {
+        if owners != incoming {
+            return false;
+        }
+        return incoming >= FanIn::minimum;
+    }
+}

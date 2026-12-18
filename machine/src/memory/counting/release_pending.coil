@@ -1,0 +1,5 @@
+// Bit zero of the existing release_action input. Both facts are fresh
+// for this release, even when the same object has already been queued.
+const UNCLAIMED = CLAIMED ^ 1;
+
+const PENDING = REGISTERED & UNCLAIMED;

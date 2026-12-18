@@ -1,0 +1,24 @@
+// Word payloads around 32 KiB. A snapshot retains the old backing store
+// while the writer appends across the boundary.
+use tests::assert;
+
+fn check_buffer(int count) -> bool {
+    let items: Vec<int> = Vec::with_capacity(count);
+    for i in 0..count {
+        items.push(i);
+    }
+    let saved = items;
+    items[0] = -1;
+    items.push(count);
+    return saved[0] == 0 &&
+           saved[count - 1] == count - 1 &&
+           saved.len() == count &&
+           items[0] == -1 &&
+           items[count] == count;
+}
+
+test("growing an owned buffer leaves its snapshot intact across the pool boundary") {
+    assert!(check_buffer(4095));
+    assert!(check_buffer(4096));
+    assert!(check_buffer(4097));
+}

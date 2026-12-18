@@ -1,0 +1,66 @@
+// @skip memory-arena Checks Counting reclamation.
+// @skip memory-gc Checks Counting reclamation.
+// @output 45 2 12
+use gc::collect;
+use io::sync::print;
+use string::format;
+
+shared class Child {
+    pub value: int,
+}
+
+static let drops: int = 0;
+
+static let total: int = 0;
+
+impl Child {
+    fn drop() {
+        drops += 1;
+        total += self.value;
+    }
+}
+
+shared class Five {
+    pub first: Child,
+    pub x: int,
+    pub other: Child,
+    pub y: int,
+    pub last: Child,
+}
+
+shared class Eight {
+    pub first: Child,
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+    pub f: int,
+    pub last: Child,
+}
+
+#[inline(never)]
+fn make(Child held) -> int {
+    let local = new Child(5);
+    let five: Vec<Five> = [];
+    five.push(new Five(local, 1, held, 2, local));
+    let eight: Vec<Eight> = [];
+    eight.push(new Eight(held, 1, 2, 3, 4, 5, 6, local));
+    return five[0].first.value + five[0].other.value + five[0].last.value + eight[0].first.value +
+           eight[0].last.value + eight[0].f;
+}
+
+#[inline(never)]
+fn retain() -> int {
+    let held = new Child(7);
+    let sum = make(held);
+    collect();
+    return sum + held.value + drops * 3;
+}
+
+fn main() {
+    let sum = retain();
+    collect();
+    collect();
+    let _ = print(format("%i %i %i", sum, drops, total));
+}

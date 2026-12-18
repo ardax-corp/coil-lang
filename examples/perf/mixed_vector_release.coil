@@ -1,0 +1,37 @@
+// Release three adjacent runs. The outer runs have the same owner.
+// Use --fold-calls off to include allocation and release in every batch.
+use io::sync::print;
+use string::format;
+
+#[inline(never)]
+fn batch(string a, string b, int n) -> int {
+    let rows: Vec<string> = Vec::with_capacity(3 * n);
+    let i = 0;
+    while i < n {
+        rows.push(a);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        rows.push(b);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        rows.push(a);
+        i = i + 1;
+    }
+    return rows.len() + rows[0].len() + rows[n].len();
+}
+
+fn main() {
+    let total = 0;
+    let j = 0;
+    while j < 4096 {
+        let a = format("row-%i", j);
+        let b = format("other-%i", j);
+        total += batch(a, b, 1024);
+        j = j + 1;
+    }
+    let _ = print(format("%i", total));
+}

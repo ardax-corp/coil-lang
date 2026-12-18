@@ -1,0 +1,71 @@
+// The tracing collector reads a waiting task's stack (memory strategies,
+// step 6a): a task that waits inside a generator it resumed suspends with
+// it, and both fibers' stacks stay roots until the task runs again. What
+// only the task's frames name survives a collection meanwhile, and the
+// thread that collects scans its own stack, not the task's.
+// @memory gc
+// @needs fibers
+use tests::assert;
+use gc::collect;
+use task::{scope, Scope, Channel};
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+fn take(Channel<int> ch) -> int {
+    return match ch.recv() {
+        Result::Ok(v) => v,
+        Result::Err(_) => -1,
+    };
+}
+
+gen fn waits(Channel<int> ch) -> coroutine<int, unit, int> {
+    let p = new Point(4, 5);
+    yield take(ch) + p.x;
+    return take(ch) + p.y;
+}
+
+#[inline(never)]
+fn litter(int n) -> int {
+    let total = 0;
+    let i = 0;
+    while i < n {
+        let p = new Point(i, i + 1);
+        total = total + p.y - p.x;
+        i += 1;
+    }
+    return total;
+}
+
+test("what a waiting task and its generator name survives a collect") {
+    let ch: Channel<int> = task::channel(1);
+    let total = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) {
+            let q = new Point(30, 40);
+            let g = waits(ch);
+            let a = (resume g).expect_yield();
+            let b = (resume g).expect_return();
+            a * 1000 + b * 10 + q.y - q.x
+        });
+        let made = 0;
+        let r = 0;
+        while r < 3 {
+            task::yield_now();
+            made += litter(2000);
+            collect();
+            r += 1;
+        }
+        let _ = ch.send(2);
+        task::yield_now();
+        made += litter(2000);
+        collect();
+        let _ = ch.send(3);
+        match t.join() {
+            Result::Ok(n) => n + made - 8000,
+            Result::Err(_) => -1,
+        }
+    });
+    assert!(total == Result::Ok(6090));
+}

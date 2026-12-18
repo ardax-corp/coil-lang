@@ -1,0 +1,27 @@
+// Counted fill into a vector growing from one slot of live string aliases.
+// Include release of every copy in the timing. Run with --fold-calls off.
+use io::sync::print;
+use string::format;
+
+#[inline(never)]
+fn batch(string s, int n) -> int {
+    let rows: Vec<string> = Vec::with_capacity(1);
+    rows.push(s);
+    let i = 0;
+    while i < n {
+        rows.push(s);
+        i = i + 1;
+    }
+    return rows.len() + rows[0].len() + rows[n].len();
+}
+
+fn main() {
+    let total = 0;
+    let j = 0;
+    while j < 4096 {
+        let s = format("row-%i", j);
+        total += batch(s, 4096);
+        j += 1;
+    }
+    let _ = print(format("%i", total));
+}

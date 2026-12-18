@@ -1,0 +1,67 @@
+// @skip memory-arena Counting owns this cycle pass.
+// @skip memory-gc Counting owns this cycle pass.
+use gc::collect;
+use tests::assert;
+
+class Link {
+    pub id: int,
+    pub next: Option<Link>,
+    pub again: Option<Link>,
+}
+
+static let saved: Option<Link> = Option::None;
+
+static let drops: int = 0;
+
+impl Link {
+    fn drop() {
+        drops += 1;
+        if self.id == 1 {
+            saved = Option::Some(self);
+        }
+    }
+}
+
+fn ring(int id) -> Link {
+    let a = new Link(id, Option::None, Option::None);
+    let b = new Link(id + 1, Option::Some(a), Option::None);
+    a.next = Option::Some(b);
+    a.again = Option::Some(b);
+    return a;
+}
+
+fn discard() {
+    let _a = ring(1);
+    let _b = ring(10);
+}
+
+fn check_saved() {
+    match saved {
+        Option::Some(a) => {
+            assert!(a.id == 1);
+            match a.again {
+                Option::Some(b) => {
+                    assert!(b.id == 2);
+                },
+                Option::None => {
+                    assert!(false);
+                },
+            }
+        },
+        Option::None => {
+            assert!(false);
+        },
+    }
+}
+
+test("a drop can rescue a cycle with duplicate counted edges") {
+    discard();
+    collect();
+    assert!(drops == 4);
+    check_saved()?;
+    collect();
+    check_saved()?;
+    saved = Option::None;
+    collect();
+    assert!(drops == 4);
+}

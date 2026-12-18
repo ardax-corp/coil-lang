@@ -1,0 +1,113 @@
+// @skip memory-arena about regions of a Counting program; in an Arena program a region is a plain block
+// @skip memory-gc about regions and strategy checks of a Counting program
+// Arena regions in a counting program (memory strategies, step 4c): a
+// `#[memory(Arena)] region { }` makes in chunks of its own the objects
+// nothing reaches once it ends, born immortal, and gives them all back at
+// its `}`. What it hands out (an outer variable it sets, an outer object
+// it stores into) is counted in the heap as anywhere else. An engine that
+// makes every object in the heap (the MIR interpreter) runs the same.
+// `tests/memory_strategy_cli.rs` checks that native code bumps the region's
+// objects into its chunks.
+use tests::assert;
+use gc::heap_bytes;
+
+class Node {
+    pub v: int,
+    pub next: Option<Node>,
+}
+
+fn sum(Option<Node> n) -> int {
+    let s = 0;
+    let cur = n;
+    while let Option::Some(x) = cur {
+        s = s + x.v;
+        cur = x.next;
+    }
+    return s;
+}
+
+fn churn() -> int {
+    let t = 0;
+    #[memory(Arena)]
+    region {
+        let list: Option<Node> = Option::None;
+        for k in 0..2000 {
+            list = Option::Some(new Node(k, list));
+        }
+        t = sum(list);
+    }
+    return t;
+}
+
+test("a region makes and gives back its own objects") {
+    let t = 0;
+    #[memory(Arena)]
+    region {
+        let list: Option<Node> = Option::None;
+        for k in 0..100 {
+            list = Option::Some(new Node(k, list));
+        }
+        t = sum(list);
+    }
+    assert!(t == 4950);
+}
+
+test("what a region hands out outlives it") {
+    let out: Option<Node> = Option::None;
+    #[memory(Arena)]
+    region {
+        let scratch = new Node(7, Option::None);
+        out = Option::Some(new Node(1, Option::Some(scratch)));
+    }
+    // The chunks the region gave back are bumped again.
+    assert!(churn() == 1999000);
+    assert!(sum(out) == 8);
+}
+
+test("an object stored into an outer one is the heap's") {
+    let keep: Vec<Node> = [];
+    #[memory(Arena)]
+    region {
+        let local = new Node(5, Option::None);
+        keep.push(new Node(2, Option::Some(local)));
+        let _ = new Node(3, Option::None);
+    }
+    assert!(churn() == 1999000);
+    assert!(keep.len() == 1 && sum(Option::Some(keep[0])) == 7);
+}
+
+test("a region's objects hold the heap's") {
+    let outer = new Node(40, Option::None);
+    let t = 0;
+    #[memory(Arena)]
+    region {
+        let n = new Node(2, Option::Some(outer));
+        t = sum(Option::Some(n));
+    }
+    assert!(churn() == 1999000);
+    assert!(t == 42 && outer.v == 40);
+}
+
+test("regions nest") {
+    let t = 0;
+    #[memory(Arena)]
+    region {
+        let a = new Node(1, Option::None);
+        #[memory(Arena)]
+        region {
+            let b = new Node(2, Option::Some(a));
+            t = sum(Option::Some(b));
+        }
+        t = t + sum(Option::Some(new Node(10, Option::Some(a))));
+    }
+    assert!(t == 14);
+}
+
+test("a region in a loop gives its chunks back") {
+    let _ = churn();
+    let before = heap_bytes();
+    for _ in 0..200 {
+        assert!(churn() == 1999000);
+    }
+    assert!(heap_bytes() < before + 1048576);
+}

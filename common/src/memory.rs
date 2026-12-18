@@ -1,0 +1,437 @@
+//! The memory strategy a program is compiled for (`--memory`,
+//! `docs/internals/memory-strategy.md`). The compiler reads its capabilities
+//! to decide which ownership events it lowers to code; the runtime reads them
+//! to decide what it keeps and frees. An archive records the strategy, so the
+//! code and the runtime always agree.
+
+/// Per-heap strategy settings. Byte quantities are target independent.
+/// Zero selects the runtime default for each field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(compare(PartialEq))]
+pub struct MemoryOptions {
+    pub capacity: u64,
+    pub gc_threshold: u64,
+    pub growth_factor: u64,
+    pub max_depth: u64,
+}
+
+/// A program's memory strategy. Only the built-in ones for now; the
+/// `mem::Strategy` trait of plan step 2 replaces this with any registered
+/// strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MemoryStrategy {
+    /// Reference counts with compiler elision, reuse in place, early frees
+    /// and the cycle collector (`docs/internals/memory.md`). The default.
+    #[default]
+    Counting,
+    /// Nothing is counted and nothing is freed: an arena that lives as long
+    /// as the program. Copy-on-write falls back to the sticky shared flag.
+    /// `drop` still runs at the end of the owning scope. Experimental.
+    NoFree,
+    /// An arena per heap (plan step 4): objects are bump-allocated and given
+    /// back with their heap. Resource objects (an instance of a class with a
+    /// `drop`, a coroutine, a stream, a handle) keep counts, so a `drop`
+    /// runs when the last counted owner goes (decision 4); every other
+    /// object is born with the immortal count, so no count change touches
+    /// it and copy-on-write keeps the sticky shared flag.
+    Arena,
+    /// A tracing collector (plan step 5): mark from the roots, sweep what
+    /// is left. Resource objects keep counts as under the arena; every
+    /// other object is born with the immortal count and the traced mark
+    /// of its header, which tells the sweep it is the collector's.
+    MarkSweep,
+}
+
+/// Constant results of the sealed Coil Strategy methods. This value is
+/// internal to a build. Existing archives still identify a profile by code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryCapabilities {
+    pub counts: bool,
+    pub counts_all: bool,
+    pub frees: bool,
+    pub collects: bool,
+    pub traces: bool,
+}
+
+impl MemoryCapabilities {
+    pub const fn from_values([counts, counts_all, frees, collects, traces]: [bool; 5]) -> Self {
+        Self { counts, counts_all, frees, collects, traces }
+    }
+
+    pub const fn values(self) -> [bool; 5] {
+        [self.counts, self.counts_all, self.frees, self.collects, self.traces]
+    }
+}
+
+impl MemoryStrategy {
+    /// Every strategy, in the order of their archive codes.
+    pub const ALL: [Self; 4] = [Self::Counting, Self::NoFree, Self::Arena, Self::MarkSweep];
+
+    /// The name `--memory` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Counting => "rc",
+            Self::NoFree => "none",
+            Self::Arena => "arena",
+            Self::MarkSweep => "gc",
+        }
+    }
+
+    /// The name `#[memory(Name)]` on `fn main` gives it.
+    pub fn type_name(self) -> &'static str {
+        match self {
+            Self::Counting => "Counting",
+            Self::NoFree => "NoFree",
+            Self::Arena => "Arena",
+            Self::MarkSweep => "MarkSweep",
+        }
+    }
+
+    /// The strategy `#[memory(Name)]` names.
+    pub fn from_type_name(s: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|m| m.type_name() == s).ok_or_else(|| {
+            let names: Vec<String> = Self::ALL.iter().map(|m| format!("`{}`", m.type_name())).collect();
+            format!("unknown memory strategy `{s}` (expected {})", names.join(" or "))
+        })
+    }
+
+    /// The strategy `--memory NAME` names.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|m| m.name() == s).ok_or_else(|| {
+            let names: Vec<&str> = Self::ALL.iter().map(|m| m.name()).collect();
+            format!("invalid --memory `{s}` (expected {})", names.join("|"))
+        })
+    }
+
+    /// The byte an archive records it as.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Counting => 0,
+            Self::NoFree => 1,
+            Self::Arena => 2,
+            Self::MarkSweep => 3,
+        }
+    }
+
+    /// The strategy an archive's byte records, `None` for one this build
+    /// does not know.
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.code() == code)
+    }
+
+    // Compatibility contract for existing images. Do not derive execution
+    // decisions from these predicates. The compiler checks Coil against
+    // them and passes the evaluated values to lowering and the runtime.
+    /// Owners are counted: the compiler inserts count operations, and an
+    /// object's last owner releases it (runs its `drop`, frees it).
+    pub fn counts(self) -> bool {
+        matches!(self, Self::Counting | Self::Arena | Self::MarkSweep)
+    }
+
+    /// Every object is counted: the compiler reuses a dying object's slot,
+    /// and copy-on-write asks the count whether a shared object has one
+    /// owner left. Under a strategy that counts only some objects, the rest
+    /// are born immortal ([`Self::counts`] without this).
+    pub fn counts_all(self) -> bool {
+        matches!(self, Self::Counting)
+    }
+
+    /// Memory is given back before the program ends: early frees free.
+    pub fn frees(self) -> bool {
+        matches!(self, Self::Counting)
+    }
+
+    /// A collector runs, on allocation pressure and when asked
+    /// (`gc::collect`): the counting strategy's cycle collector, the
+    /// tracing one's mark and sweep.
+    pub fn collects(self) -> bool {
+        matches!(self, Self::Counting | Self::MarkSweep)
+    }
+
+    /// Objects no count change touches are the tracing collector's: born
+    /// with the traced mark of their header, and freed by its sweep.
+    pub fn traces(self) -> bool {
+        matches!(self, Self::MarkSweep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_codes_round_trip() {
+        for m in MemoryStrategy::ALL {
+            assert_eq!(MemoryStrategy::parse(m.name()), Ok(m));
+            assert_eq!(MemoryStrategy::from_code(m.code()), Some(m));
+        }
+        assert!(MemoryStrategy::parse("marksweep").is_err());
+        for m in MemoryStrategy::ALL {
+            assert_eq!(MemoryStrategy::from_type_name(m.type_name()), Ok(m));
+        }
+        assert!(MemoryStrategy::from_type_name("rc").is_err());
+        assert_eq!(MemoryStrategy::from_code(200), None);
+    }
+}
+
+pub mod layout {
+    //! The runtime's object header and heap layout as a strategy written in
+    //! Coil reads it (`docs/internals/memory-strategy.md`, steps 3a, 3d):
+    //! each const names an entry the hooks ask for with
+    //! `mem::raw::layout(which)`, and the doc on it says what the entry's
+    //! value is. The value is the runtime's own (`machine::layout_value`),
+    //! which native code writes in as a constant when it compiles the hook,
+    //! so an archive compiled by one build runs on another's layout.
+
+    /// Byte offset of an object header's 32-bit count.
+    pub const HEADER_COUNT: i64 = 0;
+    /// Byte offset of an object header's flag byte.
+    pub const HEADER_FLAGS: i64 = 1;
+    /// The flag of an object another thread's heap may name.
+    pub const FLAG_XHEAP: i64 = 2;
+    /// The count of an object no count change touches.
+    pub const COUNT_IMMORTAL: i64 = 3;
+    /// Byte offset in a heap of its slab span's first address.
+    pub const HEAP_SLAB_LO: i64 = 4;
+    /// Byte offset in a heap of its slab span's end.
+    pub const HEAP_SLAB_HI: i64 = 5;
+    /// Byte offset in a heap of the pointer to the span it published to
+    /// other threads (`[lo, hi)`).
+    pub const HEAP_PUBLISHED_SPAN: i64 = 6;
+    /// Byte offsets in a heap's allocation counters
+    /// (`mem::counting::counters()`): the gate (non-zero while a young
+    /// object may be bumped inline), the bit words of the types with a
+    /// `drop` and their count, the bytes and the objects allocated.
+    pub const COUNTS_GATE: i64 = 7;
+    pub const COUNTS_FIN_WORDS: i64 = 8;
+    pub const COUNTS_FIN_LEN: i64 = 9;
+    pub const COUNTS_ALLOC_BYTES: i64 = 10;
+    pub const COUNTS_LIVE: i64 = 11;
+    /// Byte offsets in a nursery cursor (`mem::counting::bumps()`, one per
+    /// young size class): the next free byte, the chunk's end, the list of
+    /// slots freed early; the size of one; and where a freed slot links
+    /// the next.
+    pub const BUMP_NEXT: i64 = 12;
+    pub const BUMP_END: i64 = 13;
+    pub const BUMP_FREE: i64 = 14;
+    pub const BUMP_BYTES: i64 = 15;
+    pub const BUMP_FREE_LINK: i64 = 16;
+    /// Byte offset in a heap of the pointer to its open region's cursors
+    /// (one per young size class, laid out as the nursery's): what a
+    /// region's code bumps (step 4c).
+    pub const HEAP_REGION_BUMPS: i64 = 17;
+    /// Byte offsets in a heap of its free gate (non-zero while a last
+    /// owner may be freed in place) and of the flag a free sets
+    /// (`docs/internals/memory-in-coil.md`, step 8).
+    pub const HEAP_FREE_GATE: i64 = 18;
+    pub const HEAP_FREED_EARLY: i64 = 19;
+    /// The bits of an object's header word a freed slot keeps.
+    pub const HEADER_KEEP: i64 = 20;
+    /// A header word's bits a free in place reads (the kind, the flags of
+    /// a weak target and of a shared object, the young generation) and
+    /// their value for a young string no weak handle names.
+    pub const STRING_HEADER_MASK: i64 = 21;
+    pub const STRING_HEADER_WANT: i64 = 22;
+    /// A young string: its nursery class, the bytes the heap counts for it,
+    /// the byte offset and values of its storage's tag (inline bytes or a
+    /// view of a shared buffer), and a view's buffer pointer, the bytes it
+    /// counts and the offset of the buffer's reference count.
+    pub const STRING_CLASS: i64 = 23;
+    pub const STRING_SIZE: i64 = 24;
+    pub const STRING_TAG_AT: i64 = 25;
+    pub const STRING_INLINE_TAG: i64 = 26;
+    pub const STRING_SHARED_TAG: i64 = 27;
+    pub const STRING_BUF_AT: i64 = 28;
+    pub const STRING_ACCOUNTED_AT: i64 = 29;
+    pub const STRING_REFS_AT: i64 = 30;
+    /// [`STRING_HEADER_MASK`]'s bits of a young enum no weak handle names.
+    pub const ENUM_HEADER_WANT: i64 = 31;
+    /// Byte offset of an enum's type (non-zero for a type with a `drop`).
+    pub const ENUM_TYPE_ID_AT: i64 = 32;
+    /// A product object's store (an enum's payload, an instance's
+    /// fields): the offset and inline value of its tag, the offsets of
+    /// its slot count, its packed word kinds and its first slot.
+    pub const STORE_TAG_AT: i64 = 33;
+    pub const STORE_INLINE_TAG: i64 = 34;
+    pub const STORE_LEN_AT: i64 = 35;
+    pub const STORE_KINDS_AT: i64 = 36;
+    pub const STORE_SLOTS_AT: i64 = 37;
+    /// A young enum with an inline payload: its nursery class and the
+    /// bytes the heap counts for it.
+    pub const ENUM_CLASS: i64 = 38;
+    pub const ENUM_SIZE: i64 = 39;
+    /// A plain young instance's header word under [`STRING_HEADER_MASK`].
+    pub const INSTANCE_HEADER_WANT: i64 = 40;
+    /// Offset of an instance's class `type_id` (`u32`).
+    pub const INSTANCE_TYPE_ID_AT: i64 = 41;
+    /// Nursery class index of an instance whose fields are inline.
+    pub const INSTANCE_CLASS: i64 = 42;
+    /// Bytes the heap accounts for such an instance.
+    pub const INSTANCE_SIZE: i64 = 43;
+    /// Offset in the heap of the address of its plain class table: per
+    /// type index (`common::type_kinds_index`), the packed word kinds of a
+    /// class whose fields' kinds are all known and that has no `drop`,
+    /// else `0` (`u32` each).
+    pub const HEAP_CLASS_PLAIN: i64 = 44;
+    /// Offset in the heap of that table's length.
+    pub const HEAP_CLASS_PLAIN_LEN: i64 = 45;
+    /// `common::RECORD_TYPE_ID_BASE`.
+    pub const RECORD_TYPE_BASE: i64 = 46;
+    /// `common::RECORD_TYPE_ID_END`.
+    pub const RECORD_TYPE_END: i64 = 47;
+    /// Byte offsets in a nursery cursor of the heads of its class's lists
+    /// of chunks in use (the current one first) and of spare chunks: chunk
+    /// records, linked through [`CHUNK_LINK`], `0` when empty (step 9a).
+    pub const BUMP_USED: i64 = 48;
+    pub const BUMP_SPARE: i64 = 49;
+    /// Byte offsets in a chunk's record (in its slab's table): the chunk's
+    /// address, the next record of the list it is on, and (`u32`s, from
+    /// the chunk's start) its first slot and the end of its last slot.
+    pub const CHUNK_PTR: i64 = 50;
+    pub const CHUNK_LINK: i64 = 51;
+    pub const CHUNK_FIRST: i64 = 52;
+    pub const CHUNK_END: i64 = 53;
+    /// Table offsets and chunk record layout for mem_slab.
+    pub const TABLE_SEGS: i64 = 54;
+    pub const TABLE_LEN: i64 = 55;
+    pub const TABLE_LO: i64 = 56;
+    pub const TABLE_HI: i64 = 57;
+    pub const TABLE_ROOT: i64 = 58;
+    pub const CHUNK_BYTES: i64 = 59;
+    pub const CHUNK_INDEX: i64 = 60;
+    pub const CHUNK_SLOT_SIZE: i64 = 61;
+    /// Parallel to HEAP_CLASS_PLAIN with the same length. Each u32 has
+    /// the trailing field count above 16 packed kind bits, or zero to defer.
+    pub const HEAP_CLASS_WIDE: i64 = 62;
+    /// Spill discriminant and object-relative offsets of the two-word
+    /// storage descriptor, capacity and packed kinds on native hosts.
+    pub const STORE_SPILL_TAG: i64 = 63;
+    pub const STORE_SPILL_PTR_AT: i64 = 64;
+    pub const STORE_SPILL_LEN_AT: i64 = 65;
+    pub const STORE_SPILL_CAP_AT: i64 = 66;
+    pub const STORE_SPILL_KINDS_AT: i64 = 67;
+    pub const WIDE_TAIL_AT: i64 = 68;
+    pub const WIDE_CLASS: i64 = 69;
+    pub const WIDE_SIZE: i64 = 70;
+    /// Extra header flags that rule out a trailing release.
+    pub const WIDE_EXCLUDED_FLAGS: i64 = 71;
+    /// The number of entries.
+    pub const ENTRIES: i64 = 72;
+
+    /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
+    pub const NAMES: [&str; ENTRIES as usize] = [
+        "HEADER_COUNT",
+        "HEADER_FLAGS",
+        "FLAG_XHEAP",
+        "COUNT_IMMORTAL",
+        "HEAP_SLAB_LO",
+        "HEAP_SLAB_HI",
+        "HEAP_PUBLISHED_SPAN",
+        "COUNTS_GATE",
+        "COUNTS_FIN_WORDS",
+        "COUNTS_FIN_LEN",
+        "COUNTS_ALLOC_BYTES",
+        "COUNTS_LIVE",
+        "BUMP_NEXT",
+        "BUMP_END",
+        "BUMP_FREE",
+        "BUMP_BYTES",
+        "BUMP_FREE_LINK",
+        "HEAP_REGION_BUMPS",
+        "HEAP_FREE_GATE",
+        "HEAP_FREED_EARLY",
+        "HEADER_KEEP",
+        "STRING_HEADER_MASK",
+        "STRING_HEADER_WANT",
+        "STRING_CLASS",
+        "STRING_SIZE",
+        "STRING_TAG_AT",
+        "STRING_INLINE_TAG",
+        "STRING_SHARED_TAG",
+        "STRING_BUF_AT",
+        "STRING_ACCOUNTED_AT",
+        "STRING_REFS_AT",
+        "ENUM_HEADER_WANT",
+        "ENUM_TYPE_ID_AT",
+        "STORE_TAG_AT",
+        "STORE_INLINE_TAG",
+        "STORE_LEN_AT",
+        "STORE_KINDS_AT",
+        "STORE_SLOTS_AT",
+        "ENUM_CLASS",
+        "ENUM_SIZE",
+        "INSTANCE_HEADER_WANT",
+        "INSTANCE_TYPE_ID_AT",
+        "INSTANCE_CLASS",
+        "INSTANCE_SIZE",
+        "HEAP_CLASS_PLAIN",
+        "HEAP_CLASS_PLAIN_LEN",
+        "RECORD_TYPE_BASE",
+        "RECORD_TYPE_END",
+        "BUMP_USED",
+        "BUMP_SPARE",
+        "CHUNK_PTR",
+        "CHUNK_LINK",
+        "CHUNK_FIRST",
+        "CHUNK_END",
+        "TABLE_SEGS",
+        "TABLE_LEN",
+        "TABLE_LO",
+        "TABLE_HI",
+        "TABLE_ROOT",
+        "CHUNK_BYTES",
+        "CHUNK_INDEX",
+        "CHUNK_SLOT_SIZE",
+        "HEAP_CLASS_WIDE",
+        "STORE_SPILL_TAG",
+        "STORE_SPILL_PTR_AT",
+        "STORE_SPILL_LEN_AT",
+        "STORE_SPILL_CAP_AT",
+        "STORE_SPILL_KINDS_AT",
+        "WIDE_TAIL_AT",
+        "WIDE_CLASS",
+        "WIDE_SIZE",
+        "WIDE_EXCLUDED_FLAGS",
+    ];
+}
+
+/// Slab entry order is part of the strategy ABI. Keep the nursery refill
+/// first (its context is the heap). Later entries may take page services.
+/// Append only so older archives keep their entry ids.
+#[macro_export]
+macro_rules! slab_entries {
+    ($consumer:ident) => {
+        $consumer! {
+            add_chunk, chunk_of, old_class, alloc_old, free, carve,
+            stock, absorb, scan, release_pages, region_switch, spare,
+            region_refill, span, next_slot, heap_id, publish, enqueue, drain,
+            alloc_bytes, realloc_bytes, free_bytes, cycle_pass, cycle_seeds, root_slots, stack_words, cycle_drops, free_young, take_young, unlink_chunk, trace_pass, owned_slots, discover_roots, cleanup_step, release_action, release_edges,
+            cycle_incoming, cycle_keep, release_due, cleanup_due, cycle_walk, cycle_cursor
+        }
+    };
+}
+
+/// Coil entries the runtime only ever runs from its build-time object
+/// (`machine/build.rs`): trusted host-side policy no strategy overrides
+/// and no program or archive carries, so they cost a program nothing and
+/// are not part of the archive format.
+pub const BOOTSTRAP_HOOKS: [&str; 8] = [
+    "mem_slab::root_set",
+    "mem_slab::next_threshold",
+    "mem_slab::count_free_slots",
+    "mem_slab::filter_free_slots",
+    "mem_slab::prune_nursery_chunks",
+    "mem_slab::refill_candidate",
+    "mem_slab::stock_limits",
+    "mem_slab::stock_budget",
+];
+
+macro_rules! slab_names {
+    ($($name:ident),*) => {
+        pub const SLAB_HOOKS: [&str; 1 + [$(stringify!($name)),*].len()] =
+            ["mem_slab::refill", $(concat!("mem_slab::", stringify!($name))),*];
+        pub const SLAB_SYMBOLS: [&str; SLAB_HOOKS.len()] =
+            ["coil_strategy_refill", $(concat!("coil_strategy_", stringify!($name))),*];
+    };
+}
+slab_entries!(slab_names);

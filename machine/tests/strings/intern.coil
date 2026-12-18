@@ -1,0 +1,25 @@
+use env::args;
+use io::sync::println;
+
+fn arguments() -> Vec<string> {
+    return match args() {
+        Result::Ok(a) => a,
+        Result::Err(_) => Vec::new(),
+    };
+}
+
+fn main() {
+    let first = arguments();
+    let second = arguments();
+    if first.len() < 3 || second.len() != first.len() {
+        let _ = println("expected two equal arguments");
+        return;
+    }
+    let i = first.len() - 1;
+    let original = first[i];
+    let extended = original + "✓";
+    if original == first[i - 1] && original == second[i] {
+        let _ = println(extended);
+        let _ = println(second[i - 1]);
+    }
+}

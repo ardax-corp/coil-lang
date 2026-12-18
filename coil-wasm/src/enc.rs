@@ -210,6 +210,10 @@ impl Code {
     pub fn raw(&mut self, op: u8) -> &mut Self {
         self.op(op)
     }
+    /// Size of memory 0 in 64 KiB pages.
+    pub fn memory_size(&mut self) -> &mut Self {
+        self.op(0x3f).op(0)
+    }
     /// `memory.copy` in memory 0: `(dest, src, bytes)`.
     pub fn memory_copy(&mut self) -> &mut Self {
         self.fc(10);
@@ -294,6 +298,7 @@ pub const I32_AND: u8 = 0x71;
 pub const I32_OR: u8 = 0x72;
 pub const I32_MUL: u8 = 0x6c;
 pub const I32_SHL: u8 = 0x74;
+pub const I32_SHR_U: u8 = 0x76;
 pub const I64_EQ: u8 = 0x51;
 pub const I64_NE: u8 = 0x52;
 pub const I64_LT_S: u8 = 0x53;

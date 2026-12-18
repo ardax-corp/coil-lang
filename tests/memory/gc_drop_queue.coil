@@ -1,3 +1,5 @@
+// @skip memory-arena the cycle collector runs only in a Counting program
+// @skip memory-gc the cycle collector runs only in a Counting program
 // Finalizers: unreachable objects that reference each other are all
 // finalized by one collection, each once; a generic class's `drop` runs too.
 // A panic in a `drop` aborts the program: tests/drop_panic_abort_cli.rs.

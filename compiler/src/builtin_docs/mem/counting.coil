@@ -1,0 +1,35 @@
+// Doc stubs for the builtin `mem::counting` module (hover docs; never
+// compiled).
+//
+// The slow paths of the counting strategy (`mem::rc`, the default): its
+// inline hooks count an object's owners in its header and call these only
+// for what they cannot do in place (docs/internals/memory-strategy.md,
+// step 3). A module that names `mem::counting` needs `--allow-memory`.
+
+/// Count an owner of `word`, an object another heap may name, atomically:
+/// `dec` 0 gains one, 1 loses one, and a last owner goes back to the heap
+/// that made the object.
+fn count_shared(int word, int dec) {}
+
+/// Release `word`, whose last owner this was: its words lose their owner
+/// and its slot is freed. A `drop` it owes runs at the next safepoint.
+fn release_last(int word) {}
+
+/// The runtime's release of `word`'s object, for what a strategy's own
+/// release does not free in place: `typed` 0 loses an owner of any word,
+/// 1 takes the last owner of an object word whose count read 1.
+fn release_word(int word, int typed) {}
+
+/// Release the young enum `word` names, whose last owner let go, and each
+/// enum its words held the last owner of: the strategy's own tree release
+/// under native code, the runtime's elsewhere.
+fn release_tree(int word) {}
+
+/// The address of the running heap's allocation counters (its gate for
+/// inline allocation, the bytes and objects it holds), `0` where no heap
+/// runs Coil code.
+fn counters() -> int {}
+
+/// The address of the running heap's nursery cursors: per young size
+/// class, the next free byte, the chunk's end and a list of freed slots.
+fn bumps() -> int {}

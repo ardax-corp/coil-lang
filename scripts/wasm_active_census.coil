@@ -1,0 +1,57 @@
+use gc::{collect, set_auto_collect, weak, upgrade, Weak};
+use io::sync::println;
+use string::format;
+
+shared class Item {
+    pub n: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+}
+
+#[inline(never)]
+fn expired(int n) -> Weak<Item> {
+    let item = new Item(n, 2, 3, 4, 5);
+    return weak(item);
+}
+
+#[inline(never)]
+fn read(Weak<Item> w) -> int {
+    return match upgrade(w) {
+        Some(v) => v.n,
+        None => 0,
+    };
+}
+
+static let saved: Option<Item> = None;
+
+#[inline(never)]
+fn group(int depth) -> int {
+    let owner = new Item(100 + depth, 2, 3, 4, 5);
+    let live = weak(owner);
+    let sum = 0;
+    if depth > 0 {
+        sum = group(depth - 1);
+    } else {
+        let a = expired(21);
+        let b = expired(22);
+        let i = 0;
+        while i < 500 {
+            saved = Some(new Item(i, 2, 3, 4, 5));
+            i += 1;
+        }
+        let _ = set_auto_collect(false);
+        let c = expired(23);
+        let d = expired(24);
+        let _ = println(format("%i %i", read(a), read(b)));
+        collect();
+        let _ = println(format("%i %i", read(c), read(d)));
+    }
+    return sum + owner.n + read(live);
+}
+
+#[allocator(MarkSweep, gc_threshold = 8192)]
+fn main() {
+    let _ = println(format("%i", group(12)));
+}

@@ -1,0 +1,42 @@
+// Exercise a channel wake by close, followed by generator close on break.
+use tests::assert;
+use task::{scope, Scope, Channel};
+use gc::collect;
+
+static let closed_count: int = 0;
+
+gen fn receive(Channel<int> ch) {
+    defer {
+        closed_count += 1;
+    }
+    let got = match ch.recv() {
+        Result::Ok(n) => n,
+        Result::Err(_) => 41,
+    };
+    yield got;
+    return 0;
+}
+
+test("closing a channel wakes the task and break closes its generator once") {
+    let ch: Channel<int> = task::channel(1);
+    let result = scope(fn (Scope s) use (ch) {
+        let t = s.spawn(fn () use (ch) {
+            let value = 0;
+            for n in receive(ch) {
+                value = n;
+                break;
+            }
+            value
+        });
+        task::yield_now();
+        collect();
+        ch.close();
+        collect();
+        match t.join() {
+            Result::Ok(n) => n,
+            Result::Err(_) => -1,
+        }
+    });
+    assert!(result == Result::Ok(41));
+    assert!(closed_count == 1);
+}

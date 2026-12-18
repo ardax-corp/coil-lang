@@ -1,0 +1,77 @@
+// @skip memory-arena Regions can defer finalizers.
+// @skip memory-gc Conservative roots can defer finalizers.
+use collections::map::HashMap;
+use gc::collect;
+use tests::assert;
+
+static let calls: int = 0;
+
+class Key {
+    pub code: int,
+    pub serial: int,
+}
+
+impl Eq for Key {
+    pub fn eq(Key a, Key b) -> bool {
+        calls = calls * 10 + a.serial;
+        return a.code == b.code;
+    }
+
+    pub fn ne(Key a, Key b) -> bool {
+        return !a.eq(b);
+    }
+}
+
+impl Hash for Key {
+    pub fn hash(Key k) -> int {
+        return 1;
+    }
+}
+
+class Item {
+    pub id: int,
+}
+
+enum Entry {
+    Plain(int),
+    Held(Item),
+}
+
+static let drops: int = 0;
+
+impl Item {
+    fn drop() {
+        drops = drops * 10 + self.id;
+    }
+}
+
+#[inline(never)]
+fn replace() -> HashMap<Key, Entry> {
+    let m: HashMap<Key, Entry> = HashMap::with_capacity(16);
+    m.insert(new Key(42, 1), Entry::Held(new Item(1)));
+    m.insert(new Key(73, 2), Entry::Plain(7));
+    m.insert(new Key(42, 3), Entry::Plain(5));
+    m.insert(new Key(73, 4), Entry::Held(new Item(2)));
+    return m;
+}
+
+#[inline(never)]
+fn live() -> int {
+    let m = replace();
+    collect();
+    let second = match m.vals[1] {
+        Entry::Plain(n) => n,
+        Entry::Held(item) => item.id,
+    };
+    return drops * 10000 + m.len() * 1000 + m.keys[0].serial * 100 + m.keys[1].serial * 10 + second;
+}
+
+test("custom equality keeps the stored key and retires only the displaced tagged value") {
+    calls = 0;
+    drops = 0;
+    let seen = live();
+    collect();
+    assert!(calls == 1112);
+    assert!(seen == 12122);
+    assert!(drops == 12);
+}

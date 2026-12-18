@@ -232,7 +232,7 @@ fn visit_children<'n, 's>(node: &'n Output<'s>, visit: &mut dyn FnMut(&'n Output
         | Expression::Positive(e)
         | Expression::Adjust { target: e, .. }
         | Expression::Member(e) => visit(e),
-        Expression::Defer { body, .. } => visit(body),
+        Expression::Defer { body, .. } | Expression::Region { body, .. } => visit(body),
 
         Expression::CompoundAssign(name, _, value) => {
             visit(name);

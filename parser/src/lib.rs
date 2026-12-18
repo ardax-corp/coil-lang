@@ -2014,6 +2014,22 @@ impl<'pratt> Pratt<'pratt> {
             .map_with(|(target, arg), e| (e.span(), Box::new(Expression::Resume(target, arg))))
     }
 
+    /// `region { … }`, with attributes before it (`#[memory(Arena)]`).
+    fn region<
+        T: Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>>
+            + Clone
+            + 'pratt,
+    >(
+        &self,
+        stmt: T,
+    ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
+    {
+        self.attr_list()
+            .then_ignore(keyword!("region"))
+            .then(self.block(stmt))
+            .map_with(|(attrs, body), e| (e.span(), Box::new(Expression::Region { attrs, body })))
+    }
+
     /// `defer { … }` or `defer use (a, b) { … }`.
     ///
     /// Optional `use (id, …)` after `defer` lists explicit captures from the
@@ -2498,6 +2514,7 @@ impl<'pratt> Pratt<'pratt> {
             // `defer { … }` before `expr_statement` so `defer` is not
             // parsed as a bare identifier call / expression.
             self.defer(stmt.clone()),
+            self.region(stmt.clone()),
             // A `match` at statement start ends at its `}` like `if`, so
             // it needs no `;`. `.` / `?` continue an expression
             // (`match x { … }.len();`) and `match … {};` is an ordinary
@@ -3380,8 +3397,9 @@ impl<'pratt> Pratt<'pratt> {
                 .ignore_then(self.string_lit_body())
                 .then_ignore(just('"'))
                 .map(AttrLit::String),
-            int_literal_i64(false).map(AttrLit::Int),
+            // Try the longer form before its integer prefix.
             attr_float,
+            int_literal_i64(false).map(AttrLit::Int),
             keyword!("true").to(AttrLit::Bool(true)),
             keyword!("false").to(AttrLit::Bool(false)),
         ));
@@ -3391,7 +3409,7 @@ impl<'pratt> Pratt<'pratt> {
         // Literals in order and/or `key = lit` pairs. All named: `KeyValues`;
         // none named: `Positional` (one string: `String`); a mix keeps the
         // order as `KeyValues` with an empty key for each positional one.
-        let attr_item = choice((attr_kv, attr_lit.clone().map(|v| ("", v))));
+        let attr_item = choice((attr_kv.clone(), attr_lit.clone().map(|v| ("", v))));
         let attr_items = attr_item
             .padded_by(trivia())
             .separated_by(op!(','))
@@ -3408,8 +3426,12 @@ impl<'pratt> Pratt<'pratt> {
                 }
             });
 
+        let named = text::ident().padded_by(trivia()).then_ignore(op!(','))
+            .then(attr_kv.padded_by(trivia()).separated_by(op!(',')).at_least(1).collect::<Vec<_>>())
+            .map(|(name, pairs)| AttrArgs::Named(name, pairs));
         let attr_args = choice((
             attr_items,
+            named,
             text::ident()
                 .padded_by(trivia())
                 .separated_by(op!(','))

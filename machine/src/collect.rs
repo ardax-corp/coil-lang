@@ -1,7 +1,7 @@
 //! The collector's root walk. A host (the native driver, or the MIR
 //! interpreter) reports the roots it holds itself; the [`Runtime`] adds its own (statics, the
 //! scheduler's tasks, FFI handles and arguments). The cycle collector
-//! reads them ([`collect_cycles`]); counts free everything else.
+//! reads them ([`crate::memory::counting::collector`]); counts free everything else.
 //!
 //! Frames are no roots: every word a frame uses is owned by a count, its
 //! own or a holder's that outlives the use, so trial deletion sees it as
@@ -37,6 +37,21 @@ pub(crate) struct HostRoot(pub(crate) u64, pub(crate) RootKind);
 pub(crate) trait GcHost {
     fn rt(&self) -> &Runtime;
     fn rt_mut(&mut self) -> &mut Runtime;
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn wasi_words(&self, _pressure: bool) -> Option<Vec<u64>> { None }
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn accepts_sync(&self, _ty: u32, _fields: usize) -> bool {
+        false
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn finish_sync(&mut self, _due: &[u64]) {
+        unreachable!()
+    }
+
+    /// Opaque hosts cannot certify suspended execution.
+    fn parked_words(&self, _: &mut Vec<u64>) -> Result<usize, &'static str> {
+        Err("parked-frames")
+    }
     /// Every root the host holds besides the Runtime's.
     fn host_roots(&self, visit: &mut dyn FnMut(HostRoot));
     /// Run what an unreachable object owes: its `drop` at `pc`, or the
@@ -48,26 +63,41 @@ pub(crate) trait GcHost {
 }
 
 impl Runtime {
+    fn root_slots(&self, words: &[Value], kinds: &[u8], mut visit: impl FnMut(usize)) {
+        if words.is_empty() {
+            return;
+        }
+        let select = self.heap.slab_code().and_then(|code| code.strategy().root_slots)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::root_slots));
+        let mut indices = vec![0u64; words.len()];
+        let span = [words.as_ptr() as u64, kinds.as_ptr() as u64, kinds.len() as u64, indices.as_mut_ptr() as u64];
+        // SAFETY: Value is a transparent word. The hook checks the kind
+        // array's separate bound and writes at most one index per word.
+        let n = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, words.len() as u64) };
+        for &i in &indices[..n as usize] {
+            visit(i as usize);
+        }
+    }
+
     /// Static slots by their compile-time word kind (archive minor 29): a
     /// scalar static is no root, a pointer static is a precise root (a
     /// moving collector rewrites it), anything else stays ambiguous.
     pub(crate) fn for_each_static_root(&self, visit: &mut dyn FnMut(usize, u64, RootKind)) {
         let heap = &self.heap;
         let kinds = STATIC_KINDS.with_borrow(Arc::clone);
-        for (i, v) in self.statics.iter().enumerate() {
+        self.root_slots(&self.statics, &kinds, |i| {
             let kind = match kinds.get(i).copied().unwrap_or(common::WORD_UNKNOWN) {
-                common::WORD_SCALAR => continue,
                 common::WORD_POINTER => RootKind::Precise,
                 _ => RootKind::Ambiguous,
             };
-            let addr = v.heap_addr();
+            let addr = self.statics[i].heap_addr();
             let live = addr != 0 && heap.find_object_by_addr(addr).is_some();
             #[cfg(feature = "rc-check")]
             assert!(addr == 0 || live || kind != RootKind::Precise, "rc-check: pointer static {i} holds a non-object");
             if live {
                 visit(i, addr, kind);
             }
-        }
+        });
     }
 
     /// The Runtime's roots outside the statics and native frames. None can
@@ -89,12 +119,12 @@ impl Runtime {
             visit(addr, RootKind::Pinned);
         }
         // In-flight FFI arguments: C may hold pointers into them.
-        for &v in &self.ffi_arg_roots {
-            let addr = v.heap_addr();
+        self.root_slots(&self.ffi_arg_roots, &[], |i| {
+            let addr = self.ffi_arg_roots[i].heap_addr();
             if addr != 0 && self.heap.find_object_by_addr(addr).is_some() {
                 visit(addr, RootKind::Pinned);
             }
-        }
+        });
     }
 
     /// Every Runtime root that resolves to a live object.
@@ -102,7 +132,7 @@ impl Runtime {
         self.for_each_static_root(&mut |_, addr, kind| visit(addr, kind));
         self.for_each_handle_root(visit);
         // Released at count zero, their `drop` still to run.
-        for &addr in &self.heap.rc_due {
+        for &addr in &self.heap.counting.due {
             visit(addr, RootKind::Ambiguous);
         }
     }
@@ -123,17 +153,6 @@ impl Runtime {
         self.finalizer_by_type.get(&type_id).copied()
     }
 
-    /// What `obj` still owes: its `drop` pc, or a close for a generator.
-    pub(crate) fn pending_cleanup(&self, obj: crate::memory::Object) -> Option<Option<u32>> {
-        match obj {
-            crate::memory::Object::Coroutine(gc) => {
-                let c = gc.as_ref();
-                (c.closeable && c.state == crate::memory::CoroState::Suspended).then_some(None)
-            }
-            _ => self.pending_finalizer(obj).map(Some),
-        }
-    }
-
     /// Mark the finalizer of `v` as run; `false` when it ran already.
     pub(crate) fn claim_finalizer(&self, v: Value) -> bool {
         use crate::memory::Object;
@@ -146,6 +165,87 @@ impl Runtime {
         }
     }
 
+}
+
+pub(crate) enum CleanupStep {
+    Retain(usize),
+    Enter,
+    Invoke(usize),
+    Leave,
+    Release(usize),
+}
+
+/// Keep the program alive across callbacks. A nested collection gets
+/// its own cursor, independent of the caller's progress.
+pub(crate) fn cleanup_steps(rt: &Runtime, owners: usize, callbacks: usize) -> impl Iterator<Item = CleanupStep> + use<> {
+    assert_ne!(owners, 0);
+    let code = rt.heap.slab_code().cloned();
+    let mut state = [1u64, 0, owners as u64];
+    std::iter::from_fn(move || {
+        let step = code.as_ref().and_then(|code| code.strategy().cleanup_step)
+            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cleanup_step));
+        // SAFETY: the three-word cursor stays private to this iterator.
+        let op = unsafe { step.call(std::ptr::null(), state.as_mut_ptr() as u64, callbacks as u64) };
+        let index = || state[1] as usize - 1;
+        Some(match op {
+            0 => return None,
+            1 => CleanupStep::Retain(index()),
+            2 => CleanupStep::Enter,
+            3 => CleanupStep::Invoke(index()),
+            4 => CleanupStep::Leave,
+            5 => CleanupStep::Release(index()),
+            _ => unreachable!("invalid cleanup operation"),
+        })
+    })
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+fn exact_cursor(rt: &Runtime, n: usize) -> bool {
+    use CleanupStep::*;
+    let mut cursor = cleanup_steps(rt, n, n);
+    (0..n).all(|j| matches!(cursor.next(),Some(Retain(i)) if i==j))
+        && matches!(cursor.next(), Some(Enter))
+        && (0..n).all(|j| matches!(cursor.next(),Some(Invoke(i)) if i==j))
+        && matches!(cursor.next(), Some(Leave))
+        && (0..n).all(|j| matches!(cursor.next(),Some(Release(i)) if i==j))
+        && cursor.next().is_none()
+}
+
+/// Execute one Coil cleanup batch. Cycles have a precomputed list of
+/// callbacks and cannot re-enter collection. At zero count, look up each
+/// callback just before invoking it since an earlier drop can claim it.
+pub(crate) fn run_cleanup<H: GcHost + ?Sized>(h: &mut H, owners: &[u64], cycle: Option<&[[u64; 2]]>) {
+    if owners.is_empty() {
+        return;
+    }
+    use CleanupStep::*;
+    let callbacks = cycle.map_or(owners.len(), <[_]>::len);
+    let was = h.rt().gc_in_progress;
+    let base = h.rt().ffi_arg_roots.len();
+    for op in cleanup_steps(h.rt(), owners.len(), callbacks) {
+        match op {
+            Retain(i) => h.rt().heap.rc_retain(Value::from(owners[i])),
+            Enter if cycle.is_some() => h.rt_mut().gc_in_progress = true,
+            Enter => h.rt_mut().ffi_arg_roots.extend(owners.iter().copied().map(Value::from)),
+            Invoke(i) => {
+                if let Some(drops) = cycle {
+                    let [addr, action] = drops[i];
+                    h.run_pending(Value::from(addr), action.checked_sub(2).map(|pc| pc as u32));
+                } else {
+                    let addr = owners[i];
+                    let Some(obj) = h.rt().heap.find_object_by_addr(addr) else { continue };
+                    if let crate::memory::Object::Coroutine(_) = obj {
+                        h.run_pending(Value::from(addr), None);
+                    } else if let Some(pc) = h.rt().pending_finalizer(obj) {
+                        h.run_pending(Value::from(addr), Some(pc));
+                    }
+                }
+            }
+            Leave if cycle.is_some() => h.rt_mut().gc_in_progress = was,
+            Leave => h.rt_mut().ffi_arg_roots.truncate(base),
+            Release(i) => { h.rt_mut().heap.rc_drop(Value::from(owners[i])); }
+        }
+    }
 }
 
 /// Every root of `h` that resolves to a live heap object (the host's, then
@@ -161,6 +261,117 @@ pub(crate) fn for_each_root<H: GcHost + ?Sized>(h: &H, visit: &mut dyn FnMut(u64
     h.rt().for_each_root(visit);
 }
 
+/// The program's strategy's collector (memory strategies step 3e): the
+/// counting strategy's cycle collector ([`crate::memory::counting::collector`]),
+/// the tracing one's mark and sweep ([`trace`]); a strategy that collects
+/// nothing has none.
+fn strategy_collect<H: GcHost + ?Sized>(h: &mut H, pressure: bool) {
+    let policy = crate::memory::capabilities(h.rt().heap.memory());
+    if !policy.collects {
+        return;
+    }
+    if policy.traces {
+        trace(h, pressure);
+    } else {
+        crate::memory::counting::collector::collect(h);
+    }
+}
+
+/// The `MarkSweep` collection (step 5): mark from the runtime's roots and
+/// every word the program's code may hold ([`crate::conservative`]), sweep
+/// the traced objects left unmarked, then run the `drop`s of the counted
+/// (resource) objects they were the last owners of. Without a complete
+/// native scan or a certified WASI frame snapshot nothing is freed.
+fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
+    // Native stack evidence and one-shot WASI evidence are disjoint.
+    // A native coverage failure cannot borrow a WASI publication.
+    let (scan_native, mut words) = match crate::conservative::coverage() {
+        Ok(()) => (true, Vec::new()),
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        Err("wasm") => match h.wasi_words(_pressure) {
+            Some(words) => (false, words),
+            None => {
+                crate::roots::report_unavailable("wasm");
+                return;
+            }
+        },
+        Err(source) => {
+            crate::roots::report_unavailable(source);
+            return;
+        }
+    };
+    if scan_native && crate::native::parks() {
+        match h.parked_words(&mut words) {
+            Ok(count) => crate::roots::report_parked(count, words.len()),
+            Err(source) => {
+                crate::roots::report_unavailable(source);
+                return;
+            }
+        }
+    }
+    let Some(roots) = crate::roots::trace_roots(h) else {
+        // Retain everything and rearm the threshold as for an incomplete
+        // Counting pass. Do not retry at every allocation safepoint.
+        h.rt_mut().heap.cycles_ran();
+        return;
+    };
+    if scan_native {
+        // The runtime itself (on the stack of an embedding or the driver) holds
+        // its roots precisely, and stale words of its own (a chunk's bounds).
+        let rt = std::ptr::from_ref(h.rt()) as usize;
+        let hook = h.rt().heap.slab_code().and_then(|code| code.strategy().stack_words);
+        crate::conservative::collect_words(rt..rt + std::mem::size_of::<Runtime>(), hook, &mut words);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    h.rt_mut().heap.trace_and_sweep(&roots, &words);
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    let _reclaimed = if h.rt().finalizer_by_type.is_empty() {
+        h.rt_mut().heap.trace_and_sweep(&roots, &words)
+    } else {
+        let (dead, counted) = h.rt().heap.trace_garbage(&roots, &words);
+        if !_pressure
+            && counted
+            && let Some((ordered, due)) = h.rt().heap.synchronous_plan(&dead, |ty, fields| h.accepts_sync(ty, fields))
+            && exact_cursor(h.rt(), due.len())
+        {
+            h.rt_mut().ffi_arg_roots.reserve(due.len() + 1);
+            // SAFETY: the only intervening work checked the private cursor
+            // and reserved host scratch. No other heap mutator can run.
+            unsafe { h.rt_mut().heap.synchronous_commit(dead, ordered, &due) };
+            h.rt_mut().heap.cycles_ran();
+            #[cfg(feature = "rc-check")]
+            h.rt().heap.rc_check();
+            h.finish_sync(&due);
+            return;
+        }
+        // SAFETY: a failed preflight cannot mutate the heap or invoke callbacks.
+        let Some(n) = (unsafe { h.rt_mut().heap.trace_without_callbacks(dead, counted) }) else {
+            // The census was complete. It is the release, not the
+            // root selection, that the suspended caller cannot service.
+            if crate::roots::reporting() {
+                eprintln!("coil roots: wasi callback-risk retain-all");
+            }
+            h.rt_mut().heap.cycles_ran();
+            return;
+        };
+        if crate::roots::reporting() {
+            eprintln!("coil roots: wasi callback-free reclaimed={n}");
+        }
+        n
+    };
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    if _pressure && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
+        eprintln!("coil roots: wasi pressure header words={} reclaimed={}", words.len(), _reclaimed);
+    }
+    // No object the sweep left names one it freed.
+    #[cfg(feature = "rc-check")]
+    h.rt().heap.rc_check();
+    h.rt_mut().heap.cycles_ran();
+    if !h.rt().heap.counting.due.is_empty() {
+        h.run_due_drops();
+    }
+}
+
 /// Complete a cycle (explicit `gc::collect`, a heap over its cap, tests):
 /// the `drop`s counts left due, then the cycle collector. One asked for
 /// while a `drop` runs is run after.
@@ -169,11 +380,10 @@ pub(crate) fn collect<H: GcHost + ?Sized>(h: &mut H) {
         h.rt_mut().gc_deferred = true;
         return;
     }
-    if !h.rt().heap.rc_due.is_empty() || h.rt().task_coros_released() {
+    if !h.rt().heap.counting.due.is_empty() || h.rt().task_coros_released() {
         h.run_due_drops();
     }
-    collect_cycles(h);
-    h.rt_mut().heap.cycles_ran();
+    strategy_collect(h, false);
     h.rt_mut().heap.release_chunks_if_due();
 }
 
@@ -190,12 +400,11 @@ pub(crate) fn safepoint<H: GcHost + ?Sized>(h: &mut H) {
     }
     // And what they handed the heaps whose threads are done.
     crate::memory::reap_orphans();
-    if !h.rt().heap.rc_due.is_empty() || h.rt().task_coros_released() {
+    if !h.rt().heap.counting.due.is_empty() || h.rt().task_coros_released() {
         h.run_due_drops();
     }
     if h.rt().heap.cycles_due() {
-        collect_cycles(h);
-        h.rt_mut().heap.cycles_ran();
+        strategy_collect(h, true);
         h.rt_mut().heap.release_chunks_if_due();
     }
     if h.rt().heap.get().over_byte_cap() {
@@ -219,48 +428,66 @@ fn over_cap<H: GcHost + ?Sized>(h: &mut H) {
     h.rt_mut().fuel = 1;
 }
 
-/// Free the garbage cycles counts cannot ([`crate::memory::Heap::cycle_garbage`],
-/// reference-count plan step 9). Their `drop`s run first, the objects owned
-/// meanwhile; a cycle a `drop` let go of is then freed by its counts, and
-/// what is left by a second pass.
-pub(crate) fn collect_cycles<H: GcHost + ?Sized>(h: &mut H) {
-    #[cfg(feature = "rc-check")]
-    h.rt().heap.rc_check();
-    for pass in 0..2 {
-        let mut roots = Vec::new();
-        for_each_root(h, &mut |addr, _| roots.push(addr));
-        let garbage = h.rt().heap.cycle_garbage(&roots);
-        if garbage.is_empty() {
-            return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host with no roots of its own and nothing to run: the runtime's
+    /// collectors alone.
+    struct Bare(Box<Runtime>);
+
+    impl GcHost for Bare {
+        fn rt(&self) -> &Runtime {
+            &self.0
         }
-        // A `drop` to run, or a suspended generator to close (`None`).
-        let drops: Vec<(Value, Option<u32>)> = garbage
-            .iter()
-            .filter_map(|&o| {
-                let pc = if crate::memory::Heap::cycle_closes(o) { None } else { Some(h.rt().pending_finalizer(o)?) };
-                Some((Value::from(o.addr()), pc))
-            })
-            .collect();
-        if drops.is_empty() {
-            h.rt_mut().heap.free_cycles(&garbage);
-            return;
+
+        fn rt_mut(&mut self) -> &mut Runtime {
+            &mut self.0
         }
-        if pass == 1 {
-            // A `drop` made more garbage that owes one: the next collect.
-            return;
-        }
-        let words: Vec<Value> = garbage.iter().map(|o| Value::from(o.addr())).collect();
-        for &w in &words {
-            h.rt().heap.rc_retain(w);
-        }
-        // No collection inside the `drop`s: they run on a heap mid-pass.
-        let was = std::mem::replace(&mut h.rt_mut().gc_in_progress, true);
-        for (val, pc) in drops {
-            h.run_pending(val, pc);
-        }
-        h.rt_mut().gc_in_progress = was;
-        for w in words {
-            h.rt_mut().heap.rc_drop(w);
+
+        fn host_roots(&self, _: &mut dyn FnMut(HostRoot)) {}
+
+        fn run_pending(&mut self, _: Value, _: Option<u32>) {}
+    }
+
+    /// Each collecting strategy's collection leaves the threshold Coil
+    /// computes (`mem_slab::next_threshold`), equal to the one Rust did,
+    /// near overflow and with a cap below the floor too.
+    // The `rc-check` build traces again after a fixed step instead.
+    #[cfg(not(feature = "rc-check"))]
+    #[test]
+    fn both_collectors_leave_the_rust_threshold() {
+        let options = |growth_factor, gc_threshold| common::MemoryOptions { growth_factor, gc_threshold, ..Default::default() };
+        let cases = [
+            (0, options(0, 0), usize::MAX),
+            (usize::MAX / 3, options(3, 0), usize::MAX),
+            (usize::MAX / 3 + 1, options(3, 0), usize::MAX),
+            (usize::MAX / 2 + 1, options(0, 0), 1 << 50),
+            (1 << 21, options(1, 4096), usize::MAX),
+            (100, options(0, 1 << 30), 4096),
+            (0, options(0, 0), 0),
+        ];
+        let strategies = [common::MemoryStrategy::Counting, common::MemoryStrategy::MarkSweep];
+        for strategy in strategies {
+            for (bytes, options, cap) in cases {
+                let mut host = Bare(Box::new(Runtime::new()));
+                host.0.heap.set_memory(strategy);
+                let runs = host.0.heap.cycle_runs();
+                // Live bytes the heap does not hold: a collection frees
+                // none of them, so the threshold follows from what is left.
+                let held = host.0.heap.size();
+                host.0.heap.set_threshold_inputs_for_test(held.saturating_add(bytes), options, cap);
+                strategy_collect(&mut host, false);
+                assert_eq!(host.0.heap.cycle_runs(), runs + 1, "{strategy:?} ran");
+                let left = host.0.heap.size();
+                assert_eq!(
+                    host.0.heap.gc_threshold_for_test(),
+                    crate::memory::Heap::rust_threshold_for_test(left, options, cap),
+                    "{strategy:?}: {left} bytes, {options:?}, cap {cap}",
+                );
+                // The heap's own count again, which its drop checks.
+                host.0.heap.set_threshold_inputs_for_test(left - bytes, options, usize::MAX);
+            }
         }
     }
 }
