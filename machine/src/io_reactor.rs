@@ -84,12 +84,15 @@ mod policy {
     }
 }
 
-/// Header words of the `io::reactor` table.
-const NEXT_TOKEN: usize = 0;
+/// Header words of the `io::reactor` table: next token sequence, live
+/// rows, ready count, row capacity, free list head, rows used.
+const NEXT_SEQUENCE: usize = 0;
 const LIVE: usize = 1;
 const READY: usize = 2;
 const CAPACITY: usize = 3;
-const HEADER: usize = 4;
+const HEADER: usize = 6;
+/// A token holds its row in its low 20 bits.
+const MAX_ROWS: usize = 1 << 20;
 /// Words per row: [token, handle key, interest, state].
 const ROW: usize = 4;
 const FIRST_CAPACITY: usize = 16;
@@ -98,6 +101,8 @@ const FIRST_CAPACITY: usize = 16;
 /// it; the host allocates, grows and passes it.
 struct Table {
     words: Vec<u64>,
+    /// Reused buffer for what `poll_set` writes and `observe` reads.
+    scratch: Vec<u64>,
 }
 
 fn interest_word(interest: Interest) -> u64 {
@@ -114,9 +119,9 @@ fn interest_of(word: u64) -> Interest {
 impl Table {
     fn new() -> Self {
         let mut words = vec![0; HEADER + FIRST_CAPACITY * (ROW + 1)];
-        words[NEXT_TOKEN] = 1;
+        words[NEXT_SEQUENCE] = 1;
         words[CAPACITY] = FIRST_CAPACITY as u64;
-        Self { words }
+        Self { words, scratch: Vec::new() }
     }
 
     fn capacity(&self) -> usize {
@@ -139,6 +144,7 @@ impl Table {
     fn grow(&mut self) {
         let cap = self.capacity();
         let wider = cap * 2;
+        assert!(wider <= MAX_ROWS, "io::reactor holds at most {MAX_ROWS} waits");
         let mut words = vec![0; HEADER + wider * (ROW + 1)];
         words[..HEADER + cap * ROW].copy_from_slice(&self.words[..HEADER + cap * ROW]);
         let order = HEADER + cap * ROW;
@@ -161,23 +167,31 @@ impl Table {
     }
 
     fn poll_set(&mut self) -> Vec<(WaitToken, WaitHandle, Interest)> {
-        let mut out = vec![0u64; self.capacity() * 3];
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        out.resize(self.capacity() * 3, 0);
         // SAFETY: at most one triple per row.
         let n = unsafe { policy::poll_set(std::ptr::null(), self.at(), out.as_mut_ptr() as u64) } as usize;
-        out[..n * 3]
+        let set = out[..n * 3]
             .chunks_exact(3)
             .map(|w| (WaitToken(w[0]), WaitHandle::from_key(w[1]), interest_of(w[2])))
-            .collect()
+            .collect();
+        self.scratch = out;
+        set
     }
 
     fn observe(&mut self, fired: impl Iterator<Item = (WaitToken, WaitHandle)>) -> usize {
-        let mut report = vec![0u64];
+        let mut report = std::mem::take(&mut self.scratch);
+        report.clear();
+        report.push(0);
         for (token, handle) in fired {
             report.extend([token.0, handle.key()]);
         }
         report[0] = ((report.len() - 1) / 2) as u64;
         // SAFETY: `report` holds its count, then that many pairs.
-        unsafe { policy::observe(std::ptr::null(), self.at(), report.as_ptr() as u64) as usize }
+        let n = unsafe { policy::observe(std::ptr::null(), self.at(), report.as_ptr() as u64) as usize };
+        self.scratch = report;
+        n
     }
 
     fn disarm(&mut self, token: WaitToken) -> bool {
