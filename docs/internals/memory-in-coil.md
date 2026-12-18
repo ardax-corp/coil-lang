@@ -271,9 +271,18 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      - `refill_candidate` selects a nonempty released list with the
        requested size and alignment. Old, nursery and region refills
        share this slow path after local slots and any spares run out.
-       The host checks the newest chunk's record, release mask and
-       retirement state before popping it. A miss leaves the stock
-       and mapping paths unchanged.
+       The host verifies the newest chunk's record and class before
+       committing the transition and popping its index.
+     - `chunk_transition` in `machine/src/memory/slab/lifecycle.coil`
+       changes one writer-owned byte per chunk and returns the updated
+       inactive count. Both released and retired records leave the slot
+       walk. Released records remain owned and may be carved again.
+       Retired records permanently leave publication, transfer and drop,
+       even if another heap reuses their address before publication.
+     - `detach_level` consumes the one-based slots recorded by `add_chunk`.
+       After the last reader and tag unlink, the host supplies each slot
+       and finally zero for the root. Only a successful detachment returns
+       an address to the stock. Repeated teardown returns nothing.
      - `count_free_slots` reduces bounded batches of chunk indices and
        counts, then applies spare and already-released markers. The
        existing `scan` hook selects chunks under the two budgets.
@@ -284,7 +293,7 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
        first survivor, tail and pending gap. Nursery classes reuse
        their snapshot so no freed slot is read twice (#3291).
      Rust commits links and cursor resets before publishing a chunk to
-     the stock or releasing pages. It retains directory membership,
+     the stock or releasing pages. It retains global registration and cache invalidation,
      allocation provenance, mapping and embedding callbacks, locking,
      remote queue synchronization and heap transfer. Missing program
      hooks for directory operations, class lookup, carve, allocation,

@@ -15,7 +15,7 @@ fn bootstrap_hooks() -> impl Iterator<Item = &'static str> {
 // emitted as `coil_bootstrap_io_reactor_<name>`.
 const IO_REACTOR_HOOKS: [&str; 7] = ["register", "poll_set", "observe", "disarm", "close_handle", "take_ready", "take_token"];
 
-const PRIVATE_PLANS: [&str; 6] = ["spill_plan", "vector_release", "map_capacity", "vector_capacity", "string_growth", "string_retention"];
+const PRIVATE_PLANS: [&str; 8] = ["chunk_transition", "detach_level", "spill_plan", "vector_release", "map_capacity", "vector_capacity", "string_growth", "string_retention"];
 
 // One row per observable kind, splitting instance registration. The
 // compatibility check protects native inline allocation and existing MIR.
@@ -123,6 +123,7 @@ fn main() {
     println!("cargo:rerun-if-changed=bootstrap_wasm.rs");
     println!("cargo:rerun-if-changed=../coil-wasm/src/enc.rs");
     println!("cargo:rerun-if-changed=src/memory/counting/spill.coil");
+    println!("cargo:rerun-if-changed=src/memory/slab/lifecycle.coil");
     println!("cargo:rerun-if-changed=src/memory/string_storage.coil");
     println!("cargo:rerun-if-changed=src/io/reactor.coil");
     let (bodies, bytes) = std::thread::Builder::new()
@@ -143,6 +144,7 @@ fn main() {
                 .compile_src(concat!(
                     include_str!("src/memory/counting/container_limits.coil"),
                     include_str!("src/memory/counting/spill.coil"), "\n",
+                    include_str!("src/memory/slab/lifecycle.coil"), "\n",
                     include_str!("src/memory/string_storage.coil"), "\n",
                     include_str!("src/io/reactor.coil")
                 ))
