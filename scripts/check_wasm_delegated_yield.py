@@ -78,6 +78,41 @@ fn main() {
         assert len(sizes) == 1, result
         short = run(int(sizes[0]) - 1)
         assert short.stdout.splitlines() == deferred and short.stderr.count("retain-all") == 1, short
+        # Both the vector and the generator have independent active
+        # witnesses. Resume through the second alias, then collect again
+        # while the vector still holds the completed handle.
+        path.write_text(source.replace("let d = expired(23);", """
+    let copies = Vec::from([j, j]);
+    let d = expired(23);""").replace("let x = (resume j)", """
+    let copy = copies[1];
+    let x = (resume copy)"""))
+        package(mode)
+        rooted = run()
+        assert rooted.stdout.splitlines() == ["1 11 22 0", *deferred[1:]], rooted
+        assert rooted.stderr.count("parity=ok") == 2, rooted
+        sizes = re.findall(r"wasi census parked=3 total=(\d+)", rooted.stderr)
+        assert len(sizes) == 1, rooted
+        short = run(int(sizes[0]) - 1)
+        assert short.stdout.splitlines() == deferred and short.stderr.count("retain-all") == 1, short
+
+        # An independently parked handle does not keep a temporary
+        # vector alive after its creating frame returns.
+        path.write_text(source.replace("fn main() {", """
+#[inline(never)]
+fn temporary_vec(coroutine<Weak<Item>, int, int> item) -> coroutine<Weak<Item>, int, int> {
+    let v = Vec::from([item]);
+    return v[0];
+}
+
+fn main() {""").replace("let d = expired(23);", """
+    let copy = temporary_vec(j);
+    let d = expired(23);""").replace("let x = (resume j)", "let x = (resume copy)"))
+        package(mode)
+        absent = run()
+        assert absent.stdout.splitlines() == [deferred[0], "0 11 42 27", "22 53"], absent
+        assert absent.stderr.count("retained coroutine edge") == 2, absent
+        assert absent.stderr.count("retain-all") == 2, absent
+
         # A second resume through an alias invalidates the original
         # delegation even when the new child spill has exactly the same size.
         alias = source.split("fn main() {")[0].replace(

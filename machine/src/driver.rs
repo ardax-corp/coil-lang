@@ -1964,7 +1964,7 @@ impl Driver<'_> {
         self.check_close_edges(|_, _| false)
     }
 
-    fn check_close_edges(&self, certified: impl Fn(u64, u64) -> bool) -> Option<()> {
+    fn check_close_edges(&self, certified: impl Fn(crate::memory::Object, crate::memory::Object) -> bool) -> Option<()> {
         let rt = &self.rt;
         // A sweep can decrement counted edges even when a conservative
         // word keeps their target marked. Never let that schedule a
@@ -1975,7 +1975,7 @@ impl Driver<'_> {
             children.clear();
             rt.heap.rc_children(o, &mut children);
             if children.iter().any(|child| matches!(child, crate::memory::Object::Coroutine(_))
-                && (o.is_traced() || !certified(o.addr(), child.addr())))
+                && !certified(o, *child))
             {
                 if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                     eprintln!("coil roots: retained coroutine edge");
@@ -3260,12 +3260,28 @@ impl GcHost for Driver<'_> {
         // a close while borrowing parked owners from its caller chain.
         if pressure && rt.closeables && set.len == 0 { return None }
         if set.len != 0 && (pressure || snapshot.compiled_chain) {
-            // A counted owner is never swept. Only its current, matched
-            // delegation can hold a generator edge here. Every other
-            // owner, including traced containers, must still pass.
-            self.check_close_edges(|parent, child| owners[..set.len].iter().any(|owner|
-                owner.handle == parent && owner.child.is_some_and(|edge| edge.handle == child)
-            ))?;
+            self.check_close_edges(|parent, child| {
+                if !parent.is_traced() {
+                    // The counted delegator cannot be swept.
+                    return owners[..set.len].iter().any(|owner|
+                        owner.handle == parent.addr() && owner.child.is_some_and(|edge| edge.handle == child.addr())
+                    );
+                }
+                // A local traced pointer vector whose exact address is in
+                // the active snapshot is a direct mark seed. This sweep
+                // cannot drop any of its edges, even repeated aliases.
+                // Never use an element to certify a park: the heap walk
+                // above must already have accepted the active handle and
+                // its current suspension or frame-free completion.
+                let crate::memory::Object::Array(array) = parent else { return false };
+                let array = array.as_ref();
+                snapshot.mixed_main && !pressure && !parent.is_xheap() && !child.is_xheap()
+                    && !parent.is_pinned() && !child.is_pinned() && !child.is_traced()
+                    && rt.heap.owns_slot(child.addr())
+                    && array.lanes() == 1 && array.gc_elem_kind() == common::WORD_POINTER
+                    && words[..active_words].contains(&parent.addr())
+                    && words[..active_words].contains(&child.addr())
+            })?;
         }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());

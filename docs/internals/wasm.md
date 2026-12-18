@@ -263,9 +263,16 @@ the interpreter;
   `coil_wasi_offer_delegate_v1`. The runner records the child's suspension
   generation and state. The driver must find the same independent child
   publication in the heap walk. A resume through an alias invalidates the
-  link. Only a counted delegator's verified child edge is exempt from the
-  close check because tracing cannot sweep the delegator. A second level of
-  delegation, an interpreted delegator or a missing helper stays conservative.
+  link. Tracing cannot sweep a counted delegator, so its verified child
+  edge cannot trigger a close. A second level of delegation, an interpreted
+  delegator or a missing helper stays conservative.
+- **Vector aliases in mixed main.** For explicit collection a local traced
+  vector of single pointer words can retain a counted generator when both
+  addresses occur in the active snapshot. The vector is itself a direct
+  root, so the sweep cannot release its elements. Each generator still
+  needs an independent current park or a verified frame-free completion.
+  Pinned or shared edges and vectors absent from the active snapshot
+  remain outside this exception.
 - **Explicit finalizer calls** use the same `coil_native_claim` as MIR before
   calling a compiled, non-suspending `drop` with one receiver and a single
   result word. A zero claim skips the call and returns zero. The caller
