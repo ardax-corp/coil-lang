@@ -72,6 +72,7 @@ pub fn explicit_collect(f: &MirFunc) -> bool {
 }
 
 pub const COLLECT_PAIR: &str = "coil_wasi_collect_pair_v1";
+pub const OFFER_DELEGATE: &str = "coil_wasi_offer_delegate_v1";
 pub const OFFER_PARK: &str = "coil_wasi_offer_park_v1";
 pub const POLL_MAIN: &str = "coil_wasi_poll_main_v1";
 pub const COLLECT_MAIN: &str = "coil_wasi_collect_main_v1";
@@ -155,6 +156,7 @@ pub struct Env {
     /// Packaged program's main entry and optional runner helper.
     pub collect_main: Option<(u32, u32)>,
     pub offer_park: Option<u32>,
+    pub offer_delegate: Option<u32>,
     pub poll_main: Option<u32>,
     /// Total word count and optional runner helper for one direct caller.
     pub collect_pair: Option<(usize, u32)>,
@@ -1195,13 +1197,14 @@ impl<'a> Lower<'a> {
             self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
         }
         // Only after every local and home has reached the record.
-        // Direct wait/yield certificates still require a fully compiled
-        // package. PARK_BELOW only describes a potential task segment.
+        // Direct waits still require a fully compiled package.
+        // PARK_BELOW only describes a potential task segment.
         if let (Some(offer), Some(p)) = (self.env.offer_park, &self.park) {
             let direct = words <= 512 && self.callees.iter().all(|c| c.func.is_some());
             for (i, b) in self.f.blocks.iter().enumerate() {
                 let Some(&site) = p.site_of.get(&i) else { continue };
                 let mut nested_wait = false;
+                let mut helper = offer;
                 let mut wrapper = false;
                 let kind = match b.insts.first() {
                     Some(MirInst::ResumeCoro { handle, send: None, .. })
@@ -1221,6 +1224,12 @@ impl<'a> Lower<'a> {
                     // unrelated callee needs MIR. The runner still has to
                     // certify the active stack and every parked owner.
                     Some(MirInst::Yield { from: false, .. }) if words <= 512 => machine::native::PARK_YIELD,
+                    Some(MirInst::Yield { from: true, value, .. })
+                        if words <= 512 && !self.f.opaque_words && ty_of(self.f, *value) == MirTy::HeapRef => {
+                        let Some(delegate) = self.env.offer_delegate else { continue };
+                        helper = delegate;
+                        value.index() as u64
+                    }
                     Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, .. })
                         if direct && self.f.params.len() == 1 && args.as_slice() == self.f.params.as_slice()
                             && ty_of(self.f, self.f.params[0]) == MirTy::I64 && !self.f.opaque_words => machine::native::PARK_WAIT,
@@ -1242,7 +1251,7 @@ impl<'a> Lower<'a> {
                 }
                 self.c.if_();
                 self.c.local_get(0).local_get(rec).i32_const(pc as i32).i32_const(site as i32);
-                self.c.i32_const(kind as i32).call(offer).end();
+                self.c.i32_const(kind as i32).call(helper).end();
             }
         }
         self.leave();

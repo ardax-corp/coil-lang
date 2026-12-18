@@ -1342,6 +1342,17 @@ impl ParkedCall {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn yield_identity(&self) -> Option<(u64, usize)> {
+        let id = (self.generation, self.state as usize);
+        (self.kind == PARK_YIELD && self.roots.as_ref()?.identity() == id).then_some(id)
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn delegation(&self) -> Option<crate::conservative::yields::Delegation> {
+        self.roots.as_ref()?.delegation
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn mixed_yield(&self) -> bool {
         self.roots.as_ref().is_some_and(|r| r.mixed_yield)
     }

@@ -41,7 +41,8 @@ fn main() {
     path = Path(directory) / "case.coil"
     wasm = str(path.with_suffix(".wasm"))
     path.write_text(source)
-    for mode in (0, 1):
+
+    def package(mode):
         pkg = subprocess.run(
             [coil, "package", "--no-build-cache", "--memory", "gc", "--root", std,
              "--fold-calls", "off", "--target", "wasm32-wasip1", "--runner", runner,
@@ -52,6 +53,9 @@ fn main() {
         if mode:
             assert "note: `child` runs on the interpreter" in pkg.stderr, pkg
             assert "note: `other` runs on the interpreter" not in pkg.stderr, pkg
+
+    for mode in (0, 1):
+        package(mode)
 
         def run(limit=None):
             env = dict(os.environ, COIL_ROOT_PARITY="report")
@@ -74,6 +78,34 @@ fn main() {
         assert len(sizes) == 1, result
         short = run(int(sizes[0]) - 1)
         assert short.stdout.splitlines() == deferred and short.stderr.count("retain-all") == 1, short
+        # A second resume through an alias invalidates the original
+        # delegation even when the new child spill has exactly the same size.
+        alias = source.split("fn main() {")[0].replace(
+            "yield weak(item);", "yield weak(item); yield weak(item);"
+        ).replace("other(int n)", "other(coroutine<Weak<Item>, int, int> inner, int n)").replace(
+            "yield from child(n);", "yield from inner;"
+        )
+        path.write_text(alias + """
+fn main() {
+    let aliased = child(22);
+    let j = other(aliased, 22);
+    let b = (resume j).expect_yield();
+    let d = expired(23);
+    let f = if collect() > 0 { 1 } else { 0 };
+    let _ = println(format("%i %i %i", f, read(b), read(d)));
+    let second = (resume aliased).expect_yield();
+    let e = expired(27);
+    let g = if collect() > 0 { 1 } else { 0 };
+    let _ = println(format("%i %i %i", g, read(second), read(e)));
+    let x = (resume j).expect_return();
+    let _ = println(format("%i", x));
+}
+""")
+        package(mode)
+        stale = run()
+        assert stale.stdout.splitlines() == ["1 22 0", "0 22 27", "22"], stale
+        assert re.findall(r"gc (complete|incomplete)", stale.stderr) == ["complete", "incomplete"], stale
+        assert stale.stderr.count("wasi yield generation=") == 4, stale
         print(f"delegated yield passed O{level}")
 
 

@@ -258,6 +258,14 @@ the interpreter;
   complete register and home spills independently. Finished handles
   must have no remaining frame. Missing records or an insufficient snapshot
   budget defer collection. This does not authorize pressure polls or waits.
+- **Delegated yields.** In this mixed main census a compiled generator
+  with a single typed `yield from` site may offer its child's handle via
+  `coil_wasi_offer_delegate_v1`. The runner records the child's suspension
+  generation and state. The driver must find the same independent child
+  publication in the heap walk. A resume through an alias invalidates the
+  link. Only a counted delegator's verified child edge is exempt from the
+  close check because tracing cannot sweep the delegator. A second level of
+  delegation, an interpreted delegator or a missing helper stays conservative.
 - **Explicit finalizer calls** use the same `coil_native_claim` as MIR before
   calling a compiled, non-suspending `drop` with one receiver and a single
   result word. A zero claim skips the call and returns zero. The caller

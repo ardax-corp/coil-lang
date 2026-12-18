@@ -78,6 +78,13 @@ pub fn compile_for_main(runner: &[u8], section: &[u8], custom_strategy: bool, tr
                 return Err("the runner has a different compiled park protocol".into());
             }
             env.offer_park = Some(offer);
+            if r.exports.contains_key(emit::OFFER_DELEGATE) {
+                let (delegate, ty) = r.func(emit::OFFER_DELEGATE)?;
+                if ty.params != [enc::I32; 5] || !ty.results.is_empty() {
+                    return Err("the runner has a different delegated yield protocol".into());
+                }
+                env.offer_delegate = Some(delegate);
+            }
         }
         if r.exports.contains_key(emit::POLL_MAIN) {
             let (poll, ty) = r.func(emit::POLL_MAIN)?;
@@ -456,6 +463,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         collect_main: None,
         poll_main: None,
         offer_park: None,
+        offer_delegate: None,
         collect_pair: None,
         chain: None,
         hash_seed: word(32),

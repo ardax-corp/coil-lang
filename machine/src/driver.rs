@@ -1961,6 +1961,10 @@ impl Driver<'_> {
     }
 
     fn no_close_edges(&self) -> Option<()> {
+        self.check_close_edges(|_, _| false)
+    }
+
+    fn check_close_edges(&self, certified: impl Fn(u64, u64) -> bool) -> Option<()> {
         let rt = &self.rt;
         // A sweep can decrement counted edges even when a conservative
         // word keeps their target marked. Never let that schedule a
@@ -1970,7 +1974,9 @@ impl Driver<'_> {
         for o in rt.heap.objects() {
             children.clear();
             rt.heap.rc_children(o, &mut children);
-            if children.iter().any(|child| matches!(child, crate::memory::Object::Coroutine(_))) {
+            if children.iter().any(|child| matches!(child, crate::memory::Object::Coroutine(_))
+                && (o.is_traced() || !certified(o.addr(), child.addr())))
+            {
                 if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
                     eprintln!("coil roots: retained coroutine edge");
                 }
@@ -3210,16 +3216,20 @@ impl GcHost for Driver<'_> {
         if snapshot.trigger == Some(crate::conservative::wasi::Pressure::Resolved) { return None }
         // Never run a close to obtain a snapshot or treat a counted
         // mask as a tracing map.
-        // Enumerate the heap independently of offers. Only active
-        // words may witness a handle, never a previous park's copy.
+        // Enumerate the heap independently of offers. Match delegated
+        // children only after validating every park, in either heap order.
+        use crate::conservative::yields::{FRAMES, Owner};
+        let mut owners = [Owner::default(); FRAMES];
         let active_words = words.len();
         let mut set = crate::conservative::yields::YieldSet::default();
         for o in rt.heap.objects() {
             let crate::memory::Object::Coroutine(gc) = o else { continue };
             let active = frames?;
             let c = gc.as_ref();
+            let handle = gc.as_ptr() as u64;
+            let witnessed = words[..active_words].contains(&handle);
             if !c.started || !c.saved_stack.is_empty() || (c.closeable && !rt.closeables)
-                || !words[..active_words].contains(&(gc.as_ptr() as u64))
+                || (!witnessed && (!snapshot.mixed_main || c.state != crate::memory::CoroState::Suspended))
             {
                 return None;
             }
@@ -3230,12 +3240,16 @@ impl GcHost for Driver<'_> {
                     if !entry.generator || fiber.cleanup != c.closeable { return None }
                     let call = fiber.call.as_ref()?;
                     if snapshot.mixed_main && !call.mixed_yield() { return None }
+                    let child = call.delegation();
+                    if child.is_some() && !snapshot.mixed_main { return None }
+                    *owners.get_mut(set.len)? = Owner { handle, active: witnessed, child };
                     call.append_park(&entry, c.frame, None, active, &mut set, &mut words)?;
                 }
                 crate::memory::CoroState::Done if c.native.is_none() && c.frame == (0, 0) => {}
                 _ => return None,
             }
         }
+        if !set.covers(&owners[..set.len]) { return None }
         if rt.closeables && frames.is_none() {
             // The flag records past registrations, even after the last
             // coroutine was freed. Require an activation certified
@@ -3246,7 +3260,12 @@ impl GcHost for Driver<'_> {
         // a close while borrowing parked owners from its caller chain.
         if pressure && rt.closeables && set.len == 0 { return None }
         if set.len != 0 && (pressure || snapshot.compiled_chain) {
-            self.no_close_edges()?;
+            // A counted owner is never swept. Only its current, matched
+            // delegation can hold a generator edge here. Every other
+            // owner, including traced containers, must still pass.
+            self.check_close_edges(|parent, child| owners[..set.len].iter().any(|owner|
+                owner.handle == parent && owner.child.is_some_and(|edge| edge.handle == child)
+            ))?;
         }
         if set.len > 0 && std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi census parked={} total={}", set.len, words.len());

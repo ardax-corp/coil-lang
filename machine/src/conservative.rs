@@ -576,6 +576,7 @@ pub mod wasi {
         homes: (u64, u64),
         pub(crate) wait_arg: Option<i64>,
         pub(crate) mixed_yield: bool,
+        pub(crate) delegation: Option<super::yields::Delegation>,
         // Separate from direct yield and direct wait publications.
         inventory: Option<(u64, u64, usize)>,
         // An incomplete chain is never returned by receive (state = 0).
@@ -601,7 +602,7 @@ pub mod wasi {
         let Some(generation) = NEXT.get().checked_add(1) else { return (invoke(), 0, None) };
         NEXT.set(generation);
         let outer = OFFER.replace(Some(YieldRoots {
-            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, mixed_yield: false, inventory: None, partial: None, words: Vec::new(),
+            generation, ctx: ctx as usize, body, state: 0, homes: (0, 0), wait_arg: None, mixed_yield: false, delegation: None, inventory: None, partial: None, words: Vec::new(),
         }));
         // Native entries cannot unwind through their extern C boundary.
         let out = invoke();
@@ -613,24 +614,42 @@ pub mod wasi {
     /// Only a direct yield, condition wait or join may offer its complete
     /// immutable state here, immediately before returning to run_call.
     pub unsafe fn offer(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>) {
-        offer_direct(ctx, regs, scratch, wait_arg, false);
+        offer_direct(ctx, regs, scratch, wait_arg, false, None);
     }
 
     /// # Safety
     /// As for offer, after checking a compiled, childless direct yield
     /// record against its generator entry and complete register layout.
     pub unsafe fn offer_compiled_yield(ctx: &NativeCtx, words: &[u64]) {
-        offer_direct(ctx, words, &[], None, true);
+        offer_direct(ctx, words, &[], None, true, None);
+    }
+
+    /// # Safety
+    /// The complete compiled generator just yielded the result of
+    /// resuming this typed handle. The context owns its live heap.
+    pub unsafe fn offer_delegation(ctx: &NativeCtx, words: &[u64], handle: u64) {
+        // SAFETY: as in coil_native_coro_done, observe only the current
+        // heap. Never retain an object pointer across a resume.
+        let Some(heap) = (unsafe { ctx.heap.as_ref() }) else { return };
+        let Some(crate::Object::Coroutine(gc)) = heap.find_object_by_addr(handle) else { return };
+        let child = gc.as_ref();
+        if child.state != crate::CoroState::Suspended { return }
+        let Some(call) = child.native.as_ref().and_then(|f| f.call.as_ref()) else { return };
+        let Some(identity) = call.yield_identity() else { return };
+        offer_direct(ctx, words, &[], None, true, Some(super::yields::Delegation { handle, identity }));
     }
 
     /// # Safety
     /// As for offer, after verifying a single direct MIR yield with
     /// inline homes, no retained caller and no external child state.
     pub unsafe fn offer_mir_yield(ctx: &NativeCtx, regs: &[u64], scratch: &[u64]) {
-        offer_direct(ctx, regs, scratch, None, true);
+        offer_direct(ctx, regs, scratch, None, true, None);
     }
 
-    fn offer_direct(ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>, mixed_yield: bool) {
+    fn offer_direct(
+        ctx: &NativeCtx, regs: &[u64], scratch: &[u64], wait_arg: Option<i64>,
+        mixed_yield: bool, delegation: Option<super::yields::Delegation>,
+    ) {
         let Some(mut r) = OFFER.take() else { return };
         if r.ctx != std::ptr::from_ref(ctx) as usize || r.body != ctx.entry_data as usize
             || r.partial.is_some() || r.state != 0 || regs.len().saturating_add(scratch.len()) > WORDS
@@ -638,6 +657,7 @@ pub mod wasi {
             return;
         }
         r.mixed_yield = mixed_yield;
+        r.delegation = delegation;
         r.wait_arg = wait_arg;
         r.state = ctx.parked as usize;
         r.homes = (ctx.gen_homes, ctx.gen_mask);

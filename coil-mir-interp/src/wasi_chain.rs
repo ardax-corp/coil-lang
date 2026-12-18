@@ -597,6 +597,22 @@ unsafe fn poll(ctx: *mut NativeCtx, pc: u64, words: *const u64, n: usize, token:
 pub unsafe extern "C" fn coil_wasi_offer_park_v1(
     ctx: *mut NativeCtx, rec: *const u64, pc: u32, site: u32, kind: u32,
 ) {
+    // SAFETY: the descriptor came from this compiled park site.
+    unsafe { offer_park(ctx, rec, pc, site, kind, None) }
+}
+
+/// # Safety
+/// As for coil_wasi_offer_park_v1. The emitter passes the exact
+/// yield-from handle register of this stopped site, after its resume.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coil_wasi_offer_delegate_v1(
+    ctx: *mut NativeCtx, rec: *const u64, pc: u32, site: u32, slot: u32,
+) {
+    // SAFETY: the same complete park record, with its typed operand.
+    unsafe { offer_park(ctx, rec, pc, site, rt::PARK_YIELD as u32, Some(slot as usize)) }
+}
+
+unsafe fn offer_park(ctx: *mut NativeCtx, rec: *const u64, pc: u32, site: u32, kind: u32, delegate: Option<usize>) {
     // SAFETY: this is the current compiled frame's record. The caller
     // relinquishes it to run_call only after this synchronous copy.
     unsafe {
@@ -708,7 +724,23 @@ pub unsafe extern "C" fn coil_wasi_offer_park_v1(
         if std::env::var("COIL_ROOT_PARITY").as_deref() == Ok("report") {
             eprintln!("coil roots: wasi compiled park {route} pc={pc} site={site} words={n}");
         }
-        if key.is_none() {
+        if let Some(slot) = delegate {
+            use compiler::native_mir::{MirInst, MirTy, ty_of};
+            // The emitter splits blocks at park sites. Match the sole
+            // delegated operand in the runner's original, unsplit MIR.
+            let mut delegates = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|op| match op {
+                MirInst::Yield { from: true, value, .. } => Some(*value),
+                _ => None,
+            });
+            let Some(value) = delegates.next() else { return };
+            if delegates.next().is_some() || f.opaque_words || f.home_base.is_some()
+                || crate::reg(value) != slot || ty_of(f, value) != MirTy::HeapRef
+            {
+                return;
+            }
+            let Some(&handle) = words.get(slot) else { return };
+            machine::conservative::wasi::offer_delegation(c, words, handle);
+        } else if key.is_none() {
             machine::conservative::wasi::offer_compiled_yield(c, words);
         } else {
             machine::conservative::wasi::offer(c, words, &[], key);
