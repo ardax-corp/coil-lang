@@ -2074,11 +2074,13 @@ impl Heap {
             .then_some(a)
     }
 
-    // Acyclic arrays with a common string leaf depth. The stack borrows
+    // Acyclic arrays with a common leaf kind and depth. The stack borrows
     // live handles only for this call. None in the map means active (a
     // back edge), Some(depth) means we already checked this alias here.
     // Refuse before moving any owner if either scratch allocation fails.
     fn fork_nested_arrays(&self, home: crate::memory::HeapId, addr: u64, root: Gc<ObjArray>) -> Option<()> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Leaf { String, ScalarWords }
         let mut seen = std::collections::HashMap::new();
         let mut stack = Vec::new();
         let mut leaves = None;
@@ -2095,10 +2097,19 @@ impl Heap {
             };
             *next += 1;
             if self.fork_string_edge(home, word) {
-                if *leaves.get_or_insert(stack.len()) != stack.len() { return None }
+                let shape = (stack.len(), Leaf::String);
+                if *leaves.get_or_insert(shape) != shape { return None }
                 continue;
             }
             let child = self.fork_read_array(home, word)?;
+            // This child owns its buffer, but no further edges. Require
+            // the current one-lane scalar stamp, never a no-refs hint.
+            if child.as_ref().is_scalar_words() {
+                if child.as_ref().words()?.is_empty() { return None }
+                let shape = (stack.len(), Leaf::ScalarWords);
+                if *leaves.get_or_insert(shape) != shape { return None }
+                continue;
+            }
             let depth = stack.len().checked_add(1)?;
             if let Some(done) = seen.get(&word.bits()) {
                 if *done != Some(depth) { return None }

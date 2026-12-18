@@ -3543,6 +3543,44 @@ mod tests {
     }
 
     #[test]
+    fn fork_scalar_leaves_require_current_typed_words_and_keep_alias_counts() {
+        for (leaf, eligible) in [
+            (ObjArray::new(vec![Value::from(707i64)]).of_kind(common::WORD_SCALAR), true),
+            (ObjArray::new(vec![Value::from(707i64)]), false),
+            (ObjArray::from_bytes(vec![7]), false),
+            (ObjArray::from_lanes(vec![Value::from(7i64); 2], 2, 0), false),
+            (ObjArray::new(vec![]).of_kind(common::WORD_SCALAR), false),
+        ] {
+            let mut source = Heap::default();
+            source.set_memory(common::MemoryStrategy::Counting);
+            source.publish_for_threads();
+            let live = source.live_object_count();
+            let (inner, _) = source.alloc(leaf, Object::Array);
+            let edge = Value::from(inner.addr());
+            let (outer, _) = source.alloc(ObjArray::new(vec![edge; 2]).of_kind(common::WORD_POINTER), Object::Array);
+            let v = Value::from(outer.addr());
+            source.rc_retain(v);
+            let args = [v, v].map(|v| SpawnArg::Read(value_to_portable(&source, v).unwrap()));
+            source.rc_drop(v);
+            let addresses = [outer.addr(), inner.addr()];
+            std::thread::spawn(move || {
+                let mut heap = Heap::default();
+                heap.set_memory(common::MemoryStrategy::Counting);
+                heap.publish_for_threads();
+                assert_eq!(heap.carry_read_owner(addresses[0], false), eligible);
+                let batch = WorkerArgs::decode(&mut heap, args.into(), true).unwrap();
+                assert_eq!([batch.owns(0), batch.owns(1)], [eligible; 2]);
+                let counts = addresses.map(|a| heap.rc_object(Value::from(a)).unwrap().rc_count());
+                assert_eq!(counts, [if eligible { 2 } else { 4 }, 2]);
+                batch.release(&mut heap);
+            }).join().unwrap();
+            assert_eq!(source.drain_remote_frees(), 2);
+            assert_eq!(source.drain_remote_frees(), 0);
+            assert_eq!(source.live_object_count(), live);
+        }
+    }
+
+    #[test]
     fn fork_arguments_and_statics_require_typed_homogeneous_edges() {
         let mut source = Heap::default();
         source.set_memory(common::MemoryStrategy::Counting);
