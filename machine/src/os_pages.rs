@@ -416,6 +416,26 @@ mod os {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    #[test]
+    fn release_clears_only_the_requested_writable_range() {
+        let page = page_size();
+        let p = try_map(2 * page);
+        assert!(!p.is_null());
+        // SAFETY: both ranges and their neighbors lie in this live mapping.
+        unsafe {
+            p.write_bytes(7, 2 * page);
+            release(p, page - 1);
+            assert_eq!(p.add(page - 2).read(), 0);
+            assert_eq!(p.add(page - 1).read(), 7);
+            release(p.add(page + 1), page - 2);
+            assert_eq!(p.add(page).read(), 7);
+            assert_eq!(p.add(page + 1).read(), 0);
+            assert_eq!(p.add(2 * page - 1).read(), 7);
+            unmap(p, 2 * page);
+        }
+    }
+
     #[test]
     fn maps_zeroed_pages_releases_and_unmaps_them() {
         let page = page_size();
