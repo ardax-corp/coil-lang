@@ -61,7 +61,10 @@ fn entry(id: i64) -> Result<Entry, IoErrorTag> {
     table.get(&id).cloned().ok_or(IoErrorTag::AlreadyClosed)
 }
 
-fn with_child<T>(id: i64, f: impl FnOnce(&mut Child) -> Result<T, IoErrorTag>) -> Result<T, IoErrorTag> {
+fn with_child<T>(
+    id: i64,
+    f: impl FnOnce(&mut Child) -> Result<T, IoErrorTag>,
+) -> Result<T, IoErrorTag> {
     let entry = entry(id)?;
     let mut child = entry.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut child)
@@ -73,7 +76,11 @@ fn io_tag(e: std::io::Error) -> IoErrorTag {
 
 fn heap_strings(heap: &Heap, v: Value) -> Result<Vec<String>, IoErrorTag> {
     match heap.array_at(v.bits()) {
-        Some(gc) => gc.as_ref().iter().map(|e| value_as_string(heap, e)).collect(),
+        Some(gc) => gc
+            .as_ref()
+            .iter()
+            .map(|e| value_as_string(heap, e))
+            .collect(),
         _ => Err(IoErrorTag::InvalidInput),
     }
 }
@@ -153,12 +160,18 @@ pub fn spawn(spec: &SpawnSpec) -> Result<i64, IoErrorTag> {
         #[cfg(windows)]
         {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP);
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut cmd,
+                CREATE_NEW_PROCESS_GROUP,
+            );
         }
     }
     let child = cmd.spawn().map_err(io_tag)?;
     if spec.flags & FLAG_STOP_WITH_PARENT != 0 {
-        tied().lock().unwrap_or_else(|e| e.into_inner()).insert(child.id());
+        tied()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child.id());
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     children()
@@ -188,7 +201,9 @@ fn pipe_handle(pipe: impl Into<std::os::fd::OwnedFd>) -> Result<NativeHandle, Io
 }
 
 #[cfg(windows)]
-fn pipe_handle(pipe: impl Into<std::os::windows::io::OwnedHandle>) -> Result<NativeHandle, IoErrorTag> {
+fn pipe_handle(
+    pipe: impl Into<std::os::windows::io::OwnedHandle>,
+) -> Result<NativeHandle, IoErrorTag> {
     Ok(NativeHandle::File(std::fs::File::from(pipe.into())))
 }
 
@@ -229,7 +244,9 @@ fn wait_unless_stopped(id: i64) -> Result<i64, IoErrorTag> {
 
 /// The exit code if the child has ended, without waiting.
 pub fn try_wait(id: i64) -> Result<Option<i64>, IoErrorTag> {
-    with_child(id, |child| child.try_wait().map(|s| s.map(exit_code)).map_err(io_tag))
+    with_child(id, |child| {
+        child.try_wait().map(|s| s.map(exit_code)).map_err(io_tag)
+    })
 }
 
 /// Read the stdout / stderr pipes still held here to their end and wait:
@@ -339,7 +356,12 @@ pub(crate) fn stop_tied_children() {
     if pids.is_empty() {
         return;
     }
-    let entries: Vec<Entry> = children().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let entries: Vec<Entry> = children()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
     for entry in entries {
         // A child another thread is waiting on is left to that wait.
         if let Ok(mut child) = entry.try_lock()
@@ -349,7 +371,12 @@ pub(crate) fn stop_tied_children() {
         }
     }
     if let Some(reaper) = REAPER.get() {
-        for child in reaper.queue.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        for child in reaper
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
             if pids.contains(&child.id()) {
                 terminate_running(child);
             }
@@ -366,7 +393,10 @@ pub fn pid(id: i64) -> Result<i64, IoErrorTag> {
 /// running; its pipes still held here close, and the [reaper](reap_later)
 /// waits for it so it is not left a zombie when it ends.
 pub fn release(id: i64) {
-    let entry = children().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    let entry = children()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
     let Some(entry) = entry else {
         return;
     };
@@ -401,9 +431,16 @@ fn reap_later(child: Child) {
     let mut started = false;
     let reaper = REAPER.get_or_init(|| {
         started = true;
-        Reaper { queue: Mutex::new(Vec::new()), more: std::sync::Condvar::new() }
+        Reaper {
+            queue: Mutex::new(Vec::new()),
+            more: std::sync::Condvar::new(),
+        }
     });
-    reaper.queue.lock().unwrap_or_else(|e| e.into_inner()).push(child);
+    reaper
+        .queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(child);
     reaper.more.notify_one();
     if started {
         let spawned = std::thread::Builder::new()
@@ -425,7 +462,11 @@ fn reap_loop(reaper: &Reaper) {
         queue = if queue.is_empty() {
             reaper.more.wait(queue).unwrap_or_else(|e| e.into_inner())
         } else {
-            reaper.more.wait_timeout(queue, REAP_POLL).unwrap_or_else(|e| e.into_inner()).0
+            reaper
+                .more
+                .wait_timeout(queue, REAP_POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0
         };
     }
 }
@@ -480,11 +521,18 @@ fn host_output(heap: &mut Heap, args: &[Value]) -> Value {
         let out = heap.intern(String::from_utf8_lossy(&out).into_owned());
         let err = heap.intern(String::from_utf8_lossy(&err).into_owned());
         let (obj, _) = heap.alloc(
-            ObjEnum::tuple(&[
-                Value::from(code),
-                Value::from(out.as_ptr() as *mut u8 as u64),
-                Value::from(err.as_ptr() as *mut u8 as u64),
-            ], common::pack_word_kinds([common::WORD_SCALAR, common::WORD_POINTER, common::WORD_POINTER])),
+            ObjEnum::tuple(
+                &[
+                    Value::from(code),
+                    Value::from(out.as_ptr() as *mut u8 as u64),
+                    Value::from(err.as_ptr() as *mut u8 as u64),
+                ],
+                common::pack_word_kinds([
+                    common::WORD_SCALAR,
+                    common::WORD_POINTER,
+                    common::WORD_POINTER,
+                ]),
+            ),
             Object::Enum,
         );
         Value::from(obj.addr())
@@ -544,9 +592,17 @@ mod tests {
 
     #[test]
     fn output_collects_both_pipes_and_the_code() {
-        let id = spawn(&spec("sh", &["-c", "printf out; printf err >&2; exit 3"], PIPED)).unwrap();
+        let id = spawn(&spec(
+            "sh",
+            &["-c", "printf out; printf err >&2; exit 3"],
+            PIPED,
+        ))
+        .unwrap();
         let (code, out, err) = output(id).unwrap();
-        assert_eq!((code, out.as_slice(), err.as_slice()), (3, &b"out"[..], &b"err"[..]));
+        assert_eq!(
+            (code, out.as_slice(), err.as_slice()),
+            (3, &b"out"[..], &b"err"[..])
+        );
         release(id);
         assert_eq!(wait(id), Err(IoErrorTag::AlreadyClosed));
     }
@@ -556,7 +612,10 @@ mod tests {
         let id = spawn(&spec("sleep", &["5"], 0)).unwrap();
         signal(id, libc::SIGTERM as i64).unwrap();
         assert_eq!(wait(id), Ok(128 + libc::SIGTERM as i64));
-        assert_eq!(signal(id, libc::SIGTERM as i64), Err(IoErrorTag::InvalidInput));
+        assert_eq!(
+            signal(id, libc::SIGTERM as i64),
+            Err(IoErrorTag::InvalidInput)
+        );
         release(id);
     }
 
@@ -580,12 +639,19 @@ mod tests {
 
     #[test]
     fn a_missing_program_is_not_found() {
-        assert_eq!(spawn(&spec("/nonexistent/coil-no-such-program", &[], 0)), Err(IoErrorTag::NotFound));
+        assert_eq!(
+            spawn(&spec("/nonexistent/coil-no-such-program", &[], 0)),
+            Err(IoErrorTag::NotFound)
+        );
     }
 
     #[test]
     fn env_and_cwd_reach_the_child() {
-        let mut s = spec("sh", &["-c", "printf '%s:%s' \"$COIL_P\" \"$(pwd)\""], STDIO_PIPE << 2);
+        let mut s = spec(
+            "sh",
+            &["-c", "printf '%s:%s' \"$COIL_P\" \"$(pwd)\""],
+            STDIO_PIPE << 2,
+        );
         s.env = vec!["COIL_P".into(), "v".into()];
         s.cwd = "/".into();
         let id = spawn(&s).unwrap();

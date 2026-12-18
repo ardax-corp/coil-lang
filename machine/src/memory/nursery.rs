@@ -13,7 +13,6 @@ fn slots(first: u64, end: u64, size: u64) -> impl Iterator<Item = u64> {
 }
 
 impl Heap {
-
     /// Whether any nursery chunk holds young objects (in use or held).
     pub fn has_young(&self) -> bool {
         self.slab.has_young_chunks()
@@ -37,9 +36,10 @@ impl Heap {
                 header.generation.set(0);
             }
             let tail = self.slab.chunk_slots_end(chunk);
-            free.extend(slots(end, tail, size).map(|a| unsafe { NonNull::new_unchecked(a as *mut u8) }));
+            free.extend(
+                slots(end, tail, size).map(|a| unsafe { NonNull::new_unchecked(a as *mut u8) }),
+            );
         }
         self.slab.finish_young(free);
     }
-
 }

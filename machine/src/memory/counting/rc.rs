@@ -27,17 +27,30 @@ struct TupleStore {
 }
 
 impl TupleStore {
-    fn prepare(heap: &Heap, array: Gc<ObjArray>, index: usize, words: &[Value], mask: u64) -> Option<Self> {
+    fn prepare(
+        heap: &Heap,
+        array: Gc<ObjArray>,
+        index: usize,
+        words: &[Value],
+        mask: u64,
+    ) -> Option<Self> {
         let arr = array.as_ref();
-        if !heap.rc_counting() || heap.counting.resources_only || !(1..=7).contains(&mask)
-            || arr.tag_mask() != mask || arr.lanes() != 3 || words.len() != 3 || index >= arr.len()
+        if !heap.rc_counting()
+            || heap.counting.resources_only
+            || !(1..=7).contains(&mask)
+            || arr.tag_mask() != mask
+            || arr.lanes() != 3
+            || words.len() != 3
+            || index >= arr.len()
         {
             return None;
         }
         // Require a live local slot before inspecting the count. Exclude
         // saturation so acquiring a duplicate cannot lose an increment.
         let local = |o: Object| {
-            heap.slab.contains_slot(o.addr()) && !o.is_xheap() && !o.is_traced()
+            heap.slab.contains_slot(o.addr())
+                && !o.is_xheap()
+                && !o.is_traced()
                 && (1..COUNT_IMMORTAL - 3).contains(&o.rc_count())
         };
         if !local(Object::Array(array)) {
@@ -50,7 +63,10 @@ impl TupleStore {
             heap.rc_object(v).filter(|&o| local(o)).map(Some)
         };
         let old = arr.get_lanes(index)?;
-        let mut plan = Self { incoming: [None; 3], outgoing: [None; 3] };
+        let mut plan = Self {
+            incoming: [None; 3],
+            outgoing: [None; 3],
+        };
         let mut reserve = 0;
         for j in 0..3 {
             if mask & (1 << j) == 0 {
@@ -78,7 +94,10 @@ impl GcHeader {
         if c != COUNT_IMMORTAL {
             // A count that would reach the immortal one stays one below it:
             // the object then lives as long as the program.
-            self.count.store(c.saturating_add(1).min(COUNT_IMMORTAL - 1), Ordering::Relaxed);
+            self.count.store(
+                c.saturating_add(1).min(COUNT_IMMORTAL - 1),
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -96,9 +115,11 @@ impl GcHeader {
     /// [`Self::inc`] by threads that share the object ([`FLAG_XHEAP`]).
     #[inline]
     fn inc_shared(&self) {
-        let _ = self.count.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-            (c < COUNT_IMMORTAL - 1).then(|| c + 1)
-        });
+        let _ = self
+            .count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                (c < COUNT_IMMORTAL - 1).then(|| c + 1)
+            });
     }
 
     /// [`Self::dec`] by threads that share the object. Returns whether
@@ -296,7 +317,11 @@ impl Heap {
             // its sweep's to free.
             super::super::traced_header_word()
         } else {
-            super::super::header_word(if self.counting.resources_only { crate::COUNT_IMMORTAL } else { 0 })
+            super::super::header_word(if self.counting.resources_only {
+                crate::COUNT_IMMORTAL
+            } else {
+                0
+            })
         };
         self.sync_inline_gate();
     }
@@ -317,7 +342,11 @@ impl Heap {
             Object::Enum(_) => variant,
             Object::Fn(_) => function,
             Object::Instance(gc) => {
-                if self.has_finalizer(gc.as_ref().type_id) { registered } else { plain }
+                if self.has_finalizer(gc.as_ref().type_id) {
+                    registered
+                } else {
+                    plain
+                }
             }
             _ => other,
         };
@@ -413,7 +442,9 @@ impl Heap {
             return;
         }
         let kind = match self.class_field_kinds(type_id).get(slot).copied() {
-            Some(common::WORD_UNKNOWN) | None => common::packed_word_kind(inst.as_ref().own_kinds(), slot),
+            Some(common::WORD_UNKNOWN) | None => {
+                common::packed_word_kind(inst.as_ref().own_kinds(), slot)
+            }
             Some(k) => k,
         };
         let old = inst.as_ref().storage.as_slice()[slot];
@@ -423,12 +454,19 @@ impl Heap {
         // Initialization and other shapes use the general word transfer.
         #[cfg(feature = "map-route-check")]
         let watch = inst.as_ref().slot_len() == 3 && slot > 0 && old.heap_addr() & !1 != 0;
-        if kind == common::WORD_POINTER && old.heap_addr() & !1 != 0 && self.rc_frees() && !self.counting.resources_only
+        if kind == common::WORD_POINTER
+            && old.heap_addr() & !1 != 0
+            && self.rc_frees()
+            && !self.counting.resources_only
             && let Some(plan) = TaggedTransfer::prepare_field(self, *inst, old, value)
         {
             #[cfg(feature = "map-route-check")]
             if watch {
-                eprintln!("map-field coil {slot} {} {}", plan.acquire.is_some(), plan.retire.is_some());
+                eprintln!(
+                    "map-field coil {slot} {} {}",
+                    plan.acquire.is_some(),
+                    plan.retire.is_some()
+                );
             }
             plan.publish(self, || {
                 inst.as_mut().set_slot(slot, value);
@@ -513,7 +551,9 @@ impl Heap {
     #[inline]
     fn rc_publish_fresh(&self, incoming: Option<Object>) {
         let actions = TaggedTransfer::actions(None, incoming, false);
-        if actions & 1 != 0 && let Some(o) = incoming {
+        if actions & 1 != 0
+            && let Some(o) = incoming
+        {
             self.rc_inc_obj(o);
         }
     }
@@ -544,10 +584,19 @@ impl Heap {
 
     /// Reduce a uniform range of live pointer words to one counted fill.
     /// Distinct arrays own separate buffers. No source borrow crosses growth.
-    pub(crate) fn rc_copy_uniform_words(&self, dst: Gc<ObjArray>, src: Gc<ObjArray>, lo: usize, hi: usize) -> Option<()> {
+    pub(crate) fn rc_copy_uniform_words(
+        &self,
+        dst: Gc<ObjArray>,
+        src: Gc<ObjArray>,
+        lo: usize,
+        hi: usize,
+    ) -> Option<()> {
         let source = src.as_ref();
-        if source.elem_kind() != common::WORD_POINTER || dst.as_ref().elem_kind() != common::WORD_POINTER
-            || !self.rc_frees() || self.counting.resources_only || src.as_ptr() == dst.as_ptr()
+        if source.elem_kind() != common::WORD_POINTER
+            || dst.as_ref().elem_kind() != common::WORD_POINTER
+            || !self.rc_frees()
+            || self.counting.resources_only
+            || src.as_ptr() == dst.as_ptr()
             || !TaggedTransfer::local(self, Object::Array(src))
         {
             return None;
@@ -556,7 +605,8 @@ impl Heap {
         let (&value, rest) = range.split_first()?;
         // Compare full words, including niche bits. Sample the far end
         // before scanning a potentially long repeated prefix.
-        if rest.last() != Some(&value) || (value.heap_addr() & !1) == Object::Array(src).addr()
+        if rest.last() != Some(&value)
+            || (value.heap_addr() & !1) == Object::Array(src).addr()
             || !rest.iter().all(|&v| v == value)
         {
             return None;
@@ -566,9 +616,18 @@ impl Heap {
 
     /// Append copies of one live pointer into existing word storage.
     /// None leaves the counts, storage and length untouched for host_vec_fill.
-    pub(crate) fn rc_fill_words(&self, mut array: Gc<ObjArray>, value: Value, n: usize) -> Option<()> {
+    pub(crate) fn rc_fill_words(
+        &self,
+        mut array: Gc<ObjArray>,
+        value: Value,
+        n: usize,
+    ) -> Option<()> {
         let arr = array.as_ref();
-        if n == 0 || arr.elem_kind() != common::WORD_POINTER || !self.rc_frees() || self.counting.resources_only {
+        if n == 0
+            || arr.elem_kind() != common::WORD_POINTER
+            || !self.rc_frees()
+            || self.counting.resources_only
+        {
             return None;
         }
         let end = arr.words()?.len().checked_add(n)?;
@@ -592,7 +651,9 @@ impl Heap {
         // hooks cannot poll or change managed owners. Leave even the array's
         // reference flag alone until growth succeeds.
         let arr = array.as_mut();
-        let ArrayData::Words(words) = &mut arr.data else { return None };
+        let ArrayData::Words(words) = &mut arr.data else {
+            return None;
+        };
         if end > words.capacity() {
             let grow = growth_extra(words, n, false)?;
             words.try_reserve_exact(grow).ok()?;
@@ -607,7 +668,13 @@ impl Heap {
 
     /// Shared two-word LaneStore. A rejected snapshot has no side effects.
     /// The frame keeps the incoming word alive until publication finishes.
-    pub(crate) fn rc_store_tagged_element(&self, mut array: Gc<ObjArray>, index: usize, words: [Value; 2], mask: u64) -> bool {
+    pub(crate) fn rc_store_tagged_element(
+        &self,
+        mut array: Gc<ObjArray>,
+        index: usize,
+        words: [Value; 2],
+        mask: u64,
+    ) -> bool {
         let arr = array.as_ref();
         if arr.lanes() != 2 || index >= arr.len() {
             return false;
@@ -625,14 +692,23 @@ impl Heap {
             return true;
         };
         #[cfg(feature = "push-route-check")]
-        eprintln!("tag-store coil {} {}", plan.acquire.is_some(), plan.retire.is_some());
+        eprintln!(
+            "tag-store coil {} {}",
+            plan.acquire.is_some(),
+            plan.retire.is_some()
+        );
         plan.publish(self, || array.as_mut().set_lanes(index, &words))
     }
 
     /// Store an existing local pointer edge. None leaves the ordinary
     /// StoreIndex path untouched, including any representation changes.
     #[inline]
-    pub(crate) fn rc_store_word_element(&self, mut array: Gc<ObjArray>, index: i64, next: Value) -> Option<bool> {
+    pub(crate) fn rc_store_word_element(
+        &self,
+        mut array: Gc<ObjArray>,
+        index: i64,
+        next: Value,
+    ) -> Option<bool> {
         let plan = TaggedTransfer::prepare_word(self, array, index, next)?;
         #[cfg(feature = "push-route-check")]
         let actions = u8::from(plan.acquire.is_some()) + 2 * u8::from(plan.retire.is_some());
@@ -650,13 +726,17 @@ impl Heap {
         if !self.rc_counting() {
             return None;
         }
-        let o @ Object::Array(a) = self.rc_object(v)? else { return None };
+        let o @ Object::Array(a) = self.rc_object(v)? else {
+            return None;
+        };
         (a.as_ref().lanes() > 1).then(|| (o, self.rc_lane_words(o, index), index))
     }
 
     /// [`Self::rc_after`] of [`Self::rc_before_lane`]'s element.
     pub fn rc_after_lane(&self, before: Option<(Object, Vec<u64>, usize)>) {
-        let Some((o, old, index)) = before else { return };
+        let Some((o, old, index)) = before else {
+            return;
+        };
         // These are ordered batches, not an address-sorted census. No
         // local carry was certified before the store. Preserve the order
         // of pending zero crossings even for shared and dynamic owners.
@@ -685,7 +765,13 @@ impl Heap {
     /// Shared LaneStore boundary. An unsupported shape or owner takes the
     /// original path before any count changes. The old and new tuples
     /// coexist until every changed incoming lane owns its word.
-    pub(crate) fn rc_store_wide_element(&self, mut array: Gc<ObjArray>, index: usize, words: &[Value], mask: u64) -> bool {
+    pub(crate) fn rc_store_wide_element(
+        &self,
+        mut array: Gc<ObjArray>,
+        index: usize,
+        words: &[Value],
+        mask: u64,
+    ) -> bool {
         let arr = array.as_ref();
         if index >= arr.len() || words.len() != arr.lanes() {
             return false;
@@ -728,18 +814,30 @@ impl Heap {
     /// Arena and tracing arrays need not be counted even when their
     /// elements are. Certify the holder by location and layout, and the
     /// instance edges by their own live counts. Decline before publication.
-    fn rc_store_resource_tuple(&self, mut array: Gc<ObjArray>, index: usize, words: &[Value], mask: u64) -> Option<bool> {
+    fn rc_store_resource_tuple(
+        &self,
+        mut array: Gc<ObjArray>,
+        index: usize,
+        words: &[Value],
+        mask: u64,
+    ) -> Option<bool> {
         let arr = array.as_ref();
         let holder = Object::Array(array);
-        if !self.rc_counting() || words.len() != 3 || arr.lanes() != 3
-            || !(1..=7).contains(&mask) || arr.tag_mask() != mask
-            || !self.slab.contains_slot(holder.addr()) || holder.is_xheap()
+        if !self.rc_counting()
+            || words.len() != 3
+            || arr.lanes() != 3
+            || !(1..=7).contains(&mask)
+            || arr.tag_mask() != mask
+            || !self.slab.contains_slot(holder.addr())
+            || holder.is_xheap()
         {
             return None;
         }
         let old = arr.get_lanes(index)?;
         let instance = |word| {
-            let obj @ Object::Instance(_) = self.rc_object(word)? else { return None };
+            let obj @ Object::Instance(_) = self.rc_object(word)? else {
+                return None;
+            };
             // Leave headroom for all three occurrences, including duplicates.
             (TaggedTransfer::local(self, obj) && obj.rc_count() < COUNT_IMMORTAL - 3).then_some(obj)
         };
@@ -770,7 +868,9 @@ impl Heap {
     pub fn rc_set_wide_lanes(&self, arr: &mut ObjArray, index: usize, lanes: &[Value]) -> bool {
         let (k, mask) = (arr.lanes(), arr.tag_mask);
         let old: [Value; common::PACKED_KIND_WORDS] = match arr.get_lanes(index) {
-            Some(w) if self.rc_counting() && mask != 0 => std::array::from_fn(|j| w.get(j).copied().unwrap_or_default()),
+            Some(w) if self.rc_counting() && mask != 0 => {
+                std::array::from_fn(|j| w.get(j).copied().unwrap_or_default())
+            }
             Some(_) => return arr.set_lanes(index, lanes),
             None => return false,
         };
@@ -787,10 +887,14 @@ impl Heap {
 
     /// The objects element `index` of the lane array `o` names.
     fn rc_lane_words(&self, o: Object, index: usize) -> Vec<u64> {
-        let Object::Array(a) = o else { return Vec::new() };
+        let Object::Array(a) = o else {
+            return Vec::new();
+        };
         let a = a.as_ref();
         let (k, mask) = (a.lanes(), a.tag_mask);
-        let Some(words) = a.gc_words() else { return Vec::new() };
+        let Some(words) = a.gc_words() else {
+            return Vec::new();
+        };
         (index * k..(index * k + k).min(words.len()))
             .filter(|&i| ObjArray::lane_pointer(words, k, mask, i))
             .filter_map(|i| self.rc_object(words[i]))
@@ -879,7 +983,10 @@ impl Heap {
     pub(crate) fn rc_object_of_kind(&self, v: Value, kind: u8) -> Option<Object> {
         if kind == common::WORD_POINTER {
             let addr = v.heap_addr() & !1;
-            if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
+            if addr == 0
+                || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN)
+                || !self.typed_may_contain(addr)
+            {
                 return None;
             }
             // SAFETY: a pointer word in the slab's range is a live object's
@@ -911,7 +1018,9 @@ impl Heap {
         let packed = array.is_packed();
         let incoming = if packed { None } else { self.rc_object(word) };
         let actions = TaggedTransfer::actions(None, incoming, false);
-        if actions & 1 != 0 && let Some(o) = incoming {
+        if actions & 1 != 0
+            && let Some(o) = incoming
+        {
             self.rc_inc_obj(o);
         }
         #[cfg(feature = "push-route-check")]
@@ -957,10 +1066,14 @@ impl Heap {
         let carry = matches!((outgoing, incoming), (Some(a), Some(b))
             if a.addr() == b.addr() && TaggedTransfer::local(self, a));
         let actions = TaggedTransfer::actions(outgoing, incoming, carry);
-        if actions & 1 != 0 && let Some(o) = incoming {
+        if actions & 1 != 0
+            && let Some(o) = incoming
+        {
             self.rc_inc_obj(o);
         }
-        if actions & 2 != 0 && let Some(o) = outgoing {
+        if actions & 2 != 0
+            && let Some(o) = outgoing
+        {
             self.rc_dec_pending(o);
         }
         actions
@@ -1174,7 +1287,10 @@ impl Heap {
             let scheduled = spilled && self.release_owned_spill(obj, &mut stack);
             #[cfg(feature = "spill-route-check")]
             if alternating {
-                eprintln!("dense-pair-route {}", if scheduled { "coil" } else { "dynamic" });
+                eprintln!(
+                    "dense-pair-route {}",
+                    if scheduled { "coil" } else { "dynamic" }
+                );
             }
             if scheduled {
                 n += 1;
@@ -1205,12 +1321,22 @@ impl Heap {
     /// identical words. Never skip a zero crossing or inspect a later
     /// owner's count before processing the previous run's last edge.
     #[inline(never)]
-    fn release_vector_runs(&mut self, array: Gc<ObjArray>, stack: &mut Vec<Object>) -> Option<usize> {
+    fn release_vector_runs(
+        &mut self,
+        array: Gc<ObjArray>,
+        stack: &mut Vec<Object>,
+    ) -> Option<usize> {
         let obj = Object::Array(array);
         let a = array.as_ref();
-        if a.elem_kind() != common::WORD_POINTER || !self.rc_frees()
-            || self.counting.resources_only || obj.rc_count() != 0
-            || obj.is_xheap() || obj.is_traced() || obj.is_shared() || obj.is_pinned() || obj.is_weak_target()
+        if a.elem_kind() != common::WORD_POINTER
+            || !self.rc_frees()
+            || self.counting.resources_only
+            || obj.rc_count() != 0
+            || obj.is_xheap()
+            || obj.is_traced()
+            || obj.is_shared()
+            || obj.is_pinned()
+            || obj.is_weak_target()
             || !self.slab.contains_slot(obj.addr())
         {
             return None;
@@ -1222,9 +1348,15 @@ impl Heap {
             // One singleton can separate runs. For a longer gap, stop
             // looking for runs and release the remaining suffix once.
             if len == 1 && !Self::following_run(rest) {
-                return Some(freed + self.release_element_words(words, common::WORD_POINTER, stack));
+                return Some(
+                    freed + self.release_element_words(words, common::WORD_POINTER, stack),
+                );
             }
-            let take = if len > 1 { self.retire_vector_run(word, len) } else { 0 };
+            let take = if len > 1 {
+                self.retire_vector_run(word, len)
+            } else {
+                0
+            };
             if take < len {
                 freed += self.release_element_words(&words[take..len], common::WORD_POINTER, stack);
             }
@@ -1243,13 +1375,16 @@ impl Heap {
         unsafe extern "C" {
             fn coil_bootstrap_rc_vector_release(ctx: *const u64, owners: u64, edges: u64) -> u64;
         }
-        let Some(child) = TaggedTransfer::word_owner(self, word) else { return 0 };
+        let Some(child) = TaggedTransfer::word_owner(self, word) else {
+            return 0;
+        };
         let owners = child.rc_count();
         if child.is_shared() || n > owners as usize {
             return 0;
         }
         // SAFETY: the private no-alloc plan receives only scalar counts.
-        let take = unsafe { coil_bootstrap_rc_vector_release(std::ptr::null(), owners.into(), n as u64) };
+        let take =
+            unsafe { coil_bootstrap_rc_vector_release(std::ptr::null(), owners.into(), n as u64) };
         if take == 0 || take > n as u64 || take >= u64::from(owners) {
             return 0;
         }
@@ -1269,10 +1404,13 @@ impl Heap {
         if kind != common::WORD_POINTER && kind != common::WORD_UNKNOWN {
             return 0;
         }
-        let Some(words) = a.as_ref().gc_words() else { return 0 };
+        let Some(words) = a.as_ref().gc_words() else {
+            return 0;
+        };
         // Look for a run at the front or just after a single leading
         // word. Vectors without repeats need no separate scan.
-        if kind == common::WORD_POINTER && words.len() >= 2
+        if kind == common::WORD_POINTER
+            && words.len() >= 2
             && (words[0] == words[1] || Self::following_run(&words[1..]))
             && let Some(freed) = self.release_vector_runs(a, stack)
         {
@@ -1281,11 +1419,17 @@ impl Heap {
         self.release_element_words(words, kind, stack)
     }
 
-    fn release_element_words(&mut self, words: &[Value], kind: u8, stack: &mut Vec<Object>) -> usize {
+    fn release_element_words(
+        &mut self,
+        words: &[Value],
+        kind: u8,
+        stack: &mut Vec<Object>,
+    ) -> usize {
         let (ptr, len) = (words.as_ptr(), words.len());
         // Pointer words: a young inline string at its last owner frees
         // without the general tests.
-        let strings = (!cfg!(feature = "rc-check") && kind == common::WORD_POINTER).then(string_free);
+        let strings =
+            (!cfg!(feature = "rc-check") && kind == common::WORD_POINTER).then(string_free);
         let mut n = 0;
         for i in 0..len {
             // SAFETY: the array is live until this release frees it, and
@@ -1302,7 +1446,9 @@ impl Heap {
                         continue;
                     }
                     // SAFETY: as below.
-                    let Some(o) = (unsafe { Object::from_header(addr) }) else { continue };
+                    let Some(o) = (unsafe { Object::from_header(addr) }) else {
+                        continue;
+                    };
                     if self.rc_dec_obj(o) {
                         stack.push(o);
                     }
@@ -1317,10 +1463,14 @@ impl Heap {
                     continue;
                 }
                 // SAFETY: as above.
-                let Some(o) = (unsafe { Object::from_header(addr) }) else { continue };
+                let Some(o) = (unsafe { Object::from_header(addr) }) else {
+                    continue;
+                };
                 o
             } else {
-                let Some(o) = self.rc_object_of_kind(v, kind) else { continue };
+                let Some(o) = self.rc_object_of_kind(v, kind) else {
+                    continue;
+                };
                 o
             };
             if !self.rc_dec_obj(o) {
@@ -1366,7 +1516,11 @@ impl Heap {
         }
         // SAFETY: the guard established string kind before the tag load.
         let tag = unsafe { *((addr + u64::from(sf.tag_at)) as *const u8) };
-        let plan = if tag == sf.inline_tag { STRING_DIRECT[8] } else { STRING_DIRECT[0] };
+        let plan = if tag == sf.inline_tag {
+            STRING_DIRECT[8]
+        } else {
+            STRING_DIRECT[0]
+        };
         if plan == 0 {
             return false;
         }
@@ -1380,7 +1534,10 @@ impl Heap {
         // the header is poisoned as `Gc::recycle` leaves it.
         unsafe { p.write(h & sf.header_keep) };
         // SAFETY: a young slot of the string class, poisoned.
-        unsafe { self.slab.push_young_free(sf.class as usize, NonNull::new_unchecked(p.cast())) };
+        unsafe {
+            self.slab
+                .push_young_free(sf.class as usize, NonNull::new_unchecked(p.cast()))
+        };
         #[cfg(feature = "string-audit")]
         eprintln!("str-policy direct-free {addr}");
         true
@@ -1410,7 +1567,11 @@ impl Heap {
             | (usize::from(s.as_ref().interned()) << 2);
         // Specialize the most frequent schedule without changing the
         // source of the decision. The nonzero rows handle all other states.
-        let plan = if facts == 0 { STRING_RELEASE[0] } else { STRING_RELEASE[facts] };
+        let plan = if facts == 0 {
+            STRING_RELEASE[0]
+        } else {
+            STRING_RELEASE[facts]
+        };
         #[cfg(feature = "string-audit")]
         eprintln!("str-policy release {facts} {plan}");
         plan
@@ -1439,7 +1600,11 @@ impl Heap {
         }
         if plan & 3 == 2 {
             // An equal string may have replaced this entry.
-            if self.strings.find(&s.as_ref().data, s.as_ref().hash_code()).is_some_and(|i| i.as_ptr() == s.as_ptr()) {
+            if self
+                .strings
+                .find(&s.as_ref().data, s.as_ref().hash_code())
+                .is_some_and(|i| i.as_ptr() == s.as_ptr())
+            {
                 self.strings.remove(s);
             }
             plan >>= 2;
@@ -1491,7 +1656,12 @@ impl Heap {
                 let p = &e.as_ref().payload;
                 let (n, kinds) = (p.as_slice().len(), p.kinds());
                 n <= common::PACKED_KIND_WORDS
-                    && (0..n).all(|i| matches!(common::packed_word_kind(kinds, i), common::WORD_SCALAR | common::WORD_BYTE))
+                    && (0..n).all(|i| {
+                        matches!(
+                            common::packed_word_kind(kinds, i),
+                            common::WORD_SCALAR | common::WORD_BYTE
+                        )
+                    })
             }
             Object::Array(a) => a.as_ref().holds_no_refs(),
             _ => false,
@@ -1535,7 +1705,10 @@ impl Heap {
     #[inline(always)]
     fn rc_typed(&self, v: Value) -> Option<Object> {
         let addr = v.heap_addr() & !1;
-        if addr == 0 || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN) || !self.typed_may_contain(addr) {
+        if addr == 0
+            || !addr.is_multiple_of(crate::memory::OBJECT_ALIGN)
+            || !self.typed_may_contain(addr)
+        {
             return None;
         }
         // SAFETY: the slab's span stays mapped and the word names a slot start.
@@ -1647,10 +1820,17 @@ impl Heap {
             let (kind, width, stride) = match obj {
                 Object::Instance(i) => ("instance", i.as_ref().slot_len(), 0),
                 Object::Enum(e) => ("enum", e.as_ref().payload.as_slice().len(), 0),
-                Object::Array(a) => ("array", a.as_ref().gc_words().map_or(0, |w| w.len()), a.as_ref().lanes()),
+                Object::Array(a) => (
+                    "array",
+                    a.as_ref().gc_words().map_or(0, |w| w.len()),
+                    a.as_ref().lanes(),
+                ),
                 _ => ("other", 0, 0),
             };
-            eprintln!("child-source {_destination} {kind} {width} {stride} {}", stack.len() - base);
+            eprintln!(
+                "child-source {_destination} {kind} {width} {stride} {}",
+                stack.len() - base
+            );
         }
         self.retire_resolved_children(stack, base);
     }
@@ -1670,7 +1850,11 @@ impl Heap {
             }
             let mut plan = u16::from_le_bytes([PLANS[2 * mask], PLANS[2 * mask + 1]]);
             #[cfg(feature = "child-worklist-check")]
-            eprintln!("child-worklist coil {} {} {width} {mask} {plan}", stack.len() - base, start - base);
+            eprintln!(
+                "child-worklist coil {} {} {width} {mask} {plan}",
+                stack.len() - base,
+                start - base
+            );
             // The verified schedule visits only local last owners in order,
             // so a write can never overwrite a later source. Pop still
             // checks the live release hook. Unboxing clears its moved list.
@@ -1699,7 +1883,11 @@ impl Heap {
         if !self.rc_counts_live() {
             return;
         }
-        struct Own<'a>(&'a Heap, &'a mut std::collections::HashMap<u64, Vec<u64>>, u64);
+        struct Own<'a>(
+            &'a Heap,
+            &'a mut std::collections::HashMap<u64, Vec<u64>>,
+            u64,
+        );
         impl SlotVisitor for Own<'_> {
             fn word(&mut self, v: &Value, kind: u8) {
                 if kind != common::WORD_POINTER && kind != common::WORD_UNKNOWN {
@@ -1712,7 +1900,11 @@ impl Heap {
                 // SAFETY: a slot origin in a mapped chunk.
                 match unsafe { Object::from_header(addr) } {
                     Some(_) => self.1.entry(addr).or_default().push(self.2),
-                    None => assert!(kind != common::WORD_POINTER, "rc-check: the object at {:#x} holds a freed object at {addr:#x}", self.2),
+                    None => assert!(
+                        kind != common::WORD_POINTER,
+                        "rc-check: the object at {:#x} holds a freed object at {addr:#x}",
+                        self.2
+                    ),
                 }
             }
 
@@ -1731,12 +1923,22 @@ impl Heap {
         }
         for (addr, holders) in owners {
             // SAFETY: counted above as a live object's address.
-            let Some(o) = (unsafe { Object::from_header(addr) }) else { continue };
+            let Some(o) = (unsafe { Object::from_header(addr) }) else {
+                continue;
+            };
             let (c, n) = (o.rc_count(), holders.len() as u32);
             if c < COUNT_IMMORTAL - 1 && c < n {
                 // SAFETY: each holder is a live object's address.
-                let named: Vec<String> = holders.iter().filter_map(|&h| unsafe { Object::from_header(h) }).map(|h| format!("{} {:#x}", kind_name(h), h.addr())).collect();
-                panic!("rc-check: the {} at {addr:#x} has count {c}, but {n} heap words own it (in {})", kind_name(o), named.join(", "));
+                let named: Vec<String> = holders
+                    .iter()
+                    .filter_map(|&h| unsafe { Object::from_header(h) })
+                    .map(|h| format!("{} {:#x}", kind_name(h), h.addr()))
+                    .collect();
+                panic!(
+                    "rc-check: the {} at {addr:#x} has count {c}, but {n} heap words own it (in {})",
+                    kind_name(o),
+                    named.join(", ")
+                );
             }
         }
     }
@@ -1747,9 +1949,13 @@ impl Heap {
         // What an immortal object holds (a static's value restored from the
         // compile-time snapshot, written since) lives as long as it does.
         let mut exempt = self.counting.leak_exempt.clone();
-        let immortal: Vec<Object> = self.objects().filter(|o| o.rc_count() == COUNT_IMMORTAL).collect();
+        let immortal: Vec<Object> = self
+            .objects()
+            .filter(|o| o.rc_count() == COUNT_IMMORTAL)
+            .collect();
         self.reach_into(immortal, &mut exempt);
-        let mut by_kind: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
+        let mut by_kind: std::collections::BTreeMap<&str, (usize, usize)> =
+            std::collections::BTreeMap::new();
         for obj in self.objects() {
             if obj.rc_count() == COUNT_IMMORTAL || exempt.contains(&obj.addr()) {
                 continue;
@@ -1763,14 +1969,20 @@ impl Heap {
             return;
         }
         let (n, bytes) = by_kind.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        let kinds: Vec<String> = by_kind.iter().map(|(k, (c, _))| format!("{k} {c}")).collect();
+        let kinds: Vec<String> = by_kind
+            .iter()
+            .map(|(k, (c, _))| format!("{k} {c}"))
+            .collect();
         // Under another strategy than counting, the line names it: only its
         // counted (resource) objects can be left.
         let strategy = match self.memory() {
             common::MemoryStrategy::Counting => String::new(),
             m => format!(" ({})", m.name()),
         };
-        eprintln!("coil rc-leaks{strategy}: {n} objects, {bytes} bytes ({})", kinds.join(", "));
+        eprintln!(
+            "coil rc-leaks{strategy}: {n} objects, {bytes} bytes ({})",
+            kinds.join(", ")
+        );
     }
 
     /// [`Self::report_leaks`] leaves out `roots` (the statics' words as the
@@ -1812,7 +2024,11 @@ impl Heap {
     /// count ops count the word, and the box goes. A box someone else owns
     /// (its count above zero) stays.
     pub(crate) fn rc_unbox(&mut self, obj: Object) {
-        if !self.rc_frees() || !self.rc_counts_live() || obj.rc_count() != 0 || !self.rc_releasable(obj) {
+        if !self.rc_frees()
+            || !self.rc_counts_live()
+            || obj.rc_count() != 0
+            || !self.rc_releasable(obj)
+        {
             return;
         }
         // A payload that reaches zero is the caller's to count, not freed.
@@ -1826,8 +2042,12 @@ impl Heap {
 
     /// Ask Coil whether this callback still needs a turn outside `scheduled`.
     pub(in crate::memory) fn cleanup_due(&self, scheduled: &[u64], candidate: u64) -> bool {
-        let due = self.slab_code().and_then(|code| code.strategy().cleanup_due)
-            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cleanup_due));
+        let due = self
+            .slab_code()
+            .and_then(|code| code.strategy().cleanup_due)
+            .unwrap_or(crate::native::SlabFn::Native(
+                crate::native::bootstrap::cleanup_due,
+            ));
         let span = [scheduled.as_ptr() as u64, scheduled.len() as u64];
         // SAFETY: the trusted hook compares opaque identities in a borrowed
         // slice. It neither dereferences objects nor invokes callbacks.
@@ -1872,11 +2092,17 @@ impl Heap {
             i += 1;
             // Apply Coil's folded selector only to objects admitted by
             // the ownership walk. Never prune children of a skipped parent.
-            let [registered, claimed] = *include_bytes!(concat!(env!("OUT_DIR"), "/scope_candidate.bin"));
-            if u8::from(self.finalizer_object(obj)) == registered && u8::from(obj.is_finalized()) == claimed {
+            let [registered, claimed] =
+                *include_bytes!(concat!(env!("OUT_DIR"), "/scope_candidate.bin"));
+            if u8::from(self.finalizer_object(obj)) == registered
+                && u8::from(obj.is_finalized()) == claimed
+            {
                 drops.push(obj);
             }
-            if !matches!(obj, Object::Array(_) | Object::Enum(_) | Object::Instance(_)) {
+            if !matches!(
+                obj,
+                Object::Array(_) | Object::Enum(_) | Object::Instance(_)
+            ) {
                 continue;
             }
             kids.clear();
@@ -1902,8 +2128,12 @@ impl Heap {
             | (u64::from(matches!(obj, Object::Enum(e) if e.as_ref().payload.is_empty())) << 2)
             | (u64::from(matches!(obj, Object::Root(r) if r.as_ref().payload.is_some())) << 3)
             | (u64::from(matches!(obj, Object::Library(_))) << 4);
-        let decide = self.slab_code().and_then(|code| code.strategy().release_action)
-            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_action));
+        let decide = self
+            .slab_code()
+            .and_then(|code| code.strategy().release_action)
+            .unwrap_or(crate::native::SlabFn::Native(
+                crate::native::bootstrap::release_action,
+            ));
         // SAFETY: both inputs are scalars. No pointers enter the hook.
         unsafe { decide.call(std::ptr::null(), u64::from(after), flags) }
     }
@@ -1915,7 +2145,11 @@ impl Heap {
         let action = if leaf { self.release_action(obj) } else { 3 };
         let immediate = Self::leaf_placement(leaf, action);
         #[cfg(feature = "leaf-route-check")]
-        eprintln!("leaf-placement {_site} coil {} {action} {}", u8::from(leaf), u8::from(immediate));
+        eprintln!(
+            "leaf-placement {_site} coil {} {action} {}",
+            u8::from(leaf),
+            u8::from(immediate)
+        );
         immediate
     }
 
@@ -1928,7 +2162,6 @@ impl Heap {
     fn rc_releasable(&self, obj: Object) -> bool {
         self.release_action(obj) == 1
     }
-
 }
 
 /// A kind's name, as the leak report and the count check print it.
@@ -1965,7 +2198,13 @@ impl<'a> WordKinds<'a> {
         match o {
             Object::Instance(i) => {
                 let i = i.as_ref();
-                Self::Class(common::ClassSlotKinds::new(heap.class_field_kinds(i.type_id), i.storage.as_slice().len()).with_own(i.storage.kinds()))
+                Self::Class(
+                    common::ClassSlotKinds::new(
+                        heap.class_field_kinds(i.type_id),
+                        i.storage.as_slice().len(),
+                    )
+                    .with_own(i.storage.kinds()),
+                )
             }
             Object::Enum(e) => Self::Enum(e.as_ref().payload.kinds(), 0),
             _ => Self::Enum(0, 0),
@@ -1987,20 +2226,27 @@ impl<'a> WordKinds<'a> {
 
 // Folded by the machine build, never dispatched through user strategy code.
 // The two low action bits acquire and retire. A carried owner needs neither.
-const TAGGED_TRANSFERS: &[u8; 8] = include_bytes!(concat!(env!("OUT_DIR"), "/tagged_transfers.bin"));
+const TAGGED_TRANSFERS: &[u8; 8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/tagged_transfers.bin"));
 
 impl Heap {
     // The caller holds a SharedWord through installation. Check the
     // destination's own resolution before allowing the transport owner
     // to become the static or argument owner. Exclude handles and finalizers.
     pub(crate) fn carry_read_owner(&self, word: u64, fork_argument: bool) -> bool {
-        if self.memory() != common::MemoryStrategy::Counting || !self.rc_frees() || !self.shares_objects() {
+        if self.memory() != common::MemoryStrategy::Counting
+            || !self.rc_frees()
+            || !self.shares_objects()
+        {
             return false;
         }
         let Some(o) = self.rc_object(Value::from(word)) else {
             return false;
         };
-        if !o.is_xheap() || self.owns_slot(o.addr()) || !(1..COUNT_IMMORTAL - 1).contains(&o.rc_count()) {
+        if !o.is_xheap()
+            || self.owns_slot(o.addr())
+            || !(1..COUNT_IMMORTAL - 1).contains(&o.rc_count())
+        {
             return false;
         }
         match o {
@@ -2012,7 +2258,9 @@ impl Heap {
                 let tuple = e.as_ref();
                 let payload = &tuple.payload;
                 let len = payload.len();
-                if !tuple.is_tuple() || tuple.type_id != 0 || !(3..=common::PACKED_KIND_WORDS).contains(&len)
+                if !tuple.is_tuple()
+                    || tuple.type_id != 0
+                    || !(3..=common::PACKED_KIND_WORDS).contains(&len)
                     || (!payload.is_inline() && payload.spill_capacity() < len)
                 {
                     return false;
@@ -2024,7 +2272,8 @@ impl Heap {
                     match common::packed_word_kind(payload.kinds(), i) {
                         common::WORD_SCALAR => continue,
                         common::WORD_POINTER => {
-                            let owner = home.get_or_insert_with(|| crate::memory::published_owner(o.addr()));
+                            let owner = home
+                                .get_or_insert_with(|| crate::memory::published_owner(o.addr()));
                             if !owner.is_some_and(|id| self.fork_read_edge(id, value)) {
                                 return false;
                             }
@@ -2044,7 +2293,9 @@ impl Heap {
                 if !leaf {
                     let valid = crate::memory::published_owner(word)
                         .is_some_and(|home| self.fork_read_edge(home, Value::from(word)));
-                    if !valid { return false }
+                    if !valid {
+                        return false;
+                    }
                 }
             }
             _ => return false,
@@ -2059,8 +2310,12 @@ impl Heap {
         if self.fork_string_edge(home, word) {
             return true;
         }
-        let Some(root) = self.fork_read_array(home, word) else { return false };
-        let Some(words) = Self::fork_pointer_words(root.as_ref()) else { return false };
+        let Some(root) = self.fork_read_array(home, word) else {
+            return false;
+        };
+        let Some(words) = Self::fork_pointer_words(root.as_ref()) else {
+            return false;
+        };
         // Keep the flat case allocation-free, including repeated strings.
         if self.fork_string_edge(home, words[0]) {
             return words[1..].iter().all(|&v| self.fork_string_edge(home, v));
@@ -2072,19 +2327,33 @@ impl Heap {
         if crate::memory::published_owner(word.bits()) != Some(home) {
             return None;
         }
-        let child @ Object::Array(a) = self.rc_object(word)? else { return None };
-        (child.addr() == word.bits() && child.is_xheap() && child.is_shared()
-            && !child.is_pinned() && !child.is_traced() && (1..COUNT_IMMORTAL - 1).contains(&child.rc_count()))
-            .then_some(a)
+        let child @ Object::Array(a) = self.rc_object(word)? else {
+            return None;
+        };
+        (child.addr() == word.bits()
+            && child.is_xheap()
+            && child.is_shared()
+            && !child.is_pinned()
+            && !child.is_traced()
+            && (1..COUNT_IMMORTAL - 1).contains(&child.rc_count()))
+        .then_some(a)
     }
 
     // Acyclic arrays with a common leaf kind and depth. The stack borrows
     // live handles only for this call. None in the map means active (a
     // back edge), Some(depth) means we already checked this alias here.
     // Refuse before moving any owner if either scratch allocation fails.
-    fn fork_nested_arrays(&self, home: crate::memory::HeapId, addr: u64, root: Gc<ObjArray>) -> Option<()> {
+    fn fork_nested_arrays(
+        &self,
+        home: crate::memory::HeapId,
+        addr: u64,
+        root: Gc<ObjArray>,
+    ) -> Option<()> {
         #[derive(Clone, Copy, PartialEq)]
-        enum Leaf { String, ScalarWords }
+        enum Leaf {
+            String,
+            ScalarWords,
+        }
         let mut seen = std::collections::HashMap::new();
         let mut stack = Vec::new();
         let mut leaves = None;
@@ -2102,21 +2371,29 @@ impl Heap {
             *next += 1;
             if self.fork_string_edge(home, word) {
                 let shape = (stack.len(), Leaf::String);
-                if *leaves.get_or_insert(shape) != shape { return None }
+                if *leaves.get_or_insert(shape) != shape {
+                    return None;
+                }
                 continue;
             }
             let child = self.fork_read_array(home, word)?;
             // This child owns its buffer, but no further edges. Require
             // the current one-lane scalar stamp, never a no-refs hint.
             if child.as_ref().is_scalar_words() {
-                if child.as_ref().words()?.is_empty() { return None }
+                if child.as_ref().words()?.is_empty() {
+                    return None;
+                }
                 let shape = (stack.len(), Leaf::ScalarWords);
-                if *leaves.get_or_insert(shape) != shape { return None }
+                if *leaves.get_or_insert(shape) != shape {
+                    return None;
+                }
                 continue;
             }
             let depth = stack.len().checked_add(1)?;
             if let Some(done) = seen.get(&word.bits()) {
-                if *done != Some(depth) { return None }
+                if *done != Some(depth) {
+                    return None;
+                }
                 continue;
             }
             seen.try_reserve(1).ok()?;
@@ -2130,8 +2407,10 @@ impl Heap {
     // An old sharing mark says nothing about today's slots. A joined
     // caller may have changed a unique local without a runtime Cow.
     fn fork_pointer_words(array: &ObjArray) -> Option<&[Value]> {
-        if array.elem_kind() != common::WORD_POINTER || array.holds_no_refs()
-            || array.lanes() != 1 || array.tag_mask() != 0
+        if array.elem_kind() != common::WORD_POINTER
+            || array.holds_no_refs()
+            || array.lanes() != 1
+            || array.tag_mask() != 0
         {
             return None;
         }
@@ -2175,8 +2454,16 @@ impl TaggedTransfer {
         if !Self::local(heap, Object::Instance(holder)) {
             return None;
         }
-        let outgoing @ Object::Array(_) = Self::word_owner(heap, old)? else { return None };
-        let incoming @ Object::Array(_) = (if old == new { outgoing } else { Self::word_owner(heap, new)? }) else { return None };
+        let outgoing @ Object::Array(_) = Self::word_owner(heap, old)? else {
+            return None;
+        };
+        let incoming @ Object::Array(_) = (if old == new {
+            outgoing
+        } else {
+            Self::word_owner(heap, new)?
+        }) else {
+            return None;
+        };
         Some(Self::plan(heap, Some(outgoing), Some(incoming)))
     }
 
@@ -2186,7 +2473,10 @@ impl TaggedTransfer {
     #[inline]
     fn prepare_word(heap: &Heap, array: Gc<ObjArray>, index: i64, next: Value) -> Option<Self> {
         let arr = array.as_ref();
-        if arr.elem_kind() != common::WORD_POINTER || !heap.rc_frees() || heap.counting.resources_only {
+        if arr.elem_kind() != common::WORD_POINTER
+            || !heap.rc_frees()
+            || heap.counting.resources_only
+        {
             return None;
         }
         let old = *arr.words()?.get(usize::try_from(index).ok()?)?;
@@ -2194,7 +2484,11 @@ impl TaggedTransfer {
             return None;
         }
         let outgoing = Self::word_owner(heap, old)?;
-        let incoming = if old == next { outgoing } else { Self::word_owner(heap, next)? };
+        let incoming = if old == next {
+            outgoing
+        } else {
+            Self::word_owner(heap, next)?
+        };
         Some(Self::plan(heap, Some(outgoing), Some(incoming)))
     }
 
@@ -2203,7 +2497,8 @@ impl TaggedTransfer {
         if !heap.slab.contains_slot(word.heap_addr() & !1) {
             return None;
         }
-        heap.rc_object_of_kind(word, common::WORD_POINTER).filter(|&o| Self::live(o))
+        heap.rc_object_of_kind(word, common::WORD_POINTER)
+            .filter(|&o| Self::live(o))
     }
 
     #[inline]
@@ -2224,7 +2519,13 @@ impl TaggedTransfer {
         true
     }
 
-    fn prepare(heap: &Heap, array: Gc<ObjArray>, index: usize, next: &[Value; 2], mask: u64) -> Option<Self> {
+    fn prepare(
+        heap: &Heap,
+        array: Gc<ObjArray>,
+        index: usize,
+        next: &[Value; 2],
+        mask: u64,
+    ) -> Option<Self> {
         let arr = array.as_ref();
         if !heap.rc_frees() || heap.counting.resources_only || mask == 0 || mask != arr.tag_mask() {
             return None;
@@ -2236,7 +2537,9 @@ impl TaggedTransfer {
             if !ObjArray::lane_pointer(words, 2, mask, 0) || words[0].heap_addr() & !1 == 0 {
                 return Some(None);
             }
-            heap.rc_object(words[0]).filter(|&o| Self::local(heap, o)).map(Some)
+            heap.rc_object(words[0])
+                .filter(|&o| Self::local(heap, o))
+                .map(Some)
         };
         let old = owner(arr.get_lanes(index)?)?;
         let new = owner(next)?;
@@ -2273,7 +2576,10 @@ mod tests {
 
     #[test]
     fn resource_tuple_carries_both_aliases_and_counts_only_masked_lanes() {
-        for strategy in [common::MemoryStrategy::Arena, common::MemoryStrategy::MarkSweep] {
+        for strategy in [
+            common::MemoryStrategy::Arena,
+            common::MemoryStrategy::MarkSweep,
+        ] {
             let mut heap = Heap::default();
             heap.set_memory(strategy);
             heap.register_finalizer_type(7);
@@ -2282,7 +2588,8 @@ mod tests {
             a.rc_inc();
             b.rc_inc();
             let (x, y) = (Value::from(a.addr()), Value::from(b.addr()));
-            let (holder, array) = heap.alloc(ObjArray::from_lanes(vec![x, x, y], 3, 3), Object::Array);
+            let (holder, array) =
+                heap.alloc(ObjArray::from_lanes(vec![x, x, y], 3, 3), Object::Array);
             assert_eq!(holder.rc_count(), COUNT_IMMORTAL);
             assert_eq!((a.rc_count(), b.rc_count()), (3, 1));
             // The scalar happens to have the bits of a live owner.
@@ -2292,7 +2599,10 @@ mod tests {
                 ([x, y, y], (2, 2)),
                 ([y, y, x], (1, 3)),
             ] {
-                assert_eq!(heap.rc_store_resource_tuple(array, 0, &words, 3), Some(true));
+                assert_eq!(
+                    heap.rc_store_resource_tuple(array, 0, &words, 3),
+                    Some(true)
+                );
                 assert_eq!(array.as_ref().get_lanes(0).unwrap(), words);
                 assert_eq!((a.rc_count(), b.rc_count()), counts);
                 assert!(heap.counting.pending.borrow().is_empty());
@@ -2301,7 +2611,10 @@ mod tests {
             assert_eq!(heap.rc_store_resource_tuple(array, 1, &next, 3), None);
             assert_eq!(heap.rc_store_resource_tuple(array, 0, &next, 5), None);
             let (plain, _) = heap.alloc(ObjInstance::with_slots(8, vec![]), Object::Instance);
-            assert_eq!(heap.rc_store_resource_tuple(array, 0, &[x, Value::from(plain.addr()), y], 3), None);
+            assert_eq!(
+                heap.rc_store_resource_tuple(array, 0, &[x, Value::from(plain.addr()), y], 3),
+                None
+            );
             a.set_xheap();
             assert_eq!(heap.rc_store_resource_tuple(array, 0, &next, 3), None);
             assert_eq!(array.as_ref().get_lanes(0).unwrap(), [y, y, x]);
@@ -2312,12 +2625,18 @@ mod tests {
 
     #[test]
     fn declined_tuple_store_preserves_the_backing_and_both_owner_counts() {
-        use crate::native::{NativeCtx, TRAP_OUT_OF_BOUNDS, coil_native_lane_store_wide, wide_lane_k};
+        use crate::native::{
+            NativeCtx, TRAP_OUT_OF_BOUNDS, coil_native_lane_store_wide, wide_lane_k,
+        };
         let mut heap = Heap::default();
         let (old, _) = heap.alloc(ObjString::from("old"), Object::String);
         let (new, _) = heap.alloc(ObjString::from("new"), Object::String);
         new.rc_inc();
-        let words = [Value::from(old.addr()), Value::from(old.addr()), Value::from(7i64)];
+        let words = [
+            Value::from(old.addr()),
+            Value::from(old.addr()),
+            Value::from(7i64),
+        ];
         let (holder, array) = heap.alloc(ObjArray::from_lanes(words.to_vec(), 3, 3), Object::Array);
         holder.rc_inc();
         let mut buf = [new.addr(), new.addr(), 8, 0, 0, 0];
@@ -2327,7 +2646,10 @@ mod tests {
             // The buffer contains the three leaves followed by the masks.
             unsafe {
                 let mut ctx = NativeCtx::with_heap(0, &mut heap);
-                assert_eq!(coil_native_lane_store_wide(&mut ctx, holder.addr(), index, buf.as_ptr(), k), 0);
+                assert_eq!(
+                    coil_native_lane_store_wide(&mut ctx, holder.addr(), index, buf.as_ptr(), k),
+                    0
+                );
                 assert_eq!(ctx.trap, TRAP_OUT_OF_BOUNDS);
                 assert_ne!(ctx.bail, 0);
             }
@@ -2350,7 +2672,10 @@ mod tests {
             stack.push(obj);
         }
         heap.retire_resolved_children(&mut stack, 1);
-        assert_eq!(stack.iter().map(Object::addr).collect::<Vec<_>>(), [prefix, c, b, a].map(|o| o.addr()));
+        assert_eq!(
+            stack.iter().map(Object::addr).collect::<Vec<_>>(),
+            [prefix, c, b, a].map(|o| o.addr())
+        );
         assert_eq!(held.rc_count(), 1);
         b.rc_inc();
         assert_eq!(heap.rc_release_worklist(stack), 3);
@@ -2408,8 +2733,14 @@ mod tests {
             Value::from(obj.addr())
         });
         let mut stack = Vec::new();
-        assert_eq!(heap.release_element_words(&words, common::WORD_POINTER, &mut stack), 1);
-        assert_eq!(stack.iter().map(|o| o.addr()).collect::<Vec<_>>(), [b.addr(), a.addr()]);
+        assert_eq!(
+            heap.release_element_words(&words, common::WORD_POINTER, &mut stack),
+            1
+        );
+        assert_eq!(
+            stack.iter().map(|o| o.addr()).collect::<Vec<_>>(),
+            [b.addr(), a.addr()]
+        );
         assert_eq!(held.rc_count(), 3);
         // A new owner before the pop prevents reclamation of a.
         a.rc_inc();
@@ -2427,7 +2758,11 @@ mod tests {
         let mut heap = Heap::default();
         let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
         let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
-        let words = vec![Value::from(a.addr()), Value::from(7i64), Value::from(b.addr())];
+        let words = vec![
+            Value::from(a.addr()),
+            Value::from(7i64),
+            Value::from(b.addr()),
+        ];
         let (holder, array) = heap.alloc(ObjArray::from_lanes(words, 3, 5), Object::Array);
         holder.rc_inc();
         let store = |heap: &mut Heap, left: u64, scalar: u64, right: u64| {
@@ -2437,7 +2772,10 @@ mod tests {
             // element followed by its shape, and holder is the local array.
             unsafe {
                 let mut ctx = NativeCtx::with_heap(0, heap);
-                assert_eq!(coil_native_lane_store_wide(&mut ctx, holder.addr(), 0, buf.as_ptr(), k), 1);
+                assert_eq!(
+                    coil_native_lane_store_wide(&mut ctx, holder.addr(), 0, buf.as_ptr(), k),
+                    1
+                );
                 assert_eq!(ctx.bail, 0);
             }
         };
@@ -2533,14 +2871,22 @@ mod tests {
         heap.register_finalizer_type(7);
         let (child, _) = heap.alloc(ObjInstance::with_slots(7, vec![]), Object::Instance);
         let child_word = Value::from(child.addr());
-        let (parent, _) = heap.alloc(ObjInstance::with_slots(7, vec![child_word]), Object::Instance);
+        let (parent, _) = heap.alloc(
+            ObjInstance::with_slots(7, vec![child_word]),
+            Object::Instance,
+        );
         let root = Value::from(parent.addr());
         heap.rc_retain(root);
         heap.rc_retain(root);
         assert!(heap.rc_doomed_drops(root).is_empty());
         heap.rc_drop(root);
         heap.rc_retain(child_word);
-        let selected = |h: &Heap| h.rc_doomed_drops(root).iter().map(Object::addr).collect::<Vec<_>>();
+        let selected = |h: &Heap| {
+            h.rc_doomed_drops(root)
+                .iter()
+                .map(Object::addr)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(selected(&heap), [parent.addr()]);
         heap.rc_drop(child_word);
         assert_eq!(selected(&heap), [parent.addr(), child.addr()]);
@@ -2577,7 +2923,10 @@ mod tests {
         heap.set_rc_counting(false);
         let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
         let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
-        let (arr, mut gc) = heap.alloc(ObjArray::new(vec![Value::from(a.addr())]).of_kind(common::WORD_POINTER), Object::Array);
+        let (arr, mut gc) = heap.alloc(
+            ObjArray::new(vec![Value::from(a.addr())]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         a.rc_inc();
         let before = (arr, heap.rc_words(arr));
         gc.as_mut().store_indexed(0, Value::from(b.addr()), false);
@@ -2594,7 +2943,10 @@ mod tests {
     fn the_heap_check_finds_a_count_below_its_owners() {
         let mut heap = Heap::default();
         let (a, _) = heap.alloc(ObjString::from("a"), Object::String);
-        let _ = heap.alloc(ObjArray::new(vec![Value::from(a.addr())]).of_kind(common::WORD_POINTER), Object::Array);
+        let _ = heap.alloc(
+            ObjArray::new(vec![Value::from(a.addr())]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         assert_eq!(a.rc_count(), 1, "the array's word owns one");
         heap.rc_check();
         while a.rc_count() > 0 {
@@ -2609,11 +2961,19 @@ mod tests {
     fn the_early_free_check_names_an_object_owned_from_outside() {
         let mut heap = Heap::default();
         let (s, _) = heap.alloc(ObjString::from("s"), Object::String);
-        let (arr, _) = heap.alloc(ObjArray::new(vec![Value::from(s.addr())]).of_kind(common::WORD_POINTER), Object::Array);
+        let (arr, _) = heap.alloc(
+            ObjArray::new(vec![Value::from(s.addr())]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         arr.rc_inc();
         assert_eq!(heap.early_free_violation(&[arr, s]), None);
-        let _ = heap.alloc(ObjArray::new(vec![Value::from(s.addr())]).of_kind(common::WORD_POINTER), Object::Array);
-        let why = heap.early_free_violation(&[arr, s]).expect("a second holder owns the string");
+        let _ = heap.alloc(
+            ObjArray::new(vec![Value::from(s.addr())]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
+        let why = heap
+            .early_free_violation(&[arr, s])
+            .expect("a second holder owns the string");
         assert!(why.contains("count 2, 1 owners"), "{why}");
     }
 
@@ -2628,9 +2988,17 @@ mod tests {
         heap.set_rc_frees(true);
         heap.publish();
         let live = heap.live_object_count();
-        let strings: Vec<Object> = (0..16).map(|i| heap.alloc(ObjString::from(format!("s{i}").as_str()), Object::String).0).collect();
+        let strings: Vec<Object> = (0..16)
+            .map(|i| {
+                heap.alloc(ObjString::from(format!("s{i}").as_str()), Object::String)
+                    .0
+            })
+            .collect();
         let words = strings.iter().map(|o| Value::from(o.addr())).collect();
-        let (arr, _) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_POINTER), Object::Array);
+        let (arr, _) = heap.alloc(
+            ObjArray::new(words).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         for &o in strings.iter().chain([&arr]) {
             o.rc_set_count(1);
             o.set_shared();
@@ -2647,7 +3015,9 @@ mod tests {
                     mine.set_rc_frees(true);
                     // SAFETY: this thread owns one count of the array.
                     let a = unsafe { Object::from_header(arr_addr) }.unwrap();
-                    let s = mine.find_object_by_addr(first).expect("another heap's object reads in place");
+                    let s = mine
+                        .find_object_by_addr(first)
+                        .expect("another heap's object reads in place");
                     for _ in 0..20_000 {
                         mine.rc_inc_obj(a);
                         mine.rc_inc_obj(s);
@@ -2666,11 +3036,18 @@ mod tests {
         if last_here {
             heap.rc_release(arr);
         } else {
-            assert!(heap.slab_remote_frees_due(), "the last thread left the array to its heap");
+            assert!(
+                heap.slab_remote_frees_due(),
+                "the last thread left the array to its heap"
+            );
             heap.drain_remote_frees();
         }
         assert!(!heap.slab_remote_frees_due());
-        assert_eq!(heap.live_object_count(), live, "the array and every string it named are freed");
+        assert_eq!(
+            heap.live_object_count(),
+            live,
+            "the array and every string it named are freed"
+        );
     }
 
     #[test]
@@ -2678,10 +3055,16 @@ mod tests {
         for strategy in common::MemoryStrategy::ALL {
             let mut heap = Heap::default();
             heap.set_memory(strategy);
-            let selective = matches!(strategy, common::MemoryStrategy::Arena | common::MemoryStrategy::MarkSweep);
+            let selective = matches!(
+                strategy,
+                common::MemoryStrategy::Arena | common::MemoryStrategy::MarkSweep
+            );
             let (before, _) = heap.alloc(ObjInstance::with_slots(70, vec![]), Object::Instance);
             assert_eq!(before.rc_count() == COUNT_IMMORTAL, selective);
-            assert_eq!(before.is_traced(), strategy == common::MemoryStrategy::MarkSweep);
+            assert_eq!(
+                before.is_traced(),
+                strategy == common::MemoryStrategy::MarkSweep
+            );
             heap.register_finalizer_type(70);
             let (after, _) = heap.alloc(ObjInstance::with_slots(70, vec![]), Object::Instance);
             let (root, _) = heap.alloc(ObjRoot { payload: None }, Object::Root);
@@ -2714,7 +3097,10 @@ mod tests {
         let mut arena = Heap::default();
         arena.set_memory(common::MemoryStrategy::Arena);
         let (a, _) = arena.alloc(ObjString::from("a"), Object::String);
-        assert!(!traced(a) && a.rc_count() == COUNT_IMMORTAL, "the arena's are no collector's");
+        assert!(
+            !traced(a) && a.rc_count() == COUNT_IMMORTAL,
+            "the arena's are no collector's"
+        );
         let mut counting = Heap::default();
         let (c, _) = counting.alloc(ObjString::from("c"), Object::String);
         c.rc_set_immortal();
@@ -2729,12 +3115,18 @@ mod tests {
                 heap.set_rc_counting(true);
                 heap.set_rc_frees(true);
                 let text = "shared text across two ordinary string owners";
-                let s = if intern { heap.intern_str(text) } else { heap.alloc_string(text.to_owned()) };
+                let s = if intern {
+                    heap.intern_str(text)
+                } else {
+                    heap.alloc_string(text.to_owned())
+                };
                 let obj = Object::String(s);
                 obj.rc_set_count(2);
                 let handle = weak.then(|| {
                     let w = crate::gc_handles::host_gc_weak(&mut heap, &[Value::from(obj.addr())]);
-                    let Some(Object::Weak(w)) = heap.find_object_by_addr(w.bits()) else { panic!("weak handle") };
+                    let Some(Object::Weak(w)) = heap.find_object_by_addr(w.bits()) else {
+                        panic!("weak handle")
+                    };
                     w
                 });
                 let live = heap.live_object_count();
@@ -2773,9 +3165,18 @@ mod tests {
         heap.set_rc_counting(false);
         let ptr = |o: Object| Value::from(o.addr());
         let (c, _) = heap.alloc(ObjString::from("c"), Object::String);
-        let (b, _) = heap.alloc(ObjArray::new(vec![ptr(c)]).of_kind(common::WORD_POINTER), Object::Array);
-        let (a, _) = heap.alloc(ObjArray::new(vec![ptr(b)]).of_kind(common::WORD_POINTER), Object::Array);
-        let (d, _) = heap.alloc(ObjArray::new(vec![ptr(b)]).of_kind(common::WORD_POINTER), Object::Array);
+        let (b, _) = heap.alloc(
+            ObjArray::new(vec![ptr(c)]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
+        let (a, _) = heap.alloc(
+            ObjArray::new(vec![ptr(b)]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
+        let (d, _) = heap.alloc(
+            ObjArray::new(vec![ptr(b)]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         // As a check run's allocation would count them.
         for o in [c, b, b] {
             o.rc_inc();
@@ -2815,7 +3216,10 @@ mod tests {
         let mut rows = vec![tagged; 34];
         rows[0] = word;
         rows[33] = word;
-        let (src, input) = heap.alloc(ObjArray::new(rows).of_kind(common::WORD_POINTER), Object::Array);
+        let (src, input) = heap.alloc(
+            ObjArray::new(rows).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         src.rc_inc();
         let mut rows = ObjArray::with_capacity(33).of_kind(common::WORD_POINTER);
         rows.push(word);
@@ -2828,7 +3232,10 @@ mod tests {
         assert_eq!(s.rc_count(), 68);
         let (a, b) = (Value::from(dst.addr()), Value::from(src.addr()));
         let args = [a, b, Value::from(1i64), Value::from(33i64)];
-        assert_eq!(crate::vec_ops::host_vec_extend_range(&mut heap, &args).as_int(), 33);
+        assert_eq!(
+            crate::vec_ops::host_vec_extend_range(&mut heap, &args).as_int(),
+            33
+        );
         assert_eq!(output.as_mut().take_resize(), None);
         assert_eq!(s.rc_count(), 100);
         let words = output.as_ref().words().unwrap();
@@ -2855,7 +3262,10 @@ mod tests {
         let rows = ObjArray::new(vec![word, tagged, word, word]).of_kind(common::WORD_POINTER);
         let (src, input) = heap.alloc(rows, Object::Array);
         src.rc_inc();
-        let (dst, output) = heap.alloc(ObjArray::with_capacity(0).of_kind(common::WORD_POINTER), Object::Array);
+        let (dst, output) = heap.alloc(
+            ObjArray::with_capacity(0).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         dst.rc_inc();
         let b = Value::from(src.addr());
         for (lo, hi) in [(0, 3), (1, 1), (3, 5), (3, 2)] {
@@ -2863,7 +3273,10 @@ mod tests {
         }
         assert_eq!(heap.rc_copy_uniform_words(input, input, 2, 4), None);
         let args = [b, b, Value::from(2i64), Value::from(4i64)];
-        assert_eq!(crate::vec_ops::host_vec_extend_range(&mut heap, &args).as_int(), 2);
+        assert_eq!(
+            crate::vec_ops::host_vec_extend_range(&mut heap, &args).as_int(),
+            2
+        );
         s.rc_set_count(COUNT_IMMORTAL - 3);
         assert_eq!(heap.rc_copy_uniform_words(output, input, 2, 4), None);
         assert_eq!(s.rc_count(), COUNT_IMMORTAL - 3);
@@ -2927,7 +3340,10 @@ mod tests {
             let (parent, _) = heap.alloc(values, Object::Array);
             parent.rc_inc();
             assert_eq!(child.rc_count(), 257 + u32::from(held));
-            assert_eq!(heap.rc_drop(Value::from(parent.addr())), if held { 1 } else { 2 });
+            assert_eq!(
+                heap.rc_drop(Value::from(parent.addr())),
+                if held { 1 } else { 2 }
+            );
             if held {
                 assert_eq!(child.rc_count(), 1);
                 assert_eq!(heap.size(), charge);
@@ -2956,10 +3372,16 @@ mod tests {
             } else {
                 words[8] = Value::from(right.addr());
             }
-            let (parent, array) = heap.alloc(ObjArray::new(words).of_kind(common::WORD_POINTER), Object::Array);
+            let (parent, array) = heap.alloc(
+                ObjArray::new(words).of_kind(common::WORD_POINTER),
+                Object::Array,
+            );
             if shared {
                 let before = left.rc_count();
-                assert_eq!(heap.retire_vector_run(array.as_ref().words().unwrap()[0], 17), 0);
+                assert_eq!(
+                    heap.retire_vector_run(array.as_ref().words().unwrap()[0], 17),
+                    0
+                );
                 assert_eq!(left.rc_count(), before);
             }
             assert_eq!(heap.rc_release(parent), 1);
@@ -2991,7 +3413,10 @@ mod tests {
             parent.rc_inc();
             assert_eq!(left.rc_count(), 6 + u32::from(held));
             assert_eq!((right.rc_count(), tail.rc_count()), (4, 3));
-            assert_eq!(heap.rc_drop(Value::from(parent.addr())), if held { 3 } else { 4 });
+            assert_eq!(
+                heap.rc_drop(Value::from(parent.addr())),
+                if held { 3 } else { 4 }
+            );
             if held {
                 assert_eq!(left.rc_count(), 1);
                 heap.rc_drop(a);
@@ -3100,7 +3525,10 @@ mod tests {
         heap.set_memory(common::MemoryStrategy::Counting);
         let kinds = vec![WORD_POINTER, WORD_UNKNOWN, WORD_SCALAR];
         heap.set_class_word_kinds(vec![Box::default(), Box::default(), kinds.into()].into());
-        let (holder, mut field) = heap.alloc(ObjInstance::with_slots(1, vec![Value::default(); 3]), Object::Instance);
+        let (holder, mut field) = heap.alloc(
+            ObjInstance::with_slots(1, vec![Value::default(); 3]),
+            Object::Instance,
+        );
         holder.rc_inc();
         let (a, _) = heap.alloc(ObjString::from("first"), Object::String);
         let (b, _) = heap.alloc(ObjString::from("next"), Object::String);
@@ -3132,13 +3560,21 @@ mod tests {
     fn map_field_handoff_carries_or_replaces_one_backing_with_no_early_retirement() {
         let mut heap = Heap::default();
         heap.set_memory(common::MemoryStrategy::Counting);
-        heap.set_class_word_kinds(vec![Box::default(), Box::default(), vec![common::WORD_POINTER].into()].into());
+        heap.set_class_word_kinds(
+            vec![
+                Box::default(),
+                Box::default(),
+                vec![common::WORD_POINTER].into(),
+            ]
+            .into(),
+        );
         let (a, _) = heap.alloc(ObjArray::new(vec![]), Object::Array);
         let (b, _) = heap.alloc(ObjArray::new(vec![]), Object::Array);
         b.rc_inc();
         let old = Value::from(a.addr());
         let next = Value::from(b.addr());
-        let (holder, mut field) = heap.alloc(ObjInstance::with_slots(1, vec![old]), Object::Instance);
+        let (holder, mut field) =
+            heap.alloc(ObjInstance::with_slots(1, vec![old]), Object::Instance);
         holder.rc_inc();
         let plan = TaggedTransfer::prepare_field(&heap, field, old, next).unwrap();
         assert!(!plan.publish(&heap, || {
@@ -3175,7 +3611,10 @@ mod tests {
             // SAFETY: the local array and the borrowed child stay live.
             unsafe {
                 let mut ctx = NativeCtx::with_heap(0, heap);
-                assert_eq!(coil_native_array_push(&mut ctx, holder.addr(), value), holder.addr());
+                assert_eq!(
+                    coil_native_array_push(&mut ctx, holder.addr(), value),
+                    holder.addr()
+                );
                 assert_eq!(ctx.bail, 0);
             }
         };
@@ -3205,7 +3644,10 @@ mod tests {
         b.rc_inc();
         let old = Value::from(a.addr());
         let next = Value::from(b.addr());
-        let (holder, array) = heap.alloc(ObjArray::new(vec![old]).of_kind(common::WORD_POINTER), Object::Array);
+        let (holder, array) = heap.alloc(
+            ObjArray::new(vec![old]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         holder.rc_inc();
         let plan = TaggedTransfer::prepare_word(&heap, array, 0, next).unwrap();
         assert!(heap.counting.pending.borrow().capacity() >= 1);
@@ -3243,7 +3685,10 @@ mod tests {
         let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
         let old = Value::from(a.addr());
         let next = Value::from(b.addr());
-        let (holder, array) = heap.alloc(ObjArray::new(vec![old, old]).of_kind(common::WORD_POINTER), Object::Array);
+        let (holder, array) = heap.alloc(
+            ObjArray::new(vec![old, old]).of_kind(common::WORD_POINTER),
+            Object::Array,
+        );
         holder.rc_inc();
         assert_eq!(heap.rc_store_word_element(array, 0, next), None);
         b.rc_inc();
@@ -3273,7 +3718,10 @@ mod tests {
         // incoming edge must still be counted by the fallback.
         unsafe {
             let mut ctx = NativeCtx::with_heap(0, &mut heap);
-            assert_eq!(coil_native_store_index(&mut ctx, holder.addr(), 1, b.addr()), b.addr());
+            assert_eq!(
+                coil_native_store_index(&mut ctx, holder.addr(), 1, b.addr()),
+                b.addr()
+            );
             assert_eq!(ctx.bail, 0);
         }
         assert_eq!(array.as_ref().words().unwrap(), &[old, next]);
@@ -3283,7 +3731,6 @@ mod tests {
         heap.rc_drop(Value::from(holder.addr()));
         assert_eq!(heap.live_object_count(), 0);
     }
-
 
     #[test]
     fn container_diff_counts_repeated_aliases_and_carries_matching_owners() {
@@ -3327,7 +3774,10 @@ mod tests {
         let (b, _) = heap.alloc(ObjString::from("b"), Object::String);
         b.rc_inc(); // incoming frame
         let element = |o: Object, tag: u64| [Value::from(o.addr()), Value::from(tag)];
-        let (holder, array) = heap.alloc(ObjArray::from_lanes(element(a, 1).to_vec(), 2, 6), Object::Array);
+        let (holder, array) = heap.alloc(
+            ObjArray::from_lanes(element(a, 1).to_vec(), 2, 6),
+            Object::Array,
+        );
         holder.rc_inc();
         assert_eq!(a.rc_count(), 1);
         for tag in [1, 2] {
@@ -3379,4 +3829,3 @@ mod tests {
         assert_eq!(heap.live_object_count(), 0);
     }
 }
-

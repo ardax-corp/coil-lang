@@ -37,7 +37,13 @@ impl Isolate {
         rt.program_strings = program.strings;
         rt.heap.get_mut().set_strategy(&program.native);
         rt.native = Some(Box::new(NativeTable::new(Arc::clone(&program.native))));
-        Self { rt, constants: program.constants, debug: Arc::new(program.debug), native: program.native, panicked: false }
+        Self {
+            rt,
+            constants: program.constants,
+            debug: Arc::new(program.debug),
+            native: program.native,
+            panicked: false,
+        }
     }
 
     pub fn register_native(&mut self, native: Arc<dyn crate::ffi::NativeFn>) {
@@ -58,7 +64,11 @@ impl Isolate {
 
     /// `false` when the program has no such slot.
     pub fn set_static(&mut self, slot: u32, value: Value) -> bool {
-        self.rt.statics.get_mut(slot as usize).map(|s| *s = value).is_some()
+        self.rt
+            .statics
+            .get_mut(slot as usize)
+            .map(|s| *s = value)
+            .is_some()
     }
 
     /// Send `print` to `writer`; the sink it replaces.

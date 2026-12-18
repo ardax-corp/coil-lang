@@ -129,7 +129,11 @@ pub fn host_buffer_get(heap: &mut Heap, args: &[Value]) -> Value {
 
 /// `buffer_set(b, i, v, kind)`: a relaxed store of `v` at element `i`.
 pub fn host_buffer_set(heap: &mut Heap, args: &[Value]) -> Value {
-    let (words, i, v) = (cells(heap, args[0]), args[1].as_int() as usize, args[2].bits());
+    let (words, i, v) = (
+        cells(heap, args[0]),
+        args[1].as_int() as usize,
+        args[2].bits(),
+    );
     match args[3].as_int() {
         KIND_BYTE => as_bytes(words)[i].store(v as u8, Ordering::Relaxed),
         KIND_FLOAT32 => as_singles(words)[i].store(single_bits(v), Ordering::Relaxed),
@@ -140,14 +144,24 @@ pub fn host_buffer_set(heap: &mut Heap, args: &[Value]) -> Value {
 
 /// `buffer_fill(b, n, v, kind)`: `v` in each of the `n` elements.
 pub fn host_buffer_fill(heap: &mut Heap, args: &[Value]) -> Value {
-    let (words, n, v) = (cells(heap, args[0]), args[1].as_int() as usize, args[2].bits());
+    let (words, n, v) = (
+        cells(heap, args[0]),
+        args[1].as_int() as usize,
+        args[2].bits(),
+    );
     match args[3].as_int() {
-        KIND_BYTE => as_bytes(words)[..n].iter().for_each(|b| b.store(v as u8, Ordering::Relaxed)),
+        KIND_BYTE => as_bytes(words)[..n]
+            .iter()
+            .for_each(|b| b.store(v as u8, Ordering::Relaxed)),
         KIND_FLOAT32 => {
             let bits = single_bits(v);
-            as_singles(words)[..n].iter().for_each(|s| s.store(bits, Ordering::Relaxed));
+            as_singles(words)[..n]
+                .iter()
+                .for_each(|s| s.store(bits, Ordering::Relaxed));
         }
-        _ => words[..n].iter().for_each(|w| w.store(v, Ordering::Relaxed)),
+        _ => words[..n]
+            .iter()
+            .for_each(|w| w.store(v, Ordering::Relaxed)),
     }
     Value::from(0i64)
 }
@@ -158,11 +172,24 @@ pub fn host_buffer_to_vec(heap: &mut Heap, args: &[Value]) -> Value {
     let array = {
         let words = cells(heap, args[0]);
         if kind == KIND_BYTE {
-            ObjArray::from_bytes(as_bytes(words)[..n].iter().map(|b| b.load(Ordering::Relaxed)).collect())
+            ObjArray::from_bytes(
+                as_bytes(words)[..n]
+                    .iter()
+                    .map(|b| b.load(Ordering::Relaxed))
+                    .collect(),
+            )
         } else if kind == KIND_FLOAT32 {
-            ObjArray::from_singles(as_singles(words)[..n].iter().map(|s| f32::from_bits(s.load(Ordering::Relaxed))).collect())
+            ObjArray::from_singles(
+                as_singles(words)[..n]
+                    .iter()
+                    .map(|s| f32::from_bits(s.load(Ordering::Relaxed)))
+                    .collect(),
+            )
         } else {
-            let elements = words[..n].iter().map(|w| Value::from(w.load(Ordering::Relaxed))).collect();
+            let elements = words[..n]
+                .iter()
+                .map(|w| Value::from(w.load(Ordering::Relaxed)))
+                .collect();
             ObjArray::new(elements).of_kind(common::WORD_SCALAR)
         }
     };
@@ -182,22 +209,38 @@ pub fn host_buffer_copy_from(heap: &mut Heap, args: &[Value]) -> Value {
     if kind == KIND_BYTE {
         let bytes = as_bytes(words);
         match src.bytes() {
-            Some(s) => s.iter().enumerate().for_each(|(k, &b)| bytes[at + k].store(b, Ordering::Relaxed)),
-            None => src.words().unwrap_or_default().iter().enumerate().for_each(|(k, v)| {
-                bytes[at + k].store(v.as_int() as u8, Ordering::Relaxed);
-            }),
+            Some(s) => s
+                .iter()
+                .enumerate()
+                .for_each(|(k, &b)| bytes[at + k].store(b, Ordering::Relaxed)),
+            None => src
+                .words()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .for_each(|(k, v)| {
+                    bytes[at + k].store(v.as_int() as u8, Ordering::Relaxed);
+                }),
         }
     } else if kind == KIND_FLOAT32 {
         let singles = as_singles(words);
         match src.singles() {
-            Some(s) => s.iter().enumerate().for_each(|(k, &x)| singles[at + k].store(x.to_bits(), Ordering::Relaxed)),
-            None => src.iter().enumerate().for_each(|(k, v)| singles[at + k].store(single_bits(v.bits()), Ordering::Relaxed)),
+            Some(s) => s
+                .iter()
+                .enumerate()
+                .for_each(|(k, &x)| singles[at + k].store(x.to_bits(), Ordering::Relaxed)),
+            None => src
+                .iter()
+                .enumerate()
+                .for_each(|(k, v)| singles[at + k].store(single_bits(v.bits()), Ordering::Relaxed)),
         }
     } else {
         if src.lanes() != 1 {
             panic!("thread::SharedBuffer: not a Vec of words");
         }
-        src.iter().enumerate().for_each(|(k, v)| words[at + k].store(v.bits(), Ordering::Relaxed));
+        src.iter()
+            .enumerate()
+            .for_each(|(k, v)| words[at + k].store(v.bits(), Ordering::Relaxed));
     }
     Value::from(0i64)
 }
@@ -219,5 +262,9 @@ pub const BUFFER_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::THREAD_BUFFER_SET_NATIVE, 4, host_buffer_set),
     (common::THREAD_BUFFER_FILL_NATIVE, 4, host_buffer_fill),
     (common::THREAD_BUFFER_TO_VEC_NATIVE, 3, host_buffer_to_vec),
-    (common::THREAD_BUFFER_COPY_FROM_NATIVE, 4, host_buffer_copy_from),
+    (
+        common::THREAD_BUFFER_COPY_FROM_NATIVE,
+        4,
+        host_buffer_copy_from,
+    ),
 ];

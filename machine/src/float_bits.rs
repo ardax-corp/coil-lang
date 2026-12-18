@@ -35,10 +35,16 @@ mod tests {
         let mut heap = Heap::default();
         let bits = host_f32_bits(&mut heap, &[Value::from(1.5f64)]).as_int();
         assert_eq!(bits, i64::from(1.5f32.to_bits()));
-        assert_eq!(host_f32_from_bits(&mut heap, &[Value::from(bits)]).as_float(), 1.5);
+        assert_eq!(
+            host_f32_from_bits(&mut heap, &[Value::from(bits)]).as_float(),
+            1.5
+        );
         // Rounded to 32 bits, never negative as an int.
         let b = host_f32_bits(&mut heap, &[Value::from(-0.1f64)]).as_int();
         assert!(b > 0 && b < 1 << 32);
-        assert_eq!(host_f32_from_bits(&mut heap, &[Value::from(b)]).as_float(), f64::from(-0.1f32));
+        assert_eq!(
+            host_f32_from_bits(&mut heap, &[Value::from(b)]).as_float(),
+            f64::from(-0.1f32)
+        );
     }
 }

@@ -12,8 +12,8 @@
 use std::cell::Cell;
 
 use common::{
-    Value, HOST_ENUM_LAYOUT_BOXED, HOST_ENUM_LAYOUT_OPTION_NICHE, HOST_ENUM_LAYOUT_PAIR,
-    HOST_ENUM_LAYOUT_RESULT_NICHE,
+    HOST_ENUM_LAYOUT_BOXED, HOST_ENUM_LAYOUT_OPTION_NICHE, HOST_ENUM_LAYOUT_PAIR,
+    HOST_ENUM_LAYOUT_RESULT_NICHE, Value,
 };
 
 use crate::io::{alloc_option_none, alloc_option_some, alloc_result_err, alloc_result_ok};
@@ -50,7 +50,11 @@ pub fn split_pair_result(heap: &mut Heap, word: Value) -> Option<(u64, u64)> {
             if e.payload.len() > 1 {
                 return None;
             }
-            let payload = if e.payload.is_empty() { 0 } else { e.payload[0].bits() };
+            let payload = if e.payload.is_empty() {
+                0
+            } else {
+                e.payload[0].bits()
+            };
             let tag = u64::from(e.tag);
             // The words go to the caller; a fresh box with them.
             heap.rc_unbox(obj);
@@ -228,15 +232,19 @@ pub fn pack_result(
             Err(payload) => pack_result_niche_err(heap, payload),
         },
         // `Result<(), E>` is Option-shaped: Ok = 0, Err = heap pointer.
-        HostEnumLayout::OptionNiche => pack_result_unit(heap, layout, match value {
-            Ok(payload) if payload.is_zero() => Ok(()),
-            Ok(_) => {
-                return Err(HostEnumMismatch(
-                    "pack_result OptionNiche Ok payload is not unit",
-                ));
-            }
-            Err(payload) => Err(payload),
-        }),
+        HostEnumLayout::OptionNiche => pack_result_unit(
+            heap,
+            layout,
+            match value {
+                Ok(payload) if payload.is_zero() => Ok(()),
+                Ok(_) => {
+                    return Err(HostEnumMismatch(
+                        "pack_result OptionNiche Ok payload is not unit",
+                    ));
+                }
+                Err(payload) => Err(payload),
+            },
+        ),
         HostEnumLayout::Pair => Ok(match value {
             Ok(payload) => pack_pair(0, Some(payload)),
             Err(payload) => pack_pair(1, Some(payload)),
@@ -270,15 +278,13 @@ pub fn pack_result_unit(
             HostEnumLayout::Boxed,
             value.map(|()| Value::default()),
         ),
-        HostEnumLayout::OptionNiche => pack_option(
-            heap,
-            HostEnumLayout::OptionNiche,
-            value.err(),
-        ),
+        HostEnumLayout::OptionNiche => pack_option(heap, HostEnumLayout::OptionNiche, value.err()),
         HostEnumLayout::ResultNiche => Err(HostEnumMismatch(
             "pack_result_unit called with ResultNiche layout",
         )),
-        HostEnumLayout::Pair => pack_result(heap, HostEnumLayout::Pair, value.map(|()| Value::default())),
+        HostEnumLayout::Pair => {
+            pack_result(heap, HostEnumLayout::Pair, value.map(|()| Value::default()))
+        }
     }
 }
 
@@ -340,9 +346,7 @@ fn unpack_option_niche(heap: &Heap, value: Value) -> Result<Option<Value>, HostE
         return Ok(None);
     }
     if raw & 1 != 0 {
-        return Err(HostEnumMismatch(
-            "OptionNiche word has Result Err bit set",
-        ));
+        return Err(HostEnumMismatch("OptionNiche word has Result Err bit set"));
     }
     if heap.find_object_by_addr(raw).is_none() {
         return Err(HostEnumMismatch(
@@ -382,7 +386,9 @@ fn pack_result_niche_ok(heap: &Heap, payload: Value) -> Result<Value, HostEnumMi
         ));
     }
     if cfg!(debug_assertions) && heap.find_object_by_addr(raw).is_none() {
-        return Err(HostEnumMismatch("ResultNiche Ok payload is not a heap object"));
+        return Err(HostEnumMismatch(
+            "ResultNiche Ok payload is not a heap object",
+        ));
     }
     Ok(payload)
 }
@@ -412,7 +418,10 @@ fn unpack_result_unit_niche(
     }
 }
 
-fn unpack_result_niche(heap: &Heap, value: Value) -> Result<Result<Value, Value>, HostEnumMismatch> {
+fn unpack_result_niche(
+    heap: &Heap,
+    value: Value,
+) -> Result<Result<Value, Value>, HostEnumMismatch> {
     let raw = value.bits();
     let err = raw & 1 != 0;
     let addr = raw & !1;
@@ -420,9 +429,7 @@ fn unpack_result_niche(heap: &Heap, value: Value) -> Result<Result<Value, Value>
         return Err(HostEnumMismatch("ResultNiche word is null"));
     }
     if heap.find_object_by_addr(addr).is_none() {
-        return Err(HostEnumMismatch(
-            "ResultNiche payload is not a heap object",
-        ));
+        return Err(HostEnumMismatch("ResultNiche payload is not a heap object"));
     }
     let payload = Value::from(addr);
     if err {
@@ -432,7 +439,10 @@ fn unpack_result_niche(heap: &Heap, value: Value) -> Result<Result<Value, Value>
     }
 }
 
-fn unpack_boxed_result(heap: &Heap, value: Value) -> Result<Result<Value, Value>, HostEnumMismatch> {
+fn unpack_boxed_result(
+    heap: &Heap,
+    value: Value,
+) -> Result<Result<Value, Value>, HostEnumMismatch> {
     let Some(Object::Enum(gc)) = heap.find_object_by_addr(value.bits()) else {
         return Err(HostEnumMismatch("boxed Result is not an ObjEnum"));
     };
@@ -483,9 +493,11 @@ mod tests {
 
         let none = pack_option(&mut heap, HostEnumLayout::OptionNiche, None).unwrap();
         assert_eq!(none.as_int(), 0);
-        assert!(unpack_option(&heap, HostEnumLayout::OptionNiche, none)
-            .unwrap()
-            .is_none());
+        assert!(
+            unpack_option(&heap, HostEnumLayout::OptionNiche, none)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -502,16 +514,15 @@ mod tests {
             ObjEnum::new(0, EnumPayload::one(Value::from(1i64))),
             Object::Enum,
         );
-        assert!(unpack_option(
-            &heap,
-            HostEnumLayout::Boxed,
-            Value::from(none_with_payload.addr())
-        )
-        .is_err());
-        let (bad_tag, _) = heap.alloc(
-            ObjEnum::new(2, EnumPayload::empty()),
-            Object::Enum,
+        assert!(
+            unpack_option(
+                &heap,
+                HostEnumLayout::Boxed,
+                Value::from(none_with_payload.addr())
+            )
+            .is_err()
         );
+        let (bad_tag, _) = heap.alloc(ObjEnum::new(2, EnumPayload::empty()), Object::Enum);
         assert!(unpack_option(&heap, HostEnumLayout::Boxed, Value::from(bad_tag.addr())).is_err());
         assert!(unpack_option(&heap, HostEnumLayout::Boxed, Value::from(0i64)).is_err());
     }
@@ -519,12 +530,14 @@ mod tests {
     #[test]
     fn pack_option_niche_refuses_immediate() {
         let mut heap = Heap::default();
-        assert!(pack_option(
-            &mut heap,
-            HostEnumLayout::OptionNiche,
-            Some(Value::from(7i64))
-        )
-        .is_err());
+        assert!(
+            pack_option(
+                &mut heap,
+                HostEnumLayout::OptionNiche,
+                Some(Value::from(7i64))
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -561,7 +574,11 @@ mod tests {
         let err = pack_result_unit(&mut heap, HostEnumLayout::OptionNiche, Err(err_s)).unwrap();
         assert_eq!(ok.as_int(), 0);
         assert_eq!(err.bits(), err_s.bits());
-        assert_eq!(heap.live_object_count(), live, "unit Result niche must not box");
+        assert_eq!(
+            heap.live_object_count(),
+            live,
+            "unit Result niche must not box"
+        );
         assert_eq!(
             unpack_result(&heap, HostEnumLayout::OptionNiche, ok).unwrap(),
             Ok(Value::default())
@@ -570,12 +587,7 @@ mod tests {
             unpack_result(&heap, HostEnumLayout::OptionNiche, err).unwrap(),
             Err(err_s)
         );
-        assert!(pack_result(
-            &mut heap,
-            HostEnumLayout::OptionNiche,
-            Ok(err_s)
-        )
-        .is_err());
+        assert!(pack_result(&mut heap, HostEnumLayout::OptionNiche, Ok(err_s)).is_err());
         assert!(pack_result_unit(&mut heap, HostEnumLayout::ResultNiche, Ok(())).is_err());
     }
 
@@ -589,7 +601,11 @@ mod tests {
         assert_eq!(split_pair_result(&mut heap, none), Some((0, 0)));
         let err = pack_result(&mut heap, HostEnumLayout::Pair, Err(Value::from(3i64))).unwrap();
         assert_eq!(split_pair_result(&mut heap, err), Some((3, 1)));
-        assert_eq!(heap.live_object_count(), live, "a pair pack makes no object");
+        assert_eq!(
+            heap.live_object_count(),
+            live,
+            "a pair pack makes no object"
+        );
         // A native that built its enum object anyway: read off the object.
         let boxed = alloc_option_some(&mut heap, Value::from(9i64));
         assert_eq!(split_pair_result(&mut heap, boxed), Some((9, 1)));
@@ -598,9 +614,15 @@ mod tests {
 
     #[test]
     fn layout_3_decodes_as_pair() {
-        assert_eq!(HostEnumLayout::from_u32(common::HOST_ENUM_LAYOUT_PAIR), HostEnumLayout::Pair);
+        assert_eq!(
+            HostEnumLayout::from_u32(common::HOST_ENUM_LAYOUT_PAIR),
+            HostEnumLayout::Pair
+        );
         // The bits above the base are payload word kinds.
-        assert_eq!(HostEnumLayout::from_u32(HOST_ENUM_LAYOUT_BOXED | 0b1100), HostEnumLayout::Boxed);
+        assert_eq!(
+            HostEnumLayout::from_u32(HOST_ENUM_LAYOUT_BOXED | 0b1100),
+            HostEnumLayout::Boxed
+        );
     }
 
     #[test]

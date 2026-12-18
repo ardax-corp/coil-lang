@@ -46,8 +46,11 @@ pub(crate) fn linked_ffi() -> Option<crate::native::MachineHostFn> {
 
 /// Every standard host native, by id (built once per process).
 pub fn standard_host_natives() -> Vec<Arc<dyn crate::ffi::NativeFn>> {
-    static TABLE: std::sync::OnceLock<Vec<Arc<dyn crate::ffi::NativeFn>>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| crate::host_natives::build_standard_host_natives(|_, _| {})).clone()
+    static TABLE: std::sync::OnceLock<Vec<Arc<dyn crate::ffi::NativeFn>>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| crate::host_natives::build_standard_host_natives(|_, _| {}))
+        .clone()
 }
 
 /// Run `program` on the native driver with the native code installed for
@@ -59,10 +62,14 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
     let mut driver = Driver::new(&mut rt, driver_program);
     let guard = crate::thread::HostStateGuard::enter_driver(&mut driver);
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    { driver.standalone = true; }
+    {
+        driver.standalone = true;
+    }
     driver.run_program();
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    { driver.standalone = false; }
+    {
+        driver.standalone = false;
+    }
     driver.run_remaining_finalizers();
     driver.print_cow_report();
     drop(guard);
@@ -90,7 +97,10 @@ pub fn run_natively(program: Arc<ThreadProgram>, start: NativeStart) -> Option<b
 
 /// The main runtime `program` runs on and what its driver takes, once the
 /// installed native code covers it. `None`: it does not.
-pub(crate) fn prepare(program: Arc<ThreadProgram>, start: NativeStart) -> Option<(Runtime, DriverProgram)> {
+pub(crate) fn prepare(
+    program: Arc<ThreadProgram>,
+    start: NativeStart,
+) -> Option<(Runtime, DriverProgram)> {
     if !crate::native::pending_is_complete() {
         return None;
     }
@@ -107,7 +117,9 @@ pub(crate) fn prepare(program: Arc<ThreadProgram>, start: NativeStart) -> Option
     // The main heap: it outlives the threads `finish` joins.
     rt.heap.get_mut().set_lives_for_program();
     rt.heap.get_mut().set_strategy(&native);
-    rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
+    rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(
+        &native,
+    ))));
     let driver_program = DriverProgram {
         startup: Arc::clone(&program.startup),
         main: program.main,
@@ -153,7 +165,8 @@ fn runtime_for(program: &ThreadProgram, start: NativeStart) -> Runtime {
         rt.ffi.dload_gate = gate;
     }
     Arc::make_mut(&mut rt.ffi.struct_layouts).extend(start.struct_layouts);
-    rt.heap.set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+    rt.heap
+        .set_class_word_kinds(Arc::clone(&program.class_word_kinds));
     rt.heap.set_memory(program.memory);
     rt.heap.set_memory_options(program.memory_options);
     crate::collect::STATIC_KINDS.with_borrow_mut(|k| *k = Arc::clone(&program.static_word_kinds));

@@ -65,7 +65,10 @@ fn match_at(hay: &[u8], needle: &[u8], at: i64) -> bool {
 /// The byte at offset `i` of `s`, or `-1` out of range.
 #[inline]
 pub(crate) fn byte_at(s: &[u8], i: i64) -> i64 {
-    usize::try_from(i).ok().and_then(|i| s.get(i)).map_or(-1, |&b| b as i64)
+    usize::try_from(i)
+        .ok()
+        .and_then(|i| s.get(i))
+        .map_or(-1, |&b| b as i64)
 }
 
 /// [`string_byte_at`] on a string word.
@@ -154,7 +157,9 @@ pub fn string_concat(heap: &mut Heap, args: &[Value]) -> Value {
         },
     };
     // SAFETY: a live string argument outlives this call.
-    let tail = string(args[1]).map_or("", |t| unsafe { &*std::ptr::from_ref(t.as_ref().data.as_str()) });
+    let tail = string(args[1]).map_or("", |t| unsafe {
+        &*std::ptr::from_ref(t.as_ref().data.as_str())
+    });
     let joined = match string(args[0]) {
         Some(head) => head.as_ref().concat(tail),
         None => ObjString::new(tail.to_owned()),
@@ -163,10 +168,12 @@ pub fn string_concat(heap: &mut Heap, args: &[Value]) -> Value {
 }
 
 /// [`string_concat`], wired after `io::wait_fd` / `io::wait_handle` (archive 8.60).
-pub const STRING_CONCAT_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::STRING_CONCAT_NATIVE, 2, string_concat)];
+pub const STRING_CONCAT_WIRING: &[(&str, usize, crate::HostValueFn)] =
+    &[(common::STRING_CONCAT_NATIVE, 2, string_concat)];
 
 /// [`string_keep`], wired after the thread buffers (archive 8.36).
-pub const STRING_KEEP_WIRING: &[(&str, usize, crate::HostValueFn)] = &[(common::STRING_KEEP_NATIVE, 1, string_keep)];
+pub const STRING_KEEP_WIRING: &[(&str, usize, crate::HostValueFn)] =
+    &[(common::STRING_KEEP_NATIVE, 1, string_keep)];
 
 /// `find_from(hay, needle, start) -> int`: first offset `>= start` of
 /// `needle`, or `-1`. An empty needle matches at the clamped `start`.
@@ -248,36 +255,72 @@ mod tests {
     #[test]
     fn keep_compacts_a_view_that_pins_a_larger_buffer() {
         let mut heap = Heap::default();
-        let text: String = (0..10_000).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let text: String = (0..10_000)
+            .map(|i| (b'a' + (i % 26) as u8) as char)
+            .collect();
         let data = crate::memory::StrData::sliceable(text.clone());
         let (src, _) = heap.alloc(crate::memory::ObjString::from_data(data), Object::String);
         let src = Value::from(src.addr());
-        let small = string_slice_bytes(&mut heap, &[src, Value::from(100_i64), Value::from(140_i64)]);
+        let small = string_slice_bytes(
+            &mut heap,
+            &[src, Value::from(100_i64), Value::from(140_i64)],
+        );
         let small = ok_str(&heap, small);
-        let big = string_slice_bytes(&mut heap, &[src, Value::from(0_i64), Value::from(5_000_i64)]);
+        let big = string_slice_bytes(
+            &mut heap,
+            &[src, Value::from(0_i64), Value::from(5_000_i64)],
+        );
         let big = ok_str(&heap, big);
-        let pins = |heap: &Heap, v: Value| heap.str_at(v.bits()).expect("a string").as_ref().data.pins();
+        let pins = |heap: &Heap, v: Value| {
+            heap.str_at(v.bits())
+                .expect("a string")
+                .as_ref()
+                .data
+                .pins()
+        };
         assert!(pins(&heap, small), "a 40-byte view of 10000 bytes pins");
         assert!(!pins(&heap, big), "a view of half the buffer does not");
 
-        let read = |heap: &Heap, v: Value| heap.str_at(v.bits()).expect("a string").as_ref().data.as_str().to_string();
+        let read = |heap: &Heap, v: Value| {
+            heap.str_at(v.bits())
+                .expect("a string")
+                .as_ref()
+                .data
+                .as_str()
+                .to_string()
+        };
         let kept = string_keep(&mut heap, &[small]);
         if heap.rc_counting() {
-            assert_eq!(kept.bits(), small.bits(), "a view the caller owns alone is compacted in place");
+            assert_eq!(
+                kept.bits(),
+                small.bits(),
+                "a view the caller owns alone is compacted in place"
+            );
         }
         assert!(!pins(&heap, kept));
         assert_eq!(read(&heap, kept), &text[100..140]);
 
         // A view with another owner is copied.
-        let other = string_slice_bytes(&mut heap, &[src, Value::from(200_i64), Value::from(240_i64)]);
+        let other = string_slice_bytes(
+            &mut heap,
+            &[src, Value::from(200_i64), Value::from(240_i64)],
+        );
         let other = ok_str(&heap, other);
         heap.rc_inc_obj(Object::String(heap.str_at(other.bits()).expect("a string")));
         let copy = string_keep(&mut heap, &[other]);
         assert_ne!(copy.bits(), other.bits(), "a shared pinning view is copied");
         assert!(!pins(&heap, copy) && pins(&heap, other));
         assert_eq!(read(&heap, copy), &text[200..240]);
-        assert_eq!(string_keep(&mut heap, &[big]).bits(), big.bits(), "a large view is kept as is");
-        assert_eq!(string_keep(&mut heap, &[src]).bits(), src.bits(), "the buffer's owner is kept as is");
+        assert_eq!(
+            string_keep(&mut heap, &[big]).bits(),
+            big.bits(),
+            "a large view is kept as is"
+        );
+        assert_eq!(
+            string_keep(&mut heap, &[src]).bits(),
+            src.bits(),
+            "the buffer's owner is kept as is"
+        );
     }
 
     #[test]

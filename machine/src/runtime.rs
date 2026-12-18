@@ -87,16 +87,19 @@ pub(crate) struct Runtime {
 }
 
 /// Panic when [`crate::Isolate::set_step_budget`]'s budget runs out.
-pub(crate) const STEP_BUDGET_EXHAUSTED: &str = "step budget exhausted: execution exceeded its back-edge / call limit";
+pub(crate) const STEP_BUDGET_EXHAUSTED: &str =
+    "step budget exhausted: execution exceeded its back-edge / call limit";
 
 /// Panic when the heap outgrows [`crate::Isolate::set_heap_cap`]'s cap.
-pub(crate) const HEAP_CAP_EXCEEDED: &str = "heap limit exceeded: live objects outgrew the memory cap";
+pub(crate) const HEAP_CAP_EXCEEDED: &str =
+    "heap limit exceeded: live objects outgrew the memory cap";
 
 /// What the `ffi::` natives keep between calls.
 #[derive(Default)]
 pub(crate) struct FfiState {
     pub(crate) libraries: std::collections::HashMap<String, Arc<crate::ffi::Library>>,
-    pub(crate) userland_libraries: std::collections::HashMap<u64, crate::memory::Object, AddrHashBuilder>,
+    pub(crate) userland_libraries:
+        std::collections::HashMap<u64, crate::memory::Object, AddrHashBuilder>,
     /// Directory of the entry script (for relative `dload` paths).
     pub(crate) base_dir: Option<std::path::PathBuf>,
     /// Extra search paths (`--ffi-search-path`).
@@ -201,7 +204,10 @@ impl Runtime {
     }
 
     /// Send `print` to `writer`; the sink it replaces.
-    pub(crate) fn with_output<W: std::io::Write + Send + 'static>(&mut self, writer: W) -> Option<OutputSink> {
+    pub(crate) fn with_output<W: std::io::Write + Send + 'static>(
+        &mut self,
+        writer: W,
+    ) -> Option<OutputSink> {
         let prev = self.output.take();
         self.output = Some(Box::new(writer));
         if let Some(out) = self.output.as_mut() {
@@ -252,7 +258,37 @@ impl Runtime {
     pub(crate) fn new() -> Self {
         let mut heap = crate::memory::HeapSlot::default();
         heap.get_mut().set_nursery(true);
-        Self { heap, natives: crate::ffi::Natives::new(), sched: None, reactor: crate::reactor::Reactor::new(0), io_reactor: crate::io_reactor::IoReactor::new(), live_threads: crate::thread::new_live_thread_registry(), worker_cap: crate::thread::WorkerCap::new(), statics: Vec::new(), program_strings: Arc::new(Vec::new()), program_string_cache: Vec::new(), native_roots: Vec::new(), ffi_arg_roots: Vec::new(), finalizer_by_type: std::collections::HashMap::default(), finalizer_pcs: std::collections::HashSet::default(), output: None, shared_stdout: None, shared_stderr: None, ffi: FfiState::default(), native: None, closeables: false, gc_in_progress: false, gc_deferred: false, speculative_out: crate::thread::SpeculativeOut::default(), probes: Vec::new(), fuel: u64::MAX, step_budget_hit: false, fuel_start: u64::MAX, heap_cap: usize::MAX, heap_cap_hit: false }
+        Self {
+            heap,
+            natives: crate::ffi::Natives::new(),
+            sched: None,
+            reactor: crate::reactor::Reactor::new(0),
+            io_reactor: crate::io_reactor::IoReactor::new(),
+            live_threads: crate::thread::new_live_thread_registry(),
+            worker_cap: crate::thread::WorkerCap::new(),
+            statics: Vec::new(),
+            program_strings: Arc::new(Vec::new()),
+            program_string_cache: Vec::new(),
+            native_roots: Vec::new(),
+            ffi_arg_roots: Vec::new(),
+            finalizer_by_type: std::collections::HashMap::default(),
+            finalizer_pcs: std::collections::HashSet::default(),
+            output: None,
+            shared_stdout: None,
+            shared_stderr: None,
+            ffi: FfiState::default(),
+            native: None,
+            closeables: false,
+            gc_in_progress: false,
+            gc_deferred: false,
+            speculative_out: crate::thread::SpeculativeOut::default(),
+            probes: Vec::new(),
+            fuel: u64::MAX,
+            step_budget_hit: false,
+            fuel_start: u64::MAX,
+            heap_cap: usize::MAX,
+            heap_cap_hit: false,
+        }
     }
 }
 
@@ -282,7 +318,12 @@ pub(crate) trait HostEnv {
     /// Suspend the task on `block` with `ctx`'s words rooted. The wake
     /// (the result slot's word when `result_slot`), or `None` when a
     /// cancel came instead and the unwind is armed.
-    fn park(&mut self, ctx: *mut crate::native::NativeCtx, block: Option<crate::task::Block>, result_slot: bool) -> Option<Value>;
+    fn park(
+        &mut self,
+        ctx: *mut crate::native::NativeCtx,
+        block: Option<crate::task::Block>,
+        result_slot: bool,
+    ) -> Option<Value>;
     /// A full collection with `ctx`'s words rooted; whether it panicked
     /// (a finalizer).
     fn collect(&mut self, ctx: *mut crate::native::NativeCtx) -> bool;
@@ -327,7 +368,8 @@ impl Runtime {
         let early = type_id & common::EARLY_DROP_FLAG != 0;
         let cyclic = type_id & common::CYCLIC_TYPE_FLAG != 0;
         let identity = type_id & common::IDENTITY_TYPE_FLAG != 0;
-        let type_id = type_id & !(common::EARLY_DROP_FLAG | common::CYCLIC_TYPE_FLAG | common::IDENTITY_TYPE_FLAG);
+        let type_id = type_id
+            & !(common::EARLY_DROP_FLAG | common::CYCLIC_TYPE_FLAG | common::IDENTITY_TYPE_FLAG);
         if type_id == 0 {
             return;
         }
@@ -350,14 +392,19 @@ impl Runtime {
 
     /// The current task's waker, for a native that parks on another
     /// thread (`task::set_task_waiter`).
-    pub(crate) fn task_waiter(&self) -> Option<(Arc<crate::task::TaskWaker>, u64, crate::task::TaskId)> {
+    pub(crate) fn task_waiter(
+        &self,
+    ) -> Option<(Arc<crate::task::TaskWaker>, u64, crate::task::TaskId)> {
         let s = self.sched.as_ref()?;
         Some((Arc::clone(&s.waker), s.peek_thread_key(), s.current))
     }
 
     /// Register the current task's wait for `req`'s readiness (and its
     /// timeout); returns the token.
-    pub(crate) fn io_wait(&mut self, req: &crate::io::IoParkRequest) -> crate::io_reactor::WaitToken {
+    pub(crate) fn io_wait(
+        &mut self,
+        req: &crate::io::IoParkRequest,
+    ) -> crate::io_reactor::WaitToken {
         let s = self.sched.as_mut().expect("tasks_can_switch");
         let token = s.reactor.register_wait(req.handle, req.interest);
         let current = s.current;
@@ -374,7 +421,13 @@ impl Runtime {
 /// where the runtime would suspend the task, then the native runs again or the
 /// wake is its result. `None` (its stub runs it): a wait where tasks
 /// switch but the call is off a fiber.
-pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::NativeCtx, fn_id: usize, layout: u64, args: &[Value]) -> Option<crate::native::Invoked> {
+pub(crate) fn invoke_ordinary<H: HostEnv>(
+    h: &mut H,
+    ctx: *mut crate::native::NativeCtx,
+    fn_id: usize,
+    layout: u64,
+    args: &[Value],
+) -> Option<crate::native::Invoked> {
     use crate::native::Invoked;
     // Where tasks switch, a wait must park a fiber: off one (no task may
     // switch under native frames there), the stub runs it.
@@ -386,7 +439,8 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
     let layout = crate::host_enum::HostEnumLayout::from_u32(bits);
     if fn_id == common::CLOCK_SLEEP_MS_ID as usize && park_tasks {
         // Inside a scope, `clock::sleep_ms` suspends the task.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(args.first().map_or(0, |v| v.as_int()).max(0) as u64);
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(args.first().map_or(0, |v| v.as_int()).max(0) as u64);
         let s = h.rt().sched.as_mut().expect("tasks_can_switch");
         let current = s.current;
         s.add_timer(current, deadline);
@@ -410,7 +464,8 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
         let rt = h.rt();
         rt.native_roots.push((ctx, depth));
         let native = rt.natives.get_by_id(fn_id).expect("the caller checked");
-        let mut invoked = crate::host_enum::with_host_enum_bits(bits, || native.invoke(&mut rt.heap, args));
+        let mut invoked =
+            crate::host_enum::with_host_enum_bits(bits, || native.invoke(&mut rt.heap, args));
         if opens_fd && crate::io::take_fd_exhausted() {
             // Streams nothing reaches may hold the descriptors: collect
             // (native frames' words pinned) and try once more.
@@ -420,7 +475,8 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
             let rt = h.rt();
             rt.ffi_arg_roots.truncate(roots_len);
             let native = rt.natives.get_by_id(fn_id).expect("checked above");
-            invoked = crate::host_enum::with_host_enum_bits(bits, || native.invoke(&mut rt.heap, args));
+            invoked =
+                crate::host_enum::with_host_enum_bits(bits, || native.invoke(&mut rt.heap, args));
         }
         h.rt().native_roots.pop();
         if park_tasks {
@@ -434,7 +490,9 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
                 let key = s.peek_thread_key();
                 let current = s.current;
                 s.add_thread_wait(current, key);
-                if h.park(ctx, Some(crate::task::Block::Thread(key)), false).is_none() {
+                if h.park(ctx, Some(crate::task::Block::Thread(key)), false)
+                    .is_none()
+                {
                     return Some(Invoked::Unwound);
                 }
             }
@@ -442,7 +500,9 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
                 // A connect in progress: runs again on readiness.
                 let req = crate::task::take_io_retry_park().expect("checked");
                 let token = h.rt().io_wait(&req);
-                if h.park(ctx, Some(crate::task::Block::IoRetry(token)), false).is_none() {
+                if h.park(ctx, Some(crate::task::Block::IoRetry(token)), false)
+                    .is_none()
+                {
                     return Some(Invoked::Unwound);
                 }
             }
@@ -454,20 +514,33 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
                     // No other task: block the thread.
                     let wait = crate::thread::host_io_wait(req.handle, req.interest, req.timeout);
                     let rt = h.rt();
-                    let v = crate::host_enum::with_host_enum_layout(layout, || crate::io::as_result_unit(&mut rt.heap, wait));
+                    let v = crate::host_enum::with_host_enum_layout(layout, || {
+                        crate::io::as_result_unit(&mut rt.heap, wait)
+                    });
                     return Some(Invoked::Value(v.bits()));
                 }
                 let token = h.rt().io_wait(&req);
-                return Some(match h.park(ctx, Some(crate::task::Block::Io(token, layout)), true) {
-                    Some(v) => Invoked::Value(v.bits()),
-                    None => Invoked::Unwound,
-                });
+                return Some(
+                    match h.park(ctx, Some(crate::task::Block::Io(token, layout)), true) {
+                        Some(v) => Invoked::Value(v.bits()),
+                        None => Invoked::Unwound,
+                    },
+                );
             }
-            Err(crate::FfiError::IntTrap(t)) => return Some(Invoked::Panic(t.message().to_string())),
+            Err(crate::FfiError::IntTrap(t)) => {
+                return Some(Invoked::Panic(t.message().to_string()));
+            }
             Err(crate::FfiError::Panic(msg)) => return Some(Invoked::Panic(msg)),
             Err(e) => {
-                let name = h.rt().natives.get_by_id(fn_id).map_or("?", |n| n.name()).to_string();
-                return Some(Invoked::Panic(format!("HostInvoke failed for `{name}`: {e}")));
+                let name = h
+                    .rt()
+                    .natives
+                    .get_by_id(fn_id)
+                    .map_or("?", |n| n.name())
+                    .to_string();
+                return Some(Invoked::Panic(format!(
+                    "HostInvoke failed for `{name}`: {e}"
+                )));
             }
         }
     }
@@ -475,4 +548,3 @@ pub(crate) fn invoke_ordinary<H: HostEnv>(h: &mut H, ctx: *mut crate::native::Na
 
 /// Where a program's output goes when it is captured.
 pub(crate) type OutputSink = Box<dyn std::io::Write + Send>;
-

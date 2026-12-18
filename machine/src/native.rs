@@ -154,7 +154,8 @@ pub const NATIVE_CTX_FAST_LEN: i32 = std::mem::offset_of!(NativeCtx, fast_len) a
 pub const NATIVE_CTX_HOST_CALLS: i32 = std::mem::offset_of!(NativeCtx, host_calls) as i32;
 
 /// The host-native groups an AOT executable links ([`install_aot_host_groups`]).
-static AOT_HOST_GROUPS: std::sync::OnceLock<Vec<(crate::host_natives::HostPush, u32, u32)>> = std::sync::OnceLock::new();
+static AOT_HOST_GROUPS: std::sync::OnceLock<Vec<(crate::host_natives::HostPush, u32, u32)>> =
+    std::sync::OnceLock::new();
 
 /// Install the host-native groups an AOT executable's object lists
 /// (`coil_aot_host_groups`): its program calls no native outside them.
@@ -164,7 +165,16 @@ static AOT_HOST_GROUPS: std::sync::OnceLock<Vec<(crate::host_natives::HostPush, 
 pub unsafe fn install_aot_host_groups(groups: *const crate::host_natives::AotHostGroup, n: usize) {
     // SAFETY: the caller's.
     let groups = unsafe { std::slice::from_raw_parts(groups, n) };
-    let groups = groups.iter().map(|g| (unsafe { *g.push.cast::<crate::host_natives::HostPush>() }, g.first, g.count)).collect();
+    let groups = groups
+        .iter()
+        .map(|g| {
+            (
+                unsafe { *g.push.cast::<crate::host_natives::HostPush>() },
+                g.first,
+                g.count,
+            )
+        })
+        .collect();
     let _ = AOT_HOST_GROUPS.set(groups);
 }
 
@@ -217,7 +227,11 @@ pub const NATIVE_CTX_HAS_FINALIZERS: i32 = std::mem::offset_of!(NativeCtx, has_f
 /// Byte offset of [`NativeCtx::calls`].
 pub const NATIVE_CTX_CALLS: i32 = std::mem::offset_of!(NativeCtx, calls) as i32;
 
-pub use crate::memory::{ArraySlots, InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, StringSlots, array_slots, inline_object, product_slots, layout_fingerprint, string_alloc, string_free, string_slots};
+pub use crate::memory::{
+    ArraySlots, InlineObject, InlineShape, ProductSlots, StringAlloc, StringFree, StringSlots,
+    array_slots, inline_object, layout_fingerprint, product_slots, string_alloc, string_free,
+    string_slots,
+};
 
 /// Byte offsets of [`NativeCtx::alloc_counts`] and [`NativeCtx::alloc_bumps`].
 pub const NATIVE_CTX_ALLOC_COUNTS: i32 = std::mem::offset_of!(NativeCtx, alloc_counts) as i32;
@@ -225,11 +239,14 @@ pub const NATIVE_CTX_ALLOC_BUMPS: i32 = std::mem::offset_of!(NativeCtx, alloc_bu
 
 /// Byte offsets in [`crate::memory::HeapCounts`] and [`crate::memory::Bump`]
 /// inline allocation reads and writes.
-pub const COUNTS_INLINE_GATE: i32 = std::mem::offset_of!(crate::memory::HeapCounts, inline_gate) as i32;
+pub const COUNTS_INLINE_GATE: i32 =
+    std::mem::offset_of!(crate::memory::HeapCounts, inline_gate) as i32;
 pub const COUNTS_FIN_WORDS: i32 = std::mem::offset_of!(crate::memory::HeapCounts, fin_words) as i32;
 pub const COUNTS_FIN_LEN: i32 = std::mem::offset_of!(crate::memory::HeapCounts, fin_len) as i32;
-pub const COUNTS_ALLOC_BYTES: i32 = std::mem::offset_of!(crate::memory::HeapCounts, alloc_bytes) as i32;
-pub const COUNTS_LIVE_COUNT: i32 = std::mem::offset_of!(crate::memory::HeapCounts, live_count) as i32;
+pub const COUNTS_ALLOC_BYTES: i32 =
+    std::mem::offset_of!(crate::memory::HeapCounts, alloc_bytes) as i32;
+pub const COUNTS_LIVE_COUNT: i32 =
+    std::mem::offset_of!(crate::memory::HeapCounts, live_count) as i32;
 /// A lock object's cells word (`thread::Atomic`, `thread::SharedBuffer`).
 pub const MUTEX_CELLS: i32 = crate::memory::MUTEX_CELLS_OFFSET;
 pub const BUMP_NEXT: i32 = std::mem::offset_of!(crate::memory::Bump, next) as i32;
@@ -277,7 +294,14 @@ pub struct NativeHost {
     /// Call the function value (or code pointer) word on `args`, the last
     /// `u32` of them instance dictionaries, as `CallIndirect` does; same
     /// result and panic rules as `call`.
-    pub call_value: unsafe fn(*mut std::ffi::c_void, *mut NativeCtx, u64, &[common::Value], u32, &mut bool) -> u64,
+    pub call_value: unsafe fn(
+        *mut std::ffi::c_void,
+        *mut NativeCtx,
+        u64,
+        &[common::Value],
+        u32,
+        &mut bool,
+    ) -> u64,
     /// Before a call of the body at `pc` on `word`: `1` when `pc` is no
     /// `drop`; else, claiming the finalizer, `2` when this
     /// call claimed it and `0` when it ran already (skip the call).
@@ -285,7 +309,8 @@ pub struct NativeHost {
     /// Resume the generator word (with the sent word when the `bool` says
     /// so), as `ResumeCoro` does: its body runs on the runtime until it yields
     /// or returns, and that word comes back; same panic rules as `call`.
-    pub resume: unsafe fn(*mut std::ffi::c_void, *mut NativeCtx, u64, Option<u64>, &mut bool) -> u64,
+    pub resume:
+        unsafe fn(*mut std::ffi::c_void, *mut NativeCtx, u64, Option<u64>, &mut bool) -> u64,
     /// Collect, with the context's roots pinned.
     pub collect: unsafe fn(*mut std::ffi::c_void, *mut NativeCtx),
     /// `gc_collect`: a full collection, with the context's roots pinned;
@@ -309,7 +334,8 @@ pub struct NativeHost {
     /// ([`coil_native_cb_enter`], [`coil_native_cb_leave`],
     /// [`coil_native_callback`]), by op ([`CB_ENTER`], [`CB_LEAVE`],
     /// [`CB_CALL`]) on two operands and a callback's argument words.
-    pub callback: unsafe fn(*mut std::ffi::c_void, *mut NativeCtx, u8, u64, u64, *const u64, usize) -> u64,
+    pub callback:
+        unsafe fn(*mut std::ffi::c_void, *mut NativeCtx, u8, u64, u64, *const u64, usize) -> u64,
     /// Run the ordinary host native `id` on `args` in `layout` as the runtime's
     /// `HostInvoke` does, without interpreting a body: a native that would block the
     /// task parks the fiber the call runs on. `None`: it is no ordinary
@@ -331,7 +357,6 @@ pub enum Invoked {
     Unwound,
 }
 
-
 /// What calling a function value comes to.
 pub enum Applied {
     /// A value at once (a partial application).
@@ -347,13 +372,21 @@ pub enum Applied {
 ///
 /// # Safety
 /// `ctx` is a live call's [`NativeCtx`]; `args` points at `n` words.
-pub unsafe fn apply_value(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, dicts: u64) -> Applied {
+pub unsafe fn apply_value(
+    ctx: *mut NativeCtx,
+    callee: u64,
+    args: *const u64,
+    n: u64,
+    dicts: u64,
+) -> Applied {
     let c = unsafe { &*ctx };
     if c.machine.is_null() {
         return Applied::Other;
     }
     // SAFETY: as this function's.
-    let words: Vec<common::Value> = (0..n as usize).map(|i| common::Value::from(unsafe { *args.add(i) })).collect();
+    let words: Vec<common::Value> = (0..n as usize)
+        .map(|i| common::Value::from(unsafe { *args.add(i) }))
+        .collect();
     // SAFETY: `machine` is the live machine `host` was made for.
     unsafe { (c.host.apply)(c.machine, callee, &words, dicts as usize) }
 }
@@ -382,13 +415,31 @@ pub unsafe fn trap_text(ctx: *mut NativeCtx, code: u64) -> String {
     let c = unsafe { &*ctx };
     let code = if code == TRAP_HELPER { c.trap } else { code };
     // SAFETY: `call` set `message` for the call.
-    let message = if c.message.is_null() { String::new() } else { unsafe { (*c.message).clone() } };
-    NativePanic { code, message, trace: Vec::new(), pads: Vec::new() }.message().to_string()
+    let message = if c.message.is_null() {
+        String::new()
+    } else {
+        unsafe { (*c.message).clone() }
+    };
+    NativePanic {
+        code,
+        message,
+        trace: Vec::new(),
+        pads: Vec::new(),
+    }
+    .message()
+    .to_string()
 }
 
 /// [`NativeHost::host`]: machine, context, native id, layout, arguments,
 /// panicked flag.
-pub type MachineHostFn = unsafe fn(*mut std::ffi::c_void, *mut NativeCtx, u64, u64, &[common::Value], &mut bool) -> Option<u64>;
+pub type MachineHostFn = unsafe fn(
+    *mut std::ffi::c_void,
+    *mut NativeCtx,
+    u64,
+    u64,
+    &[common::Value],
+    &mut bool,
+) -> Option<u64>;
 
 impl NativeHost {
     const NONE: Self = Self {
@@ -427,8 +478,6 @@ pub(crate) struct NativeEnv {
     /// The compiled bodies ([`NativeCtx::code`]).
     pub(crate) code: *const NativeCode,
 }
-
-
 
 /// [`coil_native_unwind`] codes: why native code stopped. `TRAP_HELPER`
 /// takes the code a helper left in [`NativeCtx::trap`].
@@ -596,7 +645,9 @@ pub const WASM_LAYOUT_LEN: usize = 19;
 /// from the runner); the runner checks them against its own probe before
 /// it runs compiled code, and names the probed values when they differ:
 /// a change to an array's or a product's layout updates them.
-pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [0, 6, 8, 0, 12, 20, 16, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24];
+pub const WASM32_LAYOUT: [u32; WASM_LAYOUT_LEN] = [
+    0, 6, 8, 0, 12, 20, 16, 38, 0, 2, 3, 8, 16, 0, 17, 24, 1, 20, 24,
+];
 
 /// [`WASM_ABI`]'s first word: bumped when compiled wasm code and the
 /// runtime stop agreeing on anything it does not list.
@@ -617,21 +668,43 @@ pub const WASM_IMAGE_WORDS: usize = 8;
 /// # Safety
 /// `out` has room for `4 + WASM_IMAGE_WORDS` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_inline_image(instance: u64, id: u64, kinds: u64, n: u64, out: *mut u64) -> u64 {
+pub unsafe extern "C" fn coil_native_inline_image(
+    instance: u64,
+    id: u64,
+    kinds: u64,
+    n: u64,
+    out: *mut u64,
+) -> u64 {
     let (Ok(id), Ok(n)) = (u32::try_from(id), u8::try_from(n)) else {
         return 0;
     };
     let kinds = kinds as common::PackedKinds;
-    let shape = if instance != 0 { InlineShape::Instance { type_id: id, kinds, n } } else { InlineShape::Enum { tag: id, kinds, n } };
+    let shape = if instance != 0 {
+        InlineShape::Instance {
+            type_id: id,
+            kinds,
+            n,
+        }
+    } else {
+        InlineShape::Enum { tag: id, kinds, n }
+    };
     let Some(obj) = inline_object(shape) else {
         return 0;
     };
     // A wide instance's image names its own slot, which wasm code does
     // not write: the helper allocates it.
-    if obj.image.len() > WASM_IMAGE_WORDS || obj.slot as usize != obj.image.len() * 8 || obj.self_ptr.is_some() {
+    if obj.image.len() > WASM_IMAGE_WORDS
+        || obj.slot as usize != obj.image.len() * 8
+        || obj.self_ptr.is_some()
+    {
         return 0;
     }
-    let head = [u64::from(obj.class), u64::from(obj.slot), u64::from(obj.size), u64::from(obj.words_at)];
+    let head = [
+        u64::from(obj.class),
+        u64::from(obj.slot),
+        u64::from(obj.size),
+        u64::from(obj.words_at),
+    ];
     // SAFETY: the caller's.
     unsafe {
         for (i, w) in head.iter().chain(obj.image.iter()).enumerate() {
@@ -658,7 +731,11 @@ unsafe impl Sync for WasmDirect {}
 /// is a number (`common::host_returns_number`), which compiled wasm code
 /// may call without `coil_native_host` (`docs/internals/wasm.md`, "Host
 /// natives"). Packaging takes only those the shared tables say are plain.
-const WASM_DIRECT_WIRINGS: &[&[(&str, usize, crate::HostValueFn)]] = &[crate::map_table::MAP_TABLE_WIRING, crate::key_index::KEY_INDEX_WIRING, crate::hash_seed::HASH_COMBINE_WIRING];
+const WASM_DIRECT_WIRINGS: &[&[(&str, usize, crate::HostValueFn)]] = &[
+    crate::map_table::MAP_TABLE_WIRING,
+    crate::key_index::KEY_INDEX_WIRING,
+    crate::hash_seed::HASH_COMBINE_WIRING,
+];
 
 const WASM_DIRECT_LEN: usize = {
     let mut n = 0;
@@ -674,13 +751,23 @@ const WASM_DIRECT_LEN: usize = {
 /// names in the wasm runtime's data.
 #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 pub static COIL_WASM_DIRECT: [WasmDirect; WASM_DIRECT_LEN] = {
-    let mut out = [const { WasmDirect { name: std::ptr::null(), name_len: 0, func: crate::map_table::host_map_word_mode } }; WASM_DIRECT_LEN];
+    let mut out = [const {
+        WasmDirect {
+            name: std::ptr::null(),
+            name_len: 0,
+            func: crate::map_table::host_map_word_mode,
+        }
+    }; WASM_DIRECT_LEN];
     let (mut i, mut k) = (0, 0);
     while i < WASM_DIRECT_WIRINGS.len() {
         let w = WASM_DIRECT_WIRINGS[i];
         let mut j = 0;
         while j < w.len() {
-            out[k] = WasmDirect { name: w[j].0.as_ptr(), name_len: w[j].0.len(), func: w[j].2 };
+            out[k] = WasmDirect {
+                name: w[j].0.as_ptr(),
+                name_len: w[j].0.len(),
+                func: w[j].2,
+            };
             k += 1;
             j += 1;
         }
@@ -752,9 +839,17 @@ impl NativeCtx {
     /// `heap` is null or the live heap the call runs on.
     pub(crate) unsafe fn with_heap(stack_limit: u64, heap: *mut crate::memory::Heap) -> Self {
         // SAFETY: the caller's.
-        let (alloc_counts, alloc_bumps) =
-            if heap.is_null() { (std::ptr::null_mut(), std::ptr::null_mut()) } else { unsafe { (*heap).inline_alloc_ptrs() } };
-        Self { heap, alloc_counts, alloc_bumps, ..Self::new(stack_limit) }
+        let (alloc_counts, alloc_bumps) = if heap.is_null() {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        } else {
+            unsafe { (*heap).inline_alloc_ptrs() }
+        };
+        Self {
+            heap,
+            alloc_counts,
+            alloc_bumps,
+            ..Self::new(stack_limit)
+        }
     }
 }
 
@@ -960,7 +1055,14 @@ pub struct AotEntry {
 /// # Safety
 ///
 /// The tables are the linked object's, as `coil_native::aot` wrote them.
-pub unsafe fn install_aot(entries: *const AotEntry, n: usize, sites: *const u32, n_sites: usize, complete: bool, layout: u64) -> Result<(), String> {
+pub unsafe fn install_aot(
+    entries: *const AotEntry,
+    n: usize,
+    sites: *const u32,
+    n_sites: usize,
+    complete: bool,
+    layout: u64,
+) -> Result<(), String> {
     if layout != layout_fingerprint() {
         return Err("this executable's native code was compiled against another build of the runtime (object layouts differ); package it again".to_string());
     }
@@ -986,7 +1088,15 @@ pub unsafe fn install_aot(entries: *const AotEntry, n: usize, sites: *const u32,
         .as_chunks::<5>()
         .0
         .iter()
-        .map(|w| NativeSite { body_id: w[0], loc: common::DebugLoc { file: w[1], start_byte: w[2], end_byte: w[3], scope: w[4] } })
+        .map(|w| NativeSite {
+            body_id: w[0],
+            loc: common::DebugLoc {
+                file: w[1],
+                start_byte: w[2],
+                end_byte: w[3],
+                scope: w[4],
+            },
+        })
         .collect();
     install_for_next_run(entries, sites, complete);
     Ok(())
@@ -1040,7 +1150,11 @@ impl NativeCode {
     /// slots. The last field is the greatest direct integer receiver
     /// slot read, or None without reads. No body may park, reenter user
     /// code, write fields or follow managed edges.
-    pub unsafe fn with_synchronous_drops(mut self, drops: Vec<(NativeEntry, Vec<u32>, Option<u32>)>, drop_bodies: usize) -> Self {
+    pub unsafe fn with_synchronous_drops(
+        mut self,
+        drops: Vec<(NativeEntry, Vec<u32>, Option<u32>)>,
+        drop_bodies: usize,
+    ) -> Self {
         // A partial offer must not change the allocation protocol of
         // separately unproved drops. This flag never authorizes a call.
         self.synchronous_birth = !drops.is_empty() && drops.len() == drop_bodies;
@@ -1050,20 +1164,33 @@ impl NativeCode {
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn reads_drop_fields(&self) -> bool {
-        self.synchronous_drops.iter().any(|(_, _, last)| last.is_some())
+        self.synchronous_drops
+            .iter()
+            .any(|(_, _, last)| last.is_some())
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn synchronous_drop(&self, pc: u32, len: usize, fields: usize) -> bool {
-        let Some(e) = self.entry_ref(pc as usize) else { return false };
+        let Some(e) = self.entry_ref(pc as usize) else {
+            return false;
+        };
         self.synchronous_drops.iter().any(|(b, slots, last)| {
             last.is_none_or(|slot| (slot as usize) < fields)
-                && b.pc == pc && e.pc == pc && b.data == e.data && e.data != 0
+                && b.pc == pc
+                && e.pc == pc
+                && b.data == e.data
+                && e.data != 0
                 && std::ptr::fn_addr_eq(b.entry, e.entry)
-                && e.arity == 1 && e.ret_words == 1 && !e.cleanup && !e.generator
-                && crate::collect::STATIC_KINDS.with_borrow(|kinds| slots.iter().all(|&slot| {
-                    (slot as usize) < len && kinds.get(slot as usize) == Some(&common::WORD_SCALAR)
-                }))
+                && e.arity == 1
+                && e.ret_words == 1
+                && !e.cleanup
+                && !e.generator
+                && crate::collect::STATIC_KINDS.with_borrow(|kinds| {
+                    slots.iter().all(|&slot| {
+                        (slot as usize) < len
+                            && kinds.get(slot as usize) == Some(&common::WORD_SCALAR)
+                    })
+                })
         })
     }
 
@@ -1074,8 +1201,12 @@ impl NativeCode {
     /// Each entry must register its active buffers and publish the whole
     /// activation or leave the parked state unregistered to inhibit tracing.
     pub unsafe fn with_mir_parks(mut self, entry: NativeEntryFn) -> Self {
-        self.mir_parks = self.complete && !self.entries.is_empty()
-            && self.entries.iter().all(|e| e.data != 0 && std::ptr::fn_addr_eq(e.entry, entry));
+        self.mir_parks = self.complete
+            && !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|e| e.data != 0 && std::ptr::fn_addr_eq(e.entry, entry));
         self
     }
 
@@ -1102,7 +1233,12 @@ impl NativeCode {
         let mut fast = vec![0u64; code_len];
         for e in &kept {
             let word = e.entry as usize as u64;
-            if !e.generator && e.data == 0 && e.reads <= e.arity && usize::from(e.arity) <= FN_ENTRY_WORDS && word >> FAST_ARITY_SHIFT == 0 {
+            if !e.generator
+                && e.data == 0
+                && e.reads <= e.arity
+                && usize::from(e.arity) <= FN_ENTRY_WORDS
+                && word >> FAST_ARITY_SHIFT == 0
+            {
                 fast[e.pc as usize] = word | (u64::from(e.arity) << FAST_ARITY_SHIFT);
             }
         }
@@ -1111,7 +1247,14 @@ impl NativeCode {
             synchronous_drops: Vec::new(),
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             synchronous_birth: false,
-            by_pc, fast, entries: kept, sites, complete: true, mir_parks: false, keep: None, strategy,
+            by_pc,
+            fast,
+            entries: kept,
+            sites,
+            complete: true,
+            mir_parks: false,
+            keep: None,
+            strategy,
             #[cfg(not(target_family = "wasm"))]
             stack_hooks,
         }
@@ -1122,7 +1265,11 @@ impl NativeCode {
     /// # Safety
     /// The resolver must return only the named, compiler-owned hook bodies,
     /// each valid for calls to `run` for the lifetime of this program.
-    pub unsafe fn with_interpreted_strategy(mut self, run: InterpretHook, body: impl Fn(&str) -> Option<usize>) -> Self {
+    pub unsafe fn with_interpreted_strategy(
+        mut self,
+        run: InterpretHook,
+        body: impl Fn(&str) -> Option<usize>,
+    ) -> Self {
         #[cfg(not(target_family = "wasm"))]
         {
             let hook = |name| body(name).map(|p| crate::stacks::StackHook::Interpreted(run, p));
@@ -1200,10 +1347,7 @@ pub(crate) struct NativeTable {
 
 impl NativeTable {
     pub(crate) fn new(code: std::sync::Arc<NativeCode>) -> Self {
-        Self {
-            code,
-            hits: 0,
-        }
+        Self { code, hits: 0 }
     }
 
     #[inline]
@@ -1232,7 +1376,6 @@ pub(crate) struct NativePanic {
 }
 
 impl NativePanic {
-
     /// The runtime's message for the same trap.
     pub(crate) fn message(&self) -> &str {
         match self.code {
@@ -1336,11 +1479,20 @@ impl GenFiber {
 impl ParkedCall {
     // Compare the receipt taken at suspension, not a new lookup at census time.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn yielded_mir(&self, entry: &NativeEntry, view: (u64, u64)) -> Option<(usize, std::num::NonZeroUsize)> {
+    pub(crate) fn yielded_mir(
+        &self,
+        entry: &NativeEntry,
+        view: (u64, u64),
+    ) -> Option<(usize, std::num::NonZeroUsize)> {
         let (generation, published) = self.yield_receipt?;
-        if self.kind != PARK_YIELD || self.entry.pc != entry.pc || self.entry.data != entry.data
-            || !self.entry.generator || !self.entry.cleanup || view != published
-            || view.0 == 0 || (view.0 == GEN_FRAME_EMPTY && view.1 != 0)
+        if self.kind != PARK_YIELD
+            || self.entry.pc != entry.pc
+            || self.entry.data != entry.data
+            || !self.entry.generator
+            || !self.entry.cleanup
+            || view != published
+            || view.0 == 0
+            || (view.0 == GEN_FRAME_EMPTY && view.1 != 0)
         {
             return None;
         }
@@ -1351,7 +1503,11 @@ impl ParkedCall {
         self.kind == PARK_YIELD && crate::conservative::append_parked(self.state as usize, out)
     }
 
-    pub(crate) fn mir_stop(&self, entry: &NativeEntry, kind: u64) -> Option<(usize, std::num::NonZeroUsize, u64)> {
+    pub(crate) fn mir_stop(
+        &self,
+        entry: &NativeEntry,
+        kind: u64,
+    ) -> Option<(usize, std::num::NonZeroUsize, u64)> {
         if self.kind != kind || self.entry.pc != entry.pc || self.entry.data != entry.data {
             return None;
         }
@@ -1366,21 +1522,28 @@ impl ParkedCall {
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn park_id(&self, entry: &NativeEntry, kind: u64) -> Option<(u64, usize)> {
-        (self.kind == kind && self.generation != 0 && !self.state.is_null()
-            && self.entry.pc == entry.pc && self.entry.data == entry.data)
+        (self.kind == kind
+            && self.generation != 0
+            && !self.state.is_null()
+            && self.entry.pc == entry.pc
+            && self.entry.data == entry.data)
             .then_some((self.generation, self.state as usize))
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn inventory(&self, operand: u64) -> Option<(usize, &[u64])> {
         let r = self.roots.as_ref()?;
-        if r.identity() != (self.generation, self.state as usize) { return None }
+        if r.identity() != (self.generation, self.state as usize) {
+            return None;
+        }
         r.inventory(self.kind, operand)
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn wait_arg(&self) -> Option<i64> {
-        if self.kind != PARK_WAIT { return None }
+        if self.kind != PARK_WAIT {
+            return None;
+        }
         self.roots.as_ref()?.wait_arg
     }
 
@@ -1402,8 +1565,13 @@ impl ParkedCall {
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub(crate) fn append_park(
-        &self, entry: &NativeEntry, view: (u64, u64), wait_arg: Option<i64>, active: usize,
-        set: &mut crate::conservative::yields::YieldSet, words: &mut Vec<u64>,
+        &self,
+        entry: &NativeEntry,
+        view: (u64, u64),
+        wait_arg: Option<i64>,
+        active: usize,
+        set: &mut crate::conservative::yields::YieldSet,
+        words: &mut Vec<u64>,
     ) -> Option<()> {
         let kind_matches = match wait_arg {
             Some(key) => self.wait_arg() == Some(key),
@@ -1412,7 +1580,11 @@ impl ParkedCall {
         if !kind_matches || self.entry.pc != entry.pc || self.entry.data != entry.data {
             return None;
         }
-        set.accept(active, (self.generation, self.state as usize), self.roots.as_ref().map(|r| r.identity()))?;
+        set.accept(
+            active,
+            (self.generation, self.state as usize),
+            self.roots.as_ref().map(|r| r.identity()),
+        )?;
         self.roots.as_ref()?.append(entry.data, view, words)
     }
 
@@ -1447,7 +1619,11 @@ impl ParkedCall {
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         drop(self.roots.take());
         let state = std::mem::replace(&mut self.state, std::ptr::null_mut());
-        run_call(&entry, &[], Some((state, word, how)), env,
+        run_call(
+            &entry,
+            &[],
+            Some((state, word, how)),
+            env,
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             matches!(self.kind, PARK_WAIT | PARK_BELOW),
         )
@@ -1458,18 +1634,32 @@ impl ParkedCall {
 #[test]
 fn suspended_yield_requires_the_original_homes_and_live_publication() {
     use crate::conservative::{ParkedWords, append_publications, parked_generation};
-    unsafe extern "C" fn body(_: *mut NativeCtx, _: *const u64) -> u64 { 0 }
+    unsafe extern "C" fn body(_: *mut NativeCtx, _: *const u64) -> u64 {
+        0
+    }
     unsafe fn borrowed(_: *mut std::ffi::c_void) {}
     let entry = NativeEntry {
-        pc: 4, arity: 0, reads: 0, suspends: true, ret_words: 1, generator: true,
-        cleanup: true, entry: body, data: 12, twin: 0,
+        pc: 4,
+        arity: 0,
+        reads: 0,
+        suspends: true,
+        ret_words: 1,
+        generator: true,
+        cleanup: true,
+        entry: body,
+        data: 12,
+        twin: 0,
     };
     let regs = Box::new([71u64, 72]);
     let key = regs.as_ptr() as usize;
     let view = (key as u64, 1);
     let mut call = ParkedCall {
-        entry, kind: PARK_YIELD, state: key as *mut _, free: borrowed,
-        homes: YieldHomes::default(), yield_receipt: None,
+        entry,
+        kind: PARK_YIELD,
+        state: key as *mut _,
+        free: borrowed,
+        homes: YieldHomes::default(),
+        yield_receipt: None,
     };
     assert!(call.yielded_mir(&entry, view).is_none());
     // SAFETY: the box is held immutably until both publications expire.
@@ -1477,7 +1667,10 @@ fn suspended_yield_requires_the_original_homes_and_live_publication() {
     let first = publish();
     call.yield_receipt = Some((parked_generation(key).unwrap(), view));
     assert!(call.yielded_mir(&entry, (view.0, 0)).is_none());
-    assert!(call.yielded_mir(&NativeEntry { data: 13, ..entry }, view).is_none());
+    assert!(
+        call.yielded_mir(&NativeEntry { data: 13, ..entry }, view)
+            .is_none()
+    );
     let receipt = call.yielded_mir(&entry, view).unwrap();
     let mut out = Vec::new();
     assert!(!append_publications(&mut [receipt], &mut out, 3));
@@ -1522,7 +1715,11 @@ pub unsafe fn raise_cancel(ctx: *mut NativeCtx) {
 
 /// Run `entry` with `args`.
 pub(crate) fn call(entry: &NativeEntry, args: &[u64], env: &NativeEnv) -> NativeOutcome {
-    run_call(entry, args, None, env,
+    run_call(
+        entry,
+        args,
+        None,
+        env,
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         false,
     )
@@ -1540,7 +1737,10 @@ pub(crate) fn call_task(entry: &NativeEntry, args: &[u64], env: &NativeEnv) -> N
 /// Run `entry` with `args`, or go on with parked state `(state, word, how)`.
 #[inline(never)]
 fn run_call(
-    entry: &NativeEntry, args: &[u64], resume: Option<(*mut std::ffi::c_void, u64, u64)>, env: &NativeEnv,
+    entry: &NativeEntry,
+    args: &[u64],
+    resume: Option<(*mut std::ffi::c_void, u64, u64)>,
+    env: &NativeEnv,
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] task: bool,
 ) -> NativeOutcome {
     let marker = 0u8;
@@ -1569,7 +1769,11 @@ fn run_call(
         ctx.resume_word = word;
         // A parked yield completes with the same pair as a fiber yield.
         ctx.ret_hi = u64::from(how == RESUME_MISSING);
-        ctx.resume_how = if how == RESUME_MISSING { RESUME_VALUE } else { how };
+        ctx.resume_how = if how == RESUME_MISSING {
+            RESUME_VALUE
+        } else {
+            how
+        };
     }
     ctx.entry_data = entry.data as u64;
     // SAFETY: the driver keeps the code for the whole run.
@@ -1613,7 +1817,8 @@ fn run_call(
         let call = ParkedCall {
             #[cfg(not(target_family = "wasm"))]
             yield_receipt: if ctx.park_kind == PARK_YIELD && crate::conservative::on() {
-                crate::conservative::parked_generation(ctx.parked as usize).map(|g| (g, (homes.base, homes.mask)))
+                crate::conservative::parked_generation(ctx.parked as usize)
+                    .map(|g| (g, (homes.base, homes.mask)))
             } else {
                 None
             },
@@ -1621,17 +1826,30 @@ fn run_call(
             generation,
             #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
             roots,
-            entry: *entry, kind: ctx.park_kind, state: ctx.parked, free, homes,
+            entry: *entry,
+            kind: ctx.park_kind,
+            state: ctx.parked,
+            free,
+            homes,
         };
         return NativeOutcome::Parked(call, ctx.park_word);
     }
     match ctx.bail {
         0 => {
             let hi = (entry.ret_words == 2).then_some(ctx.ret_hi);
-            NativeOutcome::Done(NativeResult { lo: out, hi, allocated: ctx.allocs != 0 || ctx.host_calls != 0 })
+            NativeOutcome::Done(NativeResult {
+                lo: out,
+                hi,
+                allocated: ctx.allocs != 0 || ctx.host_calls != 0,
+            })
         }
         // Any flag is a panic: its effects stay.
-        _ => NativeOutcome::Panicked(NativePanic { code: ctx.trap, trace, message, pads }),
+        _ => NativeOutcome::Panicked(NativePanic {
+            code: ctx.trap,
+            trace,
+            message,
+            pads,
+        }),
     }
 }
 
@@ -1682,7 +1900,9 @@ pub(crate) enum Pending {
 impl Pending {
     pub(crate) fn into_code(self) -> std::sync::Arc<NativeCode> {
         match self {
-            Self::Entries(entries, sites, complete) => std::sync::Arc::new(NativeCode::new(entries, sites).with_complete(complete)),
+            Self::Entries(entries, sites, complete) => {
+                std::sync::Arc::new(NativeCode::new(entries, sites).with_complete(complete))
+            }
             Self::Shared(code) => code,
         }
     }
@@ -1740,7 +1960,9 @@ pub unsafe extern "C" fn coil_native_index(ctx: *mut NativeCtx, addr: u64, index
         Some(crate::memory::Object::Array(gc)) => gc.as_ref().read_indexed(index, false),
         Some(crate::memory::Object::Enum(gc)) if gc.as_ref().is_tuple() => {
             let elements = gc.as_ref().elements();
-            usize::try_from(index).ok().and_then(|i| elements.get(i).copied())
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| elements.get(i).copied())
         }
         _ => None,
     };
@@ -1749,7 +1971,9 @@ pub unsafe extern "C" fn coil_native_index(ctx: *mut NativeCtx, addr: u64, index
         None => {
             // SAFETY: the caller passes its live context.
             unsafe {
-                if object(addr).is_some_and(|o| matches!(o, crate::memory::Object::Array(_)) || o.as_tuple().is_some()) {
+                if object(addr).is_some_and(|o| {
+                    matches!(o, crate::memory::Object::Array(_)) || o.as_tuple().is_some()
+                }) {
                     (*ctx).trap = TRAP_OUT_OF_BOUNDS;
                 }
                 bail(ctx)
@@ -1763,11 +1987,11 @@ pub unsafe extern "C" fn coil_native_index(ctx: *mut NativeCtx, addr: u64, index
 pub extern "C" fn coil_native_len(addr: u64) -> u64 {
     (match object(addr) {
         Some(crate::memory::Object::Array(gc)) => gc.as_ref().len(),
-        Some(crate::memory::Object::Enum(gc)) if gc.as_ref().is_tuple() => gc.as_ref().elements().len(),
-        Some(crate::memory::Object::String(gc)) => gc.as_ref().data.len(),
-        Some(crate::memory::Object::Instance(gc)) => {
-            gc.as_ref().slot_len()
+        Some(crate::memory::Object::Enum(gc)) if gc.as_ref().is_tuple() => {
+            gc.as_ref().elements().len()
         }
+        Some(crate::memory::Object::String(gc)) => gc.as_ref().data.len(),
+        Some(crate::memory::Object::Instance(gc)) => gc.as_ref().slot_len(),
         _ => 0,
     }) as u64
 }
@@ -1781,7 +2005,11 @@ pub extern "C" fn coil_native_len(addr: u64) -> u64 {
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_product_load(ctx: *mut NativeCtx, addr: u64, slot: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_product_load(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    slot: u64,
+) -> u64 {
     let slot = slot as usize;
     let word = match object(addr) {
         Some(crate::memory::Object::Enum(e)) => e.as_ref().payload.get(slot).copied(),
@@ -1794,7 +2022,6 @@ pub unsafe extern "C" fn coil_native_product_load(ctx: *mut NativeCtx, addr: u64
         None => unsafe { bail(ctx) },
     }
 }
-
 
 /// Set the bail flag; returns `0` for the helper's result.
 ///
@@ -1811,13 +2038,21 @@ unsafe fn bail(ctx: *mut NativeCtx) -> u64 {
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_store_index(ctx: *mut NativeCtx, addr: u64, index: i64, value: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_store_index(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    index: i64,
+    value: u64,
+) -> u64 {
     let Some(crate::memory::Object::Array(mut gc)) = object(addr) else {
         return unsafe { bail(ctx) };
     };
     let counting = unsafe { heap(ctx) }.filter(|h| h.rc_counting());
     let next = common::Value::from(value);
-    if let Some(stored) = counting.as_ref().and_then(|h| h.rc_store_word_element(gc, index, next)) {
+    if let Some(stored) = counting
+        .as_ref()
+        .and_then(|h| h.rc_store_word_element(gc, index, next))
+    {
         if !stored {
             unsafe { (*ctx).trap = TRAP_OUT_OF_BOUNDS };
             return unsafe { bail(ctx) };
@@ -1846,7 +2081,10 @@ fn lane_box(heap: &mut crate::memory::Heap, lo: u64, hi: u64, shape: [u64; 3]) -
     if payload_mask == 0 {
         let kinds = common::pack_word_kinds([common::WORD_SCALAR, common::WORD_SCALAR]);
         let items = [common::Value::from(lo), common::Value::from(hi)];
-        return heap.alloc(ObjEnum::tuple(&items, kinds), Object::Enum).0.addr();
+        return heap
+            .alloc(ObjEnum::tuple(&items, kinds), Object::Enum)
+            .0
+            .addr();
     }
     let tag = hi as u32;
     let bit = 1u64.checked_shl(tag).unwrap_or(0);
@@ -1860,8 +2098,11 @@ fn lane_box(heap: &mut crate::memory::Heap, lo: u64, hi: u64, shape: [u64; 3]) -
     } else {
         (lo, common::WORD_SCALAR)
     };
-    let payload = EnumPayload::one(common::Value::from(payload)).with_kinds(common::pack_word_kinds([kind]));
-    heap.alloc(ObjEnum::new(tag, payload), Object::Enum).0.addr()
+    let payload =
+        EnumPayload::one(common::Value::from(payload)).with_kinds(common::pack_word_kinds([kind]));
+    heap.alloc(ObjEnum::new(tag, payload), Object::Enum)
+        .0
+        .addr()
 }
 
 /// The two words of a boxed two-word element (an array of one word per
@@ -1894,7 +2135,10 @@ pub unsafe extern "C" fn coil_native_lane_index(ctx: *mut NativeCtx, addr: u64, 
     };
     let arr = gc.as_ref();
     let read = if arr.lanes() == 2 {
-        usize::try_from(index).ok().and_then(|i| arr.get_lanes(i)).map(|w| Some((w[0].bits(), w[1].bits())))
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| arr.get_lanes(i))
+            .map(|w| Some((w[0].bits(), w[1].bits())))
     } else {
         arr.read_indexed(index, false).map(lane_unbox)
     };
@@ -1936,7 +2180,8 @@ pub unsafe extern "C" fn coil_native_lane_store(
     };
     if gc.as_ref().lanes() == 2 {
         let words = [common::Value::from(lo), common::Value::from(hi)];
-        let stored = usize::try_from(index).is_ok_and(|i| heap.rc_store_tagged_element(gc, i, words, tag_mask));
+        let stored = usize::try_from(index)
+            .is_ok_and(|i| heap.rc_store_tagged_element(gc, i, words, tag_mask));
         if !stored {
             unsafe { (*ctx).trap = TRAP_OUT_OF_BOUNDS };
             return unsafe { bail(ctx) };
@@ -1948,7 +2193,8 @@ pub unsafe extern "C" fn coil_native_lane_store(
         #[cfg(feature = "push-route-check")]
         eprintln!("tagged-value box-store");
         let boxed = lane_box(heap, lo, hi, [tag_mask, payload_mask, unit_mask]);
-        gc.as_mut().store_indexed(index, common::Value::from(boxed), false);
+        gc.as_mut()
+            .store_indexed(index, common::Value::from(boxed), false);
         if heap.rc_counting() {
             let kind = gc.as_ref().elem_kind();
             heap.rc_replace_element(old, common::Value::from(boxed), kind);
@@ -1971,7 +2217,15 @@ pub unsafe extern "C" fn coil_native_lane_store(
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_lane_push(ctx: *mut NativeCtx, addr: u64, lo: u64, hi: u64, tag_mask: u64, payload_mask: u64, unit_mask: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_lane_push(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    lo: u64,
+    hi: u64,
+    tag_mask: u64,
+    payload_mask: u64,
+    unit_mask: u64,
+) -> u64 {
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return unsafe { bail(ctx) };
     };
@@ -1980,9 +2234,13 @@ pub unsafe extern "C" fn coil_native_lane_push(ctx: *mut NativeCtx, addr: u64, l
     };
     // The new element's words gain an owner (no diff of the whole array).
     if gc.as_ref().lanes() == 2 {
-        gc.as_mut().push_lanes(&[common::Value::from(lo), common::Value::from(hi)]);
+        gc.as_mut()
+            .push_lanes(&[common::Value::from(lo), common::Value::from(hi)]);
         let last = gc.as_ref().len().saturating_sub(1);
-        heap.rc_after_lane(heap.rc_before_lane(common::Value::from(addr), last).map(|(o, _, i)| (o, Vec::new(), i)));
+        heap.rc_after_lane(
+            heap.rc_before_lane(common::Value::from(addr), last)
+                .map(|(o, _, i)| (o, Vec::new(), i)),
+        );
     } else {
         #[cfg(feature = "push-route-check")]
         eprintln!("tagged-value box-push");
@@ -2004,7 +2262,13 @@ pub unsafe extern "C" fn coil_native_lane_push(ctx: *mut NativeCtx, addr: u64, l
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_lanes_to_words(ctx: *mut NativeCtx, addr: u64, tag_mask: u64, payload_mask: u64, unit_mask: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_lanes_to_words(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    tag_mask: u64,
+    payload_mask: u64,
+    unit_mask: u64,
+) -> u64 {
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return unsafe { bail(ctx) };
     };
@@ -2012,7 +2276,12 @@ pub unsafe extern "C" fn coil_native_lanes_to_words(ctx: *mut NativeCtx, addr: u
         return unsafe { bail(ctx) };
     };
     let k = gc.as_ref().lanes();
-    let Some(words) = gc.as_ref().lane_words().filter(|_| k >= 2).map(<[common::Value]>::to_vec) else {
+    let Some(words) = gc
+        .as_ref()
+        .lane_words()
+        .filter(|_| k >= 2)
+        .map(<[common::Value]>::to_vec)
+    else {
         return addr;
     };
     let before = heap.rc_before(common::Value::from(addr));
@@ -2023,7 +2292,14 @@ pub unsafe extern "C" fn coil_native_lanes_to_words(ctx: *mut NativeCtx, addr: u
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|w| common::Value::from(lane_box(heap, w[0].bits(), w[1].bits(), [tag_mask, payload_mask, unit_mask])))
+            .map(|w| {
+                common::Value::from(lane_box(
+                    heap,
+                    w[0].bits(),
+                    w[1].bits(),
+                    [tag_mask, payload_mask, unit_mask],
+                ))
+            })
             .collect()
     } else {
         // A wide element: its tuple, nested as `shape` says, each heap
@@ -2032,7 +2308,10 @@ pub unsafe extern "C" fn coil_native_lanes_to_words(ctx: *mut NativeCtx, addr: u
             return unsafe { bail(ctx) };
         };
         let mask = gc.as_ref().tag_mask();
-        words.chunks_exact(k).map(|w| common::Value::from(lane_box_wide(heap, w, mask, &nest))).collect()
+        words
+            .chunks_exact(k)
+            .map(|w| common::Value::from(lane_box_wide(heap, w, mask, &nest)))
+            .collect()
     };
     gc.as_mut().lanes_into_words(boxes);
     heap.rc_after(before);
@@ -2045,8 +2324,19 @@ pub unsafe extern "C" fn coil_native_lanes_to_words(ctx: *mut NativeCtx, addr: u
 /// word: its tuple, as `alloc.tuple` makes each, nested as `nest` says
 /// (preorder arities, [`common::lane_nest_unpack`]), word `j` a pointer
 /// item when bit `j` of `mask` is set.
-fn lane_box_wide(heap: &mut crate::memory::Heap, words: &[common::Value], mask: u64, nest: &[u8]) -> u64 {
-    fn build(heap: &mut crate::memory::Heap, words: &[common::Value], mask: u64, nest: &[u8], at: &mut (usize, usize)) -> common::Value {
+fn lane_box_wide(
+    heap: &mut crate::memory::Heap,
+    words: &[common::Value],
+    mask: u64,
+    nest: &[u8],
+) -> u64 {
+    fn build(
+        heap: &mut crate::memory::Heap,
+        words: &[common::Value],
+        mask: u64,
+        nest: &[u8],
+        at: &mut (usize, usize),
+    ) -> common::Value {
         use crate::memory::{ObjEnum, Object};
         let n = nest[at.0];
         at.0 += 1;
@@ -2058,14 +2348,25 @@ fn lane_box_wide(heap: &mut crate::memory::Heap, words: &[common::Value], mask: 
                 kinds.push(common::WORD_POINTER);
             } else {
                 items.push(words[at.1]);
-                kinds.push(if mask >> at.1 & 1 == 1 { common::WORD_POINTER } else { common::WORD_SCALAR });
+                kinds.push(if mask >> at.1 & 1 == 1 {
+                    common::WORD_POINTER
+                } else {
+                    common::WORD_SCALAR
+                });
                 at.0 += 1;
                 at.1 += 1;
             }
         }
         // No collection runs inside an allocation: an inner tuple made so
         // far stays alive until its outer one holds it.
-        common::Value::from(heap.alloc(ObjEnum::tuple(&items, common::pack_word_kinds(kinds)), Object::Enum).0.addr())
+        common::Value::from(
+            heap.alloc(
+                ObjEnum::tuple(&items, common::pack_word_kinds(kinds)),
+                Object::Enum,
+            )
+            .0
+            .addr(),
+        )
     }
     build(heap, words, mask, nest, &mut (0, 0)).bits()
 }
@@ -2122,7 +2423,14 @@ pub const WIDE_SHAPED: u64 = 0x100;
 /// A wide lane helper's `k` argument for an element of `k` words of shape
 /// `[tag_mask, nest_lo, nest_hi]`: the shape written to `buf` at `at` and
 /// [`WIDE_SHAPED`] set when it is not a flat tuple of numbers'.
-pub fn wide_lane_k(k: usize, tag_mask: u64, nest_lo: u64, nest_hi: u64, buf: &mut [u64], at: usize) -> u64 {
+pub fn wide_lane_k(
+    k: usize,
+    tag_mask: u64,
+    nest_lo: u64,
+    nest_hi: u64,
+    buf: &mut [u64],
+    at: usize,
+) -> u64 {
     if tag_mask == 0 && nest_lo == 0 && nest_hi == 0 {
         return k as u64;
     }
@@ -2152,7 +2460,13 @@ unsafe fn wide_shape(k: u64, at: *const u64) -> [u64; 3] {
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word; `out` has
 /// room for `k` words (and holds the shape when `k` says so).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_lane_index_wide(ctx: *mut NativeCtx, addr: u64, index: i64, k: u64, out: *mut u64) -> u64 {
+pub unsafe extern "C" fn coil_native_lane_index_wide(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    index: i64,
+    k: u64,
+    out: *mut u64,
+) -> u64 {
     let Some(crate::memory::Object::Array(gc)) = object(addr) else {
         return unsafe { bail(ctx) };
     };
@@ -2173,7 +2487,10 @@ pub unsafe extern "C" fn coil_native_lane_index_wide(ctx: *mut NativeCtx, addr: 
                 // SAFETY: ctx is live for this helper and these lookups
                 // only read the heap when present.
                 #[cfg(feature = "push-route-check")]
-                if k == 3 && arr.tag_mask() == 3 && nest_lo == 0 && nest_hi == 0
+                if k == 3
+                    && arr.tag_mask() == 3
+                    && nest_lo == 0
+                    && nest_hi == 0
                     && let Some(heap) = unsafe { (*ctx).heap.as_ref() }
                     && heap.rc_counting()
                     && let Some((a, b)) = heap.rc_object(w[0]).zip(heap.rc_object(w[1]))
@@ -2215,7 +2532,13 @@ pub unsafe extern "C" fn coil_native_lane_index_wide(ctx: *mut NativeCtx, addr: 
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word; `words`
 /// points at `k` words, then the shape when `k` says so.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_lane_store_wide(ctx: *mut NativeCtx, addr: u64, index: i64, words: *const u64, k: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_lane_store_wide(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    index: i64,
+    words: *const u64,
+    k: u64,
+) -> u64 {
     let [mask, nest_lo, nest_hi] = unsafe { wide_shape(k, words.add((k & WIDE_K) as usize)) };
     let k = k & WIDE_K;
     let Some(heap) = (unsafe { heap(ctx) }) else {
@@ -2231,12 +2554,17 @@ pub unsafe extern "C" fn coil_native_lane_store_wide(ctx: *mut NativeCtx, addr: 
     let stored = if gc.as_ref().lanes() == k {
         // One element's heap words counted: no diff of the whole array.
         usize::try_from(index).is_ok_and(|i| heap.rc_store_wide_element(gc, i, w, mask))
-    } else if let Some(old) = gc.as_ref().read_indexed(index, false).filter(|_| gc.as_ref().lanes() == 1) {
+    } else if let Some(old) = gc
+        .as_ref()
+        .read_indexed(index, false)
+        .filter(|_| gc.as_ref().lanes() == 1)
+    {
         let Some(nest) = common::lane_nest_unpack(nest_lo, nest_hi, k) else {
             return unsafe { bail(ctx) };
         };
         let boxed = lane_box_wide(heap, w, mask, &nest);
-        gc.as_mut().store_indexed(index, common::Value::from(boxed), false);
+        gc.as_mut()
+            .store_indexed(index, common::Value::from(boxed), false);
         if heap.rc_counting() {
             let kind = gc.as_ref().elem_kind();
             heap.rc_replace_element(old, common::Value::from(boxed), kind);
@@ -2262,7 +2590,12 @@ pub unsafe extern "C" fn coil_native_lane_store_wide(ctx: *mut NativeCtx, addr: 
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word; `words`
 /// points at `k` words, then the shape when `k` says so.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_lane_push_wide(ctx: *mut NativeCtx, addr: u64, words: *const u64, k: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_lane_push_wide(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    words: *const u64,
+    k: u64,
+) -> u64 {
     let [mask, nest_lo, nest_hi] = unsafe { wide_shape(k, words.add((k & WIDE_K) as usize)) };
     let k = k & WIDE_K;
     let Some(heap) = (unsafe { heap(ctx) }) else {
@@ -2279,8 +2612,13 @@ pub unsafe extern "C" fn coil_native_lane_push_wide(ctx: *mut NativeCtx, addr: u
         gc.as_mut().push_lanes(w);
         // The new element's heap words gain an owner.
         #[cfg(feature = "push-route-check")]
-        let observed = if heap.rc_counting() && (k, mask, nest_lo, nest_hi) == (3, 3, 0, 0) && gc.as_ref().tag_mask() == mask {
-            heap.rc_object(w[0]).zip(heap.rc_object(w[1])).map(|(a, b)| (a, b, a.rc_count(), b.rc_count()))
+        let observed = if heap.rc_counting()
+            && (k, mask, nest_lo, nest_hi) == (3, 3, 0, 0)
+            && gc.as_ref().tag_mask() == mask
+        {
+            heap.rc_object(w[0])
+                .zip(heap.rc_object(w[1]))
+                .map(|(a, b)| (a, b, a.rc_count(), b.rc_count()))
         } else {
             None
         };
@@ -2289,7 +2627,11 @@ pub unsafe extern "C" fn coil_native_lane_push_wide(ctx: *mut NativeCtx, addr: u
         if let Some((a, b, x, y)) = observed {
             let dx = i64::from(a.rc_count()) - i64::from(x);
             let dy = i64::from(b.rc_count()) - i64::from(y);
-            eprintln!("three-push {} {dx} {dy} {}", a.addr() == b.addr(), w[2].bits());
+            eprintln!(
+                "three-push {} {dx} {dy} {}",
+                a.addr() == b.addr(),
+                w[2].bits()
+            );
         }
     } else if gc.as_ref().lanes() == 1 {
         let Some(nest) = common::lane_nest_unpack(nest_lo, nest_hi, k) else {
@@ -2338,16 +2680,30 @@ fn slot_transfer<T: PartialEq>(value: T, owned: Option<T>, occupied: bool) -> Fi
         Some(_) => 1,
     };
     let plan = TABLE[facts + 3 * usize::from(occupied)];
-    FieldTransfer { acquire: plan & 1 != 0, retire: plan & 2 != 0, discharge: plan & 4 != 0 }
+    FieldTransfer {
+        acquire: plan & 1 != 0,
+        retire: plan & 2 != 0,
+        discharge: plan & 4 != 0,
+    }
 }
 
 #[test]
 fn slot_transfer_keeps_frame_ownership_separate_from_the_retiring_edge() {
-    for (owned, acquire, discharge) in [(None, true, false), (Some(7), false, false), (Some(9), true, true)] {
+    for (owned, acquire, discharge) in [
+        (None, true, false),
+        (Some(7), false, false),
+        (Some(9), true, true),
+    ] {
         let push = push_transfer(7, owned);
         let field = field_transfer(7, owned);
-        assert_eq!((push.acquire, push.discharge, push.retire), (acquire, discharge, false));
-        assert_eq!((field.acquire, field.discharge, field.retire), (acquire, discharge, true));
+        assert_eq!(
+            (push.acquire, push.discharge, push.retire),
+            (acquire, discharge, false)
+        );
+        assert_eq!(
+            (field.acquire, field.discharge, field.retire),
+            (acquire, discharge, true)
+        );
     }
 }
 
@@ -2368,7 +2724,12 @@ pub const THREE_INDEX_ROUTE: i64 = 1 << 39;
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_set_field(ctx: *mut NativeCtx, addr: u64, index: u64, value: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_set_field(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    index: u64,
+    value: u64,
+) -> u64 {
     let slot = index as usize;
     let Some(crate::memory::Object::Instance(mut gc)) = object(addr) else {
         return unsafe { bail(ctx) };
@@ -2397,24 +2758,52 @@ pub(crate) fn host_writes_words(id: u64) -> bool {
     // primitives change only the lock, whose value is a portable copy, and
     // never a word of an argument.
     fn exempt(id: u64) -> bool {
-        id == u64::from(common::VEC_STAMP_ID) || id == u64::from(common::MAP_PUT_ID) || common::host_is_leaf(id) || common::host_writes_only_numbers(id) || (u64::from(common::LOCK_ACQUIRE_ID)..=u64::from(common::RW_STORE_ID)).contains(&id)
-            || (u64::from(common::THREAD_SEND_WORD_ID)..=u64::from(common::RW_STORE_WORD_ID)).contains(&id)
+        id == u64::from(common::VEC_STAMP_ID)
+            || id == u64::from(common::MAP_PUT_ID)
+            || common::host_is_leaf(id)
+            || common::host_writes_only_numbers(id)
+            || (u64::from(common::LOCK_ACQUIRE_ID)..=u64::from(common::RW_STORE_ID)).contains(&id)
+            || (u64::from(common::THREAD_SEND_WORD_ID)..=u64::from(common::RW_STORE_WORD_ID))
+                .contains(&id)
     }
     // One look per id, made once: this runs on every host call.
     static WRITES: std::sync::LazyLock<Vec<bool>> = std::sync::LazyLock::new(|| {
-        let n = common::HOST_NATIVES.iter().map(|n| usize::from(n.id) + 1).max().unwrap_or(0);
+        let n = common::HOST_NATIVES
+            .iter()
+            .map(|n| usize::from(n.id) + 1)
+            .max()
+            .unwrap_or(0);
         (0..n)
-            .map(|i| match common::HOST_NATIVES.get(i).filter(|n| usize::from(n.id) == i) {
-                _ if exempt(i as u64) => false,
-                Some(n) => {
-                    let e = n.effects;
-                    [E::HEAP_MUT, E::UNKNOWN, E::FFI, E::GC, E::THREAD, E::YIELD, E::SUSPEND, E::ATTACH_PARK].iter().any(|&b| e.contains(b))
+            .map(|i| {
+                match common::HOST_NATIVES
+                    .get(i)
+                    .filter(|n| usize::from(n.id) == i)
+                {
+                    _ if exempt(i as u64) => false,
+                    Some(n) => {
+                        let e = n.effects;
+                        [
+                            E::HEAP_MUT,
+                            E::UNKNOWN,
+                            E::FFI,
+                            E::GC,
+                            E::THREAD,
+                            E::YIELD,
+                            E::SUSPEND,
+                            E::ATTACH_PARK,
+                        ]
+                        .iter()
+                        .any(|&b| e.contains(b))
+                    }
+                    None => true,
                 }
-                None => true,
             })
             .collect()
     });
-    usize::try_from(id).ok().and_then(|i| WRITES.get(i).copied()).unwrap_or(true)
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| WRITES.get(i).copied())
+        .unwrap_or(true)
 }
 
 /// An array's element words, for native code to index in place: writes
@@ -2435,7 +2824,11 @@ pub unsafe extern "C" fn coil_native_view(addr: u64, for_store: u64, out: *mut u
     let Some(crate::memory::Object::Array(mut gc)) = object(addr) else {
         return 0;
     };
-    let view = if for_store != 0 { gc.as_mut().words_view_for_store() } else { gc.as_ref().words_view_for_load() };
+    let view = if for_store != 0 {
+        gc.as_mut().words_view_for_store()
+    } else {
+        gc.as_ref().words_view_for_load()
+    };
     let (ptr, len, state) = match view {
         Some((ptr, len)) => (ptr as u64, len, crate::memory::VIEW_PLAIN),
         None => match (gc.as_ref().bytes_view(), gc.as_ref().singles_view()) {
@@ -2461,7 +2854,12 @@ pub unsafe extern "C" fn coil_native_view(addr: u64, for_store: u64, out: *mut u
 /// # Safety
 /// `addr` is a heap word or 0; `out` has room for two words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_lane_view(addr: u64, for_store: u64, k: u64, out: *mut u64) -> u64 {
+pub unsafe extern "C" fn coil_native_lane_view(
+    addr: u64,
+    for_store: u64,
+    k: u64,
+    out: *mut u64,
+) -> u64 {
     let Some(crate::memory::Object::Array(mut gc)) = object(addr) else {
         return 0;
     };
@@ -2493,7 +2891,9 @@ pub unsafe extern "C" fn coil_native_lane_view(addr: u64, for_store: u64, k: u64
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_map_str_eq(a: u64, b: u64) -> u64 {
     match (object(a), object(b)) {
-        (Some(crate::memory::Object::String(ga)), Some(crate::memory::Object::String(gb))) => u64::from(ga.as_ref().data == gb.as_ref().data),
+        (Some(crate::memory::Object::String(ga)), Some(crate::memory::Object::String(gb))) => {
+            u64::from(ga.as_ref().data == gb.as_ref().data)
+        }
         _ => 0,
     }
 }
@@ -2666,7 +3066,9 @@ pub unsafe fn cow_unpin(ctx: *mut NativeCtx, word: u64, saved: u64) {
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return;
     };
-    if let Some(obj @ (crate::memory::Object::Instance(_) | crate::memory::Object::Array(_))) = heap.find_object_by_addr(common::Value::from(word).heap_addr()) {
+    if let Some(obj @ (crate::memory::Object::Instance(_) | crate::memory::Object::Array(_))) =
+        heap.find_object_by_addr(common::Value::from(word).heap_addr())
+    {
         obj.set_pinned(false);
     }
 }
@@ -2815,7 +3217,8 @@ pub unsafe extern "C" fn coil_native_cow_index(ctx: *mut NativeCtx, addr: u64, i
 
 /// [`coil_native_alloc`] kinds.
 pub use common::native_alloc::{
-    ALLOC_ARRAY, ALLOC_CORO, ALLOC_DROP_ENUM, ALLOC_ENUM, ALLOC_FN, ALLOC_LANES, ALLOC_OBJECT, ALLOC_POLY_FN, ALLOC_WIDE_LANES,
+    ALLOC_ARRAY, ALLOC_CORO, ALLOC_DROP_ENUM, ALLOC_ENUM, ALLOC_FN, ALLOC_LANES, ALLOC_OBJECT,
+    ALLOC_POLY_FN, ALLOC_WIDE_LANES,
 };
 
 /// A new object of `kind` from the `n` words at `words`, in declaration
@@ -2845,7 +3248,13 @@ pub use common::native_alloc::{
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `words` points at `n` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words: *const u64, n: u64, extra: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_alloc(
+    ctx: *mut NativeCtx,
+    kind: u64,
+    words: *const u64,
+    n: u64,
+    extra: u64,
+) -> u64 {
     use crate::memory::{EnumPayload, ObjArray, ObjEnum, ObjInstance, Object};
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return unsafe { bail(ctx) };
@@ -2884,7 +3293,12 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
             if !n.is_multiple_of(2) {
                 return unsafe { bail(ctx) };
             }
-            heap.alloc(ObjArray::from_lanes(values.to_vec(), 2, extra), Object::Array).0.addr()
+            heap.alloc(
+                ObjArray::from_lanes(values.to_vec(), 2, extra),
+                Object::Array,
+            )
+            .0
+            .addr()
         }
         // A lane array of wide elements: `extra & 0xff` words each, the
         // lanes whose bits `extra >> 8` sets heap words.
@@ -2893,7 +3307,12 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
             if !(3..=common::PACKED_KIND_WORDS).contains(&k) || !n.is_multiple_of(k) {
                 return unsafe { bail(ctx) };
             }
-            heap.alloc(ObjArray::from_lanes(values.to_vec(), k, mask), Object::Array).0.addr()
+            heap.alloc(
+                ObjArray::from_lanes(values.to_vec(), k, mask),
+                Object::Array,
+            )
+            .0
+            .addr()
         }
         ALLOC_DROP_ENUM => {
             let Some((&type_id, payload)) = values.split_last() else {
@@ -2927,10 +3346,13 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
                 v => EnumPayload::from_slice(v),
             }
             .with_kinds((extra >> 32) as u32);
-            heap.alloc(ObjEnum::new(tag, payload), Object::Enum).0.addr()
+            heap.alloc(ObjEnum::new(tag, payload), Object::Enum)
+                .0
+                .addr()
         }
         ALLOC_OBJECT => {
-            let inst = ObjInstance::with_type_id_and_fields(extra as u32, n).with_own_kinds((extra >> 32) as u32);
+            let inst = ObjInstance::with_type_id_and_fields(extra as u32, n)
+                .with_own_kinds((extra >> 32) as u32);
             let (_, r) = heap.alloc(inst, Object::Instance);
             r.as_ptr().addr() as u64
         }
@@ -2997,10 +3419,18 @@ pub unsafe extern "C" fn coil_native_alloc(ctx: *mut NativeCtx, kind: u64, words
                 .iter()
                 .map(|&v| match v.bits() {
                     0 => None,
-                    addr => Some(heap.find_object_by_addr(addr).map_or(Member::Value(v), Member::Object)),
+                    addr => Some(
+                        heap.find_object_by_addr(addr)
+                            .map_or(Member::Value(v), Member::Object),
+                    ),
                 })
                 .collect();
-            heap.alloc(crate::memory::ObjFn::poly(extra as u32, (extra >> 32) as u32, dicts), Object::Fn).0.addr()
+            heap.alloc(
+                crate::memory::ObjFn::poly(extra as u32, (extra >> 32) as u32, dicts),
+                Object::Fn,
+            )
+            .0
+            .addr()
         }
         _ => return unsafe { bail(ctx) },
     };
@@ -3109,7 +3539,11 @@ pub unsafe extern "C" fn coil_native_array_push(ctx: *mut NativeCtx, addr: u64, 
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `addr` is a heap word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_array_reserve(ctx: *mut NativeCtx, addr: u64, extra: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_array_reserve(
+    ctx: *mut NativeCtx,
+    addr: u64,
+    extra: u64,
+) -> u64 {
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return unsafe { bail(ctx) };
     };
@@ -3172,7 +3606,10 @@ pub unsafe extern "C" fn coil_native_string(ctx: *mut NativeCtx, idx: u64) -> u6
         unsafe { note_alloc(ctx, heap) };
     }
     #[cfg(feature = "string-audit")]
-    eprintln!("cache-policy cached {}", if local { "local" } else { "frozen" });
+    eprintln!(
+        "cache-policy cached {}",
+        if local { "local" } else { "frozen" }
+    );
     handle.bits()
 }
 
@@ -3229,7 +3666,9 @@ pub unsafe extern "C" fn coil_native_stringify(ctx: *mut NativeCtx, word: u64, t
     };
     let v = common::Value::from(word);
     let text = match common::stringify_tag(tag as u32) {
-        _ if common::stringify_operand_is_float32(tag as u32) => crate::format::stringify_float32(v),
+        _ if common::stringify_operand_is_float32(tag as u32) => {
+            crate::format::stringify_float32(v)
+        }
         Some(t) => crate::format::stringify_immediate(t, v),
         None => crate::format::stringify_value(heap, v),
     };
@@ -3302,7 +3741,13 @@ pub unsafe extern "C" fn coil_native_print(ctx: *mut NativeCtx, word: u64) -> u6
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `args` points at `n` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_call_value(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, dicts: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_call_value(
+    ctx: *mut NativeCtx,
+    callee: u64,
+    args: *const u64,
+    n: u64,
+    dicts: u64,
+) -> u64 {
     let c = unsafe { &mut *ctx };
     if c.machine.is_null() || dicts > n {
         return unsafe { bail(ctx) };
@@ -3342,7 +3787,12 @@ pub unsafe extern "C" fn coil_native_call_value(ctx: *mut NativeCtx, callee: u64
 /// `ctx` is the call's live context and `args` holds `n` words
 /// (`docs/internals/wasm.md`, "Compiled code").
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_call_pc(ctx: *mut NativeCtx, pc: u64, args: *const u64, n: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_call_pc(
+    ctx: *mut NativeCtx,
+    pc: u64,
+    args: *const u64,
+    n: u64,
+) -> u64 {
     // SAFETY: as the caller promises.
     unsafe { call_pc(ctx, pc, std::slice::from_raw_parts(args, n as usize)) }
 }
@@ -3356,7 +3806,13 @@ pub unsafe extern "C" fn coil_native_call_pc(ctx: *mut NativeCtx, pc: u64, args:
 /// # Safety
 /// `ctx` is the call's live context and `args` holds `n` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_call_apply(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, dicts: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_call_apply(
+    ctx: *mut NativeCtx,
+    callee: u64,
+    args: *const u64,
+    n: u64,
+    dicts: u64,
+) -> u64 {
     // SAFETY: unchanged dispatch, without a caller publication.
     unsafe { call_apply_observed(ctx, callee, args, n, dicts, |_, _| {}) }
 }
@@ -3368,7 +3824,11 @@ pub unsafe extern "C" fn coil_native_call_apply(ctx: *mut NativeCtx, callee: u64
 /// As for coil_native_call_apply. The observer must not reenter the VM,
 /// retain the argument slice or change the context.
 pub unsafe fn call_apply_observed(
-    ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, dicts: u64,
+    ctx: *mut NativeCtx,
+    callee: u64,
+    args: *const u64,
+    n: u64,
+    dicts: u64,
     observe: impl FnOnce(NativeEntry, &[u64]),
 ) -> u64 {
     // SAFETY: as this function's.
@@ -3442,8 +3902,18 @@ pub extern "C" fn coil_native_park_new(words: u64) -> u64 {
 /// # Safety
 /// `ctx` is the call's live context; `rec` is `0` or a record of `words` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_park_frame(ctx: *mut NativeCtx, rec: u64, words: u64, site: u64, pc: u64) -> u64 {
-    let rec = if rec == 0 { coil_native_park_new(words) } else { rec };
+pub unsafe extern "C" fn coil_native_park_frame(
+    ctx: *mut NativeCtx,
+    rec: u64,
+    words: u64,
+    site: u64,
+    pc: u64,
+) -> u64 {
+    let rec = if rec == 0 {
+        coil_native_park_new(words)
+    } else {
+        rec
+    };
     let r = rec as usize as *mut u64;
     // SAFETY: as this function's.
     unsafe {
@@ -3540,7 +4010,11 @@ pub unsafe extern "C" fn coil_native_park_how(ctx: *mut NativeCtx) -> u64 {
 /// `ctx` is a live context.
 pub unsafe fn entry_of(ctx: *const NativeCtx, pc: u64) -> Option<NativeEntry> {
     let c = unsafe { &*ctx };
-    if c.code.is_null() { None } else { unsafe { &*c.code }.lookup(pc as usize) }
+    if c.code.is_null() {
+        None
+    } else {
+        unsafe { &*c.code }.lookup(pc as usize)
+    }
 }
 
 /// [`coil_native_call_pc`] on `words`.
@@ -3656,7 +4130,13 @@ pub const WASM_INT_POW: u64 = 5;
 /// `ctx` is the call's live context; `args` holds `n` words; `out` has
 /// room for [`FN_ENTRY_WORDS`] words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_fn_entry(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, out: *mut u64) -> u64 {
+pub unsafe extern "C" fn coil_native_fn_entry(
+    ctx: *mut NativeCtx,
+    callee: u64,
+    args: *const u64,
+    n: u64,
+    out: *mut u64,
+) -> u64 {
     // SAFETY: as the caller promises.
     unsafe { fn_entry(ctx, callee, args, n, out, false) }
 }
@@ -3670,13 +4150,26 @@ pub unsafe extern "C" fn coil_native_fn_entry(ctx: *mut NativeCtx, callee: u64, 
 /// # Safety
 /// As [`coil_native_fn_entry`], with room for one more word at `out`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_fn_entry_pair(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, out: *mut u64) -> u64 {
+pub unsafe extern "C" fn coil_native_fn_entry_pair(
+    ctx: *mut NativeCtx,
+    callee: u64,
+    args: *const u64,
+    n: u64,
+    out: *mut u64,
+) -> u64 {
     // SAFETY: as the caller promises.
     unsafe { fn_entry(ctx, callee, args, n, out, true) }
 }
 
 #[inline(always)]
-unsafe fn fn_entry(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, out: *mut u64, pair: bool) -> u64 {
+unsafe fn fn_entry(
+    ctx: *mut NativeCtx,
+    callee: u64,
+    args: *const u64,
+    n: u64,
+    out: *mut u64,
+    pair: bool,
+) -> u64 {
     let c = unsafe { &mut *ctx };
     if c.code.is_null() || c.heap.is_null() || c.machine.is_null() || c.entry_data != 0 {
         return 0;
@@ -3695,7 +4188,9 @@ unsafe fn fn_entry(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, o
     // `memcpy` / `memset` call pays for.
     let (pc, len) = if callee < code.code_len() as u64 {
         // A code offset: a function with nothing captured.
-        let Some(w) = words.get_mut(..n) else { return 0 };
+        let Some(w) = words.get_mut(..n) else {
+            return 0;
+        };
         for (w, v) in w.iter_mut().zip(given) {
             *w = *v;
         }
@@ -3719,13 +4214,22 @@ unsafe fn fn_entry(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, o
             c.fn_cache[(callee as usize >> 4) % FN_CACHE_SLOTS] = [callee, word];
         }
         let len = caps + n;
-        let Some(w) = words.get_mut(..len) else { return 0 };
-        for (w, v) in w.iter_mut().zip(f.captures.iter().map(|v| v.bits()).chain(given.iter().copied())) {
+        let Some(w) = words.get_mut(..len) else {
+            return 0;
+        };
+        for (w, v) in w.iter_mut().zip(
+            f.captures
+                .iter()
+                .map(|v| v.bits())
+                .chain(given.iter().copied()),
+        ) {
             *w = v;
         }
         (f.entry as usize, len)
     };
-    let Some(mut entry) = code.entry_ref(pc) else { return 0 };
+    let Some(mut entry) = code.entry_ref(pc) else {
+        return 0;
+    };
     // The twin takes the same words.
     let mut tag = 0;
     if pair
@@ -3738,7 +4242,11 @@ unsafe fn fn_entry(ctx: *mut NativeCtx, callee: u64, args: *const u64, n: u64, o
     }
     // A generator's body is entered by a resume; a body without machine
     // code by the runtime.
-    if entry.generator || entry.data != 0 || len < entry.reads as usize || entry.arity as usize > FN_ENTRY_WORDS {
+    if entry.generator
+        || entry.data != 0
+        || len < entry.reads as usize
+        || entry.arity as usize > FN_ENTRY_WORDS
+    {
         return 0;
     }
     // The words past `len` up to its arity are `0`, as the runtime passes
@@ -3767,7 +4275,12 @@ pub const FAST_ARITY_SHIFT: u32 = 56;
 ///
 /// `ctx` is the calling native code's live context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_resume(ctx: *mut NativeCtx, handle: u64, send: u64, has_send: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_resume(
+    ctx: *mut NativeCtx,
+    handle: u64,
+    send: u64,
+    has_send: u64,
+) -> u64 {
     let c = unsafe { &mut *ctx };
     if c.machine.is_null() {
         return unsafe { bail(ctx) };
@@ -3775,8 +4288,12 @@ pub unsafe extern "C" fn coil_native_resume(ctx: *mut NativeCtx, handle: u64, se
     // A resume that cannot run panics here, at native code's own site.
     // SAFETY: the context's heap is the machine's.
     let refused = match unsafe { &*c.heap }.find_object_by_addr(handle) {
-        Some(crate::Object::Coroutine(gc)) if gc.as_ref().state == crate::CoroState::Done => Some("resumed after completion"),
-        Some(crate::Object::Coroutine(gc)) if has_send != 0 && !gc.as_ref().started => Some("cannot send before the first yield"),
+        Some(crate::Object::Coroutine(gc)) if gc.as_ref().state == crate::CoroState::Done => {
+            Some("resumed after completion")
+        }
+        Some(crate::Object::Coroutine(gc)) if has_send != 0 && !gc.as_ref().started => {
+            Some("cannot send before the first yield")
+        }
         Some(crate::Object::Coroutine(_)) => None,
         _ => Some("resumed invalid coroutine handle"),
     };
@@ -3828,7 +4345,13 @@ pub fn direct_host_natives() -> &'static [DirectHost] {
             .iter()
             .map(|n| {
                 let call = crate::ffi::HostCall::of(n.as_ref());
-                DirectHost { name: n.name().to_string(), func: call.func, guarded: call.guarded, collect: call.collect, on_machine: call.on_machine }
+                DirectHost {
+                    name: n.name().to_string(),
+                    func: call.func,
+                    guarded: call.guarded,
+                    collect: call.collect,
+                    on_machine: call.on_machine,
+                }
             })
             .collect()
     })
@@ -3863,7 +4386,13 @@ pub(crate) const HOST_STUB_ARITIES: usize = 16;
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `args` points at `n` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_host(ctx: *mut NativeCtx, id: u64, layout: u64, args: *const u64, n: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_host(
+    ctx: *mut NativeCtx,
+    id: u64,
+    layout: u64,
+    args: *const u64,
+    n: u64,
+) -> u64 {
     let Some(heap) = (unsafe { heap(ctx) }) else {
         return unsafe { bail(ctx) };
     };
@@ -3903,7 +4432,9 @@ pub unsafe extern "C" fn coil_native_host(ctx: *mut NativeCtx, id: u64, layout: 
             crate::host_enum::take_pair_tag();
             // SAFETY: `args` holds `n` words.
             let before = if host.writes_words {
-                heap.rc_before_all(unsafe { std::slice::from_raw_parts(args.cast::<common::Value>(), n as usize) })
+                heap.rc_before_all(unsafe {
+                    std::slice::from_raw_parts(args.cast::<common::Value>(), n as usize)
+                })
             } else {
                 Vec::new()
             };
@@ -3914,7 +4445,9 @@ pub unsafe extern "C" fn coil_native_host(ctx: *mut NativeCtx, id: u64, layout: 
                 heap.rc_after_all(before);
             }
             return match out {
-                Some(out) if layout as u32 == common::HOST_ENUM_LAYOUT_PAIR => unsafe { split_pair(ctx, out) },
+                Some(out) if layout as u32 == common::HOST_ENUM_LAYOUT_PAIR => unsafe {
+                    split_pair(ctx, out)
+                },
                 Some(out) => out,
                 None => unsafe { bail(ctx) },
             };
@@ -3926,10 +4459,20 @@ pub unsafe extern "C" fn coil_native_host(ctx: *mut NativeCtx, id: u64, layout: 
     }
     // SAFETY: `args` holds `n` words, and a `Value` is one word.
     let args = unsafe { std::slice::from_raw_parts(args.cast::<common::Value>(), n as usize) };
-    if host.guarded && args.first().is_some_and(|&s| crate::io::is_unsent_stream(heap, s)) {
+    if host.guarded
+        && args
+            .first()
+            .is_some_and(|&s| crate::io::is_unsent_stream(heap, s))
+    {
         c.trap = TRAP_MESSAGE;
         // SAFETY: `call` set `message` for the call.
-        unsafe { *c.message = format!("{}: {}", natives.get_by_id(id as usize).map_or("?", |n| n.name()), crate::io::UNSENT_STREAM_PANIC) };
+        unsafe {
+            *c.message = format!(
+                "{}: {}",
+                natives.get_by_id(id as usize).map_or("?", |n| n.name()),
+                crate::io::UNSENT_STREAM_PANIC
+            )
+        };
         return unsafe { bail(ctx) };
     }
     let live_before = heap.live_object_count();
@@ -3986,7 +4529,10 @@ pub(crate) struct YieldHomes {
 
 impl YieldHomes {
     pub(crate) fn take(ctx: &mut NativeCtx) -> Self {
-        Self { base: std::mem::take(&mut ctx.gen_homes), mask: std::mem::take(&mut ctx.gen_mask) }
+        Self {
+            base: std::mem::take(&mut ctx.gen_homes),
+            mask: std::mem::take(&mut ctx.gen_mask),
+        }
     }
 }
 
@@ -4025,7 +4571,9 @@ thread_local! {
 
 #[cfg(not(target_family = "wasm"))]
 fn gen_suspend(homes: YieldHomes, value: u64) -> Option<u64> {
-    let y = GEN_YIELDER.get().cast::<corosensei::Yielder<Option<u64>, (u64, YieldHomes)>>();
+    let y = GEN_YIELDER
+        .get()
+        .cast::<corosensei::Yielder<Option<u64>, (u64, YieldHomes)>>();
     assert!(!y.is_null(), "a yield outside a generator's fiber");
     crate::conservative::note_suspend();
     // SAFETY: the running generator fiber set its yielder.
@@ -4047,7 +4595,8 @@ thread_local! {
 /// send it a word, a yield gives back the yielded word and its homes,
 /// and it returns the body's outcome.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) type GenCoro = corosensei::Coroutine<Option<u64>, (u64, YieldHomes), NativeOutcome, crate::stacks::FiberStack>;
+pub(crate) type GenCoro =
+    corosensei::Coroutine<Option<u64>, (u64, YieldHomes), NativeOutcome, crate::stacks::FiberStack>;
 
 /// The native side of a generator whose body runs natively: owned by its
 /// `ObjCoroutine` while it is suspended (`gen_fiber.rs`).
@@ -4089,7 +4638,13 @@ impl Drop for GenFiber {
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `args` points at `n` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_ffi(ctx: *mut NativeCtx, op: u64, operand: u64, args: *const u64, n: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_ffi(
+    ctx: *mut NativeCtx,
+    op: u64,
+    operand: u64,
+    args: *const u64,
+    n: u64,
+) -> u64 {
     let ffi = unsafe { (*ctx).host.ffi };
     if op as u8 != common::FFI_OP_CALL {
         return unsafe { host_on_machine(ctx, ffi, op, operand, args, n) };
@@ -4159,7 +4714,12 @@ thread_local! {
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `out` points at a word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_ffi_arg(ctx: *mut NativeCtx, kind: u64, word: u64, out: *mut u64) -> u64 {
+pub unsafe extern "C" fn coil_native_ffi_arg(
+    ctx: *mut NativeCtx,
+    kind: u64,
+    word: u64,
+    out: *mut u64,
+) -> u64 {
     use crate::ffi::DirectPtr;
     if kind & 0xFF == FFI_ARG_STRUCTS {
         return unsafe { ffi_struct_array_arg(ctx, kind, word, out) };
@@ -4240,9 +4800,16 @@ unsafe fn ffi_struct_array_arg(ctx: *mut NativeCtx, kind: u64, word: u64, out: *
         let at = array.element_mut(i).as_mut_ptr();
         // SAFETY: `machine` is the live machine the host was made for; `at`
         // has the struct's size.
-        let packed = e.bits() != 0 && unsafe { (c.host.ffi_struct)(c.machine, id, e.bits(), at, FFI_STRUCT_PACK) }.unwrap_or(0) != 0;
+        let packed = e.bits() != 0
+            && unsafe { (c.host.ffi_struct)(c.machine, id, e.bits(), at, FFI_STRUCT_PACK) }
+                .unwrap_or(0)
+                != 0;
         if !packed {
-            let what = if one { "an extern struct argument".to_string() } else { format!("element {i} of an extern struct array") };
+            let what = if one {
+                "an extern struct argument".to_string()
+            } else {
+                format!("element {i} of an extern struct array")
+            };
             return fail(ctx, format!("{what} is not a record of its fields"));
         }
     }
@@ -4270,13 +4837,30 @@ pub unsafe extern "C" fn coil_native_ffi_done(ctx: *mut NativeCtx) {
                     let at = array.element_mut(i).as_mut_ptr();
                     if array.back == crate::ffi::StructBack::Record {
                         // SAFETY: as in `ffi_struct_array_arg`.
-                        let _ = unsafe { (c.host.ffi_struct)(c.machine, array.id, array.addr, at, FFI_STRUCT_INTO) };
+                        let _ = unsafe {
+                            (c.host.ffi_struct)(
+                                c.machine,
+                                array.id,
+                                array.addr,
+                                at,
+                                FFI_STRUCT_INTO,
+                            )
+                        };
                         continue;
                     }
                     // SAFETY: as in `ffi_struct_array_arg`.
-                    let Some(record) = (unsafe { (c.host.ffi_struct)(c.machine, array.id, 0, at, FFI_STRUCT_NEW) }) else { continue };
+                    let Some(record) = (unsafe {
+                        (c.host.ffi_struct)(c.machine, array.id, 0, at, FFI_STRUCT_NEW)
+                    }) else {
+                        continue;
+                    };
                     if let Some(heap) = unsafe { heap(ctx) } {
-                        crate::ffi::store_struct_element(heap, array.addr, i, common::Value::from(record));
+                        crate::ffi::store_struct_element(
+                            heap,
+                            array.addr,
+                            i,
+                            common::Value::from(record),
+                        );
                     }
                 }
             }
@@ -4302,7 +4886,9 @@ pub unsafe extern "C" fn coil_native_ffi_str(ctx: *mut NativeCtx, ptr: u64) -> u
         return unsafe { bail(ctx) };
     };
     // SAFETY: C returned a NUL-terminated string.
-    let text = unsafe { std::ffi::CStr::from_ptr(ptr as *const std::ffi::c_char) }.to_string_lossy().into_owned();
+    let text = unsafe { std::ffi::CStr::from_ptr(ptr as *const std::ffi::c_char) }
+        .to_string_lossy()
+        .into_owned();
     let s = heap.alloc_string(text);
     unsafe { note_alloc(ctx, heap) };
     s.as_ptr() as *mut u8 as u64
@@ -4315,13 +4901,22 @@ pub unsafe extern "C" fn coil_native_ffi_str(ctx: *mut NativeCtx, ptr: u64) -> u
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `buf` points at the struct's bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_ffi_struct_in(ctx: *mut NativeCtx, id: u64, word: u64, buf: *mut u8) -> u64 {
+pub unsafe extern "C" fn coil_native_ffi_struct_in(
+    ctx: *mut NativeCtx,
+    id: u64,
+    word: u64,
+    buf: *mut u8,
+) -> u64 {
     let c = unsafe { &mut *ctx };
     if c.machine.is_null() {
         return unsafe { bail(ctx) };
     }
     // SAFETY: `machine` is the live machine the host was made for.
-    if word != 0 && unsafe { (c.host.ffi_struct)(c.machine, id as u32, word, buf, FFI_STRUCT_PACK) }.unwrap_or(0) != 0 {
+    if word != 0
+        && unsafe { (c.host.ffi_struct)(c.machine, id as u32, word, buf, FFI_STRUCT_PACK) }
+            .unwrap_or(0)
+            != 0
+    {
         return 1;
     }
     if let Some(heap) = unsafe { heap(ctx) } {
@@ -4365,7 +4960,11 @@ pub unsafe extern "C" fn coil_native_cb_enter(ctx: *mut NativeCtx) -> u64 {
     c.host_calls += 1;
     c.gc_epoch += 1;
     let prev = CB_CTX.replace(ctx);
-    let was = if c.machine.is_null() { 0 } else { unsafe { (c.host.callback)(c.machine, ctx, CB_ENTER, 0, 0, std::ptr::null(), 0) } };
+    let was = if c.machine.is_null() {
+        0
+    } else {
+        unsafe { (c.host.callback)(c.machine, ctx, CB_ENTER, 0, 0, std::ptr::null(), 0) }
+    };
     prev as u64 | was
 }
 
@@ -4381,7 +4980,9 @@ pub unsafe extern "C" fn coil_native_cb_leave(ctx: *mut NativeCtx, saved: u64) -
     if c.machine.is_null() {
         return 0;
     }
-    if unsafe { (c.host.callback)(c.machine, ctx, CB_LEAVE, saved & 1, 0, std::ptr::null(), 0) } != 0 {
+    if unsafe { (c.host.callback)(c.machine, ctx, CB_LEAVE, saved & 1, 0, std::ptr::null(), 0) }
+        != 0
+    {
         c.trap = TRAP_PANICKED;
         return unsafe { bail(ctx) };
     }
@@ -4404,14 +5005,20 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
         // C called it on a thread of its own, outside any extern call on
         // this thread: it runs on this thread's own runtime.
         // SAFETY: the thunk passes its `n` argument words.
-        let words = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(words, n as usize) } };
+        let words = if n == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(words, n as usize) }
+        };
         return crate::foreign::callback(pc as u32, aux as u32, words);
     }
     let c = unsafe { &mut *ctx };
     if c.machine.is_null() {
         return 0;
     }
-    own_ffi_copies(|| unsafe { (c.host.callback)(c.machine, ctx, CB_CALL, pc, aux, words, n as usize) })
+    own_ffi_copies(|| unsafe {
+        (c.host.callback)(c.machine, ctx, CB_CALL, pc, aux, words, n as usize)
+    })
 }
 
 /// A direct extern call's callback argument whose function is a value
@@ -4426,12 +5033,20 @@ pub unsafe extern "C" fn coil_native_callback(pc: u64, aux: u64, words: *const u
 pub unsafe extern "C" fn coil_native_cb_fn(ctx: *mut NativeCtx, pc: u64, aux: u64) -> u64 {
     type Fns = std::collections::HashMap<(u32, u32), usize>;
     static FNS: std::sync::Mutex<Option<Fns>> = std::sync::Mutex::new(None);
-    unsafe fn run(_program: *mut std::ffi::c_void, pc: u32, aux: u32, words: *const u64, n: usize) -> u64 {
+    unsafe fn run(
+        _program: *mut std::ffi::c_void,
+        pc: u32,
+        aux: u32,
+        words: *const u64,
+        n: usize,
+    ) -> u64 {
         // SAFETY: the closure passes its `n` argument words.
         unsafe { coil_native_callback(u64::from(pc), u64::from(aux), words, n as u64) }
     }
     let key = (common::Value::from(pc).as_int() as u32, aux as u32);
-    let mut fns = FNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut fns = FNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&at) = fns.get_or_insert_with(Fns::default).get(&key) {
         return at as u64;
     }
@@ -4487,17 +5102,23 @@ pub unsafe extern "C" fn coil_native_export(pc: u64, sig: u64, words: *const u64
         if c.machine.is_null() {
             return 0;
         }
-        return own_ffi_copies(|| unsafe { (c.host.callback)(c.machine, ctx, CB_EXPORT, pc, sig, words, n as usize) });
+        return own_ffi_copies(|| unsafe {
+            (c.host.callback)(c.machine, ctx, CB_EXPORT, pc, sig, words, n as usize)
+        });
     }
     let e = crate::embed::attached();
     if e.is_null() {
-        crate::embed::set_last_error("a Coil function was called on a thread with no Coil runtime attached (coil_runtime_new, coil_thread_attach)");
+        crate::embed::set_last_error(
+            "a Coil function was called on a thread with no Coil runtime attached (coil_runtime_new, coil_thread_attach)",
+        );
         return 0;
     }
     // SAFETY: `coil_thread_attach` takes a live runtime, which the host keeps until `coil_runtime_free` detaches it.
     let e = unsafe { &mut *e };
     if e.busy() {
-        crate::embed::set_last_error("a Coil function was called while the runtime ran another call, from outside a C call that call made");
+        crate::embed::set_last_error(
+            "a Coil function was called while the runtime ran another call, from outside a C call that call made",
+        );
         return 0;
     }
     // SAFETY: the thunk passes its `n` argument words, then its structs' layout ids.
@@ -4512,7 +5133,11 @@ pub unsafe extern "C" fn coil_native_export(pc: u64, sig: u64, words: *const u64
 /// The C entry of signature `sig` stored them there.
 pub(crate) unsafe fn export_words<'a>(words: *const u64, n: usize, sig: u64) -> &'a [u64] {
     let k = common::ExportSig::decode(sig).map_or(0, |s| s.struct_count());
-    if n + k == 0 { &[] } else { unsafe { std::slice::from_raw_parts(words, n + k) } }
+    if n + k == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(words, n + k) }
+    }
 }
 
 /// A direct call to a variadic C function on x86-64 System V goes through
@@ -4576,13 +5201,18 @@ pub extern "C" fn coil_native_va_call_p() {
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `buf` points at the struct's bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_ffi_struct_out(ctx: *mut NativeCtx, id: u64, buf: *mut u8) -> u64 {
+pub unsafe extern "C" fn coil_native_ffi_struct_out(
+    ctx: *mut NativeCtx,
+    id: u64,
+    buf: *mut u8,
+) -> u64 {
     let c = unsafe { &*ctx };
     if c.machine.is_null() {
         return unsafe { bail(ctx) };
     }
     // SAFETY: `machine` is the live machine the host was made for.
-    let Some(w) = (unsafe { (c.host.ffi_struct)(c.machine, id as u32, 0, buf, FFI_STRUCT_NEW) }) else {
+    let Some(w) = (unsafe { (c.host.ffi_struct)(c.machine, id as u32, 0, buf, FFI_STRUCT_NEW) })
+    else {
         return unsafe { bail(ctx) };
     };
     if let Some(heap) = unsafe { heap(ctx) } {
@@ -4624,14 +5254,15 @@ unsafe fn host_invoke(
     let c = unsafe { &mut *ctx };
     // A `signal` stop poisoned this call while the host ran (a wait it woke
     // returns early): unwind here, before the caller sees what it returned.
-    if crate::thread::stopping() && c.stack_limit == crate::thread::CANCELLED_STACK_LIMIT && !matches!(out, Some(Invoked::Panic(_))) {
+    if crate::thread::stopping()
+        && c.stack_limit == crate::thread::CANCELLED_STACK_LIMIT
+        && !matches!(out, Some(Invoked::Panic(_)))
+    {
         c.trap = TRAP_STACK;
         return Some(unsafe { bail(ctx) });
     }
     match out {
-        None => {
-            None
-        }
+        None => None,
         Some(Invoked::Value(v)) => {
             // SAFETY: as above.
             let heap = unsafe { &*c.heap };
@@ -4659,7 +5290,14 @@ unsafe fn host_invoke(
 ///
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `args` points at `n` words.
-unsafe fn host_on_machine(ctx: *mut NativeCtx, host: MachineHostFn, id: u64, layout: u64, args: *const u64, n: u64) -> u64 {
+unsafe fn host_on_machine(
+    ctx: *mut NativeCtx,
+    host: MachineHostFn,
+    id: u64,
+    layout: u64,
+    args: *const u64,
+    n: u64,
+) -> u64 {
     let c = unsafe { &mut *ctx };
     let mut buf = [common::Value::default(); HOST_STUB_ARITIES];
     // An extern call through the runtime may pass more words.
@@ -4705,7 +5343,12 @@ unsafe fn host_on_machine(ctx: *mut NativeCtx, host: MachineHostFn, id: u64, lay
 /// # Safety
 /// `ctx` is the call's [`NativeCtx`]; `homes` points at `n` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_defer(ctx: *mut NativeCtx, func: u64, homes: *const u64, n: u64) {
+pub unsafe extern "C" fn coil_native_defer(
+    ctx: *mut NativeCtx,
+    func: u64,
+    homes: *const u64,
+    n: u64,
+) {
     if func == 0 {
         return;
     }
@@ -4720,7 +5363,13 @@ pub unsafe extern "C" fn coil_native_defer(ctx: *mut NativeCtx, func: u64, homes
 ///
 /// # Safety
 /// As [`coil_native_defer`].
-pub unsafe fn defer_pad(ctx: *mut NativeCtx, func: NativePadFn, data: usize, homes: *const u64, n: u64) {
+pub unsafe fn defer_pad(
+    ctx: *mut NativeCtx,
+    func: NativePadFn,
+    data: usize,
+    homes: *const u64,
+    n: u64,
+) {
     let c = unsafe { &mut *ctx };
     if c.bail != BAIL_PANIC || c.pads.is_null() {
         return;
@@ -4802,7 +5451,11 @@ pub unsafe extern "C" fn coil_native_claim(ctx: *mut NativeCtx, pc: u64, word: u
 pub unsafe extern "C" fn coil_native_panic(ctx: *mut NativeCtx, msg: u64, explicit: u64) -> u64 {
     let c = unsafe { &mut *ctx };
     if let Some(crate::memory::Object::String(gc)) = object(msg) {
-        c.trap = if explicit != 0 { TRAP_EXPLICIT } else { TRAP_MESSAGE };
+        c.trap = if explicit != 0 {
+            TRAP_EXPLICIT
+        } else {
+            TRAP_MESSAGE
+        };
         // SAFETY: `call` set `message` for the call.
         unsafe { *c.message = gc.as_ref().data.as_str().to_string() };
     }
@@ -4854,7 +5507,17 @@ pub static VECTOR_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// `ctx` is the call's [`NativeCtx`]; `body` and `slots` point at
 /// `nbody` and `nslots` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coil_native_vector(ctx: *mut NativeCtx, kind: u64, flags: u64, body: *const u64, nbody: u64, slots: *mut u64, nslots: u64, from: u64, bound: u64) -> u64 {
+pub unsafe extern "C" fn coil_native_vector(
+    ctx: *mut NativeCtx,
+    kind: u64,
+    flags: u64,
+    body: *const u64,
+    nbody: u64,
+    slots: *mut u64,
+    nslots: u64,
+    from: u64,
+    bound: u64,
+) -> u64 {
     let c = unsafe { &mut *ctx };
     // A hit-dense scan re-enters here once per hit, so decode only the
     // `nbody` words (no 128-word fill per call).
@@ -4880,9 +5543,24 @@ pub unsafe extern "C" fn coil_native_vector(ctx: *mut NativeCtx, kind: u64, flag
     // The loop's arrays: what it pushes and stores counts once it ends. A
     // scan (`vscan` takes the heap and the frame read-only) changes no count.
     // SAFETY: a `Value` is one word (no copy of the frame per call).
-    let before = if scan { Vec::new() } else { heap.rc_before_all(unsafe { std::slice::from_raw_parts(frame.as_ptr().cast::<common::Value>(), frame.len()) }) };
+    let before = if scan {
+        Vec::new()
+    } else {
+        heap.rc_before_all(unsafe {
+            std::slice::from_raw_parts(frame.as_ptr().cast::<common::Value>(), frame.len())
+        })
+    };
     let stop = kind & common::simd::VECTOR_LOOP_STOP != 0;
-    let out = crate::lanes::lanes_on_frame(heap, scan, stop, flags as u8, code, frame, from as i64, bound as i64);
+    let out = crate::lanes::lanes_on_frame(
+        heap,
+        scan,
+        stop,
+        flags as u8,
+        code,
+        frame,
+        from as i64,
+        bound as i64,
+    );
     heap.rc_after_all(before);
     match out {
         Ok(p) => {
@@ -4912,34 +5590,76 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
         ("coil_native_ipow", coil_native_ipow as *const u8),
         ("coil_native_index", coil_native_index as *const u8),
         ("coil_native_len", coil_native_len as *const u8),
-        ("coil_native_product_load", coil_native_product_load as *const u8),
-        ("coil_native_store_index", coil_native_store_index as *const u8),
+        (
+            "coil_native_product_load",
+            coil_native_product_load as *const u8,
+        ),
+        (
+            "coil_native_store_index",
+            coil_native_store_index as *const u8,
+        ),
         ("coil_native_set_field", coil_native_set_field as *const u8),
         ("coil_native_view", coil_native_view as *const u8),
         ("coil_native_str_view", coil_native_str_view as *const u8),
-        ("coil_native_map_str_eq", coil_native_map_str_eq as *const u8),
+        (
+            "coil_native_map_str_eq",
+            coil_native_map_str_eq as *const u8,
+        ),
         ("coil_native_fn_entry", coil_native_fn_entry as *const u8),
-        ("coil_native_fn_entry_pair", coil_native_fn_entry_pair as *const u8),
+        (
+            "coil_native_fn_entry_pair",
+            coil_native_fn_entry_pair as *const u8,
+        ),
         ("coil_native_cow", coil_native_cow as *const u8),
         ("coil_native_cow_field", coil_native_cow_field as *const u8),
         ("coil_native_cow_index", coil_native_cow_index as *const u8),
         ("coil_native_rc", coil_native_rc as *const u8),
         ("coil_native_rc_reuse", coil_native_rc_reuse as *const u8),
         ("coil_native_rc_take", coil_native_rc_take as *const u8),
-        ("coil_native_offer_slot", coil_native_offer_slot as *const u8),
+        (
+            "coil_native_offer_slot",
+            coil_native_offer_slot as *const u8,
+        ),
         ("coil_native_alloc", coil_native_alloc as *const u8),
-        ("coil_native_array_push", coil_native_array_push as *const u8),
-        ("coil_native_array_reserve", coil_native_array_reserve as *const u8),
-        ("coil_native_lane_index", coil_native_lane_index as *const u8),
-        ("coil_native_lane_store", coil_native_lane_store as *const u8),
+        (
+            "coil_native_array_push",
+            coil_native_array_push as *const u8,
+        ),
+        (
+            "coil_native_array_reserve",
+            coil_native_array_reserve as *const u8,
+        ),
+        (
+            "coil_native_lane_index",
+            coil_native_lane_index as *const u8,
+        ),
+        (
+            "coil_native_lane_store",
+            coil_native_lane_store as *const u8,
+        ),
         ("coil_native_lane_push", coil_native_lane_push as *const u8),
-        ("coil_native_lanes_to_words", coil_native_lanes_to_words as *const u8),
-        ("coil_native_lane_index_wide", coil_native_lane_index_wide as *const u8),
-        ("coil_native_lane_store_wide", coil_native_lane_store_wide as *const u8),
-        ("coil_native_lane_push_wide", coil_native_lane_push_wide as *const u8),
+        (
+            "coil_native_lanes_to_words",
+            coil_native_lanes_to_words as *const u8,
+        ),
+        (
+            "coil_native_lane_index_wide",
+            coil_native_lane_index_wide as *const u8,
+        ),
+        (
+            "coil_native_lane_store_wide",
+            coil_native_lane_store_wide as *const u8,
+        ),
+        (
+            "coil_native_lane_push_wide",
+            coil_native_lane_push_wide as *const u8,
+        ),
         ("coil_native_lane_view", coil_native_lane_view as *const u8),
         ("coil_native_probe", coil_native_probe as *const u8),
-        ("coil_native_free_early", coil_native_free_early as *const u8),
+        (
+            "coil_native_free_early",
+            coil_native_free_early as *const u8,
+        ),
         ("coil_native_stringify", coil_native_stringify as *const u8),
         ("coil_native_eq", coil_native_eq as *const u8),
         ("coil_native_str_eq", coil_native_str_eq as *const u8),
@@ -4948,7 +5668,10 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
         ("coil_native_unwind", coil_native_unwind as *const u8),
         ("coil_native_print", coil_native_print as *const u8),
         ("coil_native_host", coil_native_host as *const u8),
-        ("coil_native_call_value", coil_native_call_value as *const u8),
+        (
+            "coil_native_call_value",
+            coil_native_call_value as *const u8,
+        ),
         ("coil_native_resume", coil_native_resume as *const u8),
         ("coil_native_coro_done", coil_native_coro_done as *const u8),
         ("coil_native_yield", coil_native_yield as *const u8),
@@ -4956,8 +5679,14 @@ pub fn helper_symbols() -> &'static [(&'static str, *const u8)] {
         ("coil_native_ffi_arg", coil_native_ffi_arg as *const u8),
         ("coil_native_ffi_done", coil_native_ffi_done as *const u8),
         ("coil_native_ffi_str", coil_native_ffi_str as *const u8),
-        ("coil_native_ffi_struct_in", coil_native_ffi_struct_in as *const u8),
-        ("coil_native_ffi_struct_out", coil_native_ffi_struct_out as *const u8),
+        (
+            "coil_native_ffi_struct_in",
+            coil_native_ffi_struct_in as *const u8,
+        ),
+        (
+            "coil_native_ffi_struct_out",
+            coil_native_ffi_struct_out as *const u8,
+        ),
         ("coil_native_cb_enter", coil_native_cb_enter as *const u8),
         ("coil_native_cb_leave", coil_native_cb_leave as *const u8),
         ("coil_native_callback", coil_native_callback as *const u8),
@@ -4993,7 +5722,10 @@ mod pin_tests {
         let mask = [0u64];
         // SAFETY: `ctx` names a live heap; one word is passed.
         let (a, b) = unsafe {
-            (coil_native_alloc(&mut ctx, ALLOC_FN, mask.as_ptr(), 1, extra), coil_native_alloc(&mut ctx, ALLOC_FN, mask.as_ptr(), 1, extra))
+            (
+                coil_native_alloc(&mut ctx, ALLOC_FN, mask.as_ptr(), 1, extra),
+                coil_native_alloc(&mut ctx, ALLOC_FN, mask.as_ptr(), 1, extra),
+            )
         };
         assert_ne!(a, 0);
         assert_eq!(a, b, "both evaluations name one object");
@@ -5001,7 +5733,10 @@ mod pin_tests {
         let words = [5u64, 0];
         // SAFETY: as above, two words.
         let (c, d) = unsafe {
-            (coil_native_alloc(&mut ctx, ALLOC_FN, words.as_ptr(), 2, extra), coil_native_alloc(&mut ctx, ALLOC_FN, words.as_ptr(), 2, extra))
+            (
+                coil_native_alloc(&mut ctx, ALLOC_FN, words.as_ptr(), 2, extra),
+                coil_native_alloc(&mut ctx, ALLOC_FN, words.as_ptr(), 2, extra),
+            )
         };
         assert!(c != d && c != a);
     }
@@ -5011,9 +5746,17 @@ mod pin_tests {
     #[test]
     fn a_run_time_callback_pointer_is_made_once_per_body() {
         let mut ctx = NativeCtx::new(0);
-        let aux = u64::from(common::encode_callback_sig(&[common::tag::INT], common::tag::INT).expect("signature"));
+        let aux = u64::from(
+            common::encode_callback_sig(&[common::tag::INT], common::tag::INT).expect("signature"),
+        );
         // SAFETY: `ctx` is a live context; no C code calls the pointers.
-        let (a, b, c) = unsafe { (coil_native_cb_fn(&mut ctx, 7, aux), coil_native_cb_fn(&mut ctx, 7, aux), coil_native_cb_fn(&mut ctx, 8, aux)) };
+        let (a, b, c) = unsafe {
+            (
+                coil_native_cb_fn(&mut ctx, 7, aux),
+                coil_native_cb_fn(&mut ctx, 7, aux),
+                coil_native_cb_fn(&mut ctx, 8, aux),
+            )
+        };
         assert_ne!(a, 0);
         assert_eq!(a, b, "one pointer per body and signature");
         assert!(c != 0 && c != a);
@@ -5024,7 +5767,10 @@ mod pin_tests {
     #[test]
     fn the_pin_helpers_nest_and_a_pinned_share_copies() {
         let mut heap = crate::memory::Heap::default();
-        let (obj, _) = heap.alloc(crate::memory::ObjInstance::with_slots(5, vec![common::Value::from(1i64)]), crate::memory::Object::Instance);
+        let (obj, _) = heap.alloc(
+            crate::memory::ObjInstance::with_slots(5, vec![common::Value::from(1i64)]),
+            crate::memory::Object::Instance,
+        );
         let mut ctx = NativeCtx::new(0);
         ctx.heap = &mut heap;
         let w = obj.addr();
@@ -5040,7 +5786,11 @@ mod pin_tests {
             assert!(obj.is_pinned(), "an inner unpin leaves the outer pin");
             cow_unpin(&mut ctx, w, outer);
             assert!(!obj.is_pinned());
-            assert_eq!(coil_native_cow(&mut ctx, w, 0), w, "unpinned, a share marks it");
+            assert_eq!(
+                coil_native_cow(&mut ctx, w, 0),
+                w,
+                "unpinned, a share marks it"
+            );
             assert!(obj.is_shared());
             assert_eq!(cow_pin(&mut ctx, 0), 0, "no object: no pin");
         }

@@ -178,8 +178,11 @@ impl TaskRec {
     }
 
     fn lend_blocked(&mut self, complete: bool, direct: bool) {
-        let blocked = direct && self.state == TaskState::Blocked
-            && self.started && self.cancel == Cancel::None && self.shield == 0;
+        let blocked = direct
+            && self.state == TaskState::Blocked
+            && self.started
+            && self.cancel == Cancel::None
+            && self.shield == 0;
         self.notified_wait = None;
         self.wait_published = crate::gen_fiber::lend_wait(complete, blocked);
     }
@@ -191,7 +194,9 @@ impl TaskRec {
         self.mir_wait = None;
         self.wait_published = false;
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-        { self.below = None; }
+        {
+            self.below = None;
+        }
         self.state = TaskState::Ready;
     }
 
@@ -284,7 +289,11 @@ impl Scheduler {
                     (_, Some(Block::Thread(_))) => "blocked (thread)".to_string(),
                     _ => "blocked".to_string(),
                 };
-                let name = if id == ROOT { "main".to_string() } else { format!("task {id}") };
+                let name = if id == ROOT {
+                    "main".to_string()
+                } else {
+                    format!("task {id}")
+                };
                 Some((id, name, state))
             })
             .collect()
@@ -396,7 +405,11 @@ impl Scheduler {
         let joiners = std::mem::take(&mut rec.joiners);
         let scope = rec.scope;
         for j in joiners {
-            if self.tasks.get(&j).is_some_and(|r| r.block == Some(Block::Join(id))) {
+            if self
+                .tasks
+                .get(&j)
+                .is_some_and(|r| r.block == Some(Block::Join(id)))
+            {
                 self.make_ready(j, Wake::Status(status));
             }
         }
@@ -510,7 +523,11 @@ impl Scheduler {
     }
 
     /// Wake every task waiting on condition `cond`.
-    pub(crate) fn notify_cond(&mut self, cond: CondId, mut withdraw_native: impl FnMut(TaskId) -> Option<std::num::NonZeroUsize>) {
+    pub(crate) fn notify_cond(
+        &mut self,
+        cond: CondId,
+        mut withdraw_native: impl FnMut(TaskId) -> Option<std::num::NonZeroUsize>,
+    ) {
         for id in self.cond_waits.remove(&cond).unwrap_or_default() {
             if let Some(rec) = self.tasks.get(&id)
                 && rec.block == Some(Block::Cond(cond))
@@ -526,18 +543,26 @@ impl Scheduler {
                 // activation across ready(). The wake is a scalar status.
                 // Generic wake, cancellation and dispatch revoke the facts.
                 let carry = rec.mir_wait.filter(|w| {
-                    rec.state == TaskState::Blocked && rec.wake.is_none()
-                        && rec.cancel == Cancel::None && !rec.wait_published
-                        && rec.notified_wait.is_none() && w.task == id
+                    rec.state == TaskState::Blocked
+                        && rec.wake.is_none()
+                        && rec.cancel == Cancel::None
+                        && !rec.wait_published
+                        && rec.notified_wait.is_none()
+                        && w.task == id
                         && w.queue == WaitQueue::Condition(cond)
                 });
                 self.make_ready(id, Wake::Status(STATUS_OK));
                 if let Some(wait) = carry {
-                    self.tasks.get_mut(&id).expect("notified child").mir_wait =
-                        Some(MirWait { queue: WaitQueue::Notified, ..wait });
+                    self.tasks.get_mut(&id).expect("notified child").mir_wait = Some(MirWait {
+                        queue: WaitQueue::Notified,
+                        ..wait
+                    });
                 }
                 if let Some(depth) = withdrawn {
-                    self.tasks.get_mut(&id).expect("notified child").notified_wait = Some(depth);
+                    self.tasks
+                        .get_mut(&id)
+                        .expect("notified child")
+                        .notified_wait = Some(depth);
                 }
             }
         }
@@ -548,7 +573,10 @@ impl Scheduler {
         let mut any = false;
         for key in self.waker.take() {
             if let Some(id) = self.thread_waits.remove(&key)
-                && self.tasks.get(&id).is_some_and(|r| r.block == Some(Block::Thread(key)))
+                && self
+                    .tasks
+                    .get(&id)
+                    .is_some_and(|r| r.block == Some(Block::Thread(key)))
             {
                 self.make_ready(id, Wake::Retry);
                 any = true;
@@ -579,7 +607,11 @@ impl Scheduler {
     /// Earliest live timer deadline.
     pub(crate) fn next_deadline(&mut self) -> Option<Instant> {
         while let Some(Reverse((deadline, seq, task))) = self.timers.peek().copied() {
-            if self.tasks.get(&task).is_some_and(|r| r.timer_seq == Some(seq)) {
+            if self
+                .tasks
+                .get(&task)
+                .is_some_and(|r| r.timer_seq == Some(seq))
+            {
                 return Some(deadline);
             }
             self.timers.pop();
@@ -653,7 +685,10 @@ impl ThreadWaiters {
         let Some(waiter) = TASK_WAITER.with(|w| w.borrow().clone()) else {
             return false;
         };
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(waiter);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(waiter);
         THREAD_PARKED.with(|p| p.set(true));
         true
     }
@@ -762,7 +797,8 @@ fn resolve_on_pool(host: &str, port: i64, lookup: &std::sync::Arc<Lookup>) -> bo
     });
     let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
     if q.idle == 0 && q.threads < RESOLVER_THREADS {
-        let started = crate::host_threads::spawn("coil-resolve", 2 * 1024 * 1024, move || resolver_loop(r));
+        let started =
+            crate::host_threads::spawn("coil-resolve", 2 * 1024 * 1024, move || resolver_loop(r));
         if started.is_ok() {
             q.threads += 1;
         } else if q.threads == 0 {
@@ -847,7 +883,11 @@ pub(crate) fn connect_in_task(host: &str, port: i64, ms: i64) -> Option<Option<C
     if let Some(lookup) = p.lookup.take() {
         let mut done = None;
         let ready = lookup.waiters.park_unless(|| {
-            done = lookup.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+            done = lookup
+                .result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             done.is_some()
         })?;
         if !ready {
@@ -972,7 +1012,9 @@ impl crate::runtime::Runtime {
             // unwinds as it returns (its call is poisoned).
             let s = self.sched.as_mut().expect("scheduler");
             for id in ids {
-                let Some(rec) = s.tasks.get_mut(&id) else { continue };
+                let Some(rec) = s.tasks.get_mut(&id) else {
+                    continue;
+                };
                 if rec.state != TaskState::Blocked || matches!(rec.block, Some(Block::Cancel)) {
                     continue;
                 }
@@ -1067,7 +1109,12 @@ impl crate::runtime::Runtime {
     /// Task `id` stopped running (its frames are gone) as `state`. A panic
     /// fails its scope and cancels its siblings. The tasks of scopes it
     /// opened are cancelled; it finishes once they have.
-    pub(crate) fn task_end(&mut self, id: crate::task::TaskId, state: crate::task::TaskState, panic: Option<String>) {
+    pub(crate) fn task_end(
+        &mut self,
+        id: crate::task::TaskId,
+        state: crate::task::TaskState,
+        panic: Option<String>,
+    ) {
         use crate::task::TaskState;
         let s = self.sched.as_mut().expect("scheduler");
         let Some(rec) = s.tasks.get_mut(&id) else {
@@ -1094,7 +1141,9 @@ impl crate::runtime::Runtime {
             self.task_request_cancel(c);
         }
         let s = self.sched.as_mut().expect("scheduler");
-        if s.tasks.get(&id).is_some_and(|r| r.state == TaskState::Ending)
+        if s.tasks
+            .get(&id)
+            .is_some_and(|r| r.state == TaskState::Ending)
             && s.owned_children_finished(id)
         {
             s.finalize(id, state);
@@ -1132,13 +1181,15 @@ impl crate::runtime::Runtime {
                 // walk as coroutine destruction, including repeated owners.
                 let mut args = Vec::new();
                 if !c.as_ref().started && self.heap.rc_counting() {
-                    self.heap.rc_children(crate::memory::Object::Coroutine(c), &mut args);
+                    self.heap
+                        .rc_children(crate::memory::Object::Coroutine(c), &mut args);
                 }
                 crate::gen_fiber::finish(c);
                 // The saved stack is empty before any release. Use normal
                 // host-store retirement so callbacks wait for a safepoint.
                 for arg in args {
-                    self.heap.rc_dec_word(common::Value::from(arg.addr()), common::WORD_UNKNOWN);
+                    self.heap
+                        .rc_dec_word(common::Value::from(arg.addr()), common::WORD_UNKNOWN);
                 }
             }
             return;
@@ -1147,7 +1198,9 @@ impl crate::runtime::Runtime {
         rec.mir_wait = None;
         rec.wait_published = false;
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-        { rec.below = None; }
+        {
+            rec.below = None;
+        }
         rec.cancel = Cancel::Requested;
         if rec.shield > 0 || id == current || rec.state != TaskState::Blocked {
             return;
@@ -1219,7 +1272,9 @@ impl crate::runtime::Runtime {
     pub(crate) fn task_drop_scheduler(&mut self) {
         if let Some(s) = self.sched.take() {
             for coro in s.released {
-                self.heap.rc_drop(common::Value::from(crate::memory::Object::Coroutine(coro).addr()));
+                self.heap.rc_drop(common::Value::from(
+                    crate::memory::Object::Coroutine(coro).addr(),
+                ));
             }
         }
     }
@@ -1260,7 +1315,10 @@ mod tests {
             rec.state = TaskState::Blocked;
             rec.block = Some(Block::Join(target));
             rec.mir_wait = Some(MirWait {
-                task: id, queue: WaitQueue::Join(target), coroutine: 0, generation: std::num::NonZeroUsize::MIN,
+                task: id,
+                queue: WaitQueue::Join(target),
+                coroutine: 0,
+                generation: std::num::NonZeroUsize::MIN,
             });
             if cancel {
                 rt.task_request_cancel(id);
@@ -1295,7 +1353,10 @@ mod tests {
                 rec.state = TaskState::Blocked;
                 rec.block = Some(Block::Cond(key));
                 rec.mir_wait = Some(MirWait {
-                    task: id, queue: WaitQueue::Condition(key), coroutine: 0, generation: std::num::NonZeroUsize::MIN,
+                    task: id,
+                    queue: WaitQueue::Condition(key),
+                    coroutine: 0,
+                    generation: std::num::NonZeroUsize::MIN,
                 });
                 s.cond_waits.insert(key, vec![id]);
             }
@@ -1343,14 +1404,21 @@ mod tests {
             if cancel {
                 rt.task_request_cancel(id);
             } else {
-                s.notify_cond(1, |task| { assert_eq!(task, id); std::num::NonZeroUsize::new(64) });
+                s.notify_cond(1, |task| {
+                    assert_eq!(task, id);
+                    std::num::NonZeroUsize::new(64)
+                });
             }
             let rec = &rt.sched.as_ref().unwrap().tasks[&id];
             assert_eq!(rec.state, TaskState::Ready);
             assert!(!rec.wait_published);
             assert_eq!(rec.notified_wait.map(|n| n.get()), (!cancel).then_some(64));
             rt.task_request_cancel(id);
-            assert!(rt.sched.as_ref().unwrap().tasks[&id].notified_wait.is_none());
+            assert!(
+                rt.sched.as_ref().unwrap().tasks[&id]
+                    .notified_wait
+                    .is_none()
+            );
         }
     }
 
@@ -1372,7 +1440,10 @@ mod tests {
         assert_eq!(s.live, 0);
         // Linear work takes milliseconds even in a debug build; the old
         // quadratic scan took minutes.
-        assert!(elapsed < std::time::Duration::from_secs(5), "{n} spawn + finish took {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{n} spawn + finish took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -1453,8 +1524,13 @@ mod tests {
         set_task_waiter(None);
         // `localhost` comes from the hosts file, so a resolver thread that is
         // already running can answer before the task would park on it.
-        assert!(lookup_waits <= 1, "parked {lookup_waits} times on one lookup");
-        let threads = RESOLVER.get().map_or(0, |r| r.queue.lock().unwrap_or_else(|e| e.into_inner()).threads);
+        assert!(
+            lookup_waits <= 1,
+            "parked {lookup_waits} times on one lookup"
+        );
+        let threads = RESOLVER.get().map_or(0, |r| {
+            r.queue.lock().unwrap_or_else(|e| e.into_inner()).threads
+        });
         assert!(threads > 0, "the lookup ran on a resolver thread");
         assert_eq!(
             stream.peer_addr().expect("peer").port(),

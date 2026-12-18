@@ -39,7 +39,14 @@ pub(crate) enum Source {
     Due = 6,
 }
 
-const SOURCES: [Source; 6] = [Source::Host, Source::Static, Source::Task, Source::Library, Source::FfiArg, Source::Due];
+const SOURCES: [Source; 6] = [
+    Source::Host,
+    Source::Static,
+    Source::Task,
+    Source::Library,
+    Source::FfiArg,
+    Source::Due,
+];
 
 /// The id of a word that names no object of this heap.
 const MISS: u64 = u64::MAX;
@@ -74,7 +81,14 @@ pub(crate) struct RootSnapshot {
 
 impl RootSnapshot {
     fn new(limit: usize) -> Self {
-        Self { records: Vec::new(), objects: Vec::new(), index: HashMap::default(), limit, complete: true, per_source: [0; SOURCES.len()] }
+        Self {
+            records: Vec::new(),
+            objects: Vec::new(),
+            index: HashMap::default(),
+            limit,
+            complete: true,
+            per_source: [0; SOURCES.len()],
+        }
     }
 
     /// Validate `word` against `heap` and record it. A null word names
@@ -104,7 +118,8 @@ impl RootSnapshot {
             None => MISS,
         };
         self.per_source[source as usize - 1] += 1;
-        self.records.push([source as u64 | u64::from(detail) << 8, id]);
+        self.records
+            .push([source as u64 | u64::from(detail) << 8, id]);
     }
 
     /// Capture every root source of `h` (the same ones
@@ -174,19 +189,41 @@ pub(crate) fn enumerate(snap: &RootSnapshot) -> Result<RootSet, RetainAll> {
     let mut masks = vec![0u64; v];
     let mut out = vec![0u64; v];
     let mut span = [
-        snap.records.as_ptr() as u64, v as u64, masks.as_mut_ptr() as u64, out.as_mut_ptr() as u64,
-        u64::from(snap.complete), 0, 0, 0,
+        snap.records.as_ptr() as u64,
+        v as u64,
+        masks.as_mut_ptr() as u64,
+        out.as_mut_ptr() as u64,
+        u64::from(snap.complete),
+        0,
+        0,
+        0,
     ];
     // SAFETY: the records are two words each, `count` of them; the mask
     // and output buffers hold one word per object id, and every distinct
     // id is written to the output once. The span is private to this call.
-    let n = unsafe { select.call(std::ptr::null(), span.as_mut_ptr() as u64, snap.records.len() as u64) };
+    let n = unsafe {
+        select.call(
+            std::ptr::null(),
+            span.as_mut_ptr() as u64,
+            snap.records.len() as u64,
+        )
+    };
     validate(snap.complete, n, &out, &masks, [span[5], span[6], span[7]])
 }
 
-fn validate(complete: bool, n: u64, out: &[u64], masks: &[u64], [accepted, unresolved, scalars]: [u64; 3]) -> Result<RootSet, RetainAll> {
+fn validate(
+    complete: bool,
+    n: u64,
+    out: &[u64],
+    masks: &[u64],
+    [accepted, unresolved, scalars]: [u64; 3],
+) -> Result<RootSet, RetainAll> {
     if !complete {
-        return Err(if n == (-2i64) as u64 { RetainAll::Incomplete } else { RetainAll::Protocol });
+        return Err(if n == (-2i64) as u64 {
+            RetainAll::Incomplete
+        } else {
+            RetainAll::Protocol
+        });
     }
     // Both sides use first-seen order. Equality at full word width
     // checks completeness and uniqueness even on 32-bit WASI.
@@ -201,7 +238,12 @@ fn validate(complete: bool, n: u64, out: &[u64], masks: &[u64], [accepted, unres
         }
         roots.push((id, mask as u8));
     }
-    Ok(RootSet { roots, accepted, unresolved, scalars })
+    Ok(RootSet {
+        roots,
+        accepted,
+        unresolved,
+        scalars,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -242,7 +284,10 @@ pub(crate) fn report_unavailable(source: &str) {
 pub(crate) fn limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        std::env::var("COIL_ROOT_SNAPSHOT_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_LIMIT)
+        std::env::var("COIL_ROOT_SNAPSHOT_MAX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_LIMIT)
     })
 }
 
@@ -272,31 +317,62 @@ fn snapshot_roots<H: GcHost + ?Sized, T>(h: &H, project: impl Fn(Object) -> T) -
         protocol_broken(&snap);
     }
     let set = set.ok()?;
-    Some(set.roots.iter().map(|&(id, _)| project(snap.object(id))).collect())
+    Some(
+        set.roots
+            .iter()
+            .map(|&(id, _)| project(snap.object(id)))
+            .collect(),
+    )
 }
 
 /// The trusted entry refused or garbled a snapshot: a runtime bug.
 fn protocol_broken(snap: &RootSnapshot) -> ! {
-    panic!("coil roots: the root set entry broke its protocol on a {} snapshot", if snap.complete { "complete" } else { "incomplete" })
+    panic!(
+        "coil roots: the root set entry broke its protocol on a {} snapshot",
+        if snap.complete {
+            "complete"
+        } else {
+            "incomplete"
+        }
+    )
 }
 
 /// Check `set` against the oracle ([`crate::collect::for_each_root`]) and
 /// print the report line.
-fn verify<H: GcHost + ?Sized>(h: &H, mode: Mode, snap: &RootSnapshot, set: &Result<RootSet, RetainAll>) {
+fn verify<H: GcHost + ?Sized>(
+    h: &H,
+    mode: Mode,
+    snap: &RootSnapshot,
+    set: &Result<RootSet, RetainAll>,
+) {
     let line = match set {
         Ok(set) => {
             check(h, snap, set);
-            format!("roots={} accepted={} unresolved={} scalars={} parity=ok", set.roots.len(), set.accepted, set.unresolved, set.scalars)
+            format!(
+                "roots={} accepted={} unresolved={} scalars={} parity=ok",
+                set.roots.len(),
+                set.accepted,
+                set.unresolved,
+                set.scalars
+            )
         }
         Err(RetainAll::Incomplete) => "retain-all".to_string(),
         Err(RetainAll::Protocol) => protocol_broken(snap),
     };
     if mode == Mode::Report {
-        let counts: Vec<String> = SOURCES.iter().zip(snap.per_source).map(|(s, n)| format!("{}={n}", format!("{s:?}").to_lowercase())).collect();
+        let counts: Vec<String> = SOURCES
+            .iter()
+            .zip(snap.per_source)
+            .map(|(s, n)| format!("{}={n}", format!("{s:?}").to_lowercase()))
+            .collect();
         eprintln!(
             "coil roots: {} {} source=snapshot {} {line}",
             h.rt().heap.memory().name(),
-            if snap.complete { "complete" } else { "incomplete" },
+            if snap.complete {
+                "complete"
+            } else {
+                "incomplete"
+            },
             counts.join(" "),
         );
     }
@@ -311,7 +387,9 @@ fn check<H: GcHost + ?Sized>(h: &H, snap: &RootSnapshot, set: &RootSet) {
     crate::collect::for_each_root(h, &mut |addr, kind| {
         // The consumers resolve each root the same way and skip what names
         // no object.
-        let Some(o) = heap.find_object_by_addr(addr) else { return };
+        let Some(o) = heap.find_object_by_addr(addr) else {
+            return;
+        };
         match snap.index.get(&o.addr()) {
             Some(&id) => *old.entry(id).or_default() |= kind_bit(kind),
             None => outside.push(o.addr()),
@@ -321,8 +399,16 @@ fn check<H: GcHost + ?Sized>(h: &H, snap: &RootSnapshot, set: &RootSet) {
     if outside.is_empty() && old == new {
         return;
     }
-    let mut missing: Vec<_> = old.iter().filter(|(id, m)| new.get(id) != Some(m)).map(|(&id, &m)| (snap.object(id).addr(), m, new.get(&id).copied())).collect();
-    let mut extra: Vec<_> = new.iter().filter(|(id, _)| !old.contains_key(id)).map(|(&id, &m)| (snap.object(id).addr(), m)).collect();
+    let mut missing: Vec<_> = old
+        .iter()
+        .filter(|(id, m)| new.get(id) != Some(m))
+        .map(|(&id, &m)| (snap.object(id).addr(), m, new.get(&id).copied()))
+        .collect();
+    let mut extra: Vec<_> = new
+        .iter()
+        .filter(|(id, _)| !old.contains_key(id))
+        .map(|(&id, &m)| (snap.object(id).addr(), m))
+        .collect();
     missing.sort_unstable();
     extra.sort_unstable();
     panic!(
@@ -337,9 +423,24 @@ mod tests {
     fn run(records: &[[u64; 2]], objects: usize, complete: bool) -> (i64, Vec<u64>, [u64; 3]) {
         let mut masks = vec![0u64; objects];
         let mut out = vec![0u64; objects];
-        let mut span = [records.as_ptr() as u64, objects as u64, masks.as_mut_ptr() as u64, out.as_mut_ptr() as u64, u64::from(complete), 0, 0, 0];
+        let mut span = [
+            records.as_ptr() as u64,
+            objects as u64,
+            masks.as_mut_ptr() as u64,
+            out.as_mut_ptr() as u64,
+            u64::from(complete),
+            0,
+            0,
+            0,
+        ];
         // SAFETY: as in `enumerate`.
-        let n = unsafe { crate::native::bootstrap::root_set(std::ptr::null(), span.as_mut_ptr() as u64, records.len() as u64) } as i64;
+        let n = unsafe {
+            crate::native::bootstrap::root_set(
+                std::ptr::null(),
+                span.as_mut_ptr() as u64,
+                records.len() as u64,
+            )
+        } as i64;
         out.truncate(n.max(0) as usize);
         (n, out, [span[5], span[6], span[7]])
     }
@@ -364,7 +465,10 @@ mod tests {
         let (n, out, stats) = run(&records, 6, true);
         assert_eq!(n, 5);
         let root = |id: u64, kinds: u64| id << 3 | kinds;
-        assert_eq!(out, [root(0, 3), root(1, 2), root(2, 4), root(3, 3), root(4, 2)]);
+        assert_eq!(
+            out,
+            [root(0, 3), root(1, 2), root(2, 4), root(3, 3), root(4, 2)]
+        );
         assert_eq!(stats, [7, 1, 1]);
     }
 

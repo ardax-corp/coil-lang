@@ -90,7 +90,11 @@ impl std::fmt::Display for FfiError {
                 write!(f, "FFI arity mismatch: expected {expected} args, got {got}")
             }
             Self::SymbolNotFound { name } => write!(f, "FFI symbol `{name}` not found in library"),
-            Self::LibraryNotFound { name, tried, detail } if tried.is_empty() && !detail.is_empty() => {
+            Self::LibraryNotFound {
+                name,
+                tried,
+                detail,
+            } if tried.is_empty() && !detail.is_empty() => {
                 write!(f, "FFI library `{name}` not found: {detail}")
             }
             Self::LibraryNotFound { name, tried, .. } => {

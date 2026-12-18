@@ -113,7 +113,11 @@ fn interest_word(interest: Interest) -> u64 {
 }
 
 fn interest_of(word: u64) -> Interest {
-    if word == 2 { Interest::Writable } else { Interest::Readable }
+    if word == 2 {
+        Interest::Writable
+    } else {
+        Interest::Readable
+    }
 }
 
 impl Table {
@@ -121,7 +125,10 @@ impl Table {
         let mut words = vec![0; HEADER + FIRST_CAPACITY * (ROW + 1)];
         words[NEXT_SEQUENCE] = 1;
         words[CAPACITY] = FIRST_CAPACITY as u64;
-        Self { words, scratch: Vec::new() }
+        Self {
+            words,
+            scratch: Vec::new(),
+        }
     }
 
     fn capacity(&self) -> usize {
@@ -144,7 +151,10 @@ impl Table {
     fn grow(&mut self) {
         let cap = self.capacity();
         let wider = cap * 2;
-        assert!(wider <= MAX_ROWS, "io::reactor holds at most {MAX_ROWS} waits");
+        assert!(
+            wider <= MAX_ROWS,
+            "io::reactor holds at most {MAX_ROWS} waits"
+        );
         let mut words = vec![0; HEADER + wider * (ROW + 1)];
         words[..HEADER + cap * ROW].copy_from_slice(&self.words[..HEADER + cap * ROW]);
         let order = HEADER + cap * ROW;
@@ -158,7 +168,8 @@ impl Table {
         loop {
             // SAFETY: the hook reads two request words and writes rows of
             // this table, whose capacity is in its header.
-            let token = unsafe { policy::register(std::ptr::null(), self.at(), request.as_ptr() as u64) };
+            let token =
+                unsafe { policy::register(std::ptr::null(), self.at(), request.as_ptr() as u64) };
             if token != 0 {
                 return WaitToken(token);
             }
@@ -171,10 +182,19 @@ impl Table {
         out.clear();
         out.resize(self.capacity() * 3, 0);
         // SAFETY: at most one triple per row.
-        let n = unsafe { policy::poll_set(std::ptr::null(), self.at(), out.as_mut_ptr() as u64) } as usize;
+        let n = unsafe { policy::poll_set(std::ptr::null(), self.at(), out.as_mut_ptr() as u64) }
+            as usize;
         let set = out[..n * 3]
-            .chunks_exact(3)
-            .map(|w| (WaitToken(w[0]), WaitHandle::from_key(w[1]), interest_of(w[2])))
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|w| {
+                (
+                    WaitToken(w[0]),
+                    WaitHandle::from_key(w[1]),
+                    interest_of(w[2]),
+                )
+            })
             .collect();
         self.scratch = out;
         set
@@ -189,7 +209,9 @@ impl Table {
         }
         report[0] = ((report.len() - 1) / 2) as u64;
         // SAFETY: `report` holds its count, then that many pairs.
-        let n = unsafe { policy::observe(std::ptr::null(), self.at(), report.as_ptr() as u64) as usize };
+        let n = unsafe {
+            policy::observe(std::ptr::null(), self.at(), report.as_ptr() as u64) as usize
+        };
         self.scratch = report;
         n
     }
@@ -207,7 +229,8 @@ impl Table {
     fn take_ready(&mut self) -> Vec<WaitToken> {
         let mut out = vec![0u64; self.ready() as usize];
         // SAFETY: one word per ready token.
-        let n = unsafe { policy::take_ready(std::ptr::null(), self.at(), out.as_mut_ptr() as u64) } as usize;
+        let n = unsafe { policy::take_ready(std::ptr::null(), self.at(), out.as_mut_ptr() as u64) }
+            as usize;
         out[..n].iter().map(|t| WaitToken(*t)).collect()
     }
 
@@ -225,7 +248,9 @@ impl Table {
     #[cfg(test)]
     fn holds(&self, token: WaitToken) -> bool {
         self.words[HEADER..HEADER + self.capacity() * ROW]
-            .chunks_exact(ROW)
+            .as_chunks::<ROW>()
+            .0
+            .iter()
             .any(|row| row[3] != 0 && row[0] == token.0)
     }
 }
@@ -238,7 +263,11 @@ struct Inner {
 
 impl Inner {
     fn new(poller: Box<dyn Poller>) -> Self {
-        Self { table: Mutex::new(Table::new()), cvar: Condvar::new(), poller }
+        Self {
+            table: Mutex::new(Table::new()),
+            cvar: Condvar::new(),
+            poller,
+        }
     }
 
     fn table(&self) -> std::sync::MutexGuard<'_, Table> {
@@ -259,7 +288,9 @@ impl IoReactor {
     /// A reactor whose readiness comes from `poller` (deterministic tests).
     #[cfg(test)]
     pub(crate) fn with_poller(poller: Box<dyn Poller>) -> Arc<Self> {
-        Arc::new(Self { inner: Inner::new(poller) })
+        Arc::new(Self {
+            inner: Inner::new(poller),
+        })
     }
 
     /// Block until `handle` is ready for `interest`, or `timeout` elapses.
@@ -305,9 +336,10 @@ impl IoReactor {
                     }
                     let now = Instant::now();
                     if let Some(end) = deadline
-                        && now >= end {
-                            return Err(IoErrorTag::TimedOut);
-                        }
+                        && now >= end
+                    {
+                        return Err(IoErrorTag::TimedOut);
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -387,9 +419,10 @@ impl IoReactor {
         let snapshot = self.inner.table().poll_set();
         if snapshot.is_empty() {
             if let Some(d) = timeout
-                && !d.is_zero() {
-                    std::thread::sleep(d.min(Duration::from_millis(1)));
-                }
+                && !d.is_zero()
+            {
+                std::thread::sleep(d.min(Duration::from_millis(1)));
+            }
             return 0;
         }
         let timeout_ms = match timeout {
@@ -402,10 +435,11 @@ impl IoReactor {
         if ready_idx.is_empty() {
             return 0;
         }
-        let n = self
-            .inner
-            .table()
-            .observe(ready_idx.into_iter().map(|i| (snapshot[i].0, snapshot[i].1)));
+        let n = self.inner.table().observe(
+            ready_idx
+                .into_iter()
+                .map(|i| (snapshot[i].0, snapshot[i].1)),
+        );
         if n > 0 {
             self.inner.cvar.notify_all();
         }
@@ -466,7 +500,9 @@ impl IoReactor {
 impl Default for IoReactor {
     fn default() -> Self {
         // Prefer Arc::new via IoReactor::new for sharing; Default for tests.
-        Self { inner: Inner::new(Box::new(OsPoller)) }
+        Self {
+            inner: Inner::new(Box::new(OsPoller)),
+        }
     }
 }
 
@@ -724,8 +760,12 @@ mod tests {
         w.write_all(b"x").expect("write");
         let io = IoReactor::new();
         // Let the byte arrive before the zero-time look.
-        io.wait_fd(wait_of(&r), Interest::Readable, Some(Duration::from_secs(5)))
-            .expect("socket with data should be readable");
+        io.wait_fd(
+            wait_of(&r),
+            Interest::Readable,
+            Some(Duration::from_secs(5)),
+        )
+        .expect("socket with data should be readable");
         io.wait_fd_helping(wait_of(&r), Interest::Readable, Some(Duration::ZERO), || {})
             .expect("a zero timeout must still see ready data");
         drop(r);
@@ -1006,7 +1046,12 @@ mod fake_poller_tests {
             self.0.calls.lock().unwrap().push((tokens, timeout_ms));
             let step = self.0.steps.lock().unwrap().pop_front();
             let Some(step) = step else { return Vec::new() };
-            let io = self.0.owner.get().and_then(Weak::upgrade).expect("reactor alive");
+            let io = self
+                .0
+                .owner
+                .get()
+                .and_then(Weak::upgrade)
+                .expect("reactor alive");
             step(&io, set)
         }
     }
@@ -1014,7 +1059,10 @@ mod fake_poller_tests {
     fn fake() -> (Arc<IoReactor>, Arc<Script>) {
         let script = Arc::new(Script::default());
         let io = IoReactor::with_poller(Box::new(FakePoller(Arc::clone(&script))));
-        assert!(script.owner.set(Arc::downgrade(&io)).is_ok(), "owner set once");
+        assert!(
+            script.owner.set(Arc::downgrade(&io)).is_ok(),
+            "owner set once"
+        );
         (io, script)
     }
 
@@ -1026,7 +1074,9 @@ mod fake_poller_tests {
     /// Report `tokens` ready, if the poll was given them.
     fn fire(tokens: Vec<WaitToken>) -> Step {
         Box::new(move |_, set: Set| {
-            (0..set.len()).filter(|&i| tokens.contains(&set[i].0)).collect()
+            (0..set.len())
+                .filter(|&i| tokens.contains(&set[i].0))
+                .collect()
         })
     }
 
@@ -1051,10 +1101,17 @@ mod fake_poller_tests {
         assert_eq!(io.poll_once(None), 1);
         // A delivered-but-untaken waiter is not polled or counted again.
         assert_eq!(io.poll_once(None), 0);
-        assert_eq!(script.calls().len(), 1, "a ready waiter is not polled again");
+        assert_eq!(
+            script.calls().len(),
+            1,
+            "a ready waiter is not polled again"
+        );
         assert_eq!(io.take_ready(), vec![a]);
         assert!(io.take_ready().is_empty());
-        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+        assert_eq!(
+            io.wait_token(a, Some(Duration::ZERO)),
+            Err(IoErrorTag::Other)
+        );
         assert!(!io.has_waiters());
     }
 
@@ -1066,7 +1123,10 @@ mod fake_poller_tests {
         assert_eq!(io.poll_once(None), 1);
         assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Ok(()));
         assert!(io.take_ready().is_empty(), "wait_token took it");
-        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+        assert_eq!(
+            io.wait_token(a, Some(Duration::ZERO)),
+            Err(IoErrorTag::Other)
+        );
     }
 
     #[test]
@@ -1090,8 +1150,14 @@ mod fake_poller_tests {
         script.push(during(|io| io.cancel_waits_for(h(5)), vec![a, w, c]));
         assert_eq!(io.poll_once(None), 1);
         assert_eq!(io.take_ready(), vec![c]);
-        assert_eq!(io.wait_token(a, Some(Duration::ZERO)), Err(IoErrorTag::Other));
-        assert_eq!(io.wait_token(w, Some(Duration::ZERO)), Err(IoErrorTag::Other));
+        assert_eq!(
+            io.wait_token(a, Some(Duration::ZERO)),
+            Err(IoErrorTag::Other)
+        );
+        assert_eq!(
+            io.wait_token(w, Some(Duration::ZERO)),
+            Err(IoErrorTag::Other)
+        );
     }
 
     /// Close descriptor 5 and open a new one with the same number while
@@ -1114,7 +1180,10 @@ mod fake_poller_tests {
         let new = new.lock().unwrap().expect("registered");
         assert_ne!(new, old, "a fresh token for each registration");
         assert!(io.take_ready().is_empty());
-        assert_eq!(io.wait_token(new, Some(Duration::ZERO)), Err(IoErrorTag::TimedOut));
+        assert_eq!(
+            io.wait_token(new, Some(Duration::ZERO)),
+            Err(IoErrorTag::TimedOut)
+        );
         // wait_token's timeout cancelled it: register again, then the new
         // descriptor's own readiness is delivered.
         let again = io.register_wait(h(5), Interest::Readable);
@@ -1164,7 +1233,11 @@ mod fake_poller_tests {
             } else {
                 io.cancel_wait(a);
             }
-            assert_eq!(io.wait_any(Some(Duration::from_millis(5))), 0, "by_handle={by_handle}");
+            assert_eq!(
+                io.wait_any(Some(Duration::from_millis(5))),
+                0,
+                "by_handle={by_handle}"
+            );
             assert!(io.take_ready().is_empty());
             // The other waiter's later readiness still arrives.
             script.push(fire(vec![b]));
@@ -1199,19 +1272,29 @@ mod fake_poller_tests {
     #[test]
     fn table_growth_keeps_tokens_and_ready_order() {
         let (io, script) = fake();
-        let early: Vec<_> = (0..10).map(|n| io.register_wait(h(n), Interest::Readable)).collect();
+        let early: Vec<_> = (0..10)
+            .map(|n| io.register_wait(h(n), Interest::Readable))
+            .collect();
         script.push(fire(vec![early[7], early[2]]));
         assert_eq!(io.poll_once(None), 2);
-        let late: Vec<_> = (10..50).map(|n| io.register_wait(h(n), Interest::Writable)).collect();
+        let late: Vec<_> = (10..50)
+            .map(|n| io.register_wait(h(n), Interest::Writable))
+            .collect();
         assert!(late.iter().chain(&early).all(|t| io.has_wait(*t)));
         script.push(fire(vec![late[39], early[0]]));
         assert_eq!(io.poll_once(None), 2);
         // Within one poll, reports come in table order.
-        assert_eq!(io.take_ready(), vec![early[2], early[7], early[0], late[39]]);
+        assert_eq!(
+            io.take_ready(),
+            vec![early[2], early[7], early[0], late[39]]
+        );
         io.cancel_waits_for(h(20));
         assert!(!io.has_wait(late[10]));
         let again = io.register_wait(h(20), Interest::Readable);
-        assert!(!early.contains(&again) && !late.contains(&again), "tokens are never reused");
+        assert!(
+            !early.contains(&again) && !late.contains(&again),
+            "tokens are never reused"
+        );
     }
 
     /// `poll_once(None)` only looks; `wait_any(None)` keeps polling until

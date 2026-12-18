@@ -73,7 +73,11 @@ struct Registry {
 
 fn registry() -> &'static Mutex<Registry> {
     static REG: OnceLock<Mutex<Registry>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(Registry { by_signal: BTreeMap::new() }))
+    REG.get_or_init(|| {
+        Mutex::new(Registry {
+            by_signal: BTreeMap::new(),
+        })
+    })
 }
 
 /// Run `callback` on the signal thread each time `sig` arrives. The first
@@ -89,7 +93,10 @@ pub fn register(sig: i32, callback: Callback) -> Result<Token, SignalFail> {
         }
     }
     let token = Token(NEXT_TOKEN.fetch_add(1, Ordering::Relaxed));
-    reg.by_signal.entry(sig).or_default().push((token, callback));
+    reg.by_signal
+        .entry(sig)
+        .or_default()
+        .push((token, callback));
     if let Some(i) = slot(sig) {
         REGISTERED[i].store(true, Ordering::SeqCst);
     }
@@ -176,15 +183,21 @@ pub fn set_hosted() {
 /// The exit status a handler's stop asked for: its `Exit` code, or
 /// `128 + n` for `Default` on signal `n`. `None` while no handler asked.
 pub fn stop_status() -> Option<i32> {
-    STOP.lock().unwrap_or_else(|e| e.into_inner()).map(|s| match s {
-        Stop::Exit(code) => code,
-        Stop::Default(sig) => 128 + sig,
-    })
+    STOP.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|s| match s {
+            Stop::Exit(code) => code,
+            Stop::Default(sig) => 128 + sig,
+        })
 }
 
 /// Whether any registration exists for `sig`.
 pub fn is_registered(sig: i32) -> bool {
-    registry().lock().unwrap_or_else(|e| e.into_inner()).by_signal.contains_key(&sig)
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_signal
+        .contains_key(&sig)
 }
 
 /// How many times `sig` has arrived while the runtime's handler was
@@ -199,7 +212,10 @@ pub fn count(sig: i32) -> u64 {
 fn dispatch(sig: i32) {
     let callbacks: Vec<Callback> = {
         let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-        reg.by_signal.get(&sig).map(|l| l.iter().map(|(_, c)| c.clone()).collect()).unwrap_or_default()
+        reg.by_signal
+            .get(&sig)
+            .map(|l| l.iter().map(|(_, c)| c.clone()).collect())
+            .unwrap_or_default()
     };
     for cb in callbacks {
         // A panicking callback must not take the signal thread down.
@@ -212,11 +228,14 @@ fn dispatch(sig: i32) {
 fn spawn_signal_thread(next: impl FnMut() -> Option<i32> + Send + 'static) {
     let mut next = next;
     // Handlers run Coil code here: a worker's stack.
-    let _ = std::thread::Builder::new().name("coil-signals".into()).stack_size(8 * 1024 * 1024).spawn(move || {
-        while let Some(sig) = next() {
-            dispatch(sig);
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("coil-signals".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            while let Some(sig) = next() {
+                dispatch(sig);
+            }
+        });
 }
 
 // ---- The `signal` module's natives ----
@@ -326,7 +345,10 @@ pub fn host_signal_on(heap: &mut crate::memory::Heap, args: &[common::Value]) ->
 }
 
 /// `signal_remove(token)`: drop the handler [`host_signal_on`] returned.
-pub fn host_signal_remove(_heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
+pub fn host_signal_remove(
+    _heap: &mut crate::memory::Heap,
+    args: &[common::Value],
+) -> common::Value {
     if let Some(t) = args.first().and_then(|v| u64::try_from(v.as_int()).ok()) {
         unregister(Token(t));
     }
@@ -335,7 +357,10 @@ pub fn host_signal_remove(_heap: &mut crate::memory::Heap, args: &[common::Value
 
 /// `signal_disposition(sig, ignore) -> int`: [`set_disposition`]; 0 or a
 /// negative `common::SIGNAL_FAIL_*`.
-pub fn host_signal_disposition(_heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
+pub fn host_signal_disposition(
+    _heap: &mut crate::memory::Heap,
+    args: &[common::Value],
+) -> common::Value {
     let sig = args.first().and_then(|v| i32::try_from(v.as_int()).ok());
     let ignore = args.get(1).is_some_and(|v| v.as_bool());
     let out = match sig.map_or(Err(SignalFail::Unsupported), |s| set_disposition(s, ignore)) {
@@ -348,15 +373,26 @@ pub fn host_signal_disposition(_heap: &mut crate::memory::Heap, args: &[common::
 }
 
 /// `signal_stopping() -> bool`: whether a handler asked the program to stop.
-pub fn host_signal_stopping(_heap: &mut crate::memory::Heap, _args: &[common::Value]) -> common::Value {
+pub fn host_signal_stopping(
+    _heap: &mut crate::memory::Heap,
+    _args: &[common::Value],
+) -> common::Value {
     common::Value::from(crate::thread::stopping())
 }
 
 /// `signal_number(kind) -> int`: this platform's number for the
 /// `signal::Signal` variant at index `kind`, or -1.
-pub fn host_signal_number(_heap: &mut crate::memory::Heap, args: &[common::Value]) -> common::Value {
+pub fn host_signal_number(
+    _heap: &mut crate::memory::Heap,
+    args: &[common::Value],
+) -> common::Value {
     let kind = args.first().map_or(-1, |v| v.as_int());
-    common::Value::from(usize::try_from(kind).ok().and_then(|k| os::KIND_NUMBERS.get(k).copied()).map_or(-1, i64::from))
+    common::Value::from(
+        usize::try_from(kind)
+            .ok()
+            .and_then(|k| os::KIND_NUMBERS.get(k).copied())
+            .map_or(-1, i64::from),
+    )
 }
 
 /// The host wiring of the `signal` natives, after `#[realtime]`'s
@@ -366,7 +402,11 @@ pub const SIGNAL_WIRING: &[(&str, usize, crate::HostValueFn)] = &[
     (common::SIGNAL_REMOVE_NATIVE, 1, host_signal_remove),
     (common::SIGNAL_STOPPING_NATIVE, 0, host_signal_stopping),
     (common::SIGNAL_NUMBER_NATIVE, 1, host_signal_number),
-    (common::SIGNAL_DISPOSITION_NATIVE, 2, host_signal_disposition),
+    (
+        common::SIGNAL_DISPOSITION_NATIVE,
+        2,
+        host_signal_disposition,
+    ),
 ];
 
 #[cfg(unix)]
@@ -408,8 +448,15 @@ mod os {
         if sig <= 0 || sig as usize >= MAX_SIG {
             return Err(SignalFail::Unsupported);
         }
-        let forbidden =
-            [libc::SIGKILL, libc::SIGSTOP, libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL, libc::SIGTRAP];
+        let forbidden = [
+            libc::SIGKILL,
+            libc::SIGSTOP,
+            libc::SIGSEGV,
+            libc::SIGBUS,
+            libc::SIGFPE,
+            libc::SIGILL,
+            libc::SIGTRAP,
+        ];
         if forbidden.contains(&sig) {
             return Err(SignalFail::Forbidden);
         }
@@ -496,18 +543,20 @@ mod os {
             set_cloexec_nonblock(fds[1], true);
             READ_FD.store(fds[0], Ordering::Relaxed);
             WRITE_FD.store(fds[1], Ordering::Relaxed);
-            super::spawn_signal_thread(move || loop {
-                let mut b = 0u8;
-                // SAFETY: one byte into a stack local.
-                let n = unsafe { libc::read(fds[0], (&mut b as *mut u8).cast(), 1) };
-                if n == 1 {
-                    return Some(b as i32);
-                }
-                if n == 0 {
-                    return None;
-                }
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    return None;
+            super::spawn_signal_thread(move || {
+                loop {
+                    let mut b = 0u8;
+                    // SAFETY: one byte into a stack local.
+                    let n = unsafe { libc::read(fds[0], (&mut b as *mut u8).cast(), 1) };
+                    if n == 1 {
+                        return Some(b as i32);
+                    }
+                    if n == 0 {
+                        return None;
+                    }
+                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                        return None;
+                    }
                 }
             });
         });
@@ -550,7 +599,9 @@ mod os {
     }
 
     pub fn count(sig: i32) -> u64 {
-        COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
+        COUNTS
+            .get(sig as usize)
+            .map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
     pub fn set_disposition(sig: i32, ignore: bool) -> Result<(), SignalFail> {
@@ -631,7 +682,10 @@ mod os {
     static SENDER: OnceLock<Mutex<Sender<i32>>> = OnceLock::new();
 
     unsafe extern "system" {
-        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
     }
 
     fn event_signal(event: u32) -> Option<i32> {
@@ -686,12 +740,15 @@ mod os {
     pub fn uninstall(_sig: i32) {}
 
     pub fn count(sig: i32) -> u64 {
-        COUNTS.get(sig as usize).map_or(0, |c| c.load(Ordering::Relaxed))
+        COUNTS
+            .get(sig as usize)
+            .map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
     /// Console events the program ignores: the console handler swallows
     /// them when no registration takes them.
-    static IGNORED: [std::sync::atomic::AtomicBool; 32] = [const { std::sync::atomic::AtomicBool::new(false) }; 32];
+    static IGNORED: [std::sync::atomic::AtomicBool; 32] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; 32];
 
     pub fn set_disposition(sig: i32, ignore: bool) -> Result<(), SignalFail> {
         if ignore {
@@ -715,7 +772,11 @@ mod os {
     /// Ctrl+C and Ctrl+Break with `STATUS_CONTROL_C_EXIT`, the others 1.
     pub fn reraise(sig: i32) {
         const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
-        let code = if sig == SIGINT || sig == SIGQUIT { STATUS_CONTROL_C_EXIT as i32 } else { 1 };
+        let code = if sig == SIGINT || sig == SIGQUIT {
+            STATUS_CONTROL_C_EXIT as i32
+        } else {
+            1
+        };
         std::process::exit(code);
     }
 }
@@ -759,10 +820,16 @@ mod tests {
         let (tx, rx) = channel();
         let tx2 = tx.clone();
         let main = std::thread::current().id();
-        let a = register(libc::SIGUSR1, Arc::new(move |s| tx.send(("a", s, std::thread::current().id())).unwrap()))
-            .unwrap();
-        let b = register(libc::SIGUSR1, Arc::new(move |s| tx2.send(("b", s, std::thread::current().id())).unwrap()))
-            .unwrap();
+        let a = register(
+            libc::SIGUSR1,
+            Arc::new(move |s| tx.send(("a", s, std::thread::current().id())).unwrap()),
+        )
+        .unwrap();
+        let b = register(
+            libc::SIGUSR1,
+            Arc::new(move |s| tx2.send(("b", s, std::thread::current().id())).unwrap()),
+        )
+        .unwrap();
         let before = count(libc::SIGUSR1);
         unsafe { libc::raise(libc::SIGUSR1) };
         let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -793,9 +860,15 @@ mod tests {
     #[test]
     fn kill_stop_and_faults_are_forbidden() {
         for sig in [libc::SIGKILL, libc::SIGSTOP, libc::SIGSEGV, libc::SIGBUS] {
-            assert_eq!(register(sig, Arc::new(|_| {})).err(), Some(SignalFail::Forbidden));
+            assert_eq!(
+                register(sig, Arc::new(|_| {})).err(),
+                Some(SignalFail::Forbidden)
+            );
         }
-        assert_eq!(register(0, Arc::new(|_| {})).err(), Some(SignalFail::Unsupported));
+        assert_eq!(
+            register(0, Arc::new(|_| {})).err(),
+            Some(SignalFail::Unsupported)
+        );
     }
 
     #[test]
@@ -803,7 +876,10 @@ mod tests {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         extern "C" fn host(_: libc::c_int) {}
         unsafe { libc::signal(libc::SIGALRM, host as *const () as libc::sighandler_t) };
-        assert_eq!(register(libc::SIGALRM, Arc::new(|_| {})).err(), Some(SignalFail::InUse));
+        assert_eq!(
+            register(libc::SIGALRM, Arc::new(|_| {})).err(),
+            Some(SignalFail::InUse)
+        );
         unsafe { libc::signal(libc::SIGALRM, libc::SIG_DFL) };
     }
 }

@@ -12,7 +12,9 @@ use common::{BUILTIN_IO_ERROR_VARIANTS, BUILTIN_OPTION_VARIANTS, BUILTIN_RESULT_
 
 use crate::io_handle::{NativeHandle, WaitHandle};
 use crate::io_reactor::Interest;
-use crate::memory::{EnumPayload, Heap, ObjArray, ObjEnum, ObjStream, ObjString, Object, StrData, StreamKind};
+use crate::memory::{
+    EnumPayload, Heap, ObjArray, ObjEnum, ObjStream, ObjString, Object, StrData, StreamKind,
+};
 
 type OutputRedirect = *mut (dyn Write + Send);
 
@@ -112,7 +114,11 @@ fn host_capture_end(heap: &mut Heap, _args: &[Value]) -> Value {
         Value::from(gc.as_ptr() as *mut u8 as u64)
     };
     let (out, err) = (string(out), string(err));
-    alloc_tuple2(heap, [out, err], [common::WORD_POINTER, common::WORD_POINTER])
+    alloc_tuple2(
+        heap,
+        [out, err],
+        [common::WORD_POINTER, common::WORD_POINTER],
+    )
 }
 
 /// Pipeline wiring: `(registry_name, arity, host_fn)`.
@@ -156,7 +162,11 @@ pub fn set_shared_stderr_redirect(
 
 /// Copy a captured stdout (or stderr) write into that stream's own capture.
 fn mirror_captured(kind: StreamKind, bytes: &[u8]) {
-    let cell = if kind == StreamKind::Stdout { &SHARED_STDOUT } else { &SHARED_STDERR };
+    let cell = if kind == StreamKind::Stdout {
+        &SHARED_STDOUT
+    } else {
+        &SHARED_STDERR
+    };
     cell.with(|cell| {
         if let Some(buf) = cell.borrow().as_ref()
             && let Ok(mut g) = buf.lock()
@@ -414,7 +424,7 @@ pub(crate) fn stream_std_reopen(
                 closed: true,
                 read_timeout: None,
                 write_timeout: None,
-                },
+            },
             Object::Stream,
         );
         return Ok(Value::from(obj.addr()));
@@ -464,8 +474,7 @@ worker; open the stream in the worker, or send the data to the thread that \
 owns it over a channel";
 
 pub fn stream_open(heap: &mut Heap, path: &str, mode: &str) -> Result<Value, IoErrorTag> {
-    let handle =
-        NativeHandle::open_file(path, mode).map_err(|e| IoErrorTag::from_error(&e))?;
+    let handle = NativeHandle::open_file(path, mode).map_err(|e| IoErrorTag::from_error(&e))?;
     alloc_stream(heap, handle, StreamKind::File).map_err(|e| IoErrorTag::from_error(&e))
 }
 
@@ -656,8 +665,7 @@ pub fn stream_read_exact(
                 wait_readable(heap, stream)?;
             }
             Ok(Some(n)) => {
-                let Some(src) = heap.array_at(scratch.bits())
-                else {
+                let Some(src) = heap.array_at(scratch.bits()) else {
                     return Err(IoErrorTag::Other);
                 };
                 let chunk = src.as_ref().to_byte_vec();
@@ -687,8 +695,7 @@ pub fn stream_read_to_end(heap: &mut Heap, stream: Value) -> Result<Value, IoErr
             Ok(None) => break,
             Ok(Some(0)) => wait_readable(heap, stream)?,
             Ok(Some(n)) => {
-                let Some(src) = heap.array_at(scratch.bits())
-                else {
+                let Some(src) = heap.array_at(scratch.bits()) else {
                     return Err(IoErrorTag::Other);
                 };
                 match src.as_ref().bytes() {
@@ -779,14 +786,21 @@ fn stream_await_interest(
 /// `io::wait_fd` / `io::wait_handle`: [`stream_await_readable`] for a
 /// handle the program holds as a number. `Ok(None)` when a park was
 /// requested; a negative `timeout_ms` waits without a limit.
-pub fn raw_await_readable(handle: Option<WaitHandle>, timeout_ms: i64) -> Result<Option<()>, IoErrorTag> {
+pub fn raw_await_readable(
+    handle: Option<WaitHandle>,
+    timeout_ms: i64,
+) -> Result<Option<()>, IoErrorTag> {
     let handle = handle.ok_or(IoErrorTag::InvalidInput)?;
     let timeout = u64::try_from(timeout_ms).ok().map(Duration::from_millis);
     match reactor_wait_fd(handle, Interest::Readable, Some(Duration::ZERO)) {
         Ok(()) => Ok(Some(())),
         Err(IoErrorTag::TimedOut) if timeout == Some(Duration::ZERO) => Err(IoErrorTag::TimedOut),
         Err(IoErrorTag::TimedOut) => {
-            request_io_park(IoParkRequest { handle, interest: Interest::Readable, timeout });
+            request_io_park(IoParkRequest {
+                handle,
+                interest: Interest::Readable,
+                timeout,
+            });
             Ok(None)
         }
         Err(e) => Err(e),
@@ -817,7 +831,6 @@ pub(crate) fn stream_wait_handle(heap: &mut Heap, stream: Value) -> Result<WaitH
     })?
 }
 
-
 pub fn tcp_connect(heap: &mut Heap, host: &str, port: i64) -> Result<Value, IoErrorTag> {
     tcp_connect_timeout(heap, host, port, 0)
 }
@@ -839,7 +852,10 @@ pub fn tcp_connect_timeout(
 
 /// The connect address when `host` is an IP literal (`[…]` allowed for
 /// IPv6); `None` when it is a name the resolver must look up.
-pub(crate) fn connect_literal_addr(host: &str, port: i64) -> Result<Option<SocketAddr>, IoErrorTag> {
+pub(crate) fn connect_literal_addr(
+    host: &str,
+    port: i64,
+) -> Result<Option<SocketAddr>, IoErrorTag> {
     if !(0..=65535).contains(&port) {
         return Err(IoErrorTag::InvalidInput);
     }
@@ -977,7 +993,8 @@ pub(crate) fn connect_start(addr: SocketAddr) -> Result<TcpStream, IoErrorTag> {
     #[link(name = "ws2_32")]
     unsafe extern "system" {
         fn WSAStartup(version: u16, data: *mut u8) -> i32;
-        fn WSASocketW(af: i32, ty: i32, proto: i32, info: *mut u8, group: u32, flags: u32) -> usize;
+        fn WSASocketW(af: i32, ty: i32, proto: i32, info: *mut u8, group: u32, flags: u32)
+        -> usize;
         fn connect(s: usize, name: *const u8, len: i32) -> i32;
         fn WSAGetLastError() -> i32;
     }
@@ -1232,7 +1249,11 @@ pub fn tcp_peer_addr(heap: &mut Heap, stream: Value) -> Result<Value, IoErrorTag
         let gc = heap.intern(host);
         Value::from(gc.as_ptr() as *mut u8 as u64)
     };
-    Ok(alloc_tuple2(heap, [host_v, Value::from(port)], [common::WORD_POINTER, common::WORD_SCALAR]))
+    Ok(alloc_tuple2(
+        heap,
+        [host_v, Value::from(port)],
+        [common::WORD_POINTER, common::WORD_SCALAR],
+    ))
 }
 
 /// Local `(host, port)` for a TCP listener or connected TCP/TLS stream.
@@ -1242,7 +1263,11 @@ pub fn tcp_local_addr(heap: &mut Heap, stream: Value) -> Result<Value, IoErrorTa
         let gc = heap.intern(host);
         Value::from(gc.as_ptr() as *mut u8 as u64)
     };
-    Ok(alloc_tuple2(heap, [host_v, Value::from(port)], [common::WORD_POINTER, common::WORD_SCALAR]))
+    Ok(alloc_tuple2(
+        heap,
+        [host_v, Value::from(port)],
+        [common::WORD_POINTER, common::WORD_SCALAR],
+    ))
 }
 
 /// Enable / disable `TCP_NODELAY` on a TCP or TLS stream.
@@ -1287,11 +1312,9 @@ pub fn tcp_shutdown(heap: &mut Heap, stream: Value, how: i64) -> Result<(), IoEr
             .as_mut()
             .and_then(NativeHandle::as_tcp_mut)
             .ok_or(IoErrorTag::InvalidInput)?;
-        sock.shutdown(mode)
-            .map_err(|e| IoErrorTag::from_error(&e))
+        sock.shutdown(mode).map_err(|e| IoErrorTag::from_error(&e))
     })?
 }
-
 
 /// A host-made tuple of `a` and `b`, whose word kinds are `kinds`.
 fn alloc_tuple2(heap: &mut Heap, [a, b]: [Value; 2], kinds: [u8; 2]) -> Value {
@@ -1355,8 +1378,7 @@ pub fn udp_connect(heap: &mut Heap, host: &str, port: i64) -> Result<Value, IoEr
     let peer = parse_socket_addr(host, port)?;
     // Ephemeral local bind, then connect for a default peer.
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| IoErrorTag::from_error(&e))?;
-    sock.connect(peer)
-        .map_err(|e| IoErrorTag::from_error(&e))?;
+    sock.connect(peer).map_err(|e| IoErrorTag::from_error(&e))?;
     sock.set_nonblocking(true)
         .map_err(|e| IoErrorTag::from_error(&e))?;
     alloc_stream(heap, NativeHandle::Udp(sock), StreamKind::Udp)
@@ -1418,7 +1440,15 @@ pub fn udp_recv_from(heap: &mut Heap, stream: Value, buf: Value) -> Result<Value
             let gc = heap.intern(String::new());
             Value::from(gc.as_ptr() as *mut u8 as u64)
         };
-        return Ok(alloc_tuple3(heap, [Value::from(0_i64), host, Value::from(0_i64)], [common::WORD_SCALAR, common::WORD_POINTER, common::WORD_SCALAR]));
+        return Ok(alloc_tuple3(
+            heap,
+            [Value::from(0_i64), host, Value::from(0_i64)],
+            [
+                common::WORD_SCALAR,
+                common::WORD_POINTER,
+                common::WORD_SCALAR,
+            ],
+        ));
     }
     let mut tmp = vec![0u8; capacity];
 
@@ -1459,7 +1489,15 @@ pub fn udp_recv_from(heap: &mut Heap, stream: Value, buf: Value) -> Result<Value
         let gc = heap.intern(host_str);
         Value::from(gc.as_ptr() as *mut u8 as u64)
     };
-    Ok(alloc_tuple3(heap, [Value::from(n as i64), host, Value::from(peer.port() as i64)], [common::WORD_SCALAR, common::WORD_POINTER, common::WORD_SCALAR]))
+    Ok(alloc_tuple3(
+        heap,
+        [Value::from(n as i64), host, Value::from(peer.port() as i64)],
+        [
+            common::WORD_SCALAR,
+            common::WORD_POINTER,
+            common::WORD_SCALAR,
+        ],
+    ))
 }
 
 /// Block until a datagram arrives, then [`udp_recv_from`].
@@ -1544,7 +1582,10 @@ pub fn from_bytes(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_bytes
 /// [`crate::memory::SLICEABLE_MIN`] bytes is copied once into a shared buffer
 /// instead ([`StrData::sliceable`]): such a string (a file read) is the kind
 /// that gets sliced, and slices of a shared one are views.
-pub fn from_bytes_take(heap: &mut Heap, buf: Value) -> Result<Value, crate::str_bytes::StringErrorTag> {
+pub fn from_bytes_take(
+    heap: &mut Heap,
+    buf: Value,
+) -> Result<Value, crate::str_bytes::StringErrorTag> {
     use crate::str_bytes::StringErrorTag;
     let Some(mut arr_gc) = heap.array_at(buf.bits()) else {
         return Err(StringErrorTag::InvalidUtf8);
@@ -1643,11 +1684,7 @@ mod tests {
 
     fn array_bytes(heap: &Heap, v: Value) -> Vec<u8> {
         match heap.find_object_by_addr(v.bits()) {
-            Some(Object::Array(gc)) => gc
-                .as_ref()
-                .iter()
-                .map(|e| e.as_int() as u8)
-                .collect(),
+            Some(Object::Array(gc)) => gc.as_ref().iter().map(|e| e.as_int() as u8).collect(),
             _ => panic!("expected array"),
         }
     }
@@ -1823,7 +1860,13 @@ mod tests {
     #[test]
     fn from_bytes_take_moves_the_bytes_and_restores_them_on_an_error() {
         let mut heap = Heap::default();
-        let packed = |heap: &mut Heap, b: &[u8]| Value::from(heap.alloc(ObjArray::from_bytes(b.to_vec()), Object::Array).0.addr());
+        let packed = |heap: &mut Heap, b: &[u8]| {
+            Value::from(
+                heap.alloc(ObjArray::from_bytes(b.to_vec()), Object::Array)
+                    .0
+                    .addr(),
+            )
+        };
         let buf = packed(&mut heap, b"hello");
         let s = from_bytes_take(&mut heap, buf).expect("utf-8");
         assert_eq!(value_as_string(&heap, s).unwrap(), "hello");
@@ -2234,12 +2277,8 @@ mod tests {
     /// macOS loopback can lag a tick after `write_all` before poll sees POLLIN.
     fn wait_loopback_readable(heap: &mut Heap, stream: Value) {
         let handle = stream_wait_handle(heap, stream).expect("wait handle");
-        reactor_wait_fd(
-            handle,
-            Interest::Readable,
-            Some(Duration::from_millis(250)),
-        )
-        .expect("loopback write should become readable");
+        reactor_wait_fd(handle, Interest::Readable, Some(Duration::from_millis(250)))
+            .expect("loopback write should become readable");
     }
 
     #[test]

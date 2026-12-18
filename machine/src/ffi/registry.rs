@@ -91,15 +91,30 @@ impl HostCall {
             return Self::default();
         }
         let guarded = crate::host_natives::stream_first(n.name());
-        let func = if guarded { n.guarded_direct() } else { n.direct() };
+        let func = if guarded {
+            n.guarded_direct()
+        } else {
+            n.direct()
+        };
         let collect = n.name() == crate::gc_handles::GC_COLLECT_NATIVE;
         let on_machine = func.is_none()
             && !collect
             && matches!(
                 n.host_op(),
-                HostOp::Ordinary | HostOp::Task | HostOp::RegionEnter | HostOp::RegionExit | HostOp::RegisterFinalizer | HostOp::Restore
+                HostOp::Ordinary
+                    | HostOp::Task
+                    | HostOp::RegionEnter
+                    | HostOp::RegionExit
+                    | HostOp::RegisterFinalizer
+                    | HostOp::Restore
             );
-        Self { func, guarded, collect, on_machine, writes_words: true }
+        Self {
+            func,
+            guarded,
+            collect,
+            on_machine,
+            writes_words: true,
+        }
     }
 }
 
@@ -185,7 +200,11 @@ impl NativeFn for HostClosureFn {
 
     fn direct(&self) -> Option<crate::HostValueFn> {
         // A special host op runs in the runtime, never as a plain call.
-        if self.host_op == HostOp::Ordinary { self.direct } else { None }
+        if self.host_op == HostOp::Ordinary {
+            self.direct
+        } else {
+            None
+        }
     }
 
     fn invoke(&self, heap: &mut Heap, args: &[Value]) -> Result<Option<Value>, FfiError> {
@@ -233,7 +252,10 @@ impl Natives {
             }
             by_name.insert(name, Arc::clone(&native));
         }
-        let call = HostCall { writes_words: crate::native::host_writes_words(id as u64), ..HostCall::of(native.as_ref()) };
+        let call = HostCall {
+            writes_words: crate::native::host_writes_words(id as u64),
+            ..HostCall::of(native.as_ref())
+        };
         Arc::make_mut(&mut self.calls).push(call);
         Arc::make_mut(&mut self.direct).push(native.direct());
         Arc::make_mut(&mut self.by_id).push(native);
@@ -296,15 +318,25 @@ mod tests {
         let mut reg = Natives::new();
         let plain = reg.register(Arc::new(HostClosureFn::unary_i64("plain", |x| x)));
         let direct = reg.register(Arc::new(HostClosureFn::new_direct(sig.clone(), twice)));
-        let special = reg.register(Arc::new(HostClosureFn::new_direct(sig, twice).with_host_op(HostOp::Collect)));
+        let special = reg.register(Arc::new(
+            HostClosureFn::new_direct(sig, twice).with_host_op(HostOp::Collect),
+        ));
         assert!(reg.direct_by_id(plain).is_none());
-        assert!(reg.direct_by_id(special).is_none(), "a special host op never runs as a plain call");
+        assert!(
+            reg.direct_by_id(special).is_none(),
+            "a special host op never runs as a plain call"
+        );
         assert!(reg.direct_by_id(99).is_none());
         let mut heap = Heap::default();
         let args = [Value::from(21_i64)];
         let f = reg.direct_by_id(direct).expect("direct native");
         assert_eq!(f(&mut heap, &args).as_int(), 42);
-        let via_invoke = reg.get_by_id(direct).unwrap().invoke(&mut heap, &args).unwrap().unwrap();
+        let via_invoke = reg
+            .get_by_id(direct)
+            .unwrap()
+            .invoke(&mut heap, &args)
+            .unwrap()
+            .unwrap();
         assert_eq!(via_invoke.as_int(), 42);
     }
 
@@ -324,17 +356,24 @@ mod tests {
         let mut reg = Natives::new();
         reg.register(Arc::new(HostClosureFn::unary_i64("a", |x| x)));
         let worker = reg.clone_registry();
-        assert!(Arc::ptr_eq(&reg.by_id, &worker.by_id), "clone shares tables");
+        assert!(
+            Arc::ptr_eq(&reg.by_id, &worker.by_id),
+            "clone shares tables"
+        );
         reg.register(Arc::new(HostClosureFn::unary_i64("b", |x| x)));
-        assert_eq!(worker.len(), 1, "later registration does not leak into a clone");
+        assert_eq!(
+            worker.len(),
+            1,
+            "later registration does not leak into a clone"
+        );
         assert!(worker.get("b").is_none());
         assert_eq!(reg.len(), 2);
     }
 
     #[test]
     fn arity_range_accepts_min_through_max() {
-        let sig = FfiSignature::from_parts("packed_like", vec![FfiType::Int; 3], FfiType::Int)
-            .unwrap();
+        let sig =
+            FfiSignature::from_parts("packed_like", vec![FfiType::Int; 3], FfiType::Int).unwrap();
         let native = HostClosureFn::new_with_arity_range(sig, 2, 3, |_heap, args| {
             Ok(Some(Value::from(args.len() as i64)))
         });
@@ -358,9 +397,7 @@ mod tests {
                 .as_int(),
             3
         );
-        let err = native
-            .invoke(&mut heap, &[Value::from(1_i64)])
-            .unwrap_err();
+        let err = native.invoke(&mut heap, &[Value::from(1_i64)]).unwrap_err();
         assert!(matches!(
             err,
             FfiError::ArityMismatch {

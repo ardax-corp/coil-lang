@@ -9,7 +9,7 @@
 //! runtime then runs as a target without threads does (a spawned thread runs
 //! when it is joined, auto-par runs on the calling thread).
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -116,7 +116,11 @@ unsafe extern "C" fn run_host_job(arg: *mut c_void) {
 }
 
 /// Start `work` on a new thread: the host's, when it set a starter.
-pub(crate) fn spawn(name: &str, stack: usize, work: impl FnOnce() + Send + 'static) -> std::io::Result<Joiner> {
+pub(crate) fn spawn(
+    name: &str,
+    stack: usize,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<Joiner> {
     let Some(s) = STARTER.get() else {
         return std::thread::Builder::new()
             .name(name.to_string())
@@ -125,14 +129,20 @@ pub(crate) fn spawn(name: &str, stack: usize, work: impl FnOnce() + Send + 'stat
             .map(Joiner::Os);
     };
     let done = Arc::new(Done::default());
-    let arg = Box::into_raw(Box::new(HostJob { work: Box::new(work), done: Arc::clone(&done) })).cast::<c_void>();
+    let arg = Box::into_raw(Box::new(HostJob {
+        work: Box::new(work),
+        done: Arc::clone(&done),
+    }))
+    .cast::<c_void>();
     let cname = CString::new(name).unwrap_or_default();
     // SAFETY: the host's start function, as its setter promised.
     let rc = unsafe { (s.start)(run_host_job, arg, cname.as_ptr(), stack, s.user) };
     if rc != 0 {
         // SAFETY: the host did not take `arg`: it is still ours to free.
         drop(unsafe { Box::from_raw(arg.cast::<HostJob>()) });
-        return Err(std::io::Error::other(format!("the host could not start a thread ({rc})")));
+        return Err(std::io::Error::other(format!(
+            "the host could not start a thread ({rc})"
+        )));
     }
     Ok(Joiner::Host(done))
 }

@@ -83,7 +83,10 @@ fn seed_of(ix: &[Value]) -> u64 {
 /// Only bounded scalar facts cross the call. The host checks the table
 /// invariants and target width before allocating any backing storage.
 fn cap_for(n: usize, current: usize) -> usize {
-    assert!((n as u64) < MAX_CAP / 2, "map table: more than 2^31 entries");
+    assert!(
+        (n as u64) < MAX_CAP / 2,
+        "map table: more than 2^31 entries"
+    );
     let cap = planned_capacity(n, current);
     assert!(cap as u64 <= MAX_CAP);
     cap
@@ -109,7 +112,8 @@ pub(crate) fn planned_capacity(n: usize, current: usize) -> usize {
 pub fn table_cap(ix: &[Value]) -> Option<usize> {
     let mask = usize::try_from(ix.first()?.as_int()).ok()?;
     let cap = mask.checked_add(1)?;
-    (cap.is_power_of_two() && cap as u64 <= MAX_CAP && ix.len() >= HEADER.checked_add(cap)?).then_some(cap)
+    (cap.is_power_of_two() && cap as u64 <= MAX_CAP && ix.len() >= HEADER.checked_add(cap)?)
+        .then_some(cap)
 }
 
 fn arg(args: &[Value], i: usize) -> Value {
@@ -147,7 +151,10 @@ pub fn host_map_table(heap: &mut Heap, args: &[Value]) -> Value {
     // As `key_index::table`: no presize past 2^28 entries (wasm32).
     let n = arg(args, 0).as_int().clamp(0, 1 << 28) as usize;
     let words = fresh(cap_for(n, 0), n, crate::hash_seed::seed());
-    let (obj, _) = heap.alloc(ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR), Object::Array);
+    let (obj, _) = heap.alloc(
+        ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR),
+        Object::Array,
+    );
     Value::from(obj.addr())
 }
 
@@ -163,8 +170,13 @@ fn same_key(heap: &Heap, mode: i64, a: Value, b: Value) -> bool {
 
 /// Whether `a` and `b` are strings with the same contents.
 fn string_eq(heap: &Heap, a: Value, b: Value) -> bool {
-    match (heap.find_object_by_addr(a.bits()), heap.find_object_by_addr(b.bits())) {
-        (Some(Object::String(ga)), Some(Object::String(gb))) => ga.as_ref().data == gb.as_ref().data,
+    match (
+        heap.find_object_by_addr(a.bits()),
+        heap.find_object_by_addr(b.bits()),
+    ) {
+        (Some(Object::String(ga)), Some(Object::String(gb))) => {
+            ga.as_ref().data == gb.as_ref().data
+        }
         _ => false,
     }
 }
@@ -381,7 +393,9 @@ fn live_cell(ix: &[Value], cap: usize, s: i64) -> Option<usize> {
 /// `key_index::map_live(ix, s) -> bool`: whether slot `s` holds a key.
 pub fn host_map_live(heap: &mut Heap, args: &[Value]) -> Value {
     let live = array(heap, arg(args, 0)).is_some_and(|tg| {
-        tg.as_ref().words().is_some_and(|ix| table_cap(ix).is_some_and(|cap| live_cell(ix, cap, arg(args, 1).as_int()).is_some()))
+        tg.as_ref().words().is_some_and(|ix| {
+            table_cap(ix).is_some_and(|cap| live_cell(ix, cap, arg(args, 1).as_int()).is_some())
+        })
     });
     Value::from(live)
 }
@@ -509,18 +523,29 @@ impl PutPlan {
         Self(PLANS[usize::from(key) | usize::from(value) << 1 | usize::from(append) << 2])
     }
 
-    pub fn take_key(self) -> bool { self.0 & 1 != 0 }
-    pub fn take_value(self) -> bool { self.0 & 2 != 0 }
-    pub fn drop_value(self) -> bool { self.0 & 4 != 0 }
+    pub fn take_key(self) -> bool {
+        self.0 & 1 != 0
+    }
+    pub fn take_value(self) -> bool {
+        self.0 & 2 != 0
+    }
+    pub fn drop_value(self) -> bool {
+        self.0 & 4 != 0
+    }
 
-    pub fn probe(self) -> i64 { PUT_ROUTE_BASE + i64::from(self.0) }
+    pub fn probe(self) -> i64 {
+        PUT_ROUTE_BASE + i64::from(self.0)
+    }
 }
 
 pub const PUT_ROUTE_CHECK: bool = cfg!(feature = "map-put-route-check");
 pub const PUT_ROUTE_BASE: i64 = 1 << 34;
 
 fn may_own(gc: Gc<ObjArray>) -> bool {
-    matches!(gc.as_ref().elem_kind(), common::WORD_POINTER | common::WORD_UNKNOWN)
+    matches!(
+        gc.as_ref().elem_kind(),
+        common::WORD_POINTER | common::WORD_UNKNOWN
+    )
 }
 
 fn append_word(heap: &mut Heap, mut gc: Gc<ObjArray>, v: Value, acquire: bool) {
@@ -543,8 +568,17 @@ fn append_word(heap: &mut Heap, mut gc: Gc<ObjArray>, v: Value, acquire: bool) {
 pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
     let malformed = Value::from(-1i64);
     let m = arg(args, 0);
-    let (h, k, v, mode, replace) = (arg(args, 1).as_int(), arg(args, 2), arg(args, 3), arg(args, 4).as_int(), arg(args, 6).as_int() != 0);
-    if !matches!(mode, common::KEY_EQ_WORD | common::KEY_EQ_STRING | common::KEY_EQ_TAG) {
+    let (h, k, v, mode, replace) = (
+        arg(args, 1).as_int(),
+        arg(args, 2),
+        arg(args, 3),
+        arg(args, 4).as_int(),
+        arg(args, 6).as_int() != 0,
+    );
+    if !matches!(
+        mode,
+        common::KEY_EQ_WORD | common::KEY_EQ_STRING | common::KEY_EQ_TAG
+    ) {
         return malformed;
     }
     let Some([t, kv, vv]) = map_fields(heap, m) else {
@@ -561,7 +595,10 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
     }
     let (found, slots) = match (tg.as_ref().words(), kg.as_ref().words()) {
         (Some(ix), Some(keys)) => match table_cap(ix) {
-            Some(cap) => (find(heap, ix, cap, keys, h, k, mode), ix.len() - (HEADER + cap)),
+            Some(cap) => (
+                find(heap, ix, cap, keys, h, k, mode),
+                ix.len() - (HEADER + cap),
+            ),
             None => return malformed,
         },
         _ => return malformed,
@@ -593,7 +630,11 @@ pub fn host_map_put(heap: &mut Heap, args: &[Value]) -> Value {
     if kg.as_ref().len() != slots || vg.as_ref().len() != slots {
         return malformed;
     }
-    let (Some(mut tg), Some(kg), Some(vg)) = (unique_field(heap, m, 0), unique_field(heap, m, 1), unique_field(heap, m, 2)) else {
+    let (Some(mut tg), Some(kg), Some(vg)) = (
+        unique_field(heap, m, 0),
+        unique_field(heap, m, 1),
+        unique_field(heap, m, 2),
+    ) else {
         return malformed;
     };
     let Some((ix, cap)) = table_mut(&tg) else {

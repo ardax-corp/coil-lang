@@ -48,7 +48,9 @@ pub(crate) fn job_runner() -> Option<fn(Job)> {
 /// Run `job` (one [`runs_natively`] accepts) on the driver and store its
 /// result.
 fn run_native_job(job: Job) {
-    let mut rt = RUNTIMES.with(|p| p.borrow_mut().pop()).unwrap_or_else(Runtime::new);
+    let mut rt = RUNTIMES
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_else(Runtime::new);
     run_on(&mut rt, job);
     RUNTIMES.with(|p| {
         let mut pool = p.borrow_mut();
@@ -91,15 +93,24 @@ fn run_on(rt: &mut Runtime, job: Job) {
     // The print redirects of a job this thread runs while helping a join
     // are put back after it (as the runtime's job run does).
     let redirected = shared_print.is_some();
-    let prev_output = redirected.then(|| crate::io::set_output_redirect(None)).flatten();
-    let prev_shared_print = redirected.then(|| crate::io::set_shared_print_redirect(None)).flatten();
-    let prev_shared_stdout = redirected.then(|| crate::io::set_shared_stdout_redirect(None)).flatten();
-    let prev_shared_stderr = redirected.then(|| crate::io::set_shared_stderr_redirect(None)).flatten();
+    let prev_output = redirected
+        .then(|| crate::io::set_output_redirect(None))
+        .flatten();
+    let prev_shared_print = redirected
+        .then(|| crate::io::set_shared_print_redirect(None))
+        .flatten();
+    let prev_shared_stdout = redirected
+        .then(|| crate::io::set_shared_stdout_redirect(None))
+        .flatten();
+    let prev_shared_stderr = redirected
+        .then(|| crate::io::set_shared_stderr_redirect(None))
+        .flatten();
     let prev_captures = crate::io::take_captures();
     // A list of its own: a job of an earlier run must not find it.
     rt.speculative_out = crate::thread::SpeculativeOut::default();
     let outer_exit = crate::env::take_exit_request();
-    let outer_static_kinds = crate::collect::swap_static_word_kinds(Arc::clone(&program.static_word_kinds));
+    let outer_static_kinds =
+        crate::collect::swap_static_word_kinds(Arc::clone(&program.static_word_kinds));
     let mut panic_message = None;
     // The result left in the job's heap for the joiner to take over.
     let mut kept: Option<Value> = None;
@@ -107,9 +118,13 @@ fn run_on(rt: &mut Runtime, job: Job) {
         rt.natives = natives.clone_registry();
         // The job's own heap (#2908): values cross to and from it by
         // pointer (B2.3).
-        rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+        rt.heap
+            .owned_mut()
+            .set_class_word_kinds(Arc::clone(&program.class_word_kinds));
         rt.heap.owned_mut().set_memory(program.memory);
-        rt.heap.owned_mut().set_memory_options(program.memory_options);
+        rt.heap
+            .owned_mut()
+            .set_memory_options(program.memory_options);
         rt.heap.owned_mut().publish_for_threads();
         rt.live_threads = Arc::clone(&live_threads);
         rt.reactor = Arc::clone(&reactor);
@@ -125,7 +140,9 @@ fn run_on(rt: &mut Runtime, job: Job) {
         if let Some(buf) = &shared_print {
             rt.output = Some(Box::new(SharedPrintWriter(Arc::clone(buf))));
             if let Some(out) = rt.output.as_mut() {
-                crate::io::set_output_redirect(Some(out.as_mut() as *mut (dyn std::io::Write + Send)));
+                crate::io::set_output_redirect(Some(
+                    out.as_mut() as *mut (dyn std::io::Write + Send)
+                ));
             }
             crate::io::set_shared_print_redirect(Some(Arc::clone(buf)));
             rt.shared_stdout = shared_stdout.clone();
@@ -135,13 +152,21 @@ fn run_on(rt: &mut Runtime, job: Job) {
         }
         rt.program_strings = Arc::clone(&program.strings);
         rt.program_string_cache.clear();
-        rt.program_string_cache.resize(program.strings.len(), Value::default());
+        rt.program_string_cache
+            .resize(program.strings.len(), Value::default());
         let native = native.expect("runs_natively checked the native code");
         rt.heap.owned_mut().set_strategy(&native);
-        rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
+        rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(
+            &native,
+        ))));
         // A job reads the spawner's statics, as on the runtime.
         rt.statics = vec![Value::default(); program.static_slot_count as usize];
-        for (i, arg) in statics.into_iter().flatten().enumerate().take(rt.statics.len()) {
+        for (i, arg) in statics
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .take(rt.statics.len())
+        {
             if let Some(arg) = arg {
                 crate::thread::install_worker_static(rt.heap.get_mut(), &mut rt.statics[i], arg);
             }
@@ -172,7 +197,14 @@ fn run_on(rt: &mut Runtime, job: Job) {
                 let hits = d.rt.take_probes();
                 let steps = (d.rt.steps_charged(), d.rt.step_budget_hit);
                 d.rt.set_step_budget(None);
-                let out = crate::reactor::finish_test(d.panicked(), ret, d.rt.heap.get(), test, hits, steps);
+                let out = crate::reactor::finish_test(
+                    d.panicked(),
+                    ret,
+                    d.rt.heap.get(),
+                    test,
+                    hits,
+                    steps,
+                );
                 // The case's result (a test body's `Result`) is the job's
                 // to release once it is read (reference counts).
                 if let Some(v) = ret.filter(|_| !d.panicked()) {
@@ -180,8 +212,11 @@ fn run_on(rt: &mut Runtime, job: Job) {
                 }
                 return Ok(out);
             }
-            let child_args = crate::thread::WorkerArgs::decode(d.rt.heap.get_mut(), args, speculative)?;
-            let ret = d.call(entry as usize, child_args.values()).map_or_else(Value::default, |(lo, _)| Value::from(lo));
+            let child_args =
+                crate::thread::WorkerArgs::decode(d.rt.heap.get_mut(), args, speculative)?;
+            let ret = d
+                .call(entry as usize, child_args.values())
+                .map_or_else(Value::default, |(lo, _)| Value::from(lo));
             // Release the job's counts after the call and all unwind pads,
             // including on the language panic path.
             child_args.release(d.rt.heap.get_mut());
@@ -260,7 +295,9 @@ fn adopt_candidate(heap: &Heap, ret: Value) -> bool {
         && heap.xlive() == 0
         && !crate::thread::is_immediate_value(heap, ret)
         && heap.owns_slot(ret.bits())
-        && heap.find_object_by_addr(ret.bits()).is_some_and(|o| !o.is_xheap())
+        && heap
+            .find_object_by_addr(ret.bits())
+            .is_some_and(|o| !o.is_xheap())
 }
 
 /// The result of a done job whose heap is `done`: the heap itself, taken
@@ -272,7 +309,9 @@ fn hand_over(done: Option<Heap>, ret: Value) -> Result<PortableValue, ThreadErro
     };
     done.promote_young();
     if done.adoptable() {
-        return Ok(PortableValue::Adopted(crate::thread::Adoption::new(ret, done)));
+        return Ok(PortableValue::Adopted(crate::thread::Adoption::new(
+            ret, done,
+        )));
     }
     let out = crate::thread::value_to_portable(&done, ret);
     done.rc_drop(ret);

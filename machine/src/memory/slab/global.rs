@@ -2,7 +2,8 @@ use super::{CHUNK, Chunk, DIR_LEN, DirLeafPair, HeapId, Layout, MAX_HEAPS, PageM
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
-static ROOT: [AtomicPtr<DirLeafPair>; DIR_LEN] = [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_LEN];
+static ROOT: [AtomicPtr<DirLeafPair>; DIR_LEN] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_LEN];
 /// Set once any heap publishes, so a program that never shares pays one
 /// load on a lookup miss.
 static ANY: AtomicBool = AtomicBool::new(false);
@@ -12,7 +13,8 @@ static IDS: Mutex<[bool; MAX_HEAPS]> = Mutex::new([false; MAX_HEAPS]);
 /// for the owning heap to free ([`super::remote_free`]). The lists
 /// allocate their first page on the first handover.
 static REMOTE_DUE: [AtomicBool; MAX_HEAPS] = [const { AtomicBool::new(false) }; MAX_HEAPS];
-static REMOTE_LIST: [Mutex<super::WordQueue>; MAX_HEAPS] = [const { Mutex::new(super::WordQueue::new()) }; MAX_HEAPS];
+static REMOTE_LIST: [Mutex<super::WordQueue>; MAX_HEAPS] =
+    [const { Mutex::new(super::WordQueue::new()) }; MAX_HEAPS];
 
 pub(super) fn remote_list(id: HeapId) -> &'static Mutex<super::WordQueue> {
     &REMOTE_LIST[id as usize]
@@ -26,7 +28,10 @@ pub(super) struct Span {
     pub(super) lo: AtomicU64,
     pub(super) hi: AtomicU64,
 }
-pub(super) static SPAN: Span = Span { lo: AtomicU64::new(u64::MAX), hi: AtomicU64::new(0) };
+pub(super) static SPAN: Span = Span {
+    lo: AtomicU64::new(u64::MAX),
+    hi: AtomicU64::new(0),
+};
 
 /// A chunk entry's address bits; the heap id sits above them.
 const PTR_BITS: u32 = 48;
@@ -34,7 +39,9 @@ const PTR_MASK: u64 = (1 << PTR_BITS) - 1;
 
 pub(super) fn alloc_id(hook: Option<super::SlabFn>) -> HeapId {
     let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
-    let reserve = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::heap_id));
+    let reserve = hook.unwrap_or(crate::native::SlabFn::Native(
+        crate::native::bootstrap::heap_id,
+    ));
     // SAFETY: the id lock covers all 4096 bytes, and the hook
     // sets only a previously unused id to true.
     let id = unsafe { reserve.call(std::ptr::null(), ids.as_mut_ptr() as u64, 0) };
@@ -48,13 +55,18 @@ pub(super) fn free_id(id: HeapId, hook: Option<super::SlabFn>) {
     *remote_list(id).lock().unwrap_or_else(|e| e.into_inner()) = super::WordQueue::new();
     REMOTE_DUE[id as usize].store(false, Ordering::Release);
     let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
-    let release = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::heap_id));
+    let release = hook.unwrap_or(crate::native::SlabFn::Native(
+        crate::native::bootstrap::heap_id,
+    ));
     // SAFETY: release a valid reserved id under the same lock.
     unsafe { release.call(std::ptr::null(), ids.as_mut_ptr() as u64, u64::from(id)) };
 }
 
 pub(super) fn remote_push(id: HeapId, addr: u64) {
-    remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).push(addr);
+    remote_list(id)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(addr);
     REMOTE_DUE[id as usize].store(true, Ordering::Release);
     if ORPHANED[id as usize].load(Ordering::Acquire) {
         ORPHAN_DUE.store(true, Ordering::Release);
@@ -103,7 +115,10 @@ pub(super) fn remote_due(id: HeapId) -> bool {
 
 pub(super) fn remote_take(id: HeapId) -> Vec<u64> {
     REMOTE_DUE[id as usize].store(false, Ordering::Release);
-    remote_list(id).lock().unwrap_or_else(|e| e.into_inner()).take()
+    remote_list(id)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }
 
 fn split(addr: u64) -> Option<(usize, usize)> {
@@ -124,7 +139,12 @@ fn leaf(hi: usize, create: bool) -> *mut DirLeafPair {
     if fresh.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
-    match slot.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+    match slot.compare_exchange(
+        std::ptr::null_mut(),
+        fresh,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
         Ok(_) => fresh,
         Err(won) => {
             unsafe { std::alloc::dealloc(fresh.cast(), layout) };
@@ -136,22 +156,33 @@ fn leaf(hi: usize, create: bool) -> *mut DirLeafPair {
 /// The buckets a chunk at `start` covers (one or two).
 fn buckets(start: u64) -> impl Iterator<Item = (usize, usize)> {
     let first = start & !0xffff;
-    (0..2u64).map(move |k| first + (k << 16)).filter(move |&b| b < start + CHUNK as u64).filter_map(split)
+    (0..2u64)
+        .map(move |k| first + (k << 16))
+        .filter(move |&b| b < start + CHUNK as u64)
+        .filter_map(split)
 }
 
 pub(super) fn insert(id: HeapId, chunk: &Chunk, hook: Option<super::SlabFn>) {
     let start = chunk.ptr as u64;
     let entry = std::ptr::from_ref(chunk) as u64;
-    assert!(entry <= PTR_MASK, "a chunk entry above the directory's address bits");
+    assert!(
+        entry <= PTR_MASK,
+        "a chunk entry above the directory's address bits"
+    );
     let word = (u64::from(id) << PTR_BITS) | entry;
     for (hi, lo) in buckets(start) {
         let leaf = leaf(hi, true);
         // SAFETY: leaves are never freed.
         let pair = unsafe { &(*leaf)[lo] };
-        let publish = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::publish));
+        let publish = hook.unwrap_or(crate::native::SlabFn::Native(
+            crate::native::bootstrap::publish,
+        ));
         // SAFETY: both entries are atomic and live permanently.
         let placed = unsafe { publish.call(std::ptr::null(), pair.as_ptr() as u64, word) != 0 };
-        assert!(placed, "more than two published chunks in one 64 KiB bucket");
+        assert!(
+            placed,
+            "more than two published chunks in one 64 KiB bucket"
+        );
     }
     SPAN.lo.fetch_min(start, Ordering::AcqRel);
     SPAN.hi.fetch_max(start + CHUNK as u64, Ordering::AcqRel);
@@ -166,7 +197,9 @@ pub(super) fn remove(chunk: &Chunk, hook: Option<super::SlabFn>) {
             continue;
         }
         let pair = unsafe { &(*leaf)[lo] };
-        let remove = hook.unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::publish));
+        let remove = hook.unwrap_or(crate::native::SlabFn::Native(
+            crate::native::bootstrap::publish,
+        ));
         // SAFETY: the untagged pointer removes only the matching entry.
         unsafe { remove.call(std::ptr::null(), pair.as_ptr() as u64, entry) };
     }
@@ -174,7 +207,9 @@ pub(super) fn remove(chunk: &Chunk, hook: Option<super::SlabFn>) {
 
 #[inline]
 pub(super) fn may_contain(addr: u64) -> bool {
-    ANY.load(Ordering::Acquire) && addr >= SPAN.lo.load(Ordering::Acquire) && addr < SPAN.hi.load(Ordering::Acquire)
+    ANY.load(Ordering::Acquire)
+        && addr >= SPAN.lo.load(Ordering::Acquire)
+        && addr < SPAN.hi.load(Ordering::Acquire)
 }
 
 /// The id of the published heap with an object slot at `addr`.
@@ -197,7 +232,8 @@ pub(super) fn owner_of_slot(addr: u64) -> Option<HeapId> {
         // (see the module note).
         let c = unsafe { &*((w & PTR_MASK) as *const Chunk) };
         let start = c.ptr as u64;
-        (addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start)).then_some((w >> PTR_BITS) as HeapId)
+        (addr >= start && addr < start + CHUNK as u64 && slot_at(&c.meta, addr - start))
+            .then_some((w >> PTR_BITS) as HeapId)
     })
 }
 

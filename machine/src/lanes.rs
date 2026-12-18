@@ -7,7 +7,11 @@ use common::{LaneOp, LaneWord, Value};
 use crate::{Heap, ObjArray, Object};
 
 /// 8 word lanes of `arr` from `index` into `reg`; `false` past either end.
-pub(crate) fn vload_lanes(arr: &ObjArray, reg: &mut [u64; common::simd::LANES], index: i64) -> bool {
+pub(crate) fn vload_lanes(
+    arr: &ObjArray,
+    reg: &mut [u64; common::simd::LANES],
+    index: i64,
+) -> bool {
     let n = common::simd::LANES;
     if index < 0 || (index as usize).saturating_add(n) > arr.len() {
         return false;
@@ -37,8 +41,15 @@ pub(crate) fn vload_lanes(arr: &ObjArray, reg: &mut [u64; common::simd::LANES], 
 
 /// 8 lanes of `bytes` (a `string`'s) from `index` into `reg`, each byte as
 /// an int lane; `false` past either end.
-pub(crate) fn vload_byte_lanes(bytes: &[u8], reg: &mut [u64; common::simd::LANES], index: i64) -> bool {
-    let Some(src) = usize::try_from(index).ok().and_then(|b| bytes.get(b..b.checked_add(common::simd::LANES)?)) else {
+pub(crate) fn vload_byte_lanes(
+    bytes: &[u8],
+    reg: &mut [u64; common::simd::LANES],
+    index: i64,
+) -> bool {
+    let Some(src) = usize::try_from(index)
+        .ok()
+        .and_then(|b| bytes.get(b..b.checked_add(common::simd::LANES)?))
+    else {
         return false;
     };
     for (lane, &b) in reg.iter_mut().zip(src) {
@@ -58,7 +69,11 @@ pub(crate) fn vloop_source_len(obj: Option<Object>) -> Option<usize> {
 
 /// 64 byte lanes of the `string` or byte array `obj` from `index` into
 /// `reg`; `false` past either end (the compiler guards the range first).
-pub(crate) fn vload_bytes_into(obj: Option<Object>, reg: &mut [u64; common::simd::LANES], index: i64) -> bool {
+pub(crate) fn vload_bytes_into(
+    obj: Option<Object>,
+    reg: &mut [u64; common::simd::LANES],
+    index: i64,
+) -> bool {
     let n = common::simd::BYTE_LANES;
     let Ok(base) = usize::try_from(index) else {
         return false;
@@ -66,7 +81,13 @@ pub(crate) fn vload_bytes_into(obj: Option<Object>, reg: &mut [u64; common::simd
     let lanes = crate::simd::as_bytes_mut(reg);
     match obj {
         Some(Object::String(gc)) => {
-            let Some(src) = gc.as_ref().data.as_str().as_bytes().get(base..base.saturating_add(n)) else {
+            let Some(src) = gc
+                .as_ref()
+                .data
+                .as_str()
+                .as_bytes()
+                .get(base..base.saturating_add(n))
+            else {
                 return false;
             };
             lanes.copy_from_slice(src);
@@ -92,7 +113,11 @@ pub(crate) fn vload_bytes_into(obj: Option<Object>, reg: &mut [u64; common::simd
 }
 
 /// The 8 lanes of `src` into `arr` from `index`; `false` past either end.
-pub(crate) fn vstore_lanes(arr: &mut ObjArray, src: &[u64; common::simd::LANES], index: i64) -> bool {
+pub(crate) fn vstore_lanes(
+    arr: &mut ObjArray,
+    src: &[u64; common::simd::LANES],
+    index: i64,
+) -> bool {
     let n = common::simd::LANES;
     if index < 0 || (index as usize).saturating_add(n) > arr.len() {
         return false;
@@ -120,7 +145,16 @@ pub(crate) fn vpush_lanes(arr: &mut ObjArray, src: &[u64; common::simd::LANES]) 
 /// lane ran, or with `stop` the first lane that would trap
 /// (`common::simd::VECTOR_LOOP_STOP`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lanes_on_frame(heap: &mut Heap, scan: bool, stop: bool, flags: u8, body: &[LaneWord], slots: &mut [u64], from: i64, bound: i64) -> Result<i64, &'static str> {
+pub(crate) fn lanes_on_frame(
+    heap: &mut Heap,
+    scan: bool,
+    stop: bool,
+    flags: u8,
+    body: &[LaneWord],
+    slots: &mut [u64],
+    from: i64,
+    bound: i64,
+) -> Result<i64, &'static str> {
     thread_local! {
         static VREGS: std::cell::RefCell<[[u64; common::simd::LANES]; common::simd::NREGS]> =
             const { std::cell::RefCell::new([[0; common::simd::LANES]; common::simd::NREGS]) };
@@ -129,10 +163,23 @@ pub(crate) fn lanes_on_frame(heap: &mut Heap, scan: bool, stop: bool, flags: u8,
         // A scan only reads its frame, so it reads the words in place (a
         // `Value` is one word): a hit-dense scan comes back here once per hit.
         // SAFETY: `Value` is `repr(transparent)` over `u64`.
-        let frame: &[Value] = unsafe { std::slice::from_raw_parts(slots.as_ptr().cast::<Value>(), slots.len()) };
+        let frame: &[Value] =
+            unsafe { std::slice::from_raw_parts(slots.as_ptr().cast::<Value>(), slots.len()) };
         let inclusive = flags & common::simd::SCAN_INCLUSIVE != 0;
         let backward = flags & common::simd::SCAN_BACKWARD != 0;
-        return VREGS.with(|r| vscan(heap, frame, 0, &mut r.borrow_mut(), body, from, bound, inclusive, backward));
+        return VREGS.with(|r| {
+            vscan(
+                heap,
+                frame,
+                0,
+                &mut r.borrow_mut(),
+                body,
+                from,
+                bound,
+                inclusive,
+                backward,
+            )
+        });
     }
     // The frame as values: on the stack for the usual small frame.
     const SMALL: usize = 64;
@@ -150,7 +197,18 @@ pub(crate) fn lanes_on_frame(heap: &mut Heap, scan: bool, stop: bool, flags: u8,
     };
     let out = VREGS.with(|r| {
         let pos = flags & common::simd::LOOP_POS != 0;
-        vloop(heap, &mut frame[..], 0, &mut r.borrow_mut(), body, usize::from(pos), from, bound, pos, stop)
+        vloop(
+            heap,
+            &mut frame[..],
+            0,
+            &mut r.borrow_mut(),
+            body,
+            usize::from(pos),
+            from,
+            bound,
+            pos,
+            stop,
+        )
     });
     for (w, v) in slots.iter_mut().zip(frame.iter()) {
         *w = v.bits();
@@ -160,20 +218,56 @@ pub(crate) fn lanes_on_frame(heap: &mut Heap, scan: bool, stop: bool, flags: u8,
 
 /// The operand words lane code reads and writes, at `sp + slot`: the runtime's
 /// stack, or the frame native code passes (`coil_native_vector`).
-pub(crate) trait LaneSlots: std::ops::Index<usize, Output = Value> + std::ops::IndexMut<usize> {}
-impl<T: std::ops::Index<usize, Output = Value> + std::ops::IndexMut<usize> + ?Sized> LaneSlots for T {}
+pub(crate) trait LaneSlots:
+    std::ops::Index<usize, Output = Value> + std::ops::IndexMut<usize>
+{
+}
+impl<T: std::ops::Index<usize, Output = Value> + std::ops::IndexMut<usize> + ?Sized> LaneSlots
+    for T
+{
+}
 
 /// A decoded `VLoop` body word.
 #[derive(Clone, Copy)]
 pub(crate) enum VloopOp {
-    Load { reg: usize, obj: Option<Object>, off: i64 },
-    Store { reg: usize, obj: Option<Object>, off: i64 },
+    Load {
+        reg: usize,
+        obj: Option<Object>,
+        off: i64,
+    },
+    Store {
+        reg: usize,
+        obj: Option<Object>,
+        off: i64,
+    },
     /// Append the lanes ([`common::simd::STORE_PUSH`]).
-    Push { reg: usize, obj: Option<Object> },
-    Bin { kind: u8, dest: usize, a: usize, b: usize },
-    Sel { dest: usize, a: usize, b: usize },
-    Fma { ty: u8, dest: usize, a: usize, b: usize },
-    Reduce { ty: u8, slot: usize, src: usize, fold: u8 },
+    Push {
+        reg: usize,
+        obj: Option<Object>,
+    },
+    Bin {
+        kind: u8,
+        dest: usize,
+        a: usize,
+        b: usize,
+    },
+    Sel {
+        dest: usize,
+        a: usize,
+        b: usize,
+    },
+    Fma {
+        ty: u8,
+        dest: usize,
+        a: usize,
+        b: usize,
+    },
+    Reduce {
+        ty: u8,
+        slot: usize,
+        src: usize,
+        fold: u8,
+    },
 }
 
 /// `VLoop` (see [`LaneOp::VLoop`]): the body over lanes `p ..= p + 7`
@@ -204,8 +298,22 @@ pub(crate) fn vloop<S: LaneSlots + ?Sized>(
     thread_local! {
         static SCRATCH: std::cell::RefCell<Option<Box<VloopScratch>>> = const { std::cell::RefCell::new(None) };
     }
-    let mut scratch = SCRATCH.with(|s| s.borrow_mut().take()).unwrap_or_else(|| Box::new(VloopScratch::new()));
-    let ran = vloop_run(heap, stack, sp, regs, body, dest, from, to, pos, &mut scratch).and_then(|end| match end {
+    let mut scratch = SCRATCH
+        .with(|s| s.borrow_mut().take())
+        .unwrap_or_else(|| Box::new(VloopScratch::new()));
+    let ran = vloop_run(
+        heap,
+        stack,
+        sp,
+        regs,
+        body,
+        dest,
+        from,
+        to,
+        pos,
+        &mut scratch,
+    )
+    .and_then(|end| match end {
         None => Ok(to),
         Some((lane, _)) if stop => Ok(lane),
         Some((_, msg)) => Err(msg),
@@ -234,7 +342,13 @@ pub(crate) struct VloopScratch {
 
 impl VloopScratch {
     fn new() -> Self {
-        Self { ops: Vec::new(), pushed: Vec::new(), pending: Vec::new(), saved: Vec::new(), wide: VloopWide::new() }
+        Self {
+            ops: Vec::new(),
+            pushed: Vec::new(),
+            pending: Vec::new(),
+            saved: Vec::new(),
+            wide: VloopWide::new(),
+        }
     }
 }
 
@@ -282,7 +396,13 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
             _ => Err(OOB),
         }
     };
-    let VloopScratch { ops, pushed, pending, saved, wide } = scratch;
+    let VloopScratch {
+        ops,
+        pushed,
+        pending,
+        saved,
+        wide,
+    } = scratch;
     ops.clear();
     for word in body {
         let (kind, d, a, b) = word.abc();
@@ -305,10 +425,27 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
                 span(obj, off)?;
                 Op::Store { reg: d, obj, off }
             }
-            LaneOp::VBin if kind == simd::SELECT && a < simd::NREGS && b < simd::NREGS => Op::Sel { dest: d, a, b },
-            LaneOp::VBin if !simd::is_byte_kind(kind) => Op::Bin { kind, dest: d, a, b },
-            LaneOp::VFma if a < simd::NREGS && b < simd::NREGS => Op::Fma { ty: kind, dest: d, a, b },
-            LaneOp::VReduce if a < simd::NREGS => Op::Reduce { ty: kind, slot: d, src: a, fold: b as u8 },
+            LaneOp::VBin if kind == simd::SELECT && a < simd::NREGS && b < simd::NREGS => {
+                Op::Sel { dest: d, a, b }
+            }
+            LaneOp::VBin if !simd::is_byte_kind(kind) => Op::Bin {
+                kind,
+                dest: d,
+                a,
+                b,
+            },
+            LaneOp::VFma if a < simd::NREGS && b < simd::NREGS => Op::Fma {
+                ty: kind,
+                dest: d,
+                a,
+                b,
+            },
+            LaneOp::VReduce if a < simd::NREGS => Op::Reduce {
+                ty: kind,
+                slot: d,
+                src: a,
+                fold: b as u8,
+            },
             _ => return Err(BAD),
         });
     }
@@ -321,7 +458,12 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
     // A body of lane-wise words (no fold, no fma) runs up to 64 lanes per
     // dispatch of each word. A wide block that traps stores nothing and
     // runs again 8 lanes at a time below, which finds the trapping lane.
-    let wide_ok = ops.iter().all(|op| matches!(op, Op::Load { .. } | Op::Store { .. } | Op::Push { .. } | Op::Bin { .. } | Op::Sel { .. }));
+    let wide_ok = ops.iter().all(|op| {
+        matches!(
+            op,
+            Op::Load { .. } | Op::Store { .. } | Op::Push { .. } | Op::Bin { .. } | Op::Sel { .. }
+        )
+    });
     let mut narrow_until = from;
     let mut p = from;
     while p < to {
@@ -329,7 +471,9 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
         // below zero to above it, #2522), its unsigned difference does.
         let left = to.abs_diff(p);
         if wide_ok && p >= narrow_until {
-            let n = usize::try_from(left).unwrap_or(usize::MAX).min(crate::simd::WIDE);
+            let n = usize::try_from(left)
+                .unwrap_or(usize::MAX)
+                .min(crate::simd::WIDE);
             if pos {
                 stack[sp + dest] = Value::from(p);
             }
@@ -366,13 +510,25 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
         let mut trapped = false;
         for op in ops.iter() {
             match *op {
-                Op::Load { reg, obj: Some(Object::Array(gc)), off } => {
+                Op::Load {
+                    reg,
+                    obj: Some(Object::Array(gc)),
+                    off,
+                } => {
                     if !vload_lanes(gc.as_ref(), &mut regs[reg], p + off) {
                         return Err(OOB);
                     }
                 }
-                Op::Load { reg, obj: Some(Object::String(gc)), off } => {
-                    if !vload_byte_lanes(gc.as_ref().data.as_str().as_bytes(), &mut regs[reg], p + off) {
+                Op::Load {
+                    reg,
+                    obj: Some(Object::String(gc)),
+                    off,
+                } => {
+                    if !vload_byte_lanes(
+                        gc.as_ref().data.as_str().as_bytes(),
+                        &mut regs[reg],
+                        p + off,
+                    ) {
                         return Err(OOB);
                     }
                 }
@@ -386,23 +542,30 @@ pub(crate) fn vloop_run<S: LaneSlots + ?Sized>(
                         break;
                     }
                 },
-                Op::Sel { dest, a, b } => regs[dest] = crate::simd::eval_select(&regs[dest], &regs[a], &regs[b]),
-                Op::Fma { ty, dest, a, b } => match crate::simd::eval_vfma(ty, &regs[a], &regs[b], &regs[dest]) {
-                    Ok(out) => regs[dest] = out,
-                    Err(_) => {
-                        trapped = true;
-                        break;
-                    }
-                },
-                Op::Reduce { ty, slot, src, fold } => {
-                    match crate::simd::eval_vreduce(ty, stack[sp + slot], &regs[src], fold) {
-                        Ok(v) => stack[sp + slot] = v,
+                Op::Sel { dest, a, b } => {
+                    regs[dest] = crate::simd::eval_select(&regs[dest], &regs[a], &regs[b])
+                }
+                Op::Fma { ty, dest, a, b } => {
+                    match crate::simd::eval_vfma(ty, &regs[a], &regs[b], &regs[dest]) {
+                        Ok(out) => regs[dest] = out,
                         Err(_) => {
                             trapped = true;
                             break;
                         }
                     }
                 }
+                Op::Reduce {
+                    ty,
+                    slot,
+                    src,
+                    fold,
+                } => match crate::simd::eval_vreduce(ty, stack[sp + slot], &regs[src], fold) {
+                    Ok(v) => stack[sp + slot] = v,
+                    Err(_) => {
+                        trapped = true;
+                        break;
+                    }
+                },
             }
         }
         if trapped {
@@ -459,7 +622,14 @@ impl VloopWide {
     /// The lane-wise body `ops` over lanes `p .. p + n` (`n` a multiple of
     /// 8; every load in range, checked by the caller); `Ok(false)` on a
     /// trap, with nothing stored.
-    fn run<S: LaneSlots + ?Sized>(&mut self, stack: &S, sp: usize, ops: &[VloopOp], p: i64, n: usize) -> Result<bool, &'static str> {
+    fn run<S: LaneSlots + ?Sized>(
+        &mut self,
+        stack: &S,
+        sp: usize,
+        ops: &[VloopOp],
+        p: i64,
+        n: usize,
+    ) -> Result<bool, &'static str> {
         use common::simd;
         const OOB: &str = "VLoop out of bounds";
         const WIDE: usize = crate::simd::WIDE;
@@ -479,18 +649,34 @@ impl VloopWide {
                                 return Err(OOB);
                             }
                             if let Some(src) = arr.bytes() {
-                                out.iter_mut().zip(&src[base..base + n]).for_each(|(o, &b)| *o = u64::from(b));
+                                out.iter_mut()
+                                    .zip(&src[base..base + n])
+                                    .for_each(|(o, &b)| *o = u64::from(b));
                             } else if let Some(src) = arr.words() {
-                                out.iter_mut().zip(&src[base..base + n]).for_each(|(o, w)| *o = w.bits());
+                                out.iter_mut()
+                                    .zip(&src[base..base + n])
+                                    .for_each(|(o, w)| *o = w.bits());
                             } else if let Some(src) = arr.singles() {
-                                out.iter_mut().zip(&src[base..base + n]).for_each(|(o, &x)| *o = f64::from(x).to_bits());
+                                out.iter_mut()
+                                    .zip(&src[base..base + n])
+                                    .for_each(|(o, &x)| *o = f64::from(x).to_bits());
                             } else {
-                                out.iter_mut().zip(arr.iter().skip(base)).for_each(|(o, w)| *o = w.bits());
+                                out.iter_mut()
+                                    .zip(arr.iter().skip(base))
+                                    .for_each(|(o, w)| *o = w.bits());
                             }
                         }
                         Some(Object::String(gc)) => {
-                            let src = gc.as_ref().data.as_str().as_bytes().get(base..base + n).ok_or(OOB)?;
-                            out.iter_mut().zip(src).for_each(|(o, &b)| *o = u64::from(b));
+                            let src = gc
+                                .as_ref()
+                                .data
+                                .as_str()
+                                .as_bytes()
+                                .get(base..base + n)
+                                .ok_or(OOB)?;
+                            out.iter_mut()
+                                .zip(src)
+                                .for_each(|(o, &b)| *o = u64::from(b));
                         }
                         _ => return Err(OOB),
                     }
@@ -505,7 +691,11 @@ impl VloopWide {
                 }
                 VloopOp::Bin { kind, dest, a, b } => {
                     let splat = matches!(kind, simd::SPLAT_I64 | simd::SPLAT_F64);
-                    let scalar = if splat { stack[sp + a] } else { Value::from(0i64) };
+                    let scalar = if splat {
+                        stack[sp + a]
+                    } else {
+                        Value::from(0i64)
+                    };
                     let out = &mut self.out;
                     const Z: [u64; WIDE] = [0; WIDE];
                     let z = &Z;
@@ -520,12 +710,17 @@ impl VloopWide {
                 }
                 VloopOp::Sel { dest, a, b } => {
                     let out = &mut self.out;
-                    for (o, (&m, (&x, &y))) in out[..n].iter_mut().zip(regs[dest].iter().zip(regs[a].iter().zip(&regs[b]))) {
+                    for (o, (&m, (&x, &y))) in out[..n]
+                        .iter_mut()
+                        .zip(regs[dest].iter().zip(regs[a].iter().zip(&regs[b])))
+                    {
                         *o = if m != 0 { x } else { y };
                     }
                     regs[dest][..n].copy_from_slice(&out[..n]);
                 }
-                VloopOp::Fma { .. } | VloopOp::Reduce { .. } => return Err("VLoop: malformed body"),
+                VloopOp::Fma { .. } | VloopOp::Reduce { .. } => {
+                    return Err("VLoop: malformed body");
+                }
             }
         }
         Ok(true)
@@ -608,7 +803,13 @@ pub(crate) fn vloop_short_block<S: LaneSlots + ?Sized>(
                         }
                     }
                     Some(Object::String(gc)) => {
-                        let src = gc.as_ref().data.as_str().as_bytes().get(base..base + m).ok_or(OOB)?;
+                        let src = gc
+                            .as_ref()
+                            .data
+                            .as_str()
+                            .as_bytes()
+                            .get(base..base + m)
+                            .ok_or(OOB)?;
                         for (o, &b) in out.iter_mut().zip(src) {
                             *o = u64::from(b);
                         }
@@ -628,19 +829,32 @@ pub(crate) fn vloop_short_block<S: LaneSlots + ?Sized>(
                     break;
                 }
             },
-            VloopOp::Sel { dest, a, b } => regs[dest] = crate::simd::eval_select(&regs[dest], &regs[a], &regs[b]),
-            VloopOp::Fma { ty, dest, a, b } => match crate::simd::eval_vfma(ty, &regs[a], &regs[b], &regs[dest]) {
-                Ok(out) => regs[dest] = out,
-                Err(_) => {
-                    trapped = true;
-                    break;
+            VloopOp::Sel { dest, a, b } => {
+                regs[dest] = crate::simd::eval_select(&regs[dest], &regs[a], &regs[b])
+            }
+            VloopOp::Fma { ty, dest, a, b } => {
+                match crate::simd::eval_vfma(ty, &regs[a], &regs[b], &regs[dest]) {
+                    Ok(out) => regs[dest] = out,
+                    Err(_) => {
+                        trapped = true;
+                        break;
+                    }
                 }
-            },
-            VloopOp::Reduce { ty, slot, src, fold } => {
+            }
+            VloopOp::Reduce {
+                ty,
+                slot,
+                src,
+                fold,
+            } => {
                 let mut lanes = regs[src];
                 // min / max keep a repeated lane; the other folds take
                 // their identity there.
-                let pad = if fold >= simd::REDUCE_TAKE { lanes[m - 1] } else { fold_identity(ty, fold) };
+                let pad = if fold >= simd::REDUCE_TAKE {
+                    lanes[m - 1]
+                } else {
+                    fold_identity(ty, fold)
+                };
                 lanes[m..].fill(pad);
                 saved.push((slot, stack[sp + slot]));
                 match crate::simd::eval_vreduce(ty, stack[sp + slot], &lanes, fold) {
@@ -697,7 +911,11 @@ pub(crate) fn vbin_block<S: LaneSlots + ?Sized>(
     use common::simd;
     let z = [0u64; simd::LANES];
     let splat = matches!(kind, simd::SPLAT_I64 | simd::SPLAT_F64);
-    let scalar = if splat { stack[sp + a] } else { Value::from(0i64) };
+    let scalar = if splat {
+        stack[sp + a]
+    } else {
+        Value::from(0i64)
+    };
     let no_lhs = splat || matches!(kind, simd::IOTA_I64 | simd::IOTA_F64);
     let no_rhs = no_lhs || simd::is_unary_kind(kind);
     let lhs = if no_lhs { z } else { regs[a % simd::NREGS] };
@@ -735,7 +953,9 @@ pub(crate) fn vloop_lanes<S: LaneSlots + ?Sized>(
                     let i = usize::try_from(p + j + off).map_err(|_| OOB)?;
                     let bits = match obj {
                         Some(Object::Array(gc)) => gc.as_ref().get(i).ok_or(OOB)?.bits(),
-                        Some(Object::String(gc)) => u64::from(*gc.as_ref().data.as_str().as_bytes().get(i).ok_or(OOB)?),
+                        Some(Object::String(gc)) => {
+                            u64::from(*gc.as_ref().data.as_str().as_bytes().get(i).ok_or(OOB)?)
+                        }
                         _ => return Err(OOB),
                     };
                     regs[reg] = [bits; simd::LANES];
@@ -755,15 +975,24 @@ pub(crate) fn vloop_lanes<S: LaneSlots + ?Sized>(
                         },
                     };
                 }
-                VloopOp::Sel { dest, a, b } => regs[dest] = crate::simd::eval_select(&regs[dest], &regs[a], &regs[b]),
-                VloopOp::Fma { ty, dest, a, b } => match crate::simd::eval_vfma(ty, &regs[a], &regs[b], &regs[dest]) {
-                    Ok(out) => regs[dest] = out,
-                    Err(t) => {
-                        trap = Some(t.message());
-                        break;
+                VloopOp::Sel { dest, a, b } => {
+                    regs[dest] = crate::simd::eval_select(&regs[dest], &regs[a], &regs[b])
+                }
+                VloopOp::Fma { ty, dest, a, b } => {
+                    match crate::simd::eval_vfma(ty, &regs[a], &regs[b], &regs[dest]) {
+                        Ok(out) => regs[dest] = out,
+                        Err(t) => {
+                            trap = Some(t.message());
+                            break;
+                        }
                     }
-                },
-                VloopOp::Reduce { ty, slot, src, fold } => {
+                }
+                VloopOp::Reduce {
+                    ty,
+                    slot,
+                    src,
+                    fold,
+                } => {
                     let x = regs[src][0];
                     let one = if fold >= simd::REDUCE_TAKE {
                         [x; simd::LANES]
@@ -896,7 +1125,11 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
                     }
                     o => Src::Other(o),
                 };
-                Op::Load { reg: dest, src, off: stack[sp + b].as_int() }
+                Op::Load {
+                    reg: dest,
+                    src,
+                    off: stack[sp + b].as_int(),
+                }
             }
             LaneOp::VBin if simd::is_byte_kind(kind) => {
                 let scalar = if kind >= simd::BS_CMP {
@@ -940,7 +1173,8 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
                                 }
                                 // SAFETY: in bounds above; the scan does not
                                 // allocate, so the bytes stay where they were.
-                                let lanes = unsafe { &*(ptr.add(i) as *const [u8; simd::BYTE_LANES]) };
+                                let lanes =
+                                    unsafe { &*(ptr.add(i) as *const [u8; simd::BYTE_LANES]) };
                                 *crate::simd::as_bytes_mut(&mut regs[reg]) = *lanes;
                             }
                             Src::Other(obj) => {
@@ -975,8 +1209,14 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
         let mut lanes = (last - i128::from(p) + 1).min(simd::BYTE_LANES as i128) as i64;
         for op in ops {
             match *op {
-                Op::Load { src: Src::Bytes(_, len), off, .. } => {
-                    let Some(at) = p.checked_add(off) else { return p };
+                Op::Load {
+                    src: Src::Bytes(_, len),
+                    off,
+                    ..
+                } => {
+                    let Some(at) = p.checked_add(off) else {
+                        return p;
+                    };
                     if at < 0 {
                         return p;
                     }
@@ -993,7 +1233,11 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
         }
         for op in ops {
             match *op {
-                Op::Load { reg, src: Src::Bytes(ptr, len), off } => {
+                Op::Load {
+                    reg,
+                    src: Src::Bytes(ptr, len),
+                    off,
+                } => {
                     let at = (p + off) as usize;
                     let n = (len - at).min(simd::BYTE_LANES);
                     let mut buf = [0u8; simd::BYTE_LANES];
@@ -1009,13 +1253,29 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
         if lanes < 64 {
             m &= (1u64 << lanes) - 1;
         }
-        if m != 0 { p + i64::from(m.trailing_zeros()) } else { p + lanes }
+        if m != 0 {
+            p + i64::from(m.trailing_zeros())
+        } else {
+            p + lanes
+        }
     };
     // The chunk loops; their result is a match, a stop, or the first `p` no
     // full chunk covers.
     let main = (|| -> Result<i64, &'static str> {
         // One string against a byte (find a byte, split): a tight loop.
-        if let [Op::Load { reg, src: Src::Bytes(ptr, len), off }, Op::Bin(crate::simd::ByteOp::CmpK { pred, dest: 0, b, k })] = *ops
+        if let [
+            Op::Load {
+                reg,
+                src: Src::Bytes(ptr, len),
+                off,
+            },
+            Op::Bin(crate::simd::ByteOp::CmpK {
+                pred,
+                dest: 0,
+                b,
+                k,
+            }),
+        ] = *ops
             && b == reg
         {
             // SAFETY: the bytes stay where they were resolved; nothing allocates.
@@ -1025,11 +1285,34 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
         // Two bytes of one string (a needle's first two): another tight loop.
         use crate::simd::ByteOp::{CmpK, Logic};
         if let [
-            Op::Load { reg: ra, src: Src::Bytes(pa, la), off: oa },
-            Op::Load { reg: rb, src: Src::Bytes(pb, lb), off: ob },
-            Op::Bin(CmpK { pred: simd_eq_a, dest: 0, b: xa, k: ka }),
-            Op::Bin(CmpK { pred: simd_eq_b, dest: db, b: xb, k: kb }),
-            Op::Bin(Logic { kind: simd::M_AND, dest: 0, a: 0, b: lb2 }),
+            Op::Load {
+                reg: ra,
+                src: Src::Bytes(pa, la),
+                off: oa,
+            },
+            Op::Load {
+                reg: rb,
+                src: Src::Bytes(pb, lb),
+                off: ob,
+            },
+            Op::Bin(CmpK {
+                pred: simd_eq_a,
+                dest: 0,
+                b: xa,
+                k: ka,
+            }),
+            Op::Bin(CmpK {
+                pred: simd_eq_b,
+                dest: db,
+                b: xb,
+                k: kb,
+            }),
+            Op::Bin(Logic {
+                kind: simd::M_AND,
+                dest: 0,
+                a: 0,
+                b: lb2,
+            }),
         ] = *ops
             && (pa, la) == (pb, lb)
             && xa == ra
@@ -1044,10 +1327,23 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
             return Ok(crate::simd::scan_pair(bytes, from, (oa, ka), (ob, kb), hi));
         }
         // Every stream in place: range-check once, then load unchecked.
-        if ops.iter().all(|op| !matches!(op, Op::Load { src: Src::Other(..), .. })) {
+        if ops.iter().all(|op| {
+            !matches!(
+                op,
+                Op::Load {
+                    src: Src::Other(..),
+                    ..
+                }
+            )
+        }) {
             let mut hi = hi;
             for op in ops {
-                if let Op::Load { src: Src::Bytes(_, len), off, .. } = *op {
+                if let Op::Load {
+                    src: Src::Bytes(_, len),
+                    off,
+                    ..
+                } = *op
+                {
                     if i128::from(from) + i128::from(off) < 0 {
                         return Ok(from);
                     }
@@ -1058,9 +1354,15 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
             while i128::from(p) <= hi {
                 for op in ops {
                     match *op {
-                        Op::Load { reg, src: Src::Bytes(ptr, _), off } => {
+                        Op::Load {
+                            reg,
+                            src: Src::Bytes(ptr, _),
+                            off,
+                        } => {
                             // SAFETY: `0 <= p + off` and `p + off + 64 <= len` by `hi`.
-                            let lanes = unsafe { &*(ptr.add((p + off) as usize) as *const [u8; simd::BYTE_LANES]) };
+                            let lanes = unsafe {
+                                &*(ptr.add((p + off) as usize) as *const [u8; simd::BYTE_LANES])
+                            };
                             *crate::simd::as_bytes_mut(&mut regs[reg]) = *lanes;
                         }
                         Op::Load { .. } => {}
@@ -1095,7 +1397,8 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
                                 }
                                 // SAFETY: in bounds above; the scan does not allocate,
                                 // so the bytes stay where they were resolved.
-                                let lanes = unsafe { &*(ptr.add(i) as *const [u8; simd::BYTE_LANES]) };
+                                let lanes =
+                                    unsafe { &*(ptr.add(i) as *const [u8; simd::BYTE_LANES]) };
                                 *crate::simd::as_bytes_mut(&mut regs[reg]) = *lanes;
                             }
                             Src::Other(obj) => {
@@ -1126,4 +1429,3 @@ pub(crate) fn vscan<S: LaneSlots + ?Sized>(
     }
     Ok(scan_tail(regs, main))
 }
-

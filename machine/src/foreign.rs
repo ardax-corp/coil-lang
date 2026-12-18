@@ -52,7 +52,12 @@ pub(crate) fn register(d: &mut Driver<'_>) {
     let Some(ctx) = d.thread_spawn_context() else {
         return;
     };
-    let statics = crate::thread::copy_statics_out(d.rt.heap.get(), &ctx.statics, &ctx.program.static_word_kinds, false);
+    let statics = crate::thread::copy_statics_out(
+        d.rt.heap.get(),
+        &ctx.statics,
+        &ctx.program.static_word_kinds,
+        false,
+    );
     let _ = SNAPSHOT.set(Mutex::new(Snapshot { ctx, statics }));
 }
 
@@ -60,15 +65,21 @@ pub(crate) fn register(d: &mut Driver<'_>) {
 /// argument `words`, on this thread's own runtime: C's result word. Ends
 /// the program when no runtime can be made here or the callback panics.
 pub(crate) fn callback(offset: u32, aux: u32, words: &[u64]) -> u64 {
-    if common::decode_callback_sig(aux).is_some_and(|(params, _)| params.contains(&common::tag::USERDATA)) {
+    if common::decode_callback_sig(aux)
+        .is_some_and(|(params, _)| params.contains(&common::tag::USERDATA))
+    {
         // Its closure lives on the heap of the thread that passed it.
-        eprintln!("coil: a closure callback ran on a thread coil did not start; only a named function can run there");
+        eprintln!(
+            "coil: a closure callback ran on a thread coil did not start; only a named function can run there"
+        );
         std::process::abort();
     }
     let f = FOREIGN.get();
     let f = if f.is_null() {
         let Some(made) = start() else {
-            eprintln!("coil: a C callback into coil ran on a thread coil did not start, and that needs native code (not --mir)");
+            eprintln!(
+                "coil: a C callback into coil ran on a thread coil did not start, and that needs native code (not --mir)"
+            );
             std::process::abort();
         };
         let made = Box::into_raw(made);
@@ -96,7 +107,10 @@ pub(crate) fn callback(offset: u32, aux: u32, words: &[u64]) -> u64 {
 /// one, or when the program has no native code.
 fn start() -> Option<Box<Foreign>> {
     let (ctx, statics) = {
-        let s = SNAPSHOT.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = SNAPSHOT
+            .get()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (s.ctx.clone(), s.statics.clone())
     };
     let ThreadSpawnContext {
@@ -120,9 +134,13 @@ fn start() -> Option<Box<Foreign>> {
     let native = native.filter(|n| n.is_complete())?;
     let mut rt = Runtime::new();
     rt.natives = natives;
-    rt.heap.owned_mut().set_class_word_kinds(Arc::clone(&program.class_word_kinds));
+    rt.heap
+        .owned_mut()
+        .set_class_word_kinds(Arc::clone(&program.class_word_kinds));
     rt.heap.owned_mut().set_memory(program.memory);
-    rt.heap.owned_mut().set_memory_options(program.memory_options);
+    rt.heap
+        .owned_mut()
+        .set_memory_options(program.memory_options);
     crate::collect::swap_static_word_kinds(Arc::clone(&program.static_word_kinds));
     rt.live_threads = live_threads;
     rt.worker_cap = crate::thread::WorkerCap::from_count(reactor.worker_count());
@@ -144,7 +162,9 @@ fn start() -> Option<Box<Foreign>> {
     rt.program_strings = Arc::clone(&program.strings);
     rt.program_string_cache = vec![Value::default(); program.strings.len()];
     rt.heap.owned_mut().set_strategy(&native);
-    rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(&native))));
+    rt.native = Some(Box::new(crate::native::NativeTable::new(Arc::clone(
+        &native,
+    ))));
     rt.statics = vec![Value::default(); program.static_slot_count as usize];
     for (i, arg) in statics.into_iter().enumerate().take(rt.statics.len()) {
         if let Some(arg) = arg
@@ -164,5 +184,8 @@ fn start() -> Option<Box<Foreign>> {
         thread_program: Some(Arc::clone(&program)),
         shared_print,
     };
-    Some(Box::new(Foreign { rt, program: driver_program }))
+    Some(Box::new(Foreign {
+        rt,
+        program: driver_program,
+    }))
 }

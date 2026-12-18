@@ -1,12 +1,20 @@
 use super::*;
 
 fn int_vec(heap: &mut Heap, xs: &[i64]) -> Value {
-    let (obj, _) = heap.alloc(ObjArray::new(xs.iter().map(|&x| Value::from(x)).collect()), Object::Array);
+    let (obj, _) = heap.alloc(
+        ObjArray::new(xs.iter().map(|&x| Value::from(x)).collect()),
+        Object::Array,
+    );
     Value::from(obj.addr())
 }
 
 fn ints(heap: &Heap, v: Value) -> Vec<i64> {
-    array(heap, v).unwrap().as_ref().iter().map(|x| x.as_int()).collect()
+    array(heap, v)
+        .unwrap()
+        .as_ref()
+        .iter()
+        .map(|x| x.as_int())
+        .collect()
 }
 
 /// An int-keyed map's table and keys, as `KeyIndex` keeps them.
@@ -17,7 +25,10 @@ struct Ix {
 
 impl Ix {
     fn new(heap: &mut Heap, n: i64) -> Self {
-        Self { ix: host_map_table(heap, &[Value::from(n)]), keys: Vec::new() }
+        Self {
+            ix: host_map_table(heap, &[Value::from(n)]),
+            keys: Vec::new(),
+        }
     }
 
     fn keys(&self, heap: &mut Heap) -> Value {
@@ -26,13 +37,33 @@ impl Ix {
 
     fn find(&self, heap: &mut Heap, k: i64) -> i64 {
         let keys = self.keys(heap);
-        host_map_find(heap, &[self.ix, keys, Value::from(k), Value::from(k), Value::from(common::KEY_EQ_WORD)]).as_int()
+        host_map_find(
+            heap,
+            &[
+                self.ix,
+                keys,
+                Value::from(k),
+                Value::from(k),
+                Value::from(common::KEY_EQ_WORD),
+            ],
+        )
+        .as_int()
     }
 
     /// `HashMap::insert`'s shape: the slot, and whether the key is new.
     fn upsert(&mut self, heap: &mut Heap, k: i64) -> (i64, bool) {
         let keys = self.keys(heap);
-        let r = host_map_upsert(heap, &[self.ix, keys, Value::from(k), Value::from(k), Value::from(common::KEY_EQ_WORD)]).as_int();
+        let r = host_map_upsert(
+            heap,
+            &[
+                self.ix,
+                keys,
+                Value::from(k),
+                Value::from(k),
+                Value::from(common::KEY_EQ_WORD),
+            ],
+        )
+        .as_int();
         if r >= 0 {
             return (r, false);
         }
@@ -58,7 +89,9 @@ impl Ix {
 
     /// `KeyIndex::compact`: the keys of live slots, then the table.
     fn compact(&mut self, heap: &mut Heap) {
-        let live: Vec<bool> = (0..self.keys.len() as i64).map(|s| self.live(heap, s)).collect();
+        let live: Vec<bool> = (0..self.keys.len() as i64)
+            .map(|s| self.live(heap, s))
+            .collect();
         let mut i = 0;
         self.keys.retain(|_| {
             i += 1;
@@ -75,7 +108,10 @@ fn a_new_table_has_room_for_its_count() {
         let t = Ix::new(&mut heap, n);
         let words = ints(&heap, t.ix);
         assert_eq!(words.len(), HEADER + cap, "n={n}");
-        assert_eq!(&words[..HEADER], &[cap as i64 - 1, 0, 0, crate::hash_seed::seed() as i64]);
+        assert_eq!(
+            &words[..HEADER],
+            &[cap as i64 - 1, 0, 0, crate::hash_seed::seed() as i64]
+        );
     }
 }
 
@@ -108,11 +144,39 @@ fn colliding_hashes_compare_keys() {
         assert_eq!(r, s as i64);
     }
     t.keys = vec![10, 20];
-    let find = |heap: &mut Heap, k: i64| host_map_find(heap, &[ix, keys, Value::from(5i64), Value::from(k), Value::from(common::KEY_EQ_WORD)]).as_int();
-    assert_eq!((find(&mut heap, 10), find(&mut heap, 20), find(&mut heap, 30)), (0, 1, -1));
+    let find = |heap: &mut Heap, k: i64| {
+        host_map_find(
+            heap,
+            &[
+                ix,
+                keys,
+                Value::from(5i64),
+                Value::from(k),
+                Value::from(common::KEY_EQ_WORD),
+            ],
+        )
+        .as_int()
+    };
+    assert_eq!(
+        (
+            find(&mut heap, 10),
+            find(&mut heap, 20),
+            find(&mut heap, 30)
+        ),
+        (0, 1, -1)
+    );
     // `probe` gives both candidates in probe order, then nothing.
-    let probe = |heap: &mut Heap, after: i64| host_map_probe(heap, &[ix, Value::from(5i64), Value::from(after)]).as_int();
-    assert_eq!((probe(&mut heap, -1), probe(&mut heap, 0), probe(&mut heap, 1)), (0, 1, -1));
+    let probe = |heap: &mut Heap, after: i64| {
+        host_map_probe(heap, &[ix, Value::from(5i64), Value::from(after)]).as_int()
+    };
+    assert_eq!(
+        (
+            probe(&mut heap, -1),
+            probe(&mut heap, 0),
+            probe(&mut heap, 1)
+        ),
+        (0, 1, -1)
+    );
 }
 
 #[test]
@@ -125,7 +189,10 @@ fn remove_leaves_a_tombstone_that_a_later_insert_reuses() {
     assert!(t.remove(&mut heap, 1));
     assert!(!t.remove(&mut heap, 1));
     assert!(!t.live(&mut heap, 1) && t.live(&mut heap, 0) && t.live(&mut heap, 2));
-    assert_eq!((t.find(&mut heap, 1), t.find(&mut heap, 2), t.len(&mut heap)), (-1, 2, 2));
+    assert_eq!(
+        (t.find(&mut heap, 1), t.find(&mut heap, 2), t.len(&mut heap)),
+        (-1, 2, 2)
+    );
     let used = ints(&heap, t.ix)[1];
     // Key 1 again: a new slot, in the tombstone's cell (no new cell used).
     assert_eq!(t.upsert(&mut heap, 1), (3, true));
@@ -165,7 +232,14 @@ fn growth_keeps_removed_slots_numbered() {
         assert_eq!(t.upsert(&mut heap, k), (k, true));
     }
     assert!(!t.live(&mut heap, 0));
-    assert_eq!((t.find(&mut heap, 2), t.find(&mut heap, 99), t.find(&mut heap, 0)), (2, 99, -1));
+    assert_eq!(
+        (
+            t.find(&mut heap, 2),
+            t.find(&mut heap, 99),
+            t.find(&mut heap, 0)
+        ),
+        (2, 99, -1)
+    );
 }
 
 #[test]
@@ -178,7 +252,10 @@ fn clear_empties_and_keeps_the_size() {
     let cap = t.cap(&heap);
     host_map_clear(&mut heap, &[t.ix]);
     t.keys.clear();
-    assert_eq!((t.len(&mut heap), t.cap(&heap), t.find(&mut heap, 3)), (0, cap, -1));
+    assert_eq!(
+        (t.len(&mut heap), t.cap(&heap), t.find(&mut heap, 3)),
+        (0, cap, -1)
+    );
     assert_eq!(ints(&heap, t.ix).len(), HEADER + cap);
     assert_eq!(t.upsert(&mut heap, 3), (0, true));
 }
@@ -189,9 +266,21 @@ fn a_malformed_table_finds_nothing_and_adds_nothing() {
     let keys = int_vec(&mut heap, &[1]);
     for bad in [&[][..], &[6, 0, 0, 0][..], &[7, 0, 0, 0, 0][..]] {
         let ix = int_vec(&mut heap, bad);
-        let find = host_map_find(&mut heap, &[ix, keys, Value::from(1i64), Value::from(1i64), Value::from(common::KEY_EQ_WORD)]);
+        let find = host_map_find(
+            &mut heap,
+            &[
+                ix,
+                keys,
+                Value::from(1i64),
+                Value::from(1i64),
+                Value::from(common::KEY_EQ_WORD),
+            ],
+        );
         assert_eq!(find.as_int(), -1);
-        assert_eq!(host_map_add(&mut heap, &[ix, Value::from(1i64)]).as_int(), -1);
+        assert_eq!(
+            host_map_add(&mut heap, &[ix, Value::from(1i64)]).as_int(),
+            -1
+        );
         assert!(host_map_live(&mut heap, &[ix, Value::from(0i64)]).bits() == 0);
         assert_eq!(ints(&heap, ix), bad.to_vec());
     }
@@ -215,8 +304,14 @@ fn longest_run(words: &[i64], cap: usize) -> usize {
 fn table_with_seed(heap: &mut Heap, seed: u64) -> Ix {
     let mut words = fresh(8, 8, seed);
     words.truncate(HEADER + 8);
-    let (obj, _) = heap.alloc(ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR), Object::Array);
-    Ix { ix: Value::from(obj.addr()), keys: Vec::new() }
+    let (obj, _) = heap.alloc(
+        ObjArray::from_raw_words(words).of_kind(common::WORD_SCALAR),
+        Object::Array,
+    );
+    Ix {
+        ix: Value::from(obj.addr()),
+        keys: Vec::new(),
+    }
 }
 
 /// Keys whose hashes the old fold sent to one cell (multiples of
@@ -230,11 +325,24 @@ fn table_with_seed(heap: &mut Heap, seed: u64) -> Ix {
 fn clustered_hashes_spread_over_the_cells() {
     let families: Vec<Vec<i64>> = vec![
         (1..=4000).map(|i| i * 4_194_368).collect(),
-        (0..60).flat_map(|x| (0..60).map(move |y| (x * 31) ^ y)).collect::<std::collections::BTreeSet<i64>>().into_iter().collect(),
+        (0..60)
+            .flat_map(|x| (0..60).map(move |y| (x * 31) ^ y))
+            .collect::<std::collections::BTreeSet<i64>>()
+            .into_iter()
+            .collect(),
         (0..4000).map(|i| i << 32).collect(),
         (0..4000).map(|i| i * 1000).collect(),
     ];
-    let seeds = [0xe69b_ae29_f652_d008, 0xe585_552f_ac95_4ab5, 0xd37c_9961_1d77_5b7c, 0, 1, 0xDEAD_BEEF, u64::MAX, 0x5EED];
+    let seeds = [
+        0xe69b_ae29_f652_d008,
+        0xe585_552f_ac95_4ab5,
+        0xd37c_9961_1d77_5b7c,
+        0,
+        1,
+        0xDEAD_BEEF,
+        u64::MAX,
+        0x5EED,
+    ];
     for seed in seeds {
         for keys in &families {
             let mut heap = Heap::default();
@@ -262,7 +370,10 @@ fn a_table_probes_with_its_own_seed() {
     for k in 0..100 {
         assert_eq!(t.find(&mut heap, k * 7), k, "key {}", k * 7);
     }
-    assert_eq!(ints(&heap, t.ix)[SEED] as u64, crate::hash_seed::seed() ^ 0xABCD);
+    assert_eq!(
+        ints(&heap, t.ix)[SEED] as u64,
+        crate::hash_seed::seed() ^ 0xABCD
+    );
 }
 
 /// One word per cell: each live slot's cell holds its tag in the high half
@@ -286,11 +397,28 @@ fn cells_pack_tag_and_slot_in_one_word() {
             continue;
         }
         let cell = words[HEADER + c as usize] as u64;
-        assert_eq!((cell >> 32, cell & TOMB_REF), (tag(s as i64 * 13, seed), s as u64 + 1), "slot {s}");
+        assert_eq!(
+            (cell >> 32, cell & TOMB_REF),
+            (tag(s as i64 * 13, seed), s as u64 + 1),
+            "slot {s}"
+        );
     }
-    assert_eq!(words.iter().skip(HEADER).take(cap).filter(|&&w| w as u64 == TOMB_CELL).count(), 1);
+    assert_eq!(
+        words
+            .iter()
+            .skip(HEADER)
+            .take(cap)
+            .filter(|&&w| w as u64 == TOMB_CELL)
+            .count(),
+        1
+    );
     for k in 0..40 {
-        assert_eq!(t.find(&mut heap, k * 13), if k == 5 { -1 } else { k }, "key {}", k * 13);
+        assert_eq!(
+            t.find(&mut heap, k * 13),
+            if k == 5 { -1 } else { k },
+            "key {}",
+            k * 13
+        );
     }
 }
 
@@ -310,7 +438,9 @@ fn tag_keys_match_by_word_or_by_tag() {
     }
     let (keys, _) = heap.alloc(ObjArray::new(vec![a, b1]), Object::Array);
     let keys = Value::from(keys.addr());
-    let find = |heap: &mut Heap, h: i64, k: Value, mode: i64| host_map_find(heap, &[ix, keys, Value::from(h), k, Value::from(mode)]).as_int();
+    let find = |heap: &mut Heap, h: i64, k: Value, mode: i64| {
+        host_map_find(heap, &[ix, keys, Value::from(h), k, Value::from(mode)]).as_int()
+    };
     assert_eq!(find(&mut heap, 11, b1, common::KEY_EQ_TAG), 1);
     assert_eq!(find(&mut heap, 11, b2, common::KEY_EQ_TAG), 1);
     assert_eq!(find(&mut heap, 11, b2, common::KEY_EQ_WORD), -1);
@@ -333,9 +463,19 @@ fn put_plans_count_each_new_edge_and_never_retire_a_key() {
     for key in [false, true] {
         for value in [false, true] {
             let add = PutPlan::append(key, value);
-            assert_eq!((add.take_key(), add.take_value(), add.drop_value()), (key, value, false));
+            assert_eq!(
+                (add.take_key(), add.take_value(), add.drop_value()),
+                (key, value, false)
+            );
             let replace = PutPlan::replace(value);
-            assert_eq!((replace.take_key(), replace.take_value(), replace.drop_value()), (false, value, value));
+            assert_eq!(
+                (
+                    replace.take_key(),
+                    replace.take_value(),
+                    replace.drop_value()
+                ),
+                (false, value, value)
+            );
         }
     }
 }

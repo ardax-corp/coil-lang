@@ -1,9 +1,9 @@
 //! Stack mappings outlive heap contexts (a suspended generator can be
 //! finalized after its driver). Keep the code that owns the mapping with it.
 use crate::native::NativeCode;
-use crate::os_pages::{page_size, stack_pages as pages};
 #[cfg(windows)]
 use crate::os_pages::os;
+use crate::os_pages::{page_size, stack_pages as pages};
 use corosensei::stack::{DefaultStack, Stack, StackPointer, valgrind::ValgrindStackRegistration};
 use std::sync::Arc;
 
@@ -23,7 +23,9 @@ impl StackHook {
             match self {
                 Self::Native(f) => f(pages, a, b),
                 // Stack MIR calls stack_pages directly, with no heap context.
-                Self::Interpreted(run, body) => run(body, std::ptr::null(), a as u64, b as u64) as usize,
+                Self::Interpreted(run, body) => {
+                    run(body, std::ptr::null(), a as u64, b as u64) as usize
+                }
             }
         }
     }
@@ -34,7 +36,10 @@ pub(crate) type StackHooks = (StackHook, StackHook);
 pub(crate) enum FiberStack {
     // A runtime without program stack hooks.
     System(DefaultStack),
-    Strategy { _registration: ValgrindStackRegistration, mapping: Mapping },
+    Strategy {
+        _registration: ValgrindStackRegistration,
+        mapping: Mapping,
+    },
 }
 
 pub(crate) struct Mapping {
@@ -53,7 +58,9 @@ impl FiberStack {
             return DefaultStack::new(size).ok().map(Self::System);
         };
         let page = page_size();
-        let size = size.max(corosensei::stack::MIN_STACK_SIZE).checked_next_multiple_of(page)?;
+        let size = size
+            .max(corosensei::stack::MIN_STACK_SIZE)
+            .checked_next_multiple_of(page)?;
         #[cfg(windows)]
         let size = size.checked_add(os::growth_pages())?;
         let len = size.checked_add(page)?;
@@ -62,7 +69,11 @@ impl FiberStack {
         let limit = StackPointer::new(unsafe { stack.call(size, 0) })?;
         let base = StackPointer::new(limit.get() + len).unwrap();
         let mapping = Mapping {
-            limit, base, size, _code: code.clone(), free,
+            limit,
+            base,
+            size,
+            _code: code.clone(),
+            free,
             #[cfg(windows)]
             teb: corosensei::stack::StackTebFields {
                 StackBase: base.get(),
@@ -71,7 +82,10 @@ impl FiberStack {
                 GuaranteedStackBytes: os::guarantee(),
             },
         };
-        Some(Self::Strategy { _registration: ValgrindStackRegistration::new(limit.get() as *mut u8, len), mapping })
+        Some(Self::Strategy {
+            _registration: ValgrindStackRegistration::new(limit.get() as *mut u8, len),
+            mapping,
+        })
     }
 }
 
@@ -142,7 +156,14 @@ mod tests {
 
     unsafe extern "C" fn free(pages: Pages, ptr: usize, size: usize) -> usize {
         // SAFETY: the unique reservation returned by allocate.
-        unsafe { pages(common::MEM_OS_UNMAP_ID.into(), ptr as u64, (size + page_size()) as u64, 0) };
+        unsafe {
+            pages(
+                common::MEM_OS_UNMAP_ID.into(),
+                ptr as u64,
+                (size + page_size()) as u64,
+                0,
+            )
+        };
         FREED.store(ptr, Ordering::SeqCst);
         0
     }

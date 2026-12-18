@@ -89,7 +89,9 @@ const HANDLE_MASK: u64 = (1 << HANDLE_SLOT_BITS) - 1;
 static RUNTIMES: Mutex<Vec<Option<Handles>>> = Mutex::new(Vec::new());
 
 fn runtimes() -> std::sync::MutexGuard<'static, Vec<Option<Handles>>> {
-    RUNTIMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    RUNTIMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 thread_local! {
@@ -112,7 +114,11 @@ fn new_runtime_id() -> Option<u32> {
 fn split_handle(h: u64) -> (usize, usize, u32) {
     let slot = (h & HANDLE_MASK) as usize;
     let generation = ((h >> HANDLE_SLOT_BITS) & ((1 << HANDLE_GEN_BITS) - 1)) as u32;
-    ((h >> (HANDLE_SLOT_BITS + HANDLE_GEN_BITS)) as usize, slot, generation)
+    (
+        (h >> (HANDLE_SLOT_BITS + HANDLE_GEN_BITS)) as usize,
+        slot,
+        generation,
+    )
 }
 
 impl Handles {
@@ -133,7 +139,9 @@ fn current() -> Option<usize> {
 pub(crate) fn new_handle(v: Value) -> u64 {
     let Some(id) = current() else { return 0 };
     let mut r = runtimes();
-    let Some(Some(t)) = r.get_mut(id) else { return 0 };
+    let Some(Some(t)) = r.get_mut(id) else {
+        return 0;
+    };
     let i = match t.free.pop() {
         Some(i) => i as usize,
         None if (t.slots.len() as u64) < HANDLE_MASK => {
@@ -148,7 +156,9 @@ pub(crate) fn new_handle(v: Value) -> u64 {
         slot.0 = 1;
     }
     slot.1 = Some(v.bits());
-    ((id as u64) << (HANDLE_SLOT_BITS + HANDLE_GEN_BITS)) | (u64::from(slot.0) << HANDLE_SLOT_BITS) | (i as u64 + 1)
+    ((id as u64) << (HANDLE_SLOT_BITS + HANDLE_GEN_BITS))
+        | (u64::from(slot.0) << HANDLE_SLOT_BITS)
+        | (i as u64 + 1)
 }
 
 /// The object handle `h` holds; `None` if it is not live in the running
@@ -160,7 +170,9 @@ pub(crate) fn handle_value(h: u64) -> Option<Value> {
     }
     let r = runtimes();
     let t = r.get(id)?.as_ref()?;
-    t.slot(slot, generation).and_then(|i| t.slots[i].1).map(Value::from)
+    t.slot(slot, generation)
+        .and_then(|i| t.slots[i].1)
+        .map(Value::from)
 }
 
 /// Release handle `h`: its object loses the handle's owner when its runtime
@@ -168,8 +180,12 @@ pub(crate) fn handle_value(h: u64) -> Option<Value> {
 pub fn release_handle(h: u64) -> bool {
     let (id, slot, generation) = split_handle(h);
     let mut r = runtimes();
-    let Some(Some(t)) = r.get_mut(id) else { return false };
-    let Some(i) = t.slot(slot, generation) else { return false };
+    let Some(Some(t)) = r.get_mut(id) else {
+        return false;
+    };
+    let Some(i) = t.slot(slot, generation) else {
+        return false;
+    };
     let v = t.slots[i].1.take();
     t.free.push(i as u32);
     t.released.extend(v);
@@ -178,10 +194,15 @@ pub fn release_handle(h: u64) -> bool {
 
 /// The objects of the running runtime's released handles, to drop.
 pub(crate) fn take_released() -> Vec<Value> {
-    let Some(id) = current() else { return Vec::new() };
+    let Some(id) = current() else {
+        return Vec::new();
+    };
     let mut r = runtimes();
     match r.get_mut(id) {
-        Some(Some(t)) => std::mem::take(&mut t.released).into_iter().map(Value::from).collect(),
+        Some(Some(t)) => std::mem::take(&mut t.released)
+            .into_iter()
+            .map(Value::from)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -198,7 +219,8 @@ fn release_all(id: usize) {
 
 /// The native code of the program the first runtime started: later
 /// runtimes of the process run the same.
-static LINKED_CODE: std::sync::OnceLock<Arc<crate::native::NativeCode>> = std::sync::OnceLock::new();
+static LINKED_CODE: std::sync::OnceLock<Arc<crate::native::NativeCode>> =
+    std::sync::OnceLock::new();
 
 /// Keep `text` as this thread's last `extern fn` string result: a C
 /// string that stays valid until the next.
@@ -226,7 +248,14 @@ impl Embedded {
         let (rt, program) = crate::start::prepare(program, start)?;
         let _ = LINKED_CODE.set(Arc::clone(&program.native));
         let id = new_runtime_id()?;
-        let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, exports: Vec::new() });
+        let mut e = Box::new(Self {
+            id,
+            rt,
+            program,
+            panicked: false,
+            busy: false,
+            exports: Vec::new(),
+        });
         e.on_driver(|d| d.run_program());
         Some(e)
     }
@@ -234,12 +263,24 @@ impl Embedded {
     /// Start a program the host loaded (phase 4): as [`Self::start`], on
     /// `code`, which was made for it alone and lives as long as the
     /// runtime, with its `extern fn`s' C entries `exports`.
-    pub fn load(program: Arc<ThreadProgram>, start: NativeStart, code: Arc<crate::native::NativeCode>, exports: Vec<(String, usize)>) -> Option<Box<Self>> {
+    pub fn load(
+        program: Arc<ThreadProgram>,
+        start: NativeStart,
+        code: Arc<crate::native::NativeCode>,
+        exports: Vec<(String, usize)>,
+    ) -> Option<Box<Self>> {
         crate::native::install_shared_for_next_run(code);
         crate::signals::set_hosted();
         let (rt, program) = crate::start::prepare(program, start)?;
         let id = new_runtime_id()?;
-        let mut e = Box::new(Self { id, rt, program, panicked: false, busy: false, exports });
+        let mut e = Box::new(Self {
+            id,
+            rt,
+            program,
+            panicked: false,
+            busy: false,
+            exports,
+        });
         e.on_driver(|d| d.run_program());
         Some(e)
     }
@@ -252,7 +293,10 @@ impl Embedded {
 
     /// The C entry of the program's `extern fn` `name`.
     pub fn export(&self, name: &str) -> Option<usize> {
-        self.exports.iter().find(|(n, _)| n == name).map(|&(_, f)| f)
+        self.exports
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|&(_, f)| f)
     }
 
     /// Put `next` in this runtime's place, keeping its address (a reload):
@@ -295,10 +339,17 @@ impl Embedded {
     /// What its heap holds and has done.
     pub fn stats(&self) -> EmbedStats {
         let heap = self.rt.heap.get();
-        let handles = runtimes().get(self.id as usize).and_then(Option::as_ref).map_or(0, |t| t.slots.iter().filter(|s| s.1.is_some()).count());
+        let handles = runtimes()
+            .get(self.id as usize)
+            .and_then(Option::as_ref)
+            .map_or(0, |t| t.slots.iter().filter(|s| s.1.is_some()).count());
         EmbedStats {
             heap_bytes: heap.size() as u64,
-            heap_limit: if self.rt.heap_cap == usize::MAX { 0 } else { self.rt.heap_cap as u64 },
+            heap_limit: if self.rt.heap_cap == usize::MAX {
+                0
+            } else {
+                self.rt.heap_cap as u64
+            },
             live_objects: heap.live_object_count() as u64,
             collections: heap.cycle_runs(),
             handles: handles as u64,

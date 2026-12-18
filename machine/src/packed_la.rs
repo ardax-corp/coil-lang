@@ -25,7 +25,12 @@ use common::int_arith::{self, IntResult, IntTrap};
 use crate::{Heap, ObjArray, ObjEnum, Object};
 
 /// `out[i] = f(a[i], b[i])`, stopping at the first trap.
-fn zip_i64(a: &[i64], b: &[i64], out: &mut [i64], f: fn(i64, i64) -> IntResult) -> Result<(), IntTrap> {
+fn zip_i64(
+    a: &[i64],
+    b: &[i64],
+    out: &mut [i64],
+    f: fn(i64, i64) -> IntResult,
+) -> Result<(), IntTrap> {
     for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
         *o = f(x, y)?;
     }
@@ -47,16 +52,27 @@ fn scale_i64(a: &[i64], s: i64, out: &mut [i64]) -> Result<(), IntTrap> {
 }
 
 fn dot_i64(a: &[i64], b: &[i64]) -> IntResult {
-    a.iter().zip(b).try_fold(0i64, |acc, (&x, &y)| int_arith::add(acc, int_arith::mul(x, y)?))
+    a.iter().zip(b).try_fold(0i64, |acc, (&x, &y)| {
+        int_arith::add(acc, int_arith::mul(x, y)?)
+    })
 }
 
 /// Row-major `c = a (m×k) · b (k×n)`; each cell sums over `k` in order.
-fn matmul_i64(a: &[i64], b: &[i64], c: &mut [i64], m: usize, k: usize, n: usize) -> Result<(), IntTrap> {
+fn matmul_i64(
+    a: &[i64],
+    b: &[i64],
+    c: &mut [i64],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<(), IntTrap> {
     for i in 0..m {
         for j in 0..n {
             let mut acc = 0i64;
             for t in 0..k {
-                let (Some(&x), Some(&y)) = (a.get(i * k + t), b.get(t * n + j)) else { continue };
+                let (Some(&x), Some(&y)) = (a.get(i * k + t), b.get(t * n + j)) else {
+                    continue;
+                };
                 acc = int_arith::add(acc, int_arith::mul(x, y)?)?;
             }
             if let Some(cell) = c.get_mut(i * n + j) {
@@ -78,7 +94,9 @@ fn elements_of(obj: &Object) -> Option<std::borrow::Cow<'_, [Value]>> {
             Some(w) => std::borrow::Cow::Borrowed(w),
             None => std::borrow::Cow::Owned(gc.as_ref().to_vec()),
         }),
-        Object::Enum(gc) if gc.as_ref().is_tuple() => Some(std::borrow::Cow::Borrowed(gc.as_ref().elements())),
+        Object::Enum(gc) if gc.as_ref().is_tuple() => {
+            Some(std::borrow::Cow::Borrowed(gc.as_ref().elements()))
+        }
         _ => None,
     }
 }
@@ -166,7 +184,13 @@ fn pack_i64_matrix(heap: &Heap, v: Value, m: usize, n: usize, out: &mut Vec<i64>
 /// A tuple or an array of `values`, whose array words are `kind` (`common::WORD_*`).
 fn alloc_aggregate(heap: &mut Heap, values: Vec<Value>, is_tuple: bool, kind: u8) -> Value {
     let addr = if is_tuple {
-        let (object, _) = heap.alloc(ObjEnum::tuple(&values, common::pack_word_kinds(std::iter::repeat_n(kind, values.len()))), Object::Enum);
+        let (object, _) = heap.alloc(
+            ObjEnum::tuple(
+                &values,
+                common::pack_word_kinds(std::iter::repeat_n(kind, values.len())),
+            ),
+            Object::Enum,
+        );
         object.addr()
     } else {
         let arr = ObjArray::from_values(values, heap).of_kind(kind);
@@ -188,7 +212,12 @@ fn alloc_nested_matrix(
     for i in 0..m {
         let start = i * n;
         let row = cells[start..start + n].to_vec();
-        rows.push(alloc_aggregate(heap, row, row_is_tuple, common::WORD_SCALAR));
+        rows.push(alloc_aggregate(
+            heap,
+            row,
+            row_is_tuple,
+            common::WORD_SCALAR,
+        ));
     }
     alloc_aggregate(heap, rows, outer_is_tuple, common::WORD_POINTER)
 }
@@ -247,7 +276,11 @@ pub fn packed_dot(heap: &mut Heap, args: &[Value]) -> Result<Value, IntTrap> {
         }
         let n = len.min(av.len()).min(bv.len());
         let sum = dot_i64(&av[..n], &bv[..n])?;
-        Ok(Value::from(if (ops & (1 << 17)) != 0 { sum & 0xFF } else { sum }))
+        Ok(Value::from(if (ops & (1 << 17)) != 0 {
+            sum & 0xFF
+        } else {
+            sum
+        }))
     }
 }
 
@@ -297,7 +330,14 @@ pub fn packed_matmul(heap: &mut Heap, args: &[Value]) -> Result<Value, IntTrap> 
         wrap_bytes(&mut c, (ops & (1 << 27)) != 0);
         i64_to_values(&c)
     };
-    Ok(alloc_nested_matrix(heap, c, m, n, outer_is_tuple, row_is_tuple))
+    Ok(alloc_nested_matrix(
+        heap,
+        c,
+        m,
+        n,
+        outer_is_tuple,
+        row_is_tuple,
+    ))
 }
 
 /// `packed_matrix_zip(a, b, meta)` — former `PackedMatrixZip` operand layout.
@@ -386,9 +426,19 @@ pub fn packed_matrix_zip(heap: &mut Heap, args: &[Value]) -> Result<Value, IntTr
         let mut out = vec![0_i64; len];
         if matches!(zip_kind, 0 | 1) {
             if zip_kind == 1 {
-                zip_i64(&a_cells[..nlen], &b_cells[..nlen], &mut out[..nlen], int_arith::sub)?;
+                zip_i64(
+                    &a_cells[..nlen],
+                    &b_cells[..nlen],
+                    &mut out[..nlen],
+                    int_arith::sub,
+                )?;
             } else {
-                zip_i64(&a_cells[..nlen], &b_cells[..nlen], &mut out[..nlen], int_arith::add)?;
+                zip_i64(
+                    &a_cells[..nlen],
+                    &b_cells[..nlen],
+                    &mut out[..nlen],
+                    int_arith::add,
+                )?;
             }
             wrap_bytes(&mut out, byte_width);
         } else {
@@ -407,7 +457,14 @@ pub fn packed_matrix_zip(heap: &mut Heap, args: &[Value]) -> Result<Value, IntTr
         }
         i64_to_values(&out)
     };
-    Ok(alloc_nested_matrix(heap, c, m, n, outer_is_tuple, row_is_tuple))
+    Ok(alloc_nested_matrix(
+        heap,
+        c,
+        m,
+        n,
+        outer_is_tuple,
+        row_is_tuple,
+    ))
 }
 
 struct PackF64PairArgs<'a> {
@@ -555,7 +612,14 @@ pub fn packed_matrix_neg(heap: &mut Heap, args: &[Value]) -> Result<Value, IntTr
         }
         i64_to_values(&out)
     };
-    Ok(alloc_nested_matrix(heap, c, m, n, outer_is_tuple, row_is_tuple))
+    Ok(alloc_nested_matrix(
+        heap,
+        c,
+        m,
+        n,
+        outer_is_tuple,
+        row_is_tuple,
+    ))
 }
 
 /// Zip / broadcast / negate for 1-D aggregates (`[T; N]` / `(T,…)`).
@@ -906,11 +970,14 @@ mod tests {
         assert_eq!(packed_vec_arith(&mut heap, &[]).unwrap().as_int(), 0);
         // Unary path with too-few args still needs meta; binary needs 3.
         assert_eq!(
-            packed_vec_arith(&mut heap, &[Value::from(1_i64)]).unwrap().as_int(),
+            packed_vec_arith(&mut heap, &[Value::from(1_i64)])
+                .unwrap()
+                .as_int(),
             0
         );
         let meta = Value::from((8 | (2 << 16)) as i64); // zip mul
-        let missing = packed_vec_arith(&mut heap, &[Value::from(0_i64), Value::from(0_i64), meta]).unwrap();
+        let missing =
+            packed_vec_arith(&mut heap, &[Value::from(0_i64), Value::from(0_i64), meta]).unwrap();
         let elems = aggregate_elements(&heap, missing).expect("zero-filled");
         assert_eq!(elems.len(), 8);
         assert!(elems.iter().all(|v| v.as_int() == 0));
@@ -936,9 +1003,18 @@ mod tests {
         let one = alloc_array(&mut heap, vec![1, 1]);
         let zero = alloc_array(&mut heap, vec![0, 0]);
         let len2 = 2u32;
-        assert_eq!(packed_dot(&mut heap, &[big, one, Value::from(i64::from(len2))]), Err(IntTrap::Overflow));
-        assert_eq!(packed_vec_arith(&mut heap, &[big, one, Value::from(i64::from(len2))]), Err(IntTrap::Overflow));
+        assert_eq!(
+            packed_dot(&mut heap, &[big, one, Value::from(i64::from(len2))]),
+            Err(IntTrap::Overflow)
+        );
+        assert_eq!(
+            packed_vec_arith(&mut heap, &[big, one, Value::from(i64::from(len2))]),
+            Err(IntTrap::Overflow)
+        );
         let div = len2 | (3 << 16);
-        assert_eq!(packed_vec_arith(&mut heap, &[one, zero, Value::from(i64::from(div))]), Err(IntTrap::DivByZero));
+        assert_eq!(
+            packed_vec_arith(&mut heap, &[one, zero, Value::from(i64::from(div))]),
+            Err(IntTrap::DivByZero)
+        );
     }
 }

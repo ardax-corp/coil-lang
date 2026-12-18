@@ -13,7 +13,7 @@
 //! their payloads and poisons their slots, and gives the chunks back to
 //! the nursery's spares.
 
-use super::{GcHeader, GcSized, Heap, Object, COUNT_IMMORTAL};
+use super::{COUNT_IMMORTAL, GcHeader, GcSized, Heap, Object};
 #[cfg(test)]
 use super::{ObjInstance, ObjString, Value};
 
@@ -66,7 +66,9 @@ impl Heap {
             at
         } else {
             // Counted below, once the object is written.
-            self.slab.region_refill(class).map_or(0, |slot| slot.as_ptr() as u64)
+            self.slab
+                .region_refill(class)
+                .map_or(0, |slot| slot.as_ptr() as u64)
         };
         if slot == 0 {
             return None;
@@ -157,14 +159,18 @@ mod tests {
     use super::*;
 
     fn region_string(heap: &mut Heap, text: &str) -> Value {
-        let o = heap.region_alloc(ObjString::new(text.to_string()), Object::String).expect("a region is open");
+        let o = heap
+            .region_alloc(ObjString::new(text.to_string()), Object::String)
+            .expect("a region is open");
         Value::from(o.addr())
     }
 
     #[test]
     fn a_region_refills_only_while_open() {
         let mut heap = Heap::default();
-        let class = heap.slab.young_class(std::alloc::Layout::new::<super::super::GcData<ObjString>>());
+        let class = heap
+            .slab
+            .young_class(std::alloc::Layout::new::<super::super::GcData<ObjString>>());
         assert_eq!(heap.region_refill(class, 32), 0, "no region");
         heap.region_enter();
         assert_ne!(heap.region_refill(class, 32), 0);
@@ -179,7 +185,9 @@ mod tests {
     #[test]
     fn nested_regions_restore_the_outer_cursors() {
         let mut heap = Heap::default();
-        let class = heap.slab.young_class(std::alloc::Layout::new::<super::super::GcData<ObjString>>());
+        let class = heap
+            .slab
+            .young_class(std::alloc::Layout::new::<super::super::GcData<ObjString>>());
         heap.region_enter();
         let a = heap.slab.region_refill(class).unwrap().as_ptr() as u64;
         let outer_next = heap.slab.region_bumps[class].next;
@@ -188,7 +196,10 @@ mod tests {
         assert_ne!(a, b);
         assert!(heap.in_region_object(a) && heap.in_region_object(b));
         heap.region_exit();
-        assert_eq!(heap.slab.region_bumps[class].next, outer_next, "the outer cursor is back");
+        assert_eq!(
+            heap.slab.region_bumps[class].next, outer_next,
+            "the outer cursor is back"
+        );
         assert!(heap.in_region_object(a));
         heap.region_exit();
         assert!(!heap.in_region_object(a));
@@ -226,7 +237,9 @@ mod tests {
         heap.set_rc_frees(true);
         heap.region_enter();
         let r = region_string(&mut heap, "in the region");
-        let inner = heap.alloc(ObjInstance::with_slots(0, vec![r]), Object::Instance).0;
+        let inner = heap
+            .alloc(ObjInstance::with_slots(0, vec![r]), Object::Instance)
+            .0;
         let inner = Value::from(inner.addr());
         let holder = heap
             .region_alloc(ObjInstance::with_slots(0, vec![inner]), Object::Instance)
@@ -236,6 +249,10 @@ mod tests {
         let live = heap.counts.live_count;
         heap.region_exit();
         assert!(!heap.in_region_object(holder.addr()));
-        assert_eq!(heap.counts.live_count, live - 3, "the heap object and both region objects went");
+        assert_eq!(
+            heap.counts.live_count,
+            live - 3,
+            "the heap object and both region objects went"
+        );
     }
 }

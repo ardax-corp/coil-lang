@@ -9,13 +9,13 @@ use common::Value;
 
 use crate::math_libm::{MATH_LIBM_M1_REMOVED, MATH_LIBM_REMOVED};
 use crate::{
-    packed_dot, packed_matmul, packed_matrix_neg, packed_matrix_zip, packed_vec_arith, FfiError,
-    FfiSignature, FfiType, HostClosureFn, HostOp, NativeFn, CLOCK_WIRING, ENV_WIRING, FS_WIRING,
-    PACKED_DOT, PACKED_MATMUL, PACKED_MATRIX_NEG, PACKED_MATRIX_ZIP, PACKED_VEC_ARITH,
+    CLOCK_WIRING, ENV_WIRING, FS_WIRING, FfiError, FfiSignature, FfiType, HostClosureFn, HostOp,
+    NativeFn, PACKED_DOT, PACKED_MATMUL, PACKED_MATRIX_NEG, PACKED_MATRIX_ZIP, PACKED_VEC_ARITH,
+    packed_dot, packed_matmul, packed_matrix_neg, packed_matrix_zip, packed_vec_arith,
 };
 
-use crate::vec_ops::VEC_WIRING;
 use crate::GC_WIRING;
+use crate::vec_ops::VEC_WIRING;
 
 /// Removed virtual-time HostInvoke names/arities (COI-257). Same 16 slots as
 /// the old `TIME_WIRING` table, after FS and before ENV, so later ids stay put.
@@ -96,9 +96,14 @@ fn next_signature(
 ) -> FfiSignature {
     let id = out.len();
     let row = &common::HOST_NATIVES[id];
-    assert_eq!(row.name, name, "host native `{name}` pushed at the id of `{}`", row.name);
+    assert_eq!(
+        row.name, name,
+        "host native `{name}` pushed at the id of `{}`",
+        row.name
+    );
     register_id(name, id);
-    FfiSignature::from_parts(name.to_string(), vec![word; usize::from(row.arity)], word).expect("host native signature")
+    FfiSignature::from_parts(name.to_string(), vec![word; usize::from(row.arity)], word)
+        .expect("host native signature")
 }
 
 /// Wrap each native that takes a `Stream` first in [`UnsentStreamGuard`].
@@ -302,7 +307,9 @@ pub fn host_group_spans() -> &'static [(u32, u32)] {
 
 /// The group (by number) native `id` belongs to.
 pub fn host_group_of(id: usize) -> Option<usize> {
-    host_group_spans().iter().position(|&(first, count)| (first as usize..(first + count) as usize).contains(&id))
+    host_group_spans()
+        .iter()
+        .position(|&(first, count)| (first as usize..(first + count) as usize).contains(&id))
 }
 
 /// Groups every program's runtime may call whether or not its code names
@@ -311,8 +318,15 @@ pub fn host_group_of(id: usize) -> Option<usize> {
 /// only when the program's code names them: pushing them links the
 /// scheduler, the job runner and the snapshot restore they run on.
 pub fn core_host_groups() -> Vec<usize> {
-    let ids = [common::UNWIND_RESUME_ID as usize, common::GC_REGION_ENTER_ID as usize];
-    let names = [crate::GC_COLLECT_NATIVE, crate::GC_REGISTER_FINALIZER_NATIVE, GC_WIRING[0].0];
+    let ids = [
+        common::UNWIND_RESUME_ID as usize,
+        common::GC_REGION_ENTER_ID as usize,
+    ];
+    let names = [
+        crate::GC_COLLECT_NATIVE,
+        crate::GC_REGISTER_FINALIZER_NATIVE,
+        GC_WIRING[0].0,
+    ];
     let mut groups: Vec<usize> = ids
         .into_iter()
         .chain(names.into_iter().filter_map(common::host_native_id))
@@ -347,7 +361,11 @@ pub fn host_natives_of_groups(groups: &[(HostPush, u32, u32)]) -> Vec<Arc<dyn Na
         }
         out.resize(first as usize, Arc::clone(&absent));
         push(&mut out, &mut |_, _| {});
-        assert_eq!(out.len(), (first + count) as usize, "host group at {first} pushed another count");
+        assert_eq!(
+            out.len(),
+            (first + count) as usize,
+            "host group at {first} pushed another count"
+        );
     }
     out.resize(common::HOST_NATIVES.len(), absent);
     guard_streams(&mut out);
@@ -364,11 +382,16 @@ impl NativeFn for AbsentNative {
 
     fn signature(&self) -> &FfiSignature {
         static SIG: std::sync::OnceLock<FfiSignature> = std::sync::OnceLock::new();
-        SIG.get_or_init(|| FfiSignature::from_parts("(absent host native)".to_string(), Vec::new(), FfiType::Int).expect("absent signature"))
+        SIG.get_or_init(|| {
+            FfiSignature::from_parts("(absent host native)".to_string(), Vec::new(), FfiType::Int)
+                .expect("absent signature")
+        })
     }
 
     fn invoke(&self, _: &mut crate::Heap, _: &[Value]) -> Result<Option<Value>, FfiError> {
-        Err(FfiError::Unsupported("this executable does not link the host native".into()))
+        Err(FfiError::Unsupported(
+            "this executable does not link the host native".into(),
+        ))
     }
 
     fn is_absent(&self) -> bool {
@@ -381,7 +404,6 @@ impl NativeFn for AbsentNative {
 pub fn stream_first(name: &str) -> bool {
     STREAM_FIRST_NATIVES.contains(&name)
 }
-
 
 /// Natives whose first argument is a `Stream`.
 const STREAM_FIRST_NATIVES: &[&str] = &[
@@ -458,49 +480,76 @@ fn push_removed_stream_stub(
     });
 }
 
-fn push_result_unit_probe(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    use crate::io::{as_result_unit, IoErrorTag};
-    register(out, register_id, common::RESULT_UNIT_PROBE_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new(sig, |heap, args| {
-            let n = args.first().map(|v| v.as_int()).unwrap_or(0);
-            let r = if n < 0 { Err(IoErrorTag::InvalidInput) } else { Ok(()) };
-            Ok(Some(as_result_unit(heap, r)))
-        })
-    });
+fn push_result_unit_probe(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
+    use crate::io::{IoErrorTag, as_result_unit};
+    register(
+        out,
+        register_id,
+        common::RESULT_UNIT_PROBE_NATIVE,
+        FfiType::Int,
+        |sig| {
+            HostClosureFn::new(sig, |heap, args| {
+                let n = args.first().map(|v| v.as_int()).unwrap_or(0);
+                let r = if n < 0 {
+                    Err(IoErrorTag::InvalidInput)
+                } else {
+                    Ok(())
+                };
+                Ok(Some(as_result_unit(heap, r)))
+            })
+        },
+    );
 }
 
-fn push_simd_axpy_reduce(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    register(out, register_id, common::SIMD_AXPY_REDUCE_NATIVE, FfiType::Float, |sig| {
-        HostClosureFn::new(sig, |_heap, args| {
-            if args.len() < 5 {
-                return Ok(Some(Value::from(0.0)));
-            }
-            let n = args[0].as_int();
-            if n <= 0 {
-                return Ok(Some(Value::from(0.0)));
-            }
-            Ok(Some(Value::from(coil_simd::axpy_reduce_f64(
-                n as usize,
-                args[1].as_float(),
-                args[2].as_float(),
-                args[3].as_float(),
-                args[4].as_float(),
-            ))))
-        })
-    });
+fn push_simd_axpy_reduce(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
+    register(
+        out,
+        register_id,
+        common::SIMD_AXPY_REDUCE_NATIVE,
+        FfiType::Float,
+        |sig| {
+            HostClosureFn::new(sig, |_heap, args| {
+                if args.len() < 5 {
+                    return Ok(Some(Value::from(0.0)));
+                }
+                let n = args[0].as_int();
+                if n <= 0 {
+                    return Ok(Some(Value::from(0.0)));
+                }
+                Ok(Some(Value::from(coil_simd::axpy_reduce_f64(
+                    n as usize,
+                    args[1].as_float(),
+                    args[2].as_float(),
+                    args[3].as_float(),
+                    args[4].as_float(),
+                ))))
+            })
+        },
+    );
 }
 
 /// `thread_spawn_shared` running `spawn`.
-fn spawn_shared_native(spawn: impl Fn(&mut crate::Heap, &[Value]) -> Value + Send + Sync + 'static) -> Arc<dyn NativeFn> {
+fn spawn_shared_native(
+    spawn: impl Fn(&mut crate::Heap, &[Value]) -> Value + Send + Sync + 'static,
+) -> Arc<dyn NativeFn> {
     let sig = FfiSignature::from_parts(
         common::THREAD_SPAWN_SHARED_NATIVE.to_string(),
         vec![FfiType::Int],
         FfiType::Int,
     )
     .expect("thread_spawn_shared signature");
-    Arc::new(HostClosureFn::new_with_arity_range(sig, 1, 1 + common::MAX_THREAD_SPAWN_ARGS, move |heap: &mut crate::Heap, args: &[Value]| {
-        Ok(Some(spawn(heap, args)))
-    }))
+    Arc::new(HostClosureFn::new_with_arity_range(
+        sig,
+        1,
+        1 + common::MAX_THREAD_SPAWN_ARGS,
+        move |heap: &mut crate::Heap, args: &[Value]| Ok(Some(spawn(heap, args))),
+    ))
 }
 
 /// `thread_spawn_shared` where there are no threads to use: every spawn
@@ -508,7 +557,9 @@ fn spawn_shared_native(spawn: impl Fn(&mut crate::Heap, &[Value]) -> Value + Sen
 /// any failed spawn.
 pub fn refused_spawn_shared() -> Arc<dyn NativeFn> {
     use crate::thread::{ErrorSet, ThreadErrorTag, as_result_value};
-    spawn_shared_native(|heap, _| as_result_value(heap, ErrorSet::Thread, Err(ThreadErrorTag::Other)))
+    spawn_shared_native(|heap, _| {
+        as_result_value(heap, ErrorSet::Thread, Err(ThreadErrorTag::Other))
+    })
 }
 
 fn push_thread_spawn_shared(
@@ -521,7 +572,7 @@ fn push_thread_spawn_shared(
 }
 
 fn push_stream_fd(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    use crate::io::{as_result_value, IoErrorTag};
+    use crate::io::{IoErrorTag, as_result_value};
     register(out, register_id, STREAM_FD_NATIVE, FfiType::Int, |sig| {
         HostClosureFn::new(sig, |heap, args| {
             let r = match crate::io::stream_fd_i64(heap, args[0]) {
@@ -545,7 +596,9 @@ fn push_string_bytes(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnM
         ("string_match_at", string_match_at),
     ];
     for &(name, host) in specs {
-        register(out, register_id, name, FfiType::Int, |sig| HostClosureFn::new_direct(sig, host));
+        register(out, register_id, name, FfiType::Int, |sig| {
+            HostClosureFn::new_direct(sig, host)
+        });
     }
 }
 
@@ -553,14 +606,23 @@ fn push_string_bytes(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnM
 /// through.
 /// `from_bytes_take(buf) -> Result<string, StringError>`: `from_bytes`
 /// that moves the bytes out of a buffer nothing reads again.
-fn push_from_bytes_take(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    register(out, register_id, common::FROM_BYTES_TAKE_NATIVE, FfiType::Int, |sig| {
-        // Direct, as `from_bytes` is: it only moves the buffer's bytes.
-        HostClosureFn::new_direct(sig, |heap, args| {
-            let r = crate::io::from_bytes_take(heap, args[0]);
-            crate::str_bytes::as_string_result_value(heap, r)
-        })
-    });
+fn push_from_bytes_take(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
+    register(
+        out,
+        register_id,
+        common::FROM_BYTES_TAKE_NATIVE,
+        FfiType::Int,
+        |sig| {
+            // Direct, as `from_bytes` is: it only moves the buffer's bytes.
+            HostClosureFn::new_direct(sig, |heap, args| {
+                let r = crate::io::from_bytes_take(heap, args[0]);
+                crate::str_bytes::as_string_result_value(heap, r)
+            })
+        },
+    );
 }
 
 /// `gc_region_enter` / `gc_region_exit`: runtime hooks ([`HostOp::RegionEnter`]).
@@ -570,25 +632,44 @@ fn push_region(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&st
         (common::GC_REGION_EXIT_NATIVE, HostOp::RegionExit),
     ] {
         register(out, register_id, name, FfiType::Int, |sig| {
-            HostClosureFn::new(sig, move |_heap, _args| Err(FfiError::Unsupported(format!("{name} is a runtime hook only"))))
-                .with_host_op(op)
+            HostClosureFn::new(sig, move |_heap, _args| {
+                Err(FfiError::Unsupported(format!(
+                    "{name} is a runtime hook only"
+                )))
+            })
+            .with_host_op(op)
         });
     }
 }
 
 fn push_black_box(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    register(out, register_id, common::BLACK_BOX_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new_direct(sig, |_heap, args| args[0])
-    });
+    register(
+        out,
+        register_id,
+        common::BLACK_BOX_NATIVE,
+        FfiType::Int,
+        |sig| HostClosureFn::new_direct(sig, |_heap, args| args[0]),
+    );
 }
 
 /// `values_eq_shaped` (161): a panic stub that keeps the id. The compiler
 /// stopped emitting it in #2330 (that `==` calls compiler-made glue), and
 /// no archive of major 8 calls it.
-fn push_values_eq_shaped(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    register(out, register_id, common::VALUES_EQ_SHAPED_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new(sig, |_heap, _args| panic!("removed HostInvoke `values_eq_shaped` (`==` calls compiler-made glue)"))
-    });
+fn push_values_eq_shaped(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
+    register(
+        out,
+        register_id,
+        common::VALUES_EQ_SHAPED_NATIVE,
+        FfiType::Int,
+        |sig| {
+            HostClosureFn::new(sig, |_heap, _args| {
+                panic!("removed HostInvoke `values_eq_shaped` (`==` calls compiler-made glue)")
+            })
+        },
+    );
 }
 
 /// `string_compare(a, b) -> int`: `-1`, `0` or `1` as `a` orders before,
@@ -597,23 +678,39 @@ fn push_values_eq_shaped(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn
 fn push_string_compare(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
     // Direct (native code calls it in place): the checker passes only
     // strings; anything else orders before every string.
-    register(out, register_id, common::STRING_COMPARE_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new_direct(sig, |heap, args| {
-            let text = |v: Value| heap.str_at(v.bits());
-            let order = match (text(args[0]), text(args[1])) {
-                (Some(a), Some(b)) => a.as_ref().data.as_bytes().cmp(b.as_ref().data.as_bytes()),
-                (a, b) => a.is_some().cmp(&b.is_some()),
-            };
-            Value::from(order as i64)
-        })
-    });
+    register(
+        out,
+        register_id,
+        common::STRING_COMPARE_NATIVE,
+        FfiType::Int,
+        |sig| {
+            HostClosureFn::new_direct(sig, |heap, args| {
+                let text = |v: Value| heap.str_at(v.bits());
+                let order = match (text(args[0]), text(args[1])) {
+                    (Some(a), Some(b)) => {
+                        a.as_ref().data.as_bytes().cmp(b.as_ref().data.as_bytes())
+                    }
+                    (a, b) => a.is_some().cmp(&b.is_some()),
+                };
+                Value::from(order as i64)
+            })
+        },
+    );
 }
 
 /// `ffi::read_ints(lib, ptr, count) -> Result<Vec<int>, ffi::Error>`.
 fn push_ffi_read_ints(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    register(out, register_id, common::FFI_READ_INTS_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new(sig, |heap, args| Ok(Some(crate::ffi::read_ints(heap, args))))
-    });
+    register(
+        out,
+        register_id,
+        common::FFI_READ_INTS_NATIVE,
+        FfiType::Int,
+        |sig| {
+            HostClosureFn::new(sig, |heap, args| {
+                Ok(Some(crate::ffi::read_ints(heap, args)))
+            })
+        },
+    );
 }
 
 /// `task_*` natives and `contract_fail`: runtime hooks ([`HostOp::Task`]), like `gc_collect`.
@@ -629,7 +726,9 @@ fn push_task_natives(
         let name = common::HOST_NATIVES[id as usize].name;
         register(out, register_id, name, FfiType::Int, |sig| {
             HostClosureFn::new(sig, move |_heap, _args| {
-                Err(FfiError::Unsupported(format!("{name} is HostOp::Task (runtime hook only)")))
+                Err(FfiError::Unsupported(format!(
+                    "{name} is HostOp::Task (runtime hook only)"
+                )))
             })
             .with_host_op(HostOp::Task)
         });
@@ -638,13 +737,26 @@ fn push_task_natives(
 
 /// `startup_restore` restores a snapshot of the constant pool; the driver
 /// runs it (`HostOp::Restore`).
-fn push_startup_restore(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
+fn push_startup_restore(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
     assert_eq!(out.len(), common::STARTUP_RESTORE_ID as usize);
     crate::driver::link_restore();
-    register(out, register_id, common::STARTUP_RESTORE_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new(sig, |_heap, _args| Err(FfiError::Unsupported("startup_restore is HostOp::Restore (runtime hook only)".into())))
+    register(
+        out,
+        register_id,
+        common::STARTUP_RESTORE_NATIVE,
+        FfiType::Int,
+        |sig| {
+            HostClosureFn::new(sig, |_heap, _args| {
+                Err(FfiError::Unsupported(
+                    "startup_restore is HostOp::Restore (runtime hook only)".into(),
+                ))
+            })
             .with_host_op(HostOp::Restore)
-    });
+        },
+    );
 }
 
 /// `unwind_resume` ends a `defer` cleanup pad; the runtime runs it (`HostOp::Unwind`).
@@ -653,13 +765,18 @@ fn push_unwind_resume(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn Fn
     assert_eq!(out.len(), common::UNWIND_RESUME_ID as usize);
     register(out, register_id, name, FfiType::Int, |sig| {
         HostClosureFn::new(sig, move |_heap, _args| {
-            Err(FfiError::Unsupported(format!("{name} is HostOp::Unwind (runtime hook only)")))
+            Err(FfiError::Unsupported(format!(
+                "{name} is HostOp::Unwind (runtime hook only)"
+            )))
         })
         .with_host_op(HostOp::Unwind)
     });
 }
 
-fn push_removed_time_stubs(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
+fn push_removed_time_stubs(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
     for &(name, _) in TIME_REMOVED {
         register(out, register_id, name, FfiType::Int, |sig| {
             HostClosureFn::new(sig, move |_heap, _args| {
@@ -670,20 +787,34 @@ fn push_removed_time_stubs(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut d
 }
 
 fn push_gc_host_ops(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    register(out, register_id, crate::GC_COLLECT_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new(sig, |_heap, _args| {
-            Err(FfiError::Unsupported("gc_collect is HostOp::Collect (runtime hook only)".into()))
-        })
-        .with_host_op(HostOp::Collect)
-    });
-    register(out, register_id, crate::GC_REGISTER_FINALIZER_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new(sig, |_heap, _args| {
-            Err(FfiError::Unsupported(
-                "gc_register_finalizer is HostOp::RegisterFinalizer (runtime hook only)".into(),
-            ))
-        })
-        .with_host_op(HostOp::RegisterFinalizer)
-    });
+    register(
+        out,
+        register_id,
+        crate::GC_COLLECT_NATIVE,
+        FfiType::Int,
+        |sig| {
+            HostClosureFn::new(sig, |_heap, _args| {
+                Err(FfiError::Unsupported(
+                    "gc_collect is HostOp::Collect (runtime hook only)".into(),
+                ))
+            })
+            .with_host_op(HostOp::Collect)
+        },
+    );
+    register(
+        out,
+        register_id,
+        crate::GC_REGISTER_FINALIZER_NATIVE,
+        FfiType::Int,
+        |sig| {
+            HostClosureFn::new(sig, |_heap, _args| {
+                Err(FfiError::Unsupported(
+                    "gc_register_finalizer is HostOp::RegisterFinalizer (runtime hook only)".into(),
+                ))
+            })
+            .with_host_op(HostOp::RegisterFinalizer)
+        },
+    );
 }
 
 fn push_wiring(
@@ -694,16 +825,24 @@ fn push_wiring(
     for &(name, _, host) in table {
         register(out, register_id, name, FfiType::Int, |sig| match name {
             "vec_insert" => HostClosureFn::new(sig, |heap, args| {
-                crate::vec_ops::host_vec_insert(heap, args).map(Some).map_err(FfiError::Panic)
+                crate::vec_ops::host_vec_insert(heap, args)
+                    .map(Some)
+                    .map_err(FfiError::Panic)
             }),
             "env_exit" => HostClosureFn::new(sig, |heap, args| {
-                crate::env::try_host_exit(heap, args).map(Some).map_err(FfiError::Panic)
+                crate::env::try_host_exit(heap, args)
+                    .map(Some)
+                    .map_err(FfiError::Panic)
             }),
             common::THREAD_FREEZE_NATIVE => HostClosureFn::new(sig, |heap, args| {
-                crate::frozen::host_freeze(heap, args).map(Some).map_err(FfiError::Panic)
+                crate::frozen::host_freeze(heap, args)
+                    .map(Some)
+                    .map_err(FfiError::Panic)
             }),
             // Inside a scope the runtime suspends the task instead of calling it.
-            common::CLOCK_SLEEP_MS_NATIVE => HostClosureFn::new(sig, move |heap, args| Ok(Some(host(heap, args)))),
+            common::CLOCK_SLEEP_MS_NATIVE => {
+                HostClosureFn::new(sig, move |heap, args| Ok(Some(host(heap, args))))
+            }
             _ => HostClosureFn::new_direct(sig, host),
         });
     }
@@ -715,7 +854,10 @@ fn push_wiring(
 /// direct.
 fn push_lock_natives(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
     for &(name, arity, host) in crate::thread::LOCK_WIRING {
-        if !matches!(name, "lock_acquire" | "rw_acquire_read" | "rw_acquire_write") {
+        if !matches!(
+            name,
+            "lock_acquire" | "rw_acquire_read" | "rw_acquire_write"
+        ) {
             push_wiring(out, register_id, &[(name, arity, host)]);
             continue;
         }
@@ -731,7 +873,10 @@ fn push_lock_natives(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnM
 /// The number twins of `send`, `try_send`, `mutex`, `rwlock`,
 /// `lock_store` and `rw_store` (8.48): as their generic natives, a panic a
 /// native left pending is the caller's.
-fn push_word_value_natives(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
+fn push_word_value_natives(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
     for &(name, _, host) in crate::thread::WORD_VALUE_WIRING {
         register(out, register_id, name, FfiType::Int, |sig| {
             HostClosureFn::new(sig, move |heap, args| {
@@ -747,9 +892,19 @@ fn push_word_value_natives(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut d
 
 /// `entropy_bytes`: a negative count or a failed OS source is a Coil panic.
 fn push_entropy(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
-    register(out, register_id, common::ENTROPY_BYTES_NATIVE, FfiType::Int, |sig| {
-        HostClosureFn::new(sig, |heap, args| crate::entropy::host_bytes(heap, args).map(Some).map_err(FfiError::Panic))
-    });
+    register(
+        out,
+        register_id,
+        common::ENTROPY_BYTES_NATIVE,
+        FfiType::Int,
+        |sig| {
+            HostClosureFn::new(sig, |heap, args| {
+                crate::entropy::host_bytes(heap, args)
+                    .map(Some)
+                    .map_err(FfiError::Panic)
+            })
+        },
+    );
 }
 
 fn push_math_libm(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
@@ -774,12 +929,20 @@ fn push_removed_math_stubs(
     }
 }
 
-fn push_prelude_char_ord(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
+fn push_prelude_char_ord(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
     use crate::char_ord::{prelude_char, prelude_hash_string, prelude_ord};
-    let specs: [(&str, crate::HostValueFn); 3] =
-        [("ord", prelude_ord), ("char", prelude_char), ("hash_string", prelude_hash_string)];
+    let specs: [(&str, crate::HostValueFn); 3] = [
+        ("ord", prelude_ord),
+        ("char", prelude_char),
+        ("hash_string", prelude_hash_string),
+    ];
     for (name, host) in specs {
-        register(out, register_id, name, FfiType::Int, |sig| HostClosureFn::new_direct(sig, host));
+        register(out, register_id, name, FfiType::Int, |sig| {
+            HostClosureFn::new_direct(sig, host)
+        });
     }
 }
 
@@ -793,13 +956,17 @@ fn push_packed_la(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(
     ];
     for &(name, kernel) in specs {
         register(out, register_id, name, FfiType::Int, |sig| {
-            HostClosureFn::new(sig, move |heap, args| kernel(heap, args).map(Some).map_err(FfiError::IntTrap))
+            HostClosureFn::new(sig, move |heap, args| {
+                kernel(heap, args).map(Some).map_err(FfiError::IntTrap)
+            })
         });
     }
     // Zip/broadcast use 3 args; unary neg uses 2 (vec + meta).
     register(out, register_id, PACKED_VEC_ARITH, FfiType::Int, |sig| {
         HostClosureFn::new_with_arity_range(sig, 2, 3, |heap, args| {
-            packed_vec_arith(heap, args).map(Some).map_err(FfiError::IntTrap)
+            packed_vec_arith(heap, args)
+                .map(Some)
+                .map_err(FfiError::IntTrap)
         })
     });
 }
@@ -823,11 +990,13 @@ fn push_io_wait_raw(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMu
     for (name, handle_of) in specs {
         register(out, register_id, name, FfiType::Int, |sig| {
             HostClosureFn::new(sig, move |heap, args| {
-                Ok(match raw_await_readable(handle_of(args[0].as_int()), args[1].as_int()) {
-                    Ok(Some(())) => Some(as_result_unit(heap, Ok(()))),
-                    Ok(None) => None,
-                    Err(tag) => Some(as_result_unit(heap, Err(tag))),
-                })
+                Ok(
+                    match raw_await_readable(handle_of(args[0].as_int()), args[1].as_int()) {
+                        Ok(Some(())) => Some(as_result_unit(heap, Ok(()))),
+                        Ok(None) => None,
+                        Err(tag) => Some(as_result_unit(heap, Err(tag))),
+                    },
+                )
             })
         });
     }
@@ -910,7 +1079,10 @@ impl IoKind {
 
 /// The `io` native of `IoKind::all()[K]`: one group per kind, so an AOT
 /// executable links only the kinds its program calls.
-fn push_io_kind<const K: usize>(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize)) {
+fn push_io_kind<const K: usize>(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+) {
     push_io_native(out, register_id, IoKind::all()[K]);
 }
 
@@ -920,7 +1092,10 @@ fn io_closure<F>(sig: FfiSignature, f: F) -> HostClosureFn
 where
     F: Fn(&mut crate::Heap, &[Value]) -> Result<Option<Value>, Value> + Send + Sync + 'static,
 {
-    HostClosureFn::new(sig, move |heap, args| Ok(f(heap, args).unwrap_or_else(Some)))
+    HostClosureFn::new(
+        sig,
+        move |heap, args| Ok(f(heap, args).unwrap_or_else(Some)),
+    )
 }
 
 /// A `string` argument of an `io` native; else the failed `Result` it returns.
@@ -931,7 +1106,11 @@ fn str_arg(heap: &mut crate::Heap, v: Value) -> Result<String, Value> {
 /// The native of `kind`. Inlined into each [`push_io_kind`], where `kind` is
 /// a constant, so each group keeps its own closure only.
 #[inline(always)]
-fn push_io_native(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(&str, usize), kind: IoKind) {
+fn push_io_native(
+    out: &mut Vec<Arc<dyn NativeFn>>,
+    register_id: &mut dyn FnMut(&str, usize),
+    kind: IoKind,
+) {
     use crate::io::{
         as_result_int, as_result_option_int, as_result_unit, as_result_value, from_bytes, io_drive,
         stream_await_readable, stream_await_writable, stream_close, stream_open, stream_read,
@@ -942,12 +1121,23 @@ fn push_io_native(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(
     };
 
     // The match stays in this inlined body, so each group keeps one arm.
-    let sig = next_signature(out, register_id, common::HOST_NATIVES[kind as usize].name, FfiType::Int);
+    let sig = next_signature(
+        out,
+        register_id,
+        common::HOST_NATIVES[kind as usize].name,
+        FfiType::Int,
+    );
     let native = match kind {
         // The stdio handles are plain lookups: direct natives.
-        IoKind::Stdin => HostClosureFn::new_direct(sig, |heap, _| stream_stdin(heap).unwrap_or_default()),
-        IoKind::Stdout => HostClosureFn::new_direct(sig, |heap, _| stream_stdout(heap).unwrap_or_default()),
-        IoKind::Stderr => HostClosureFn::new_direct(sig, |heap, _| stream_stderr(heap).unwrap_or_default()),
+        IoKind::Stdin => {
+            HostClosureFn::new_direct(sig, |heap, _| stream_stdin(heap).unwrap_or_default())
+        }
+        IoKind::Stdout => {
+            HostClosureFn::new_direct(sig, |heap, _| stream_stdout(heap).unwrap_or_default())
+        }
+        IoKind::Stderr => {
+            HostClosureFn::new_direct(sig, |heap, _| stream_stderr(heap).unwrap_or_default())
+        }
         // Pure conversions: they only allocate.
         IoKind::ToBytes => HostClosureFn::new_direct(sig, |heap, args| to_bytes(heap, args[0])),
         IoKind::FromBytes => HostClosureFn::new_direct(sig, |heap, args| {
@@ -956,7 +1146,8 @@ fn push_io_native(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(
         }),
         IoKind::Open => io_closure(sig, |heap, args| {
             let path = str_arg(heap, args[0])?;
-            let mode = value_as_open_mode(heap, args[1]).map_err(|tag| as_result_value(heap, Err(tag)))?;
+            let mode =
+                value_as_open_mode(heap, args[1]).map_err(|tag| as_result_value(heap, Err(tag)))?;
             let r = stream_open(heap, &path, &mode);
             Ok(Some(as_result_value(heap, r)))
         }),
@@ -972,13 +1163,17 @@ fn push_io_native(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn FnMut(
             let r = stream_write(heap, args[0], args[1]);
             Ok(Some(as_result_int(heap, r)))
         }),
-        IoKind::AwaitReadable => io_closure(sig, |heap, args| match stream_await_readable(heap, args[0]) {
-            Ok(v) => Ok(v),
-            Err(tag) => Ok(Some(as_result_unit(heap, Err(tag)))),
+        IoKind::AwaitReadable => io_closure(sig, |heap, args| {
+            match stream_await_readable(heap, args[0]) {
+                Ok(v) => Ok(v),
+                Err(tag) => Ok(Some(as_result_unit(heap, Err(tag)))),
+            }
         }),
-        IoKind::AwaitWritable => io_closure(sig, |heap, args| match stream_await_writable(heap, args[0]) {
-            Ok(v) => Ok(v),
-            Err(tag) => Ok(Some(as_result_unit(heap, Err(tag)))),
+        IoKind::AwaitWritable => io_closure(sig, |heap, args| {
+            match stream_await_writable(heap, args[0]) {
+                Ok(v) => Ok(v),
+                Err(tag) => Ok(Some(as_result_unit(heap, Err(tag)))),
+            }
         }),
         IoKind::Drive => io_closure(sig, |heap, _| Ok(Some(io_drive(heap)))),
         IoKind::TcpConnect => io_closure(sig, |heap, args| {
@@ -1143,7 +1338,12 @@ fn push_thread_natives(out: &mut Vec<Arc<dyn NativeFn>>, register_id: &mut dyn F
         };
         register(out, register_id, name, FfiType::Int, |sig| {
             if kind == ThreadKind::Spawn {
-                HostClosureFn::new_with_arity_range(sig, 1, 1 + common::MAX_THREAD_SPAWN_ARGS, closure)
+                HostClosureFn::new_with_arity_range(
+                    sig,
+                    1,
+                    1 + common::MAX_THREAD_SPAWN_ARGS,
+                    closure,
+                )
             } else {
                 HostClosureFn::new(sig, closure)
             }
@@ -1263,11 +1463,20 @@ mod tests {
     fn every_compiler_direct_native_has_a_direct_function() {
         let natives = build_standard_host_natives(|_, _| {});
         for name in common::DIRECT_HOST_NATIVES {
-            let id = common::host_native_id(name).unwrap_or_else(|| panic!("`{name}` is not a standard native"));
+            let id = common::host_native_id(name)
+                .unwrap_or_else(|| panic!("`{name}` is not a standard native"));
             assert!(common::host_native_is_direct(id), "`{name}`");
-            assert!(natives[id].direct().is_some(), "`{name}` (id {id}) has no direct function");
+            assert!(
+                natives[id].direct().is_some(),
+                "`{name}` (id {id}) has no direct function"
+            );
         }
-        assert!(natives[common::CLOCK_SLEEP_MS_ID as usize].direct().is_none(), "sleep suspends a task");
+        assert!(
+            natives[common::CLOCK_SLEEP_MS_ID as usize]
+                .direct()
+                .is_none(),
+            "sleep suspends a task"
+        );
     }
 
     /// must accept 1..=1+MAX args and still reject garbage beyond that.
@@ -1414,49 +1623,178 @@ mod tests {
         );
         assert_eq!(names.get(200).map(String::as_str), Some("lock_acquire"));
         assert_eq!(names.get(211).map(String::as_str), Some("rw_store"));
-        assert_eq!(names.get(212).map(String::as_str), Some(common::VEC_DRAIN_NATIVE));
-        assert_eq!(names.get(213).map(String::as_str), Some(common::VEC_ROTATE_IN_NATIVE));
-        assert_eq!(names.get(214).map(String::as_str), Some(common::STARTUP_RESTORE_NATIVE));
-        assert_eq!(names.get(215).map(String::as_str), Some(common::VEC_STAMP_NATIVE));
-        assert_eq!(names.get(216).map(String::as_str), Some(common::THREAD_PAR_ROOM_NATIVE));
-        assert_eq!(names.get(217).map(String::as_str), Some(common::MAP_TABLE_NATIVE));
-        assert_eq!(names.get(226).map(String::as_str), Some(common::MAP_CLEAR_NATIVE));
-        assert_eq!(names.get(227).map(String::as_str), Some(common::MAP_PUT_NATIVE));
-        assert_eq!(names.get(228).map(String::as_str), Some(common::MAP_WORD_MODE_NATIVE));
-        assert_eq!(names.get(229).map(String::as_str), Some(common::THREAD_FREEZE_NATIVE));
-        assert_eq!(names.get(230).map(String::as_str), Some(common::FFI_F32_BITS_NATIVE));
-        assert_eq!(names.get(231).map(String::as_str), Some(common::FFI_F32_FROM_BITS_NATIVE));
-        assert_eq!(names.get(232).map(String::as_str), Some(common::FFI_TAKE_C_STRING_NATIVE));
-        assert_eq!(names.get(233).map(String::as_str), Some(common::THREAD_ATOMIC_NEW_NATIVE));
-        assert_eq!(names.get(238).map(String::as_str), Some(common::THREAD_ATOMIC_CAS_NATIVE));
-        assert_eq!(names.get(244).map(String::as_str), Some(common::THREAD_BUFFER_COPY_FROM_NATIVE));
-        assert_eq!(names.get(245).map(String::as_str), Some(common::STRING_KEEP_NATIVE));
-        assert_eq!(names.get(246).map(String::as_str), Some(common::HASH_COMBINE_NATIVE));
-        assert_eq!(names.get(247).map(String::as_str), Some(common::GC_SET_AUTO_COLLECT_NATIVE));
-        assert_eq!(names.get(249).map(String::as_str), Some(common::REALTIME_EXIT_NATIVE));
-        assert_eq!(names.get(253).map(String::as_str), Some(common::SIGNAL_NUMBER_NATIVE));
-        assert_eq!(names.get(254).map(String::as_str), Some(common::SIGNAL_DISPOSITION_NATIVE));
-        assert_eq!(names.get(255).map(String::as_str), Some(common::THREAD_SEND_WORD_NATIVE));
-        assert_eq!(names.get(260).map(String::as_str), Some(common::RW_STORE_WORD_NATIVE));
-        assert_eq!(names.get(261).map(String::as_str), Some(common::NUM_SQRT_NATIVE));
-        assert_eq!(names.get(266).map(String::as_str), Some(common::NUM_MUL_FITS_NATIVE));
-        assert_eq!(names.get(267).map(String::as_str), Some(common::IO_WAIT_FD_NATIVE));
-        assert_eq!(names.get(268).map(String::as_str), Some(common::IO_WAIT_HANDLE_NATIVE));
-        assert_eq!(names.get(269).map(String::as_str), Some(common::STRING_CONCAT_NATIVE));
-        assert_eq!(names.get(270).map(String::as_str), Some(common::MEM_LOAD8_NATIVE));
-        assert_eq!(names.get(280).map(String::as_str), Some(common::MEM_COPY_NATIVE));
-        assert_eq!(names.get(284).map(String::as_str), Some(common::MEM_RELEASE_LAST_NATIVE));
-        assert_eq!(names.get(287).map(String::as_str), Some(common::MEM_LAYOUT_NATIVE));
-        assert_eq!(names.get(288).map(String::as_str), Some(common::MEM_REGION_ENTER_NATIVE));
-        assert_eq!(names.get(290).map(String::as_str), Some(common::MEM_REGION_REFILL_NATIVE));
-        assert_eq!(names.get(291).map(String::as_str), Some(common::MEM_OS_MAP_NATIVE));
-        assert_eq!(names.get(295).map(String::as_str), Some(common::MEM_OS_PAGE_SIZE_NATIVE));
-        assert_eq!(names.get(296).map(String::as_str), Some(common::MEM_RELEASE_WORD_NATIVE));
-        assert_eq!(names.get(297).map(String::as_str), Some(common::MEM_RELEASE_TREE_NATIVE));
-        assert_eq!(names.get(298).map(String::as_str), Some(common::MEM_HOST_AVAILABLE_NATIVE));
-        assert_eq!(names.get(299).map(String::as_str), Some(common::MEM_HOST_ALLOC_NATIVE));
-        assert_eq!(names.get(300).map(String::as_str), Some(common::MEM_HOST_RESIZE_NATIVE));
-        assert_eq!(names.get(301).map(String::as_str), Some(common::MEM_HOST_FREE_NATIVE));
+        assert_eq!(
+            names.get(212).map(String::as_str),
+            Some(common::VEC_DRAIN_NATIVE)
+        );
+        assert_eq!(
+            names.get(213).map(String::as_str),
+            Some(common::VEC_ROTATE_IN_NATIVE)
+        );
+        assert_eq!(
+            names.get(214).map(String::as_str),
+            Some(common::STARTUP_RESTORE_NATIVE)
+        );
+        assert_eq!(
+            names.get(215).map(String::as_str),
+            Some(common::VEC_STAMP_NATIVE)
+        );
+        assert_eq!(
+            names.get(216).map(String::as_str),
+            Some(common::THREAD_PAR_ROOM_NATIVE)
+        );
+        assert_eq!(
+            names.get(217).map(String::as_str),
+            Some(common::MAP_TABLE_NATIVE)
+        );
+        assert_eq!(
+            names.get(226).map(String::as_str),
+            Some(common::MAP_CLEAR_NATIVE)
+        );
+        assert_eq!(
+            names.get(227).map(String::as_str),
+            Some(common::MAP_PUT_NATIVE)
+        );
+        assert_eq!(
+            names.get(228).map(String::as_str),
+            Some(common::MAP_WORD_MODE_NATIVE)
+        );
+        assert_eq!(
+            names.get(229).map(String::as_str),
+            Some(common::THREAD_FREEZE_NATIVE)
+        );
+        assert_eq!(
+            names.get(230).map(String::as_str),
+            Some(common::FFI_F32_BITS_NATIVE)
+        );
+        assert_eq!(
+            names.get(231).map(String::as_str),
+            Some(common::FFI_F32_FROM_BITS_NATIVE)
+        );
+        assert_eq!(
+            names.get(232).map(String::as_str),
+            Some(common::FFI_TAKE_C_STRING_NATIVE)
+        );
+        assert_eq!(
+            names.get(233).map(String::as_str),
+            Some(common::THREAD_ATOMIC_NEW_NATIVE)
+        );
+        assert_eq!(
+            names.get(238).map(String::as_str),
+            Some(common::THREAD_ATOMIC_CAS_NATIVE)
+        );
+        assert_eq!(
+            names.get(244).map(String::as_str),
+            Some(common::THREAD_BUFFER_COPY_FROM_NATIVE)
+        );
+        assert_eq!(
+            names.get(245).map(String::as_str),
+            Some(common::STRING_KEEP_NATIVE)
+        );
+        assert_eq!(
+            names.get(246).map(String::as_str),
+            Some(common::HASH_COMBINE_NATIVE)
+        );
+        assert_eq!(
+            names.get(247).map(String::as_str),
+            Some(common::GC_SET_AUTO_COLLECT_NATIVE)
+        );
+        assert_eq!(
+            names.get(249).map(String::as_str),
+            Some(common::REALTIME_EXIT_NATIVE)
+        );
+        assert_eq!(
+            names.get(253).map(String::as_str),
+            Some(common::SIGNAL_NUMBER_NATIVE)
+        );
+        assert_eq!(
+            names.get(254).map(String::as_str),
+            Some(common::SIGNAL_DISPOSITION_NATIVE)
+        );
+        assert_eq!(
+            names.get(255).map(String::as_str),
+            Some(common::THREAD_SEND_WORD_NATIVE)
+        );
+        assert_eq!(
+            names.get(260).map(String::as_str),
+            Some(common::RW_STORE_WORD_NATIVE)
+        );
+        assert_eq!(
+            names.get(261).map(String::as_str),
+            Some(common::NUM_SQRT_NATIVE)
+        );
+        assert_eq!(
+            names.get(266).map(String::as_str),
+            Some(common::NUM_MUL_FITS_NATIVE)
+        );
+        assert_eq!(
+            names.get(267).map(String::as_str),
+            Some(common::IO_WAIT_FD_NATIVE)
+        );
+        assert_eq!(
+            names.get(268).map(String::as_str),
+            Some(common::IO_WAIT_HANDLE_NATIVE)
+        );
+        assert_eq!(
+            names.get(269).map(String::as_str),
+            Some(common::STRING_CONCAT_NATIVE)
+        );
+        assert_eq!(
+            names.get(270).map(String::as_str),
+            Some(common::MEM_LOAD8_NATIVE)
+        );
+        assert_eq!(
+            names.get(280).map(String::as_str),
+            Some(common::MEM_COPY_NATIVE)
+        );
+        assert_eq!(
+            names.get(284).map(String::as_str),
+            Some(common::MEM_RELEASE_LAST_NATIVE)
+        );
+        assert_eq!(
+            names.get(287).map(String::as_str),
+            Some(common::MEM_LAYOUT_NATIVE)
+        );
+        assert_eq!(
+            names.get(288).map(String::as_str),
+            Some(common::MEM_REGION_ENTER_NATIVE)
+        );
+        assert_eq!(
+            names.get(290).map(String::as_str),
+            Some(common::MEM_REGION_REFILL_NATIVE)
+        );
+        assert_eq!(
+            names.get(291).map(String::as_str),
+            Some(common::MEM_OS_MAP_NATIVE)
+        );
+        assert_eq!(
+            names.get(295).map(String::as_str),
+            Some(common::MEM_OS_PAGE_SIZE_NATIVE)
+        );
+        assert_eq!(
+            names.get(296).map(String::as_str),
+            Some(common::MEM_RELEASE_WORD_NATIVE)
+        );
+        assert_eq!(
+            names.get(297).map(String::as_str),
+            Some(common::MEM_RELEASE_TREE_NATIVE)
+        );
+        assert_eq!(
+            names.get(298).map(String::as_str),
+            Some(common::MEM_HOST_AVAILABLE_NATIVE)
+        );
+        assert_eq!(
+            names.get(299).map(String::as_str),
+            Some(common::MEM_HOST_ALLOC_NATIVE)
+        );
+        assert_eq!(
+            names.get(300).map(String::as_str),
+            Some(common::MEM_HOST_RESIZE_NATIVE)
+        );
+        assert_eq!(
+            names.get(301).map(String::as_str),
+            Some(common::MEM_HOST_FREE_NATIVE)
+        );
         assert_eq!(attach, 119);
     }
 
@@ -1627,7 +1965,10 @@ mod tests {
                 .cloned()
                 .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
                 .unwrap_or_default();
-            assert!(msg.contains("removed HostInvoke") && msg.contains(name), "{name}: {msg:?}");
+            assert!(
+                msg.contains("removed HostInvoke") && msg.contains(name),
+                "{name}: {msg:?}"
+            );
         }
     }
 
@@ -2026,7 +2367,10 @@ mod tests {
         }
         let first = common::host_native_id("thread_spawn").expect("thread_spawn");
         for (i, &kind) in ThreadKind::all().iter().enumerate() {
-            assert_eq!(common::HOST_NATIVES[first + i].name, format!("thread_{}", snake(kind)));
+            assert_eq!(
+                common::HOST_NATIVES[first + i].name,
+                format!("thread_{}", snake(kind))
+            );
         }
     }
 
@@ -2034,8 +2378,20 @@ mod tests {
     fn a_table_of_some_groups_holds_their_natives_and_absent_slots_elsewhere() {
         let standard = build_standard_host_natives(|_, _| {});
         let write = common::host_native_id("write").expect("write");
-        let keep = [host_group_of(write).expect("write group"), host_group_of(common::TASK_SCOPE_OPEN_ID as usize).expect("task group")];
-        let groups: Vec<(HostPush, u32, u32)> = keep.iter().map(|&g| (STANDARD_HOST_GROUPS[g], host_group_spans()[g].0, host_group_spans()[g].1)).collect();
+        let keep = [
+            host_group_of(write).expect("write group"),
+            host_group_of(common::TASK_SCOPE_OPEN_ID as usize).expect("task group"),
+        ];
+        let groups: Vec<(HostPush, u32, u32)> = keep
+            .iter()
+            .map(|&g| {
+                (
+                    STANDARD_HOST_GROUPS[g],
+                    host_group_spans()[g].0,
+                    host_group_spans()[g].1,
+                )
+            })
+            .collect();
         let table = host_natives_of_groups(&groups);
         assert_eq!(table.len(), standard.len());
         for (id, native) in table.iter().enumerate() {
@@ -2052,7 +2408,14 @@ mod tests {
             natives.register(n);
         }
         assert!(natives.get("write").is_some());
-        assert!(natives.get("tcp_connect").is_none(), "an absent native has no name");
-        assert!(natives.host_call(common::host_native_id("tcp_connect").expect("tcp")).is_some_and(|c| c.func.is_none() && !c.on_machine));
+        assert!(
+            natives.get("tcp_connect").is_none(),
+            "an absent native has no name"
+        );
+        assert!(
+            natives
+                .host_call(common::host_native_id("tcp_connect").expect("tcp"))
+                .is_some_and(|c| c.func.is_none() && !c.on_machine)
+        );
     }
 }

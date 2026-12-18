@@ -2,15 +2,16 @@
 //! takes them, the call made through the native engine's Cranelift stub
 //! for its signature (docs/internals/c-abi-layer.md).
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 
 use common::Value;
 
 use crate::memory::{CStructLayout, FfiType, Heap, ObjString, Object};
 
 use super::direct::{
-    SizedInts, StructArray, StructBack, store_struct_element, struct_array_elements, array_buffer_from_value, byte_arg_from_value, copy_array_buffers_back, copy_byte_buffers_back, copy_singles_buffers_back,
-    singles_arg_from_value,
+    SizedInts, StructArray, StructBack, array_buffer_from_value, byte_arg_from_value,
+    copy_array_buffers_back, copy_byte_buffers_back, copy_singles_buffers_back,
+    singles_arg_from_value, store_struct_element, struct_array_elements,
 };
 use super::signature::{FfiError, FfiSignature};
 
@@ -32,7 +33,10 @@ impl PreparedCall {
     /// This call's signature at the C function `addr` (a function pointer
     /// call, #3272).
     pub fn at(&self, addr: u64) -> PreparedCall {
-        PreparedCall { addr, stub: self.stub.clone() }
+        PreparedCall {
+            addr,
+            stub: self.stub.clone(),
+        }
     }
 }
 
@@ -89,14 +93,20 @@ impl InvokeContext {
 /// Check that `sig` has a C calling convention (every parameter and the
 /// result a C type the stubs pass): what declaring it needs. The address
 /// is set once the symbol resolves.
-pub fn prepare_call(sig: &FfiSignature, layouts: &[CStructLayout]) -> Result<PreparedCall, FfiError> {
+pub fn prepare_call(
+    sig: &FfiSignature,
+    layouts: &[CStructLayout],
+) -> Result<PreparedCall, FfiError> {
     for &t in &sig.args {
         super::stub::c_type(t, layouts)?;
     }
     if sig.ret != FfiType::Void {
         super::stub::c_type(sig.ret, layouts)?;
     }
-    Ok(PreparedCall { addr: 0, stub: std::sync::OnceLock::new() })
+    Ok(PreparedCall {
+        addr: 0,
+        stub: std::sync::OnceLock::new(),
+    })
 }
 
 /// Default C argument promotions for the `...` region.
@@ -174,7 +184,12 @@ fn struct_record_slot(layout: &CStructLayout, i: usize) -> usize {
     })
 }
 
-fn instance_field(heap: &mut Heap, addr: u64, layout: &CStructLayout, i: usize) -> Result<Value, FfiError> {
+fn instance_field(
+    heap: &mut Heap,
+    addr: u64,
+    layout: &CStructLayout,
+    i: usize,
+) -> Result<Value, FfiError> {
     let fname = &layout.fields[i].0;
     let obj = heap
         .find_object_by_addr(addr)
@@ -224,12 +239,19 @@ impl Lends {
 
 /// Whether `val` is an empty `Vec`, which a lending field passes as `NULL`.
 fn lends_nothing(heap: &Heap, val: &Value) -> bool {
-    val.bits() == 0 || matches!(heap.find_object_by_addr(val.bits()), Some(Object::Array(gc)) if gc.as_ref().is_empty())
+    val.bits() == 0
+        || matches!(heap.find_object_by_addr(val.bits()), Some(Object::Array(gc)) if gc.as_ref().is_empty())
 }
 
 /// A `readonly` struct field's C pointer (#3272): the data it lends, made
 /// for the call in `lends`; `NULL` for an empty `Vec`.
-fn lend_field(heap: &mut Heap, val: &Value, fty: FfiType, layouts: &[CStructLayout], lends: &mut Lends) -> Result<u64, FfiError> {
+fn lend_field(
+    heap: &mut Heap,
+    val: &Value,
+    fty: FfiType,
+    layouts: &[CStructLayout],
+    lends: &mut Lends,
+) -> Result<u64, FfiError> {
     if !matches!(fty, FfiType::StructRef(_)) && lends_nothing(heap, val) {
         return Ok(0);
     }
@@ -262,10 +284,16 @@ fn lend_field(heap: &mut Heap, val: &Value, fty: FfiType, layouts: &[CStructLayo
             lends.ints.push(ints);
             p
         }
-        FfiType::ConstBytes => byte_arg_from_value(heap, val, false, false, &mut lends.bytes)?.0 as u64,
+        FfiType::ConstBytes => {
+            byte_arg_from_value(heap, val, false, false, &mut lends.bytes)?.0 as u64
+        }
         FfiType::Floats32 => singles_arg_from_value(heap, val, false, &mut lends.singles)?.0 as u64,
         FfiType::Strings => strings_arg(heap, val, lends)?,
-        other => return Err(FfiError::Unsupported(format!("field type `{other:?}` does not lend data"))),
+        other => {
+            return Err(FfiError::Unsupported(format!(
+                "field type `{other:?}` does not lend data"
+            )));
+        }
     })
 }
 
@@ -274,7 +302,11 @@ fn lend_field(heap: &mut Heap, val: &Value, fty: FfiType, layouts: &[CStructLayo
 pub fn strings_arg(heap: &mut Heap, val: &Value, lends: &mut Lends) -> Result<u64, FfiError> {
     let elements = match heap.find_object_by_addr(val.bits()) {
         Some(Object::Array(gc)) => gc.as_ref().iter().collect::<Vec<_>>(),
-        _ => return Err(FfiError::Unsupported("a const char ** must be a Vec<string>".into())),
+        _ => {
+            return Err(FfiError::Unsupported(
+                "a const char ** must be a Vec<string>".into(),
+            ));
+        }
     };
     let mut ptrs = Vec::with_capacity(elements.len());
     for e in &elements {
@@ -297,7 +329,12 @@ fn write_field_at(
     lends: &mut Lends,
 ) -> Result<(), FfiError> {
     match fty {
-        FfiType::StructRef(_) | FfiType::ConstStructs(_) | FfiType::Ints(_) | FfiType::ConstBytes | FfiType::Floats32 | FfiType::Strings => {
+        FfiType::StructRef(_)
+        | FfiType::ConstStructs(_)
+        | FfiType::Ints(_)
+        | FfiType::ConstBytes
+        | FfiType::Floats32
+        | FfiType::Strings => {
             let p = lend_field(heap, val, fty, layouts, lends)?;
             put_bytes(buf, offset, &p.to_ne_bytes())
         }
@@ -312,9 +349,7 @@ fn write_field_at(
         FfiType::Float => put_bytes(buf, offset, &val.as_float().to_ne_bytes()),
         FfiType::Float32 => put_bytes(buf, offset, &(val.as_float() as f32).to_ne_bytes()),
         FfiType::Bool => put_bytes(buf, offset, &[if val.as_bool() { 1 } else { 0 }]),
-        FfiType::Ptr | FfiType::Callback(_) => {
-            put_bytes(buf, offset, &(val.bits()).to_ne_bytes())
-        }
+        FfiType::Ptr | FfiType::Callback(_) => put_bytes(buf, offset, &(val.bits()).to_ne_bytes()),
         FfiType::String => {
             let p = intern_string_arg(heap, val)? as usize as u64;
             put_bytes(buf, offset, &p.to_ne_bytes())
@@ -345,19 +380,26 @@ fn write_field_at(
 /// The `len` elements of the coil array `val`, a C array field's value.
 fn c_array_elements(heap: &Heap, val: &Value, len: usize) -> Result<Vec<Value>, FfiError> {
     match heap.find_object_by_addr(val.bits()) {
-        Some(Object::Array(gc)) if gc.as_ref().len() == len => Ok((0..len).filter_map(|i| gc.as_ref().get(i)).collect()),
+        Some(Object::Array(gc)) if gc.as_ref().len() == len => {
+            Ok((0..len).filter_map(|i| gc.as_ref().get(i)).collect())
+        }
         Some(Object::Array(gc)) => Err(FfiError::Unsupported(format!(
             "a C array field of {len} elements was given {}",
             gc.as_ref().len()
         ))),
-        _ => Err(FfiError::Unsupported("a C array field must be an array".into())),
+        _ => Err(FfiError::Unsupported(
+            "a C array field must be an array".into(),
+        )),
     }
 }
 
 /// A new coil array of the C array field's `elements` (numbers or bools).
 fn new_c_array(heap: &mut Heap, elements: Vec<Value>) -> Value {
     use crate::memory::ObjArray;
-    let (obj, _) = heap.alloc(ObjArray::new(elements).of_kind(common::WORD_SCALAR), Object::Array);
+    let (obj, _) = heap.alloc(
+        ObjArray::new(elements).of_kind(common::WORD_SCALAR),
+        Object::Array,
+    );
     Value::from(obj.addr())
 }
 
@@ -386,20 +428,46 @@ fn pack_struct(
 /// Struct `id`'s C bytes of the record `value` into `out` (at least the
 /// layout's size), for a direct extern call; `false` when it cannot be
 /// packed here (the runtime's call then packs it and reports the error).
-pub fn pack_struct_into(heap: &mut Heap, value: Value, id: u32, layouts: &[CStructLayout], out: &mut [u8]) -> bool {
+pub fn pack_struct_into(
+    heap: &mut Heap,
+    value: Value,
+    id: u32,
+    layouts: &[CStructLayout],
+    out: &mut [u8],
+) -> bool {
     /// The record at `addr` as `layout`'s bytes at `base`: numbers and
     /// bools only, nested records in place, no allocation.
-    fn put(heap: &Heap, addr: u64, layout: &CStructLayout, layouts: &[CStructLayout], out: &mut [u8], base: usize, depth: u32) -> Option<()> {
-        let Some(Object::Instance(gc)) = heap.find_object_by_addr(addr) else { return None };
+    fn put(
+        heap: &Heap,
+        addr: u64,
+        layout: &CStructLayout,
+        layouts: &[CStructLayout],
+        out: &mut [u8],
+        base: usize,
+        depth: u32,
+    ) -> Option<()> {
+        let Some(Object::Instance(gc)) = heap.find_object_by_addr(addr) else {
+            return None;
+        };
         for (i, ((_, fty), &off)) in layout.fields.iter().zip(&layout.offsets).enumerate() {
             let v = gc.as_ref().slot(struct_record_slot(layout, i))?;
             let at = base + off;
             match *fty {
-                FfiType::Struct(sub) if depth < 64 => put(heap, v.bits(), layouts.get(sub as usize)?, layouts, out, at, depth + 1)?,
+                FfiType::Struct(sub) if depth < 64 => put(
+                    heap,
+                    v.bits(),
+                    layouts.get(sub as usize)?,
+                    layouts,
+                    out,
+                    at,
+                    depth + 1,
+                )?,
                 FfiType::Array(..) => {
                     let (elem, len) = fty.as_array()?;
                     let size = field_byte_size(elem, layouts).ok()?;
-                    let Some(Object::Array(arr)) = heap.find_object_by_addr(v.bits()) else { return None };
+                    let Some(Object::Array(arr)) = heap.find_object_by_addr(v.bits()) else {
+                        return None;
+                    };
                     if arr.as_ref().len() != len {
                         return None;
                     }
@@ -426,51 +494,95 @@ pub fn pack_struct_into(heap: &mut Heap, value: Value, id: u32, layouts: &[CStru
             _ => None,
         }
     }
-    layouts.get(id as usize).is_some_and(|layout| put(heap, value.bits(), layout, layouts, out, 0, 0).is_some())
+    layouts
+        .get(id as usize)
+        .is_some_and(|layout| put(heap, value.bits(), layout, layouts, out, 0, 0).is_some())
 }
 
 /// Struct `id`'s C bytes of the record `value` into `out` (at least the
 /// layout's size) as the runtime's call packs them: `string`, `ptr`,
 /// callback and lending fields too, the data they point at kept in `lends`
 /// until the call returns.
-pub fn pack_struct_lending(heap: &mut Heap, value: Value, id: u32, layouts: &[CStructLayout], out: &mut [u8], lends: &mut Lends) -> Result<(), FfiError> {
-    let layout = layouts.get(id as usize).ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+pub fn pack_struct_lending(
+    heap: &mut Heap,
+    value: Value,
+    id: u32,
+    layouts: &[CStructLayout],
+    out: &mut [u8],
+    lends: &mut Lends,
+) -> Result<(), FfiError> {
+    let layout = layouts
+        .get(id as usize)
+        .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
     let mut buf = Vec::new();
     pack_struct(heap, &value, layout, layouts, &mut buf, lends)?;
-    out.get_mut(..buf.len()).ok_or_else(|| FfiError::Unsupported("struct buffer too small".into()))?.copy_from_slice(&buf);
+    out.get_mut(..buf.len())
+        .ok_or_else(|| FfiError::Unsupported("struct buffer too small".into()))?
+        .copy_from_slice(&buf);
     Ok(())
 }
 
 /// A new record of struct `id` from its C bytes `buf` as the runtime's
 /// call makes one: `string` and `ptr` fields too.
-pub fn unpack_struct_any(heap: &mut Heap, id: u32, layouts: &[CStructLayout], buf: &[u8]) -> Result<Value, FfiError> {
-    let layout = layouts.get(id as usize).ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+pub fn unpack_struct_any(
+    heap: &mut Heap,
+    id: u32,
+    layouts: &[CStructLayout],
+    buf: &[u8],
+) -> Result<Value, FfiError> {
+    let layout = layouts
+        .get(id as usize)
+        .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
     unpack_struct(heap, layout, layouts, buf)
 }
 
 /// A new record of struct `id` from its C bytes `buf`, as a direct extern
 /// call's result; `None` when the layout is unknown.
-pub fn unpack_struct_from(heap: &mut Heap, id: u32, layouts: &[CStructLayout], buf: &[u8]) -> Option<Value> {
+pub fn unpack_struct_from(
+    heap: &mut Heap,
+    id: u32,
+    layouts: &[CStructLayout],
+    buf: &[u8],
+) -> Option<Value> {
     /// A record of `layout`'s bytes at `base`: numbers and bools, nested
     /// records made the same way.
-    fn take(heap: &mut Heap, layout: &CStructLayout, layouts: &[CStructLayout], buf: &[u8], base: usize, depth: u32) -> Option<Value> {
+    fn take(
+        heap: &mut Heap,
+        layout: &CStructLayout,
+        layouts: &[CStructLayout],
+        buf: &[u8],
+        base: usize,
+        depth: u32,
+    ) -> Option<Value> {
         use crate::memory::ObjInstance;
         let mut slots = vec![Value::default(); layout.fields.len()];
         for (i, ((_, fty), &off)) in layout.fields.iter().zip(&layout.offsets).enumerate() {
             let at = base + off;
             let v = match *fty {
-                FfiType::Struct(sub) if depth < 64 => take(heap, layouts.get(sub as usize)?, layouts, buf, at, depth + 1)?,
+                FfiType::Struct(sub) if depth < 64 => take(
+                    heap,
+                    layouts.get(sub as usize)?,
+                    layouts,
+                    buf,
+                    at,
+                    depth + 1,
+                )?,
                 FfiType::Array(..) => {
                     let (elem, len) = fty.as_array()?;
                     let size = field_byte_size(elem, layouts).ok()?;
-                    let elements = (0..len).map(|i| take_scalar(buf, at + i * size, elem)).collect::<Option<Vec<_>>>()?;
+                    let elements = (0..len)
+                        .map(|i| take_scalar(buf, at + i * size, elem))
+                        .collect::<Option<Vec<_>>>()?;
                     new_c_array(heap, elements)
                 }
                 _ => take_scalar(buf, at, *fty)?,
             };
             *slots.get_mut(struct_record_slot(layout, i))? = v;
         }
-        let (obj, _) = heap.alloc(ObjInstance::with_slots(common::FFI_STRUCT_TYPE_ID, slots), Object::Instance);
+        let (obj, _) = heap.alloc(
+            ObjInstance::with_slots(common::FFI_STRUCT_TYPE_ID, slots),
+            Object::Instance,
+        );
         Some(Value::from(obj.addr()))
     }
     /// A number or bool field of its C bytes at `at`.
@@ -480,11 +592,21 @@ pub fn unpack_struct_from(heap: &mut Heap, id: u32, layouts: &[CStructLayout], b
             FfiType::Int => Value::from(i64::from_ne_bytes(bytes(8)?.try_into().ok()?)),
             FfiType::UInt64 => Value::from(u64::from_ne_bytes(bytes(8)?.try_into().ok()?) as i64),
             FfiType::Float => Value::from(f64::from_ne_bytes(bytes(8)?.try_into().ok()?)),
-            FfiType::Float32 => Value::from(f64::from(f32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
-            FfiType::Int32 => Value::from(i64::from(i32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
-            FfiType::UInt32 => Value::from(i64::from(u32::from_ne_bytes(bytes(4)?.try_into().ok()?))),
-            FfiType::Int16 => Value::from(i64::from(i16::from_ne_bytes(bytes(2)?.try_into().ok()?))),
-            FfiType::UInt16 => Value::from(i64::from(u16::from_ne_bytes(bytes(2)?.try_into().ok()?))),
+            FfiType::Float32 => {
+                Value::from(f64::from(f32::from_ne_bytes(bytes(4)?.try_into().ok()?)))
+            }
+            FfiType::Int32 => {
+                Value::from(i64::from(i32::from_ne_bytes(bytes(4)?.try_into().ok()?)))
+            }
+            FfiType::UInt32 => {
+                Value::from(i64::from(u32::from_ne_bytes(bytes(4)?.try_into().ok()?)))
+            }
+            FfiType::Int16 => {
+                Value::from(i64::from(i16::from_ne_bytes(bytes(2)?.try_into().ok()?)))
+            }
+            FfiType::UInt16 => {
+                Value::from(i64::from(u16::from_ne_bytes(bytes(2)?.try_into().ok()?)))
+            }
             FfiType::Int8 => Value::from(i64::from(bytes(1)?[0] as i8)),
             FfiType::UInt8 => Value::from(i64::from(bytes(1)?[0])),
             FfiType::Bool => Value::from(bytes(1)?[0] != 0),
@@ -500,25 +622,55 @@ pub fn unpack_struct_from(heap: &mut Heap, id: u32, layouts: &[CStructLayout], b
 /// number or bool field is set, a nested record filled the same way, and a
 /// C array field gets a new array (arrays are copy-on-write, so the old one
 /// may have other names). `false` when `record` is not such a record.
-pub fn unpack_struct_into(heap: &mut Heap, record: Value, id: u32, layouts: &[CStructLayout], buf: &[u8]) -> bool {
-    fn fill(heap: &mut Heap, addr: u64, layout: &CStructLayout, layouts: &[CStructLayout], buf: &[u8], base: usize, depth: u32) -> Option<()> {
+pub fn unpack_struct_into(
+    heap: &mut Heap,
+    record: Value,
+    id: u32,
+    layouts: &[CStructLayout],
+    buf: &[u8],
+) -> bool {
+    fn fill(
+        heap: &mut Heap,
+        addr: u64,
+        layout: &CStructLayout,
+        layouts: &[CStructLayout],
+        buf: &[u8],
+        base: usize,
+        depth: u32,
+    ) -> Option<()> {
         for (i, ((_, fty), &off)) in layout.fields.iter().zip(&layout.offsets).enumerate() {
             let slot = struct_record_slot(layout, i);
             let at = base + off;
-            let Some(Object::Instance(mut gc)) = heap.find_object_by_addr(addr) else { return None };
+            let Some(Object::Instance(mut gc)) = heap.find_object_by_addr(addr) else {
+                return None;
+            };
             match *fty {
                 FfiType::Struct(sub) if depth < 64 => {
                     let inner = gc.as_ref().slot(slot)?;
-                    fill(heap, inner.bits(), layouts.get(sub as usize)?, layouts, buf, at, depth + 1)?;
+                    fill(
+                        heap,
+                        inner.bits(),
+                        layouts.get(sub as usize)?,
+                        layouts,
+                        buf,
+                        at,
+                        depth + 1,
+                    )?;
                 }
                 FfiType::Array(..) => {
                     let (elem, len) = fty.as_array()?;
                     let size = field_byte_size(elem, layouts).ok()?;
                     let elements = (0..len)
-                        .map(|k| read_field_bytes(buf, at + k * size, elem, heap, layouts).ok().map(|(v, _)| v))
+                        .map(|k| {
+                            read_field_bytes(buf, at + k * size, elem, heap, layouts)
+                                .ok()
+                                .map(|(v, _)| v)
+                        })
                         .collect::<Option<Vec<_>>>()?;
                     let new = new_c_array(heap, elements);
-                    let Some(Object::Instance(mut gc)) = heap.find_object_by_addr(addr) else { return None };
+                    let Some(Object::Instance(mut gc)) = heap.find_object_by_addr(addr) else {
+                        return None;
+                    };
                     let old = gc.as_ref().slot(slot)?;
                     heap.rc_retain(new);
                     gc.as_mut().set_slot(slot, new);
@@ -534,7 +686,9 @@ pub fn unpack_struct_into(heap: &mut Heap, record: Value, id: u32, layouts: &[CS
         }
         Some(())
     }
-    layouts.get(id as usize).is_some_and(|layout| fill(heap, record.bits(), layout, layouts, buf, 0, 0).is_some())
+    layouts
+        .get(id as usize)
+        .is_some_and(|layout| fill(heap, record.bits(), layout, layouts, buf, 0, 0).is_some())
 }
 
 fn field_byte_size(fty: FfiType, layouts: &[CStructLayout]) -> Result<usize, FfiError> {
@@ -544,7 +698,12 @@ fn field_byte_size(fty: FfiType, layouts: &[CStructLayout]) -> Result<usize, Ffi
         FfiType::Int16 | FfiType::UInt16 => 2,
         FfiType::Int8 | FfiType::UInt8 | FfiType::Bool => 1,
         // A field that lends data is a C pointer.
-        FfiType::StructRef(_) | FfiType::ConstStructs(_) | FfiType::Ints(_) | FfiType::ConstBytes | FfiType::Floats32 | FfiType::Strings => 8,
+        FfiType::StructRef(_)
+        | FfiType::ConstStructs(_)
+        | FfiType::Ints(_)
+        | FfiType::ConstBytes
+        | FfiType::Floats32
+        | FfiType::Strings => 8,
         FfiType::Struct(id) => {
             let layout = layouts
                 .get(id as usize)
@@ -625,7 +784,10 @@ fn unpack_struct(
     use crate::memory::ObjInstance;
     // A record: a slotted object, its slots the fields sorted by name.
     let slots = vec![Value::default(); layout.fields.len()];
-    let (obj, mut gc) = heap.alloc(ObjInstance::with_slots(common::FFI_STRUCT_TYPE_ID, slots), Object::Instance);
+    let (obj, mut gc) = heap.alloc(
+        ObjInstance::with_slots(common::FFI_STRUCT_TYPE_ID, slots),
+        Object::Instance,
+    );
     for (i, (_, fty)) in layout.fields.iter().enumerate() {
         let off = *layout
             .offsets
@@ -642,11 +804,14 @@ fn unpack_struct(
     Ok(Value::from(obj.addr()))
 }
 
-
 /// After a call that lent packed arrays of structs: the elements C
 /// changed go back into their arrays as new records. Sized integer
 /// arrays C changed go back too.
-fn copy_struct_arrays_back(ctx: &mut InvokeContext, arrays: &[StructArray], sized: &[SizedInts]) -> Result<(), FfiError> {
+fn copy_struct_arrays_back(
+    ctx: &mut InvokeContext,
+    arrays: &[StructArray],
+    sized: &[SizedInts],
+) -> Result<(), FfiError> {
     for s in sized {
         s.write_back(ctx.heap());
     }
@@ -655,10 +820,18 @@ fn copy_struct_arrays_back(ctx: &mut InvokeContext, arrays: &[StructArray], size
     }
     let layouts: &[CStructLayout] = ctx.layouts_for_call();
     for array in arrays {
-        let Some(layout) = layouts.get(array.id as usize) else { continue };
+        let Some(layout) = layouts.get(array.id as usize) else {
+            continue;
+        };
         for i in array.changed() {
             if array.back == StructBack::Record {
-                unpack_struct_into(ctx.heap(), Value::from(array.addr), array.id, layouts, array.element(i));
+                unpack_struct_into(
+                    ctx.heap(),
+                    Value::from(array.addr),
+                    array.id,
+                    layouts,
+                    array.element(i),
+                );
                 continue;
             }
             let record = unpack_struct(ctx.heap(), layout, layouts, array.element(i))?;
@@ -856,7 +1029,8 @@ pub fn invoke_extern(
                 // Lent only when no other argument is the same word.
                 let lend = ctx.lend_arrays
                     && args.iter().filter(|a| a.bits() == value.bits()).count() == 1;
-                let (ptr, heap_addr) = singles_arg_from_value(ctx.heap(), value, lend, &mut singles_buffers)?;
+                let (ptr, heap_addr) =
+                    singles_arg_from_value(ctx.heap(), value, lend, &mut singles_buffers)?;
                 if let Some(addr) = heap_addr {
                     singles_copy_back.push((addr, singles_buffers.len() - 1));
                 }
@@ -880,20 +1054,30 @@ pub fn invoke_extern(
                 ptr_storage.push(ints.as_mut_ptr());
                 sized.push(ints);
             }
-            FfiType::Structs(id) | FfiType::ConstStructs(id) | FfiType::StructRef(id) | FfiType::StructMut(id) => {
+            FfiType::Structs(id)
+            | FfiType::ConstStructs(id)
+            | FfiType::StructRef(id)
+            | FfiType::StructMut(id) => {
                 // A packed C array of the records (#3271), or one record by
                 // pointer (#3272), and what goes back after the call.
                 let layouts: &[CStructLayout] = ctx.layouts_for_call();
-                let layout = layouts
-                    .get(*id as usize)
-                    .ok_or_else(|| FfiError::Unsupported(format!("unknown struct layout id {id}")))?;
+                let layout = layouts.get(*id as usize).ok_or_else(|| {
+                    FfiError::Unsupported(format!("unknown struct layout id {id}"))
+                })?;
                 let (elements, back) = match ty {
-                    FfiType::Structs(_) => (struct_array_elements(ctx.heap(), value)?, StructBack::Elements),
-                    FfiType::ConstStructs(_) => (struct_array_elements(ctx.heap(), value)?, StructBack::Nothing),
+                    FfiType::Structs(_) => (
+                        struct_array_elements(ctx.heap(), value)?,
+                        StructBack::Elements,
+                    ),
+                    FfiType::ConstStructs(_) => (
+                        struct_array_elements(ctx.heap(), value)?,
+                        StructBack::Nothing,
+                    ),
                     FfiType::StructRef(_) => (vec![*value], StructBack::Nothing),
                     _ => (vec![*value], StructBack::Record),
                 };
-                let mut array = StructArray::new(value.bits(), *id, layout.size, elements.len()).with_back(back);
+                let mut array = StructArray::new(value.bits(), *id, layout.size, elements.len())
+                    .with_back(back);
                 let mut buf = Vec::new();
                 for (k, e) in elements.iter().enumerate() {
                     pack_struct(ctx.heap(), e, layout, layouts, &mut buf, &mut lends)?;
@@ -916,7 +1100,9 @@ pub fn invoke_extern(
                 slots.push(ArgSlot::Struct(struct_bufs.len() - 1));
             }
             FfiType::Array(..) => {
-                return Err(FfiError::Unsupported("a C array is a struct field type, not an argument type".into()));
+                return Err(FfiError::Unsupported(
+                    "a C array is a struct field type, not an argument type".into(),
+                ));
             }
             FfiType::Void => return Err(FfiError::VoidArgument { index: i }),
         }
@@ -955,7 +1141,11 @@ pub fn invoke_extern(
                 "Bytes, ConstBytes, a Vec of float32 or a sized integer, a Vec of an extern struct and a struct by pointer are argument types; return a Ptr or the struct instead".into(),
             ));
         }
-        FfiType::Array(..) => return Err(FfiError::Unsupported("a C array is a struct field type, not a result type".into())),
+        FfiType::Array(..) => {
+            return Err(FfiError::Unsupported(
+                "a C array is a struct field type, not a result type".into(),
+            ));
+        }
         _ => {}
     }
     let ret_layout = match sig.ret {
@@ -972,7 +1162,12 @@ pub fn invoke_extern(
     };
     // A call stub stores a struct's registers whole.
     // Most results fit on the stack; a large struct gets a buffer.
-    let ret_words = ret_layout.as_ref().map_or(0, |(_, n)| *n).max(32).div_ceil(8) + 1;
+    let ret_words = ret_layout
+        .as_ref()
+        .map_or(0, |(_, n)| *n)
+        .max(32)
+        .div_ceil(8)
+        + 1;
     let mut ret_small = [0u64; 8];
     let mut ret_big = Vec::new();
     let ret_buf: &mut [u64] = if ret_words <= ret_small.len() {
@@ -986,9 +1181,25 @@ pub fn invoke_extern(
         let layouts = ctx.layouts();
         let c = |t: &FfiType| super::stub::c_type(*t, layouts);
         Ok(super::stub::StubSig {
-            params: effective_types[..nfixed].iter().map(c).collect::<Result<_, _>>()?,
-            variadic: if sig.variadic { Some(effective_types[nfixed..].iter().map(c).collect::<Result<_, _>>()?) } else { None },
-            ret: if sig.ret == FfiType::Void { None } else { Some(super::stub::c_type(sig.ret, layouts)?) },
+            params: effective_types[..nfixed]
+                .iter()
+                .map(c)
+                .collect::<Result<_, _>>()?,
+            variadic: if sig.variadic {
+                Some(
+                    effective_types[nfixed..]
+                        .iter()
+                        .map(c)
+                        .collect::<Result<_, _>>()?,
+                )
+            } else {
+                None
+            },
+            ret: if sig.ret == FfiType::Void {
+                None
+            } else {
+                Some(super::stub::c_type(sig.ret, layouts)?)
+            },
         })
     };
     let stub = match prepared.stub.get() {
@@ -1014,7 +1225,9 @@ pub fn invoke_extern(
     Ok(Some(match sig.ret {
         FfiType::Void => return Ok(None),
         FfiType::Int | FfiType::Int32 | FfiType::Int16 | FfiType::Int8 => Value::from(word as i64),
-        FfiType::UInt8 | FfiType::UInt16 | FfiType::UInt32 | FfiType::UInt64 => Value::from(word as i64),
+        FfiType::UInt8 | FfiType::UInt16 | FfiType::UInt32 | FfiType::UInt64 => {
+            Value::from(word as i64)
+        }
         FfiType::Float => Value::from(f64::from_bits(word)),
         FfiType::Float32 => Value::from(f64::from(f32::from_bits(word as u32))),
         FfiType::Bool => Value::from(word as u8 != 0),
@@ -1025,7 +1238,9 @@ pub fn invoke_extern(
                 // SAFETY: C returned a NUL-terminated string.
                 let s = unsafe { CStr::from_ptr(word as *const c_char) };
                 let data = s.to_string_lossy();
-                let (obj, _gc) = ctx.heap().alloc(ObjString::from(data.as_ref()), Object::String);
+                let (obj, _gc) = ctx
+                    .heap()
+                    .alloc(ObjString::from(data.as_ref()), Object::String);
                 Value::from(obj.addr())
             }
         }
@@ -1036,7 +1251,8 @@ pub fn invoke_extern(
             let (layout, nbytes) = ret_layout.expect("a struct result has its layout");
             let layouts: &[CStructLayout] = ctx.layouts_for_call();
             // SAFETY: the buffer holds at least `nbytes`.
-            let bytes = unsafe { std::slice::from_raw_parts(ret_buf.as_ptr().cast::<u8>(), nbytes) };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ret_buf.as_ptr().cast::<u8>(), nbytes) };
             unpack_struct(ctx.heap(), &layout, layouts, bytes)?
         }
         _ => unreachable!("argument-only result types were refused above"),
@@ -1136,7 +1352,11 @@ mod tests {
         prepared.addr = sum_then_fill as *const () as u64;
         let mut heap = Heap::default();
         let (obj, gc) = heap.alloc(
-            ObjArray::new(vec![Value::from(1_i64), Value::from(2_i64), Value::from(255_i64)]),
+            ObjArray::new(vec![
+                Value::from(1_i64),
+                Value::from(2_i64),
+                Value::from(255_i64),
+            ]),
             Object::Array,
         );
         let args = [Value::from(obj.addr()), Value::from(3_i64)];
@@ -1186,7 +1406,14 @@ mod tests {
         prepared.addr = sum_const_bytes as *const () as u64;
         let mut ctx = InvokeContext::new(heap, &[]);
         let mut closures = Vec::new();
-        invoke_extern(&prepared, &sig, &[arg, Value::from(n)], None, &mut ctx, &mut closures)
+        invoke_extern(
+            &prepared,
+            &sig,
+            &[arg, Value::from(n)],
+            None,
+            &mut ctx,
+            &mut closures,
+        )
     }
 
     #[test]
@@ -1194,7 +1421,9 @@ mod tests {
         use crate::memory::ObjString;
         let mut heap = Heap::default();
         let (obj, gc) = heap.alloc(ObjString::from("AB\u{e9}"), Object::String);
-        let ret = const_bytes_call(&mut heap, Value::from(obj.addr()), 4).unwrap().unwrap();
+        let ret = const_bytes_call(&mut heap, Value::from(obj.addr()), 4)
+            .unwrap()
+            .unwrap();
         assert_eq!(ret.as_int(), 65 + 66 + 0xc3 + 0xa9);
         let data = gc.as_ref().data.as_bytes().as_ptr() as usize;
         assert_eq!(CONST_BYTES_SEEN.get(), data);
@@ -1205,10 +1434,16 @@ mod tests {
         use crate::memory::ObjArray;
         let mut heap = Heap::default();
         let (obj, gc) = heap.alloc(
-            ObjArray::new(vec![Value::from(1_i64), Value::from(2_i64), Value::from(255_i64)]),
+            ObjArray::new(vec![
+                Value::from(1_i64),
+                Value::from(2_i64),
+                Value::from(255_i64),
+            ]),
             Object::Array,
         );
-        let ret = const_bytes_call(&mut heap, Value::from(obj.addr()), 3).unwrap().unwrap();
+        let ret = const_bytes_call(&mut heap, Value::from(obj.addr()), 3)
+            .unwrap()
+            .unwrap();
         assert_eq!(ret.as_int(), 258);
         let after: Vec<i64> = gc.as_ref().iter().map(|v| v.as_int()).collect();
         assert_eq!(after, vec![1, 2, 255]);
@@ -1282,17 +1517,29 @@ mod tests {
         let arr = Value::from(obj.addr());
         let ret = byte_call(&mut heap, f, FfiType::Floats32, &[arr, n], true);
         assert_eq!(ret.unwrap().unwrap().as_int(), 3);
-        assert_eq!(CONST_BYTES_SEEN.get(), gc.as_ref().singles().unwrap().as_ptr() as usize);
+        assert_eq!(
+            CONST_BYTES_SEEN.get(),
+            gc.as_ref().singles().unwrap().as_ptr() as usize
+        );
         assert_eq!(gc.as_ref().singles(), Some(&[1.0f32, 3.0, -4.0][..]));
         // Lending off: a copy, written back.
         let ret = byte_call(&mut heap, f, FfiType::Floats32, &[arr, n], false);
         assert_eq!(ret.unwrap().unwrap().as_int(), 3);
-        assert_ne!(CONST_BYTES_SEEN.get(), gc.as_ref().singles().unwrap().as_ptr() as usize);
+        assert_ne!(
+            CONST_BYTES_SEEN.get(),
+            gc.as_ref().singles().unwrap().as_ptr() as usize
+        );
         assert_eq!(gc.as_ref().singles(), Some(&[2.0f32, 6.0, -8.0][..]));
         // Word storage holding singles' values: copied in as singles and back.
         let words = vec![Value::from(0.25), Value::from(4.0), Value::from(1.0)];
         let (obj, gc) = heap.alloc(ObjArray::new(words), Object::Array);
-        let ret = byte_call(&mut heap, f, FfiType::Floats32, &[Value::from(obj.addr()), n], true);
+        let ret = byte_call(
+            &mut heap,
+            f,
+            FfiType::Floats32,
+            &[Value::from(obj.addr()), n],
+            true,
+        );
         assert_eq!(ret.unwrap().unwrap().as_int(), 3);
         let after: Vec<f64> = gc.as_ref().iter().map(|v| v.as_float()).collect();
         assert_eq!(after, vec![0.5, 8.0, 2.0]);
@@ -1328,7 +1575,9 @@ mod tests {
         use crate::memory::ObjString;
         let mut heap = Heap::default();
         let (obj, _gc) = heap.alloc(ObjString::from(""), Object::String);
-        let ret = const_bytes_call(&mut heap, Value::from(obj.addr()), 0).unwrap().unwrap();
+        let ret = const_bytes_call(&mut heap, Value::from(obj.addr()), 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(ret.as_int(), 0);
         assert_ne!(CONST_BYTES_SEEN.get(), 0);
     }
@@ -1484,8 +1733,7 @@ mod tests {
         let args = [Value::from(1_i64)];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let err =
-            invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
+        let err = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
         assert!(matches!(
             err,
             FfiError::ArityMismatch {
@@ -1521,8 +1769,8 @@ mod tests {
         let args: [Value; 0] = [];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let err = invoke_extern(&prepared, &sig, &args, Some(&[]), &mut ctx, &mut closures)
-            .unwrap_err();
+        let err =
+            invoke_extern(&prepared, &sig, &args, Some(&[]), &mut ctx, &mut closures).unwrap_err();
         assert!(matches!(
             err,
             FfiError::ArityMismatch {
@@ -1547,8 +1795,7 @@ mod tests {
         let args = [Value::from(obj.addr())];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let err =
-            invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
+        let err = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
         assert!(matches!(err, FfiError::Unsupported(_)));
     }
 
@@ -1673,7 +1920,11 @@ mod tests {
 
         let mut heap = Heap::default();
         // A record: its slots are the fields sorted by name.
-        let slots = vec![Value::from(1i64), Value::from(0x11223344i64), Value::from(7i64)];
+        let slots = vec![
+            Value::from(1i64),
+            Value::from(0x11223344i64),
+            Value::from(7i64),
+        ];
         let (obj, _) = heap.alloc(
             crate::memory::ObjInstance::with_slots(common::FFI_STRUCT_TYPE_ID, slots),
             Object::Instance,
@@ -1728,8 +1979,7 @@ mod tests {
         let args = [Value::from(obj.addr())];
         let mut ctx = InvokeContext::new(&mut heap, &[]);
         let mut closures = Vec::new();
-        let err =
-            invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
+        let err = invoke_extern(&prepared, &sig, &args, None, &mut ctx, &mut closures).unwrap_err();
         assert!(matches!(err, FfiError::InteriorNul));
         assert_eq!(heap.ffi_string_live_count(), 0);
     }

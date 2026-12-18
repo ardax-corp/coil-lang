@@ -116,12 +116,17 @@ fn values_eq_rec(heap: &Heap, a: Value, b: Value, walk: &mut Walk) -> bool {
             } else if let (Some(x), Some(y)) = (ea.bytes(), eb.bytes()) {
                 x == y
             } else {
-                ea.iter().zip(eb.iter()).all(|(x, y)| values_eq_rec(heap, x, y, walk))
+                ea.iter()
+                    .zip(eb.iter())
+                    .all(|(x, y)| values_eq_rec(heap, x, y, walk))
             }
         }
         (Object::String(ga), Object::String(gb)) => ga.as_ref().data == gb.as_ref().data,
         _ => match product_slots(&oa, &ob) {
-            Some((sa, sb)) => sa.iter().zip(sb).all(|(x, y)| values_eq_rec(heap, *x, *y, walk)),
+            Some((sa, sb)) => sa
+                .iter()
+                .zip(sb)
+                .all(|(x, y)| values_eq_rec(heap, *x, *y, walk)),
             None => false,
         },
     };
@@ -192,10 +197,7 @@ mod tests {
     #[test]
     fn array_deep_ne_different_len() {
         let mut heap = Heap::default();
-        let (oa, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(1_i64)]),
-            Object::Array,
-        );
+        let (oa, _) = heap.alloc(ObjArray::new(vec![Value::from(1_i64)]), Object::Array);
         let (ob, _) = heap.alloc(
             ObjArray::new(vec![Value::from(1_i64), Value::from(2_i64)]),
             Object::Array,
@@ -232,8 +234,16 @@ mod tests {
         let some = |heap: &mut Heap, addr: u64| {
             heap.alloc_enum_value(0, EnumPayload::one(Value::from(addr)))
         };
-        let (e1, e2, e3) = (some(&mut heap, a1), some(&mut heap, a2), some(&mut heap, a3));
-        assert_eq!(flat_eq(&heap, e1, e2), None, "array payload needs the cycle-aware walk");
+        let (e1, e2, e3) = (
+            some(&mut heap, a1),
+            some(&mut heap, a2),
+            some(&mut heap, a3),
+        );
+        assert_eq!(
+            flat_eq(&heap, e1, e2),
+            None,
+            "array payload needs the cycle-aware walk"
+        );
         assert!(values_eq(&heap, e1, e2));
         assert!(!values_eq(&heap, e1, e3));
 
@@ -251,14 +261,24 @@ mod tests {
         let (sa, _) = heap.alloc(ObjString::from("q"), Object::String);
         let (sb, _) = heap.alloc(ObjString::from("q"), Object::String);
         let inst = |heap: &mut Heap, id: u32, s: u64, n: i64| {
-            let (o, _) = heap.alloc(ObjInstance::with_slots(id, vec![Value::from(n), Value::from(s)]), Object::Instance);
+            let (o, _) = heap.alloc(
+                ObjInstance::with_slots(id, vec![Value::from(n), Value::from(s)]),
+                Object::Instance,
+            );
             Value::from(o.addr())
         };
         let rec = common::RECORD_TYPE_ID_BASE;
-        let (r1, r2, r3) = (inst(&mut heap, rec, sa.addr(), 1), inst(&mut heap, rec, sb.addr(), 1), inst(&mut heap, rec, sb.addr(), 2));
+        let (r1, r2, r3) = (
+            inst(&mut heap, rec, sa.addr(), 1),
+            inst(&mut heap, rec, sb.addr(), 1),
+            inst(&mut heap, rec, sb.addr(), 2),
+        );
         assert!(values_eq(&heap, r1, r2));
         assert!(!values_eq(&heap, r1, r3));
-        let (c1, c2) = (inst(&mut heap, 1, sa.addr(), 1), inst(&mut heap, 1, sa.addr(), 1));
+        let (c1, c2) = (
+            inst(&mut heap, 1, sa.addr(), 1),
+            inst(&mut heap, 1, sa.addr(), 1),
+        );
         assert!(!values_eq(&heap, c1, c2));
         assert!(values_eq(&heap, c1, c1));
     }
@@ -279,8 +299,14 @@ mod tests {
     #[test]
     fn tuple_deep_eq() {
         let mut heap = Heap::default();
-        let (ta, _) = heap.alloc(ObjEnum::tuple(&[Value::from(3_i64), Value::from(4_i64)], 0), Object::Enum);
-        let (tb, _) = heap.alloc(ObjEnum::tuple(&[Value::from(3_i64), Value::from(4_i64)], 0), Object::Enum);
+        let (ta, _) = heap.alloc(
+            ObjEnum::tuple(&[Value::from(3_i64), Value::from(4_i64)], 0),
+            Object::Enum,
+        );
+        let (tb, _) = heap.alloc(
+            ObjEnum::tuple(&[Value::from(3_i64), Value::from(4_i64)], 0),
+            Object::Enum,
+        );
         assert!(values_eq(
             &heap,
             Value::from(ta.addr()),
@@ -291,14 +317,8 @@ mod tests {
     #[test]
     fn self_loop_arrays_are_equal() {
         let mut heap = Heap::default();
-        let (oa, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
-        let (ob, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
+        let (oa, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let (ob, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
         set_array_elem(&heap, oa.addr(), 0, Value::from(oa.addr()));
         set_array_elem(&heap, ob.addr(), 0, Value::from(ob.addr()));
         assert!(values_eq(
@@ -312,18 +332,9 @@ mod tests {
     fn one_cycle_ne_two_cycle() {
         // a = [a]  vs  b = [c], c = [b]
         let mut heap = Heap::default();
-        let (oa, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
-        let (ob, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
-        let (oc, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
+        let (oa, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let (ob, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let (oc, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
         set_array_elem(&heap, oa.addr(), 0, Value::from(oa.addr()));
         set_array_elem(&heap, ob.addr(), 0, Value::from(oc.addr()));
         set_array_elem(&heap, oc.addr(), 0, Value::from(ob.addr()));
@@ -344,33 +355,36 @@ mod tests {
         let (c2, _) = heap.alloc(ObjArray::new(vec![Value::from(7_i64)]), Object::Array);
         let shared = Value::from(inner.addr());
         let (oa, _) = heap.alloc(ObjArray::new(vec![shared, shared]), Object::Array);
-        let (ob, _) = heap.alloc(ObjArray::new(vec![Value::from(c1.addr()), Value::from(c2.addr())]), Object::Array);
-        assert!(values_eq(&heap, Value::from(oa.addr()), Value::from(ob.addr())));
-        assert!(values_eq(&heap, Value::from(ob.addr()), Value::from(oa.addr())));
+        let (ob, _) = heap.alloc(
+            ObjArray::new(vec![Value::from(c1.addr()), Value::from(c2.addr())]),
+            Object::Array,
+        );
+        assert!(values_eq(
+            &heap,
+            Value::from(oa.addr()),
+            Value::from(ob.addr())
+        ));
+        assert!(values_eq(
+            &heap,
+            Value::from(ob.addr()),
+            Value::from(oa.addr())
+        ));
         set_array_elem(&heap, c2.addr(), 0, Value::from(8_i64));
-        assert!(!values_eq(&heap, Value::from(oa.addr()), Value::from(ob.addr())));
+        assert!(!values_eq(
+            &heap,
+            Value::from(oa.addr()),
+            Value::from(ob.addr())
+        ));
     }
 
     #[test]
     fn matching_two_cycles_are_equal() {
         // a=[b], b=[a]  vs  c=[d], d=[c]
         let mut heap = Heap::default();
-        let (oa, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
-        let (ob, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
-        let (oc, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
-        let (od, _) = heap.alloc(
-            ObjArray::new(vec![Value::from(0_i64)]),
-            Object::Array,
-        );
+        let (oa, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let (ob, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let (oc, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
+        let (od, _) = heap.alloc(ObjArray::new(vec![Value::from(0_i64)]), Object::Array);
         set_array_elem(&heap, oa.addr(), 0, Value::from(ob.addr()));
         set_array_elem(&heap, ob.addr(), 0, Value::from(oa.addr()));
         set_array_elem(&heap, oc.addr(), 0, Value::from(od.addr()));
@@ -407,14 +421,8 @@ mod tests {
         let mut heap = Heap::default();
         let (payload, _) = heap.alloc(ObjString::from("n"), Object::String);
         let member = Value::from(payload.addr());
-        let (ok, _) = heap.alloc(
-            ObjEnum::new(0, EnumPayload::one(member)),
-            Object::Enum,
-        );
-        let (err, _) = heap.alloc(
-            ObjEnum::new(1, EnumPayload::one(member)),
-            Object::Enum,
-        );
+        let (ok, _) = heap.alloc(ObjEnum::new(0, EnumPayload::one(member)), Object::Enum);
+        let (err, _) = heap.alloc(ObjEnum::new(1, EnumPayload::one(member)), Object::Enum);
         assert!(!values_eq(
             &heap,
             Value::from(ok.addr()),

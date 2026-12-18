@@ -38,7 +38,10 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
         // Keep zero rows for the existing cycle_drops hook ABI. Only
         // Boolean classifiers lack a disposition, so use the folded Coil
         // release key and the observed suspended-frame fact for them.
-        let mut selected = batch.cleanup.as_deref().map(|rows| rows.iter().copied().peekable());
+        let mut selected = batch
+            .cleanup
+            .as_deref()
+            .map(|rows| rows.iter().copied().peekable());
         let mut drops = Vec::with_capacity(garbage.len());
         for &o in &garbage {
             let due = match &mut selected {
@@ -52,7 +55,9 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
             } else {
                 // Registration and claim must still agree. A missing
                 // binding invalidates the batch before any mutation.
-                let Some(pc) = h.rt().pending_finalizer(o) else { return };
+                let Some(pc) = h.rt().pending_finalizer(o) else {
+                    return;
+                };
                 u64::from(pc) + 2
             };
             drops.push([o.addr(), action]);
@@ -60,12 +65,19 @@ fn cycles<H: GcHost + ?Sized>(h: &mut H) {
         if selected.is_some_and(|mut rows| rows.next().is_some()) {
             return;
         }
-        let schedule = h.rt().heap.slab_code().and_then(|code| code.strategy().cycle_drops)
-            .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cycle_drops));
+        let schedule = h
+            .rt()
+            .heap
+            .slab_code()
+            .and_then(|code| code.strategy().cycle_drops)
+            .unwrap_or(crate::native::SlabFn::Native(
+                crate::native::bootstrap::cycle_drops,
+            ));
         let frame = [pass, drops.as_mut_ptr() as u64];
         // SAFETY: compaction writes at most the input length and
         // finishes before any user code can mutate the heap.
-        let n = unsafe { schedule.call(std::ptr::null(), frame.as_ptr() as u64, drops.len() as u64) };
+        let n =
+            unsafe { schedule.call(std::ptr::null(), frame.as_ptr() as u64, drops.len() as u64) };
         if n == u64::MAX {
             return;
         }
