@@ -273,6 +273,33 @@ the interpreter;
   needs an independent current park or a verified frame-free completion.
   Pinned or shared edges and vectors absent from the active snapshot
   remain outside this exception.
+- **Synchronous sweep callbacks.** For an explicit MarkSweep request with
+  a complete caller snapshot, the packager can supply an optional table
+  of scalar drops and their acyclic, direct, zero-argument helpers. The
+  runner reconstructs it from final MIR, checks the actual entry and code
+  slots, and requires scalar static slots. Old packagers and runners keep
+  the callback-free rule. The archive format is unchanged.
+  Only single-block integer constants, static loads and stores, addition,
+  receiver keepalive and verified helper calls are admitted. No parking,
+  indirect calls, recursion, nested collection, resurrection, explicit
+  panic or managed allocation is admitted. Pressure collection cannot
+  enter callbacks.
+
+  Synchronous admission requires empty callback and deferred-release
+  queues. Returning a temporary hold also drains pending zero counts and
+  ownership handoffs. Their descendants lie outside the projected batch,
+  so outstanding work stays on the ordinary release path.
+  Before mutation the collector checks the entire selected set against
+  Coil's release hooks and cleanup sequence. Every counted edge in this
+  path must reach a certified local leaf instance. Repeated edges consume
+  separate counts and the last release determines callback order. A single
+  uncertified callback blocks the entire sweep. The driver holds the whole
+  batch through invocation and claims each drop immediately before entry.
+  On a checked addition overflow it skips later claims, releases the holds
+  and exits with the language error. Terminal host traps cannot return to
+  this cleanup. A subsequent sweep always requires fresh publication.
+  Run `scripts/wasm_sync_drop.sh COIL RUNNER_WASM STDLIB_ROOT` for the
+  ordered, mixed-eligibility, deferred-release and overflow cases.
 - **Explicit finalizer calls** use the same `coil_native_claim` as MIR before
   calling a compiled, non-suspending `drop` with one receiver and a single
   result word. A zero claim skips the call and returns zero. The caller

@@ -1204,6 +1204,11 @@ fn package_wasm(
     };
     let archive = payload_bytes(pipeline, &program);
     let package = append_package_payload_with_natives(&[], &archive, None, flags, ARCHIVE_VERSION);
+    let (runner_bytes, code) = if pipeline.memory() == common::MemoryStrategy::MarkSweep {
+        crate::package_wasm::with_proof(runner_bytes, code, &program.native_mir)
+    } else {
+        (runner_bytes, code)
+    };
     let module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code) {
         Ok(m) => m,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display())),

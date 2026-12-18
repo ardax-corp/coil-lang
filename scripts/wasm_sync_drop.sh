@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Run with COIL RUNNER_WASM STDLIB_ROOT. The weak observation precedes
+# shutdown. Neither a deferred drop nor a shutdown-only error can pass.
+set -euo pipefail
+fixture=$(dirname "$0")/wasm_sync_drop.coil
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp "$fixture" "$tmp/ordered.coil"
+sed -e '/^use gc/i use task::sleep;' -e 's/double(); score/sleep(1); double(); score/' "$fixture" > "$tmp/parking.coil"
+# The first callback succeeds, the second overflows in its direct helper.
+sed 's/static let score: int = 0;/static let score: int = 4611686018427387903;/' "$fixture" > "$tmp/overflow.coil"
+
+# The compiled second pair currently uses a counted box. Clearing the
+# vector puts its zero count on the deferred queue. A synchronous batch
+# must not drain that work when it returns its own last temporary hold.
+sed '/    let first: Vec<Ticket>/,/    if last\[0\].id/c\
+    let links: Vec<(Ticket, Waiter)> = [];\
+    links.push((a, new Waiter(19)));\
+    links.push((a, new Waiter(17)));\
+    links.clear();\
+    if links.len() != 0 { panic "clear"; }' "$fixture" > "$tmp/pending.coil"
+
+# Reporting between requests lets normal code drain the pending box.
+# A fresh snapshot can then authorize the remaining callbacks.
+awk '/^    collect\(\);/ {
+    print
+    print "    let _ = println(format(\"%i %i\", tickets, waiters));"
+    if (++n == 2) print
+    next
+} { print }' "$tmp/pending.coil" > "$tmp/recovery.coil"
+
+for mode in 0 1; do
+  for level in 0 2; do
+    for case in ordered parking overflow pending recovery; do
+      out="$tmp/$case-$level-$mode"
+      COIL_WASM_CODEGEN=$mode "$1" package --root "$3" --target wasm32-wasip1 --runner "$2" \
+        --memory gc --auto-par off --fold-calls off --no-build-cache -O"$level" \
+        -o "$out.wasm" "$tmp/$case.coil" 2>"$out.pack" || { cat "$out.pack"; exit 1; }
+      if [[ $mode == 1 ]]; then
+        grep -Eq '^compiled [1-9][0-9]* bodies to wasm; 0 run on the interpreter$' "$out.pack"
+      fi
+      status=0
+      COIL_ROOT_PARITY=report node --no-warnings --no-turbo-fast-api-calls "$(dirname "$0")/wasi_coil.mjs" \
+        "$out.wasm" >"$out.got" 2>"$out.log" || status=$?
+      grep -q 'parity=ok' "$out.log"
+      case "$case" in
+        ordered)
+          [[ $status == 0 ]]
+          printf '1 1 2 0\n' | diff -u - "$out.got" ;;
+        parking)
+          [[ $status == 0 && $(grep -c 'callback-risk retain-all' "$out.log") == 2 ]]
+          printf '0 0 0 37\n' | diff -u - "$out.got" ;;
+        pending)
+          [[ $status == 0 ]]
+          if [[ $mode == 1 ]]; then
+            [[ $(grep -c 'callback-risk retain-all' "$out.log") == 2 ]]
+            printf '0 0 0 37\n' | diff -u - "$out.got"
+          else
+            # Both boxes are traced on the interpreter.
+            printf '1 2 5 0\n' | diff -u - "$out.got"
+          fi ;;
+        recovery)
+          [[ $status == 0 && $(grep -c 'parity=ok' "$out.log") == 3 ]]
+          if [[ $mode == 1 ]]; then
+            [[ $(grep -c 'callback-risk retain-all' "$out.log") == 1 ]]
+            printf '0 0\n1 2\n1 2 5 0\n' | diff -u - "$out.got"
+          else
+            printf '1 2\n1 2\n1 2 5 0\n' | diff -u - "$out.got"
+          fi ;;
+        overflow)
+          [[ $status == 1 && ! -s $out.got ]]
+          grep -q 'panic: integer overflow' "$out.log"
+          grep -q 'in Ticket::drop' "$out.log" ;;
+      esac
+      echo "ok $case O$level codegen=$mode"
+    done
+  done
+done

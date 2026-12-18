@@ -335,6 +335,8 @@ pub(crate) struct Driver<'a> {
     quiet: bool,
     /// A `drop` the collector ran panicked: no later finalizer runs.
     finalizer_aborted: bool,
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    sync_batch: bool,
     /// Native calls in progress (what a [`Runtime::native_roots`] entry
     /// records).
     depth: usize,
@@ -415,6 +417,8 @@ impl<'a> Driver<'a> {
             panicked: false,
             quiet: false,
             finalizer_aborted: false,
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            sync_batch: false,
             depth: 0,
             #[cfg(not(target_family = "wasm"))]
             deep_stack: Default::default(),
@@ -1067,6 +1071,11 @@ impl<'a> Driver<'a> {
     /// A `drop` the collector or the program's end ran panicked: the
     /// program ends (under the test harness, only the job stops).
     fn abort_after_finalizer_panic(&mut self) {
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        if self.sync_batch {
+            self.finalizer_aborted = true;
+            return;
+        }
         if !crate::env::exit_trapped() {
             use std::io::Write;
             if let Some(out) = self.rt.output.as_mut() {
@@ -3343,6 +3352,37 @@ impl GcHost for Driver<'_> {
                 visit(HostRoot(v.heap_addr(), RootKind::Ambiguous));
             }
         }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn accepts_sync(&self, ty: u32) -> bool {
+        !self.sync_batch
+            && !self.finalizer_aborted
+            && !crate::env::exit_trapped()
+            && !self.rt.gc_deferred
+            && ty != 0
+            && self.rt.finalizer_by_type.get(&ty).is_some_and(|&pc| {
+                self.rt.finalizer_pcs.contains(&pc) && self.program.native.synchronous_drop(pc, self.rt.statics.len())
+            })
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn finish_sync(&mut self, due: &[u64]) {
+        // Single-use publication was consumed in wasi_words. No second
+        // sweep until the caller publishes again. Keep the whole batch
+        // grounded through the last invocation, including a terminal error.
+        assert_eq!(self.rt.heap.counting.due, due);
+        self.rt.heap.counting.due.clear();
+        crate::conservative::wasi::withdraw_chain(true);
+        self.sync_batch = true;
+        self.rt.gc_in_progress = true;
+        crate::collect::run_cleanup(self, due, None);
+        self.rt.gc_in_progress = false;
+        self.sync_batch = false;
+        crate::conservative::wasi::withdraw_chain(true);
+        if self.finalizer_aborted {
+            self.abort_after_finalizer_panic();
+        }
+        assert!(self.rt.heap.counting.due.is_empty());
     }
 
     fn run_due_drops(&mut self) {

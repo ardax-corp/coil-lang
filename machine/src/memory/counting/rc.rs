@@ -1825,7 +1825,7 @@ impl Heap {
     }
 
     /// Ask Coil whether this callback still needs a turn outside `scheduled`.
-    fn cleanup_due(&self, scheduled: &[u64], candidate: u64) -> bool {
+    pub(in crate::memory) fn cleanup_due(&self, scheduled: &[u64], candidate: u64) -> bool {
         let due = self.slab_code().and_then(|code| code.strategy().cleanup_due)
             .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::cleanup_due));
         let span = [scheduled.as_ptr() as u64, scheduled.len() as u64];
@@ -1893,6 +1893,10 @@ impl Heap {
 
     /// The hook maps header and payload facts to keep, free or defer.
     fn release_action(&self, obj: Object) -> u64 {
+        self.projected_action(obj, obj.rc_count())
+    }
+
+    pub(in crate::memory) fn projected_action(&self, obj: Object, after: u32) -> u64 {
         let flags = u64::from(self.release_pending(obj))
             | (u64::from(Self::close_owed(obj)) << 1)
             | (u64::from(matches!(obj, Object::Enum(e) if e.as_ref().payload.is_empty())) << 2)
@@ -1901,7 +1905,7 @@ impl Heap {
         let decide = self.slab_code().and_then(|code| code.strategy().release_action)
             .unwrap_or(crate::native::SlabFn::Native(crate::native::bootstrap::release_action));
         // SAFETY: both inputs are scalars. No pointers enter the hook.
-        unsafe { decide.call(std::ptr::null(), u64::from(obj.rc_count()), flags) }
+        unsafe { decide.call(std::ptr::null(), u64::from(after), flags) }
     }
 
     /// Nonleaves first consult the release hook on pop. Never carry a

@@ -1005,6 +1005,8 @@ pub struct NativeSite {
 /// (`Arc`) by every machine that runs the program.
 #[derive(Default)]
 pub struct NativeCode {
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    synchronous_drops: Vec<(NativeEntry, Vec<u32>)>,
     /// `by_pc[pc]` is `index + 1` into `entries`, or `0`.
     by_pc: Vec<u32>,
     /// By pc: the entry of a body a function value with nothing captured
@@ -1029,6 +1031,29 @@ pub struct NativeCode {
 }
 
 impl NativeCode {
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    /// # Safety
+    /// The loader must verify each entry against the retained program, including
+    /// its compiled slot, all direct callees and the complete list of static
+    /// slots. No body may park, reenter user code or manipulate managed values.
+    pub unsafe fn with_synchronous_drops(mut self, drops: Vec<(NativeEntry, Vec<u32>)>) -> Self {
+        self.synchronous_drops = drops;
+        self
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn synchronous_drop(&self, pc: u32, len: usize) -> bool {
+        let Some(e) = self.entry_ref(pc as usize) else { return false };
+        self.synchronous_drops.iter().any(|(b, slots)| {
+            b.pc == pc && e.pc == pc && b.data == e.data && e.data != 0
+                && std::ptr::fn_addr_eq(b.entry, e.entry)
+                && e.arity == 1 && e.ret_words == 1 && !e.cleanup && !e.generator
+                && crate::collect::STATIC_KINDS.with_borrow(|kinds| slots.iter().all(|&slot| {
+                    (slot as usize) < len && kinds.get(slot as usize) == Some(&common::WORD_SCALAR)
+                }))
+        })
+    }
+
     /// The interpreter installs this only when no body has an alternate
     /// compiled implementation. Reserved strategy entries were extracted.
     ///
@@ -1068,7 +1093,10 @@ impl NativeCode {
                 fast[e.pc as usize] = word | (u64::from(e.arity) << FAST_ARITY_SHIFT);
             }
         }
-        Self { by_pc, fast, entries: kept, sites, complete: true, mir_parks: false, keep: None, strategy,
+        Self {
+            #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+            synchronous_drops: Vec::new(),
+            by_pc, fast, entries: kept, sites, complete: true, mir_parks: false, keep: None, strategy,
             #[cfg(not(target_family = "wasm"))]
             stack_hooks,
         }

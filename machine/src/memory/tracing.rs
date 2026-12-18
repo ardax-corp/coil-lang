@@ -16,6 +16,118 @@
 use super::{Heap, Object, counting::cycles::ReclaimMode};
 
 impl Heap {
+    // Borrow the complete selected set without changing
+    // the heap. Preserve the order of last edges, even across dead arrays.
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub(crate) fn synchronous_plan(
+        &self,
+        garbage: &[Object],
+        accepts: impl Fn(u32) -> bool,
+    ) -> Option<(Vec<(Object, bool)>, Vec<u64>)> {
+        // Returning a batch hold calls rc_drop, which also drains pending
+        // zero counts and handoffs. Their descendants are outside this
+        // projection. Leave the queue intact for the ordinary release path.
+        if !self.counting.due.is_empty() || !self.counting.pending.borrow().is_empty() {
+            return None;
+        }
+        let hooks = self.slab_code()?.strategy();
+        let select = hooks.release_edges?;
+        hooks.release_action?;
+        hooks.cleanup_due?;
+        hooks.cleanup_step?;
+        let mut children = Vec::new();
+        let mut remaining = std::collections::BTreeMap::new();
+        let mut ordered = Vec::new();
+        let mut due = Vec::new();
+        for &dead in garbage {
+            if !dead.is_traced() || self.pending_drop(dead) || dead.is_pinned() || dead.is_xheap() {
+                return None;
+            }
+            children.clear();
+            self.rc_children(dead, &mut children);
+            if children.is_empty() {
+                continue;
+            }
+            let mut edges: Vec<_> = children.iter().map(|k| k.addr() | u64::from(k.is_traced())).collect();
+            let span = [
+                std::ptr::NonNull::<u64>::dangling().as_ptr() as u64,
+                0,
+                edges.as_mut_ptr() as u64,
+            ];
+            // SAFETY: no excluded addresses, exclusive scratch per selected object.
+            let n = unsafe { select.call(std::ptr::null(), span.as_ptr() as u64, edges.len() as u64) };
+            let indices = edges.get(..usize::try_from(n).ok()?)?;
+            if !indices.iter().copied().eq(children
+                .iter()
+                .enumerate()
+                .filter_map(|(i, k)| (!k.is_traced()).then_some(i as u64)))
+            {
+                return None;
+            }
+            for &j in indices {
+                let k = children[j as usize];
+                let Object::Instance(g) = k else { return None };
+                let addr = k.addr();
+                if !self.owns_slot(addr)
+                    || k.is_pinned()
+                    || k.is_xheap()
+                    || k.rc_count() == crate::memory::COUNT_IMMORTAL
+                {
+                    return None;
+                }
+                let i = g.as_ref();
+                if !self.class_leaf(i.type_id, i.storage.as_slice().len())
+                    || !self.has_finalizer(i.type_id)
+                    || !accepts(i.type_id)
+                {
+                    return None;
+                }
+                let count = remaining.entry(addr).or_insert_with(|| k.rc_count());
+                *count = count.checked_sub(1)?;
+                match self.projected_action(k, *count) {
+                    0 if *count != 0 => (),
+                    1 if *count == 0 && k.is_finalized() => (),
+                    2 if *count == 0 && !k.is_finalized() && self.cleanup_due(&due, addr) => due.push(addr),
+                    _ => return None,
+                }
+                ordered.push((k, *count == 0));
+            }
+        }
+        if due.is_empty() {
+            return None;
+        }
+        Some((ordered, due))
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    /// SAFETY: arguments must be the complete successful synchronous_plan
+    /// on this heap, under the same uninterrupted exclusive collector turn.
+    /// No managed mutation or callback is allowed between plan and commit.
+    pub(crate) unsafe fn synchronous_commit(
+        &mut self,
+        garbage: Vec<Object>,
+        ordered: Vec<(Object, bool)>,
+        due: &[u64],
+    ) {
+        let mut zero = Vec::with_capacity(ordered.len());
+        self.counting.due.reserve(due.len());
+        for (child, last) in ordered {
+            assert_eq!(self.rc_dec_obj(child), last);
+            if last {
+                zero.push(child);
+            }
+        }
+        for obj in garbage {
+            obj.rc_set_count(0);
+            // SAFETY: same exclusive trace and ordered edge releases as reclaim_batch.
+            unsafe { self.rc_free(obj) };
+        }
+        for child in zero {
+            self.rc_release(child);
+        }
+        assert_eq!(self.counting.due, due);
+    }
+
     /// Mark what is live: each root word that names an object of this heap
     /// marks it, and what a marked object's words name is marked in turn
     /// ([`Heap::rc_children`]: an instance's slots by their kinds, a
@@ -76,7 +188,7 @@ impl Heap {
     // The host resolves typed edges, including generator frame ownership,
     // before lending plain indices to Coil. Foreign objects are outside
     // this snapshot. No header or payload pointer escapes to the hook.
-    fn trace_garbage(&self, roots: &[u64], words: &[u64]) -> (Vec<Object>, bool) {
+    pub(crate) fn trace_garbage(&self, roots: &[u64], words: &[u64]) -> (Vec<Object>, bool) {
         let objects: Vec<_> = self.objects().collect();
         if objects.is_empty() {
             return (Vec::new(), false);
@@ -140,8 +252,9 @@ impl Heap {
     /// cascade through another edge. Leave all decrements, including
     /// repeated aliases, to the normal release machinery.
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-    pub(crate) fn trace_without_callbacks(&mut self, roots: &[u64], words: &[u64]) -> Option<usize> {
-        let (garbage, counted) = self.trace_garbage(roots, words);
+    /// # Safety
+    /// Pass only the unchanged result of trace_garbage on this heap.
+    pub(crate) unsafe fn trace_without_callbacks(&mut self, garbage: Vec<Object>, counted: bool) -> Option<usize> {
         let mut children = Vec::new();
         for &obj in &garbage {
             if !obj.is_traced() || self.pending_drop(obj) {

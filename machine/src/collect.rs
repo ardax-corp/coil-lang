@@ -39,6 +39,15 @@ pub(crate) trait GcHost {
     fn rt_mut(&mut self) -> &mut Runtime;
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     fn wasi_words(&self, _pressure: bool) -> Option<Vec<u64>> { None }
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn accepts_sync(&self, _ty: u32) -> bool {
+        false
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    fn finish_sync(&mut self, _due: &[u64]) {
+        unreachable!()
+    }
+
     /// Opaque hosts cannot certify suspended execution.
     fn parked_words(&self, _: &mut Vec<u64>) -> Result<usize, &'static str> {
         Err("parked-frames")
@@ -190,6 +199,18 @@ pub(crate) fn cleanup_steps(rt: &Runtime, owners: usize, callbacks: usize) -> im
     })
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+fn exact_cursor(rt: &Runtime, n: usize) -> bool {
+    use CleanupStep::*;
+    let mut cursor = cleanup_steps(rt, n, n);
+    (0..n).all(|j| matches!(cursor.next(),Some(Retain(i)) if i==j))
+        && matches!(cursor.next(), Some(Enter))
+        && (0..n).all(|j| matches!(cursor.next(),Some(Invoke(i)) if i==j))
+        && matches!(cursor.next(), Some(Leave))
+        && (0..n).all(|j| matches!(cursor.next(),Some(Release(i)) if i==j))
+        && cursor.next().is_none()
+}
+
 /// Execute one Coil cleanup batch. Cycles have a precomputed list of
 /// callbacks and cannot re-enter collection. At zero count, look up each
 /// callback just before invoking it since an earlier drop can claim it.
@@ -307,7 +328,24 @@ fn trace<H: GcHost + ?Sized>(h: &mut H, _pressure: bool) {
     let _reclaimed = if h.rt().finalizer_by_type.is_empty() {
         h.rt_mut().heap.trace_and_sweep(&roots, &words)
     } else {
-        let Some(n) = h.rt_mut().heap.trace_without_callbacks(&roots, &words) else {
+        let (dead, counted) = h.rt().heap.trace_garbage(&roots, &words);
+        if !_pressure
+            && counted
+            && let Some((ordered, due)) = h.rt().heap.synchronous_plan(&dead, |ty| h.accepts_sync(ty))
+            && exact_cursor(h.rt(), due.len())
+        {
+            h.rt_mut().ffi_arg_roots.reserve(due.len() + 1);
+            // SAFETY: the only intervening work checked the private cursor
+            // and reserved host scratch. No other heap mutator can run.
+            unsafe { h.rt_mut().heap.synchronous_commit(dead, ordered, &due) };
+            h.rt_mut().heap.cycles_ran();
+            #[cfg(feature = "rc-check")]
+            h.rt().heap.rc_check();
+            h.finish_sync(&due);
+            return;
+        }
+        // SAFETY: a failed preflight cannot mutate the heap or invoke callbacks.
+        let Some(n) = (unsafe { h.rt_mut().heap.trace_without_callbacks(dead, counted) }) else {
             // The census was complete. It is the release, not the
             // root selection, that the suspended caller cannot service.
             if crate::roots::reporting() {

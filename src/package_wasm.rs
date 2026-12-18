@@ -289,7 +289,7 @@ fn patch_slot(module: &mut [u8], magic: &[u8; 16], at: u32, len: u32) -> Result<
     let (Some(i), None) = (found.next(), found.next()) else {
         return Err("the runner has no single payload slot (not a `coil-embed` built for wasm32-wasip1)".to_string());
     };
-    let slot = &mut module[i + magic.len()..i + magic.len() + 8];
+    let slot = module.get_mut(i + magic.len()..i + magic.len() + 8).ok_or("truncated runner slot")?;
     if slot != SLOT_EMPTY {
         return Err("the runner is already a packaged program; use an unpackaged `coil-embed`".to_string());
     }
@@ -405,6 +405,19 @@ impl Reader<'_> {
         }
         Err("bad LEB128".to_string())
     }
+}
+
+// Optional synchronous-drop proof. Keep the table's start and every code offset.
+// Old runners lack this slot and receive the original unmodified code.
+pub fn with_proof(mut runner: Vec<u8>, mut code: Vec<u8>, mir: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    if let Some(proof) = coil_mir_interp::nonpark::offer(mir, &code)
+        && let (Ok(n), Ok(m)) = (u32::try_from(code.len()), u32::try_from(proof.len()))
+        && n.checked_add(m).is_some()
+        && patch_slot(&mut runner, b"coil-wasm-npk:v1", n, m).is_ok()
+    {
+        code.extend_from_slice(&proof);
+    }
+    (runner, code)
 }
 
 #[cfg(test)]

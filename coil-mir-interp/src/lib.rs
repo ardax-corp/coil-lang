@@ -26,6 +26,7 @@
 #![allow(clippy::needless_borrow)]
 
 pub mod debug;
+pub mod nonpark;
 mod exec;
 mod strategy;
 mod frame;
