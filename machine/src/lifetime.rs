@@ -1,12 +1,43 @@
 //! Synchronous ABI for the private Linux AOT lifetime driver.
 use crate::collect::CleanupStep;
+use crate::driver::WaitAccess;
 
 unsafe extern "C" {
+    fn coil_bootstrap_wait_access(ctx: u64, facts: *const u64, phase: u64) -> u64;
     fn coil_bootstrap_publish_stop(ctx: u64, state: u64, publish: u64) -> u64;
     fn coil_bootstrap_drive_cleanup(context: u64, owners: u64, callbacks: u64) -> u64;
     fn coil_bootstrap_claim_drop(ctx: u64, flags: u64, bit: u64) -> u64;
     fn coil_bootstrap_capture_span(ctx: u64, span: u64, count: u64) -> u64;
     fn coil_bootstrap_capture_homes(ctx: u64, span: u64, expected: u64) -> u64;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WaitPhase {
+    Publish = 0,
+    Capture = 1,
+    Retire = 2,
+}
+
+pub(crate) fn wait_access(rec: &crate::task::TaskRec, phase: WaitPhase, homes: bool, queued: usize) -> WaitAccess {
+    use crate::task::{Block, Cancel, TaskState, Wake, STATUS_OK};
+    let facts = [
+        u64::from(rec.started),
+        u64::from(rec.cancel != Cancel::None),
+        u64::from(rec.shield),
+        match rec.state { TaskState::Blocked => 1, TaskState::Ready => 2, _ => 0 },
+        match rec.block { None => 0, Some(Block::Cond(_)) => 1, _ => 2 },
+        match rec.wake { None => 0, Some(Wake::Status(STATUS_OK)) => 1, _ => 2 },
+        u64::from(rec.wait_published),
+        u64::from(rec.notified_wait.is_some()),
+        u64::from(homes),
+        queued as u64,
+    ];
+    // SAFETY: the ten scalar facts are borrowed only for this call.
+    match unsafe { coil_bootstrap_wait_access(0, facts.as_ptr(), phase as u64) } {
+        1 => WaitAccess::Homes,
+        2 => WaitAccess::Recheck,
+        _ => WaitAccess::Defer,
+    }
 }
 
 /// Bound to the task or generator, never to a reusable stack address.
@@ -146,6 +177,66 @@ unsafe fn homes(base: *const u64, mask: u64, generation: u64, expected: u64, out
 mod tests {
     use super::*;
     use CleanupStep::*;
+
+    #[test]
+    fn stopped_wait_requires_a_complete_exclusive_loan() {
+        use crate::task::{Block, Cancel, TaskRec, TaskState, Wake};
+        use WaitAccess::*;
+        use WaitPhase::*;
+        let mut rec = TaskRec::new(None, 1);
+        rec.block = Some(Block::Cond(1));
+        rec.state = TaskState::Blocked;
+        assert_eq!(wait_access(&rec, Publish, true, 0), Defer);
+        rec.started = true;
+        assert_eq!(wait_access(&rec, Publish, false, 0), Defer);
+        assert_eq!(wait_access(&rec, Publish, true, 0), Homes);
+        assert_eq!(wait_access(&rec, Capture, true, 0), Defer);
+        rec.wait_published = true;
+        assert_eq!(wait_access(&rec, Publish, true, 0), Defer);
+        for phase in [Capture, Retire] {
+            assert_eq!(wait_access(&rec, phase, true, 0), Homes);
+            assert_eq!(wait_access(&rec, phase, false, 0), Defer);
+            rec.shield = 1;
+            assert_eq!(wait_access(&rec, phase, true, 0), Defer);
+            rec.shield = 0;
+            rec.cancel = Cancel::Requested;
+            assert_eq!(wait_access(&rec, phase, true, 0), Defer);
+            rec.cancel = Cancel::None;
+            rec.wake = Some(Wake::Unit);
+            assert_eq!(wait_access(&rec, phase, true, 0), Defer);
+            rec.wake = None;
+            rec.block = Some(Block::Join(1));
+            assert_eq!(wait_access(&rec, phase, true, 0), Defer);
+            rec.block = Some(Block::Cond(1));
+        }
+    }
+
+    #[test]
+    fn receipt_only_allows_terminal_revalidation_of_a_single_ready_child() {
+        use crate::task::{Cancel, TaskRec, Wake, STATUS_OK, STATUS_CANCELLED};
+        use WaitAccess::*;
+        use WaitPhase::*;
+        let mut rec = TaskRec::new(None, 1);
+        rec.started = true;
+        rec.wake = Some(Wake::Status(STATUS_OK));
+        assert_eq!(wait_access(&rec, Retire, false, 1), Defer);
+        rec.notified_wait = std::num::NonZeroUsize::new(64);
+        assert_eq!(wait_access(&rec, Retire, false, 1), Recheck);
+        assert_eq!(wait_access(&rec, Capture, false, 1), Defer);
+        assert_eq!(wait_access(&rec, Publish, true, 1), Defer);
+        assert_eq!(wait_access(&rec, Retire, true, 1), Defer);
+        for queued in [0, 2] {
+            assert_eq!(wait_access(&rec, Retire, false, queued), Defer);
+        }
+        rec.wait_published = true;
+        assert_eq!(wait_access(&rec, Retire, false, 1), Defer);
+        rec.wait_published = false;
+        rec.cancel = Cancel::Unwinding;
+        assert_eq!(wait_access(&rec, Retire, false, 1), Defer);
+        rec.cancel = Cancel::None;
+        rec.wake = Some(Wake::Status(STATUS_CANCELLED));
+        assert_eq!(wait_access(&rec, Retire, false, 1), Defer);
+    }
 
     #[test]
     fn active_cursor_skips_untagged_records_and_strips_niche_bits() {

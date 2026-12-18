@@ -127,3 +127,45 @@ fn publish_stop(int state, int publish) -> int {
     store64(live, next);
     return next;
 }
+
+// Native condition waits. The host supplies a synchronous snapshot of
+// [started, cancelled, shield, state, block, wake, published, receipt,
+// homes, queued]. No task or continuation address crosses this boundary.
+// Phase 0 publishes checked local homes, 1 captures roots, 2 retires
+// the last child after main panics. A receipt never lends roots.
+fn wait_access(int facts, int phase) -> int {
+    if load64(facts) == 0 ||
+       load64(wrapping_add(facts, 8)) != 0 ||
+       load64(wrapping_add(facts, 16)) != 0 {
+        return 0;
+    }
+    let state = load64(wrapping_add(facts, 24));
+    let block = load64(wrapping_add(facts, 32));
+    let wake = load64(wrapping_add(facts, 40));
+    let published = load64(wrapping_add(facts, 48));
+    let receipt = load64(wrapping_add(facts, 56));
+    let homes = load64(wrapping_add(facts, 64));
+    // Blocked on a condition, without a pending wake.
+    if state == 1 && block == 1 && wake == 0 && receipt == 0 && homes != 0 {
+        if phase == 0 && published == 0 {
+            return 1;
+        }
+        if (phase == 1 || phase == 2) && published != 0 {
+            return 1;
+        }
+    }
+    // Ready with exactly one successful notification. Revalidate the
+    // activation from scratch before consuming any stopped counts.
+    if phase == 2 &&
+       state == 2 &&
+       block == 0 &&
+       wake == 1 &&
+       published == 0 &&
+       receipt != 0 &&
+       homes == 0 {
+        if load64(wrapping_add(facts, 72)) == 1 {
+            return 2;
+        }
+    }
+    return 0;
+}
